@@ -157,8 +157,8 @@ AircraftState AircraftDynamicsModel::getAircraftState() const {
     state.attitude.yaw = euler.z() * RAD_TO_DEG;
     
     // Angular rates
-    state.pitch_rate = angular_velocity_rps_.x() * RAD_TO_DEG;
-    state.roll_rate = angular_velocity_rps_.y() * RAD_TO_DEG;
+    state.pitch_rate = angular_velocity_rps_.y() * RAD_TO_DEG;
+    state.roll_rate = angular_velocity_rps_.x() * RAD_TO_DEG;
     state.yaw_rate = angular_velocity_rps_.z() * RAD_TO_DEG;
     
     // Accelerations (Nx, Ny, Nz)
@@ -207,12 +207,19 @@ void AircraftDynamicsModel::setState(const AircraftModelState& state) {
     const double roll = std::isfinite(state.roll) ? state.roll : 0.0;
     const double heading = std::isfinite(state.heading) ? state.heading : 0.0;
     const double yaw = std::isfinite(state.yaw) ? state.yaw : heading;
+    const double angle_of_attack = std::isfinite(state.angle_of_attack_deg)
+        ? std::clamp(state.angle_of_attack_deg, -30.0, 30.0)
+        : 0.0;
     const double flap_position_deg = std::isfinite(state.flap_position_deg)
         ? std::clamp(state.flap_position_deg, 0.0, 40.0)
         : 0.0;
 
     position_ned_m_ = Eigen::Vector3d(0.0, 0.0, -altitude * FEET_TO_METERS);
-    velocity_body_mps_ = Eigen::Vector3d(airspeed * KNOTS_TO_MPS, 0.0, 0.0);
+    const double airspeed_mps = airspeed * KNOTS_TO_MPS;
+    velocity_body_mps_ = Eigen::Vector3d(
+        airspeed_mps * std::cos(angle_of_attack * DEG_TO_RAD),
+        0.0,
+        airspeed_mps * std::sin(angle_of_attack * DEG_TO_RAD));
 
     const double yaw_degrees = yaw != 0.0 ? yaw : heading;
     const Eigen::AngleAxisd yaw_rotation(yaw_degrees * DEG_TO_RAD, Eigen::Vector3d::UnitZ());
@@ -220,7 +227,10 @@ void AircraftDynamicsModel::setState(const AircraftModelState& state) {
     const Eigen::AngleAxisd roll_rotation(roll * DEG_TO_RAD, Eigen::Vector3d::UnitX());
     orientation_ = Eigen::Quaterniond(yaw_rotation * pitch_rotation * roll_rotation);
     velocity_ned_mps_ = orientation_ * velocity_body_mps_;
-    angular_velocity_rps_ = Eigen::Vector3d::Zero();
+    angular_velocity_rps_ = Eigen::Vector3d(
+        state.roll_rate_deg_s * DEG_TO_RAD,
+        state.pitch_rate_deg_s * DEG_TO_RAD,
+        state.yaw_rate_deg_s * DEG_TO_RAD);
     flap_position_deg_ = flap_position_deg;
     gear_extended_ = state.gear_extended;
     external_force_N_ = Eigen::Vector3d::Zero();
@@ -290,8 +300,8 @@ InertialData AircraftDynamicsModel::getInertialData() const {
     data.yaw = euler.z() * RAD_TO_DEG;
     
     // Angular rates
-    data.pitch_rate = angular_velocity_rps_.x() * RAD_TO_DEG;
-    data.roll_rate = angular_velocity_rps_.y() * RAD_TO_DEG;
+    data.pitch_rate = angular_velocity_rps_.y() * RAD_TO_DEG;
+    data.roll_rate = angular_velocity_rps_.x() * RAD_TO_DEG;
     data.yaw_rate = angular_velocity_rps_.z() * RAD_TO_DEG;
     
     // Accelerations
@@ -520,7 +530,7 @@ AerodynamicCoefficients AircraftDynamicsModel::computeAerodynamicCoefficients() 
     
     // Pitching moment - stability and control input
     coeffs.Cm = std::clamp(
-        -0.02 * (alpha_deg - 5.0) + 0.05 * controls_.elevator * config_.elevator_effectiveness,
+        -0.02 * (alpha_deg - 5.0) - 0.05 * controls_.elevator * config_.elevator_effectiveness,
         -0.8,
         0.8);
     

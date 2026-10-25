@@ -154,6 +154,18 @@ target_link_libraries(fep_bank_angle_accuracy_validator_test PRIVATE
     flight_envelope_protection
 )
 
+# FEP bank and pitch response validation against aircraft dynamics
+add_executable(fep_attitude_response_test
+    fep_attitude_response_test.cpp
+    ${PROJECT_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+)
+target_link_libraries(fep_attitude_response_test PRIVATE
+    gtest
+    gtest_main
+    flight_envelope_protection
+    autopilot_system
+)
+
 # FEP Conflict Resolution Specification unit tests
 add_executable(fep_conflict_resolution_specification_test fep_conflict_resolution_specification_test.cpp)
 target_link_libraries(fep_conflict_resolution_specification_test PRIVATE
@@ -213,6 +225,7 @@ add_test(NAME fep_load_factor_coordinator_test COMMAND fep_load_factor_coordinat
 add_test(NAME fep_pitch_coordinator_test COMMAND fep_pitch_coordinator_test)
 add_test(NAME fep_bank_angle_coordination_test COMMAND fep_bank_angle_coordination_test)
 add_test(NAME fep_bank_angle_accuracy_validator_test COMMAND fep_bank_angle_accuracy_validator_test)
+add_test(NAME fep_attitude_response_test COMMAND fep_attitude_response_test)
 add_test(NAME fep_conflict_resolution_specification_test COMMAND fep_conflict_resolution_specification_test)
 add_test(NAME fep_warning_coordinator_test COMMAND fep_warning_coordinator_test)
 add_test(NAME fep_configuration_change_interface_test COMMAND fep_configuration_change_interface_test)

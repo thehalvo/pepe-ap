@@ -28,11 +28,136 @@
 
 namespace ap {
 
+namespace {
+
+constexpr double FEP_ATTITUDE_RESPONSE_DELAY_SEC = 0.06;
+constexpr double FEP_MAX_BANK_CORRECTION_COMMAND = 0.5;
+constexpr double FEP_MAX_PITCH_CORRECTION_COMMAND = 0.5;
+constexpr double MIN_PREDICTED_ANGULAR_DECELERATION_DEG_S2 = 0.5;
+constexpr double ATTITUDE_RESPONSE_UNCERTAINTY_MARGIN_DEG = 1.5;
+constexpr double KNOTS_TO_METERS_PER_SECOND = 0.5144;
+constexpr double DEGREES_TO_RADIANS = M_PI / 180.0;
+constexpr double RADIANS_TO_DEGREES = 180.0 / M_PI;
+
+double dynamicPressureForState(const AircraftState& state) {
+    const double altitude = std::isfinite(state.altitude) ? state.altitude : 0.0;
+    const double airspeed = std::isfinite(state.airspeed) ? state.airspeed : 0.0;
+    const double density = 1.225 * std::exp(-std::max(0.0, altitude) / 29000.0);
+    const double velocity = std::max(0.0, airspeed) * KNOTS_TO_METERS_PER_SECOND;
+    return 0.5 * density * velocity * velocity;
+}
+
+double predictBankBrakingDeceleration(
+    const AircraftConfiguration& config,
+    const AircraftState& state,
+    double bank_direction) {
+    const double inertia = std::max(
+        1.0,
+        config.mass_kg * std::pow(config.wing_span_m / 4.0, 2.0) / 3.0);
+    const double roll_rate = std::isfinite(state.roll_rate)
+        ? state.roll_rate * DEGREES_TO_RADIANS
+        : 0.0;
+    const double sideslip_degrees = std::isfinite(state.sideslip_angle)
+        ? state.sideslip_angle
+        : 0.0;
+    const double braking_aileron = -bank_direction * FEP_MAX_BANK_CORRECTION_COMMAND;
+    const double rolling_moment_coefficient = -0.01 * sideslip_degrees + 0.05 * braking_aileron;
+    const double rolling_moment = rolling_moment_coefficient * dynamicPressureForState(state) *
+        config.wing_area_m2 * config.wing_span_m - 6.0 * inertia * roll_rate;
+    const double angular_acceleration_deg_s2 =
+        (rolling_moment / inertia) * RADIANS_TO_DEGREES;
+    return std::max(
+        MIN_PREDICTED_ANGULAR_DECELERATION_DEG_S2,
+        -bank_direction * angular_acceleration_deg_s2);
+}
+
+double predictPitchBrakingDeceleration(
+    const AircraftConfiguration& config,
+    const AircraftState& state,
+    double pitch_direction) {
+    const double inertia = std::max(
+        1.0,
+        config.mass_kg * std::pow(config.mean_aerodynamic_chord_m * 5.0, 2.0) / 3.0);
+    const double pitch_rate = std::isfinite(state.pitch_rate)
+        ? state.pitch_rate * DEGREES_TO_RADIANS
+        : 0.0;
+    const double angle_of_attack = std::isfinite(state.angle_of_attack)
+        ? state.angle_of_attack
+        : 5.0;
+    const double braking_elevator = pitch_direction * FEP_MAX_PITCH_CORRECTION_COMMAND;
+    const double pitching_moment_coefficient =
+        -0.02 * (angle_of_attack - 5.0) - 0.05 * braking_elevator;
+    const double pitching_moment = pitching_moment_coefficient * dynamicPressureForState(state) *
+        config.wing_area_m2 * config.mean_aerodynamic_chord_m - 4.0 * inertia * pitch_rate;
+    const double angular_acceleration_deg_s2 =
+        (pitching_moment / inertia) * RADIANS_TO_DEGREES;
+    return std::max(
+        MIN_PREDICTED_ANGULAR_DECELERATION_DEG_S2,
+        -pitch_direction * angular_acceleration_deg_s2);
+}
+
+double predictAttitudePeak(
+    double absolute_angle,
+    double outward_rate,
+    double braking_deceleration_deg_s2) {
+    if (!std::isfinite(absolute_angle) || !std::isfinite(outward_rate) ||
+        outward_rate <= 0.0) {
+        return std::max(0.0, absolute_angle);
+    }
+
+    const double response_distance = outward_rate * FEP_ATTITUDE_RESPONSE_DELAY_SEC;
+    const double braking_distance = outward_rate * outward_rate /
+        (2.0 * std::max(MIN_PREDICTED_ANGULAR_DECELERATION_DEG_S2,
+                        braking_deceleration_deg_s2));
+    return absolute_angle + response_distance + braking_distance +
+        ATTITUDE_RESPONSE_UNCERTAINTY_MARGIN_DEG;
+}
+
+double predictPitchUpPeak(
+    const AircraftConfiguration& config,
+    const AircraftState& state) {
+    const double pitch_rate = std::isfinite(state.pitch_rate) ? state.pitch_rate : 0.0;
+    const double pitch = std::isfinite(state.attitude.pitch) ? state.attitude.pitch : 0.0;
+    if (pitch_rate <= 0.0) {
+        return pitch;
+    }
+    const double deceleration = predictPitchBrakingDeceleration(config, state, 1.0);
+    return pitch + predictAttitudePeak(0.0, pitch_rate, deceleration);
+}
+
+double predictPitchDownPeak(
+    const AircraftConfiguration& config,
+    const AircraftState& state) {
+    const double pitch_rate = std::isfinite(state.pitch_rate) ? state.pitch_rate : 0.0;
+    const double pitch = std::isfinite(state.attitude.pitch) ? state.attitude.pitch : 0.0;
+    if (pitch_rate >= 0.0) {
+        return pitch;
+    }
+    const double deceleration = predictPitchBrakingDeceleration(config, state, -1.0);
+    return pitch - predictAttitudePeak(0.0, -pitch_rate, deceleration);
+}
+
+double combineBankProtectionCommand(
+    double requested_command,
+    double protection_command,
+    double bank_direction,
+    double protection_ratio) {
+    if (bank_direction * requested_command > 0.0) {
+        requested_command *= std::max(0.0, 1.0 - 2.0 * protection_ratio);
+        requested_command += protection_command;
+    } else if (bank_direction > 0.0) {
+        requested_command = std::min(requested_command, protection_command);
+    } else {
+        requested_command = std::max(requested_command, protection_command);
+    }
+
+    return std::clamp(requested_command, -1.0, 1.0);
+}
+
+} // namespace
+
 StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
-    : enabled_(true), aircraft_config_(config), max_response_time_ms_(0), warning_system_(warning_system),
-      last_response_time_ms_(std::numeric_limits<double>::quiet_NaN()),
-      last_aoa_control_error_deg_(std::numeric_limits<double>::quiet_NaN()),
-      timing_violations_(0), total_interventions_(0),
+    : enabled_(true), aircraft_config_(config), warning_system_(warning_system),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
       load_factor_coordinator_(std::make_unique<FEPLoadFactorCoordinator>(config, this)),
@@ -44,12 +169,16 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       degraded_mode_controller_(std::make_unique<FEPDegradedModeController>(config)),
       pitch_authority_enforcer_(std::make_unique<PitchAuthorityReserveEnforcer>(config)),
       pitch_authority_enforcement_enabled_(true),
+      max_response_time_ms_(0),
+      last_response_time_ms_(std::numeric_limits<double>::quiet_NaN()),
+      last_aoa_control_error_deg_(std::numeric_limits<double>::quiet_NaN()),
+      timing_violations_(0), total_interventions_(0),
       stick_shaker_active_(false), visual_warnings_active_(false),
       overspeed_warning_active_(false),
       vmo_protection_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0),
-      recovery_trajectory_active_(false), dynamic_margins_enabled_(true),
-      recovery_timeout_occurred_(false) {
+      recovery_trajectory_active_(false), recovery_timeout_occurred_(false),
+      dynamic_margins_enabled_(true) {
     
     // Initialize limits using the aircraft configuration
     const auto& envelope = config.envelope_limits;
@@ -570,7 +699,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
                     limit.hard_limit = dynamic_limits.max_pitch_up;
                     break;
                 case LimitType::MAX_PITCH_DOWN:
-                    limit.soft_limit = dynamic_limits.max_pitch_down - adaptive_margins.max_pitch_down_warning_margin_deg;
+                    limit.soft_limit = dynamic_limits.max_pitch_down + adaptive_margins.max_pitch_down_warning_margin_deg;
                     limit.hard_limit = dynamic_limits.max_pitch_down;
                     break;
                 case LimitType::MAX_LOAD_FACTOR:
@@ -671,6 +800,12 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         }
     }
 
+    // Pilot override blending must precede the final envelope safeguards so
+    // the blended commands remain subject to bank and pitch limiting.
+    if (pilot_override_manager_ && pilot_override_manager_->isOverrideActive()) {
+        protected_commands = processPilotOverrideCoordination(protected_commands, commands);
+    }
+
     // Coordinate all protection layers before applying hard safety limits.
     protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
 
@@ -679,7 +814,6 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     applyAirspeedProtections(protected_commands, current_state_);
     applyAoAProtections(protected_commands, current_state_);
     applyCoordinatedBankProtection(protected_commands, current_state_);
-    applyPitchAngleProtections(protected_commands, current_state_);
     applyLoadFactorProtections(protected_commands, current_state_);
 
     applyConfigurableVMOPrevention(protected_commands, current_state_);
@@ -688,6 +822,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     // Later envelope assistance must not reverse a required recovery command.
     applyAirspeedProtections(protected_commands, current_state_);
     applyAoAProtections(protected_commands, current_state_);
+    applyPitchAngleProtections(protected_commands, current_state_);
 
     // Compute optimal recovery trajectory if any limits are being approached or exceeded
     if (recovery_trajectory_optimizer_) {
@@ -864,11 +999,6 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         }
     }
     
-    // Process pilot override coordination if enabled
-    if (pilot_override_manager_ && pilot_override_manager_->isOverrideActive()) {
-        protected_commands = processPilotOverrideCoordination(protected_commands, commands);
-    }
-
     protected_commands.elevator = std::max(-1.0, std::min(1.0, protected_commands.elevator));
     protected_commands.aileron = std::max(-1.0, std::min(1.0, protected_commands.aileron));
     protected_commands.rudder = std::max(-1.0, std::min(1.0, protected_commands.rudder));
@@ -1163,92 +1293,95 @@ void StandardFEP::applyBankAngleProtections(ControlCommands& commands, const Air
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Limit autopilot aileron commands for overbank protection");
 
-    // Find bank angle limit
     auto max_bank_angle_it = std::find_if(limits_.begin(), limits_.end(),
-                                         [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
-    
-    if (max_bank_angle_it != limits_.end() && max_bank_angle_it->exceeding) {
-        // Calculate how far above the hard limit we are
-        double bank_ratio = std::max(0.0, (std::abs(state.attitude.roll) - max_bank_angle_it->hard_limit) / max_bank_angle_it->hard_limit);
-        
-        // Direction of bank (positive or negative)
-        int bank_direction = (state.attitude.roll > 0.0) ? 1 : -1;
-        
-        // Calculate a protective command to reduce bank angle
-        // This creates an opposing aileron input to reduce the bank angle
-        double protection = bank_ratio * 0.5 * -bank_direction;
-        
-        // Check if the pilot is trying to increase the bank angle further
-        if ((bank_direction > 0 && commands.aileron > 0.0) || 
-            (bank_direction < 0 && commands.aileron < 0.0)) {
-            // Pilot is trying to increase bank angle in the same direction, limit or override
-            double factor = std::max(0.0, 1.0 - bank_ratio * 3.0);
-            commands.aileron *= factor;
-            
-            commands.aileron += protection;
-        } else {
-            // Pilot is already trying to reduce bank angle, help them
-            commands.aileron += protection;
-        }
-        
-        // Limit to valid range [-1, 1]
-        commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
+        [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
+    if (max_bank_angle_it == limits_.end()) {
+        return;
     }
+
+    const double roll = std::isfinite(state.attitude.roll) ? state.attitude.roll : 0.0;
+    const double roll_rate = std::isfinite(state.roll_rate) ? state.roll_rate : 0.0;
+    const double bank_direction = std::abs(roll) > 1.0e-6
+        ? std::copysign(1.0, roll)
+        : std::copysign(1.0, roll_rate == 0.0 ? 1.0 : roll_rate);
+    const double outward_rate = bank_direction * roll_rate;
+    const double deceleration = predictBankBrakingDeceleration(
+        aircraft_config_, state, bank_direction);
+    const double predicted_peak = predictAttitudePeak(
+        std::abs(roll), outward_rate, deceleration);
+    const double hard_limit = std::max(0.0, max_bank_angle_it->hard_limit);
+    const double soft_limit = std::min(
+        std::max(0.0, max_bank_angle_it->soft_limit),
+        std::max(0.0, hard_limit - 0.001));
+    const double transition_span = std::max(0.001, hard_limit - soft_limit);
+    const double ratio = std::clamp(
+        (predicted_peak - soft_limit) / transition_span, 0.0, 1.0);
+
+    if (ratio <= 0.0) {
+        return;
+    }
+
+    const double protection = -bank_direction * ratio * FEP_MAX_BANK_CORRECTION_COMMAND;
+    commands.aileron = combineBankProtectionCommand(
+        commands.aileron, protection, bank_direction, ratio);
+
+    if (predicted_peak >= hard_limit || std::abs(roll) >= hard_limit) {
+        commands.aileron = bank_direction > 0.0
+            ? std::min(commands.aileron, protection)
+            : std::max(commands.aileron, protection);
+    }
+
+    commands.aileron = std::clamp(commands.aileron, -1.0, 1.0);
 }
 
 void StandardFEP::applyPitchAngleProtections(ControlCommands& commands, const AircraftState& state) {
-    // Find pitch angle limits
     auto max_pitch_up_it = std::find_if(limits_.begin(), limits_.end(),
-                                       [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_UP; });
-    
+        [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_UP; });
     auto max_pitch_down_it = std::find_if(limits_.begin(), limits_.end(),
-                                         [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_DOWN; });
-    
-    // Apply maximum pitch up protection
-    if (max_pitch_up_it != limits_.end() && max_pitch_up_it->exceeding) {
-        // Above maximum pitch up, limit the ability to pitch up further
-        // Limit the ability to pull up (negative elevator)
-        if (commands.elevator < 0.0) {
-            // Calculate how far above the hard limit we are
-            double pitch_ratio = std::max(0.0, (state.attitude.pitch - max_pitch_up_it->hard_limit) / max_pitch_up_it->hard_limit);
-            
-            // Scale the elevator command based on how far above the limit we are
-            // The more we're above, the less we allow pull-up
-            commands.elevator *= std::max(0.0, 1.0 - pitch_ratio * 2.0);
-            
-            // For severe cases, apply nose-down command
-            if (pitch_ratio > 0.1) {
-                // Add nose-down command (positive elevator)
-                commands.elevator += pitch_ratio * 0.5;
-                
-                // Limit to valid range [0, 1] (only allowing nose down)
-                commands.elevator = std::max(0.0, std::min(1.0, commands.elevator));
+        [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_DOWN; });
+    const double pitch = std::isfinite(state.attitude.pitch) ? state.attitude.pitch : 0.0;
+
+    if (max_pitch_up_it != limits_.end()) {
+        const double predicted_peak = predictPitchUpPeak(aircraft_config_, state);
+        const double span = std::max(
+            0.001, max_pitch_up_it->hard_limit - max_pitch_up_it->soft_limit);
+        const double ratio = std::clamp(
+            (predicted_peak - max_pitch_up_it->soft_limit) / span, 0.0, 1.0);
+
+        if (ratio > 0.0) {
+            if (commands.elevator < 0.0) {
+                commands.elevator *= std::max(0.0, 1.0 - 2.0 * ratio);
+            }
+            const double protection = ratio * FEP_MAX_PITCH_CORRECTION_COMMAND;
+            commands.elevator += protection;
+            if (predicted_peak >= max_pitch_up_it->hard_limit ||
+                pitch >= max_pitch_up_it->hard_limit) {
+                commands.elevator = std::max(commands.elevator, protection);
             }
         }
     }
-    
-    // Apply maximum pitch down protection
-    if (max_pitch_down_it != limits_.end() && max_pitch_down_it->exceeding) {
-        // Below maximum pitch down, limit the ability to pitch down further
-        // Limit the ability to push down (positive elevator)
-        if (commands.elevator > 0.0) {
-            // Calculate how far below the hard limit we are
-            double pitch_ratio = std::max(0.0, (max_pitch_down_it->hard_limit - state.attitude.pitch) / std::abs(max_pitch_down_it->hard_limit));
-            
-            // Scale the elevator command based on how far below the limit we are
-            // The more we're below, the less we allow push-down
-            commands.elevator *= std::max(0.0, 1.0 - pitch_ratio * 2.0);
-            
-            // For severe cases, apply nose-up command
-            if (pitch_ratio > 0.1) {
-                // Add nose-up command (negative elevator)
-                commands.elevator -= pitch_ratio * 0.5;
-                
-                // Limit to valid range [-1, 0] (only allowing nose up)
-                commands.elevator = std::max(-1.0, std::min(0.0, commands.elevator));
+
+    if (max_pitch_down_it != limits_.end()) {
+        const double predicted_peak = predictPitchDownPeak(aircraft_config_, state);
+        const double span = std::max(
+            0.001, max_pitch_down_it->soft_limit - max_pitch_down_it->hard_limit);
+        const double ratio = std::clamp(
+            (max_pitch_down_it->soft_limit - predicted_peak) / span, 0.0, 1.0);
+
+        if (ratio > 0.0) {
+            if (commands.elevator > 0.0) {
+                commands.elevator *= std::max(0.0, 1.0 - 2.0 * ratio);
+            }
+            const double protection = -ratio * FEP_MAX_PITCH_CORRECTION_COMMAND;
+            commands.elevator += protection;
+            if (predicted_peak <= max_pitch_down_it->hard_limit ||
+                pitch <= max_pitch_down_it->hard_limit) {
+                commands.elevator = std::min(commands.elevator, protection);
             }
         }
     }
+
+    commands.elevator = std::clamp(commands.elevator, -1.0, 1.0);
 }
 
 void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const AircraftState& state) {
@@ -1429,7 +1562,7 @@ void StandardFEP::updateProtectionStatus(const EnvelopeLimit& limit) {
 }
 
 ControlCommands StandardFEP::coordinateWithOtherProtections(
-    const ControlCommands& commands, const AircraftState& state) {
+    const ControlCommands& commands, const AircraftState&) {
     
     // If no other protection systems, return original commands
     if (other_protection_systems_.empty()) {
@@ -1529,7 +1662,7 @@ StatusCode StandardFEP::initializeFEPWarnings() {
     // Register for coordination with stall protection system
     StatusCode status = warning_system_->registerCoordinationSystem(
         "FEP_SYSTEM",
-        [this](const std::string& warning_id, bool active) {
+        [this](const std::string& warning_id, bool) {
             // Handle coordination events from stall protection
             if (warning_id == "STALL_WARNING" || warning_id == "STALL_PROTECTION") {
                 // Coordinate envelope protection with stall protection
@@ -2046,87 +2179,76 @@ void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, cons
         "Apply coordinated autopilot aileron limiting for overbank protection");
 
     if (!bank_angle_coordinator_) {
-        // Fall back to basic bank protection if coordinator not available
         applyBankAngleProtections(commands, state);
         return;
     }
-    
-    // Get current protection states
-    ProtectionStates protection_states = getCurrentProtectionStates();
-    
-    // Find current bank angle limit
-    auto bank_limit_it = std::find_if(limits_.begin(), limits_.end(),
-                                     [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
-    
-    double requested_bank_limit = bank_limit_it != limits_.end() ? 
-                                 bank_limit_it->hard_limit : 
-                                 aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
-    
-    // Coordinate bank protection with other active protections
-    auto coordination_result = bank_angle_coordinator_->coordinateBankProtection(
+
+    const ProtectionStates protection_states = getCurrentProtectionStates();
+    const auto bank_limit_it = std::find_if(limits_.begin(), limits_.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
+    const double requested_bank_limit = bank_limit_it != limits_.end()
+        ? bank_limit_it->hard_limit
+        : aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
+    const auto coordination_result = bank_angle_coordinator_->coordinateBankProtection(
         state, protection_states, requested_bank_limit);
-    
-    // Apply coordinated bank limit
-    if (coordination_result.coordination_applied || bank_limit_it != limits_.end()) {
-        double current_bank = std::abs(state.attitude.roll);
-        const double soft_bank_limit = bank_limit_it != limits_.end()
-            ? bank_limit_it->soft_limit
-            : coordination_result.coordinated_bank_limit;
-        const double effective_bank_limit = std::max(
-            soft_bank_limit + 0.001,
-            coordination_result.coordinated_bank_limit);
-        const double transition_span = std::max(
-            0.001,
-            effective_bank_limit - soft_bank_limit);
-        const double bank_error = current_bank - soft_bank_limit;
 
-        if (bank_error > 0.0) {
-            // Calculate bank ratio for protection intensity
-            double bank_ratio = std::clamp(bank_error / transition_span, 0.0, 1.0);
-            
-            // Direction of bank (positive or negative)
-            int bank_direction = (state.attitude.roll > 0.0) ? 1 : -1;
-            
-            // Calculate protective command with coordination
-            double protection = bank_ratio * 0.5 * -bank_direction;
-            
-            // Apply additional adjustment for conflicts
-            if (!coordination_result.conflicts_detected.empty()) {
-                protection *= 1.5;  // Stronger protection when conflicts exist
-            }
-            protection = std::clamp(protection, -0.5, 0.5);
-            
-            // Check pilot input direction
-            if ((bank_direction > 0 && commands.aileron > 0.0) || 
-                (bank_direction < 0 && commands.aileron < 0.0)) {
-                // Pilot trying to increase bank - apply coordinated limiting
-                double factor = std::max(0.0, 1.0 - bank_ratio);
-                commands.aileron *= factor;
-            }
+    if (!coordination_result.coordination_applied && bank_limit_it == limits_.end()) {
+        bank_coordination_log_active_ = false;
+        return;
+    }
 
-            if (current_bank > coordination_result.coordinated_bank_limit) {
-                if (bank_direction > 0) {
-                    commands.aileron = std::min(commands.aileron, protection);
-                } else {
-                    commands.aileron = std::max(commands.aileron, protection);
-                }
-            }
-            
-            // Limit to valid range
-            commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
-            
-            if (coordination_result.active_protections.size() > 1) {
-                if (!bank_coordination_log_active_) {
-                    bank_coordination_log_active_ = true;
-                AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                           "Bank angle coordinated with " + std::to_string(coordination_result.active_protections.size())
-                           + " active protections, limit: " + std::to_string(coordination_result.coordinated_bank_limit) + " deg");
-                }
-            } else {
-                bank_coordination_log_active_ = false;
-            }
-        } else {
-            bank_coordination_log_active_ = false;
+    const double hard_bank_limit = std::max(
+        0.001, std::min(requested_bank_limit,
+                        coordination_result.coordinated_bank_limit));
+    const double configured_soft_limit = bank_limit_it != limits_.end()
+        ? bank_limit_it->soft_limit
+        : hard_bank_limit;
+    const double soft_bank_limit = std::min(
+        std::max(0.0, configured_soft_limit),
+        std::max(0.0, hard_bank_limit - 0.001));
+    const double transition_span = std::max(0.001, hard_bank_limit - soft_bank_limit);
+
+    const double roll = std::isfinite(state.attitude.roll) ? state.attitude.roll : 0.0;
+    const double roll_rate = std::isfinite(state.roll_rate) ? state.roll_rate : 0.0;
+    const double bank_direction = std::abs(roll) > 1.0e-6
+        ? std::copysign(1.0, roll)
+        : std::copysign(1.0, roll_rate == 0.0 ? 1.0 : roll_rate);
+    const double braking_deceleration = predictBankBrakingDeceleration(
+        aircraft_config_, state, bank_direction);
+    const double predicted_peak = predictAttitudePeak(
+        std::abs(roll), bank_direction * roll_rate, braking_deceleration);
+    const double ratio = std::clamp(
+        (predicted_peak - soft_bank_limit) / transition_span, 0.0, 1.0);
+
+    if (ratio > 0.0) {
+        double protection = -bank_direction * ratio * FEP_MAX_BANK_CORRECTION_COMMAND;
+        if (!coordination_result.conflicts_detected.empty()) {
+            protection *= 1.5;
+        }
+        protection = std::clamp(
+            protection, -FEP_MAX_BANK_CORRECTION_COMMAND,
+            FEP_MAX_BANK_CORRECTION_COMMAND);
+
+        commands.aileron = combineBankProtectionCommand(
+            commands.aileron, protection, bank_direction, ratio);
+
+        if (predicted_peak >= hard_bank_limit || std::abs(roll) >= hard_bank_limit) {
+            commands.aileron = bank_direction > 0.0
+                ? std::min(commands.aileron, protection)
+                : std::max(commands.aileron, protection);
+        }
+
+        commands.aileron = std::clamp(commands.aileron, -1.0, 1.0);
+    }
+
+    if (coordination_result.active_protections.size() > 1) {
+        if (!bank_coordination_log_active_) {
+            bank_coordination_log_active_ = true;
+            AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
+                "Bank angle coordinated with " +
+                std::to_string(coordination_result.active_protections.size()) +
+                " active protections, limit: " +
+                std::to_string(hard_bank_limit) + " deg");
         }
     } else {
         bank_coordination_log_active_ = false;

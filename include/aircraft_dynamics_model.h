@@ -148,6 +148,10 @@ struct AircraftModelState {
     double roll = 0.0;
     double yaw = 0.0;
     double flap_position_deg = 0.0;
+    double angle_of_attack_deg = 0.0;
+    double pitch_rate_deg_s = 0.0;
+    double roll_rate_deg_s = 0.0;
+    double yaw_rate_deg_s = 0.0;
     bool gear_extended = false;
 };
 
