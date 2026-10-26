@@ -168,12 +168,17 @@ AircraftState AircraftDynamicsModel::getAircraftState() const {
     Eigen::Vector3d force, moment;
     computeForcesAndMoments(force, moment, aero_coeffs);
     
-    accel_body_mps2 = force / config_.mass_kg;
-    
-    // Convert to g units and account for gravity
+    const Eigen::Vector3d gravity_force_ned(
+        0.0, 0.0, config_.mass_kg * GRAVITY_MPS2);
+    const Eigen::Vector3d gravity_force_body = orientation_.inverse() * gravity_force_ned;
+    accel_body_mps2 = (force - gravity_force_body) / config_.mass_kg;
+
+    // Convert specific force to g units using positive values for upward normal load
     state.nx = accel_body_mps2.x() / GRAVITY_MPS2;
     state.ny = accel_body_mps2.y() / GRAVITY_MPS2;
-    state.nz = accel_body_mps2.z() / GRAVITY_MPS2;
+    state.nz = -accel_body_mps2.z() / GRAVITY_MPS2;
+    state.load_factor_g = state.nz;
+    state.vertical_acceleration = state.nz;
     
     // Airspeed - compute from body velocity
     double airspeed_mps = velocity_body_mps_.norm();
@@ -311,11 +316,14 @@ InertialData AircraftDynamicsModel::getInertialData() const {
     Eigen::Vector3d force, moment;
     computeForcesAndMoments(force, moment, aero_coeffs);
     
-    accel_body_mps2 = force / config_.mass_kg;
-    
+    const Eigen::Vector3d gravity_force_ned(
+        0.0, 0.0, config_.mass_kg * GRAVITY_MPS2);
+    const Eigen::Vector3d gravity_force_body = orientation_.inverse() * gravity_force_ned;
+    accel_body_mps2 = (force - gravity_force_body) / config_.mass_kg;
+
     data.x_acceleration = accel_body_mps2.x() / GRAVITY_MPS2;
     data.y_acceleration = accel_body_mps2.y() / GRAVITY_MPS2;
-    data.z_acceleration = accel_body_mps2.z() / GRAVITY_MPS2;
+    data.z_acceleration = -accel_body_mps2.z() / GRAVITY_MPS2;
     
     // Position data (latitude and longitude not implemented in this model)
     data.latitude = 0.0;
@@ -583,7 +591,7 @@ void AircraftDynamicsModel::computeForcesAndMoments(
     Eigen::Vector3d aero_force;
     aero_force.x() = -drag_force * cos(alpha) * cos(beta) + side_force * sin(beta) - lift_force * sin(alpha) * cos(beta);
     aero_force.y() = -drag_force * sin(beta) - side_force * cos(beta) - lift_force * sin(alpha) * sin(beta);
-    aero_force.z() = -drag_force * sin(alpha) + lift_force * cos(alpha);
+    aero_force.z() = -drag_force * sin(alpha) - lift_force * cos(alpha);
     
     // Engine forces (assume aligned with body X-axis for simplicity)
     Eigen::Vector3d engine_force = Eigen::Vector3d::Zero();

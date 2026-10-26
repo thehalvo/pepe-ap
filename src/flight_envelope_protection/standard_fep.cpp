@@ -583,7 +583,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     // SR-FEP-06: Update degraded mode controller with sensor status
     // This enables FEP to continue protection with single sensor failures
     if (degraded_mode_controller_) {
-        StatusCode degraded_status = degraded_mode_controller_->updateSensorStatus(state);
+        StatusCode degraded_status = degraded_mode_controller_->updateSensorStatus(current_state_);
         if (degraded_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "SR-FEP-06: Failed to update degraded mode controller");
@@ -609,6 +609,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
             }
             if (fused.load_factor_valid) {
                 current_state_.load_factor_g = fused.load_factor_g;
+                current_state_.nz = fused.load_factor_g;
             }
 
             // Check if protection is still feasible
@@ -621,21 +622,21 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     }
     
     // Calculate dynamic envelope limits based on current state
-    DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(state);
+    DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(current_state_);
 
     // Calculate adaptive margins if enabled
     DynamicMargins adaptive_margins;
     if (dynamic_margins_enabled_ && dynamic_margin_adjuster_) {
         // Build flight condition factors
         FlightConditionFactors flight_factors;
-        flight_factors.phase = state.flight_phase;
-        flight_factors.turbulence = state.environmental_condition;
-        flight_factors.icing_detected = state.icing_detected;
-        flight_factors.windshear_detected = state.windshear_detected;
-        flight_factors.heavy_rain = state.heavy_rain;
-        flight_factors.gust_intensity = state.gust_intensity;
-        flight_factors.sensor_degradation = state.sensor_degradation;
-        flight_factors.system_health = state.system_health;
+        flight_factors.phase = current_state_.flight_phase;
+        flight_factors.turbulence = current_state_.environmental_condition;
+        flight_factors.icing_detected = current_state_.icing_detected;
+        flight_factors.windshear_detected = current_state_.windshear_detected;
+        flight_factors.heavy_rain = current_state_.heavy_rain;
+        flight_factors.gust_intensity = current_state_.gust_intensity;
+        flight_factors.sensor_degradation = current_state_.sensor_degradation;
+        flight_factors.system_health = current_state_.system_health;
 
         // Build aircraft configuration factors
         // IR-FEP-05: Use configuration interface values when active (active reception),
@@ -648,17 +649,17 @@ StatusCode StandardFEP::update(const AircraftState& state) {
             config_factors.weight_ratio = current_configuration_.weight_kg / aircraft_config_.mass_kg;
             config_factors.cg_position_percent = current_configuration_.cg_position_pct;
         } else {
-            config_factors.flaps_extended = state.flaps_extended;
-            config_factors.flap_position = state.flap_position;
-            config_factors.gear_extended = state.gear_extended;
-            config_factors.weight_ratio = state.weight / aircraft_config_.mass_kg;
-            config_factors.cg_position_percent = state.cg_position;
+            config_factors.flaps_extended = current_state_.flaps_extended;
+            config_factors.flap_position = current_state_.flap_position;
+            config_factors.gear_extended = current_state_.gear_extended;
+            config_factors.weight_ratio = current_state_.weight / aircraft_config_.mass_kg;
+            config_factors.cg_position_percent = current_state_.cg_position;
         }
-        config_factors.high_altitude = state.altitude > 35000.0;
+        config_factors.high_altitude = current_state_.altitude > 35000.0;
 
         // Calculate dynamic margins
         adaptive_margins = dynamic_margin_adjuster_->calculateDynamicMargins(
-            state, flight_factors, config_factors);
+            current_state_, flight_factors, config_factors);
     } else {
         // Use baseline fixed margins
         adaptive_margins = dynamic_margin_adjuster_ ?

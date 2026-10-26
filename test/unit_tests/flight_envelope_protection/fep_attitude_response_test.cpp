@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "aircraft_dynamics_model.h"
+#include "fep_load_factor_coordinator.h"
 #include "flight_envelope_protection.h"
 
 #include <algorithm>
@@ -236,6 +237,44 @@ TEST_F(FEPAttitudeResponseTest, NegativeElevatorProducesNoseUpResponse) {
     }
 
     EXPECT_GT(aircraft_->getAircraftState().attitude.pitch, initial_pitch);
+}
+
+TEST_F(FEPAttitudeResponseTest, StructuralLoadProtectionUsesAircraftDynamicsLoadFactor) {
+    fep_->setLimit(LimitType::MAX_LOAD_FACTOR, 2.5, 3.0);
+    fep_->setLimit(LimitType::MIN_LOAD_FACTOR, -1.0, -1.5);
+
+    AircraftModelState nominal;
+    nominal.altitude = 10000.0;
+    nominal.airspeed = 250.0;
+    nominal.angle_of_attack_deg = 5.5;
+    aircraft_->setState(nominal);
+
+    const AircraftState nominal_state = currentState();
+    const InertialData nominal_inertial = aircraft_->getInertialData();
+    EXPECT_NEAR(nominal_state.nz, nominal_state.load_factor_g, 1.0e-9);
+    EXPECT_NEAR(nominal_state.nz, nominal_inertial.az_g, 1.0e-9);
+    EXPECT_NEAR(nominal_state.nz, 1.0, 0.12);
+
+    AircraftModelState high_load;
+    high_load.altitude = 10000.0;
+    high_load.airspeed = 300.0;
+    high_load.angle_of_attack_deg = 11.0;
+    aircraft_->setState(high_load);
+
+    const AircraftState dynamics_state = currentState();
+    ASSERT_GT(dynamics_state.nz, fep_config_.envelope_limits.max_load_factor_g.soft_limit);
+    ASSERT_LT(dynamics_state.nz, fep_config_.envelope_limits.max_load_factor_g.hard_limit);
+    ASSERT_EQ(fep_->update(dynamics_state), StatusCode::OK);
+    ASSERT_NE(fep_->getLoadFactorCoordinator(), nullptr);
+    EXPECT_TRUE(fep_->getLoadFactorCoordinator()->isProtectionActive());
+
+    ControlCommands pilot_commands;
+    pilot_commands.elevator = -1.0;
+    pilot_commands.valid = true;
+    const ControlCommands protected_commands = fep_->protectCommands(pilot_commands);
+
+    EXPECT_GT(protected_commands.elevator, pilot_commands.elevator);
+    EXPECT_LE(protected_commands.elevator, 1.0);
 }
 
 } // namespace
