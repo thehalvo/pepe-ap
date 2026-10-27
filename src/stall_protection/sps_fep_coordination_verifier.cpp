@@ -636,10 +636,10 @@ bool SPSFEPCoordinationVerifier::verifyCommandBlending(
     // Verify that protection never makes the situation worse
     // i.e., if input would increase angle of attack, protection should not increase it further
 
-    // For elevator (positive = nose up)
-    if (input.elevator > 0) {  // Nose up command
-        if (final_output.elevator > input.elevator) {
-            return false;  // Protection made nose-up worse
+    // Negative FEP elevator commands request pitch up.
+    if (input.elevator < 0.0) {
+        if (final_output.elevator < input.elevator) {
+            return false;  // Protection increased the pitch up command
         }
     }
 

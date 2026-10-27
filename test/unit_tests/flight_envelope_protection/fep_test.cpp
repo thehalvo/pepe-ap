@@ -142,6 +142,29 @@ TEST_F(FlightEnvelopeProtectionTest, Initialization) {
     }
 }
 
+TEST_F(FlightEnvelopeProtectionTest, RecoveryTrajectoryCommandsReachControlOutput) {
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+    standard_fep->setLimit(LimitType::MIN_SPEED, 130.0, 100.0);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 120.0;
+    state.thrust_setting_pct = 0.0;
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+    ControlCommands original_commands = createNeutralCommands();
+    original_commands.throttle = 0.1;
+    const ControlCommands protected_commands = fep->protectCommands(original_commands);
+
+    ASSERT_TRUE(standard_fep->isRecoveryTrajectoryActive());
+    const RecoveryTrajectory trajectory = standard_fep->getOptimalRecoveryTrajectory();
+    ASSERT_TRUE(trajectory.feasible);
+    ASSERT_FALSE(trajectory.waypoints.empty());
+    EXPECT_GT(trajectory.waypoints.front().required_commands.throttle,
+              original_commands.throttle);
+    EXPECT_GT(protected_commands.throttle, original_commands.throttle);
+}
+
 /**
  * @test Test minimum speed protection
  * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall speeds
@@ -180,7 +203,7 @@ TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedProtection) {
     // Other controls should remain unchanged
     EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
     EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
-    EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
+    EXPECT_GT(protected_cmds.throttle, original_cmds.throttle);
     
     // Check that the airspeed limit is correctly flagged
     auto limits = fep->getLimits();

@@ -154,6 +154,65 @@ double combineBankProtectionCommand(
     return std::clamp(requested_command, -1.0, 1.0);
 }
 
+bool applyRecoveryTrajectoryCommands(
+    ControlCommands& commands,
+    const RecoveryTrajectory& trajectory,
+    double elapsed_sec) {
+    if (!trajectory.feasible || trajectory.waypoints.empty() ||
+        !std::isfinite(elapsed_sec)) {
+        return false;
+    }
+
+    const auto& waypoints = trajectory.waypoints;
+    for (size_t i = 0; i < waypoints.size(); ++i) {
+        const auto& waypoint = waypoints[i];
+        const auto& required = waypoint.required_commands;
+        if (!std::isfinite(waypoint.time_sec) ||
+            (i > 0 && waypoint.time_sec < waypoints[i - 1].time_sec) ||
+            !std::isfinite(required.elevator) ||
+            !std::isfinite(required.aileron) ||
+            !std::isfinite(required.rudder) ||
+            !std::isfinite(required.throttle)) {
+            return false;
+        }
+    }
+
+    const double trajectory_time = std::max(0.0, elapsed_sec);
+    size_t right_index = waypoints.size() - 1;
+    for (size_t i = 0; i < waypoints.size(); ++i) {
+        if (waypoints[i].time_sec >= trajectory_time) {
+            right_index = i;
+            break;
+        }
+    }
+
+    const size_t left_index = right_index == 0 ? 0 : right_index - 1;
+    const auto& left = waypoints[left_index];
+    const auto& right = waypoints[right_index];
+    const double interval = right.time_sec - left.time_sec;
+    const double fraction = interval > 0.0
+        ? std::clamp((trajectory_time - left.time_sec) / interval, 0.0, 1.0)
+        : 1.0;
+    const auto interpolate = [fraction](double start, double end) {
+        return start + (end - start) * fraction;
+    };
+
+    commands.elevator = std::clamp(
+        interpolate(left.required_commands.elevator, right.required_commands.elevator),
+        -1.0, 1.0);
+    commands.aileron = std::clamp(
+        interpolate(left.required_commands.aileron, right.required_commands.aileron),
+        -1.0, 1.0);
+    commands.rudder = std::clamp(
+        interpolate(left.required_commands.rudder, right.required_commands.rudder),
+        -1.0, 1.0);
+    commands.throttle = std::clamp(
+        interpolate(left.required_commands.throttle, right.required_commands.throttle),
+        0.0, 1.0);
+    commands.valid = true;
+    return true;
+}
+
 } // namespace
 
 StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
@@ -366,6 +425,7 @@ StatusCode StandardFEP::initialize() {
         recovery_trajectory_optimizer_->registerTrajectoryCallback(
             [this](const RecoveryTrajectory& trajectory) {
                 current_recovery_trajectory_ = trajectory;
+                recovery_trajectory_start_time_ = std::chrono::steady_clock::now();
 
                 AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                            "Recovery trajectory computed: " + trajectory.recovery_strategy +
@@ -810,21 +870,6 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     // Coordinate all protection layers before applying hard safety limits.
     protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
 
-    // Apply the deterministic limit safeguards after graduated intervention logic.
-    // These safeguards remain authoritative when intervention logic is enabled.
-    applyAirspeedProtections(protected_commands, current_state_);
-    applyAoAProtections(protected_commands, current_state_);
-    applyCoordinatedBankProtection(protected_commands, current_state_);
-    applyLoadFactorProtections(protected_commands, current_state_);
-
-    applyConfigurableVMOPrevention(protected_commands, current_state_);
-
-    // Reapply the pitch related hard safeguards after trajectory processing.
-    // Later envelope assistance must not reverse a required recovery command.
-    applyAirspeedProtections(protected_commands, current_state_);
-    applyAoAProtections(protected_commands, current_state_);
-    applyPitchAngleProtections(protected_commands, current_state_);
-
     // Compute optimal recovery trajectory if any limits are being approached or exceeded
     if (recovery_trajectory_optimizer_) {
         bool limits_violated = false;
@@ -938,6 +983,14 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
                             current_recovery_trajectory_, current_state_, elapsed);
                 }
             }
+
+            if (recovery_trajectory_active_) {
+                const double elapsed = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() -
+                    recovery_trajectory_start_time_).count();
+                applyRecoveryTrajectoryCommands(
+                    protected_commands, current_recovery_trajectory_, elapsed);
+            }
         } else {
             // No limits violated, deactivate recovery mode
             if (recovery_trajectory_active_) {
@@ -954,6 +1007,16 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
             }
         }
     }
+
+    // Apply deterministic envelope safeguards after recovery command generation.
+    applyAirspeedProtections(protected_commands, current_state_);
+    applyAoAProtections(protected_commands, current_state_);
+    applyCoordinatedBankProtection(protected_commands, current_state_);
+    applyLoadFactorProtections(protected_commands, current_state_);
+    applyConfigurableVMOPrevention(protected_commands, current_state_);
+    applyAirspeedProtections(protected_commands, current_state_);
+    applyAoAProtections(protected_commands, current_state_);
+    applyPitchAngleProtections(protected_commands, current_state_);
 
     // Record response time for DO-178C certification
     auto end_time = std::chrono::steady_clock::now();

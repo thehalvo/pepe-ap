@@ -909,6 +909,7 @@ private:
     bool recovery_trajectory_active_;
     RecoveryTrajectory current_recovery_trajectory_;
     std::chrono::steady_clock::time_point recovery_start_time_;
+    std::chrono::steady_clock::time_point recovery_trajectory_start_time_;
 
     // PR-FEP-06: Recovery runtime timeout enforcement
     bool recovery_timeout_occurred_;
