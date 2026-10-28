@@ -1,358 +1,306 @@
-/**
- * @file fep_recovery_timeout_test.cpp
- * @brief Unit tests for FEP Recovery Runtime Timeout Enforcement per PR-FEP-06
- *
- * Performance Requirements Verified:
- * - [PR-FEP-06]: System shall recover aircraft to safe flight condition within 5 seconds
- *                of protection activation. If recovery exceeds this timeout, force
- *                termination with appropriate alerts.
- *
- * Design Requirements Verified:
- * - [DR-FEP-03]: System shall log all protection activations with timestamps
- *
- * Safety Requirements Verified:
- * - [SR-FEP-01]: FEP software shall be assigned DO-178C DAL A
- */
-
 #include "flight_envelope_protection.h"
-#include "ap_types.h"
-#include "logger.h"
+#include "fep_recovery_validation.h"
+#include "warning_system.h"
+
 #include <gtest/gtest.h>
-#include <memory>
+
 #include <chrono>
-#include <thread>
+#include <cmath>
+#include <limits>
+#include <memory>
 
 namespace ap {
 namespace test {
+namespace {
 
 class FEPRecoveryTimeoutTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        config_ = createTestAircraftConfiguration();
-        fep_ = std::make_unique<StandardFEP>(config_, nullptr);
-        ASSERT_EQ(StatusCode::OK, fep_->initialize());
+        warning_system_ = createWarningSystem();
+        ASSERT_EQ(warning_system_->initialize(), StatusCode::OK);
+        fep_ = std::make_shared<StandardFEP>(
+            config_, warning_system_.get(), [this] { return now_; });
+        ASSERT_EQ(fep_->initialize(), StatusCode::OK);
+        fep_->setDynamicMarginsEnabled(false);
+        fep_->setLimit(LimitType::MIN_SPEED, 120.0, 110.0);
+        fep_->setLimit(LimitType::MAX_SPEED, 340.0, 350.0);
+        fep_->setLimit(LimitType::MAX_AOA, 14.0, 16.0);
+        fep_->setLimit(LimitType::MIN_AOA, -10.0, -15.0);
+        fep_->setLimit(LimitType::MAX_BANK_ANGLE, 45.0, 60.0);
+        fep_->setLimit(LimitType::MAX_PITCH_UP, 25.0, 30.0);
+        fep_->setLimit(LimitType::MAX_PITCH_DOWN, -25.0, -30.0);
+        fep_->setLimit(LimitType::MAX_LOAD_FACTOR, 2.3, 2.5);
+        fep_->setLimit(LimitType::MIN_LOAD_FACTOR, -0.5, -1.0);
     }
 
-    void TearDown() override {
-        fep_.reset();
-    }
-
-    AircraftConfiguration createTestAircraftConfiguration() {
-        AircraftConfiguration config;
-
-        config.envelope_limits.min_speed_knots.soft_limit = 120.0;
-        config.envelope_limits.min_speed_knots.hard_limit = 110.0;
-        config.envelope_limits.max_speed_knots.soft_limit = 340.0;
-        config.envelope_limits.max_speed_knots.hard_limit = 350.0;
-        config.envelope_limits.max_aoa_deg.soft_limit = 14.0;
-        config.envelope_limits.max_aoa_deg.hard_limit = 16.0;
-        config.envelope_limits.max_bank_angle_deg.soft_limit = 45.0;
-        config.envelope_limits.max_bank_angle_deg.hard_limit = 60.0;
-        config.envelope_limits.max_pitch_up_deg.soft_limit = 25.0;
-        config.envelope_limits.max_pitch_up_deg.hard_limit = 30.0;
-        config.envelope_limits.max_load_factor_g.soft_limit = 2.3;
-        config.envelope_limits.max_load_factor_g.hard_limit = 2.5;
-
-        return config;
-    }
-
-    AircraftState createNormalAircraftState() {
+    AircraftState normalState() const {
         AircraftState state;
+        state.timestamp = now_;
         state.airspeed = 250.0;
         state.altitude = 10000.0;
-        state.attitude.pitch = 2.5;
-        state.attitude.roll = 0.0;
-        state.attitude.yaw = 45.0;
-        state.angle_of_attack = 2.0;
-        state.pitch_rate = 0.0;
-        state.roll_rate = 0.0;
-        state.yaw_rate = 0.0;
-        state.nx = 0.0;
-        state.ny = 0.0;
+        state.angle_of_attack = 4.0;
+        state.attitude.pitch = 2.0;
         state.nz = 1.0;
-        state.vmo = 350.0;
         return state;
     }
 
-    AircraftState createEnvelopeViolationState() {
-        AircraftState state = createNormalAircraftState();
-        state.airspeed = 108.0;
-        state.angle_of_attack = 15.5;
-        state.attitude.pitch = 12.0;
-        state.vertical_speed = -500.0;
+    AircraftState unsafeState() const {
+        AircraftState state = normalState();
+        state.attitude.roll = 65.0;
         return state;
     }
 
-    ControlCommands createNeutralCommands() {
-        ControlCommands cmds;
-        cmds.elevator = 0.0;
-        cmds.aileron = 0.0;
-        cmds.rudder = 0.0;
-        cmds.throttle = 0.5;
-        return cmds;
+    ControlCommands step(const AircraftState& state) {
+        EXPECT_EQ(fep_->update(state), StatusCode::OK);
+        ControlCommands commands;
+        commands.aileron = 0.8;
+        commands.throttle = 0.5;
+        commands.valid = true;
+        return fep_->protectCommands(commands);
     }
 
-    std::unique_ptr<StandardFEP> fep_;
+    TimePoint now_ = TimePoint{} + std::chrono::seconds(100);
     AircraftConfiguration config_;
+    std::shared_ptr<WarningSystem> warning_system_;
+    std::shared_ptr<StandardFEP> fep_;
 };
 
-/**
- * @test Verify MAX_RECOVERY_TIME_SEC constant is defined as 5.0 seconds per PR-FEP-06
- */
-TEST_F(FEPRecoveryTimeoutTest, MaxRecoveryTimeConstantIs5Seconds) {
-    EXPECT_DOUBLE_EQ(StandardFEP::MAX_RECOVERY_TIME_SEC, 5.0);
-}
-
-/**
- * @test Verify recovery timeout flag is initially false
- */
-TEST_F(FEPRecoveryTimeoutTest, RecoveryTimeoutInitiallyFalse) {
-    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
-}
-
-/**
- * @test Verify recovery timeout count is initially zero
- */
-TEST_F(FEPRecoveryTimeoutTest, RecoveryTimeoutCountInitiallyZero) {
-    EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 0u);
-}
-
-/**
- * @test Verify elapsed recovery time is zero when not in recovery mode
- */
-TEST_F(FEPRecoveryTimeoutTest, ElapsedTimeZeroWhenNotInRecovery) {
-    AircraftState normal_state = createNormalAircraftState();
-    fep_->update(normal_state);
-
-    EXPECT_FALSE(fep_->isRecoveryTrajectoryActive());
-    EXPECT_DOUBLE_EQ(fep_->getRecoveryElapsedTime(), 0.0);
-}
-
-/**
- * @test Verify recovery mode activates when envelope limits are violated
- */
-TEST_F(FEPRecoveryTimeoutTest, RecoveryActivatesOnEnvelopeViolation) {
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    ControlCommands cmds = createNeutralCommands();
-    fep_->protectCommands(cmds);
-
-    EXPECT_TRUE(fep_->isRecoveryTrajectoryActive());
-}
-
-/**
- * @test Verify elapsed time increases while in recovery mode
- */
-TEST_F(FEPRecoveryTimeoutTest, ElapsedTimeIncreasesInRecoveryMode) {
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    ControlCommands cmds = createNeutralCommands();
-    fep_->protectCommands(cmds);
-
-    ASSERT_TRUE(fep_->isRecoveryTrajectoryActive());
-
-    double elapsed1 = fep_->getRecoveryElapsedTime();
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    double elapsed2 = fep_->getRecoveryElapsedTime();
-
-    EXPECT_GT(elapsed2, elapsed1);
-    EXPECT_GT(elapsed2, 0.0);
-}
-
-/**
- * @test Verify recovery within timeout does not trigger timeout flag
- */
-TEST_F(FEPRecoveryTimeoutTest, RecoveryWithinTimeoutNoFlag) {
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    ControlCommands cmds = createNeutralCommands();
-    fep_->protectCommands(cmds);
-
-    ASSERT_TRUE(fep_->isRecoveryTrajectoryActive());
-    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    fep_->protectCommands(cmds);
-
-    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
-}
-
-/**
- * @test Verify successful recovery completion clears timeout flag
- */
-TEST_F(FEPRecoveryTimeoutTest, SuccessfulRecoveryCompletionClearsFlag) {
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    ControlCommands cmds = createNeutralCommands();
-    fep_->protectCommands(cmds);
-
-    ASSERT_TRUE(fep_->isRecoveryTrajectoryActive());
-
-    AircraftState normal_state = createNormalAircraftState();
-    fep_->update(normal_state);
-    fep_->protectCommands(cmds);
-
-    EXPECT_FALSE(fep_->isRecoveryTrajectoryActive());
-    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
-}
-
-/**
- * @test Verify recovery timeout is enforced after 5 seconds per PR-FEP-06
- *
- * This test simulates a prolonged recovery state by repeatedly calling
- * protectCommands with an envelope violation state, sleeping between
- * calls to allow real time to pass. After the 5 second timeout, the
- * recovery should be forcibly terminated.
- */
-TEST_F(FEPRecoveryTimeoutTest, RecoveryTimeoutEnforcedAfter5Seconds) {
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    ControlCommands cmds = createNeutralCommands();
-
-    auto start = std::chrono::steady_clock::now();
-
-    fep_->protectCommands(cmds);
-    ASSERT_TRUE(fep_->isRecoveryTrajectoryActive());
-    EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 0u);
-
-    while (fep_->isRecoveryTrajectoryActive()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-        fep_->update(violation_state);
-        fep_->protectCommands(cmds);
-
-        auto elapsed = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - start).count();
-
-        if (elapsed > 6.0) {
-            break;
+TEST_F(FEPRecoveryTimeoutTest, DeadlineStartsAtDetectionAndWarningsRemainActive) {
+    bool callback_received = false;
+    warning_system_->registerWarningCallback([&](const ActiveWarning& warning) {
+        if (warning.config.id == "FEP_RECOVERY_TIMEOUT") {
+            callback_received = fep_->wasRecoveryTimeoutTriggered();
         }
-    }
+    });
+    ASSERT_EQ(fep_->update(unsafeState()), StatusCode::OK);
+    now_ += std::chrono::milliseconds(4900);
+    EXPECT_NEAR(fep_->getRecoveryElapsedTime(), 4.9, 1.0e-9);
+    step(unsafeState());
+    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
+    EXPECT_LE(fep_->getOptimalRecoveryTrajectory().total_time_sec, 0.1 + 1.0e-9);
 
+    now_ += std::chrono::milliseconds(100);
+    const ControlCommands output = step(unsafeState());
+    EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
+    EXPECT_TRUE(fep_->isRecoveryTrajectoryActive());
+    EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 1u);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    EXPECT_TRUE(callback_received);
+    EXPECT_LT(output.aileron, 0.0);
+
+    now_ += std::chrono::seconds(2);
+    EXPECT_LT(step(unsafeState()).aileron, 0.0);
+    EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 1u);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    EXPECT_NEAR(fep_->getRecoveryElapsedTime(), 7.0, 1.0e-9);
+}
+
+TEST_F(FEPRecoveryTimeoutTest, ValidRecoveryClearsWarningButRetainsMissedDeadline) {
+    step(unsafeState());
+    now_ += std::chrono::seconds(5);
+    step(unsafeState());
+    ASSERT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+
+    now_ += std::chrono::milliseconds(20);
+    step(normalState());
     EXPECT_FALSE(fep_->isRecoveryTrajectoryActive());
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
+    EXPECT_DOUBLE_EQ(fep_->getRecoveryElapsedTime(), 0.0);
+
+    now_ += std::chrono::milliseconds(20);
+    step(unsafeState());
+    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
+    now_ += std::chrono::seconds(5);
+    step(unsafeState());
+    EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 2u);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+}
+
+TEST_F(FEPRecoveryTimeoutTest, SafeStateAtDeadlineCountsAsTimelyRecovery) {
+    step(unsafeState());
+    now_ += std::chrono::seconds(5);
+    step(normalState());
+    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
+    EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 0u);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+}
+
+TEST_F(FEPRecoveryTimeoutTest, LateFirstSafeSampleCountsAsMissedDeadline) {
+    step(unsafeState());
+    now_ += std::chrono::milliseconds(5001);
+    step(normalState());
     EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
     EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 1u);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
 }
 
-/**
- * @test Verify multiple recovery timeout events are counted
- */
-TEST_F(FEPRecoveryTimeoutTest, MultipleTimeoutEventsAreCounted) {
-    ControlCommands cmds = createNeutralCommands();
-
-    for (int cycle = 0; cycle < 2; ++cycle) {
-        AircraftState violation_state = createEnvelopeViolationState();
-        fep_->update(violation_state);
-
-        auto start = std::chrono::steady_clock::now();
-        fep_->protectCommands(cmds);
-
-        while (fep_->isRecoveryTrajectoryActive()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-            fep_->update(violation_state);
-            fep_->protectCommands(cmds);
-
-            auto elapsed = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - start).count();
-            if (elapsed > 6.0) {
-                break;
-            }
-        }
-
-        AircraftState normal_state = createNormalAircraftState();
-        fep_->update(normal_state);
-        fep_->protectCommands(cmds);
-    }
-
-    EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 2u);
-}
-
-/**
- * @test Verify recovery elapsed time reflects actual duration
- */
-TEST_F(FEPRecoveryTimeoutTest, ElapsedTimeReflectsActualDuration) {
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    ControlCommands cmds = createNeutralCommands();
-    fep_->protectCommands(cmds);
-
-    ASSERT_TRUE(fep_->isRecoveryTrajectoryActive());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-    double elapsed = fep_->getRecoveryElapsedTime();
-    EXPECT_GE(elapsed, 0.4);
-    EXPECT_LE(elapsed, 0.7);
-}
-
-/**
- * @test Verify timeout enforcement does not prevent subsequent recoveries
- */
-TEST_F(FEPRecoveryTimeoutTest, TimeoutDoesNotPreventSubsequentRecoveries) {
-    ControlCommands cmds = createNeutralCommands();
-
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    auto start = std::chrono::steady_clock::now();
-    fep_->protectCommands(cmds);
-
-    while (fep_->isRecoveryTrajectoryActive()) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        fep_->update(violation_state);
-        fep_->protectCommands(cmds);
-
-        auto elapsed = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - start).count();
-        if (elapsed > 6.0) {
-            break;
-        }
-    }
-
-    EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
-
-    AircraftState normal_state = createNormalAircraftState();
-    fep_->update(normal_state);
-    fep_->protectCommands(cmds);
-
-    fep_->update(violation_state);
-    fep_->protectCommands(cmds);
-
+TEST_F(FEPRecoveryTimeoutTest, InvalidStateDoesNotIndicateRecovery) {
+    step(unsafeState());
+    now_ += std::chrono::seconds(5);
+    step(unsafeState());
+    AircraftState invalid = normalState();
+    invalid.attitude.pitch = std::numeric_limits<double>::quiet_NaN();
+    now_ += std::chrono::milliseconds(20);
+    step(invalid);
     EXPECT_TRUE(fep_->isRecoveryTrajectoryActive());
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
 }
 
-/**
- * @test Verify timeout boundary condition at exactly 5 seconds
- */
-TEST_F(FEPRecoveryTimeoutTest, TimeoutBoundaryConditionAt5Seconds) {
-    AircraftState violation_state = createEnvelopeViolationState();
-    fep_->update(violation_state);
-
-    ControlCommands cmds = createNeutralCommands();
-    fep_->protectCommands(cmds);
-
-    ASSERT_TRUE(fep_->isRecoveryTrajectoryActive());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(4800));
-    fep_->update(violation_state);
-    fep_->protectCommands(cmds);
-
-    EXPECT_TRUE(fep_->isRecoveryTrajectoryActive());
-    EXPECT_FALSE(fep_->wasRecoveryTimeoutTriggered());
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    fep_->update(violation_state);
-    fep_->protectCommands(cmds);
-
-    EXPECT_FALSE(fep_->isRecoveryTrajectoryActive());
+TEST_F(FEPRecoveryTimeoutTest, StaleSafeSampleDoesNotClearWarning) {
+    const AircraftState unsafe = unsafeState();
+    step(unsafe);
+    now_ += std::chrono::seconds(5);
+    step(unsafeState());
+    AircraftState stale = normalState();
+    stale.timestamp = unsafe.timestamp;
+    now_ += std::chrono::milliseconds(20);
+    step(stale);
     EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    now_ += std::chrono::milliseconds(20);
+    step(normalState());
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
 }
 
+TEST_F(FEPRecoveryTimeoutTest, RapidAttitudeMotionDoesNotIndicateRecovery) {
+    step(unsafeState());
+    now_ += std::chrono::seconds(5);
+    step(unsafeState());
+    now_ += std::chrono::milliseconds(20);
+    AircraftState state = normalState();
+    state.roll_rate = 20.0;
+    step(state);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    state.roll_rate = 0.0;
+    state.pitch_rate = 3.0;
+    now_ += std::chrono::milliseconds(20);
+    state.timestamp = now_;
+    step(state);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    now_ += std::chrono::milliseconds(20);
+    step(normalState());
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+}
+
+TEST_F(FEPRecoveryTimeoutTest, MissingCriticalSensorsDoNotIndicateRecovery) {
+    step(unsafeState());
+    now_ += std::chrono::seconds(5);
+    step(unsafeState());
+    now_ += std::chrono::milliseconds(20);
+    AircraftState state = normalState();
+    state.sensor_status.airspeed_primary_valid = false;
+    state.sensor_status.airspeed_secondary_valid = false;
+    state.sensor_status.airspeed_standby_valid = false;
+    state.sensor_status.any_airspeed_valid = false;
+    step(state);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    now_ += std::chrono::milliseconds(20);
+    step(normalState());
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+}
+
+TEST_F(FEPRecoveryTimeoutTest, ValidationRequiresObservedTimedRecovery) {
+    validation::FEPRecoveryValidation validator;
+    ASSERT_TRUE(validator.initialize(config_, fep_));
+    AircraftState unsafe = unsafeState();
+    ASSERT_TRUE(validator.startValidation(validation::RecoveryScenarioType::OVERBANK_RECOVERY, unsafe));
+    ControlCommands commands;
+    commands.valid = true;
+    ASSERT_EQ(fep_->update(unsafe), StatusCode::OK);
+    validator.updateValidation(unsafe, commands, fep_->protectCommands(commands));
+    auto result = validator.completeValidation();
+    EXPECT_FALSE(result.validation_passed);
+    EXPECT_FALSE(result.timing_requirements_met);
+    EXPECT_TRUE(std::isnan(result.total_recovery_time_sec));
+
+    now_ += std::chrono::seconds(1);
+    unsafe = unsafeState();
+    ASSERT_TRUE(validator.startValidation(validation::RecoveryScenarioType::OVERBANK_RECOVERY, unsafe));
+    ASSERT_EQ(fep_->update(unsafe), StatusCode::OK);
+    validator.updateValidation(unsafe, commands, fep_->protectCommands(commands));
+    now_ += std::chrono::milliseconds(4900);
+    AircraftState safe = normalState();
+    ASSERT_EQ(fep_->update(safe), StatusCode::OK);
+    validator.updateValidation(safe, commands, fep_->protectCommands(commands));
+    result = validator.completeValidation();
+    EXPECT_TRUE(result.timing_requirements_met);
+    EXPECT_NEAR(result.total_recovery_time_sec, 4.9, 1.0e-9);
+}
+
+TEST_F(FEPRecoveryTimeoutTest, ValidationRejectsLateAndRepeatedSamples) {
+    validation::FEPRecoveryValidation validator;
+    ASSERT_TRUE(validator.initialize(config_, fep_));
+    ControlCommands commands;
+    commands.valid = true;
+    AircraftState unsafe = unsafeState();
+    ASSERT_TRUE(validator.startValidation(validation::RecoveryScenarioType::OVERBANK_RECOVERY, unsafe));
+    ASSERT_EQ(fep_->update(unsafe), StatusCode::OK);
+    validator.updateValidation(unsafe, commands, fep_->protectCommands(commands));
+    now_ += std::chrono::milliseconds(5100);
+    AircraftState safe = normalState();
+    ASSERT_EQ(fep_->update(safe), StatusCode::OK);
+    validator.updateValidation(safe, commands, fep_->protectCommands(commands));
+    auto result = validator.completeValidation();
+    EXPECT_FALSE(result.timing_requirements_met);
+    EXPECT_NEAR(result.total_recovery_time_sec, 5.1, 1.0e-9);
+
+    now_ += std::chrono::seconds(1);
+    unsafe = unsafeState();
+    ASSERT_TRUE(validator.startValidation(validation::RecoveryScenarioType::OVERBANK_RECOVERY, unsafe));
+    ASSERT_EQ(fep_->update(unsafe), StatusCode::OK);
+    validator.updateValidation(unsafe, commands, fep_->protectCommands(commands));
+    validator.updateValidation(unsafe, commands, fep_->protectCommands(commands));
+    now_ += std::chrono::seconds(1);
+    safe = normalState();
+    ASSERT_EQ(fep_->update(safe), StatusCode::OK);
+    validator.updateValidation(safe, commands, fep_->protectCommands(commands));
+    result = validator.completeValidation();
+    EXPECT_FALSE(result.timing_requirements_met);
+    EXPECT_EQ(result.data_validity_percent, 0.0);
+}
+
+TEST_F(FEPRecoveryTimeoutTest, ValidationDetectsAdditionalLimitExceedance) {
+    validation::FEPRecoveryValidation validator;
+    ASSERT_TRUE(validator.initialize(config_, fep_));
+    ControlCommands commands;
+    commands.valid = true;
+    AircraftState state = unsafeState();
+    ASSERT_TRUE(validator.startValidation(validation::RecoveryScenarioType::OVERBANK_RECOVERY, state));
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
+    validator.updateValidation(state, commands, fep_->protectCommands(commands));
+    now_ += std::chrono::seconds(1);
+    state = unsafeState();
+    state.attitude.pitch = 35.0;
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
+    validator.updateValidation(state, commands, fep_->protectCommands(commands));
+    now_ += std::chrono::seconds(1);
+    state = normalState();
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
+    validator.updateValidation(state, commands, fep_->protectCommands(commands));
+    const auto result = validator.completeValidation();
+    EXPECT_TRUE(result.timing_requirements_met);
+    EXPECT_TRUE(result.secondary_exceedances);
+    EXPECT_FALSE(result.validation_passed);
+}
+
+TEST_F(FEPRecoveryTimeoutTest, ValidationRejectsInvalidControlOutput) {
+    validation::FEPRecoveryValidation validator;
+    ASSERT_TRUE(validator.initialize(config_, fep_));
+    AircraftState state = unsafeState();
+    ASSERT_TRUE(validator.startValidation(validation::RecoveryScenarioType::OVERBANK_RECOVERY, state));
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
+    ControlCommands pilot;
+    pilot.valid = true;
+    ControlCommands invalid = fep_->protectCommands(pilot);
+    invalid.aileron = std::numeric_limits<double>::quiet_NaN();
+    validator.updateValidation(state, pilot, invalid);
+    const auto result = validator.completeValidation();
+    EXPECT_FALSE(result.validation_passed);
+    EXPECT_FALSE(result.timing_requirements_met);
+    EXPECT_EQ(result.data_validity_percent, 0.0);
+}
+
+} // namespace
 } // namespace test
 } // namespace ap

@@ -15,6 +15,45 @@ namespace {
     constexpr double KNOTS_TO_MS = 0.514444;
     constexpr double DEG_TO_RAD = M_PI / 180.0;
     constexpr double RAD_TO_DEG = 180.0 / M_PI;
+
+    bool predictedRecoveryReached(const AircraftState& state, const RecoveryScenario& scenario) {
+        if (!std::isfinite(state.airspeed) || !std::isfinite(state.angle_of_attack) ||
+            !std::isfinite(state.attitude.pitch) || !std::isfinite(state.attitude.roll) ||
+            !std::isfinite(state.pitch_rate) || !std::isfinite(state.roll_rate) ||
+            !std::isfinite(scenario.target_state.airspeed) ||
+            !std::isfinite(scenario.target_state.attitude.pitch) ||
+            !std::isfinite(scenario.target_state.attitude.roll) ||
+            std::abs(state.airspeed - scenario.target_state.airspeed) >= 5.0 ||
+            std::abs(state.attitude.pitch - scenario.target_state.attitude.pitch) >= 2.0 ||
+            std::abs(state.attitude.roll - scenario.target_state.attitude.roll) >= 2.0 ||
+            std::abs(state.pitch_rate) >= 2.0 || std::abs(state.roll_rate) >= 5.0) {
+            return false;
+        }
+
+        const auto outside_warning_region = [&state](const EnvelopeLimit& limit) {
+            double value = 0.0;
+            bool minimum = false;
+            switch (limit.type) {
+                case LimitType::MIN_SPEED: value = state.airspeed; minimum = true; break;
+                case LimitType::MAX_SPEED: value = state.airspeed; break;
+                case LimitType::MAX_AOA: value = state.angle_of_attack; break;
+                case LimitType::MIN_AOA: value = state.angle_of_attack; minimum = true; break;
+                case LimitType::MAX_BANK_ANGLE: value = std::abs(state.attitude.roll); break;
+                case LimitType::MAX_PITCH_UP: value = state.attitude.pitch; break;
+                case LimitType::MAX_PITCH_DOWN: value = state.attitude.pitch; minimum = true; break;
+                case LimitType::MAX_LOAD_FACTOR: value = state.nz; break;
+                case LimitType::MIN_LOAD_FACTOR: value = state.nz; minimum = true; break;
+            }
+            return std::isfinite(value) && std::isfinite(limit.soft_limit) &&
+                std::isfinite(limit.hard_limit) &&
+                (minimum ? value >= std::max(limit.soft_limit, limit.hard_limit)
+                         : value <= std::min(limit.soft_limit, limit.hard_limit));
+        };
+        return std::all_of(scenario.violated_limits.begin(), scenario.violated_limits.end(),
+                           outside_warning_region) &&
+               std::all_of(scenario.approaching_limits.begin(), scenario.approaching_limits.end(),
+                           outside_warning_region);
+    }
 }
 
 FEPRecoveryTrajectoryOptimizer::FEPRecoveryTrajectoryOptimizer(
@@ -126,18 +165,9 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::computeOptimalTrajectory(
     // If no feasible trajectory found, use conservative fallback
     if (!optimal_trajectory.feasible) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                      "No optimal trajectory found, using conservative fallback");
+                      "No feasible recovery trajectory predicted");
         optimal_trajectory = generateConservativeRecovery(scenario);
     }
-
-    // Refine trajectory using gradient-based optimization
-    if (optimal_trajectory.feasible) {
-        optimal_trajectory = optimizeTrajectoryGradient(
-            optimal_trajectory, scenario, max_optimization_iterations_);
-    }
-
-    // Apply smoothing for passenger comfort
-    optimal_trajectory = smoothTrajectory(optimal_trajectory, 0.3);
 
     // Calculate final cost
     optimal_trajectory.trajectory_cost = calculateTrajectoryCost(optimal_trajectory, scenario);
@@ -217,68 +247,43 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::updateTrajectory(
     const RecoveryTrajectory& current_trajectory,
     const AircraftState& current_state,
     double time_elapsed) {
-
-    // Find current position in trajectory
-    size_t current_waypoint = 0;
-    for (size_t i = 0; i < current_trajectory.waypoints.size(); ++i) {
-        if (current_trajectory.waypoints[i].time_sec >= time_elapsed) {
-            current_waypoint = i;
-            break;
-        }
+    RecoveryTrajectory result = current_trajectory;
+    if (!result.feasible) {
+        return result;
+    }
+    if (result.waypoints.empty() || !std::isfinite(time_elapsed) ||
+        time_elapsed < 0.0 || time_elapsed > result.total_time_sec) {
+        result.feasible = false;
+        result.recovery_predicted = false;
+        return result;
     }
 
-    // If significantly off trajectory, recompute from current state
-    if (current_waypoint < current_trajectory.waypoints.size()) {
-        const auto& target_waypoint = current_trajectory.waypoints[current_waypoint];
-
-        // Calculate state deviation
-        double altitude_error = std::abs(current_state.altitude -
-                                        target_waypoint.target_state.altitude);
-        double speed_error = std::abs(current_state.airspeed -
-                                     target_waypoint.target_state.airspeed);
-        double attitude_error = std::abs(current_state.attitude.pitch -
-                                        target_waypoint.target_state.attitude.pitch);
-
-        // If deviation is significant, reoptimize
-        if (altitude_error > 100.0 || speed_error > 10.0 || attitude_error > 5.0) {
-            if (has_last_computation_state_) {
-                const bool state_is_unchanged =
-                    std::abs(current_state.altitude - last_computation_state_.altitude) <= 1.0e-6 &&
-                    std::abs(current_state.airspeed - last_computation_state_.airspeed) <= 1.0e-6 &&
-                    std::abs(current_state.attitude.pitch - last_computation_state_.attitude.pitch) <= 1.0e-6 &&
-                    std::abs(current_state.attitude.roll - last_computation_state_.attitude.roll) <= 1.0e-6;
-                if (state_is_unchanged) {
-                    return current_trajectory;
-                }
-            }
-
-            const auto now = std::chrono::steady_clock::now();
-            const auto time_since_last_computation = now - last_computation_time_;
-            if (time_since_last_computation < std::chrono::milliseconds(100)) {
-                return current_trajectory;
-            }
-
-            // Create new scenario from current state
-            RecoveryScenario updated_scenario;
-            updated_scenario.initial_state = current_state;
-            updated_scenario.target_state =
-                current_trajectory.waypoints.back().target_state;
-            updated_scenario.constraints = constraints_;
-            updated_scenario.objectives = objectives_;
-
-            return computeOptimalTrajectory(updated_scenario);
-        }
+    const auto waypoint = std::lower_bound(
+        result.waypoints.begin(), result.waypoints.end(), time_elapsed,
+        [](const RecoveryWaypoint& point, double elapsed) { return point.time_sec < elapsed; });
+    const AircraftState& target = waypoint == result.waypoints.end()
+        ? result.terminal_state : waypoint->target_state;
+    if (!std::isfinite(current_state.altitude) || !std::isfinite(current_state.airspeed) ||
+        !std::isfinite(current_state.attitude.pitch) || !std::isfinite(current_state.attitude.roll) ||
+        !std::isfinite(current_state.angle_of_attack) ||
+        std::abs(current_state.altitude - target.altitude) > 100.0 ||
+        std::abs(current_state.airspeed - target.airspeed) > 10.0 ||
+        std::abs(current_state.attitude.pitch - target.attitude.pitch) > 5.0 ||
+        std::abs(current_state.attitude.roll - target.attitude.roll) > 5.0 ||
+        std::abs(current_state.angle_of_attack - target.angle_of_attack) > 5.0) {
+        result.feasible = false;
+        result.recovery_predicted = false;
     }
-
-    // Otherwise return current trajectory (on track)
-    return current_trajectory;
+    return result;
 }
 
 bool FEPRecoveryTrajectoryOptimizer::evaluateFeasibility(
     const RecoveryTrajectory& trajectory,
     const RecoveryScenario& scenario) const {
 
-    return validateConstraints(trajectory, scenario.constraints);
+    return trajectory.recovery_predicted &&
+           predictedRecoveryReached(trajectory.terminal_state, scenario) &&
+           validateConstraints(trajectory, scenario.constraints);
 }
 
 void FEPRecoveryTrajectoryOptimizer::setObjectives(const RecoveryObjectives& objectives) {
@@ -324,6 +329,10 @@ std::vector<TrajectoryCandidate> FEPRecoveryTrajectoryOptimizer::generateCandida
     size_t num_candidates) {
 
     std::vector<TrajectoryCandidate> candidates;
+    constraints_ = scenario.constraints;
+    if (std::isfinite(constraints_.max_recovery_time_sec)) {
+        constraints_.max_recovery_time_sec = std::min(constraints_.max_recovery_time_sec, 5.0);
+    }
 
     // Generate diverse set of candidates with varying parameters
     for (size_t i = 0; i < num_candidates; ++i) {
@@ -359,6 +368,10 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateTrajectoryForStrategy
     const RecoveryScenario& scenario,
     const std::string& strategy) {
 
+    constraints_ = scenario.constraints;
+    if (std::isfinite(constraints_.max_recovery_time_sec)) {
+        constraints_.max_recovery_time_sec = std::min(constraints_.max_recovery_time_sec, 5.0);
+    }
     if (strategy == "aggressive") {
         return generateAggressiveRecovery(scenario);
     } else if (strategy == "conservative") {
@@ -388,7 +401,9 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateAggressiveRecovery(
     double dt = trajectory_resolution_sec_;
 
     // Aggressive recovery prioritizes fast intervention
-    while (time < constraints_.max_recovery_time_sec) {
+    while (time < constraints_.max_recovery_time_sec &&
+           std::isfinite(constraints_.max_recovery_time_sec)) {
+        dt = std::min(trajectory_resolution_sec_, constraints_.max_recovery_time_sec - time);
         RecoveryWaypoint waypoint;
         waypoint.time_sec = time;
         waypoint.target_state = current;
@@ -398,7 +413,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateAggressiveRecovery(
 
         // Pitch recovery with maximum rate
         double pitch_error = target.attitude.pitch - current.attitude.pitch;
-        commands.elevator = std::clamp(pitch_error * 0.3, -1.0, 1.0);
+        commands.elevator = std::clamp(-pitch_error * 0.3, -1.0, 1.0);
 
         // Roll recovery with maximum rate
         double roll_error = target.attitude.roll - current.attitude.roll;
@@ -431,13 +446,20 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateAggressiveRecovery(
 
         time += dt;
 
-        if (pitch_recovered && roll_recovered && speed_recovered) {
+        if (pitch_recovered && roll_recovered && speed_recovered &&
+            predictedRecoveryReached(current, scenario)) {
             break;
         }
     }
 
     // Calculate trajectory metrics
-    trajectory.total_time_sec = std::min(time, constraints_.max_recovery_time_sec);
+    trajectory.total_time_sec = time;
+    trajectory.terminal_state = current;
+    trajectory.recovery_predicted = !trajectory.waypoints.empty() &&
+                                    predictedRecoveryReached(current, scenario);
+    trajectory.final_safety_margin = std::min(
+        calculateSafetyMargin(current, scenario.violated_limits),
+        calculateSafetyMargin(current, scenario.approaching_limits));
     trajectory.altitude_loss_ft = scenario.initial_state.altitude - current.altitude;
 
     double max_g = 0;
@@ -456,7 +478,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateAggressiveRecovery(
     trajectory.energy_efficiency = calculateEnergyState(current) /
                                    calculateEnergyState(scenario.initial_state);
     trajectory.passenger_comfort_metric = calculateComfortMetric(trajectory);
-    trajectory.feasible = validateConstraints(trajectory, scenario.constraints);
+    trajectory.feasible = evaluateFeasibility(trajectory, scenario);
 
     return trajectory;
 }
@@ -474,7 +496,9 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateConservativeRecovery(
     double dt = trajectory_resolution_sec_;
 
     // Conservative recovery prioritizes safety margins
-    while (time < constraints_.max_recovery_time_sec) {
+    while (time < constraints_.max_recovery_time_sec &&
+           std::isfinite(constraints_.max_recovery_time_sec)) {
+        dt = std::min(trajectory_resolution_sec_, constraints_.max_recovery_time_sec - time);
         RecoveryWaypoint waypoint;
         waypoint.time_sec = time;
         waypoint.target_state = current;
@@ -484,7 +508,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateConservativeRecovery(
 
         // Gentle pitch recovery
         double pitch_error = target.attitude.pitch - current.attitude.pitch;
-        commands.elevator = std::clamp(pitch_error * 0.1, -0.5, 0.5);
+        commands.elevator = std::clamp(-pitch_error * 0.1, -0.5, 0.5);
 
         // Gentle roll recovery
         double roll_error = target.attitude.roll - current.attitude.roll;
@@ -518,13 +542,20 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateConservativeRecovery(
         time += dt;
 
         if (pitch_recovered && roll_recovered && speed_recovered &&
-            waypoint.safety_margin > constraints_.min_safety_margin * 1.5) {
+            waypoint.safety_margin > constraints_.min_safety_margin * 1.5 &&
+            predictedRecoveryReached(current, scenario)) {
             break;
         }
     }
 
     // Calculate trajectory metrics
-    trajectory.total_time_sec = std::min(time, constraints_.max_recovery_time_sec);
+    trajectory.total_time_sec = time;
+    trajectory.terminal_state = current;
+    trajectory.recovery_predicted = !trajectory.waypoints.empty() &&
+                                    predictedRecoveryReached(current, scenario);
+    trajectory.final_safety_margin = std::min(
+        calculateSafetyMargin(current, scenario.violated_limits),
+        calculateSafetyMargin(current, scenario.approaching_limits));
     trajectory.altitude_loss_ft = scenario.initial_state.altitude - current.altitude;
 
     double max_g = 0;
@@ -543,7 +574,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateConservativeRecovery(
     trajectory.energy_efficiency = calculateEnergyState(current) /
                                    calculateEnergyState(scenario.initial_state);
     trajectory.passenger_comfort_metric = calculateComfortMetric(trajectory);
-    trajectory.feasible = validateConstraints(trajectory, scenario.constraints);
+    trajectory.feasible = evaluateFeasibility(trajectory, scenario);
 
     return trajectory;
 }
@@ -561,7 +592,9 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateBalancedRecovery(
     double dt = trajectory_resolution_sec_;
 
     // Balanced recovery uses moderate control authority
-    while (time < constraints_.max_recovery_time_sec) {
+    while (time < constraints_.max_recovery_time_sec &&
+           std::isfinite(constraints_.max_recovery_time_sec)) {
+        dt = std::min(trajectory_resolution_sec_, constraints_.max_recovery_time_sec - time);
         RecoveryWaypoint waypoint;
         waypoint.time_sec = time;
         waypoint.target_state = current;
@@ -571,7 +604,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateBalancedRecovery(
 
         // Moderate pitch recovery
         double pitch_error = target.attitude.pitch - current.attitude.pitch;
-        commands.elevator = std::clamp(pitch_error * 0.2, -0.8, 0.8);
+        commands.elevator = std::clamp(-pitch_error * 0.2, -0.8, 0.8);
 
         // Moderate roll recovery
         double roll_error = target.attitude.roll - current.attitude.roll;
@@ -605,13 +638,20 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateBalancedRecovery(
         time += dt;
 
         if (pitch_recovered && roll_recovered && speed_recovered &&
-            waypoint.safety_margin > constraints_.min_safety_margin) {
+            waypoint.safety_margin > constraints_.min_safety_margin &&
+            predictedRecoveryReached(current, scenario)) {
             break;
         }
     }
 
     // Calculate trajectory metrics
-    trajectory.total_time_sec = std::min(time, constraints_.max_recovery_time_sec);
+    trajectory.total_time_sec = time;
+    trajectory.terminal_state = current;
+    trajectory.recovery_predicted = !trajectory.waypoints.empty() &&
+                                    predictedRecoveryReached(current, scenario);
+    trajectory.final_safety_margin = std::min(
+        calculateSafetyMargin(current, scenario.violated_limits),
+        calculateSafetyMargin(current, scenario.approaching_limits));
     trajectory.altitude_loss_ft = scenario.initial_state.altitude - current.altitude;
 
     double max_g = 0;
@@ -630,7 +670,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateBalancedRecovery(
     trajectory.energy_efficiency = calculateEnergyState(current) /
                                    calculateEnergyState(scenario.initial_state);
     trajectory.passenger_comfort_metric = calculateComfortMetric(trajectory);
-    trajectory.feasible = validateConstraints(trajectory, scenario.constraints);
+    trajectory.feasible = evaluateFeasibility(trajectory, scenario);
 
     return trajectory;
 }
@@ -648,7 +688,9 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateEnergyOptimalRecovery
     double dt = trajectory_resolution_sec_;
     double initial_energy = calculateEnergyState(scenario.initial_state);
 
-    while (time < constraints_.max_recovery_time_sec) {
+    while (time < constraints_.max_recovery_time_sec &&
+           std::isfinite(constraints_.max_recovery_time_sec)) {
+        dt = std::min(trajectory_resolution_sec_, constraints_.max_recovery_time_sec - time);
         RecoveryWaypoint waypoint;
         waypoint.time_sec = time;
         waypoint.target_state = current;
@@ -663,16 +705,16 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateEnergyOptimalRecovery
         double speed_error = target.airspeed - current.airspeed;
 
         // Use pitch to trade altitude for speed if needed
-        if (speed_error < -10.0 && energy_deficit > 0.1) {
+        if (speed_error > 10.0 && energy_deficit > 0.1) {
             // Losing speed, pitch down slightly to gain speed
-            commands.elevator = -0.2;
-        } else if (speed_error > 10.0) {
+            commands.elevator = 0.2;
+        } else if (speed_error < -10.0) {
             // Excess speed, can trade for altitude
-            commands.elevator = 0.15;
+            commands.elevator = -0.15;
         } else {
             // Normal pitch recovery
             double pitch_error = target.attitude.pitch - current.attitude.pitch;
-            commands.elevator = std::clamp(pitch_error * 0.15, -0.6, 0.6);
+            commands.elevator = std::clamp(-pitch_error * 0.15, -0.6, 0.6);
         }
 
         // Roll recovery
@@ -712,13 +754,20 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateEnergyOptimalRecovery
 
         time += dt;
 
-        if (pitch_recovered && roll_recovered && speed_recovered && energy_preserved) {
+        if (pitch_recovered && roll_recovered && speed_recovered && energy_preserved &&
+            predictedRecoveryReached(current, scenario)) {
             break;
         }
     }
 
     // Calculate trajectory metrics
-    trajectory.total_time_sec = std::min(time, constraints_.max_recovery_time_sec);
+    trajectory.total_time_sec = time;
+    trajectory.terminal_state = current;
+    trajectory.recovery_predicted = !trajectory.waypoints.empty() &&
+                                    predictedRecoveryReached(current, scenario);
+    trajectory.final_safety_margin = std::min(
+        calculateSafetyMargin(current, scenario.violated_limits),
+        calculateSafetyMargin(current, scenario.approaching_limits));
     trajectory.altitude_loss_ft = scenario.initial_state.altitude - current.altitude;
 
     double max_g = 0;
@@ -736,7 +785,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateEnergyOptimalRecovery
     trajectory.min_safety_margin = min_margin;
     trajectory.energy_efficiency = calculateEnergyState(current) / initial_energy;
     trajectory.passenger_comfort_metric = calculateComfortMetric(trajectory);
-    trajectory.feasible = validateConstraints(trajectory, scenario.constraints);
+    trajectory.feasible = evaluateFeasibility(trajectory, scenario);
 
     return trajectory;
 }
@@ -753,7 +802,9 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateMinAltitudeLossRecove
     double time = 0.0;
     double dt = trajectory_resolution_sec_;
 
-    while (time < constraints_.max_recovery_time_sec) {
+    while (time < constraints_.max_recovery_time_sec &&
+           std::isfinite(constraints_.max_recovery_time_sec)) {
+        dt = std::min(trajectory_resolution_sec_, constraints_.max_recovery_time_sec - time);
         RecoveryWaypoint waypoint;
         waypoint.time_sec = time;
         waypoint.target_state = current;
@@ -767,10 +818,10 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateMinAltitudeLossRecove
 
         // Counter any descent immediately
         if (vertical_speed < -100.0 || altitude_error > 50.0) {
-            commands.elevator = 0.4;  // Strong pitch up
+            commands.elevator = -0.4;
         } else {
             double pitch_error = target.attitude.pitch - current.attitude.pitch;
-            commands.elevator = std::clamp(pitch_error * 0.25, -0.6, 0.6);
+            commands.elevator = std::clamp(-pitch_error * 0.25, -0.6, 0.6);
         }
 
         // Roll recovery
@@ -808,13 +859,20 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateMinAltitudeLossRecove
 
         time += dt;
 
-        if (pitch_recovered && roll_recovered && altitude_stable) {
+        if (pitch_recovered && roll_recovered && altitude_stable &&
+            predictedRecoveryReached(current, scenario)) {
             break;
         }
     }
 
     // Calculate trajectory metrics
-    trajectory.total_time_sec = std::min(time, constraints_.max_recovery_time_sec);
+    trajectory.total_time_sec = time;
+    trajectory.terminal_state = current;
+    trajectory.recovery_predicted = !trajectory.waypoints.empty() &&
+                                    predictedRecoveryReached(current, scenario);
+    trajectory.final_safety_margin = std::min(
+        calculateSafetyMargin(current, scenario.violated_limits),
+        calculateSafetyMargin(current, scenario.approaching_limits));
     trajectory.altitude_loss_ft = scenario.initial_state.altitude - current.altitude;
 
     double max_g = 0;
@@ -833,7 +891,7 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::generateMinAltitudeLossRecove
     trajectory.energy_efficiency = calculateEnergyState(current) /
                                    calculateEnergyState(scenario.initial_state);
     trajectory.passenger_comfort_metric = calculateComfortMetric(trajectory);
-    trajectory.feasible = validateConstraints(trajectory, scenario.constraints);
+    trajectory.feasible = evaluateFeasibility(trajectory, scenario);
 
     return trajectory;
 }
@@ -1019,7 +1077,7 @@ AircraftState FEPRecoveryTrajectoryOptimizer::propagateDynamics(
     // In production, this would use the full 6-DOF aircraft model
 
     // Pitch dynamics
-    double pitch_rate_change = commands.elevator * 5.0;  // deg/s^2
+    double pitch_rate_change = -commands.elevator * 5.0;  // deg/s^2
     next.pitch_rate += pitch_rate_change * dt;
     next.pitch_rate = std::clamp(next.pitch_rate,
                                  -constraints_.max_pitch_rate_deg_sec,
@@ -1055,17 +1113,14 @@ AircraftState FEPRecoveryTrajectoryOptimizer::propagateDynamics(
     double load_factor = std::cos(bank_rad) *
                          (1.0 + (next.airspeed * KNOTS_TO_MS * pitch_rate_rad) /
                                   GRAVITY_MS2);
-    if (!constraints_.allow_negative_g) {
-        load_factor = std::max(0.0, load_factor);
-    }
-    if (constraints_.max_g_load > 0.0) {
-        load_factor = std::min(constraints_.max_g_load, load_factor);
-    }
     next.nz = load_factor;
 
     // AoA estimation from pitch and flight path angle
-    double flight_path_angle = std::asin(next.vertical_speed * FEET_TO_METERS / 60.0 /
-                                        (next.airspeed * KNOTS_TO_MS));
+    const double speed_mps = next.airspeed * KNOTS_TO_MS;
+    double flight_path_angle = speed_mps > 0.0
+        ? std::asin(std::clamp(next.vertical_speed * FEET_TO_METERS / 60.0 /
+                               speed_mps, -1.0, 1.0))
+        : std::numeric_limits<double>::quiet_NaN();
     next.angle_of_attack = (next.attitude.pitch * DEG_TO_RAD - flight_path_angle) * RAD_TO_DEG;
 
     // Throttle tracking
@@ -1083,7 +1138,7 @@ ControlCommands FEPRecoveryTrajectoryOptimizer::calculateRequiredControls(
 
     // Pitch control
     double pitch_error = target_state.attitude.pitch - current_state.attitude.pitch;
-    commands.elevator = std::clamp(pitch_error * 0.2, -1.0, 1.0);
+    commands.elevator = std::clamp(-pitch_error * 0.2, -1.0, 1.0);
 
     // Roll control
     double roll_error = target_state.attitude.roll - current_state.attitude.roll;
@@ -1123,6 +1178,7 @@ double FEPRecoveryTrajectoryOptimizer::calculateSafetyMargin(
 
     for (const auto& limit : limits) {
         double current_value = 0.0;
+        bool minimum = false;
 
         // Extract current value based on limit type
         switch (limit.type) {
@@ -1130,10 +1186,15 @@ double FEPRecoveryTrajectoryOptimizer::calculateSafetyMargin(
                 current_value = state.airspeed;
                 break;
             case LimitType::MIN_SPEED:
-                current_value = -state.airspeed;  // Invert for minimum
+                current_value = state.airspeed;
+                minimum = true;
                 break;
             case LimitType::MAX_AOA:
                 current_value = state.angle_of_attack;
+                break;
+            case LimitType::MIN_AOA:
+                current_value = state.angle_of_attack;
+                minimum = true;
                 break;
             case LimitType::MAX_BANK_ANGLE:
                 current_value = std::abs(state.attitude.roll);
@@ -1142,20 +1203,26 @@ double FEPRecoveryTrajectoryOptimizer::calculateSafetyMargin(
                 current_value = state.attitude.pitch;
                 break;
             case LimitType::MAX_PITCH_DOWN:
-                current_value = -state.attitude.pitch;
+                current_value = state.attitude.pitch;
+                minimum = true;
                 break;
             case LimitType::MAX_LOAD_FACTOR:
                 current_value = state.nz;
                 break;
             case LimitType::MIN_LOAD_FACTOR:
-                current_value = -state.nz;
+                current_value = state.nz;
+                minimum = true;
                 break;
             default:
                 continue;
         }
 
         // Calculate margin to hard limit
-        double margin = (limit.hard_limit - current_value) /
+        if (!std::isfinite(current_value) || !std::isfinite(limit.hard_limit)) {
+            return 0.0;
+        }
+        double margin = (minimum ? current_value - limit.hard_limit
+                                 : limit.hard_limit - current_value) /
                        std::max(0.01, std::abs(limit.hard_limit));
 
         min_margin = std::min(min_margin, std::max(0.0, margin));
@@ -1236,8 +1303,21 @@ bool FEPRecoveryTrajectoryOptimizer::validateConstraints(
     const RecoveryTrajectory& trajectory,
     const RecoveryConstraints& constraints) const {
 
-    // Check total time
-    if (trajectory.total_time_sec > constraints.max_recovery_time_sec) {
+    if (!trajectory.recovery_predicted || trajectory.waypoints.empty() ||
+        !std::isfinite(trajectory.total_time_sec) ||
+        !std::isfinite(trajectory.altitude_loss_ft) ||
+        !std::isfinite(trajectory.max_g_load) ||
+        !std::isfinite(trajectory.max_bank_angle) ||
+        !std::isfinite(trajectory.final_safety_margin) ||
+        !std::isfinite(constraints.max_recovery_time_sec) ||
+        !std::isfinite(constraints.max_altitude_loss_ft) ||
+        !std::isfinite(constraints.max_g_load) ||
+        !std::isfinite(constraints.max_bank_angle_deg) ||
+        !std::isfinite(constraints.min_safety_margin) ||
+        !std::isfinite(constraints.max_pitch_rate_deg_sec) ||
+        !std::isfinite(constraints.max_roll_rate_deg_sec) ||
+        trajectory.total_time_sec <= 0.0 || constraints.max_recovery_time_sec <= 0.0 ||
+        trajectory.total_time_sec > constraints.max_recovery_time_sec) {
         return false;
     }
 
@@ -1266,8 +1346,31 @@ bool FEPRecoveryTrajectoryOptimizer::validateConstraints(
     }
 
     // Check safety margin
-    if (trajectory.min_safety_margin < constraints.min_safety_margin) {
+    if (trajectory.final_safety_margin < constraints.min_safety_margin) {
         return false;
+    }
+
+    if (!std::isfinite(trajectory.terminal_state.nz) ||
+        !std::isfinite(trajectory.terminal_state.altitude) ||
+        std::abs(trajectory.terminal_state.nz) > constraints.max_g_load ||
+        std::abs(trajectory.terminal_state.attitude.roll) > constraints.max_bank_angle_deg ||
+        (!constraints.allow_negative_g && trajectory.terminal_state.nz < 0.0)) {
+        return false;
+    }
+
+    for (const auto& waypoint : trajectory.waypoints) {
+        const auto& command = waypoint.required_commands;
+        if (!std::isfinite(waypoint.time_sec) || waypoint.time_sec < 0.0 ||
+            waypoint.time_sec > trajectory.total_time_sec ||
+            !std::isfinite(waypoint.target_state.altitude) ||
+            !std::isfinite(waypoint.target_state.airspeed) ||
+            !std::isfinite(waypoint.target_state.nz) ||
+            !std::isfinite(command.elevator) || std::abs(command.elevator) > 1.0 ||
+            !std::isfinite(command.aileron) || std::abs(command.aileron) > 1.0 ||
+            !std::isfinite(command.rudder) || std::abs(command.rudder) > 1.0 ||
+            !std::isfinite(command.throttle) || command.throttle < 0.0 || command.throttle > 1.0) {
+            return false;
+        }
     }
 
     // Check rate limits
@@ -1275,6 +1378,9 @@ bool FEPRecoveryTrajectoryOptimizer::validateConstraints(
         double dt = trajectory.waypoints[i].time_sec -
                    trajectory.waypoints[i-1].time_sec;
 
+        if (!std::isfinite(dt) || dt <= 0.0) {
+            return false;
+        }
         if (dt > 0) {
             double pitch_rate = std::abs(
                 trajectory.waypoints[i].target_state.attitude.pitch -
@@ -1284,7 +1390,8 @@ bool FEPRecoveryTrajectoryOptimizer::validateConstraints(
                 trajectory.waypoints[i].target_state.attitude.roll -
                 trajectory.waypoints[i-1].target_state.attitude.roll) / dt;
 
-            if (pitch_rate > constraints.max_pitch_rate_deg_sec ||
+            if (!std::isfinite(pitch_rate) || !std::isfinite(roll_rate) ||
+                pitch_rate > constraints.max_pitch_rate_deg_sec ||
                 roll_rate > constraints.max_roll_rate_deg_sec) {
                 return false;
             }

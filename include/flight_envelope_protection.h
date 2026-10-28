@@ -288,14 +288,17 @@ public:
 class StandardFEP : public FlightEnvelopeProtection {
 public:
     static constexpr double MAX_RECOVERY_TIME_SEC = 5.0;
+    using RecoveryClock = std::function<std::chrono::steady_clock::time_point()>;
 
     /**
      * @brief Constructor
      * @param config Aircraft configuration
      * @param warning_system Optional pointer to warning system for coordinated alerts
+     * @param recovery_clock Optional monotonic clock for recovery deadline measurements
      */
-    explicit StandardFEP(const AircraftConfiguration& config, 
-                        WarningSystem* warning_system = nullptr);
+    explicit StandardFEP(const AircraftConfiguration& config,
+                        WarningSystem* warning_system = nullptr,
+                        RecoveryClock recovery_clock = {});
     
     ~StandardFEP() override;
     
@@ -444,17 +447,13 @@ public:
     RecoveryTrajectory getOptimalRecoveryTrajectory() const;
 
     /**
-     * @brief Check if recovery trajectory optimization is active
-     * @return True if actively computing/following recovery trajectory
+     * @brief Check whether recovery handling is active
+     * @return True while recovery is attempted, including when no feasible trajectory is available
      */
     bool isRecoveryTrajectoryActive() const;
 
     /**
-     * @brief Check if recovery was terminated due to timeout (PR-FEP-06)
-     *
-     * Per PR-FEP-06, recovery must complete within 5 seconds. This method
-     * returns true if the last recovery was forcibly terminated due to
-     * exceeding the maximum recovery time.
+     * @brief Check whether the current or most recent recovery missed its deadline
      *
      * @return True if recovery timeout occurred
      *
@@ -465,9 +464,7 @@ public:
     /**
      * @brief Get count of recovery timeout occurrences (PR-FEP-06)
      *
-     * Returns the total number of times recovery was forcibly terminated
-     * due to exceeding the 5 second timeout. Used for certification
-     * evidence and safety analysis.
+     * Returns the number of recovery episodes that missed the deadline.
      *
      * @return Number of recovery timeout events
      *
@@ -856,6 +853,9 @@ protected:
     bool isProtectionActiveUnlocked() const;
 
 private:
+    enum class RecoveryWarningAction { NONE, ACTIVATE, CLEAR };
+    RecoveryWarningAction updateRecoveryMonitoring(bool new_state_observed);
+    void dispatchRecoveryWarning();
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
@@ -907,9 +907,12 @@ private:
 
     // Recovery trajectory optimization state
     bool recovery_trajectory_active_;
+    bool recovery_monitor_active_{false};
     RecoveryTrajectory current_recovery_trajectory_;
     std::chrono::steady_clock::time_point recovery_start_time_;
     std::chrono::steady_clock::time_point recovery_trajectory_start_time_;
+    std::chrono::steady_clock::time_point recovery_sample_time_;
+    RecoveryClock recovery_clock_;
 
     // PR-FEP-06: Recovery runtime timeout enforcement
     bool recovery_timeout_occurred_;
@@ -929,6 +932,7 @@ private:
     uint32_t configuration_sequence_number_{0};
     static constexpr uint32_t CONFIG_CHANGE_TIMING_REQUIREMENT_MS = 100;
 
+    std::mutex recovery_warning_dispatch_mutex_;
     mutable std::mutex mutex_;
 };
 

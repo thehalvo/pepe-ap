@@ -589,8 +589,8 @@ void AircraftDynamicsModel::computeForcesAndMoments(
     
     // Force components in body axes
     Eigen::Vector3d aero_force;
-    aero_force.x() = -drag_force * cos(alpha) * cos(beta) + side_force * sin(beta) - lift_force * sin(alpha) * cos(beta);
-    aero_force.y() = -drag_force * sin(beta) - side_force * cos(beta) - lift_force * sin(alpha) * sin(beta);
+    aero_force.x() = -drag_force * cos(alpha) * cos(beta) - side_force * sin(beta) - lift_force * sin(alpha) * cos(beta);
+    aero_force.y() = -drag_force * sin(beta) + side_force * cos(beta) - lift_force * sin(alpha) * sin(beta);
     aero_force.z() = -drag_force * sin(alpha) - lift_force * cos(alpha);
     
     // Engine forces (assume aligned with body X-axis for simplicity)

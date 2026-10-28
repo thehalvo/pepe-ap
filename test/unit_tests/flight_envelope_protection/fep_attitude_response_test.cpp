@@ -126,6 +126,24 @@ TEST_F(FEPAttitudeResponseTest, AircraftModelReportsPitchAndRollRatesOnTheirOwnA
     EXPECT_NEAR(inertial.roll_rate, 7.0, 1.0e-6);
 }
 
+TEST_F(FEPAttitudeResponseTest, AircraftModelSideForceOpposesSideslip) {
+    for (const double direction : {1.0, -1.0}) {
+        AircraftModelState initial;
+        initial.altitude = 10000.0;
+        initial.airspeed = 250.0;
+        initial.angle_of_attack_deg = 5.0;
+        aircraft_->setState(initial);
+        const Eigen::Vector3d force(0.0, direction * 3000000.0, 0.0);
+        aircraft_->applyExternalForce(force, Eigen::Vector3d::Zero());
+        aircraft_->update(0.02);
+        aircraft_->applyExternalForce(-force, Eigen::Vector3d::Zero());
+        const AircraftState state = aircraft_->getAircraftState();
+        const InertialData inertial = aircraft_->getInertialData();
+        ASSERT_GT(std::abs(state.sideslip_angle), 0.1);
+        EXPECT_LT(state.sideslip_angle * inertial.y_acceleration, 0.0);
+    }
+}
+
 TEST_F(FEPAttitudeResponseTest, BankLimitAccountsForOutwardRollMomentum) {
     AircraftModelState initial;
     initial.altitude = 10000.0;
@@ -237,6 +255,108 @@ TEST_F(FEPAttitudeResponseTest, NegativeElevatorProducesNoseUpResponse) {
     }
 
     EXPECT_GT(aircraft_->getAircraftState().attitude.pitch, initial_pitch);
+}
+
+TEST_F(FEPAttitudeResponseTest, OverbankRecoveryUsesMeasuredAircraftResponse) {
+    constexpr double dt = 0.02;
+    for (const double initial_bank : {33.0, -33.0}) {
+        fep_ = std::make_unique<StandardFEP>(fep_config_);
+        ASSERT_EQ(fep_->initialize(), StatusCode::OK);
+        fep_->setDynamicMarginsEnabled(false);
+        fep_->setLimit(LimitType::MIN_SPEED, 60.0, 50.0);
+        fep_->setLimit(LimitType::MAX_SPEED, 400.0, 420.0);
+        fep_->setLimit(LimitType::MAX_AOA, 50.0, 60.0);
+        fep_->setLimit(LimitType::MIN_AOA, -50.0, -60.0);
+        fep_->setLimit(LimitType::MAX_BANK_ANGLE, 24.0, 30.0);
+        fep_->setLimit(LimitType::MAX_PITCH_UP, 80.0, 90.0);
+        fep_->setLimit(LimitType::MAX_PITCH_DOWN, -80.0, -90.0);
+        fep_->setLimit(LimitType::MAX_LOAD_FACTOR, 10.0, 20.0);
+        fep_->setLimit(LimitType::MIN_LOAD_FACTOR, -10.0, -20.0);
+
+        AircraftModelState initial;
+        initial.altitude = 10000.0;
+        initial.airspeed = 250.0;
+        initial.angle_of_attack_deg = 5.0;
+        initial.roll = initial_bank;
+        aircraft_->setState(initial);
+
+        ControlCommands pilot_commands;
+        pilot_commands.throttle = 0.5;
+        pilot_commands.valid = true;
+        double recovery_time = 0.0;
+        double maximum_bank = std::abs(initial_bank);
+        AircraftState response;
+        for (int cycle = 0; cycle < 250; ++cycle) {
+            const AircraftState state = currentState();
+            ASSERT_EQ(fep_->update(state), StatusCode::OK);
+            const ControlCommands output = fep_->protectCommands(pilot_commands);
+            ASSERT_LE(std::abs(output.aileron), 1.0);
+            ASSERT_LE(std::abs(output.elevator), 1.0);
+            aircraft_->setControls(output);
+            aircraft_->update(dt);
+            response = currentState();
+            const double bank = std::abs(response.attitude.roll);
+            maximum_bank = std::max(maximum_bank, bank);
+            if (bank <= 24.0 && std::abs(response.roll_rate) < 5.0 &&
+                std::abs(response.pitch_rate) < 2.0) {
+                recovery_time = (cycle + 1) * dt;
+                break;
+            }
+        }
+
+        EXPECT_GT(recovery_time, 0.0)
+            << "Initial bank " << initial_bank << ", final bank " << response.attitude.roll
+            << ", roll rate " << response.roll_rate << ", pitch rate " << response.pitch_rate;
+        EXPECT_LE(recovery_time, 5.0) << "Initial bank " << initial_bank;
+        EXPECT_LE(maximum_bank, std::abs(initial_bank) + 2.0);
+    }
+}
+
+TEST_F(FEPAttitudeResponseTest, RollActuatorFailureContinuesProtectionAfterDeadline) {
+    TimePoint now = TimePoint{} + std::chrono::seconds(100);
+    fep_ = std::make_unique<StandardFEP>(fep_config_, nullptr, [&now] { return now; });
+    ASSERT_EQ(fep_->initialize(), StatusCode::OK);
+    fep_->setDynamicMarginsEnabled(false);
+    fep_->setLimit(LimitType::MIN_SPEED, 60.0, 50.0);
+    fep_->setLimit(LimitType::MAX_SPEED, 400.0, 420.0);
+    fep_->setLimit(LimitType::MAX_AOA, 50.0, 60.0);
+    fep_->setLimit(LimitType::MIN_AOA, -50.0, -60.0);
+    fep_->setLimit(LimitType::MAX_BANK_ANGLE, 24.0, 30.0);
+    fep_->setLimit(LimitType::MAX_PITCH_UP, 80.0, 90.0);
+    fep_->setLimit(LimitType::MAX_PITCH_DOWN, -80.0, -90.0);
+    fep_->setLimit(LimitType::MAX_LOAD_FACTOR, 10.0, 20.0);
+    fep_->setLimit(LimitType::MIN_LOAD_FACTOR, -10.0, -20.0);
+
+    dynamics_config_.aileron_effectiveness = 0.0;
+    aircraft_ = std::make_unique<AircraftDynamicsModel>(dynamics_config_);
+    ASSERT_TRUE(aircraft_->initialize());
+
+    AircraftModelState initial;
+    initial.altitude = 10000.0;
+    initial.airspeed = 250.0;
+    initial.angle_of_attack_deg = 5.0;
+    initial.roll = 80.0;
+    aircraft_->setState(initial);
+    aircraft_->applyExternalMoment(Eigen::Vector3d(2000000.0, 0.0, 0.0));
+
+    ControlCommands pilot_commands;
+    pilot_commands.throttle = 0.5;
+    pilot_commands.valid = true;
+    for (int cycle = 0; cycle <= 250; ++cycle) {
+        AircraftState state = currentState();
+        state.timestamp = now;
+        ASSERT_EQ(fep_->update(state), StatusCode::OK);
+        const ControlCommands output = fep_->protectCommands(pilot_commands);
+        if (cycle == 250) {
+            EXPECT_GT(std::abs(state.attitude.roll), 24.0);
+            EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
+            EXPECT_TRUE(fep_->isRecoveryTrajectoryActive());
+            EXPECT_LT(state.attitude.roll * output.aileron, 0.0);
+        }
+        aircraft_->setControls(output);
+        aircraft_->update(0.02);
+        now += std::chrono::milliseconds(20);
+    }
 }
 
 TEST_F(FEPAttitudeResponseTest, StructuralLoadProtectionUsesAircraftDynamicsLoadFactor) {

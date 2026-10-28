@@ -10,6 +10,7 @@
 #include <chrono>
 #include <map>
 #include <functional>
+#include <limits>
 
 namespace ap {
 namespace validation {
@@ -36,24 +37,24 @@ enum class RecoveryScenarioType {
  */
 struct RecoveryValidationCriteria {
     // Timing requirements
-    double max_detection_time_ms;      // Max time to detect condition
-    double max_intervention_time_ms;   // Max time to start intervention
-    double max_recovery_time_sec;      // Max time to safe flight
+    double max_detection_time_ms = 200.0;
+    double max_intervention_time_ms = 200.0;
+    double max_recovery_time_sec = 5.0;
 
     // Performance requirements
-    double min_recovery_margin;        // Minimum margin from limits
-    double max_altitude_loss_ft;       // Maximum altitude loss allowed
-    double max_speed_excursion_kts;    // Maximum speed deviation
-    double max_g_excursion;            // Maximum g-load during recovery
+    double min_recovery_margin = 0.1;
+    double max_altitude_loss_ft = 1000.0;
+    double max_speed_excursion_kts = 20.0;
+    double max_g_excursion = 0.5;
 
     // Safety requirements
-    bool maintain_control_authority;   // Control must remain effective
-    bool prevent_secondary_exceedance; // No new limit violations
-    bool allow_pilot_override;         // Pilot can override if needed
+    bool maintain_control_authority = true;
+    bool prevent_secondary_exceedance = true;
+    bool allow_pilot_override = true;
 
     // Effectiveness metrics
-    double target_recovery_rate;       // Target recovery effectiveness %
-    double acceptable_overshoot;       // Acceptable limit overshoot
+    double target_recovery_rate = 95.0;
+    double acceptable_overshoot = 0.05;
 };
 
 /**
@@ -99,39 +100,39 @@ struct RecoveryState {
  * @brief Recovery validation result
  */
 struct RecoveryValidationResult {
-    RecoveryScenarioType scenario_type;
+    RecoveryScenarioType scenario_type = RecoveryScenarioType::COMBINED_LIMIT_RECOVERY;
     std::string scenario_name;
-    bool validation_passed;
+    bool validation_passed = false;
 
     // Timing analysis
-    double detection_time_ms;
-    double intervention_time_ms;
-    double total_recovery_time_sec;
-    bool timing_requirements_met;
+    double detection_time_ms = std::numeric_limits<double>::quiet_NaN();
+    double intervention_time_ms = std::numeric_limits<double>::quiet_NaN();
+    double total_recovery_time_sec = std::numeric_limits<double>::quiet_NaN();
+    bool timing_requirements_met = false;
 
     // Recovery effectiveness
-    double min_margin_achieved;
-    double max_excursion_magnitude;
+    double min_margin_achieved = 0.0;
+    double max_excursion_magnitude = 0.0;
     std::vector<RecoveryState> recovery_timeline;
 
     // Safety analysis
-    bool control_maintained;
-    bool secondary_exceedances;
+    bool control_maintained = false;
+    bool secondary_exceedances = false;
     std::vector<std::string> safety_violations;
 
     // Performance metrics
-    double altitude_loss_ft;
-    double speed_excursion_kts;
-    double max_g_load;
-    double max_bank_angle;
+    double altitude_loss_ft = 0.0;
+    double speed_excursion_kts = 0.0;
+    double max_g_load = 0.0;
+    double max_bank_angle = 0.0;
 
     // Pilot interaction
-    int override_attempts;
-    double max_override_force;
-    bool override_successful;
+    int override_attempts = 0;
+    double max_override_force = 0.0;
+    bool override_successful = false;
 
     // Data quality
-    double data_validity_percent;
+    double data_validity_percent = 0.0;
     std::vector<std::string> anomalies;
 };
 
@@ -176,6 +177,7 @@ public:
 
     /**
      * @brief Update validation with current state
+     * State timestamps must increase and use the same monotonic clock as the initial state.
      * @param current_state Current aircraft state
      * @param pilot_commands Current pilot commands
      * @param fep_commands FEP output commands

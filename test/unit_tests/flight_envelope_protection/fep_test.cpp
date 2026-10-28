@@ -142,7 +142,7 @@ TEST_F(FlightEnvelopeProtectionTest, Initialization) {
     }
 }
 
-TEST_F(FlightEnvelopeProtectionTest, RecoveryTrajectoryCommandsReachControlOutput) {
+TEST_F(FlightEnvelopeProtectionTest, InfeasibleRecoveryTrajectoryIsNotApplied) {
     auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
     ASSERT_NE(standard_fep, nullptr);
     standard_fep->setLimit(LimitType::MIN_SPEED, 130.0, 100.0);
@@ -158,11 +158,9 @@ TEST_F(FlightEnvelopeProtectionTest, RecoveryTrajectoryCommandsReachControlOutpu
 
     ASSERT_TRUE(standard_fep->isRecoveryTrajectoryActive());
     const RecoveryTrajectory trajectory = standard_fep->getOptimalRecoveryTrajectory();
-    ASSERT_TRUE(trajectory.feasible);
+    ASSERT_FALSE(trajectory.feasible);
     ASSERT_FALSE(trajectory.waypoints.empty());
-    EXPECT_GT(trajectory.waypoints.front().required_commands.throttle,
-              original_commands.throttle);
-    EXPECT_GT(protected_commands.throttle, original_commands.throttle);
+    EXPECT_DOUBLE_EQ(protected_commands.throttle, original_commands.throttle);
 }
 
 /**
@@ -203,7 +201,7 @@ TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedProtection) {
     // Other controls should remain unchanged
     EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
     EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
-    EXPECT_GT(protected_cmds.throttle, original_cmds.throttle);
+    EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
     
     // Check that the airspeed limit is correctly flagged
     auto limits = fep->getLimits();

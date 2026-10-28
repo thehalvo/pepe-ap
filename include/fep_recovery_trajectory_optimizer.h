@@ -36,10 +36,13 @@ struct RecoveryTrajectory {
     double max_g_load = 0.0;            // Maximum g-load during recovery
     double max_bank_angle = 0.0;        // Maximum bank angle during recovery
     double min_safety_margin = 1.0;     // Minimum safety margin achieved
+    double final_safety_margin = 0.0;   // Minimum margin across active limits at the final state
     double energy_efficiency = 0.0;     // Energy efficiency metric (0-1)
     double passenger_comfort_metric = 0.0; // Comfort metric based on accelerations
     double trajectory_cost = 0.0;       // Total trajectory cost (lower is better)
-    bool feasible = false;              // Trajectory is physically feasible
+    bool feasible = false;              // Predicted trajectory meets model constraints
+    bool recovery_predicted = false;   // The model reached the recovery target
+    AircraftState terminal_state;      // Predicted state after the final command
     std::string recovery_strategy;      // Description of recovery strategy
 };
 
@@ -148,11 +151,11 @@ public:
                                             const std::string& recovery_type);
 
     /**
-     * @brief Update recovery trajectory in real-time
+     * @brief Check whether the current state still follows the predicted trajectory
      * @param current_trajectory Current trajectory being executed
      * @param current_state Current aircraft state
-     * @param time_elapsed Time elapsed since recovery start
-     * @return Updated optimal trajectory
+     * @param time_elapsed Time elapsed since trajectory generation
+     * @return Trajectory with feasibility cleared when it is stale or diverges
      */
     RecoveryTrajectory updateTrajectory(const RecoveryTrajectory& current_trajectory,
                                        const AircraftState& current_state,

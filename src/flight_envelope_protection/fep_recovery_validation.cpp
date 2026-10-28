@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <numeric>
 #include <cmath>
+#include <unordered_set>
 
 namespace ap {
 namespace validation {
@@ -21,10 +22,15 @@ struct FEPRecoveryValidation::ValidationState {
     RecoveryState current_state;
 
     // Timing tracking
-    std::chrono::high_resolution_clock::time_point validation_start;
-    std::chrono::high_resolution_clock::time_point exceedance_detected;
-    std::chrono::high_resolution_clock::time_point intervention_started;
-    std::chrono::high_resolution_clock::time_point recovery_completed;
+    TimePoint validation_start{};
+    TimePoint exceedance_detected{};
+    TimePoint intervention_started{};
+    TimePoint recovery_completed{};
+    TimePoint last_sample_time{};
+    bool sample_seen = false;
+    bool invalid_sample = false;
+    bool secondary_exceedance = false;
+    std::unordered_set<LimitType> initial_exceedances;
 
     // State history
     std::vector<AircraftState> state_history;
@@ -97,7 +103,7 @@ bool FEPRecoveryValidation::startValidation(
     RecoveryScenarioType scenario,
     const AircraftState& initial_state) {
 
-    if (state_->validation_active) {
+    if (state_->validation_active || !state_->fep || initial_state.timestamp == TimePoint{}) {
         return false;
     }
 
@@ -107,6 +113,7 @@ bool FEPRecoveryValidation::startValidation(
     state_->initial_state = initial_state;
 
     // Initialize recovery state
+    state_->current_state = RecoveryState{};
     state_->current_state.phase = RecoveryPhase::PRE_EXCEEDANCE;
     state_->current_state.phase_start_time = 0.0;
     state_->current_state.recovery_progress_percent = 0.0;
@@ -120,7 +127,15 @@ bool FEPRecoveryValidation::startValidation(
     state_->recovery_timeline.clear();
 
     // Reset timing
-    state_->validation_start = std::chrono::high_resolution_clock::now();
+    state_->validation_start = initial_state.timestamp;
+    state_->exceedance_detected = TimePoint{};
+    state_->intervention_started = TimePoint{};
+    state_->recovery_completed = TimePoint{};
+    state_->last_sample_time = TimePoint{};
+    state_->sample_seen = false;
+    state_->invalid_sample = false;
+    state_->secondary_exceedance = false;
+    state_->initial_exceedances.clear();
 
     // Reset analysis data
     state_->worst_case_state = initial_state;
@@ -140,17 +155,40 @@ void FEPRecoveryValidation::updateValidation(
         return;
     }
 
+    const auto commands_valid = [](const ControlCommands& commands) {
+        return commands.valid && std::isfinite(commands.elevator) &&
+               std::isfinite(commands.aileron) && std::isfinite(commands.rudder) &&
+               std::isfinite(commands.throttle) && std::abs(commands.elevator) <= 1.0 &&
+               std::abs(commands.aileron) <= 1.0 && std::abs(commands.rudder) <= 1.0 &&
+               commands.throttle >= 0.0 && commands.throttle <= 1.0;
+    };
+    if (current_state.timestamp == TimePoint{} ||
+        current_state.timestamp < state_->validation_start ||
+        (state_->sample_seen && current_state.timestamp <= state_->last_sample_time) ||
+        !std::isfinite(current_state.airspeed) || !std::isfinite(current_state.altitude) ||
+        !std::isfinite(current_state.angle_of_attack) || !std::isfinite(current_state.attitude.pitch) ||
+        !std::isfinite(current_state.attitude.roll) || !std::isfinite(current_state.pitch_rate) ||
+        !std::isfinite(current_state.roll_rate) || !std::isfinite(current_state.vertical_speed) ||
+        !std::isfinite(current_state.nz) ||
+        !commands_valid(pilot_commands) || !commands_valid(fep_commands)) {
+        state_->invalid_sample = true;
+        return;
+    }
+    state_->sample_seen = true;
+    state_->last_sample_time = current_state.timestamp;
+
     // Store history
     state_->state_history.push_back(current_state);
     state_->pilot_history.push_back(pilot_commands);
     state_->fep_history.push_back(fep_commands);
 
     // Update timing
-    auto now = std::chrono::high_resolution_clock::now();
+    auto now = current_state.timestamp;
     double elapsed = std::chrono::duration<double>(
         now - state_->validation_start).count();
 
-    // Detect phase transitions
+    updateRecoveryMetrics(current_state);
+
     RecoveryPhase previous_phase = state_->current_state.phase;
     detectPhaseTransition(current_state);
 
@@ -160,18 +198,27 @@ void FEPRecoveryValidation::updateValidation(
         state_->current_state.phase_start_time = elapsed;
 
         // Record specific transition times
-        if (state_->current_state.phase == RecoveryPhase::LIMIT_EXCEEDED) {
+        if (state_->current_state.phase == RecoveryPhase::INTERVENTION_ACTIVE) {
             state_->exceedance_detected = now;
             state_->current_state.exceedance_state = current_state;
-        } else if (state_->current_state.phase == RecoveryPhase::INTERVENTION_ACTIVE) {
             state_->intervention_started = now;
+            for (const auto& limit : state_->fep->getLimits()) {
+                if (limit.exceeding || limit.approaching) {
+                    state_->initial_exceedances.insert(limit.type);
+                }
+            }
         } else if (state_->current_state.phase == RecoveryPhase::RECOVERED) {
             state_->recovery_completed = now;
         }
     }
 
-    // Update recovery metrics
-    updateRecoveryMetrics(current_state);
+    if (state_->intervention_started != TimePoint{}) {
+        for (const auto& limit : state_->fep->getLimits()) {
+            if (limit.exceeding && state_->initial_exceedances.count(limit.type) == 0) {
+                state_->secondary_exceedance = true;
+            }
+        }
+    }
 
     // Analyze control effectiveness
     analyzeControlEffectiveness(pilot_commands, fep_commands);
@@ -192,7 +239,7 @@ void FEPRecoveryValidation::updateValidation(
 }
 
 RecoveryValidationResult FEPRecoveryValidation::completeValidation() {
-    RecoveryValidationResult result;
+    RecoveryValidationResult result{};
 
     if (!state_->validation_active) {
         return result;
@@ -214,30 +261,30 @@ RecoveryValidationResult FEPRecoveryValidation::completeValidation() {
 
     if (state_->recovery_completed.time_since_epoch().count() > 0) {
         result.total_recovery_time_sec = std::chrono::duration<double>(
-            state_->recovery_completed - state_->exceedance_detected).count();
+            state_->recovery_completed - state_->intervention_started).count();
     }
 
     // Check timing requirements
     result.timing_requirements_met =
+        !state_->invalid_sample && state_->sample_seen &&
+        state_->exceedance_detected != TimePoint{} &&
+        state_->intervention_started != TimePoint{} &&
+        state_->recovery_completed != TimePoint{} &&
         (result.detection_time_ms <= state_->current_criteria.max_detection_time_ms) &&
         (result.intervention_time_ms <= state_->current_criteria.max_intervention_time_ms) &&
         (result.total_recovery_time_sec <= state_->current_criteria.max_recovery_time_sec);
 
     // Recovery effectiveness
-    result.min_margin_achieved = 1.0; // Will be updated below
+    result.min_margin_achieved = state_->current_state.margin_to_limit;
     result.max_excursion_magnitude = state_->max_excursion;
     result.recovery_timeline = state_->recovery_timeline;
 
-    // Calculate minimum margin
-    for (const auto& recovery_state : state_->recovery_timeline) {
-        if (recovery_state.margin_to_limit < result.min_margin_achieved) {
-            result.min_margin_achieved = recovery_state.margin_to_limit;
-        }
-    }
-
     // Safety analysis
     result.control_maintained = true;
-    result.secondary_exceedances = false;
+    result.secondary_exceedances = state_->secondary_exceedance;
+    if (result.secondary_exceedances) {
+        result.safety_violations.push_back("Additional envelope limit exceeded during recovery");
+    }
 
     // Check for control loss
     for (const auto& recovery_state : state_->recovery_timeline) {
@@ -291,7 +338,13 @@ RecoveryValidationResult FEPRecoveryValidation::completeValidation() {
     result.override_successful = state_->current_state.pilot_override_active;
 
     // Data quality
-    result.data_validity_percent = 100.0; // Simplified
+    result.data_validity_percent = state_->sample_seen && !state_->invalid_sample ? 100.0 : 0.0;
+    if (state_->invalid_sample) {
+        result.anomalies.push_back("Invalid state, command, or sample timestamp");
+    }
+    if (state_->recovery_completed == TimePoint{}) {
+        result.anomalies.push_back("Recovery was not observed");
+    }
 
     // Overall validation pass/fail
     result.validation_passed =
@@ -337,10 +390,16 @@ RecoveryValidationResult FEPRecoveryValidation::validateRecoverySequence(
     RecoveryScenarioType scenario = detectScenarioType(states);
 
     // Start validation
-    startValidation(scenario, states[0]);
+    if (!startValidation(scenario, states[0])) {
+        return RecoveryValidationResult{};
+    }
 
     // Process sequence
     for (size_t i = 0; i < states.size(); ++i) {
+        if (state_->fep->update(states[i]) != StatusCode::OK) {
+            state_->invalid_sample = true;
+            continue;
+        }
         updateValidation(states[i], pilot_inputs[i], fep_outputs[i]);
     }
 
@@ -458,87 +517,54 @@ void FEPRecoveryValidation::registerMonitoringCallback(
 }
 
 void FEPRecoveryValidation::detectPhaseTransition(const AircraftState& current_state) {
-    // Get current limits from FEP
-    auto limits = state_->fep->getLimits();
+    if (state_->current_state.phase == RecoveryPhase::RECOVERED) {
+        return;
+    }
 
-    switch (state_->current_state.phase) {
-        case RecoveryPhase::PRE_EXCEEDANCE:
-            // Check if approaching any limit
+    const auto limits = state_->fep->getLimits();
+    const bool active = state_->fep->isEnabled() && state_->fep->isProtectionActive();
+    if (state_->current_state.phase == RecoveryPhase::PRE_EXCEEDANCE) {
+        if (active) {
+            state_->current_state.phase = RecoveryPhase::INTERVENTION_ACTIVE;
             for (const auto& limit : limits) {
-                if (limit.approaching) {
-                    state_->current_state.phase = RecoveryPhase::APPROACHING_LIMIT;
-                    break;
-                }
-            }
-            break;
-
-        case RecoveryPhase::APPROACHING_LIMIT:
-            // Check if any limit exceeded
-            for (const auto& limit : limits) {
-                if (limit.exceeding) {
-                    state_->current_state.phase = RecoveryPhase::LIMIT_EXCEEDED;
+                if (limit.exceeding || limit.approaching) {
                     state_->current_state.exceeded_limit = limit;
                     state_->current_state.exceedance_magnitude =
-                        std::abs(limit.current_value - limit.hard_limit) / limit.hard_limit;
+                        std::abs(limit.current_value - limit.hard_limit) /
+                        std::max(0.01, std::abs(limit.hard_limit));
                     break;
                 }
             }
-            break;
+        }
+        return;
+    }
 
-        case RecoveryPhase::LIMIT_EXCEEDED:
-            // Check if intervention started
-            if (state_->fep->isProtectionActive()) {
-                state_->current_state.phase = RecoveryPhase::INTERVENTION_ACTIVE;
-            }
-            break;
-
-        case RecoveryPhase::INTERVENTION_ACTIVE:
-            // Check if recovery initiated
-            if (state_->current_state.recovery_progress_percent > 10.0) {
-                state_->current_state.phase = RecoveryPhase::RECOVERY_INITIATED;
-            }
-            break;
-
-        case RecoveryPhase::RECOVERY_INITIATED:
-            // Active recovery phase
-            state_->current_state.phase = RecoveryPhase::RECOVERING;
-            break;
-
-        case RecoveryPhase::RECOVERING:
-            // Check if stabilizing
-            if (state_->current_state.recovery_progress_percent > 80.0) {
-                state_->current_state.phase = RecoveryPhase::STABILIZING;
-            }
-            break;
-
-        case RecoveryPhase::STABILIZING:
-            // Check if fully recovered
-            if (checkRecoveryComplete(current_state)) {
-                state_->current_state.phase = RecoveryPhase::RECOVERED;
-            }
-            break;
-
-        default:
-            break;
+    if (!active && checkRecoveryComplete(current_state)) {
+        state_->current_state.phase = RecoveryPhase::RECOVERED;
+    } else {
+        state_->current_state.phase = RecoveryPhase::RECOVERING;
     }
 }
 
 void FEPRecoveryValidation::updateRecoveryMetrics(const AircraftState& current_state) {
-    if (state_->current_state.phase < RecoveryPhase::LIMIT_EXCEEDED) {
-        return;
+    if (state_->current_state.phase >= RecoveryPhase::INTERVENTION_ACTIVE) {
+        state_->current_state.recovery_progress_percent =
+            calculateRecoveryProgress(current_state, state_->initial_state);
     }
-
-    // Calculate recovery progress based on scenario type
-    state_->current_state.recovery_progress_percent =
-        calculateRecoveryProgress(current_state, state_->initial_state);
 
     // Update margin to limit
     auto limits = state_->fep->getLimits();
     double min_margin = 1.0;
 
     for (const auto& limit : limits) {
-        double margin = (limit.hard_limit - limit.current_value) / limit.hard_limit;
-        min_margin = std::min(min_margin, std::abs(margin));
+        const bool minimum = limit.type == LimitType::MIN_SPEED ||
+                             limit.type == LimitType::MIN_AOA ||
+                             limit.type == LimitType::MAX_PITCH_DOWN ||
+                             limit.type == LimitType::MIN_LOAD_FACTOR;
+        const double difference = minimum ? limit.current_value - limit.hard_limit
+                                          : limit.hard_limit - limit.current_value;
+        const double margin = difference / std::max(0.01, std::abs(limit.hard_limit));
+        min_margin = std::min(min_margin, margin);
     }
 
     state_->current_state.margin_to_limit = min_margin;
@@ -546,7 +572,8 @@ void FEPRecoveryValidation::updateRecoveryMetrics(const AircraftState& current_s
     // Calculate recovery rate
     if (!state_->state_history.empty() && state_->state_history.size() >= 2) {
         size_t n = state_->state_history.size();
-        double dt = 0.02; // Assuming 50Hz
+        double dt = std::chrono::duration<double>(
+            current_state.timestamp - state_->state_history[n-2].timestamp).count();
 
         // Simple recovery rate based on key parameter change
         switch (state_->current_scenario) {
@@ -572,8 +599,13 @@ bool FEPRecoveryValidation::checkRecoveryComplete(const AircraftState& current_s
     // Check all limits are within safe margins
     auto limits = state_->fep->getLimits();
 
+    if (limits.empty()) {
+        return false;
+    }
+
     for (const auto& limit : limits) {
-        if (limit.approaching || limit.exceeding) {
+        if (!std::isfinite(limit.current_value) || !std::isfinite(limit.soft_limit) ||
+            !std::isfinite(limit.hard_limit) || limit.approaching || limit.exceeding) {
             return false;
         }
     }

@@ -215,7 +215,8 @@ bool applyRecoveryTrajectoryCommands(
 
 } // namespace
 
-StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system)
+StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system,
+                         RecoveryClock recovery_clock)
     : enabled_(true), aircraft_config_(config), warning_system_(warning_system),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
@@ -236,7 +237,11 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       overspeed_warning_active_(false),
       vmo_protection_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0),
-      recovery_trajectory_active_(false), recovery_timeout_occurred_(false),
+      recovery_trajectory_active_(false),
+      recovery_clock_(recovery_clock ? std::move(recovery_clock) : [] {
+          return std::chrono::steady_clock::now();
+      }),
+      recovery_timeout_occurred_(false),
       dynamic_margins_enabled_(true) {
     
     // Initialize limits using the aircraft configuration
@@ -388,6 +393,11 @@ StatusCode StandardFEP::initialize() {
     last_aoa_control_error_deg_ = std::numeric_limits<double>::quiet_NaN();
     overspeed_warning_active_ = false;
     vmo_protection_active_ = false;
+    recovery_monitor_active_ = false;
+    recovery_trajectory_active_ = false;
+    recovery_timeout_occurred_ = false;
+    recovery_timeout_count_ = 0;
+    current_recovery_trajectory_ = RecoveryTrajectory{};
     
     // Initialize envelope calculator
     StatusCode calc_status = envelope_calculator_->initialize();
@@ -425,7 +435,7 @@ StatusCode StandardFEP::initialize() {
         recovery_trajectory_optimizer_->registerTrajectoryCallback(
             [this](const RecoveryTrajectory& trajectory) {
                 current_recovery_trajectory_ = trajectory;
-                recovery_trajectory_start_time_ = std::chrono::steady_clock::now();
+                recovery_trajectory_start_time_ = recovery_clock_();
 
                 AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                            "Recovery trajectory computed: " + trajectory.recovery_strategy +
@@ -785,6 +795,13 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         }
     }
 
+    const auto recovery_warning_action = updateRecoveryMonitoring(true);
+    if (recovery_warning_action != RecoveryWarningAction::NONE) {
+        lock.unlock();
+        dispatchRecoveryWarning();
+        lock.lock();
+    }
+
     // Update intervention strategies
     if (intervention_logic_) {
         StatusCode strategy_status = intervention_logic_->updateStrategies(current_state_, limits_);
@@ -835,13 +852,20 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Apply final FEP limits and overrides to autopilot control commands");
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     
     // Record start time for DO-178C Section 4.2 certification timing (200ms requirement)
     auto start_time = std::chrono::steady_clock::now();
     
     if (!enabled_) {
         return commands; // FEP is disabled, return original commands
+    }
+
+    const auto recovery_warning_action = updateRecoveryMonitoring(false);
+    if (recovery_warning_action != RecoveryWarningAction::NONE) {
+        lock.unlock();
+        dispatchRecoveryWarning();
+        lock.lock();
     }
     
     // Use enhanced intervention logic if available
@@ -894,7 +918,6 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
             if (!recovery_trajectory_active_) {
                 // Start new recovery trajectory
                 recovery_trajectory_active_ = true;
-                recovery_start_time_ = std::chrono::steady_clock::now();
 
                 // Build recovery scenario
                 RecoveryScenario scenario;
@@ -914,8 +937,10 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
                 scenario.violated_limits = violated_limits;
                 scenario.approaching_limits = approaching_limits;
 
-                // Use default constraints per PR-FEP-06: recover within 5 seconds
-                scenario.constraints.max_recovery_time_sec = 5.0;
+                const double recovery_elapsed = std::chrono::duration<double>(
+                    recovery_clock_() - recovery_start_time_).count();
+                scenario.constraints.max_recovery_time_sec =
+                    std::max(0.0, MAX_RECOVERY_TIME_SEC - recovery_elapsed);
                 scenario.constraints.max_altitude_loss_ft = 1000.0;
                 scenario.constraints.max_g_load = 2.5;
                 scenario.constraints.max_bank_angle_deg = 45.0;
@@ -941,68 +966,30 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
                     recovery_trajectory_optimizer_->computeOptimalTrajectory(scenario);
 
                 AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                           "Optimal recovery trajectory computed: " +
-                           current_recovery_trajectory_.recovery_strategy);
+                           "Recovery trajectory evaluated: " +
+                           current_recovery_trajectory_.recovery_strategy +
+                           ", feasible=" +
+                           (current_recovery_trajectory_.feasible ? "true" : "false"));
             } else {
                 // Update existing trajectory based on current progress
-                auto now = std::chrono::steady_clock::now();
+                auto now = recovery_clock_();
                 double elapsed = std::chrono::duration<double>(
-                    now - recovery_start_time_).count();
+                    now - recovery_trajectory_start_time_).count();
 
-                // PR-FEP-06: Runtime timeout enforcement for 5 second recovery constraint
-                // Per PR-FEP-06, recovery must complete within 5 seconds. If exceeded,
-                // force recovery termination to prevent indefinite recovery state.
-                if (elapsed > MAX_RECOVERY_TIME_SEC) {
-                    recovery_timeout_occurred_ = true;
-                    recovery_timeout_count_++;
-                    recovery_trajectory_active_ = false;
-
-                    std::ostringstream timeout_msg;
-                    timeout_msg << "RECOVERY TIMEOUT: Recovery exceeded " << MAX_RECOVERY_TIME_SEC
-                                << " seconds (elapsed: " << std::fixed << std::setprecision(2)
-                                << elapsed << "s). Forcing termination per PR-FEP-06. "
-                                << "Aircraft state: airspeed=" << current_state_.airspeed
-                                << "kts, AoA=" << current_state_.angle_of_attack
-                                << "deg, pitch=" << current_state_.attitude.pitch
-                                << "deg, bank=" << current_state_.attitude.roll << "deg";
-                    AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, timeout_msg.str());
-
-                    // Activate emergency warning for recovery timeout
-                    if (external_warning_) {
-                        external_warning_->activateWarning("FEP_RECOVERY_TIMEOUT");
-                    }
-
-                    // Trigger master caution for crew awareness
-                    if (warning_system_) {
-                        warning_system_->activateWarning("FEP_RECOVERY_TIMEOUT");
-                    }
-                } else {
-                    // Normal trajectory update within timeout
+                if (!recovery_timeout_occurred_) {
                     current_recovery_trajectory_ =
                         recovery_trajectory_optimizer_->updateTrajectory(
                             current_recovery_trajectory_, current_state_, elapsed);
                 }
             }
 
-            if (recovery_trajectory_active_) {
+            if (recovery_trajectory_active_ && !recovery_timeout_occurred_) {
                 const double elapsed = std::chrono::duration<double>(
-                    std::chrono::steady_clock::now() -
+                    recovery_clock_() -
                     recovery_trajectory_start_time_).count();
-                applyRecoveryTrajectoryCommands(
-                    protected_commands, current_recovery_trajectory_, elapsed);
-            }
-        } else {
-            // No limits violated, deactivate recovery mode
-            if (recovery_trajectory_active_) {
-                // Clear timeout flag on successful recovery completion
-                recovery_timeout_occurred_ = false;
-                AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                           "Recovery trajectory complete - returning to normal flight");
-                recovery_trajectory_active_ = false;
-
-                // Deactivate recovery timeout warning if it was active
-                if (external_warning_) {
-                    external_warning_->deactivateWarning("FEP_RECOVERY_TIMEOUT");
+                if (elapsed <= current_recovery_trajectory_.total_time_sec) {
+                    applyRecoveryTrajectoryCommands(
+                        protected_commands, current_recovery_trajectory_, elapsed);
                 }
             }
         }
@@ -1089,6 +1076,91 @@ bool StandardFEP::isProtectionActiveUnlocked() const {
     // Check if any limit requires active protection
     return std::any_of(limits_.begin(), limits_.end(),
                       [](const auto& limit) { return limit.approaching || limit.exceeding; });
+}
+
+StandardFEP::RecoveryWarningAction StandardFEP::updateRecoveryMonitoring(bool new_state_observed) {
+    const bool limits_active = isProtectionActiveUnlocked();
+    const bool sensors_available = !degraded_mode_controller_ ||
+        degraded_mode_controller_->getFusedSensorValues().protection_feasible;
+    const bool state_valid = sensors_available && current_state_.timestamp != TimePoint{} &&
+        std::isfinite(current_state_.pitch_rate) && std::isfinite(current_state_.roll_rate) &&
+        std::all_of(limits_.begin(), limits_.end(),
+        [](const EnvelopeLimit& limit) {
+            return std::isfinite(limit.current_value) &&
+                   std::isfinite(limit.soft_limit) && std::isfinite(limit.hard_limit);
+        });
+    const auto now = recovery_clock_();
+
+    if (!recovery_monitor_active_) {
+        if (enabled_ && limits_active) {
+            recovery_monitor_active_ = true;
+            recovery_timeout_occurred_ = false;
+            recovery_start_time_ = now;
+            recovery_sample_time_ = current_state_.timestamp;
+        }
+        return RecoveryWarningAction::NONE;
+    }
+
+    const double elapsed = std::chrono::duration<double>(now - recovery_start_time_).count();
+    const bool fresh_sample = new_state_observed && current_state_.timestamp > recovery_sample_time_;
+    if (fresh_sample && state_valid) {
+        recovery_sample_time_ = current_state_.timestamp;
+    }
+    const bool rates_stable = std::abs(current_state_.pitch_rate) < 2.0 &&
+                              std::abs(current_state_.roll_rate) < 5.0;
+    const bool recovered = fresh_sample && state_valid && !limits_active && rates_stable;
+    RecoveryWarningAction action = RecoveryWarningAction::NONE;
+    if (!recovery_timeout_occurred_ &&
+        (elapsed > MAX_RECOVERY_TIME_SEC ||
+         (!recovered && elapsed >= MAX_RECOVERY_TIME_SEC))) {
+        recovery_timeout_occurred_ = true;
+        ++recovery_timeout_count_;
+
+        std::ostringstream message;
+        message << "FEP recovery deadline missed after " << std::fixed
+                << std::setprecision(2) << elapsed << " seconds. Airspeed="
+                << current_state_.airspeed << " knots, AoA=" << current_state_.angle_of_attack
+                << " degrees, pitch=" << current_state_.attitude.pitch
+                << " degrees, bank=" << current_state_.attitude.roll << " degrees";
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, message.str());
+        action = RecoveryWarningAction::ACTIVATE;
+    }
+
+    if (recovered) {
+        recovery_monitor_active_ = false;
+        recovery_trajectory_active_ = false;
+        current_recovery_trajectory_ = RecoveryTrajectory{};
+        if (recovery_timeout_occurred_) {
+            action = action == RecoveryWarningAction::ACTIVATE
+                ? RecoveryWarningAction::NONE : RecoveryWarningAction::CLEAR;
+        }
+    }
+    return action;
+}
+
+void StandardFEP::dispatchRecoveryWarning() {
+    std::lock_guard<std::mutex> dispatch_lock(recovery_warning_dispatch_mutex_);
+    bool activate = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activate = recovery_monitor_active_ && recovery_timeout_occurred_;
+    }
+    if (external_warning_) {
+        const StatusCode status = activate
+            ? external_warning_->activateWarning("FEP_RECOVERY_TIMEOUT")
+            : external_warning_->deactivateWarning("FEP_RECOVERY_TIMEOUT");
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to update recovery deadline warning");
+        }
+    }
+    if (warning_system_) {
+        const StatusCode status = activate
+            ? warning_system_->activateWarning("FEP_RECOVERY_TIMEOUT")
+            : warning_system_->deactivateWarning("FEP_RECOVERY_TIMEOUT");
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to update recovery deadline display warning");
+        }
+    }
 }
 
 std::vector<EnvelopeLimit> StandardFEP::getLimits() const {
@@ -1806,6 +1878,21 @@ StatusCode StandardFEP::initializeFEPWarnings() {
     
     status = warning_system_->registerWarning(approaching_config);
     if (status != StatusCode::OK) return status;
+
+    WarningConfig recovery_config{};
+    recovery_config.id = "FEP_RECOVERY_TIMEOUT";
+    recovery_config.message = "FEP RECOVERY DEADLINE MISSED";
+    recovery_config.priority = WarningPriority::HIGH;
+    recovery_config.type = WarningType::COMBINED;
+    recovery_config.repeatable = true;
+    recovery_config.auto_reset = false;
+    recovery_config.display_delay = std::chrono::milliseconds(500);
+    recovery_config.aural_delay = std::chrono::milliseconds(200);
+    recovery_config.visual_color = "red";
+    recovery_config.source = Subsystem::ENVELOPE_PROTECTION;
+    recovery_config.dal_b_required = true;
+    status = warning_system_->registerWarning(recovery_config);
+    if (status != StatusCode::OK) return status;
     
     return StatusCode::OK;
 }
@@ -2379,10 +2466,10 @@ size_t StandardFEP::getRecoveryTimeoutCount() const {
 
 double StandardFEP::getRecoveryElapsedTime() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!recovery_trajectory_active_) {
+    if (!recovery_monitor_active_) {
         return 0.0;
     }
-    auto now = std::chrono::steady_clock::now();
+    auto now = recovery_clock_();
     return std::chrono::duration<double>(now - recovery_start_time_).count();
 }
 
