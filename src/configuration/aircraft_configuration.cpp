@@ -344,6 +344,21 @@ bool validateConfiguration(const AircraftConfiguration& config, std::string& err
         return false;
     }
 
+    const auto& response = config.aoa_response;
+    if (!std::isfinite(response.pitch_inertia_kg_m2) || response.pitch_inertia_kg_m2 < 0.0 ||
+        !std::isfinite(response.trim_aoa_deg) ||
+        !std::isfinite(response.pitch_moment_aoa_per_rad) || response.pitch_moment_aoa_per_rad > 0.0 ||
+        !std::isfinite(response.pitch_moment_elevator) || response.pitch_moment_elevator >= 0.0 ||
+        !std::isfinite(response.pitch_damping_per_sec) || response.pitch_damping_per_sec < 0.0 ||
+        !std::isfinite(response.lift_curve_slope_per_rad) || response.lift_curve_slope_per_rad < 0.0 ||
+        !std::isfinite(response.prediction_horizon_sec) || response.prediction_horizon_sec < 0.1 ||
+        response.prediction_horizon_sec > 2.0 ||
+        !std::isfinite(response.response_delay_sec) || response.response_delay_sec < 0.0 ||
+        response.response_delay_sec >= response.prediction_horizon_sec) {
+        error = "angle of attack response parameters are invalid";
+        return false;
+    }
+
     if (!validateApproachEnvelopeMargins(
             config.approach_envelope_margins,
             config.envelope_limits,
@@ -734,6 +749,30 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
                       "mean_aerodynamic_chord_m")) {
         last_error_ = parse_error;
         return false;
+    }
+
+    const Json::Value* response_values = findMember(root, {"aoa_response"});
+    if (response_values != nullptr) {
+        if (!response_values->isObject()) {
+            last_error_ = "aoa_response must be an object";
+            return false;
+        }
+        auto& response = loaded.aoa_response;
+        const auto readResponse = [&](const char* name, double& destination) {
+            return readNumber(*response_values, {name}, destination,
+                              std::string("aoa_response.") + name, parse_error, true);
+        };
+        if (!readResponse("pitch_inertia_kg_m2", response.pitch_inertia_kg_m2) ||
+            !readResponse("trim_aoa_deg", response.trim_aoa_deg) ||
+            !readResponse("pitch_moment_aoa_per_rad", response.pitch_moment_aoa_per_rad) ||
+            !readResponse("pitch_moment_elevator", response.pitch_moment_elevator) ||
+            !readResponse("pitch_damping_per_sec", response.pitch_damping_per_sec) ||
+            !readResponse("lift_curve_slope_per_rad", response.lift_curve_slope_per_rad) ||
+            !readResponse("prediction_horizon_sec", response.prediction_horizon_sec) ||
+            !readResponse("response_delay_sec", response.response_delay_sec)) {
+            last_error_ = parse_error;
+            return false;
+        }
     }
 
     const Json::Value* control_values = findMember(

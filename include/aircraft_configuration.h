@@ -102,6 +102,18 @@ struct ApproachEnvelopeMargins {
     std::string configuration_revision;
 };
 
+struct AoAResponseParameters {
+    // These defaults describe the repository simulation and require aircraft calibration.
+    double pitch_inertia_kg_m2 = 0.0;
+    double trim_aoa_deg = 5.0;
+    double pitch_moment_aoa_per_rad = -1.1459155902616465;
+    double pitch_moment_elevator = -0.05;
+    double pitch_damping_per_sec = 4.0;
+    double lift_curve_slope_per_rad = 5.7;
+    double prediction_horizon_sec = 1.0;
+    double response_delay_sec = 0.06;
+};
+
 /**
  * @brief Control law parameters structure
  * 
@@ -183,6 +195,7 @@ struct AircraftConfiguration {
     
     // System parameters
     EnvelopeLimits envelope_limits;           // Flight envelope limits
+    AoAResponseParameters aoa_response;
     ApproachEnvelopeMargins approach_envelope_margins;
     ControlLawParameters control_law_params;  // Control law parameters
     GainCalibrationMetadata gain_calibration; // Gain calibration provenance

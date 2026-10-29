@@ -226,6 +226,14 @@ add_test(NAME fep_pitch_coordinator_test COMMAND fep_pitch_coordinator_test)
 add_test(NAME fep_bank_angle_coordination_test COMMAND fep_bank_angle_coordination_test)
 add_test(NAME fep_bank_angle_accuracy_validator_test COMMAND fep_bank_angle_accuracy_validator_test)
 add_test(NAME fep_attitude_response_test COMMAND fep_attitude_response_test)
+add_executable(fep_aoa_response_test fep_aoa_response_test.cpp)
+target_link_libraries(fep_aoa_response_test PRIVATE
+    gtest
+    gtest_main
+    flight_envelope_protection
+    autopilot_system
+)
+add_test(NAME fep_aoa_response_test COMMAND fep_aoa_response_test)
 add_test(NAME fep_conflict_resolution_specification_test COMMAND fep_conflict_resolution_specification_test)
 add_test(NAME fep_warning_coordinator_test COMMAND fep_warning_coordinator_test)
 add_test(NAME fep_configuration_change_interface_test COMMAND fep_configuration_change_interface_test)

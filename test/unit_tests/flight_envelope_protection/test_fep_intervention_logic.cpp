@@ -164,7 +164,7 @@ TEST_F(FEPInterventionLogicTest, PredictiveIntervention) {
 
     // Set up predictive scenario - approaching stall
     state.angle_of_attack = 14.0;
-    state.pitch_rate = 5.0; // Pitching up
+    state.aoa_rate_deg_per_sec = 5.0;
     limits.push_back(createLimit(LimitType::MAX_AOA, 15.0, 18.0,
                                 14.0, false, false));
 
@@ -178,6 +178,25 @@ TEST_F(FEPInterventionLogicTest, PredictiveIntervention) {
 
     // Predictive logic should modify command even though limit not yet reached
     EXPECT_GT(result.modified.elevator, commands.elevator);
+}
+
+TEST_F(FEPInterventionLogicTest, PredictiveAoAUsesAngleRateInsteadOfPitchRate) {
+    auto state = createNominalState();
+    state.angle_of_attack = 14.0;
+    state.pitch_rate = 10.0;
+    state.aoa_rate_deg_per_sec = -2.0;
+    std::vector<EnvelopeLimit> limits;
+    limits.push_back(createLimit(LimitType::MAX_AOA, 15.0, 18.0,
+                                14.0, false, false));
+    ControlCommands commands;
+    commands.elevator = -0.3;
+    const auto recovering = intervention_logic_->applyIntervention(commands, state, limits);
+    EXPECT_DOUBLE_EQ(recovering.modified.elevator, commands.elevator);
+
+    state.pitch_rate = -10.0;
+    state.aoa_rate_deg_per_sec = 5.0;
+    const auto rising = intervention_logic_->applyIntervention(commands, state, limits);
+    EXPECT_GT(rising.modified.elevator, commands.elevator);
 }
 
 // Test 6: Timing requirement compliance (DO-178C)

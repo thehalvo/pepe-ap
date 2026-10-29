@@ -2,6 +2,7 @@
 #include "logger.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace ap {
 
@@ -678,9 +679,12 @@ double FEPInterventionLogic::predictFutureValue(const AircraftState& state,
 
         case LimitType::MAX_AOA:
         case LimitType::MIN_AOA: {
-            // Predict based on pitch rate
-            double aoa_rate = state.pitch_rate * 0.7; // Simplified relationship
-            return state.angle_of_attack + (aoa_rate * horizon_sec);
+            if (!state.sensor_status.any_aoa_valid || state.sensor_status.all_aoa_invalid ||
+                !std::isfinite(state.angle_of_attack) ||
+                !std::isfinite(state.aoa_rate_deg_per_sec)) {
+                return std::numeric_limits<double>::quiet_NaN();
+            }
+            return state.angle_of_attack + state.aoa_rate_deg_per_sec * horizon_sec;
         }
 
         case LimitType::MAX_BANK_ANGLE: {

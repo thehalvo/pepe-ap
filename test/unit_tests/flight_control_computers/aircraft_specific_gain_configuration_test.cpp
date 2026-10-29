@@ -343,5 +343,73 @@ TEST_F(AircraftSpecificGainConfigurationTest, RejectsInvalidProfileWithoutChangi
     EXPECT_FALSE(remove_error);
 }
 
+TEST_F(AircraftSpecificGainConfigurationTest, LoadsAngleOfAttackResponseParameters) {
+    const std::filesystem::path path = makeConfigurationPath();
+    const std::string content = R"json({
+        "aircraft_type": "CUSTOM",
+        "name": "Response Profile",
+        "aircraft_id": "RESPONSE_TEST",
+        "control_law_params": {
+            "pitch_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "roll_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "yaw_damper": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1}
+        },
+        "aoa_response": {
+            "pitch_inertia_kg_m2": 8500000.0,
+            "trim_aoa_deg": 4.0,
+            "pitch_moment_aoa_per_rad": -1.2,
+            "pitch_moment_elevator": -0.08,
+            "pitch_damping_per_sec": 3.0,
+            "lift_curve_slope_per_rad": 5.2,
+            "prediction_horizon_sec": 0.8,
+            "response_delay_sec": 0.04
+        }
+    })json";
+    ASSERT_TRUE(writeConfiguration(path, content));
+    AircraftConfigurationManager& manager = AircraftConfigurationManager::getInstance();
+    ASSERT_TRUE(manager.loadConfigurationFromFile(path.string())) << manager.getLastError();
+    const auto& response = manager.getConfiguration().aoa_response;
+    EXPECT_DOUBLE_EQ(response.pitch_inertia_kg_m2, 8500000.0);
+    EXPECT_DOUBLE_EQ(response.pitch_moment_elevator, -0.08);
+    EXPECT_DOUBLE_EQ(response.prediction_horizon_sec, 0.8);
+    EXPECT_DOUBLE_EQ(response.response_delay_sec, 0.04);
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    EXPECT_FALSE(error);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, RejectsInvalidAngleOfAttackResponseParameters) {
+    const std::filesystem::path path = makeConfigurationPath();
+    const std::string content = R"json({
+        "aircraft_type": "CUSTOM",
+        "name": "Invalid Response Profile",
+        "aircraft_id": "RESPONSE_INVALID",
+        "control_law_params": {
+            "pitch_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "roll_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "yaw_damper": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1}
+        },
+        "aoa_response": {
+            "pitch_inertia_kg_m2": 8500000.0,
+            "trim_aoa_deg": 4.0,
+            "pitch_moment_aoa_per_rad": -1.2,
+            "pitch_moment_elevator": 0.08,
+            "pitch_damping_per_sec": 3.0,
+            "lift_curve_slope_per_rad": 5.2,
+            "prediction_horizon_sec": 0.8,
+            "response_delay_sec": 0.04
+        }
+    })json";
+    ASSERT_TRUE(writeConfiguration(path, content));
+    AircraftConfigurationManager& manager = AircraftConfigurationManager::getInstance();
+    const auto previous = manager.getConfiguration();
+    EXPECT_FALSE(manager.loadConfigurationFromFile(path.string()));
+    EXPECT_NE(manager.getLastError().find("angle of attack response"), std::string::npos);
+    EXPECT_EQ(manager.getConfiguration().aircraft_id, previous.aircraft_id);
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    EXPECT_FALSE(error);
+}
+
 }
 }

@@ -9,6 +9,7 @@ add_library(flight_envelope_protection STATIC
     load_factor_monitor.cpp
     flight_envelope_calculator.cpp
     fep_aoa_accuracy_validator.cpp
+    fep_aoa_response_model.cpp
     fep_bank_angle_accuracy_validator.cpp
     fep_vmo_margin_verifier.cpp
     fep_overspeed_pitch_calculator.cpp

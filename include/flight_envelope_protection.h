@@ -32,6 +32,7 @@ class FEPLoadFactorCoordinator;
 class FEPPitchCoordinator;
 class FEPInterventionLogic;
 class FEPOverspeedPitchCalculator;
+class FEPAoAResponseModel;
 class FEPRecoveryTrajectoryOptimizer;
 class FEPDynamicMarginAdjuster;
 class FEPWarningCoordinator;
@@ -863,6 +864,7 @@ private:
     std::unique_ptr<FEPPitchCoordinator> pitch_coordinator_;  // Pitch protection coordinator for cross system coordination
     std::unique_ptr<FEPInterventionLogic> intervention_logic_;  // Enhanced intervention logic manager
     std::unique_ptr<FEPOverspeedPitchCalculator> fep_overspeed_calculator_;  // Overspeed pitch command calculator
+    std::unique_ptr<FEPAoAResponseModel> aoa_response_model_;
     std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization
     std::unique_ptr<FEPDynamicMarginAdjuster> dynamic_margin_adjuster_;  // Dynamic margin adjustment based on flight conditions
     std::unique_ptr<FEPRedundantMonitoringChannels> redundant_monitoring_;  // Redundant monitoring channels per SR-FEP-04

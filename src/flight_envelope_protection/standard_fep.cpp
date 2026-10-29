@@ -5,6 +5,7 @@
 #include "fep_pitch_coordinator.h"
 #include "fep_intervention_logic.h"
 #include "fep_overspeed_pitch_calculator.h"
+#include "fep_aoa_response_model.h"
 #include "fep_recovery_trajectory_optimizer.h"
 #include "fep_dynamic_margin_adjuster.h"
 #include "fep_warning_coordinator.h"
@@ -224,6 +225,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       pitch_coordinator_(std::make_unique<FEPPitchCoordinator>(config, this, nullptr)),
       intervention_logic_(std::make_unique<FEPInterventionLogic>(config)),
       fep_overspeed_calculator_(std::make_unique<FEPOverspeedPitchCalculator>(config)),
+      aoa_response_model_(std::make_unique<FEPAoAResponseModel>(config)),
       recovery_trajectory_optimizer_(std::make_unique<FEPRecoveryTrajectoryOptimizer>(config)),
       dynamic_margin_adjuster_(std::make_unique<FEPDynamicMarginAdjuster>(config)),
       degraded_mode_controller_(std::make_unique<FEPDegradedModeController>(config)),
@@ -312,6 +314,12 @@ StandardFEP::~StandardFEP() = default;
 
 StatusCode StandardFEP::initialize() {
     std::unique_lock<std::mutex> lock(mutex_);
+
+    if (!aoa_response_model_->isConfigurationValid()) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Invalid angle of attack response configuration");
+        return StatusCode::INVALID_CONFIGURATION;
+    }
 
     const double configured_vmo = aircraft_config_.envelope_limits.max_operating_speed;
     const double configured_vmo_margin =
@@ -1002,8 +1010,8 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     applyLoadFactorProtections(protected_commands, current_state_);
     applyConfigurableVMOPrevention(protected_commands, current_state_);
     applyAirspeedProtections(protected_commands, current_state_);
-    applyAoAProtections(protected_commands, current_state_);
     applyPitchAngleProtections(protected_commands, current_state_);
+    applyAoAProtections(protected_commands, current_state_);
 
     // Record response time for DO-178C certification
     auto end_time = std::chrono::steady_clock::now();
@@ -1311,6 +1319,11 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
     auto min_aoa_it = std::find_if(limits_.begin(), limits_.end(),
                                   [](const auto& limit) { return limit.type == LimitType::MIN_AOA; });
 
+    if (!std::isfinite(state.angle_of_attack) || !state.sensor_status.any_aoa_valid ||
+        state.sensor_status.all_aoa_invalid || !std::isfinite(commands.elevator)) {
+        return;
+    }
+
     // Note: Stick shaker activation is now handled by FEPWarningCoordinator
     // The coordinator manages stick shaker for all envelope conditions, not just AoA
     // Legacy code path maintained for compatibility:
@@ -1322,83 +1335,36 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
         }
     }
 
-    // FORMAL PITCH-UP COMMAND LIMITATION LOGIC (DO-178C Section 4.2)
-    // Implements graduated pitch-up limitation to maintain AoA below threshold with ±0.5° accuracy
     if (max_aoa_it != limits_.end()) {
-        // Calculate AoA margin to hard limit
-        double aoa_margin = max_aoa_it->hard_limit - state.angle_of_attack;
-
-        // Define control zones for pitch-up limitation
-        const double CRITICAL_MARGIN = 1.0;    // 1° from hard limit - severe limitation
-        const double WARNING_MARGIN = 3.0;     // 3° from hard limit - moderate limitation
-        const double CAUTION_MARGIN = 5.0;     // 5° from hard limit - light limitation
-
-        // Apply formal pitch-up command limitation based on AoA margin
-        if (commands.elevator < 0.0) {  // Pitch-up command (negative elevator)
-            double limitation_factor = 1.0;
-
-            if (aoa_margin <= 0.0) {
-                // Exceeding hard limit - completely prohibit pitch-up
-                limitation_factor = 0.0;
-
-                // Add corrective nose-down command
-                double correction = std::min(0.5, -aoa_margin * 0.2);
-                commands.elevator = correction;  // Override with nose-down
-
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                              "AoA CRITICAL: Overriding pitch up command. AoA=" + std::to_string(state.angle_of_attack)
-                              + " deg, Limit=" + std::to_string(max_aoa_it->hard_limit) + " deg");
-
-            } else if (aoa_margin <= CRITICAL_MARGIN) {
-                // Critical zone - severe pitch-up limitation
-                limitation_factor = aoa_margin / CRITICAL_MARGIN * 0.1;  // Max 10% authority
-
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                              "AoA protection CRITICAL zone: Limiting pitch up to "
-                              + std::to_string(limitation_factor * 100) + "% authority");
-
-            } else if (aoa_margin <= WARNING_MARGIN) {
-                // Warning zone - moderate pitch-up limitation
-                limitation_factor = 0.1 + (aoa_margin - CRITICAL_MARGIN) /
-                                   (WARNING_MARGIN - CRITICAL_MARGIN) * 0.4;  // 10% to 50% authority
-
-            } else if (aoa_margin <= CAUTION_MARGIN) {
-                // Caution zone - light pitch-up limitation
-                limitation_factor = 0.5 + (aoa_margin - WARNING_MARGIN) /
-                                   (CAUTION_MARGIN - WARNING_MARGIN) * 0.5;  // 50% to 100% authority
-            }
-
-            // Apply the limitation factor to pitch-up command
-            commands.elevator *= limitation_factor;
-
-            // Ensure we maintain ±0.5° accuracy by calculating expected AoA change
-            // Simplified model: 1 unit elevator ≈ 5°/s pitch rate ≈ 0.5° AoA change per cycle
-            double expected_aoa_change = -commands.elevator * 0.5;
-            double predicted_aoa = state.angle_of_attack + expected_aoa_change;
-
-            // Verify predicted AoA stays within accuracy requirement
-            if (predicted_aoa > max_aoa_it->hard_limit - 0.5) {
-                // Further limit command to maintain accuracy
-                double required_change = (max_aoa_it->hard_limit - 0.5) - state.angle_of_attack;
-                commands.elevator = std::max(commands.elevator, -required_change / 0.5);
-
-                AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
-                            "AoA accuracy enforcement: Limited elevator to " + std::to_string(commands.elevator)
-                            + " to maintain AoA < " + std::to_string(max_aoa_it->hard_limit - 0.5) + " deg");
-            }
+        const double margin = max_aoa_it->hard_limit - state.angle_of_attack;
+        double permitted_pitch_up = 1.0;
+        if (margin <= 0.0) {
+            permitted_pitch_up = 0.0;
+        } else if (margin <= 1.0) {
+            permitted_pitch_up = 0.1 * margin;
+        } else if (margin <= 3.0) {
+            permitted_pitch_up = 0.1 + (margin - 1.0) * 0.2;
+        } else if (margin <= 5.0) {
+            permitted_pitch_up = 0.5 + (margin - 3.0) * 0.25;
         }
 
-        // If already exceeding, apply corrective action regardless of pilot input
-        if (max_aoa_it->exceeding) {
-            // Calculate required nose-down command to return within limits
-            double aoa_excess = state.angle_of_attack - max_aoa_it->hard_limit;
-            double corrective_command = std::min(1.0, aoa_excess * 0.3);
-
-            // Override or blend with existing command
-            if (commands.elevator < corrective_command) {
-                commands.elevator = corrective_command;
-            }
+        const double target = max_aoa_it->hard_limit -
+            aircraft_config_.envelope_limits.aoa_control_accuracy_deg;
+        const AoAResponsePrediction prediction =
+            aoa_response_model_->predict(state, target, commands.elevator);
+        double minimum_elevator = -permitted_pitch_up;
+        if (prediction.valid) {
+            minimum_elevator = std::max(minimum_elevator, prediction.minimum_elevator);
+        } else if (margin <= 5.0) {
+            // Do not rely on a response prediction when its inputs are unavailable.
+            minimum_elevator = std::max(minimum_elevator, 0.0);
         }
+
+        if (margin < 0.0) {
+            minimum_elevator = std::max(minimum_elevator, std::min(1.0, -margin * 0.3));
+        }
+        commands.elevator = std::clamp(
+            std::max(commands.elevator, minimum_elevator), -1.0, 1.0);
     }
     
     // Apply minimum AoA protection
@@ -1958,26 +1924,24 @@ void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, co
         return;
     }
 
-    if (!aoa_accuracy_log_active_) {
-        // Calculate expected AoA change based on elevator command
-        // This is a simplified calculation: in practice would use flight dynamics model
-        double expected_aoa_change = -protected_cmds.elevator * 5.0;
-        double target_aoa = max_aoa_it->hard_limit - 1.0; // Target 1° below hard limit
-        double expected_final_aoa = current_state_.angle_of_attack + expected_aoa_change;
-        
-        // Check if expected AoA will be within ±0.5° accuracy requirement
-        double aoa_error = std::abs(expected_final_aoa - target_aoa);
-        last_aoa_control_error_deg_ = aoa_error;
-        
-        if (aoa_error > aoa_accuracy_requirement) {
-            std::cout << "WARNING: AoA control accuracy concern - Expected error: " 
-                      << aoa_error << "° exceeds ±" << aoa_accuracy_requirement 
-                      << "° requirement (DO-178C Section 4.2)" << std::endl;
-        } else {
-            std::cout << "AoA control accuracy validated: " << aoa_error 
-                      << "° within ±" << aoa_accuracy_requirement << "° requirement" << std::endl;
-        }
+    if (!std::isfinite(current_state_.angle_of_attack) ||
+        !current_state_.sensor_status.any_aoa_valid ||
+        current_state_.sensor_status.all_aoa_invalid) {
+        last_aoa_control_error_deg_ = std::numeric_limits<double>::quiet_NaN();
+        aoa_accuracy_log_active_ = false;
+        return;
+    }
+
+    const double aoa_error = std::max(
+        0.0, current_state_.angle_of_attack - max_aoa_it->hard_limit);
+    last_aoa_control_error_deg_ = aoa_error;
+    if (aoa_error > aoa_accuracy_requirement && !aoa_accuracy_log_active_) {
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Measured angle of attack exceeds its configured tolerance: " +
+                       std::to_string(aoa_error) + " degrees");
         aoa_accuracy_log_active_ = true;
+    } else if (aoa_error <= aoa_accuracy_requirement) {
+        aoa_accuracy_log_active_ = false;
     }
 }
 
