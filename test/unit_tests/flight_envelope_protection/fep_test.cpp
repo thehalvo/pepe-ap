@@ -611,6 +611,35 @@ TEST_F(FlightEnvelopeProtectionTest, CustomLimits) {
     EXPECT_TRUE(max_bank_limit->exceeding);
 }
 
+TEST_F(FlightEnvelopeProtectionTest, PrimaryLimitFlagsUpdateWithoutHysteresis) {
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+    ASSERT_TRUE(standard_fep->setHysteresis(4.0, 5.0));
+    standard_fep->setLimit(LimitType::MAX_SPEED, 300.0, 320.0);
+
+    AircraftState state = createNormalAircraftState();
+    const auto expect_flags = [&](double airspeed, bool approaching, bool exceeding) {
+        state.airspeed = airspeed;
+        ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+        const auto limits = fep->getLimits();
+        const auto max_speed_limit = std::find_if(
+            limits.begin(), limits.end(),
+            [](const EnvelopeLimit& limit) { return limit.type == LimitType::MAX_SPEED; });
+        ASSERT_NE(max_speed_limit, limits.end());
+        EXPECT_EQ(max_speed_limit->approaching, approaching);
+        EXPECT_EQ(max_speed_limit->exceeding, exceeding);
+        EXPECT_DOUBLE_EQ(max_speed_limit->current_value, airspeed);
+    };
+
+    expect_flags(301.0, true, false);
+    expect_flags(299.0, false, false);
+    expect_flags(300.0, false, false);
+    expect_flags(321.0, true, true);
+    expect_flags(319.0, true, false);
+    expect_flags(320.0, true, false);
+}
+
 /**
  * @test Test timing requirements for FEP
  * @requirement [VR-FEP-04] Tests verify FEP response occurs within specified 200 ms limit

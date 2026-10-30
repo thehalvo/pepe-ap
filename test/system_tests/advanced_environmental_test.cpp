@@ -184,7 +184,8 @@ protected:
             : altitude_deviation * 3.0;
         turbulent.state.altitude += std::clamp(
             altitude_dist(random_gen_), -altitude_limit, altitude_limit);
-        turbulent.state.angle_of_attack += aoa_dist(random_gen_);
+        turbulent.state.angle_of_attack = std::clamp(
+            turbulent.state.angle_of_attack + aoa_dist(random_gen_), -9.0, 24.0);
         turbulent.state.vertical_speed += altitude_dist(random_gen_) / 10.0; // Derived from altitude changes
         
         turbulent.timestamp = steady_clock::now();

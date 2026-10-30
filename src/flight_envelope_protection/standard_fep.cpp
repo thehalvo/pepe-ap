@@ -1192,61 +1192,61 @@ void StandardFEP::setLimit(LimitType type, double soft_limit, double hard_limit)
 }
 
 void StandardFEP::updateLimit(EnvelopeLimit& limit, const AircraftState& state) {
-    // Update the current value and flags based on the limit type
+    double current_value = std::numeric_limits<double>::quiet_NaN();
+    bool is_lower_limit = false;
+
     switch (limit.type) {
         case LimitType::MIN_SPEED:
-            limit.current_value = state.airspeed;
-            limit.approaching = (state.airspeed < limit.soft_limit);
-            limit.exceeding = (state.airspeed < limit.hard_limit);
+            current_value = state.airspeed;
+            is_lower_limit = true;
             break;
             
         case LimitType::MAX_SPEED:
-            limit.current_value = state.airspeed;
-            limit.approaching = (state.airspeed > limit.soft_limit);
-            limit.exceeding = (state.airspeed > limit.hard_limit);
+            current_value = state.airspeed;
             break;
             
         case LimitType::MAX_AOA:
-            limit.current_value = state.angle_of_attack;
-            limit.approaching = (state.angle_of_attack > limit.soft_limit);
-            limit.exceeding = (state.angle_of_attack > limit.hard_limit);
+            current_value = state.angle_of_attack;
             break;
             
         case LimitType::MIN_AOA:
-            limit.current_value = state.angle_of_attack;
-            limit.approaching = (state.angle_of_attack < limit.soft_limit);
-            limit.exceeding = (state.angle_of_attack < limit.hard_limit);
+            current_value = state.angle_of_attack;
+            is_lower_limit = true;
             break;
             
         case LimitType::MAX_BANK_ANGLE:
-            limit.current_value = std::abs(state.attitude.roll);
-            limit.approaching = (std::abs(state.attitude.roll) > limit.soft_limit);
-            limit.exceeding = (std::abs(state.attitude.roll) > limit.hard_limit);
+            current_value = std::abs(state.attitude.roll);
             break;
             
         case LimitType::MAX_PITCH_UP:
-            limit.current_value = state.attitude.pitch;
-            limit.approaching = (state.attitude.pitch > limit.soft_limit);
-            limit.exceeding = (state.attitude.pitch > limit.hard_limit);
+            current_value = state.attitude.pitch;
             break;
             
         case LimitType::MAX_PITCH_DOWN:
-            limit.current_value = state.attitude.pitch;
-            limit.approaching = (state.attitude.pitch < limit.soft_limit);
-            limit.exceeding = (state.attitude.pitch < limit.hard_limit);
+            current_value = state.attitude.pitch;
+            is_lower_limit = true;
             break;
             
         case LimitType::MAX_LOAD_FACTOR:
-            limit.current_value = state.nz;
-            limit.approaching = (state.nz > limit.soft_limit);
-            limit.exceeding = (state.nz > limit.hard_limit);
+            current_value = state.nz;
             break;
             
         case LimitType::MIN_LOAD_FACTOR:
-            limit.current_value = state.nz;
-            limit.approaching = (state.nz < limit.soft_limit);
-            limit.exceeding = (state.nz < limit.hard_limit);
+            current_value = state.nz;
+            is_lower_limit = true;
             break;
+    }
+
+    limit.current_value = current_value;
+
+    // Recompute both flags directly each cycle. Protection hysteresis is
+    // handled separately, so prior flag values never affect these thresholds.
+    if (is_lower_limit) {
+        limit.approaching = current_value < limit.soft_limit;
+        limit.exceeding = current_value < limit.hard_limit;
+    } else {
+        limit.approaching = current_value > limit.soft_limit;
+        limit.exceeding = current_value > limit.hard_limit;
     }
 }
 
