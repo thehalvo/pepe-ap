@@ -699,6 +699,32 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         }
     }
     
+    if (redundant_monitoring_) {
+        const auto apply_voted_value = [](const VotedMeasurement& measurement,
+                                          double& target) {
+            if (measurement.valid && std::isfinite(measurement.voted_value)) {
+                target = measurement.voted_value;
+            }
+        };
+
+        apply_voted_value(
+            redundant_monitoring_->getVotedMeasurement(
+                EnvelopeParameterType::AIRSPEED),
+            current_state_.airspeed);
+        apply_voted_value(
+            redundant_monitoring_->getVotedMeasurement(
+                EnvelopeParameterType::AOA),
+            current_state_.angle_of_attack);
+        apply_voted_value(
+            redundant_monitoring_->getVotedMeasurement(
+                EnvelopeParameterType::BANK_ANGLE),
+            current_state_.attitude.roll);
+        apply_voted_value(
+            redundant_monitoring_->getVotedMeasurement(
+                EnvelopeParameterType::PITCH_ANGLE),
+            current_state_.attitude.pitch);
+    }
+
     // Calculate dynamic envelope limits based on current state
     DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(current_state_);
 
@@ -2542,8 +2568,9 @@ void StandardFEP::setRedundantMonitoringEnabled(bool enabled) {
     if (enabled && !redundant_monitoring_) {
         // Initialize redundant monitoring channels if not already created
         RedundantMonitoringConfig config;
-        config.num_channels = 3;  // Triplex configuration for maximum safety
+        config.num_channels = 2;
         config.min_channels_for_protection = 1;  // Single channel fallback allowed
+        config.min_confidence_required = 0.6;
         config.airspeed_discrepancy_threshold_kts = 5.0;
         config.aoa_discrepancy_threshold_deg = 1.0;
         config.bank_angle_discrepancy_threshold_deg = 2.0;
@@ -2576,7 +2603,7 @@ void StandardFEP::setRedundantMonitoringEnabled(bool enabled) {
             });
 
         AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                   "SR-FEP-04: Redundant monitoring channels enabled with triplex configuration");
+                   "SR-FEP-04: Redundant monitoring channels enabled with dual channel configuration");
     } else if (!enabled && redundant_monitoring_) {
         redundant_monitoring_.reset();
         AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,

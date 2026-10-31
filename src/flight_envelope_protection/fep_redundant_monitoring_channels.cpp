@@ -485,29 +485,18 @@ StatusCode FEPRedundantMonitoringChannels::initialize() {
 
 StatusCode FEPRedundantMonitoringChannels::update(const std::vector<AircraftState>& states) {
     if (states.size() != static_cast<size_t>(monitoring_config_.num_channels)) {
-        // If fewer states provided, replicate the first state to all channels
-        // This supports systems with single sensor source but redundant processing
-        if (states.empty()) {
-            return StatusCode::ERROR_INVALID_PARAMETER;
-        }
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
 
-        for (int i = 0; i < monitoring_config_.num_channels; ++i) {
-            size_t state_index = std::min(static_cast<size_t>(i), states.size() - 1);
-            StatusCode status = updateChannel(i, states[state_index]);
-            if (status != StatusCode::OK) {
-                return status;
-            }
-        }
-    } else {
-        for (int i = 0; i < monitoring_config_.num_channels; ++i) {
-            StatusCode status = updateChannel(i, states[i]);
-            if (status != StatusCode::OK) {
-                return status;
-            }
+    StatusCode overall_status = StatusCode::OK;
+    for (int i = 0; i < monitoring_config_.num_channels; ++i) {
+        const StatusCode status = updateChannel(i, states[i]);
+        if (status != StatusCode::OK) {
+            overall_status = status;
         }
     }
 
-    return StatusCode::OK;
+    return overall_status;
 }
 
 StatusCode FEPRedundantMonitoringChannels::updateChannel(int channel_id, const AircraftState& state) {
@@ -517,14 +506,23 @@ StatusCode FEPRedundantMonitoringChannels::updateChannel(int channel_id, const A
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    StatusCode status = channels_[channel_id]->update(state);
+    const MonitoringChannelHealth previous_health =
+        channels_[channel_id]->getHealth();
+    const StatusCode status = channels_[channel_id]->update(state);
+    const MonitoringChannelHealth current_health =
+        channels_[channel_id]->getHealth();
+    const bool newly_failed =
+        previous_health.status != MonitoringChannelStatus::FAILED &&
+        current_health.status == MonitoringChannelStatus::FAILED;
 
     // Update statistics
     {
         std::lock_guard<std::mutex> stats_lock(stats_mutex_);
         stats_.channel_update_counts[channel_id]++;
 
-        if (status != StatusCode::OK) {
+        if (newly_failed ||
+            (status != StatusCode::OK &&
+             previous_health.status != MonitoringChannelStatus::FAILED)) {
             stats_.channel_failure_counts[channel_id]++;
         }
 
@@ -537,9 +535,8 @@ StatusCode FEPRedundantMonitoringChannels::updateChannel(int channel_id, const A
     }
 
     // Check for channel failure and invoke callback
-    if (status != StatusCode::OK && channel_failure_callback_) {
-        auto health = channels_[channel_id]->getHealth();
-        channel_failure_callback_(channel_id, health.failure_reason);
+    if (newly_failed && channel_failure_callback_) {
+        channel_failure_callback_(channel_id, current_health.failure_reason);
     }
 
     return status;
@@ -801,12 +798,27 @@ bool FEPRedundantMonitoringChannels::meetsTimingRequirements() const {
 }
 
 void FEPRedundantMonitoringChannels::forceChannelFailure(int channel_id, const std::string& reason) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (channel_id >= 0 && channel_id < static_cast<int>(channels_.size())) {
-        channels_[channel_id]->markFailed(reason);
+    std::function<void(int, const std::string&)> failure_callback;
+    bool newly_failed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (channel_id < 0 || channel_id >= static_cast<int>(channels_.size())) {
+            return;
+        }
 
-        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                      "Channel " + std::to_string(channel_id) + " forced to fail: " + reason);
+        newly_failed = channels_[channel_id]->getHealth().status !=
+                       MonitoringChannelStatus::FAILED;
+        channels_[channel_id]->markFailed(reason);
+        if (newly_failed) {
+            failure_callback = channel_failure_callback_;
+        }
+    }
+
+    AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                   "Channel " + std::to_string(channel_id) +
+                   " forced to fail: " + reason);
+    if (failure_callback) {
+        failure_callback(channel_id, reason);
     }
 }
 

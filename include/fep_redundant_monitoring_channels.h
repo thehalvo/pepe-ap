@@ -363,7 +363,8 @@ public:
      *
      * Each channel is updated with data from its independent sensor path.
      * For systems with multiple sensor sets, pass different AircraftState
-     * objects to updateChannel() for each channel.
+     * objects to updateChannel() for each channel. The vector must contain
+     * exactly one state for every configured channel.
      *
      * @param states Vector of aircraft states, one per channel
      * @return Status code indicating success or failure

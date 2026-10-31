@@ -810,6 +810,22 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
     return StatusCode::OK;
 }
 
+StatusCode FlightControlComputer::updateFEPRedundantMonitoring(
+    const std::vector<AircraftState>& channel_states) {
+    std::shared_ptr<FlightEnvelopeProtection> fep;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        fep = fep_;
+    }
+
+    const auto standard_fep = std::dynamic_pointer_cast<StandardFEP>(fep);
+    if (!standard_fep) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    return standard_fep->updateRedundantMonitoring(channel_states);
+}
+
 bool FlightControlComputer::validateSensorReasonableness(const SensorData& sensor_data) {
     AP_REQUIREMENT_TRACE("SR-SIF-05", "Validate sensor data at FCC input");
 

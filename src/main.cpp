@@ -135,8 +135,8 @@ int main(int argc, char** argv) {
     auto data_fusion = std::make_shared<DataFusionManager>();
     
     // Create flight envelope protection
-    std::shared_ptr<FlightEnvelopeProtection> fep =
-        std::make_shared<StandardFEP>(aircraft_config, warning_system.get());
+    auto fep = std::make_shared<StandardFEP>(
+        aircraft_config, warning_system.get());
 
     // Create stall protection system with warning system
     std::shared_ptr<StallProtectionSystem> sps =
@@ -401,6 +401,16 @@ int main(int argc, char** argv) {
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize flight envelope protection");
         return 1;
     }
+
+    fep->setRedundantMonitoringEnabled(true);
+    if (!fep->isRedundantMonitoringAvailable()) {
+        std::cerr << "Failed to initialize redundant FEP monitoring" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize redundant FEP monitoring");
+        return 1;
+    }
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "Redundant FEP monitoring is active on two independent sensor paths");
     
     if (sps->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize stall protection system" << std::endl;

@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 #include "fep_redundant_monitoring_channels.h"
+#include "flight_envelope_protection.h"
 #include "aircraft_configuration.h"
 #include <cmath>
 #include <chrono>
@@ -310,7 +311,8 @@ TEST_F(FEPRedundantMonitoringChannelsTest, ChannelFailureCallbackInvoked) {
     }
     redundant_monitoring_->update(states);
 
-    // Channel failure callback should have been invoked during forceChannelFailure
+    EXPECT_TRUE(callback_invoked);
+    EXPECT_EQ(failed_channel, 1);
     auto health = redundant_monitoring_->getChannelHealth(1);
     EXPECT_EQ(health.status, MonitoringChannelStatus::FAILED);
 }
@@ -488,18 +490,43 @@ TEST_F(FEPRedundantMonitoringChannelsTest, DiscrepancyHistoryMaintained) {
 // Edge Case Tests
 // ============================================================================
 
-TEST_F(FEPRedundantMonitoringChannelsTest, HandlesSingleStateInput) {
+TEST_F(FEPRedundantMonitoringChannelsTest, RejectsSingleStateForMultipleChannels) {
     redundant_monitoring_->initialize();
 
     std::vector<AircraftState> states;
-    states.push_back(createNominalState());  // Only one state
+    states.push_back(createNominalState());
 
-    // Should replicate to all channels
     StatusCode status = redundant_monitoring_->update(states);
-    EXPECT_EQ(status, StatusCode::OK);
+    EXPECT_EQ(status, StatusCode::ERROR_INVALID_PARAMETER);
 
     double voted_airspeed = redundant_monitoring_->getVotedAirspeed();
-    EXPECT_FALSE(std::isnan(voted_airspeed));
+    EXPECT_TRUE(std::isnan(voted_airspeed));
+    EXPECT_EQ(redundant_monitoring_->getStatistics().channel_update_counts[0], 0);
+    EXPECT_EQ(redundant_monitoring_->getStatistics().channel_update_counts[1], 0);
+}
+
+TEST_F(FEPRedundantMonitoringChannelsTest,
+       StandardFEPUsesTwoIndependentMonitoringChannels) {
+    StandardFEP fep(config_);
+    fep.setRedundantMonitoringEnabled(true);
+
+    ASSERT_TRUE(fep.isRedundantMonitoringAvailable());
+    FEPRedundantMonitoringChannels* monitoring = fep.getRedundantMonitoring();
+    ASSERT_NE(monitoring, nullptr);
+    ASSERT_EQ(monitoring->getAllChannelHealth().size(), 2);
+
+    const AircraftState primary = createNominalState(249.0, 5.0, 10.0);
+    const AircraftState secondary = createNominalState(251.0, 5.0, 10.0);
+    ASSERT_EQ(fep.updateRedundantMonitoring({primary, secondary}), StatusCode::OK);
+
+    const auto stats = monitoring->getStatistics();
+    EXPECT_EQ(stats.channel_update_counts[0], 1);
+    EXPECT_EQ(stats.channel_update_counts[1], 1);
+    EXPECT_EQ(monitoring->getChannelHealth(0).status,
+              MonitoringChannelStatus::ACTIVE);
+    EXPECT_EQ(monitoring->getChannelHealth(1).status,
+              MonitoringChannelStatus::ACTIVE);
+    EXPECT_NEAR(monitoring->getVotedAirspeed(), 250.0, 1.0);
 }
 
 TEST_F(FEPRedundantMonitoringChannelsTest, HandlesExtremeValues) {

@@ -295,6 +295,9 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode updateSensorData(const SensorData& data);
+
+    StatusCode updateFEPRedundantMonitoring(
+        const std::vector<AircraftState>& channel_states);
     
     /**
      * @brief Get the current control commands

@@ -5,12 +5,15 @@
 #include "sensor_timing_validation.h"
 #include "sensor_voting_algorithms.h"
 #include "sensor_fusion_metadata.h"
+#include "logger.h"
 #include <algorithm>
 #include <numeric>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
 #include <cmath>
+#include <iostream>
+#include <limits>
 #include <utility>
 #if defined(__APPLE__)
 #include <pthread.h>
@@ -2068,6 +2071,27 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     SensorDataMapping fused_mapping;
     SensorDataMapping authoritative_mapping;
     std::vector<ap::SensorInterface::RedundantSourceSample> source_samples;
+    std::vector<std::string> expected_fep_source_names;
+    if (sensor_interface) {
+        for (const auto& registration :
+             sensor_interface->getRegisteredSensorSources()) {
+            if (registration.kind ==
+                    ap::SensorInterface::SensorSourceKind::BUS &&
+                registration.type ==
+                    ap::SensorInterface::SensorSourceType::AIR_DATA &&
+                std::find(expected_fep_source_names.begin(),
+                          expected_fep_source_names.end(),
+                          registration.interface_name) ==
+                    expected_fep_source_names.end()) {
+                expected_fep_source_names.push_back(registration.interface_name);
+            }
+        }
+        std::sort(expected_fep_source_names.begin(),
+                  expected_fep_source_names.end());
+    }
+
+    std::vector<ap::AircraftState> fep_channel_states;
+    bool fep_source_activity = false;
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
         fused_mapping = fuseSensorMappingsLocked();
@@ -2079,6 +2103,68 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
             sample.interface_name = entry.first;
             sample.sensor_data = entry.second.sensor_data;
             source_samples.push_back(std::move(sample));
+        }
+
+        if (expected_fep_source_names.empty()) {
+            expected_fep_source_names.reserve(source_sensor_data_.size());
+            for (const auto& entry : source_sensor_data_) {
+                expected_fep_source_names.push_back(entry.first);
+            }
+            std::sort(expected_fep_source_names.begin(),
+                      expected_fep_source_names.end());
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const auto zero_time = std::chrono::steady_clock::time_point{};
+        const auto is_fresh = [now, zero_time, this](
+                                  std::chrono::steady_clock::time_point timestamp) {
+            return timestamp != zero_time && now >= timestamp &&
+                   now - timestamp <= config_.stale_data_timeout;
+        };
+        const double invalid_value = std::numeric_limits<double>::quiet_NaN();
+        const auto invalid_state = [invalid_value]() {
+            ap::AircraftState state;
+            state.airspeed = invalid_value;
+            state.angle_of_attack = invalid_value;
+            state.attitude.roll = invalid_value;
+            state.attitude.pitch = invalid_value;
+            state.load_factor_g = invalid_value;
+            return state;
+        };
+
+        fep_channel_states.reserve(2);
+        for (size_t channel = 0; channel < 2; ++channel) {
+            ap::AircraftState channel_state = invalid_state();
+            if (channel < expected_fep_source_names.size()) {
+                const auto source = source_sensor_data_.find(
+                    expected_fep_source_names[channel]);
+                if (source != source_sensor_data_.end()) {
+                    const SensorDataMapping& mapping = source->second;
+                    fep_source_activity = fep_source_activity ||
+                        mapping.mapping_timestamp != zero_time;
+                    channel_state = mapping.sensor_data.state;
+
+                    if (!mapping.airspeed_from_arinc ||
+                        !mapping.sensor_data.airspeed_valid ||
+                        !is_fresh(mapping.airspeed_timestamp)) {
+                        channel_state.airspeed = invalid_value;
+                    }
+                    if (!mapping.aoa_from_arinc ||
+                        !mapping.sensor_data.aoa_valid ||
+                        !is_fresh(mapping.aoa_timestamp)) {
+                        channel_state.angle_of_attack = invalid_value;
+                    }
+                    if (!mapping.roll_from_arinc ||
+                        !is_fresh(mapping.roll_timestamp)) {
+                        channel_state.attitude.roll = invalid_value;
+                    }
+                    if (!mapping.pitch_from_arinc ||
+                        !is_fresh(mapping.pitch_timestamp)) {
+                        channel_state.attitude.pitch = invalid_value;
+                    }
+                }
+            }
+            fep_channel_states.push_back(channel_state);
         }
     }
     ap::SensorData sensor_data = fused_mapping.sensor_data;
@@ -2103,6 +2189,18 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         !sensor_data.rates_valid &&
         !sensor_data.gps_valid) {
         return;
+    }
+
+    if (fcc && fep_source_activity) {
+        const ap::StatusCode fep_status =
+            fcc->updateFEPRedundantMonitoring(fep_channel_states);
+        if (fep_status != ap::StatusCode::OK &&
+            fep_status != ap::StatusCode::ERROR_SENSOR_FAILURE) {
+            std::cerr << "Redundant FEP monitoring update failed with status "
+                      << static_cast<int>(fep_status) << std::endl;
+            AP_LOG_ERROR(ap::Subsystem::ENVELOPE_PROTECTION,
+                         "Unable to update redundant FEP monitoring channels");
+        }
     }
 
     const auto record_sensor_timing = [] (const char* sensor_id) {
