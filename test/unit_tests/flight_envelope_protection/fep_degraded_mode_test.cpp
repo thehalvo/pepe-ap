@@ -59,10 +59,16 @@ protected:
         state.sensor_status.airspeed_primary_valid = true;
         state.sensor_status.airspeed_secondary_valid = true;
         state.sensor_status.airspeed_standby_valid = true;
+        state.sensor_status.airspeed_secondary_kts = state.airspeed;
+        state.sensor_status.airspeed_standby_kts = state.airspeed;
         state.sensor_status.aoa_primary_valid = true;
         state.sensor_status.aoa_secondary_valid = true;
         state.sensor_status.aoa_tertiary_valid = true;
         state.sensor_status.aoa_computed_valid = true;
+        state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+        state.sensor_status.aoa_tertiary_deg = state.angle_of_attack;
+        state.sensor_status.aoa_secondary_reading_available = true;
+        state.sensor_status.aoa_tertiary_reading_available = true;
         state.sensor_status.any_aoa_valid = true;
         state.sensor_status.all_aoa_invalid = false;
         state.sensor_status.any_airspeed_valid = true;
@@ -183,6 +189,9 @@ TEST_F(FEPDegradedModeTest, AirspeedProtectionAccuracyMaintainedAfterFailover) {
     // Update with nominal state
     AircraftState state = createNominalState();
     state.airspeed = 280.0;  // Test airspeed value
+    state.sensor_status.airspeed_primary_kts = state.airspeed;
+    state.sensor_status.airspeed_secondary_kts = state.airspeed;
+    state.sensor_status.airspeed_standby_kts = state.airspeed;
     controller_->updateSensorStatus(state);
 
     auto fused_before = controller_->getFusedSensorValues();
@@ -249,6 +258,8 @@ TEST_F(FEPDegradedModeTest, AOAStallProtectionContinuesAfterSensorFailure) {
     // Update with state approaching stall
     AircraftState state = createNominalState();
     state.angle_of_attack = 12.0;  // High AOA
+    state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+    state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
     controller_->updateSensorStatus(state);
 
     // Simulate primary AOA failure
@@ -363,6 +374,24 @@ TEST_F(FEPDegradedModeTest, AutomaticFailoverToSecondaryAirspeed) {
         << "Should automatically failover to secondary airspeed";
 }
 
+TEST_F(FEPDegradedModeTest, UsesIndependentSecondaryAirspeedReading) {
+    controller_->initialize();
+
+    AircraftState state = createNominalState();
+    state.airspeed = 280.0;
+    state.sensor_status.airspeed_primary_kts = 280.0;
+    state.sensor_status.airspeed_secondary_kts = 165.0;
+    state.sensor_status.airspeed_standby_kts = 170.0;
+    state.sensor_status.airspeed_degraded = true;
+
+    controller_->updateSensorStatus(state);
+
+    const auto fused = controller_->getFusedSensorValues();
+    EXPECT_TRUE(fused.airspeed_valid);
+    EXPECT_EQ(fused.airspeed_source, FEPSensorType::AIRSPEED_SECONDARY);
+    EXPECT_NEAR(fused.airspeed_kts, 165.0, 0.001);
+}
+
 /**
  * @test Verify automatic failover to secondary AOA source
  */
@@ -379,6 +408,38 @@ TEST_F(FEPDegradedModeTest, AutomaticFailoverToSecondaryAOA) {
     auto degraded_state = controller_->getDegradedModeState();
     EXPECT_EQ(degraded_state.active_aoa_source, FEPSensorType::AOA_SECONDARY)
         << "Should automatically failover to secondary AOA";
+}
+
+TEST_F(FEPDegradedModeTest, UsesIndependentSecondaryAoAReading) {
+    controller_->initialize();
+
+    AircraftState state = createNominalState();
+    state.angle_of_attack = 4.0;
+    state.sensor_status.aoa_degraded = true;
+    state.sensor_status.aoa_secondary_deg = 16.5;
+    state.sensor_status.aoa_secondary_reading_available = true;
+
+    controller_->updateSensorStatus(state);
+
+    const auto fused = controller_->getFusedSensorValues();
+    EXPECT_TRUE(fused.aoa_valid);
+    EXPECT_EQ(fused.aoa_source, FEPSensorType::AOA_SECONDARY);
+    EXPECT_NEAR(fused.aoa_deg, 16.5, 0.001);
+}
+
+TEST_F(FEPDegradedModeTest, DoesNotReusePrimaryAirspeedAsBackup) {
+    controller_->initialize();
+
+    AircraftState state;
+    state.airspeed = 280.0;
+    state.sensor_status.airspeed_primary_valid = false;
+    state.sensor_status.airspeed_secondary_valid = true;
+    state.sensor_status.airspeed_standby_valid = true;
+
+    controller_->updateSensorStatus(state);
+
+    const auto fused = controller_->getFusedSensorValues();
+    EXPECT_FALSE(fused.airspeed_valid);
 }
 
 /**

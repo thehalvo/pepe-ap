@@ -240,6 +240,10 @@ struct SensorStatus {
     bool aoa_tertiary_valid = false;    // Tertiary AOA sensor valid (if installed)
     bool aoa_computed_valid = false;    // Computed/synthetic AOA available
 
+    bool aoa_primary_reading_available = false;   // Set when the primary channel reports a value
+    bool aoa_secondary_reading_available = false; // Set when the secondary channel reports a value
+    bool aoa_tertiary_reading_available = false;  // Set when the tertiary channel reports a value
+
     // Triplex AOA sensor values for voting per SR-SP-05
     // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
     double aoa_primary_deg = 0.0;       // Primary AOA sensor reading (degrees)
@@ -256,6 +260,11 @@ struct SensorStatus {
     bool airspeed_primary_valid = true;   // Primary airspeed sensor valid
     bool airspeed_secondary_valid = true; // Secondary airspeed sensor valid
     bool airspeed_standby_valid = true;   // Standby airspeed indicator valid
+
+    // NaN means an individual airspeed channel value was not supplied.
+    double airspeed_primary_kts = std::numeric_limits<double>::quiet_NaN();
+    double airspeed_secondary_kts = std::numeric_limits<double>::quiet_NaN();
+    double airspeed_standby_kts = std::numeric_limits<double>::quiet_NaN();
 
     // Aggregate validity flags
     bool any_aoa_valid = true;          // At least one AOA source valid

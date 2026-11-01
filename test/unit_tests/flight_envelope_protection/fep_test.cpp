@@ -266,6 +266,57 @@ TEST_F(FlightEnvelopeProtectionTest, MaximumSpeedProtection) {
     EXPECT_DOUBLE_EQ(max_speed_limit->current_value, state.airspeed);
 }
 
+TEST_F(FlightEnvelopeProtectionTest, DegradedAirspeedFeedsDynamicLimitCalculation) {
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 280.0;
+    state.sensor_status.airspeed_primary_kts = 280.0;
+    state.sensor_status.airspeed_secondary_kts = 165.0;
+    state.sensor_status.airspeed_standby_kts = 170.0;
+    state.sensor_status.airspeed_degraded = true;
+    state.sensor_status.updateAggregateStatus();
+
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+    const auto limits = fep->getLimits();
+    const auto minimum_speed = std::find_if(
+        limits.begin(), limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MIN_SPEED; });
+    const auto maximum_load = std::find_if(
+        limits.begin(), limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_LOAD_FACTOR; });
+    ASSERT_NE(minimum_speed, limits.end());
+    ASSERT_NE(maximum_load, limits.end());
+
+    AircraftConfiguration config;
+    FlightEnvelopeCalculator calculator(config);
+    ASSERT_EQ(calculator.initialize(), StatusCode::SUCCESS);
+    state.airspeed = 165.0;
+    const auto expected_limits = calculator.calculateLimits(state);
+
+    EXPECT_NEAR(minimum_speed->current_value, 165.0, 0.001);
+    EXPECT_NEAR(maximum_load->hard_limit, expected_limits.max_load_factor, 0.001);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, DegradedAoAFeedsEnvelopeMonitoring) {
+    AircraftState state = createNormalAircraftState();
+    state.angle_of_attack = 4.0;
+    state.sensor_status.aoa_degraded = true;
+    state.sensor_status.aoa_secondary_valid = true;
+    state.sensor_status.aoa_secondary_deg = 16.5;
+    state.sensor_status.aoa_secondary_reading_available = true;
+    state.sensor_status.updateAggregateStatus();
+
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+    const auto limits = fep->getLimits();
+    const auto maximum_aoa = std::find_if(
+        limits.begin(), limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(maximum_aoa, limits.end());
+    EXPECT_NEAR(maximum_aoa->current_value, 16.5, 0.001);
+    EXPECT_TRUE(maximum_aoa->exceeding);
+}
+
 /**
  * @test Test maximum angle of attack protection
  * @requirement [VR-FEP-01] Tests approach edges of flight envelope including near-stall conditions

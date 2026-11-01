@@ -13,6 +13,8 @@ namespace {
 constexpr double MIN_COMPUTED_AOA_AIRSPEED_KTS = 20.0;
 constexpr double MIN_VALID_COMPUTED_AOA_DEG = -20.0;
 constexpr double MAX_VALID_COMPUTED_AOA_DEG = 40.0;
+constexpr double MIN_VALID_AIRSPEED_KTS = 0.0;
+constexpr double MAX_VALID_AIRSPEED_KTS = 600.0;
 constexpr double KNOTS_TO_METERS_PER_SECOND = 0.514444;
 constexpr double FEET_PER_MINUTE_TO_METERS_PER_SECOND = 0.00508;
 constexpr double RADIANS_TO_DEGREES = 180.0 / M_PI;
@@ -21,6 +23,16 @@ bool isValidComputedAoA(double value) {
     return std::isfinite(value) &&
            value >= MIN_VALID_COMPUTED_AOA_DEG &&
            value <= MAX_VALID_COMPUTED_AOA_DEG;
+}
+
+bool isValidAirspeed(double value) {
+    return std::isfinite(value) &&
+           value >= MIN_VALID_AIRSPEED_KTS &&
+           value <= MAX_VALID_AIRSPEED_KTS;
+}
+
+bool hasAoaChannelReading(double value, bool reading_available) {
+    return reading_available || (!std::isnan(value) && value != 0.0);
 }
 
 bool deriveAoAFromAircraftState(const AircraftState& state, double& value) {
@@ -177,13 +189,27 @@ StatusCode FEPDegradedModeController::updateSensorStatus(const AircraftState& st
 
     // Update sensor health from SensorStatus in AircraftState
     updateAirspeedSensorHealth(state);
-    updateAOASensorHealth(state);
+    selectBestAirspeedSource();
+
+    // The computed AoA fallback must use the selected airspeed source. The
+    // top level airspeed field may still contain the failed primary reading.
+    AircraftState aoa_input_state = state;
+    const auto& selected_airspeed =
+        sensor_health_[degraded_state_.active_airspeed_source];
+    if (selected_airspeed.is_valid && isValidAirspeed(selected_airspeed.current_value)) {
+        aoa_input_state.airspeed = selected_airspeed.current_value;
+    }
+    updateAOASensorHealth(aoa_input_state);
     updateAttitudeSensorHealth(state);
 
     // Select best available sources for each parameter
-    selectBestAirspeedSource();
     selectBestAOASource();
     selectBestBankAngleSource();
+
+    degraded_state_.airspeed_degraded = degraded_state_.airspeed_degraded ||
+                                        state.sensor_status.airspeed_degraded;
+    degraded_state_.aoa_degraded = degraded_state_.aoa_degraded ||
+                                   state.sensor_status.aoa_degraded;
 
     // Update fused sensor values with best available data
     updateFusedSensorValues(state);
@@ -222,54 +248,78 @@ void FEPDegradedModeController::updateAirspeedSensorHealth(const AircraftState& 
     const auto& sensor_status = state.sensor_status;
     auto now = std::chrono::steady_clock::now();
 
+    const double primary_value = std::isnan(sensor_status.airspeed_primary_kts)
+        ? state.airspeed
+        : sensor_status.airspeed_primary_kts;
+    const double secondary_value = sensor_status.airspeed_secondary_kts;
+    const double standby_value = sensor_status.airspeed_standby_kts;
+
     // Primary airspeed sensor
     auto& primary = sensor_health_[FEPSensorType::AIRSPEED_PRIMARY];
-    if (sensor_status.airspeed_primary_valid) {
+    const double primary_confidence = sensor_status.airspeed_degraded ? 0.4 : 1.0;
+    if (sensor_status.airspeed_primary_valid && isValidAirspeed(primary_value) &&
+        primary_confidence >= degraded_config_.min_confidence_threshold) {
         primary.is_valid = true;
-        primary.current_value = state.airspeed;
-        primary.last_valid_value = state.airspeed;
+        primary.current_value = primary_value;
+        primary.last_valid_value = primary_value;
         primary.last_valid_time = now;
-        primary.confidence = 1.0;
+        primary.confidence = primary_confidence;
         primary.consecutive_failures = 0;
     } else {
         if (primary.is_valid) {
-            markSensorFailed(FEPSensorType::AIRSPEED_PRIMARY, "Primary airspeed sensor invalid");
+            markSensorFailed(FEPSensorType::AIRSPEED_PRIMARY,
+                             "Primary airspeed sensor invalid or below confidence threshold");
         }
         primary.is_valid = false;
+        primary.confidence = 0.0;
         primary.consecutive_failures++;
     }
 
     // Secondary airspeed sensor
     auto& secondary = sensor_health_[FEPSensorType::AIRSPEED_SECONDARY];
-    if (sensor_status.airspeed_secondary_valid) {
+    if (sensor_status.airspeed_secondary_valid && std::isnan(secondary_value)) {
+        secondary.is_valid = false;
+        secondary.confidence = 0.0;
+        secondary.consecutive_failures = 0;
+    } else if (sensor_status.airspeed_secondary_valid && isValidAirspeed(secondary_value) &&
+        0.95 >= degraded_config_.min_confidence_threshold) {
         secondary.is_valid = true;
-        secondary.current_value = state.airspeed;  // Would use secondary source if available
-        secondary.last_valid_value = state.airspeed;
+        secondary.current_value = secondary_value;
+        secondary.last_valid_value = secondary_value;
         secondary.last_valid_time = now;
         secondary.confidence = 0.95;
         secondary.consecutive_failures = 0;
     } else {
         if (secondary.is_valid) {
-            markSensorFailed(FEPSensorType::AIRSPEED_SECONDARY, "Secondary airspeed sensor invalid");
+            markSensorFailed(FEPSensorType::AIRSPEED_SECONDARY,
+                             "Secondary airspeed sensor invalid or unavailable");
         }
         secondary.is_valid = false;
+        secondary.confidence = 0.0;
         secondary.consecutive_failures++;
     }
 
     // Standby airspeed sensor
     auto& standby = sensor_health_[FEPSensorType::AIRSPEED_STANDBY];
-    if (sensor_status.airspeed_standby_valid) {
+    if (sensor_status.airspeed_standby_valid && std::isnan(standby_value)) {
+        standby.is_valid = false;
+        standby.confidence = 0.0;
+        standby.consecutive_failures = 0;
+    } else if (sensor_status.airspeed_standby_valid && isValidAirspeed(standby_value) &&
+        0.85 >= degraded_config_.min_confidence_threshold) {
         standby.is_valid = true;
-        standby.current_value = state.airspeed;
-        standby.last_valid_value = state.airspeed;
+        standby.current_value = standby_value;
+        standby.last_valid_value = standby_value;
         standby.last_valid_time = now;
         standby.confidence = 0.85;  // Lower confidence for standby
         standby.consecutive_failures = 0;
     } else {
         if (standby.is_valid) {
-            markSensorFailed(FEPSensorType::AIRSPEED_STANDBY, "Standby airspeed sensor invalid");
+            markSensorFailed(FEPSensorType::AIRSPEED_STANDBY,
+                             "Standby airspeed sensor invalid or unavailable");
         }
         standby.is_valid = false;
+        standby.confidence = 0.0;
         standby.consecutive_failures++;
     }
 }
@@ -278,51 +328,88 @@ void FEPDegradedModeController::updateAOASensorHealth(const AircraftState& state
     const auto& sensor_status = state.sensor_status;
     auto now = std::chrono::steady_clock::now();
 
+    const bool primary_reading_available = hasAoaChannelReading(
+        sensor_status.aoa_primary_deg, sensor_status.aoa_primary_reading_available);
+    const bool secondary_reading_available = hasAoaChannelReading(
+        sensor_status.aoa_secondary_deg, sensor_status.aoa_secondary_reading_available);
+    const bool tertiary_reading_available = hasAoaChannelReading(
+        sensor_status.aoa_tertiary_deg, sensor_status.aoa_tertiary_reading_available);
+    const double primary_value = primary_reading_available
+        ? sensor_status.aoa_primary_deg
+        : state.angle_of_attack;
+    const double secondary_value = secondary_reading_available
+        ? sensor_status.aoa_secondary_deg
+        : std::numeric_limits<double>::quiet_NaN();
+    const double tertiary_value = tertiary_reading_available
+        ? sensor_status.aoa_tertiary_deg
+        : std::numeric_limits<double>::quiet_NaN();
+
     // Primary AOA sensor
     auto& primary = sensor_health_[FEPSensorType::AOA_PRIMARY];
-    if (sensor_status.aoa_primary_valid) {
+    const double primary_confidence = sensor_status.aoa_degraded ? 0.4 : 1.0;
+    if (sensor_status.aoa_primary_valid && isValidComputedAoA(primary_value) &&
+        primary_confidence >= degraded_config_.min_confidence_threshold) {
         primary.is_valid = true;
-        primary.current_value = state.angle_of_attack;
-        primary.last_valid_value = state.angle_of_attack;
+        primary.current_value = primary_value;
+        primary.last_valid_value = primary_value;
         primary.last_valid_time = now;
-        primary.confidence = 1.0;
+        primary.confidence = primary_confidence;
         primary.consecutive_failures = 0;
     } else {
         if (primary.is_valid) {
-            markSensorFailed(FEPSensorType::AOA_PRIMARY, "Primary AOA sensor invalid");
+            markSensorFailed(FEPSensorType::AOA_PRIMARY,
+                             "Primary AOA sensor invalid or below confidence threshold");
         }
         primary.is_valid = false;
+        primary.confidence = 0.0;
         primary.consecutive_failures++;
     }
 
     // Secondary AOA sensor
     auto& secondary = sensor_health_[FEPSensorType::AOA_SECONDARY];
-    if (sensor_status.aoa_secondary_valid) {
+    if (sensor_status.aoa_secondary_valid && !secondary_reading_available) {
+        secondary.is_valid = false;
+        secondary.confidence = 0.0;
+        secondary.consecutive_failures = 0;
+    } else if (sensor_status.aoa_secondary_valid && isValidComputedAoA(secondary_value) &&
+        0.95 >= degraded_config_.min_confidence_threshold) {
         secondary.is_valid = true;
-        secondary.current_value = state.angle_of_attack;
-        secondary.last_valid_value = state.angle_of_attack;
+        secondary.current_value = secondary_value;
+        secondary.last_valid_value = secondary_value;
         secondary.last_valid_time = now;
         secondary.confidence = 0.95;
         secondary.consecutive_failures = 0;
     } else {
         if (secondary.is_valid) {
-            markSensorFailed(FEPSensorType::AOA_SECONDARY, "Secondary AOA sensor invalid");
+            markSensorFailed(FEPSensorType::AOA_SECONDARY,
+                             "Secondary AOA sensor invalid or unavailable");
         }
         secondary.is_valid = false;
+        secondary.confidence = 0.0;
         secondary.consecutive_failures++;
     }
 
     // Tertiary AOA sensor
     auto& tertiary = sensor_health_[FEPSensorType::AOA_TERTIARY];
-    if (sensor_status.aoa_tertiary_valid) {
+    if (!tertiary_reading_available) {
+        tertiary.is_valid = false;
+        tertiary.confidence = 0.0;
+        tertiary.consecutive_failures = 0;
+    } else if (sensor_status.aoa_tertiary_valid && isValidComputedAoA(tertiary_value) &&
+        0.90 >= degraded_config_.min_confidence_threshold) {
         tertiary.is_valid = true;
-        tertiary.current_value = state.angle_of_attack;
-        tertiary.last_valid_value = state.angle_of_attack;
+        tertiary.current_value = tertiary_value;
+        tertiary.last_valid_value = tertiary_value;
         tertiary.last_valid_time = now;
         tertiary.confidence = 0.90;
         tertiary.consecutive_failures = 0;
     } else {
+        if (tertiary.is_valid) {
+            markSensorFailed(FEPSensorType::AOA_TERTIARY,
+                             "Tertiary AOA sensor invalid or unavailable");
+        }
         tertiary.is_valid = false;
+        tertiary.confidence = 0.0;
         tertiary.consecutive_failures++;
     }
 
@@ -352,6 +439,10 @@ void FEPDegradedModeController::updateAOASensorHealth(const AircraftState& state
         computed.confidence = computed_confidence;
         computed.consecutive_failures = 0;
     } else {
+        if (computed.is_valid) {
+            markSensorFailed(FEPSensorType::AOA_COMPUTED,
+                             "Computed AOA sensor invalid or unavailable");
+        }
         computed.is_valid = false;
         computed.confidence = 0.0;
         computed.consecutive_failures++;
@@ -691,7 +782,12 @@ void FEPDegradedModeController::updateDegradedModeState() {
 
     // Determine if in degraded mode
     degraded_state_.is_degraded = !degraded_state_.failed_sensors.empty() ||
-                                   !degraded_state_.degraded_sensors.empty();
+                                   !degraded_state_.degraded_sensors.empty() ||
+                                   degraded_state_.airspeed_degraded ||
+                                   degraded_state_.aoa_degraded ||
+                                   degraded_state_.bank_angle_degraded ||
+                                   degraded_state_.pitch_angle_degraded ||
+                                   degraded_state_.load_factor_degraded;
 
     // Calculate severity
     degraded_state_.severity = calculateSeverity();

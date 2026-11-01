@@ -667,33 +667,33 @@ StatusCode StandardFEP::update(const AircraftState& state) {
                           "SR-FEP-06: Failed to update degraded mode controller");
         }
 
-        // If in degraded mode, use fused sensor values for protection
-        // This ensures protection continues with remaining healthy sensors
         if (degraded_mode_controller_->isInDegradedMode()) {
-            FEPFusedSensorValues fused = degraded_mode_controller_->getFusedSensorValues();
+            // Use selected validated channels for protection calculations
+            // whenever any critical sensor is degraded or has failed.
+            const FEPFusedSensorValues fused =
+                degraded_mode_controller_->getFusedSensorValues();
 
-            // Apply fused values to current state for protection calculations
-            if (fused.airspeed_valid) {
+            if (fused.airspeed_valid && std::isfinite(fused.airspeed_kts)) {
                 current_state_.airspeed = fused.airspeed_kts;
             }
-            if (fused.aoa_valid) {
+            if (fused.aoa_valid && std::isfinite(fused.aoa_deg)) {
                 current_state_.angle_of_attack = fused.aoa_deg;
             }
-            if (fused.bank_angle_valid) {
+            if (fused.bank_angle_valid && std::isfinite(fused.bank_angle_deg)) {
                 current_state_.attitude.roll = fused.bank_angle_deg;
+                current_state_.bank_angle = fused.bank_angle_deg;
             }
-            if (fused.pitch_valid) {
+            if (fused.pitch_valid && std::isfinite(fused.pitch_angle_deg)) {
                 current_state_.attitude.pitch = fused.pitch_angle_deg;
             }
-            if (fused.load_factor_valid) {
+            if (fused.load_factor_valid && std::isfinite(fused.load_factor_g)) {
                 current_state_.load_factor_g = fused.load_factor_g;
                 current_state_.nz = fused.load_factor_g;
             }
 
-            // Check if protection is still feasible
             if (!fused.protection_feasible) {
                 AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
-                            "SR-FEP-06: Insufficient sensors for protection - "
+                            "SR-FEP-06: Insufficient sensors for protection, "
                             "FEP operating with reduced capability");
             }
         }
