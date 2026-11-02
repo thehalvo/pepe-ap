@@ -219,6 +219,22 @@ TEST_F(AircraftSpecificGainConfigurationTest, LoadsSpecificAircraftGainProfileFr
             "wing_span_m": 35.8,
             "mean_aerodynamic_chord_m": 4.29
         },
+        "flight_envelope_params": {
+            "mmo": 0.80,
+            "mach_crossover_altitude_ft": 27000.0,
+            "vle_knots": 270.0,
+            "vlo_extend_knots": 240.0,
+            "vlo_retract_knots": 230.0,
+            "clean_max_lift_coefficient": 1.55,
+            "max_bank_angle_with_flaps_deg": 23.0,
+            "flap_aoa_increment_deg_per_flap_degree": 0.08,
+            "flap_configurations": [
+                {"position_deg": 0.0, "max_speed_knots": 340.0, "min_speed_knots": 200.0,
+                 "lift_coefficient_mult": 1.0, "drag_coefficient_mult": 1.0, "name": "CLEAN"},
+                {"position_deg": 10.0, "max_speed_knots": 250.0, "min_speed_knots": 160.0,
+                 "lift_coefficient_mult": 1.3, "drag_coefficient_mult": 1.2, "name": "FLAPS 10"}
+            ]
+        },
         "control_law_params": {
             "pitch_attitude": {"p_gain": 1.173, "i_gain": 0.047, "d_gain": 0.286},
             "roll_attitude": {"p_gain": 1.684, "i_gain": 0.039, "d_gain": 0.331},
@@ -266,6 +282,13 @@ TEST_F(AircraftSpecificGainConfigurationTest, LoadsSpecificAircraftGainProfileFr
         loaded.control_law_params.phase_gains[2].pitch_attitude.p_gain, 1.041);
     EXPECT_TRUE(loaded.gain_calibration.flight_test_validated);
     EXPECT_EQ(loaded.gain_calibration.flight_test_data_reference, "flight_test_campaign_42");
+    EXPECT_DOUBLE_EQ(loaded.flight_envelope_params.mmo, 0.80);
+    EXPECT_DOUBLE_EQ(loaded.flight_envelope_params.vle, 270.0);
+    EXPECT_DOUBLE_EQ(loaded.flight_envelope_params.vlo_extend, 240.0);
+    EXPECT_DOUBLE_EQ(loaded.flight_envelope_params.vlo_retract, 230.0);
+    ASSERT_EQ(2U, loaded.flight_envelope_params.flap_configurations.size());
+    EXPECT_DOUBLE_EQ(
+        loaded.flight_envelope_params.flap_configurations[1].max_speed_knots, 250.0);
     EXPECT_TRUE(loaded.approach_envelope_margins.configured);
     EXPECT_TRUE(loaded.approach_envelope_margins.aircraft_data_validated);
     EXPECT_DOUBLE_EQ(loaded.approach_envelope_margins.pitch_margin_percent, 3.0);

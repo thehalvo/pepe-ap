@@ -10,18 +10,6 @@
 namespace ap {
 
 /**
- * @brief Flap configuration structure for speed schedules
- */
-struct FlapConfiguration {
-    double position_deg;           // Flap position in degrees
-    Knots max_speed_knots;        // Maximum speed for this flap setting (VFE)
-    Knots min_speed_knots;        // Minimum speed for this flap setting
-    double lift_coefficient_mult;  // Lift coefficient multiplier
-    double drag_coefficient_mult;  // Drag coefficient multiplier
-    std::string name;             // Configuration name (e.g., "FLAPS 5", "FLAPS 15")
-};
-
-/**
  * @brief Temperature adjustment data for envelope limits
  */
 struct TemperatureAdjustment {
@@ -184,7 +172,7 @@ public:
      * @brief Set custom flap configurations
      * @param configs Vector of flap configurations
      */
-    void setFlapConfigurations(const std::vector<FlapConfiguration>& configs);
+    StatusCode setFlapConfigurations(const std::vector<FlapConfiguration>& configs);
     
     /**
      * @brief Calculate maneuvering speed (Va) for current weight

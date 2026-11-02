@@ -38,6 +38,20 @@ TEST_F(FlightEnvelopeCalculatorTest, InitializeSucceeds) {
     EXPECT_EQ(StatusCode::SUCCESS, calc.initialize());
 }
 
+TEST_F(FlightEnvelopeCalculatorTest, AircraftConfigurationContainsTypicalEnvelopeDefaults) {
+    const auto& envelope = config_.flight_envelope_params;
+    EXPECT_DOUBLE_EQ(0.82, envelope.mmo);
+    EXPECT_DOUBLE_EQ(28000.0, envelope.mach_crossover_altitude_ft);
+    EXPECT_DOUBLE_EQ(280.0, envelope.vle);
+    EXPECT_DOUBLE_EQ(250.0, envelope.vlo_extend);
+    EXPECT_DOUBLE_EQ(235.0, envelope.vlo_retract);
+    ASSERT_EQ(8U, envelope.flap_configurations.size());
+    EXPECT_DOUBLE_EQ(350.0, envelope.flap_configurations.front().max_speed_knots);
+    EXPECT_DOUBLE_EQ(190.0, envelope.flap_configurations[6].max_speed_knots);
+    EXPECT_DOUBLE_EQ(175.0, envelope.flap_configurations.back().max_speed_knots);
+    EXPECT_TRUE(validateFlightEnvelopeParameters(envelope));
+}
+
 TEST_F(FlightEnvelopeCalculatorTest, BasicLimitCalculation) {
     auto limits = calculator_->calculateLimits(state_);
     
@@ -150,6 +164,73 @@ TEST_F(FlightEnvelopeCalculatorTest, GearExtendedLimits) {
     // Max speed should be limited by VLE
     EXPECT_LE(limits_gear.max_speed, limits_gear.vle);
     EXPECT_EQ(280.0, limits_gear.vle);  // Check expected VLE value
+
+    state_.gear_extended = false;
+    state_.gear_in_transit = true;
+    auto limits_transit = calculator_->calculateLimits(state_);
+    EXPECT_EQ(235.0, limits_transit.max_speed);
+    EXPECT_LT(limits_transit.max_speed, limits_transit.vle);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, ConfiguredEnvelopeParametersSetDynamicLimits) {
+    AircraftConfiguration custom_config = config_;
+    custom_config.envelope_limits.max_operating_speed = 330.0;
+    custom_config.flight_envelope_params.mmo = 0.78;
+    custom_config.flight_envelope_params.mach_crossover_altitude_ft = 18000.0;
+    custom_config.flight_envelope_params.vle = 270.0;
+    custom_config.flight_envelope_params.vlo_extend = 240.0;
+    custom_config.flight_envelope_params.vlo_retract = 230.0;
+    custom_config.flight_envelope_params.max_bank_angle_with_flaps_deg = 22.0;
+    custom_config.flight_envelope_params.flap_configurations = {
+        {0.0, 340.0, 200.0, 1.0, 1.0, "CLEAN"},
+        {10.0, 250.0, 160.0, 1.3, 1.2, "FLAPS 10"}
+    };
+
+    FlightEnvelopeCalculator custom_calculator(custom_config);
+    ASSERT_EQ(StatusCode::SUCCESS, custom_calculator.initialize());
+
+    state_.flap_position_deg = 10.0;
+    auto limits = custom_calculator.calculateLimits(state_);
+    EXPECT_EQ(0.78, limits.mmo);
+    EXPECT_EQ(250.0, limits.vfe);
+    EXPECT_EQ(22.0, limits.max_bank_angle);
+
+    state_.flap_position_deg = 0.0;
+    state_.gear_extended = true;
+    limits = custom_calculator.calculateLimits(state_);
+    EXPECT_EQ(270.0, limits.vle);
+    EXPECT_EQ(270.0, limits.max_speed);
+
+    state_.gear_extended = false;
+    state_.gear_in_transit = true;
+    limits = custom_calculator.calculateLimits(state_);
+    EXPECT_EQ(230.0, limits.max_speed);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, RejectsInvalidFlapScheduleWithoutReplacingValidSchedule) {
+    const auto original = calculator_->getFlapConfiguration(15.0);
+    const std::vector<FlapConfiguration> invalid_schedule = {
+        {5.0, 300.0, 190.0, 1.0, 1.0, "FLAPS 5"}
+    };
+
+    EXPECT_EQ(StatusCode::INVALID_CONFIGURATION,
+              calculator_->setFlapConfigurations(invalid_schedule));
+    const auto retained = calculator_->getFlapConfiguration(15.0);
+    EXPECT_EQ(original.name, retained.name);
+    EXPECT_EQ(original.max_speed_knots, retained.max_speed_knots);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, RejectsInvalidAircraftEnvelopeParameters) {
+    FlightEnvelopeParameters invalid = config_.flight_envelope_params;
+    invalid.mmo = 0.0;
+    std::string error;
+
+    EXPECT_FALSE(validateFlightEnvelopeParameters(invalid, &error));
+    EXPECT_FALSE(error.empty());
+
+    invalid = config_.flight_envelope_params;
+    invalid.vlo_extend = invalid.vle + 1.0;
+    EXPECT_FALSE(validateFlightEnvelopeParameters(invalid));
 }
 
 TEST_F(FlightEnvelopeCalculatorTest, DynamicEnvelopeAtVariousAltitudes) {
@@ -223,6 +304,17 @@ TEST_F(FlightEnvelopeCalculatorTest, LimitValidation) {
     EXPECT_GT(limits.max_speed, limits.min_speed);
 }
 
+TEST_F(FlightEnvelopeCalculatorTest, InvalidCalculatedLimitsKeepConfiguredGearSpeedCeiling) {
+    state_.weight_kg = 1000.0;
+    state_.gear_extended = true;
+
+    const auto limits = calculator_->calculateLimits(state_);
+
+    EXPECT_EQ(config_.envelope_limits.min_speed_knots.hard_limit, limits.min_speed);
+    EXPECT_EQ(config_.flight_envelope_params.vle, limits.max_speed);
+    EXPECT_LE(limits.max_speed, limits.vle);
+}
+
 // Test custom flap configurations
 TEST_F(FlightEnvelopeCalculatorTest, CustomFlapConfigurations) {
     std::vector<FlapConfiguration> custom_flaps = {
@@ -232,7 +324,7 @@ TEST_F(FlightEnvelopeCalculatorTest, CustomFlapConfigurations) {
         {35.0, 180.0, 130.0, 1.8,  1.7,  "FULL"}
     };
     
-    calculator_->setFlapConfigurations(custom_flaps);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator_->setFlapConfigurations(custom_flaps));
     
     state_.flap_position_deg = 10.0;
     auto limits = calculator_->calculateLimits(state_);

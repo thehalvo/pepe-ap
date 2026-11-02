@@ -90,6 +90,36 @@ struct EnvelopeLimits {
     double max_operating_speed = 350.0;                       // VMO (Maximum Operating Speed)
 };
 
+struct FlapConfiguration {
+    double position_deg = 0.0;
+    Knots max_speed_knots = 350.0;
+    Knots min_speed_knots = 210.0;
+    double lift_coefficient_mult = 1.0;
+    double drag_coefficient_mult = 1.0;
+    std::string name = "CLEAN";
+};
+
+struct FlightEnvelopeParameters {
+    double mmo = 0.82;
+    Feet mach_crossover_altitude_ft = 28000.0;
+    Knots vle = 280.0;
+    Knots vlo_extend = 250.0;
+    Knots vlo_retract = 235.0;
+    double clean_max_lift_coefficient = 1.5;
+    Degrees max_bank_angle_with_flaps_deg = 25.0;
+    double flap_aoa_increment_deg_per_flap_degree = 0.1;
+    std::vector<FlapConfiguration> flap_configurations = {
+        {0.0, 350.0, 210.0, 1.0, 1.0, "CLEAN"},
+        {1.0, 300.0, 190.0, 1.1, 1.05, "FLAPS 1"},
+        {5.0, 280.0, 170.0, 1.2, 1.15, "FLAPS 5"},
+        {15.0, 240.0, 150.0, 1.4, 1.35, "FLAPS 15"},
+        {20.0, 225.0, 145.0, 1.5, 1.45, "FLAPS 20"},
+        {25.0, 210.0, 140.0, 1.6, 1.55, "FLAPS 25"},
+        {30.0, 190.0, 135.0, 1.7, 1.7, "FLAPS 30"},
+        {40.0, 175.0, 130.0, 1.8, 1.85, "FLAPS 40"}
+    };
+};
+
 struct ApproachEnvelopeMargins {
     double pitch_margin_percent = 0.0;
     double bank_margin_percent = 0.0;
@@ -195,6 +225,7 @@ struct AircraftConfiguration {
     
     // System parameters
     EnvelopeLimits envelope_limits;           // Flight envelope limits
+    FlightEnvelopeParameters flight_envelope_params;
     AoAResponseParameters aoa_response;
     ApproachEnvelopeMargins approach_envelope_margins;
     ControlLawParameters control_law_params;  // Control law parameters
@@ -232,6 +263,10 @@ bool validateApproachEnvelopeMargins(
     const ApproachEnvelopeMargins& margins,
     const EnvelopeLimits& envelope_limits,
     double max_roll_rate_deg_s,
+    std::string* error = nullptr);
+
+bool validateFlightEnvelopeParameters(
+    const FlightEnvelopeParameters& parameters,
     std::string* error = nullptr);
 
 /**

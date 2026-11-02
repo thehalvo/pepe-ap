@@ -6,25 +6,15 @@
 namespace ap {
 
 FlightEnvelopeCalculator::FlightEnvelopeCalculator(const AircraftConfiguration& config)
-    : aircraft_config_(config) {
+    : aircraft_config_(config),
+      flap_configurations_(config.flight_envelope_params.flap_configurations) {
 }
 
 StatusCode FlightEnvelopeCalculator::initialize() {
-    // Initialize default flap configurations if not already set
-    if (flap_configurations_.empty()) {
-        // Default configurations for a typical commercial aircraft
-        flap_configurations_ = {
-            {0.0,   350.0, 210.0, 1.0,  1.0,  "CLEAN"},      // Clean configuration
-            {1.0,   300.0, 190.0, 1.1,  1.05, "FLAPS 1"},    // Flaps 1
-            {5.0,   280.0, 170.0, 1.2,  1.15, "FLAPS 5"},    // Flaps 5
-            {15.0,  240.0, 150.0, 1.4,  1.35, "FLAPS 15"},   // Flaps 15
-            {20.0,  225.0, 145.0, 1.5,  1.45, "FLAPS 20"},   // Flaps 20
-            {25.0,  210.0, 140.0, 1.6,  1.55, "FLAPS 25"},   // Flaps 25
-            {30.0,  190.0, 135.0, 1.7,  1.70, "FLAPS 30"},   // Flaps 30 (landing)
-            {40.0,  175.0, 130.0, 1.8,  1.85, "FLAPS 40"}    // Flaps 40 (full)
-        };
+    if (!validateFlightEnvelopeParameters(aircraft_config_.flight_envelope_params)) {
+        return StatusCode::INVALID_CONFIGURATION;
     }
-    
+
     return StatusCode::SUCCESS;
 }
 
@@ -33,17 +23,16 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
 
     // Basic VMO/MMO calculation
     limits.vmo = aircraft_config_.envelope_limits.max_operating_speed;
-    limits.mmo = 0.82;  // Typical MMO for commercial aircraft
+    limits.mmo = aircraft_config_.flight_envelope_params.mmo;
     limits.current_vmo_mmo = calculateVmoMmoLimit(state.altitude, state.mach_number);
 
     // Configuration-dependent speed limits
     auto flap_config = getFlapConfiguration(state.flap_position_deg);
     limits.vfe = flap_config.max_speed_knots;
 
-    // Landing gear limits (typical values)
-    limits.vle = 280.0;  // Maximum gear extended speed
-    limits.vlo_extend = 250.0;  // Maximum gear extension speed
-    limits.vlo_retract = 235.0;  // Maximum gear retraction speed
+    limits.vle = aircraft_config_.flight_envelope_params.vle;
+    limits.vlo_extend = aircraft_config_.flight_envelope_params.vlo_extend;
+    limits.vlo_retract = aircraft_config_.flight_envelope_params.vlo_retract;
 
     // Calculate temperature adjustment factors per FR-FEP-01/FR-FEP-05
     limits.temperature_adjustment = calculateTemperatureAdjustment(state.altitude, state.temperature_c);
@@ -68,7 +57,11 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     
     // Maximum speed (lesser of VMO/MMO and configuration limits)
     limits.max_speed = std::min({limits.current_vmo_mmo, limits.vfe});
-    if (state.gear_extended) {
+    if (state.gear_in_transit) {
+        limits.max_speed = std::min(
+            limits.max_speed,
+            std::min(limits.vlo_extend, limits.vlo_retract));
+    } else if (state.gear_extended || state.gear_down) {
         limits.max_speed = std::min(limits.max_speed, limits.vle);
     }
     
@@ -83,7 +76,7 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     // Bank angle limits (adjusted for configuration and temperature effects on control effectiveness)
     double control_factor = limits.temperature_adjustment.control_effectiveness_factor;
     if (state.flap_position_deg > 0) {
-        limits.max_bank_angle = 25.0;  // Reduced bank limit with flaps
+        limits.max_bank_angle = aircraft_config_.flight_envelope_params.max_bank_angle_with_flaps_deg;
     } else {
         limits.max_bank_angle = aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
     }
@@ -96,7 +89,8 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
 
     // Angle of attack limits
     double base_stall_aoa = aircraft_config_.stall_params.base_stall_aoa_deg;
-    double flap_aoa_increase = state.flap_position_deg * 0.1;  // Flaps increase stall AoA
+    double flap_aoa_increase = state.flap_position_deg *
+        aircraft_config_.flight_envelope_params.flap_aoa_increment_deg_per_flap_degree;
     limits.max_aoa = base_stall_aoa + flap_aoa_increase;
     limits.stick_shaker_aoa = limits.max_aoa - aircraft_config_.stall_params.warning_margin_deg;
     limits.stick_pusher_aoa = limits.max_aoa - aircraft_config_.stall_params.protection_margin_deg;
@@ -118,29 +112,27 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     
     // Validate limits for safety
     if (!validateLimits(limits)) {
-        // Log warning but continue with safe defaults
-        limits.min_speed = 140.0;
-        limits.max_speed = 350.0;
+        // Preserve the calculated configuration limits when sanity checks fail.
+        limits.min_speed = std::max(
+            limits.min_speed,
+            aircraft_config_.envelope_limits.min_speed_knots.hard_limit);
+        limits.max_speed = std::min(
+            limits.max_speed,
+            aircraft_config_.envelope_limits.max_speed_knots.hard_limit);
     }
     
     return limits;
 }
 
-Knots FlightEnvelopeCalculator::calculateVmoMmoLimit(Feet altitude_ft, double mach_number) const {
-    // VMO is constant up to crossover altitude
-    // Above crossover, MMO becomes limiting
-    
+Knots FlightEnvelopeCalculator::calculateVmoMmoLimit(Feet altitude_ft, double) const {
     const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
-    const double mmo = 0.82;  // Typical MMO
-    
-    // Calculate crossover altitude where VMO = MMO
-    // This is approximately 28,000 ft for VMO=350 kts, MMO=0.82
-    const Feet crossover_altitude = 28000.0;
-    
+    const double mmo = aircraft_config_.flight_envelope_params.mmo;
+    const Feet crossover_altitude =
+        aircraft_config_.flight_envelope_params.mach_crossover_altitude_ft;
+
     if (altitude_ft < crossover_altitude) {
         return vmo;
     } else {
-        // Convert MMO to IAS at current altitude
         Knots mmo_ias = machToIAS(mmo, altitude_ft);
         return std::min(vmo, mmo_ias);
     }
@@ -154,7 +146,7 @@ Knots FlightEnvelopeCalculator::calculateStallSpeed(double weight_kg, double fla
     auto flap_config = getFlapConfiguration(flap_position_deg);
     
     // Base CLmax for clean configuration
-    double cl_max_base = 1.5;  // Typical value
+    double cl_max_base = aircraft_config_.flight_envelope_params.clean_max_lift_coefficient;
     double cl_max = cl_max_base * flap_config.lift_coefficient_mult;
     
     // Adjust for bank angle (load factor in turn)
@@ -180,7 +172,7 @@ Knots FlightEnvelopeCalculator::calculateStallSpeed(double weight_kg, double fla
 }
 
 std::pair<double, double> FlightEnvelopeCalculator::calculateLoadFactorLimits(
-    Knots airspeed_knots, double weight_kg, Feet altitude_ft) const {
+    Knots airspeed_knots, double weight_kg, Feet) const {
     
     // Basic structural limits
     double max_g = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit;
@@ -208,6 +200,10 @@ std::pair<double, double> FlightEnvelopeCalculator::calculateLoadFactorLimits(
 }
 
 FlapConfiguration FlightEnvelopeCalculator::getFlapConfiguration(double flap_position_deg) const {
+    if (flap_configurations_.empty()) {
+        return FlapConfiguration{};
+    }
+
     // Find the configuration that matches or exceeds the current position
     for (const auto& config : flap_configurations_) {
         if (flap_position_deg <= config.position_deg + 0.5) {
@@ -219,8 +215,17 @@ FlapConfiguration FlightEnvelopeCalculator::getFlapConfiguration(double flap_pos
     return flap_configurations_.back();
 }
 
-void FlightEnvelopeCalculator::setFlapConfigurations(const std::vector<FlapConfiguration>& configs) {
+StatusCode FlightEnvelopeCalculator::setFlapConfigurations(
+    const std::vector<FlapConfiguration>& configs) {
+    FlightEnvelopeParameters candidate = aircraft_config_.flight_envelope_params;
+    candidate.flap_configurations = configs;
+    if (!validateFlightEnvelopeParameters(candidate)) {
+        return StatusCode::INVALID_CONFIGURATION;
+    }
+
+    aircraft_config_.flight_envelope_params = candidate;
     flap_configurations_ = configs;
+    return StatusCode::SUCCESS;
 }
 
 Knots FlightEnvelopeCalculator::calculateManeuveringSpeed(double weight_kg) const {
@@ -238,7 +243,7 @@ Knots FlightEnvelopeCalculator::calculateCornerSpeed(double weight_kg, Feet alti
     // Vc = sqrt(n_max * 2 * W / (rho * S * CLmax))
     
     double n_max = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit;
-    double cl_max = 1.5;  // Clean configuration
+    double cl_max = aircraft_config_.flight_envelope_params.clean_max_lift_coefficient;
     double rho_ratio = calculateDensityRatio(altitude_ft);
     const double rho0 = 1.225;  // kg/m³
     double rho = rho0 * rho_ratio;
@@ -253,8 +258,7 @@ Knots FlightEnvelopeCalculator::machToIAS(double mach, Feet altitude_ft) const {
     // Convert Mach number to indicated airspeed
     // Using standard atmosphere relationships
     
-    double altitude_m = altitude_ft * FEET_TO_METERS;
-    double temp_k = SEA_LEVEL_TEMP_K + TEMP_LAPSE_RATE_K_PER_M * altitude_m;
+    double temp_k = calculateISATemperature(altitude_ft) + 273.15;
     double a = std::sqrt(1.4 * GAS_CONSTANT_R * temp_k);  // Speed of sound
     
     double tas_ms = mach * a;  // True airspeed
@@ -403,7 +407,7 @@ Knots FlightEnvelopeCalculator::calculateStallSpeedWithTemperature(
     auto flap_config = getFlapConfiguration(flap_position_deg);
 
     // Base CLmax for clean configuration
-    double cl_max_base = 1.5;
+    double cl_max_base = aircraft_config_.flight_envelope_params.clean_max_lift_coefficient;
     double cl_max = cl_max_base * flap_config.lift_coefficient_mult;
 
     // Adjust for bank angle (load factor in turn)

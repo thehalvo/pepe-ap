@@ -346,6 +346,7 @@ struct AircraftState {
     double cg_mac = 25.0;               // Center of gravity as % MAC (alias)
     double mach_number = 0.0;           // Current Mach number for MMO calculations
     bool gear_extended = false;         // Landing gear extended (different from gear_down which indicates locked)
+    bool gear_in_transit = false;
     double thrust_setting_pct = 0.0;    // Engine thrust setting as percentage (0-100%)
 
     // Additional state parameters for stall protection and envelope monitoring

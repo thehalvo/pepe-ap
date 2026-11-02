@@ -3,6 +3,8 @@
 #include <cmath>
 #include <fstream>
 #include <initializer_list>
+#include <limits>
+#include <utility>
 #include <json/json.h>
 
 namespace ap {
@@ -98,6 +100,93 @@ bool readString(const Json::Value& object,
 
     destination = value->asString();
     return true;
+}
+
+bool readFlapConfigurations(const Json::Value& value,
+                            std::vector<FlapConfiguration>& destination,
+                            std::string& error) {
+    if (!value.isArray() || value.empty()) {
+        error = "flight_envelope_params.flap_configurations must be a nonempty array";
+        return false;
+    }
+
+    std::vector<FlapConfiguration> parsed;
+    parsed.reserve(value.size());
+    for (Json::ArrayIndex index = 0; index < value.size(); ++index) {
+        const Json::Value& entry = value[index];
+        if (!entry.isObject()) {
+            error = "flight_envelope_params.flap_configurations entries must be objects";
+            return false;
+        }
+
+        const std::string path = "flight_envelope_params.flap_configurations[" +
+                                 std::to_string(index) + "]";
+        FlapConfiguration flap;
+        if (!readNumber(entry, {"position_deg"}, flap.position_deg,
+                        path + ".position_deg", error, true) ||
+            !readNumber(entry, {"max_speed_knots"}, flap.max_speed_knots,
+                        path + ".max_speed_knots", error, true) ||
+            !readNumber(entry, {"min_speed_knots"}, flap.min_speed_knots,
+                        path + ".min_speed_knots", error, true) ||
+            !readNumber(entry, {"lift_coefficient_mult"}, flap.lift_coefficient_mult,
+                        path + ".lift_coefficient_mult", error, true) ||
+            !readNumber(entry, {"drag_coefficient_mult"}, flap.drag_coefficient_mult,
+                        path + ".drag_coefficient_mult", error, true) ||
+            !readString(entry, {"name"}, flap.name, path + ".name", error)) {
+            return false;
+        }
+        if (!entry.isMember("name")) {
+            error = path + ".name is required";
+            return false;
+        }
+        parsed.push_back(std::move(flap));
+    }
+
+    destination = std::move(parsed);
+    return true;
+}
+
+bool readFlightEnvelopeParameters(const Json::Value& root,
+                                  FlightEnvelopeParameters& parameters,
+                                  std::string& error) {
+    const Json::Value* values = findMember(
+        root, {"flight_envelope_params", "flight_envelope"});
+    if (values == nullptr) {
+        return true;
+    }
+    if (!values->isObject()) {
+        error = "flight_envelope_params must be an object";
+        return false;
+    }
+
+    if (!readNumber(*values, {"mmo", "max_operating_mach"}, parameters.mmo,
+                    "flight_envelope_params.mmo", error, false) ||
+        !readNumber(*values, {"mach_crossover_altitude_ft", "mmo_crossover_altitude_ft"},
+                    parameters.mach_crossover_altitude_ft,
+                    "flight_envelope_params.mach_crossover_altitude_ft", error, false) ||
+        !readNumber(*values, {"vle_knots", "vle"}, parameters.vle,
+                    "flight_envelope_params.vle_knots", error, false) ||
+        !readNumber(*values, {"vlo_extend_knots", "vlo_extend"}, parameters.vlo_extend,
+                    "flight_envelope_params.vlo_extend_knots", error, false) ||
+        !readNumber(*values, {"vlo_retract_knots", "vlo_retract"}, parameters.vlo_retract,
+                    "flight_envelope_params.vlo_retract_knots", error, false) ||
+        !readNumber(*values, {"clean_max_lift_coefficient"},
+                    parameters.clean_max_lift_coefficient,
+                    "flight_envelope_params.clean_max_lift_coefficient", error, false) ||
+        !readNumber(*values, {"max_bank_angle_with_flaps_deg"},
+                    parameters.max_bank_angle_with_flaps_deg,
+                    "flight_envelope_params.max_bank_angle_with_flaps_deg", error, false) ||
+        !readNumber(*values, {"flap_aoa_increment_deg_per_flap_degree"},
+                    parameters.flap_aoa_increment_deg_per_flap_degree,
+                    "flight_envelope_params.flap_aoa_increment_deg_per_flap_degree",
+                    error, false)) {
+        return false;
+    }
+
+    const Json::Value* flap_values = findMember(
+        *values, {"flap_configurations", "flap_schedule"});
+    return flap_values == nullptr ||
+           readFlapConfigurations(*flap_values, parameters.flap_configurations, error);
 }
 
 bool readPidGains(const Json::Value& object,
@@ -367,6 +456,10 @@ bool validateConfiguration(const AircraftConfiguration& config, std::string& err
         return false;
     }
 
+    if (!validateFlightEnvelopeParameters(config.flight_envelope_params, &error)) {
+        return false;
+    }
+
     if (config.gain_calibration.flight_test_validated &&
         (config.gain_calibration.aerodynamic_data_reference.empty() ||
          config.gain_calibration.flight_test_data_reference.empty() ||
@@ -444,6 +537,71 @@ bool validateApproachEnvelopeMargins(
         margins.speed_margin_kts <= 0.0 ||
         margins.speed_margin_kts * 2.0 >= maximum_speed - minimum_speed) {
         return fail("approach envelope speed margin is outside the permitted range");
+    }
+
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
+bool validateFlightEnvelopeParameters(
+    const FlightEnvelopeParameters& parameters,
+    std::string* error) {
+    const auto fail = [error](const std::string& message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+
+    if (!std::isfinite(parameters.mmo) || parameters.mmo <= 0.0 || parameters.mmo >= 3.0 ||
+        !std::isfinite(parameters.mach_crossover_altitude_ft) ||
+        parameters.mach_crossover_altitude_ft < 0.0 ||
+        parameters.mach_crossover_altitude_ft > 65000.0 ||
+        !std::isfinite(parameters.vle) || parameters.vle <= 0.0 ||
+        !std::isfinite(parameters.vlo_extend) || parameters.vlo_extend <= 0.0 ||
+        !std::isfinite(parameters.vlo_retract) || parameters.vlo_retract <= 0.0 ||
+        parameters.vlo_extend > parameters.vle || parameters.vlo_retract > parameters.vle ||
+        !std::isfinite(parameters.clean_max_lift_coefficient) ||
+        parameters.clean_max_lift_coefficient <= 0.0 ||
+        parameters.clean_max_lift_coefficient > 10.0 ||
+        !std::isfinite(parameters.max_bank_angle_with_flaps_deg) ||
+        parameters.max_bank_angle_with_flaps_deg <= 0.0 ||
+        parameters.max_bank_angle_with_flaps_deg >= 90.0 ||
+        !std::isfinite(parameters.flap_aoa_increment_deg_per_flap_degree) ||
+        parameters.flap_aoa_increment_deg_per_flap_degree < 0.0 ||
+        parameters.flap_aoa_increment_deg_per_flap_degree > 5.0) {
+        return fail("flight envelope parameters are outside valid ranges");
+    }
+
+    if (parameters.flap_configurations.empty() ||
+        !std::isfinite(parameters.flap_configurations.front().position_deg) ||
+        std::abs(parameters.flap_configurations.front().position_deg) > 1.0e-6) {
+        return fail("flap schedule must start with the clean configuration at zero degrees");
+    }
+
+    double previous_position = -1.0;
+    double previous_max_speed = std::numeric_limits<double>::infinity();
+    double previous_min_speed = std::numeric_limits<double>::infinity();
+    for (const auto& flap : parameters.flap_configurations) {
+        if (!std::isfinite(flap.position_deg) || flap.position_deg < 0.0 ||
+            flap.position_deg > 90.0 || flap.position_deg <= previous_position ||
+            !std::isfinite(flap.max_speed_knots) || flap.max_speed_knots <= 0.0 ||
+            !std::isfinite(flap.min_speed_knots) || flap.min_speed_knots <= 0.0 ||
+            flap.min_speed_knots >= flap.max_speed_knots ||
+            flap.max_speed_knots > previous_max_speed ||
+            flap.min_speed_knots > previous_min_speed ||
+            !std::isfinite(flap.lift_coefficient_mult) ||
+            flap.lift_coefficient_mult <= 0.0 || flap.lift_coefficient_mult > 10.0 ||
+            !std::isfinite(flap.drag_coefficient_mult) ||
+            flap.drag_coefficient_mult <= 0.0 || flap.drag_coefficient_mult > 10.0 ||
+            flap.name.empty()) {
+            return fail("flap schedule contains invalid or inconsistent entries");
+        }
+        previous_position = flap.position_deg;
+        previous_max_speed = flap.max_speed_knots;
+        previous_min_speed = flap.min_speed_knots;
     }
 
     if (error != nullptr) {
@@ -773,6 +931,11 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
             last_error_ = parse_error;
             return false;
         }
+    }
+
+    if (!readFlightEnvelopeParameters(root, loaded.flight_envelope_params, parse_error)) {
+        last_error_ = parse_error;
+        return false;
     }
 
     const Json::Value* control_values = findMember(
