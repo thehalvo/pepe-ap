@@ -41,7 +41,8 @@ public:
 
     std::shared_ptr<FEPPerformanceMetricsCollector> getMetricsCollector() const;
     const FEPPerformanceMonitor& getPerformanceMonitor() const;
-    StatusCode setFlightDataRecorder(std::shared_ptr<FlightDataRecorderInterface> fdr_interface);
+    StatusCode setFlightDataRecorder(
+        std::shared_ptr<FlightDataRecorderInterface> fdr_interface) override;
     bool isFDRLoggingEnabled() const;
     std::string getFDRComplianceReport() const;
     bool meetsPerformanceRequirements() const;

@@ -54,6 +54,7 @@ struct InterventionCommand {
     ControlCommands original;
     ControlCommands modified;
     std::vector<LimitType> limits_enforced;
+    std::vector<LimitType> limits_applied;
     InterventionLevel max_intervention_level;
     double total_intervention_authority;
     std::chrono::microseconds processing_time;

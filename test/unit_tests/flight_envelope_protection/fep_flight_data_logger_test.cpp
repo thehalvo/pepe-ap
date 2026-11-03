@@ -164,6 +164,66 @@ TEST_F(FEPFlightDataLoggerTest, RecordsProtectionActivation) {
     EXPECT_EQ(logger_->getRecordedEventCount(), 1);
 }
 
+TEST_F(FEPFlightDataLoggerTest, StandardFEPRecordsEachAppliedActivationOnce) {
+    AircraftConfiguration aircraft_config;
+    StandardFEP fep(aircraft_config);
+    fep.setLimit(LimitType::MAX_LOAD_FACTOR, 2.5, 3.0);
+    fep.setLimit(LimitType::MIN_LOAD_FACTOR, -0.5, -1.0);
+
+    EXPECT_CALL(*mock_fdr_, registerParameter(::testing::_))
+        .Times(::testing::AtLeast(10));
+    ASSERT_EQ(fep.setFlightDataRecorder(mock_fdr_), StatusCode::SUCCESS);
+    ASSERT_EQ(fep.initialize(), StatusCode::SUCCESS);
+
+    MetadataMap activation_metadata;
+    EXPECT_CALL(*mock_fdr_, recordEvent(
+        FEPEventTypes::ENVELOPE_PROTECTION_ACTIVATED,
+        ::testing::_,
+        ::testing::_,
+        ::testing::_))
+        .Times(2)
+        .WillRepeatedly([&activation_metadata](
+            const std::string&,
+            const std::string&,
+            uint8_t,
+            const MetadataMap& metadata) {
+            activation_metadata = metadata;
+            return StatusCode::SUCCESS;
+        });
+    EXPECT_CALL(*mock_fdr_, recordEvent(
+        "FEP_LOGGER_SHUTDOWN",
+        ::testing::_,
+        ::testing::_,
+        ::testing::_))
+        .Times(1)
+        .WillOnce(::testing::Return(StatusCode::SUCCESS));
+
+    AircraftState state = createTestAircraftState();
+    state.airspeed = 75.0;
+    ASSERT_EQ(fep.update(state), StatusCode::SUCCESS);
+
+    ControlCommands commands = createTestControlCommands();
+    commands.elevator = -0.3;
+    const ControlCommands protected_commands = fep.protectCommands(commands);
+    EXPECT_GT(protected_commands.elevator, commands.elevator);
+
+    fep.protectCommands(commands);
+
+    const auto timestamp_it = activation_metadata.find("event_timestamp_unix_ms");
+    EXPECT_NE(timestamp_it, activation_metadata.end());
+    EXPECT_NE(activation_metadata.find("airspeed_kts"), activation_metadata.end());
+    EXPECT_NE(activation_metadata.find("limit_type"), activation_metadata.end());
+    EXPECT_EQ(activation_metadata.at("limit_type"), "MIN_SPEED");
+
+    state.airspeed = 250.0;
+    ASSERT_EQ(fep.update(state), StatusCode::SUCCESS);
+    fep.protectCommands(commands);
+
+    state.airspeed = 75.0;
+    ASSERT_EQ(fep.update(state), StatusCode::SUCCESS);
+    fep.protectCommands(commands);
+}
+
 /**
  * @test Verify aircraft state is included in activation record
  * @requirement DR-FEP-03

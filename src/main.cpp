@@ -14,6 +14,7 @@
 #include "sensor_data_coordinator.h"
 #include "system_integration_coordinator.h"
 #include "flight_envelope_protection.h"
+#include "flight_data_recorder_interface.h"
 #include "stall_protection.h"
 #include "advanced_fault_handling/arinc653_health_monitor.h"
 #include "aircraft_configuration.h"
@@ -137,6 +138,25 @@ int main(int argc, char** argv) {
     // Create flight envelope protection
     auto fep = std::make_shared<StandardFEP>(
         aircraft_config, warning_system.get());
+
+    auto flight_data_recorder =
+        std::make_shared<StandardFlightDataRecorderInterface>();
+    const StatusCode fdr_status =
+        flight_data_recorder->initialize(FDRInterfaceConfig{});
+    if (fdr_status != StatusCode::SUCCESS || !flight_data_recorder->isHealthy()) {
+        std::cerr << "Failed to initialize the Flight Data Recorder" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to initialize the Flight Data Recorder");
+        return 1;
+    }
+
+    if (fep->setFlightDataRecorder(flight_data_recorder) != StatusCode::SUCCESS) {
+        std::cerr << "Failed to connect FEP event logging to the Flight Data Recorder"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to connect FEP event logging to the Flight Data Recorder");
+        return 1;
+    }
 
     // Create stall protection system with warning system
     std::shared_ptr<StallProtectionSystem> sps =

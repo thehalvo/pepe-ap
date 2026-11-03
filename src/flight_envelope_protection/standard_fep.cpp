@@ -11,6 +11,8 @@
 #include "fep_warning_coordinator.h"
 #include "fep_redundant_monitoring_channels.h"
 #include "fep_degraded_mode_controller.h"
+#include "fep_flight_data_logger.h"
+#include "fep_performance_metrics.h"
 #include "pitch_authority_reserve_enforcer.h"
 #include "flight_phase_sensor_weighting_adapter.h"
 #include "warning_system.h"
@@ -39,6 +41,48 @@ constexpr double ATTITUDE_RESPONSE_UNCERTAINTY_MARGIN_DEG = 1.5;
 constexpr double KNOTS_TO_METERS_PER_SECOND = 0.5144;
 constexpr double DEGREES_TO_RADIANS = M_PI / 180.0;
 constexpr double RADIANS_TO_DEGREES = 180.0 / M_PI;
+
+FEPEngagementType engagementTypeForLimit(LimitType type) {
+    switch (type) {
+        case LimitType::MIN_SPEED:
+            return FEPEngagementType::AIRSPEED_PROTECTION;
+        case LimitType::MAX_SPEED:
+            return FEPEngagementType::OVERSPEED_PREVENTION;
+        case LimitType::MAX_AOA:
+        case LimitType::MIN_AOA:
+            return FEPEngagementType::AOA_PROTECTION;
+        case LimitType::MAX_BANK_ANGLE:
+            return FEPEngagementType::BANK_ANGLE_PROTECTION;
+        case LimitType::MAX_PITCH_UP:
+        case LimitType::MAX_PITCH_DOWN:
+            return FEPEngagementType::PITCH_ANGLE_PROTECTION;
+        case LimitType::MAX_LOAD_FACTOR:
+        case LimitType::MIN_LOAD_FACTOR:
+            return FEPEngagementType::LOAD_FACTOR_PROTECTION;
+    }
+    return FEPEngagementType::AIRSPEED_PROTECTION;
+}
+
+bool controlCommandsDiffer(const ControlCommands& lhs, const ControlCommands& rhs) {
+    constexpr double epsilon = 1.0e-12;
+    return std::abs(lhs.elevator - rhs.elevator) > epsilon ||
+           std::abs(lhs.aileron - rhs.aileron) > epsilon ||
+           std::abs(lhs.rudder - rhs.rudder) > epsilon ||
+           std::abs(lhs.throttle - rhs.throttle) > epsilon;
+}
+
+void appendAppliedLimit(std::vector<LimitType>* applied_limits,
+                        LimitType type,
+                        const ControlCommands& before,
+                        const ControlCommands& after) {
+    if (!applied_limits || !controlCommandsDiffer(before, after)) {
+        return;
+    }
+    if (std::find(applied_limits->begin(), applied_limits->end(), type) ==
+        applied_limits->end()) {
+        applied_limits->push_back(type);
+    }
+}
 
 double dynamicPressureForState(const AircraftState& state) {
     const double altitude = std::isfinite(state.altitude) ? state.altitude : 0.0;
@@ -310,7 +354,45 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
     last_update_time_ = std::chrono::steady_clock::now();
 }
 
-StandardFEP::~StandardFEP() = default;
+StandardFEP::~StandardFEP() {
+    if (fdr_logger_) {
+        fdr_logger_->shutdown();
+    }
+}
+
+StatusCode StandardFEP::setFlightDataRecorder(
+    std::shared_ptr<FlightDataRecorderInterface> fdr_interface) {
+    if (!fdr_interface) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fdr_logger_) {
+        return StatusCode::ALREADY_INITIALIZED;
+    }
+    if (!fdr_interface->isHealthy()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    auto logger = createFEPFlightDataLogger(std::move(fdr_interface));
+    if (!logger) {
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
+
+    FEPFlightDataLoggerConfig logger_config;
+    logger_config.enable_activation_logging = true;
+    logger_config.enable_parameter_logging = true;
+    logger_config.enable_aircraft_state_logging = true;
+    logger_config.min_event_interval_ms = 0;
+
+    const StatusCode logger_status = logger->initialize(logger_config);
+    if (logger_status != StatusCode::SUCCESS) {
+        return logger_status;
+    }
+
+    fdr_logger_ = std::move(logger);
+    return StatusCode::SUCCESS;
+}
 
 StatusCode StandardFEP::initialize() {
     std::unique_lock<std::mutex> lock(mutex_);
@@ -384,6 +466,7 @@ StatusCode StandardFEP::initialize() {
     }
 
     // Reset protection statuses
+    fdr_logged_activation_limits_.clear();
     for (auto& [type, status] : protection_statuses_) {
         status.priority = ProtectionPriority::NONE;
         status.active = false;
@@ -905,11 +988,13 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     // Use enhanced intervention logic if available
     ControlCommands protected_commands = commands;
     InterventionCommand intervention_result;
+    std::vector<LimitType> applied_protection_limits;
 
     if (intervention_logic_) {
         // Apply enhanced intervention logic
         intervention_result = intervention_logic_->applyIntervention(commands, current_state_, limits_);
         protected_commands = intervention_result.modified;
+        applied_protection_limits = intervention_result.limits_applied;
 
         // Check timing compliance
         if (!intervention_logic_->meetsTimingRequirement()) {
@@ -1022,22 +1107,32 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
                     recovery_clock_() -
                     recovery_trajectory_start_time_).count();
                 if (elapsed <= current_recovery_trajectory_.total_time_sec) {
-                    applyRecoveryTrajectoryCommands(
-                        protected_commands, current_recovery_trajectory_, elapsed);
+                    const ControlCommands before_recovery = protected_commands;
+                    if (applyRecoveryTrajectoryCommands(
+                            protected_commands, current_recovery_trajectory_, elapsed) &&
+                        controlCommandsDiffer(before_recovery, protected_commands)) {
+                        for (const auto& limit : violated_limits) {
+                            if (std::find(applied_protection_limits.begin(),
+                                          applied_protection_limits.end(), limit.type) ==
+                                applied_protection_limits.end()) {
+                                applied_protection_limits.push_back(limit.type);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     // Apply deterministic envelope safeguards after recovery command generation.
-    applyAirspeedProtections(protected_commands, current_state_);
-    applyAoAProtections(protected_commands, current_state_);
-    applyCoordinatedBankProtection(protected_commands, current_state_);
-    applyLoadFactorProtections(protected_commands, current_state_);
-    applyConfigurableVMOPrevention(protected_commands, current_state_);
-    applyAirspeedProtections(protected_commands, current_state_);
-    applyPitchAngleProtections(protected_commands, current_state_);
-    applyAoAProtections(protected_commands, current_state_);
+    applyAirspeedProtections(protected_commands, current_state_, &applied_protection_limits);
+    applyAoAProtections(protected_commands, current_state_, &applied_protection_limits);
+    applyCoordinatedBankProtection(protected_commands, current_state_, &applied_protection_limits);
+    applyLoadFactorProtections(protected_commands, current_state_, &applied_protection_limits);
+    applyConfigurableVMOPrevention(protected_commands, current_state_, &applied_protection_limits);
+    applyAirspeedProtections(protected_commands, current_state_, &applied_protection_limits);
+    applyPitchAngleProtections(protected_commands, current_state_, &applied_protection_limits);
+    applyAoAProtections(protected_commands, current_state_, &applied_protection_limits);
 
     // Record response time for DO-178C certification
     auto end_time = std::chrono::steady_clock::now();
@@ -1053,6 +1148,33 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     
     // Check if protection was actually applied
     bool protection_applied = isProtectionApplied(commands, protected_commands);
+
+    if (protection_applied && fdr_logger_ && fdr_logger_->isHealthy()) {
+        for (const auto& limit : limits_) {
+            if (std::find(applied_protection_limits.begin(),
+                          applied_protection_limits.end(), limit.type) ==
+                    applied_protection_limits.end() ||
+                fdr_logged_activation_limits_.find(limit.type) !=
+                    fdr_logged_activation_limits_.end()) {
+                continue;
+            }
+
+            const StatusCode logging_status = fdr_logger_->recordProtectionActivation(
+                engagementTypeForLimit(limit.type),
+                current_state_,
+                commands,
+                limit.type,
+                limit.hard_limit,
+                limit.current_value);
+            if (logging_status == StatusCode::SUCCESS) {
+                fdr_logged_activation_limits_.insert(limit.type);
+            } else {
+                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                             "Failed to record FEP protection activation to the Flight Data Recorder: status=" +
+                             std::to_string(static_cast<int>(logging_status)));
+            }
+        }
+    }
 
     if (intervention_logic_) {
         // Enhanced timing tracking is handled by intervention logic
@@ -1276,7 +1398,10 @@ void StandardFEP::updateLimit(EnvelopeLimit& limit, const AircraftState& state) 
     }
 }
 
-void StandardFEP::applyAirspeedProtections(ControlCommands& commands, const AircraftState& state) {
+void StandardFEP::applyAirspeedProtections(
+    ControlCommands& commands,
+    const AircraftState& state,
+    std::vector<LimitType>* applied_limits) {
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Limit autopilot pitch commands for minimum speed and overspeed protection");
 
@@ -1289,6 +1414,7 @@ void StandardFEP::applyAirspeedProtections(ControlCommands& commands, const Airc
     
     // Apply minimum speed protection
     if (min_speed_it != limits_.end() && min_speed_it->exceeding) {
+        const ControlCommands before_protection = commands;
         // Below minimum speed, apply nose-down pitch command to increase speed
         // Limit the ability to pull up (negative elevator)
         if (commands.elevator < 0.0) {
@@ -1308,10 +1434,13 @@ void StandardFEP::applyAirspeedProtections(ControlCommands& commands, const Airc
                 commands.elevator = std::max(0.0, std::min(1.0, commands.elevator));
             }
         }
+        appendAppliedLimit(applied_limits, LimitType::MIN_SPEED,
+                           before_protection, commands);
     }
     
     // Apply maximum speed protection
     if (max_speed_it != limits_.end() && max_speed_it->exceeding) {
+        const ControlCommands before_protection = commands;
         // Above maximum speed, apply nose-up pitch command to reduce speed
         // Limit the ability to push down (positive elevator)
         if (commands.elevator > 0.0) {
@@ -1331,10 +1460,15 @@ void StandardFEP::applyAirspeedProtections(ControlCommands& commands, const Airc
                 commands.elevator = std::max(-1.0, std::min(0.0, commands.elevator));
             }
         }
+        appendAppliedLimit(applied_limits, LimitType::MAX_SPEED,
+                           before_protection, commands);
     }
 }
 
-void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftState& state) {
+void StandardFEP::applyAoAProtections(
+    ControlCommands& commands,
+    const AircraftState& state,
+    std::vector<LimitType>* applied_limits) {
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Limit or override autopilot pitch commands for impending stall protection");
 
@@ -1362,6 +1496,7 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
     }
 
     if (max_aoa_it != limits_.end()) {
+        const ControlCommands before_protection = commands;
         const double margin = max_aoa_it->hard_limit - state.angle_of_attack;
         double permitted_pitch_up = 1.0;
         if (margin <= 0.0) {
@@ -1391,10 +1526,13 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
         }
         commands.elevator = std::clamp(
             std::max(commands.elevator, minimum_elevator), -1.0, 1.0);
+        appendAppliedLimit(applied_limits, LimitType::MAX_AOA,
+                           before_protection, commands);
     }
     
     // Apply minimum AoA protection
     if (min_aoa_it != limits_.end() && min_aoa_it->exceeding) {
+        const ControlCommands before_protection = commands;
         // Below minimum AoA, limit the ability to decrease AoA further
         // Limit the ability to push down (positive elevator)
         if (commands.elevator > 0.0) {
@@ -1414,15 +1552,21 @@ void StandardFEP::applyAoAProtections(ControlCommands& commands, const AircraftS
                 commands.elevator = std::max(-1.0, std::min(0.0, commands.elevator));
             }
         }
+        appendAppliedLimit(applied_limits, LimitType::MIN_AOA,
+                           before_protection, commands);
     }
 }
 
-void StandardFEP::applyBankAngleProtections(ControlCommands& commands, const AircraftState& state) {
+void StandardFEP::applyBankAngleProtections(
+    ControlCommands& commands,
+    const AircraftState& state,
+    std::vector<LimitType>* applied_limits) {
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Limit autopilot aileron commands for overbank protection");
 
     auto max_bank_angle_it = std::find_if(limits_.begin(), limits_.end(),
         [](const auto& limit) { return limit.type == LimitType::MAX_BANK_ANGLE; });
+    const ControlCommands before_protection = commands;
     if (max_bank_angle_it == limits_.end()) {
         return;
     }
@@ -1460,9 +1604,14 @@ void StandardFEP::applyBankAngleProtections(ControlCommands& commands, const Air
     }
 
     commands.aileron = std::clamp(commands.aileron, -1.0, 1.0);
+    appendAppliedLimit(applied_limits, LimitType::MAX_BANK_ANGLE,
+                       before_protection, commands);
 }
 
-void StandardFEP::applyPitchAngleProtections(ControlCommands& commands, const AircraftState& state) {
+void StandardFEP::applyPitchAngleProtections(
+    ControlCommands& commands,
+    const AircraftState& state,
+    std::vector<LimitType>* applied_limits) {
     auto max_pitch_up_it = std::find_if(limits_.begin(), limits_.end(),
         [](const auto& limit) { return limit.type == LimitType::MAX_PITCH_UP; });
     auto max_pitch_down_it = std::find_if(limits_.begin(), limits_.end(),
@@ -1470,6 +1619,7 @@ void StandardFEP::applyPitchAngleProtections(ControlCommands& commands, const Ai
     const double pitch = std::isfinite(state.attitude.pitch) ? state.attitude.pitch : 0.0;
 
     if (max_pitch_up_it != limits_.end()) {
+        const ControlCommands before_protection = commands;
         const double predicted_peak = predictPitchUpPeak(aircraft_config_, state);
         const double span = std::max(
             0.001, max_pitch_up_it->hard_limit - max_pitch_up_it->soft_limit);
@@ -1487,9 +1637,12 @@ void StandardFEP::applyPitchAngleProtections(ControlCommands& commands, const Ai
                 commands.elevator = std::max(commands.elevator, protection);
             }
         }
+        appendAppliedLimit(applied_limits, LimitType::MAX_PITCH_UP,
+                           before_protection, commands);
     }
 
     if (max_pitch_down_it != limits_.end()) {
+        const ControlCommands before_protection = commands;
         const double predicted_peak = predictPitchDownPeak(aircraft_config_, state);
         const double span = std::max(
             0.001, max_pitch_down_it->soft_limit - max_pitch_down_it->hard_limit);
@@ -1507,17 +1660,38 @@ void StandardFEP::applyPitchAngleProtections(ControlCommands& commands, const Ai
                 commands.elevator = std::min(commands.elevator, protection);
             }
         }
+        appendAppliedLimit(applied_limits, LimitType::MAX_PITCH_DOWN,
+                           before_protection, commands);
     }
 
     commands.elevator = std::clamp(commands.elevator, -1.0, 1.0);
 }
 
-void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const AircraftState& state) {
+void StandardFEP::applyLoadFactorProtections(
+    ControlCommands& commands,
+    const AircraftState& state,
+    std::vector<LimitType>* applied_limits) {
     // Use dedicated load factor coordinator if available
     if (load_factor_coordinator_ && load_factor_coordinator_->isProtectionActive()) {
+        const ControlCommands before_protection = commands;
         double original_pitch = commands.elevator;
         double protected_pitch = load_factor_coordinator_->applyProtection(original_pitch, state);
         commands.elevator = protected_pitch;
+
+        if (std::abs(protected_pitch - original_pitch) > 1.0e-12) {
+            auto max_limit = std::find_if(limits_.begin(), limits_.end(),
+                [](const auto& limit) { return limit.type == LimitType::MAX_LOAD_FACTOR; });
+            auto min_limit = std::find_if(limits_.begin(), limits_.end(),
+                [](const auto& limit) { return limit.type == LimitType::MIN_LOAD_FACTOR; });
+            if (max_limit != limits_.end() && state.nz > max_limit->soft_limit) {
+                appendAppliedLimit(applied_limits, LimitType::MAX_LOAD_FACTOR,
+                                   before_protection, commands);
+            }
+            if (min_limit != limits_.end() && state.nz < min_limit->soft_limit) {
+                appendAppliedLimit(applied_limits, LimitType::MIN_LOAD_FACTOR,
+                                   before_protection, commands);
+            }
+        }
 
         if (protected_pitch != original_pitch) {
             AP_LOG_DEBUG(Subsystem::ENVELOPE_PROTECTION,
@@ -1536,6 +1710,7 @@ void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const Ai
 
     // Apply maximum load factor protection
     if (max_load_factor_it != limits_.end() && max_load_factor_it->exceeding) {
+        const ControlCommands before_protection = commands;
         if (commands.elevator < 0.0) {
             double load_ratio = std::max(0.0, (state.nz - max_load_factor_it->hard_limit) / max_load_factor_it->hard_limit);
             commands.elevator *= std::max(0.0, 1.0 - load_ratio * 2.0);
@@ -1545,10 +1720,13 @@ void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const Ai
                 commands.elevator = std::max(0.0, std::min(1.0, commands.elevator));
             }
         }
+        appendAppliedLimit(applied_limits, LimitType::MAX_LOAD_FACTOR,
+                           before_protection, commands);
     }
 
     // Apply minimum load factor protection
     if (min_load_factor_it != limits_.end() && min_load_factor_it->exceeding) {
+        const ControlCommands before_protection = commands;
         if (commands.elevator > 0.0) {
             double load_ratio = std::max(0.0, (min_load_factor_it->hard_limit - state.nz) / min_load_factor_it->hard_limit);
             commands.elevator *= std::max(0.0, 1.0 - load_ratio * 2.0);
@@ -1558,6 +1736,8 @@ void StandardFEP::applyLoadFactorProtections(ControlCommands& commands, const Ai
                 commands.elevator = std::max(-1.0, std::min(0.0, commands.elevator));
             }
         }
+        appendAppliedLimit(applied_limits, LimitType::MIN_LOAD_FACTOR,
+                           before_protection, commands);
     }
 }
 
@@ -1657,6 +1837,10 @@ void StandardFEP::updateProtectionStatus(const EnvelopeLimit& limit) {
     // Determine priority based on limit state
     ProtectionPriority priority = determinePriorityForLimit(limit);
     bool active = (priority != ProtectionPriority::NONE);
+
+    if (!active) {
+        fdr_logged_activation_limits_.erase(limit.type);
+    }
     
     // Only update if there's been a change
     if (it->second.priority != priority || it->second.active != active) {
@@ -1971,7 +2155,10 @@ void StandardFEP::validateAoAControlAccuracy(const ControlCommands& original, co
     }
 }
 
-void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, const AircraftState& state) {
+void StandardFEP::applyConfigurableVMOPrevention(
+    ControlCommands& commands,
+    const AircraftState& state,
+    std::vector<LimitType>* applied_limits) {
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Override or limit pitch commands when VMO overspeed protection is active");
 
@@ -1984,6 +2171,7 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
     const double WARNING_ZONE = 2.0;
     const double CRITICAL_ZONE = margin;
     const bool protection_was_active = vmo_protection_active_;
+    const ControlCommands before_protection = commands;
 
     // Generate nose up pitch protection at the configured VMO margin
     // Calculate speed relative to the configured VMO threshold
@@ -2101,6 +2289,9 @@ void StandardFEP::applyConfigurableVMOPrevention(ControlCommands& commands, cons
             }
         }
     }
+
+    appendAppliedLimit(applied_limits, LimitType::MAX_SPEED,
+                       before_protection, commands);
 }
 
 StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const EnvelopeLimit& limit) {
@@ -2315,14 +2506,19 @@ ControlCommands StandardFEP::blendCommandsForTransition(const ControlCommands& f
     return blended;
 }
 
-void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, const AircraftState& state) {
+void StandardFEP::applyCoordinatedBankProtection(
+    ControlCommands& commands,
+    const AircraftState& state,
+    std::vector<LimitType>* applied_limits) {
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Apply coordinated autopilot aileron limiting for overbank protection");
 
     if (!bank_angle_coordinator_) {
-        applyBankAngleProtections(commands, state);
+        applyBankAngleProtections(commands, state, applied_limits);
         return;
     }
+
+    const ControlCommands before_protection = commands;
 
     const ProtectionStates protection_states = getCurrentProtectionStates();
     const auto bank_limit_it = std::find_if(limits_.begin(), limits_.end(),
@@ -2394,6 +2590,9 @@ void StandardFEP::applyCoordinatedBankProtection(ControlCommands& commands, cons
     } else {
         bank_coordination_log_active_ = false;
     }
+
+    appendAppliedLimit(applied_limits, LimitType::MAX_BANK_ANGLE,
+                       before_protection, commands);
 }
 
 ProtectionStates StandardFEP::getCurrentProtectionStates() const {

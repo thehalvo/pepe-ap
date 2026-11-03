@@ -19,6 +19,7 @@
 #include <string>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // Forward declarations
@@ -37,6 +38,8 @@ class FEPRecoveryTrajectoryOptimizer;
 class FEPDynamicMarginAdjuster;
 class FEPWarningCoordinator;
 class PitchAuthorityReserveEnforcer;
+class FlightDataRecorderInterface;
+class FEPFlightDataLogger;
 struct ProtectionStates;
 struct HysteresisConfiguration;
     struct ProtectionStatus;
@@ -200,6 +203,11 @@ public:
      */
     virtual std::vector<EnvelopeLimit> getLimits() const = 0;
 
+    virtual StatusCode setFlightDataRecorder(
+        std::shared_ptr<FlightDataRecorderInterface>) {
+        return StatusCode::ERROR_NOT_SUPPORTED;
+    }
+
     virtual std::pair<size_t, size_t> getTimingComplianceStats() const {
         return {0, 0};
     }
@@ -346,6 +354,9 @@ public:
      * @return Vector of envelope limits
      */
     std::vector<EnvelopeLimit> getLimits() const override;
+
+    StatusCode setFlightDataRecorder(
+        std::shared_ptr<FlightDataRecorderInterface> fdr_interface) override;
     
     /**
      * @brief Get the protection status for a specific limit type
@@ -682,7 +693,10 @@ protected:
      * @param commands Control commands to modify
      * @param state Current aircraft state
      */
-    void applyCoordinatedBankProtection(ControlCommands& commands, const AircraftState& state);
+    void applyCoordinatedBankProtection(
+        ControlCommands& commands,
+        const AircraftState& state,
+        std::vector<LimitType>* applied_limits = nullptr);
     
     /**
      * @brief Get current protection states for coordination
@@ -702,7 +716,10 @@ private:
      * @param commands Control commands to protect
      * @param state Current aircraft state
      */
-    void applyConfigurableVMOPrevention(ControlCommands& commands, const AircraftState& state);
+    void applyConfigurableVMOPrevention(
+        ControlCommands& commands,
+        const AircraftState& state,
+        std::vector<LimitType>* applied_limits = nullptr);
     
     /**
      * @brief Update a specific limit with the current aircraft state
@@ -716,35 +733,50 @@ private:
      * @param commands Control commands to protect
      * @param state Current aircraft state
      */
-    void applyAirspeedProtections(ControlCommands& commands, const AircraftState& state);
+    void applyAirspeedProtections(
+        ControlCommands& commands,
+        const AircraftState& state,
+        std::vector<LimitType>* applied_limits = nullptr);
     
     /**
      * @brief Apply protections for angle of attack
      * @param commands Control commands to protect
      * @param state Current aircraft state
      */
-    void applyAoAProtections(ControlCommands& commands, const AircraftState& state);
+    void applyAoAProtections(
+        ControlCommands& commands,
+        const AircraftState& state,
+        std::vector<LimitType>* applied_limits = nullptr);
     
     /**
      * @brief Apply protections for bank angle
      * @param commands Control commands to protect
      * @param state Current aircraft state
      */
-    void applyBankAngleProtections(ControlCommands& commands, const AircraftState& state);
+    void applyBankAngleProtections(
+        ControlCommands& commands,
+        const AircraftState& state,
+        std::vector<LimitType>* applied_limits = nullptr);
     
     /**
      * @brief Apply protections for pitch angle
      * @param commands Control commands to protect
      * @param state Current aircraft state
      */
-    void applyPitchAngleProtections(ControlCommands& commands, const AircraftState& state);
+    void applyPitchAngleProtections(
+        ControlCommands& commands,
+        const AircraftState& state,
+        std::vector<LimitType>* applied_limits = nullptr);
     
     /**
      * @brief Apply protections for load factor
      * @param commands Control commands to protect
      * @param state Current aircraft state
      */
-    void applyLoadFactorProtections(ControlCommands& commands, const AircraftState& state);
+    void applyLoadFactorProtections(
+        ControlCommands& commands,
+        const AircraftState& state,
+        std::vector<LimitType>* applied_limits = nullptr);
 
     /**
      * @brief Convert limit type to protection system enum
@@ -870,6 +902,8 @@ private:
     std::unique_ptr<FEPRedundantMonitoringChannels> redundant_monitoring_;  // Redundant monitoring channels per SR-FEP-04
     std::unique_ptr<FEPDegradedModeController> degraded_mode_controller_;  // Degraded mode controller per SR-FEP-06
     std::unique_ptr<PitchAuthorityReserveEnforcer> pitch_authority_enforcer_;  // Pitch authority reserve enforcer per DR-FEP-02
+    std::unique_ptr<FEPFlightDataLogger> fdr_logger_;
+    std::unordered_set<LimitType> fdr_logged_activation_limits_;
     bool pitch_authority_enforcement_enabled_;  // Enable flag for pitch authority enforcement
 
     // Protection coordination

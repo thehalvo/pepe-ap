@@ -6,6 +6,24 @@
 
 namespace ap {
 
+namespace {
+
+bool controlCommandsDiffer(const ControlCommands& lhs, const ControlCommands& rhs) {
+    constexpr double epsilon = 1.0e-12;
+    return std::abs(lhs.elevator - rhs.elevator) > epsilon ||
+           std::abs(lhs.aileron - rhs.aileron) > epsilon ||
+           std::abs(lhs.rudder - rhs.rudder) > epsilon ||
+           std::abs(lhs.throttle - rhs.throttle) > epsilon;
+}
+
+void appendUniqueLimit(std::vector<LimitType>& limits, LimitType type) {
+    if (std::find(limits.begin(), limits.end(), type) == limits.end()) {
+        limits.push_back(type);
+    }
+}
+
+} // namespace
+
 FEPInterventionLogic::FEPInterventionLogic(const AircraftConfiguration& config)
     : config_(config), previous_time_(std::chrono::steady_clock::now()) {
 
@@ -186,12 +204,18 @@ InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommand
                                        });
 
             if (limit_it != limits.end()) {
+                const ControlCommands commands_before_limit = result.modified;
+
                 // Apply graduated limiting
                 applyGraduatedLimiting(result.modified, strategy, *limit_it, state);
 
                 // Apply predictive intervention if enabled
                 if (strategy.predictive_enabled) {
                     applyPredictiveIntervention(result.modified, strategy, *limit_it, state);
+                }
+
+                if (controlCommandsDiffer(commands_before_limit, result.modified)) {
+                    appendUniqueLimit(result.limits_applied, strategy.limit_type);
                 }
             }
         }

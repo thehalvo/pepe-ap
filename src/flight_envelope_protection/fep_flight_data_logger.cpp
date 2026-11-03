@@ -25,6 +25,11 @@ StatusCode FEPFlightDataLogger::initialize(const FEPFlightDataLoggerConfig& conf
                     "FEP Flight Data Logger requires valid FDR interface");
         return StatusCode::INVALID_PARAMETER;
     }
+    if (!fdr_interface_->isHealthy()) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "FEP Flight Data Logger requires a healthy FDR interface");
+        return StatusCode::NOT_INITIALIZED;
+    }
 
     config_ = config;
     initialization_time_ = std::chrono::steady_clock::now();
@@ -91,9 +96,16 @@ StatusCode FEPFlightDataLogger::shutdown() {
 }
 
 StatusCode FEPFlightDataLogger::registerFEPParameters() {
-    if (!fdr_interface_) {
+    if (!fdr_interface_ || !fdr_interface_->isHealthy()) {
         return StatusCode::NOT_INITIALIZED;
     }
+
+    const auto require_registration = [this](const FDRParameter& parameter) {
+        const StatusCode status = fdr_interface_->registerParameter(parameter);
+        return status == StatusCode::SUCCESS || status == StatusCode::ALREADY_EXISTS
+            ? StatusCode::SUCCESS
+            : status;
+    };
 
     // Register FEP activation event parameter
     FDRParameter fep_activation = {
@@ -105,7 +117,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "DR-FEP-03", "Event driven", true
     };
-    fdr_interface_->registerParameter(fep_activation);
+    if (const auto status = require_registration(fep_activation);
+        status != StatusCode::SUCCESS) return status;
 
     // Register protection type parameter
     FDRParameter fep_type = {
@@ -117,7 +130,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         0.0f, 10.0f, 1.0f, 4, false,
         "DR-FEP-03", "Event driven", true
     };
-    fdr_interface_->registerParameter(fep_type);
+    if (const auto status = require_registration(fep_type);
+        status != StatusCode::SUCCESS) return status;
 
     // Register violation magnitude parameter
     FDRParameter fep_violation = {
@@ -129,7 +143,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         0.0f, 100.0f, 0.1f, 12, false,
         "DR-FEP-03", "Computed value", true
     };
-    fdr_interface_->registerParameter(fep_violation);
+    if (const auto status = require_registration(fep_violation);
+        status != StatusCode::SUCCESS) return status;
 
     // Register limit value parameter
     FDRParameter fep_limit = {
@@ -141,7 +156,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -1000.0f, 1000.0f, 0.01f, 16, true,
         "DR-FEP-03", "Computed value", true
     };
-    fdr_interface_->registerParameter(fep_limit);
+    if (const auto status = require_registration(fep_limit);
+        status != StatusCode::SUCCESS) return status;
 
     // Register current value parameter
     FDRParameter fep_current = {
@@ -153,7 +169,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -1000.0f, 1000.0f, 0.01f, 16, true,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_current);
+    if (const auto status = require_registration(fep_current);
+        status != StatusCode::SUCCESS) return status;
 
     // Register recovery time parameter
     FDRParameter fep_recovery = {
@@ -165,7 +182,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         0.0f, 10000.0f, 1.0f, 14, false,
         "PR-FEP-06", "Computed value", true
     };
-    fdr_interface_->registerParameter(fep_recovery);
+    if (const auto status = require_registration(fep_recovery);
+        status != StatusCode::SUCCESS) return status;
 
     // Register override command parameters
     FDRParameter fep_elev_override = {
@@ -177,7 +195,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -30.0f, 30.0f, 0.1f, 12, true,
         "DR-FEP-03", "Computed value", true
     };
-    fdr_interface_->registerParameter(fep_elev_override);
+    if (const auto status = require_registration(fep_elev_override);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_ail_override = {
         FEPFDRParameters::FEP_OVERRIDE_AILERON,
@@ -188,7 +207,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -30.0f, 30.0f, 0.1f, 12, true,
         "DR-FEP-03", "Computed value", true
     };
-    fdr_interface_->registerParameter(fep_ail_override);
+    if (const auto status = require_registration(fep_ail_override);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_rud_override = {
         FEPFDRParameters::FEP_OVERRIDE_RUDDER,
@@ -199,7 +219,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -30.0f, 30.0f, 0.1f, 12, true,
         "DR-FEP-03", "Computed value", true
     };
-    fdr_interface_->registerParameter(fep_rud_override);
+    if (const auto status = require_registration(fep_rud_override);
+        status != StatusCode::SUCCESS) return status;
 
     // Register timing compliance parameter
     FDRParameter fep_timing = {
@@ -211,7 +232,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "PR-FEP-01", "Computed value", true
     };
-    fdr_interface_->registerParameter(fep_timing);
+    if (const auto status = require_registration(fep_timing);
+        status != StatusCode::SUCCESS) return status;
 
     // Register aircraft state parameters for FEP context
     FDRParameter fep_airspeed = {
@@ -223,7 +245,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         0.0f, 600.0f, 0.5f, 12, false,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_airspeed);
+    if (const auto status = require_registration(fep_airspeed);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_altitude = {
         FEPFDRParameters::FEP_AIRCRAFT_ALTITUDE,
@@ -234,7 +257,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -2000.0f, 60000.0f, 1.0f, 18, true,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_altitude);
+    if (const auto status = require_registration(fep_altitude);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_aoa = {
         FEPFDRParameters::FEP_AIRCRAFT_AOA,
@@ -245,7 +269,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -20.0f, 40.0f, 0.1f, 12, true,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_aoa);
+    if (const auto status = require_registration(fep_aoa);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_pitch = {
         FEPFDRParameters::FEP_AIRCRAFT_PITCH,
@@ -256,7 +281,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -90.0f, 90.0f, 0.1f, 12, true,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_pitch);
+    if (const auto status = require_registration(fep_pitch);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_roll = {
         FEPFDRParameters::FEP_AIRCRAFT_ROLL,
@@ -267,7 +293,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -180.0f, 180.0f, 0.1f, 12, true,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_roll);
+    if (const auto status = require_registration(fep_roll);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_heading = {
         FEPFDRParameters::FEP_AIRCRAFT_HEADING,
@@ -278,7 +305,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         0.0f, 360.0f, 0.5f, 12, false,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_heading);
+    if (const auto status = require_registration(fep_heading);
+        status != StatusCode::SUCCESS) return status;
 
     FDRParameter fep_load_factor = {
         FEPFDRParameters::FEP_AIRCRAFT_LOAD_FACTOR,
@@ -289,7 +317,8 @@ StatusCode FEPFlightDataLogger::registerFEPParameters() {
         -3.0f, 6.0f, 0.01f, 12, true,
         "DR-FEP-03", "Direct measurement", true
     };
-    fdr_interface_->registerParameter(fep_load_factor);
+    if (const auto status = require_registration(fep_load_factor);
+        status != StatusCode::SUCCESS) return status;
 
     AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                "Registered FEP parameters with Flight Data Recorder");
@@ -306,6 +335,11 @@ StatusCode FEPFlightDataLogger::recordProtectionActivation(
     double current_value) {
 
     if (!initialized_ || !fdr_interface_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+
+    if (!fdr_interface_->isHealthy()) {
+        recording_error_count_++;
         return StatusCode::NOT_INITIALIZED;
     }
 
@@ -337,6 +371,9 @@ StatusCode FEPFlightDataLogger::recordProtectionActivation(
     metadata["current_value"] = std::to_string(current_value);
     metadata["violation_magnitude"] = std::to_string(std::abs(current_value - limit_value));
     metadata["violation_percent"] = std::to_string((current_value / limit_value - 1.0) * 100.0);
+    const auto event_timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    metadata["event_timestamp_unix_ms"] = std::to_string(event_timestamp_ms);
 
     // Add original control commands
     auto cmd_metadata = buildControlCommandMetadata(original_commands);

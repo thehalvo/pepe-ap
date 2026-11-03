@@ -243,7 +243,8 @@ StatusCode StandardFlightDataRecorderInterface::shutdown() {
         }
 
         recording_ = false;
-        transmit_remaining_frame = current_word_ > 2;
+        std::lock_guard<std::mutex> event_lock(event_mutex_);
+        transmit_remaining_frame = current_word_ > 2 || !event_queue_.empty();
     }
 
     // Transmit any remaining data
@@ -540,9 +541,7 @@ StatusCode StandardFlightDataRecorderInterface::recordEvent(
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    std::lock_guard<std::mutex> event_lock(event_mutex_);
-    
+
     // Format event message
     std::stringstream event_msg;
     event_msg << "EVENT[" << static_cast<int>(severity) << "] "
@@ -559,7 +558,11 @@ StatusCode StandardFlightDataRecorderInterface::recordEvent(
         event_msg << "}";
     }
     
-    event_queue_.push({std::chrono::steady_clock::now(), event_msg.str()});
+    const std::string formatted_event = event_msg.str();
+    {
+        std::lock_guard<std::mutex> event_lock(event_mutex_);
+        event_queue_.push({std::chrono::steady_clock::now(), formatted_event});
+    }
     
     // Update metrics
     {
@@ -569,10 +572,13 @@ StatusCode StandardFlightDataRecorderInterface::recordEvent(
     
     // For high severity events, force frame transmission
     if (severity >= 4) {
-        transmitFrame();
+        const StatusCode transmit_status = transmitFrame();
+        if (transmit_status != StatusCode::SUCCESS) {
+            return transmit_status;
+        }
     }
     
-    Logger::info("Recorded FDR event: " + event_msg.str());
+    Logger::info("Recorded FDR event: " + formatted_event);
     return StatusCode::SUCCESS;
 }
 
@@ -581,6 +587,11 @@ StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
     
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
+    }
+
+    const StatusCode build_status = buildFrame();
+    if (build_status != StatusCode::SUCCESS) {
+        return build_status;
     }
     
     // Update frame metadata

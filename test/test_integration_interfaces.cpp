@@ -171,6 +171,21 @@ TEST_F(IntegrationInterfacesTest, FDRParameterRecording) {
     EXPECT_TRUE(metrics.do178c_compliant);
 }
 
+TEST_F(IntegrationInterfacesTest, HighSeverityFdrEventIsFramedAndTransmitted) {
+    ASSERT_EQ(fdr_->initialize(FDRInterfaceConfig{}), StatusCode::SUCCESS);
+
+    const StatusCode event_status = fdr_->recordEvent(
+        "ENVELOPE_PROTECTION_ACTIVATED",
+        "FEP protection applied to a control command",
+        4,
+        {{"airspeed_kts", "75.0"}, {"limit_type", "MIN_SPEED"}});
+
+    EXPECT_EQ(event_status, StatusCode::SUCCESS);
+    const auto metrics = fdr_->getPerformanceMetrics();
+    EXPECT_EQ(metrics.events_recorded, 1U);
+    EXPECT_EQ(metrics.frames_transmitted, 1U);
+}
+
 /**
  * @brief Test maintenance computer diagnostics
  */
