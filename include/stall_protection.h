@@ -1738,9 +1738,10 @@ private:
     // Provides visibility into data sources, sensor selection, and fusion decisions
     // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
     // @requirement [DR-SP-04] AoA based stall warning with airspeed backup
-    std::unique_ptr<ISPSSensorFusionInterface> sensor_fusion_interface_;
+    std::shared_ptr<ISPSSensorFusionInterface> sensor_fusion_interface_;
     SPSSensorFusionContract sensor_fusion_contract_;
     bool sensor_fusion_interface_active_;
+    bool sensor_fusion_failure_logged_;
 
     // AoA sensor voting configuration
     struct AoASensorVotingConfig {

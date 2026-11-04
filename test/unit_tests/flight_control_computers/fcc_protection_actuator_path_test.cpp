@@ -214,11 +214,9 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     EXPECT_FALSE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
     EXPECT_EQ(fep->protect_count.load(std::memory_order_acquire),
               fep->update_count.load(std::memory_order_acquire));
-    EXPECT_NEAR(
-        fep->received_elevator.load(std::memory_order_acquire) -
-            sps->received_elevator.load(std::memory_order_acquire),
-        0.5, 1e-9);
-    EXPECT_NEAR(fcc->getControlCommands().elevator, 0.25, 1e-9);
+    EXPECT_NEAR(sps->received_elevator.load(std::memory_order_acquire),
+                0.25, 1e-9);
+    EXPECT_NEAR(fcc->getControlCommands().elevator, 0.75, 1e-9);
     EXPECT_GT(actuator->sendCount(), 0);
 
     const auto commands = fcc->getControlSurfaceActuatorManager()->getCurrentCommands();
@@ -230,6 +228,7 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     ASSERT_NE(elevator_command, commands.end());
     EXPECT_GT(elevator_command->command.position, 0.0);
     EXPECT_GT(actuator->lastCommand().position, 0.0);
+    EXPECT_GT(elevator_command->command.position, 10.0);
     EXPECT_NEAR(elevator_command->command.position,
                 actuator->lastCommand().position, 1e-9);
 }

@@ -3,6 +3,8 @@
 #include "stall_protection.h"
 #include "../../test_helpers.h"
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <thread>
 
 namespace ap {
@@ -532,6 +534,69 @@ TEST_F(SPSSensorFusionInterfaceTest, StandardSPSIntegration) {
     EXPECT_EQ(contract.min_aoa_sensors_required, 2);
 }
 
+TEST_F(SPSSensorFusionInterfaceTest, InitializedSPSUsesFusionProviderForUpdates) {
+    ISPSSensorFusionInterface* interface = sps_->getSensorFusionInterface();
+    ASSERT_NE(interface, nullptr);
+    ASSERT_TRUE(interface->isReady());
+
+    AircraftState state;
+    state.airspeed = 180.0;
+    state.altitude = 10000.0;
+    state.angle_of_attack = 5.0;
+    state.attitude.pitch = 5.0;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.aoa_secondary_valid = true;
+    state.sensor_status.aoa_tertiary_valid = false;
+    state.sensor_status.aoa_primary_deg = 4.9;
+    state.sensor_status.aoa_secondary_deg = 5.1;
+    state.sensor_status.airspeed_primary_valid = true;
+    state.sensor_status.airspeed_secondary_valid = true;
+    state.sensor_status.airspeed_standby_valid = false;
+    state.sensor_status.airspeed_primary_kts = 179.0;
+    state.sensor_status.airspeed_secondary_kts = 181.0;
+    state.sensor_status.updateAggregateStatus();
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const SPSFusedSensorData fused_data = sps_->getFusedSensorData();
+    EXPECT_NE(fused_data.aoa_source, SPSSensorSource::UNKNOWN);
+    EXPECT_NEAR(fused_data.aoa_deg, 5.0, 0.2);
+    EXPECT_EQ(fused_data.valid_aoa_sensor_count, 2);
+    EXPECT_NE(fused_data.airspeed_source, SPSSensorSource::UNKNOWN);
+    EXPECT_NEAR(fused_data.airspeed_kts, 180.0, 1.0);
+
+    const auto airspeed_channels = sps_->getSensorChannelData("airspeed");
+    ASSERT_GE(airspeed_channels.size(), 2U);
+    EXPECT_NEAR(airspeed_channels[0].raw_value, 179.0, 0.001);
+    EXPECT_NEAR(airspeed_channels[1].raw_value, 181.0, 0.001);
+}
+
+TEST_F(SPSSensorFusionInterfaceTest, InvalidAirspeedChannelIsNotReplaced) {
+    SPSSensorFusionContract contract;
+    ASSERT_EQ(provider_->initialize(contract), StatusCode::OK);
+
+    SensorData sensor_data;
+    sensor_data.airspeed_knots = 180.0;
+    sensor_data.state.airspeed = 180.0;
+
+    SensorStatus status;
+    status.airspeed_primary_valid = true;
+    status.airspeed_primary_kts = std::numeric_limits<double>::infinity();
+    status.airspeed_secondary_valid = true;
+    status.airspeed_secondary_kts = std::numeric_limits<double>::quiet_NaN();
+    status.airspeed_standby_valid = false;
+    status.updateAggregateStatus();
+
+    ASSERT_EQ(provider_->updateWithStatus(sensor_data, status), StatusCode::OK);
+
+    const auto channels = provider_->getChannelData("airspeed");
+    ASSERT_EQ(channels.size(), 2U);
+    EXPECT_FALSE(channels[0].is_valid);
+    EXPECT_TRUE(std::isinf(channels[0].raw_value));
+    EXPECT_TRUE(channels[1].is_valid);
+    EXPECT_DOUBLE_EQ(channels[1].raw_value, 180.0);
+}
+
 /**
  * @test Verify performance metrics tracking
  */
@@ -616,11 +681,10 @@ TEST_F(SPSSensorFusionInterfaceTest, HasSensorRedundancyCheck) {
  * @test Verify getSensorFusionMode through StandardSPS
  */
 TEST_F(SPSSensorFusionInterfaceTest, GetSensorFusionModeCheck) {
-    // Before initialization, should return LEGACY
+    // Initialization configures the default fusion provider.
     std::string mode = sps_->getSensorFusionMode();
-    EXPECT_EQ(mode, "LEGACY");
+    EXPECT_EQ(mode, "NORMAL");
 
-    // After initialization
     sps_->createDefaultSensorFusionProvider();
     mode = sps_->getSensorFusionMode();
     // Should be NORMAL since no updates have degraded the system

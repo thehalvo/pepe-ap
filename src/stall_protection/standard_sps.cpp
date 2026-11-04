@@ -73,7 +73,8 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       hardware_interfaces_initialized_(false),
       autopilot_interface_(nullptr),
       sensor_fusion_interface_(nullptr),
-      sensor_fusion_interface_active_(false) {
+      sensor_fusion_interface_active_(false),
+      sensor_fusion_failure_logged_(false) {
 
     if (envelope_calculator_) {
         const StatusCode envelope_status = envelope_calculator_->initialize();
@@ -226,6 +227,27 @@ StatusCode StandardSPS::initialize() {
     AP_REQUIREMENT_TRACE("STALL-1.1", "Initialize monitoring of AoA, airspeed trends, and pitch rates for stall detection");
     AP_REQUIREMENT_TRACE("STALL-3.1", "Initialize DAL A stall protection logic with DO-178C MC/DC coverage");
 
+    std::shared_ptr<ISPSSensorFusionInterface> configured_sensor_fusion;
+    bool sensor_fusion_active = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        configured_sensor_fusion = sensor_fusion_interface_;
+        sensor_fusion_active = sensor_fusion_interface_active_;
+    }
+
+    if (configured_sensor_fusion == nullptr) {
+        const StatusCode sensor_fusion_status = createDefaultSensorFusionProvider();
+        if (sensor_fusion_status != StatusCode::OK) {
+            AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                            "Failed to configure SPS sensor fusion provider");
+            return sensor_fusion_status;
+        }
+    } else if (!sensor_fusion_active || !configured_sensor_fusion->isReady()) {
+        AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                        "Configured SPS sensor fusion provider is not ready");
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+
     BayesianModelHyperparams bayesian_hyperparams;
     bayesian_hyperparams.num_particles = kProductionBayesianParticleCount;
     bayesian_hyperparams.monte_carlo_samples = kProductionBayesianMonteCarloSampleCount;
@@ -239,6 +261,8 @@ StatusCode StandardSPS::initialize() {
     }
     
     std::lock_guard<std::mutex> lock(mutex_);
+
+    sensor_fusion_failure_logged_ = false;
     
     // Reset to initial state
     state_ = StallProtectionState::NORMAL;
@@ -377,12 +401,101 @@ StatusCode StandardSPS::initialize() {
     return StatusCode::OK;
 }
 
-StatusCode StandardSPS::update(const AircraftState& state) {
+StatusCode StandardSPS::update(const AircraftState& input_state) {
     // Start comprehensive timing validation per DO-178C Section 5.2
     VALIDATE_FCC_TIMING("StandardSPS", "update");
     auto timingValidator = TimingValidation::getInstance().createValidator("StandardSPS", "update");
+
+    AircraftState validated_state = input_state;
+    SPSFusedSensorData fused_sensor_data{};
+    bool fused_aoa_valid = false;
+    bool sensor_fusion_update_failed = false;
+    std::shared_ptr<ISPSSensorFusionInterface> sensor_fusion_provider;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (sensor_fusion_interface_active_) {
+            sensor_fusion_provider = sensor_fusion_interface_;
+        }
+    }
+
+    if (sensor_fusion_provider && sensor_fusion_provider->isReady()) {
+        const AircraftState normalized_state = normalizeAoASensorState(input_state);
+        SensorData fusion_input;
+        fusion_input.state = normalized_state;
+        fusion_input.airspeed_knots = normalized_state.airspeed;
+        fusion_input.airspeed_valid = std::isfinite(normalized_state.airspeed) &&
+                                      normalized_state.airspeed > 0.0;
+        fusion_input.altitude_ft = normalized_state.altitude;
+        fusion_input.altitude_valid = std::isfinite(normalized_state.altitude);
+        fusion_input.attitude = normalized_state.attitude;
+        fusion_input.attitude_valid = std::isfinite(normalized_state.attitude.pitch) &&
+                                      std::isfinite(normalized_state.attitude.roll) &&
+                                      std::isfinite(normalized_state.attitude.yaw);
+        fusion_input.aoa_deg = normalized_state.angle_of_attack;
+        fusion_input.aoa_valid = std::isfinite(normalized_state.angle_of_attack);
+        fusion_input.timestamp = normalized_state.timestamp;
+
+        SensorStatus sensor_status = normalized_state.sensor_status;
+        if (std::isnan(sensor_status.airspeed_primary_kts)) {
+            sensor_status.airspeed_primary_kts = normalized_state.airspeed;
+        }
+        if (std::isnan(sensor_status.airspeed_secondary_kts)) {
+            sensor_status.airspeed_secondary_kts = normalized_state.airspeed;
+        }
+        if (std::isnan(sensor_status.airspeed_standby_kts)) {
+            sensor_status.airspeed_standby_kts = normalized_state.airspeed;
+        }
+        const bool has_valid_airspeed = fusion_input.airspeed_valid ||
+            (std::isfinite(sensor_status.airspeed_primary_kts) &&
+             sensor_status.airspeed_primary_kts > 0.0) ||
+            (std::isfinite(sensor_status.airspeed_secondary_kts) &&
+             sensor_status.airspeed_secondary_kts > 0.0) ||
+            (std::isfinite(sensor_status.airspeed_standby_kts) &&
+             sensor_status.airspeed_standby_kts > 0.0);
+        sensor_status.airspeed_primary_valid =
+            sensor_status.airspeed_primary_valid && has_valid_airspeed;
+        sensor_status.airspeed_secondary_valid =
+            sensor_status.airspeed_secondary_valid && has_valid_airspeed;
+        sensor_status.airspeed_standby_valid =
+            sensor_status.airspeed_standby_valid && has_valid_airspeed;
+        sensor_status.updateAggregateStatus();
+
+        const StatusCode fusion_status =
+            sensor_fusion_provider->updateWithStatus(fusion_input, sensor_status);
+        if (fusion_status == StatusCode::OK) {
+            fused_sensor_data = sensor_fusion_provider->getFusedData();
+            fused_aoa_valid = fused_sensor_data.aoa_source != SPSSensorSource::UNKNOWN &&
+                              std::isfinite(fused_sensor_data.aoa_deg);
+            if (fused_aoa_valid) {
+                validated_state.angle_of_attack = fused_sensor_data.aoa_deg;
+            }
+            if (fused_sensor_data.airspeed_source != SPSSensorSource::UNKNOWN &&
+                std::isfinite(fused_sensor_data.airspeed_kts) &&
+                fused_sensor_data.airspeed_kts > 0.0) {
+                validated_state.airspeed = fused_sensor_data.airspeed_kts;
+            }
+            if (fused_sensor_data.pitch_rate_source != SPSSensorSource::UNKNOWN &&
+                std::isfinite(fused_sensor_data.pitch_rate_deg_s)) {
+                validated_state.pitch_rate = fused_sensor_data.pitch_rate_deg_s;
+            }
+        } else {
+            sensor_fusion_update_failed = true;
+        }
+    } else if (sensor_fusion_provider) {
+        sensor_fusion_update_failed = true;
+    }
+
+    const AircraftState& state = validated_state;
     
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (sensor_fusion_update_failed && !sensor_fusion_failure_logged_) {
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                     "SPS sensor fusion update failed; using validated state fallback");
+        sensor_fusion_failure_logged_ = true;
+    } else if (!sensor_fusion_update_failed) {
+        sensor_fusion_failure_logged_ = false;
+    }
     
     auto update_start_time = std::chrono::steady_clock::now();
     ++total_update_count_;
@@ -496,7 +609,10 @@ StatusCode StandardSPS::update(const AircraftState& state) {
         // Normal AOA-based stall detection
         // SR-SP-05: Use voted AoA value from sensor voting when available
         // This ensures we use the cross-checked triplex sensor value for stall detection
-        if (aoa_voting_result_.voting_valid && aoa_voting_result_.confidence >= 0.7) {
+        if (fused_aoa_valid) {
+            const double stall_aoa = calculateStallAoA(state);
+            aoa_margin_ = stall_aoa - fused_sensor_data.aoa_deg;
+        } else if (aoa_voting_result_.voting_valid && aoa_voting_result_.confidence >= 0.7) {
             // Calculate stall AoA and use voted AoA for margin
             double stall_aoa = calculateStallAoA(state);
             aoa_margin_ = stall_aoa - aoa_voting_result_.voted_aoa_deg;
@@ -4549,7 +4665,7 @@ StatusCode StandardSPS::initializeSensorFusionInterface(const SPSSensorFusionCon
 
     // Create a new sensor fusion provider if one doesn't exist
     if (!sensor_fusion_interface_) {
-        sensor_fusion_interface_ = std::make_unique<SPSSensorFusionProvider>();
+        sensor_fusion_interface_ = std::make_shared<SPSSensorFusionProvider>();
     }
 
     StatusCode status = sensor_fusion_interface_->initialize(contract);

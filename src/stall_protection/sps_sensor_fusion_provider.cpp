@@ -519,17 +519,29 @@ void SPSSensorFusionProvider::updateAirspeedChannels(const SensorData& sensor_da
                                                        const SensorStatus& sensor_status) {
     airspeed_channels_.clear();
     auto now = std::chrono::steady_clock::now();
+    const auto resolveAirspeed = [&sensor_data](double channel_value) {
+        if (!std::isnan(channel_value)) {
+            return channel_value;
+        }
+        if (std::isfinite(sensor_data.airspeed_knots) &&
+            sensor_data.airspeed_knots > 0.0) {
+            return sensor_data.airspeed_knots;
+        }
+        return sensor_data.state.airspeed;
+    };
 
     // Primary airspeed
     SPSSensorChannelData primary;
     primary.sensor_id = "AIRSPEED_PRIMARY";
     primary.source_type = SPSSensorSource::PRIMARY;
-    primary.raw_value = sensor_data.airspeed_knots;
-    primary.filtered_value = sensor_data.airspeed_knots;
+    primary.raw_value = resolveAirspeed(sensor_status.airspeed_primary_kts);
+    primary.filtered_value = primary.raw_value;
     primary.uncertainty = 2.0;  // Default uncertainty in knots
-    primary.health = sensor_status.airspeed_primary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-    primary.quality_factor = sensor_status.airspeed_primary_valid ? 1.0 : 0.0;
-    primary.is_valid = sensor_status.airspeed_primary_valid;
+    primary.is_valid = sensor_status.airspeed_primary_valid &&
+                       std::isfinite(primary.filtered_value) &&
+                       primary.filtered_value > 0.0;
+    primary.health = primary.is_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+    primary.quality_factor = primary.is_valid ? 1.0 : 0.0;
     primary.contributed_to_fusion = false;
     primary.timestamp = now;
     primary.latency_ms = 0.0;
@@ -539,12 +551,14 @@ void SPSSensorFusionProvider::updateAirspeedChannels(const SensorData& sensor_da
     SPSSensorChannelData secondary;
     secondary.sensor_id = "AIRSPEED_SECONDARY";
     secondary.source_type = SPSSensorSource::SECONDARY;
-    secondary.raw_value = sensor_data.airspeed_knots;  // Would use actual secondary if available
-    secondary.filtered_value = sensor_data.airspeed_knots;
+    secondary.raw_value = resolveAirspeed(sensor_status.airspeed_secondary_kts);
+    secondary.filtered_value = secondary.raw_value;
     secondary.uncertainty = 2.0;
-    secondary.health = sensor_status.airspeed_secondary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-    secondary.quality_factor = sensor_status.airspeed_secondary_valid ? 1.0 : 0.0;
-    secondary.is_valid = sensor_status.airspeed_secondary_valid;
+    secondary.is_valid = sensor_status.airspeed_secondary_valid &&
+                         std::isfinite(secondary.filtered_value) &&
+                         secondary.filtered_value > 0.0;
+    secondary.health = secondary.is_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+    secondary.quality_factor = secondary.is_valid ? 1.0 : 0.0;
     secondary.contributed_to_fusion = false;
     secondary.timestamp = now;
     secondary.latency_ms = 0.0;
@@ -555,12 +569,13 @@ void SPSSensorFusionProvider::updateAirspeedChannels(const SensorData& sensor_da
         SPSSensorChannelData standby;
         standby.sensor_id = "AIRSPEED_STANDBY";
         standby.source_type = SPSSensorSource::TERTIARY;
-        standby.raw_value = sensor_data.airspeed_knots;
-        standby.filtered_value = sensor_data.airspeed_knots;
+        standby.raw_value = resolveAirspeed(sensor_status.airspeed_standby_kts);
+        standby.filtered_value = standby.raw_value;
         standby.uncertainty = 3.0;  // Higher uncertainty for standby
-        standby.health = SensorHealth::HEALTHY;
-        standby.quality_factor = 0.8;  // Lower quality for standby
-        standby.is_valid = true;
+        standby.is_valid = std::isfinite(standby.filtered_value) &&
+                           standby.filtered_value > 0.0;
+        standby.health = standby.is_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+        standby.quality_factor = standby.is_valid ? 0.8 : 0.0;  // Lower quality for standby
         standby.contributed_to_fusion = false;
         standby.timestamp = now;
         standby.latency_ms = 0.0;
