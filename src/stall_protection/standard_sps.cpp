@@ -4312,9 +4312,13 @@ void StandardSPS::updateAutopilotCoordination() {
         autopilot_coordination_state_.authority_blend_factor = 0.0;
 
         if (autopilot_interface_) {
-            autopilot_interface_->notifyOverrideActivation(
+            const StatusCode notification_status =
+                autopilot_interface_->notifyOverrideActivation(
                 new_authority,
                 autopilot_coordination_state_.sps_pitch_command);
+            if (notification_status != StatusCode::OK) {
+                autopilot_coordination_state_.coordination_conflicts++;
+            }
         }
 
         std::cout << "FR-SP-06: SPS override activated, authority: "
@@ -4325,7 +4329,11 @@ void StandardSPS::updateAutopilotCoordination() {
         autopilot_coordination_state_.authority_blend_factor = 0.0;
 
         if (autopilot_interface_) {
-            autopilot_interface_->notifyOverrideDeactivation();
+            const StatusCode notification_status =
+                autopilot_interface_->notifyOverrideDeactivation();
+            if (notification_status != StatusCode::OK) {
+                autopilot_coordination_state_.coordination_conflicts++;
+            }
         }
 
         std::cout << "FR-SP-06: SPS override deactivated" << std::endl;
@@ -4380,10 +4388,41 @@ void StandardSPS::updateAutopilotCoordination() {
 
     // Update pitch command tracking
     if (autopilot_interface_) {
-        autopilot_coordination_state_.autopilot_pitch_command =
+        const bool autopilot_engaged = autopilot_interface_->isAutopilotEngaged();
+        autopilot_coordination_state_.current_mode =
+            autopilot_interface_->getCurrentMode();
+
+        if (autopilot_coordination_state_.disconnect_pending &&
+            !autopilot_engaged) {
+            autopilot_coordination_state_.disconnect_confirm_time =
+                std::chrono::steady_clock::now();
+            const double response_time_ms =
+                std::chrono::duration<double, std::milli>(
+                    autopilot_coordination_state_.disconnect_confirm_time -
+                    autopilot_coordination_state_.disconnect_request_time).count();
+            autopilot_coordination_state_.disconnect_response_time_ms =
+                response_time_ms;
+            autopilot_coordination_state_.disconnect_timing_compliant =
+                response_time_ms <= AUTOPILOT_DISCONNECT_TIMEOUT_MS;
+            autopilot_coordination_state_.disconnect_pending = false;
+            autopilot_coordination_state_.engagement_status =
+                AutopilotEngagementStatus::DISCONNECT_CONFIRMED;
+            autopilot_coordination_state_.disconnect_confirmations++;
+        } else if (autopilot_coordination_state_.disconnect_pending) {
+            autopilot_coordination_state_.engagement_status =
+                AutopilotEngagementStatus::DISCONNECT_REQUESTED;
+        } else {
+            autopilot_coordination_state_.engagement_status = autopilot_engaged
+                ? AutopilotEngagementStatus::ENGAGED
+                : AutopilotEngagementStatus::DISENGAGED;
+        }
+
+        const double pitch_command =
             autopilot_interface_->getAutopilotPitchCommand();
+        autopilot_coordination_state_.autopilot_pitch_command =
+            std::isfinite(pitch_command) ? pitch_command : 0.0;
         autopilot_coordination_state_.autopilot_pitch_command_active =
-            autopilot_interface_->isAutopilotEngaged() &&
+            autopilot_engaged &&
             std::abs(autopilot_coordination_state_.autopilot_pitch_command) > 0.1;
     }
 }

@@ -304,6 +304,8 @@ public:
      * @return Current control commands
      */
     ControlCommands getControlCommands() const;
+
+    ControlCommands getAutopilotCommands() const;
     
     /**
      * @brief Set control commands (for autopilot integration)
@@ -583,6 +585,9 @@ public:
      * @param sps Stall protection system
      */
     void setSPS(std::shared_ptr<StallProtectionSystem> sps);
+
+    bool isStallProtectionSystemConnected(
+        const StallProtectionSystem* sps) const;
 
     void setFCCFEPCoordinationModule(
         std::shared_ptr<FCCFEPCoordinationModule> coordinator);

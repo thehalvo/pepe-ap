@@ -986,6 +986,11 @@ ControlCommands FlightControlComputer::getControlCommands() const {
     return control_commands_;
 }
 
+ControlCommands FlightControlComputer::getAutopilotCommands() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return autopilot_commands_;
+}
+
 // Get the FCC health status with integrated BIT results
 bool FlightControlComputer::isHealthy() const {
     bool base_healthy = false;
@@ -3626,6 +3631,12 @@ void FlightControlComputer::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
         control_law_->setSPS(sps_);
     }
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Stall protection system configured");
+}
+
+bool FlightControlComputer::isStallProtectionSystemConnected(
+    const StallProtectionSystem* sps) const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return sps != nullptr && sps_.get() == sps;
 }
 
 void FlightControlComputer::setFCCFEPCoordinationModule(

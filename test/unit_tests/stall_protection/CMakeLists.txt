@@ -173,6 +173,15 @@ target_link_libraries(sps_autopilot_coordination_test PRIVATE
 # Register the test
 add_test(NAME sps_autopilot_coordination_test COMMAND sps_autopilot_coordination_test)
 
+add_executable(sps_autopilot_interface_test sps_autopilot_interface_test.cpp)
+target_link_libraries(sps_autopilot_interface_test PRIVATE
+    gtest
+    gtest_main
+    autopilot_system
+)
+
+add_test(NAME sps_autopilot_interface_test COMMAND sps_autopilot_interface_test)
+
 # SR-SP-05: SPS Sensor Fusion Interface unit tests
 add_executable(sps_sensor_fusion_interface_test sps_sensor_fusion_interface_test.cpp)
 target_link_libraries(sps_sensor_fusion_interface_test PRIVATE

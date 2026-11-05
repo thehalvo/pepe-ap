@@ -195,14 +195,17 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(fcc->start(), StatusCode::OK);
 
-    const SensorData sensor_data = createValidProtectionSensorData();
+    SensorData sensor_data = createValidProtectionSensorData();
     ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
 
     const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(500);
-    while (sps->protect_count.load(std::memory_order_acquire) == 0 &&
+                          std::chrono::seconds(2);
+    while (actuator->lastCommand().position <= 10.0 &&
            std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        sensor_data.state.timestamp = sensor_data.timestamp;
+        ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
     fcc->stop();

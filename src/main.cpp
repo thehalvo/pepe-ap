@@ -16,6 +16,7 @@
 #include "flight_envelope_protection.h"
 #include "flight_data_recorder_interface.h"
 #include "stall_protection.h"
+#include "sps_autopilot_interface.h"
 #include "advanced_fault_handling/arinc653_health_monitor.h"
 #include "aircraft_configuration.h"
 #include "fms_interface.h"
@@ -202,6 +203,18 @@ int main(int argc, char** argv) {
     }
     afdm->setFCCCommandInterface(afdm_fcc_command_interface);
     fcc->setAFDMCommandInterface(afdm_fcc_command_interface);
+    fcc->setSPS(sps);
+
+    auto sps_autopilot_interface =
+        std::make_shared<AFDMFCCSPSAutopilotInterface>(sps, afdm, fcc);
+    if (!sps_autopilot_interface->isConfigured() ||
+        sps->setAutopilotInterface(sps_autopilot_interface.get()) != StatusCode::OK) {
+        std::cerr << "Failed to connect stall protection to the AFDM and FCC command path"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to connect stall protection to the AFDM and FCC command path");
+        return 1;
+    }
 
     auto coordination_framework =
         std::make_shared<CrossSystemCoordinationFramework>();
@@ -326,7 +339,6 @@ int main(int argc, char** argv) {
         };
 
     fcc->setFEP(fep);
-    fcc->setSPS(sps);
     fcc->setFMSNavigationInterface(fcc_fms_navigation);
 
     auto system_integration = createSystemIntegrationCoordinator();

@@ -257,6 +257,7 @@ add_library(autopilot_system STATIC
     arinc429_air_data_labels.cpp
     # Additional source files for complete build
     afd_sps_coordinator.cpp
+    sps_autopilot_interface.cpp
     aircraft_system_integration.cpp
     arp4754a_ssa_integration.cpp
     bit_scheduler.cpp
