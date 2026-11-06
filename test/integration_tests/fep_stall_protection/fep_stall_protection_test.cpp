@@ -41,6 +41,7 @@
 #include "../test_fixtures.h"
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
+#include "fep_stall_protection_coordinator.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -92,6 +93,39 @@ protected:
     ControlCommands neutral_commands_;
     ControlCommands dangerous_commands_;
 };
+
+TEST_F(FEPStallProtectionIntegrationTest, RuntimeCoordinatorRelaysProtectionStatus) {
+    auto runtime_fep = std::make_shared<StandardFEP>(config_);
+    auto runtime_sps = std::make_shared<StandardSPS>(config_);
+    ASSERT_EQ(runtime_fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(runtime_sps->initialize(), StatusCode::OK);
+
+    FEPStallProtectionCoordinator coordinator(runtime_fep, runtime_sps);
+    ASSERT_EQ(coordinator.initialize(), StatusCode::OK);
+    ASSERT_TRUE(coordinator.isInitialized());
+
+    int changed_status_count = 0;
+    bool received_bank_protection = false;
+    ASSERT_EQ(runtime_sps->registerCoordinationCallback(
+        [&](const ProtectionStatus& status) {
+            ++changed_status_count;
+            if (status.system == ProtectionSystem::BANK_ANGLE_PROTECTION &&
+                status.active) {
+                received_bank_protection = true;
+            }
+        }), StatusCode::OK);
+
+    AircraftState state = normal_state_;
+    state.attitude.roll = 50.0;
+    ASSERT_EQ(runtime_fep->update(state), StatusCode::OK);
+    ASSERT_EQ(runtime_sps->update(state), StatusCode::OK);
+    ASSERT_EQ(coordinator.synchronize(), StatusCode::OK);
+    EXPECT_TRUE(received_bank_protection);
+
+    const int statuses_after_change = changed_status_count;
+    ASSERT_EQ(coordinator.synchronize(), StatusCode::OK);
+    EXPECT_EQ(changed_status_count, statuses_after_change);
+}
 
 /**
  * @brief Test FEP response to high AoA according to section 4.1 and 4.2

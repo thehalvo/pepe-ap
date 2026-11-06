@@ -23,6 +23,7 @@
 #include "fep_display_status_builder.h"
 #include "fcc_fep_coordinator.h"
 #include "afd_sps_coordinator.h"
+#include "fep_stall_protection_coordinator.h"
 #include "fcc_memory_protection_controller.h"
 #include "sensor_reasonableness_bounds.h"
 #include "arinc653_health_monitor.h"
@@ -1862,11 +1863,13 @@ SensorData FlightControlComputer::normalizeSensorData(const SensorData& sensor_d
 StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& state) {
     std::shared_ptr<FlightEnvelopeProtection> fep;
     std::shared_ptr<StallProtectionSystem> sps;
+    std::shared_ptr<FEPStallProtectionCoordinator> fep_sps_coordinator;
 
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         fep = fep_;
         sps = sps_;
+        fep_sps_coordinator = fep_sps_coordinator_;
     }
 
     StatusCode result = StatusCode::OK;
@@ -1885,6 +1888,15 @@ StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& s
         if (sps_status != StatusCode::OK) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "Stall protection state update failed");
+            result = StatusCode::ERROR_GENERAL;
+        }
+    }
+
+    if (result == StatusCode::OK && fep && sps && fep_sps_coordinator) {
+        const StatusCode coordination_status = fep_sps_coordinator->synchronize();
+        if (coordination_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FEP and stall protection status coordination failed");
             result = StatusCode::ERROR_GENERAL;
         }
     }
@@ -3649,6 +3661,12 @@ void FlightControlComputer::setAFDSPSCoordinationModule(
     std::shared_ptr<AFDSPSCoordinationModule> coordinator) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     afd_sps_coordinator_ = std::move(coordinator);
+}
+
+void FlightControlComputer::setFEPStallProtectionCoordinator(
+    std::shared_ptr<FEPStallProtectionCoordinator> coordinator) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    fep_sps_coordinator_ = std::move(coordinator);
 }
 
 // Get current flight phase

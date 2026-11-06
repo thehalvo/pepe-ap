@@ -11,6 +11,7 @@
 #include "cross_system_coordination_framework.h"
 #include "fcc_fep_coordinator.h"
 #include "afd_sps_coordinator.h"
+#include "fep_stall_protection_coordinator.h"
 #include "sensor_data_coordinator.h"
 #include "system_integration_coordinator.h"
 #include "flight_envelope_protection.h"
@@ -222,10 +223,13 @@ int main(int argc, char** argv) {
         fcc, fep, coordination_framework);
     auto afd_sps_coordinator = createAFDSPSCoordinator(
         afdm, sps, coordination_framework);
+    auto fep_sps_coordinator = std::make_shared<FEPStallProtectionCoordinator>(
+        fep, sps);
     auto sensor_data_coordinator = createSensorCoordinator(
         coordination_framework, data_fusion);
 
-    if (!fcc_fep_coordinator || !afd_sps_coordinator || !sensor_data_coordinator ||
+    if (!fcc_fep_coordinator || !afd_sps_coordinator ||
+        !fep_sps_coordinator || !sensor_data_coordinator ||
         fcc_fep_coordinator->initialize() != StatusCode::OK ||
         afd_sps_coordinator->initialize() != StatusCode::OK ||
         sensor_data_coordinator->initialize() != StatusCode::OK) {
@@ -449,6 +453,15 @@ int main(int argc, char** argv) {
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize stall protection system");
         return 1;
     }
+
+    if (fep_sps_coordinator->initialize() != StatusCode::OK ||
+        !fep_sps_coordinator->isInitialized()) {
+        std::cerr << "Failed to register FEP and stall protection coordination" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to register FEP and stall protection coordination");
+        return 1;
+    }
+    fcc->setFEPStallProtectionCoordinator(fep_sps_coordinator);
     
     if (afdm->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize autopilot flight director" << std::endl;

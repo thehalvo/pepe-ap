@@ -2024,8 +2024,13 @@ StatusCode StandardSPS::notifyProtectionStatus(const ProtectionStatus& status) {
 
         // Add to or update other protection systems
         bool found = false;
+        bool changed = true;
         for (auto& sys : other_protection_systems_) {
             if (sys.system == status.system) {
+                changed = sys.priority != status.priority ||
+                          sys.active != status.active ||
+                          sys.activation_time != status.activation_time ||
+                          sys.reason != status.reason;
                 sys = status;
                 found = true;
                 break;
@@ -2036,7 +2041,9 @@ StatusCode StandardSPS::notifyProtectionStatus(const ProtectionStatus& status) {
             other_protection_systems_.push_back(status);
         }
 
-        callbacks = coordination_callbacks_;
+        if (changed) {
+            callbacks = coordination_callbacks_;
+        }
     }
 
     for (const auto& callback : callbacks) {

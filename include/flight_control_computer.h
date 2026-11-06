@@ -43,6 +43,7 @@ class FlightEnvelopeProtection;
 class StallProtectionSystem;
 class FCCFEPCoordinationModule;
 class AFDSPSCoordinationModule;
+class FEPStallProtectionCoordinator;
 class ControlSurfaceMixer;
 class ControlSurfaceActuatorManager;
 class FCCFMSNavigationInterface;
@@ -594,6 +595,9 @@ public:
 
     void setAFDSPSCoordinationModule(
         std::shared_ptr<AFDSPSCoordinationModule> coordinator);
+
+    void setFEPStallProtectionCoordinator(
+        std::shared_ptr<FEPStallProtectionCoordinator> coordinator);
 
     /**
      * @brief Set watchdog monitor for control loop monitoring
@@ -1528,6 +1532,7 @@ private:
     std::shared_ptr<StallProtectionSystem> sps_;
     std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator_;
     std::shared_ptr<AFDSPSCoordinationModule> afd_sps_coordinator_;
+    std::shared_ptr<FEPStallProtectionCoordinator> fep_sps_coordinator_;
 
     // Control surface deflection components
     std::unique_ptr<ControlSurfaceMixer> control_surface_mixer_;
