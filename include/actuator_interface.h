@@ -11,6 +11,12 @@
 #include <map>
 #include <vector>
 
+namespace autopilot {
+namespace hal {
+class StickPusherMotorHAL;
+}
+}
+
 namespace ap {
 
 /**
@@ -367,6 +373,10 @@ public:
 
     static std::unique_ptr<StickPusherInterface> createStickPusherProduction(
         const ActuatorConfig& config);
+
+    static std::unique_ptr<StickPusherInterface> createStickPusherProduction(
+        const ActuatorConfig& config,
+        std::unique_ptr<autopilot::hal::StickPusherMotorHAL> motor_hal);
     
     /**
      * @brief Create a stick shaker interface

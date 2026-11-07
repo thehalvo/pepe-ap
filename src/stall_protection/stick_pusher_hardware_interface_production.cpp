@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -47,7 +48,14 @@ double clampForce(double force, double maximum) {
 class StickPusherHardwareInterfaceProduction : public StickPusherInterface {
 public:
     StickPusherHardwareInterfaceProduction()
-        : enabled_(false),
+        : StickPusherHardwareInterfaceProduction(
+              autopilot::hal::StickPusherMotorHALFactory::createMotorHAL(
+                  autopilot::hal::HardwarePlatform::CORTEX_M7, false)) {}
+
+    explicit StickPusherHardwareInterfaceProduction(
+        std::unique_ptr<autopilot::hal::StickPusherMotorHAL> motor_hal)
+        : motor_hal_(std::move(motor_hal)),
+          enabled_(false),
           pusher_active_(false),
           release_in_progress_(false),
           self_test_passed_(false),
@@ -87,9 +95,6 @@ public:
         metrics_.position_tracking_error = 0.0;
         metrics_.force_tracking_error = 0.0;
         metrics_.update_rate_hz = 0.0;
-
-        motor_hal_ = autopilot::hal::StickPusherMotorHALFactory::createMotorHAL(
-            autopilot::hal::HardwarePlatform::CORTEX_M7, false);
     }
 
     ~StickPusherHardwareInterfaceProduction() override {
@@ -106,6 +111,12 @@ public:
     }
 
     StatusCode initialize(const ActuatorConfig& config) override {
+        if (!motor_hal_) {
+            AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                         "Stick pusher motor HAL is unavailable");
+            return reportHardwareUnavailable();
+        }
+
         {
             std::lock_guard<std::mutex> lock(mutex_);
 
@@ -183,6 +194,10 @@ public:
     }
 
     StatusCode sendCommand(const ActuatorCommand& command) override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable();
+        }
+
         const auto command_start = std::chrono::steady_clock::now();
         bool engage = command.engage;
         double force = engage ? clampForce(command.force, max_force_limit_) : 0.0;
@@ -247,6 +262,10 @@ public:
     }
 
     StatusCode getStatus(ActuatorStatus& status) override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable(&status);
+        }
+
         autopilot::hal::StickPusherFeedback feedback;
         const autopilot::hal::HALResult read_status = motor_hal_->readFeedback(feedback);
         if (read_status != autopilot::hal::HALResult::SUCCESS) {
@@ -263,6 +282,10 @@ public:
     }
 
     StatusCode performSelfTest() override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable();
+        }
+
         autopilot::hal::StickPusherBITResult bit_result;
         const autopilot::hal::HALResult result =
             motor_hal_->executePowerOnSelfTest(bit_result);
@@ -284,6 +307,10 @@ public:
     }
 
     StatusCode setEnabled(bool enable) override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable();
+        }
+
         if (enable) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -350,6 +377,10 @@ public:
     }
 
     StatusCode setForceGradient(const ForceGradient& gradient) override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable();
+        }
+
         const autopilot::hal::HALResult result = motor_hal_->configureForceFeedback(
             static_cast<float>(gradient.damping_coefficient),
             static_cast<float>(gradient.centering_force),
@@ -373,6 +404,10 @@ public:
     StatusCode activatePusher(double initial_force,
                               double ramp_rate,
                               double max_force) override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable();
+        }
+
         initial_force = clampForce(initial_force, max_force_limit_);
         max_force = clampForce(max_force, max_force_limit_);
         max_force = std::max(initial_force, max_force);
@@ -419,6 +454,10 @@ public:
     }
 
     StatusCode deactivatePusher(double release_rate) override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable();
+        }
+
         release_rate = std::max(0.1, std::min(2.0, release_rate));
         std::lock_guard<std::mutex> lock(mutex_);
         if (!pusher_active_ && !release_in_progress_) {
@@ -434,6 +473,10 @@ public:
 
     StatusCode applyForceModulation(double amplitude,
                                     double frequency_hz) override {
+        if (!motor_hal_) {
+            return reportHardwareUnavailable();
+        }
+
         amplitude = std::max(0.0, std::min(0.5, amplitude));
         frequency_hz = std::max(0.0, std::min(20.0, frequency_hz));
         std::lock_guard<std::mutex> lock(mutex_);
@@ -448,16 +491,46 @@ public:
     }
 
     double getPilotForce() const override {
+        if (!motor_hal_) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         return static_cast<double>(motor_hal_->readPilotForce());
     }
 
     bool isPilotOverriding(double threshold) const override {
+        if (!motor_hal_) {
+            return false;
+        }
         const double pilot_force = getPilotForce();
         std::lock_guard<std::mutex> lock(mutex_);
         return pusher_active_ && pilot_force < -std::max(0.0, threshold);
     }
 
 private:
+    StatusCode reportHardwareUnavailable(ActuatorStatus* status = nullptr) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        enabled_ = false;
+        self_test_passed_ = false;
+        pusher_active_ = false;
+        release_in_progress_ = false;
+        target_force_ = 0.0;
+        commanded_force_ = 0.0;
+        modulation_active_ = false;
+        health_status_ = ActuatorHealth::FAILED;
+        fault_code_ |= 0x1000U;
+
+        if (status) {
+            status->health = health_status_;
+            status->position_valid = false;
+            status->rate_valid = false;
+            status->force_valid = false;
+            status->fault_code = fault_code_;
+            status->timestamp = std::chrono::steady_clock::now();
+        }
+
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
     struct ActivationProfile {
         double initial_force{0.0};
         double max_force{0.0};
@@ -618,6 +691,14 @@ private:
 
     ActuatorStatus makeStatusAndCallbacks(
         std::vector<std::function<void(const ActuatorStatus&)>>& callbacks) {
+        if (!motor_hal_) {
+            ActuatorStatus status;
+            reportHardwareUnavailable(&status);
+            std::lock_guard<std::mutex> lock(mutex_);
+            callbacks = status_callbacks_;
+            return status;
+        }
+
         autopilot::hal::StickPusherFeedback feedback;
         const autopilot::hal::HALResult read_status = motor_hal_->readFeedback(feedback);
 
@@ -638,6 +719,10 @@ private:
     }
 
     void runContinuousBITIfDue() {
+        if (!motor_hal_) {
+            return;
+        }
+
         bool due = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -668,6 +753,11 @@ private:
         uint32_t update_count = 0U;
 
         while (monitoring_thread_running_.load()) {
+            if (!motor_hal_) {
+                reportHardwareUnavailable();
+                break;
+            }
+
             const float output_force = updateActuatorCommand();
             const autopilot::hal::HALResult command_status =
                 motor_hal_->setForceCommand(output_force);
@@ -720,12 +810,12 @@ private:
             release_in_progress_ = false;
             target_force_ = 0.0;
             commanded_force_ = 0.0;
-            switch_channel = !motor_hal_->isRedundantChannelActive();
+            switch_channel = motor_hal_ && !motor_hal_->isRedundantChannelActive();
         }
 
         AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                      "Stick pusher hardware fault: " + description);
-        if (switch_channel) {
+        if (motor_hal_ && switch_channel) {
             const autopilot::hal::HALResult switch_status =
                 motor_hal_->switchToRedundantChannel();
             if (switch_status == autopilot::hal::HALResult::SUCCESS) {
@@ -796,6 +886,14 @@ std::unique_ptr<StickPusherInterface> ActuatorInterfaceFactory::createStickPushe
     const ActuatorConfig& config) {
     (void)config;
     return std::make_unique<StickPusherHardwareInterfaceProduction>();
+}
+
+std::unique_ptr<StickPusherInterface> ActuatorInterfaceFactory::createStickPusherProduction(
+    const ActuatorConfig& config,
+    std::unique_ptr<autopilot::hal::StickPusherMotorHAL> motor_hal) {
+    (void)config;
+    return std::make_unique<StickPusherHardwareInterfaceProduction>(
+        std::move(motor_hal));
 }
 
 } // namespace ap

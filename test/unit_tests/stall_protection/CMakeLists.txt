@@ -9,6 +9,16 @@ target_link_libraries(sps_test PRIVATE
 # Register the test
 add_test(NAME sps_test COMMAND sps_test)
 
+add_executable(stick_pusher_hardware_availability_test
+    stick_pusher_hardware_availability_test.cpp)
+target_link_libraries(stick_pusher_hardware_availability_test PRIVATE
+    gtest
+    gtest_main
+    sps_lib
+)
+add_test(NAME stick_pusher_hardware_availability_test
+    COMMAND stick_pusher_hardware_availability_test)
+
 # Stick Shaker/Pusher unit tests
 add_executable(stick_shaker_pusher_test stick_shaker_pusher_test.cpp)
 target_link_libraries(stick_shaker_pusher_test PRIVATE 

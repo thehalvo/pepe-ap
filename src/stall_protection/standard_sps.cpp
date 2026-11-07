@@ -15,6 +15,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <exception>
 
 namespace ap {
 
@@ -385,8 +386,8 @@ StatusCode StandardSPS::initialize() {
     // Initialize hardware interfaces
     StatusCode hw_status = initializeHardwareInterfaces();
     if (hw_status != StatusCode::OK) {
-        std::cout << "Warning: Hardware interfaces initialization failed, using software simulation" << std::endl;
-        // Continue with software simulation mode
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "Actuator interface initialization failed. Continuing with software simulation for unavailable actuators.");
     }
 
     // Initialize force calibration system
@@ -1726,13 +1727,14 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
             
             // Check for pilot override
             // FR-SP-06 & DR-SP-02: Handle pilot override with autopilot coordination
-            double pilot_force = std::abs(stick_pusher_hw_->getPilotForce());
-            if (stick_pusher_hw_->isPilotOverriding(PILOT_OVERRIDE_FORCE_THRESHOLD)) {
-                std::cout << "Pilot override detected on stick pusher, force: "
-                          << pilot_force << std::endl;
-
-                // Implement override logic per DR-SP-02 and FR-SP-06
-                handlePilotOverride(pilot_force);
+            if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
+                const double pilot_force = std::abs(stick_pusher_hw_->getPilotForce());
+                if (stick_pusher_hw_->isPilotOverriding(
+                        PILOT_OVERRIDE_FORCE_THRESHOLD)) {
+                    std::cout << "Pilot override detected on stick pusher, force: "
+                              << pilot_force << std::endl;
+                    handlePilotOverride(pilot_force);
+                }
             }
         }
     } else {
@@ -2890,6 +2892,9 @@ void StandardSPS::setThrustAsymmetryFactor(double factor) {
 
 StatusCode StandardSPS::initializeHardwareInterfaces() {
     AP_REQUIREMENT_TRACE("STALL-5.1", "Initialize physical stick pusher interface for hardware control");
+
+    stick_pusher_hw_.reset();
+    stick_shaker_hw_.reset();
     
     // Create stick pusher hardware interface
     ActuatorConfig pusher_config;
@@ -2904,35 +2909,46 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
     pusher_config.update_rate_hz = 100.0;
     pusher_config.feedback_rate_hz = 100.0;
     
-    stick_pusher_hw_ = ActuatorInterfaceFactory::createStickPusher(pusher_config);
-    if (stick_pusher_hw_) {
-        StatusCode status = stick_pusher_hw_->initialize(pusher_config);
-        if (status != StatusCode::OK) {
-            std::cout << "Failed to initialize stick pusher hardware" << std::endl;
-            stick_pusher_hw_.reset();
-        } else {
-            // Configure force gradient
-            ForceGradient gradient;
-            gradient.centering_force = 0.2;
-            gradient.damping_coefficient = 0.15;
-            gradient.breakout_force = 0.1;
-            gradient.stall_warning_force_increase = 1.5;  // 50% increase during stall warning
-            gradient.stall_buffet_amplitude = 0.2;
-            gradient.stall_buffet_frequency_hz = 8.0;
+    bool pusher_initialized = false;
+    try {
+        stick_pusher_hw_ = ActuatorInterfaceFactory::createStickPusher(pusher_config);
+        if (stick_pusher_hw_) {
+            const StatusCode status = stick_pusher_hw_->initialize(pusher_config);
+            if (status == StatusCode::OK) {
+                ForceGradient gradient;
+                gradient.centering_force = 0.2;
+                gradient.damping_coefficient = 0.15;
+                gradient.breakout_force = 0.1;
+                gradient.stall_warning_force_increase = 1.5;
+                gradient.stall_buffet_amplitude = 0.2;
+                gradient.stall_buffet_frequency_hz = 8.0;
 
-            base_force_gradient_ = gradient;
-            stick_pusher_hw_->setForceGradient(base_force_gradient_);
-            
-            // Register status callback
-            stick_pusher_hw_->registerStatusCallback(
-                [this](const ActuatorStatus& status) {
-                    // Update internal status based on hardware feedback
-                    if (status.health != ActuatorHealth::HEALTHY) {
-                        std::cout << "Stick pusher health degraded: " << static_cast<int>(status.health) << std::endl;
-                    }
+                base_force_gradient_ = gradient;
+                if (stick_pusher_hw_->setForceGradient(base_force_gradient_) ==
+                    StatusCode::OK) {
+                    stick_pusher_hw_->registerStatusCallback(
+                        [](const ActuatorStatus& status) {
+                            if (status.health != ActuatorHealth::HEALTHY) {
+                                AP_LOG_WARNING(
+                                    Subsystem::STALL_PROTECTION,
+                                    "Stick pusher actuator health is degraded");
+                            }
+                        });
+                    pusher_initialized = true;
                 }
-            );
+            }
         }
+    } catch (const std::exception&) {
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "Stick pusher interface setup raised an exception");
+    } catch (...) {
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "Stick pusher interface setup failed unexpectedly");
+    }
+    if (!pusher_initialized) {
+        stick_pusher_hw_.reset();
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "Stick pusher hardware is unavailable. Using software simulation.");
     }
     
     // Create stick shaker hardware interface
@@ -2943,21 +2959,32 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
     shaker_config.channel_number = 1;
     shaker_config.update_rate_hz = 100.0;
     
-    stick_shaker_hw_ = ActuatorInterfaceFactory::createStickShaker(shaker_config);
-    if (stick_shaker_hw_) {
-        StatusCode status = stick_shaker_hw_->initialize(shaker_config);
-        if (status != StatusCode::OK) {
-            std::cout << "Failed to initialize stick shaker hardware" << std::endl;
-            stick_shaker_hw_.reset();
-        } else {
-            // Configure vibration pattern
-            stick_shaker_hw_->setVibrationPattern(5.0, 0.8, 2); // 5Hz, 80% amplitude, mixed pattern
+    bool shaker_initialized = false;
+    try {
+        stick_shaker_hw_ = ActuatorInterfaceFactory::createStickShaker(shaker_config);
+        if (stick_shaker_hw_ &&
+            stick_shaker_hw_->initialize(shaker_config) == StatusCode::OK &&
+            stick_shaker_hw_->setVibrationPattern(5.0, 0.8, 2) == StatusCode::OK) {
+            shaker_initialized = true;
         }
+    } catch (const std::exception&) {
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "Stick shaker interface setup raised an exception");
+    } catch (...) {
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "Stick shaker interface setup failed unexpectedly");
     }
-    
+    if (!shaker_initialized) {
+        stick_shaker_hw_.reset();
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "Stick shaker hardware is unavailable. Using software simulation.");
+    }
+
     hardware_interfaces_initialized_ = (stick_pusher_hw_ != nullptr || stick_shaker_hw_ != nullptr);
-    
-    return hardware_interfaces_initialized_ ? StatusCode::OK : StatusCode::ERROR_HARDWARE_FAILURE;
+
+    return pusher_initialized && shaker_initialized
+        ? StatusCode::OK
+        : StatusCode::ERROR_HARDWARE_FAILURE;
 }
 
 void StandardSPS::updateConfigurationData(const AircraftState& state) {
