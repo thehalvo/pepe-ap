@@ -2051,12 +2051,9 @@ StatusCode SensorInterface::updateFromRedundantSources(
     const auto freshness_limit = std::chrono::milliseconds(200);
     std::array<size_t, 4> valid_source_counts{};
     std::array<std::vector<std::string>, 4> valid_source_interfaces;
+    std::vector<std::string> valid_aoa_sensor_ids;
     std::vector<std::string> sample_interfaces;
     std::vector<std::string> valid_source_ids;
-
-    if (!checkBusSensorRedundancyCompliance()) {
-        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
-    }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2092,6 +2089,7 @@ StatusCode SensorInterface::updateFromRedundantSources(
                 SensorSourceRuntimeStatus initial_status;
                 initial_status.source_id = registration.source_id;
                 initial_status.interface_name = registration.interface_name;
+                initial_status.physical_sensor_id = registration.physical_sensor_id;
                 initial_status.type = registration.type;
                 initial_status.configured = true;
                 runtime_status = source_runtime_status_.emplace(
@@ -2126,18 +2124,32 @@ StatusCode SensorInterface::updateFromRedundantSources(
                 ++runtime_status->second.accepted_updates;
                 valid_source_ids.push_back(registration.source_id);
                 const size_t type_index = static_cast<size_t>(registration.type);
-                auto& interfaces_for_type = valid_source_interfaces[type_index];
-                if (std::find(interfaces_for_type.begin(),
-                              interfaces_for_type.end(),
-                              registration.interface_name) ==
-                    interfaces_for_type.end()) {
-                    interfaces_for_type.push_back(registration.interface_name);
-                    ++valid_source_counts[type_index];
+                if (registration.type == SensorSourceType::ANGLE_OF_ATTACK) {
+                    if (!registration.physical_sensor_id.empty() &&
+                        std::find(valid_aoa_sensor_ids.begin(),
+                                  valid_aoa_sensor_ids.end(),
+                                  registration.physical_sensor_id) ==
+                            valid_aoa_sensor_ids.end()) {
+                        valid_aoa_sensor_ids.push_back(
+                            registration.physical_sensor_id);
+                    }
+                } else {
+                    auto& interfaces_for_type = valid_source_interfaces[type_index];
+                    if (std::find(interfaces_for_type.begin(),
+                                  interfaces_for_type.end(),
+                                  registration.interface_name) ==
+                        interfaces_for_type.end()) {
+                        interfaces_for_type.push_back(registration.interface_name);
+                        ++valid_source_counts[type_index];
+                    }
                 }
             } else {
                 ++runtime_status->second.rejected_updates;
             }
         }
+
+        valid_source_counts[static_cast<size_t>(SensorSourceType::ANGLE_OF_ATTACK)] =
+            valid_aoa_sensor_ids.size();
 
         runtime_bus_sensor_redundancy_compliant_ =
             valid_source_counts[static_cast<size_t>(SensorSourceType::AIR_DATA)] >= 2 &&
@@ -2287,7 +2299,8 @@ StatusCode SensorInterface::registerBusSensorSource(
     const std::string& interface_name,
     SensorSourceType type,
     double nominal_rate_hz,
-    const std::string& redundancy_group) {
+    const std::string& redundancy_group,
+    const std::string& physical_sensor_id) {
     if (source_id.empty() || interface_name.empty() ||
         redundancy_group.empty() || !std::isfinite(nominal_rate_hz) ||
         nominal_rate_hz <= 0.0) {
@@ -2304,9 +2317,21 @@ StatusCode SensorInterface::registerBusSensorSource(
         return StatusCode::ERROR_ALREADY_EXISTS;
     }
 
+    const auto duplicate_interface_type = std::find_if(
+        source_registrations_.begin(), source_registrations_.end(),
+        [&interface_name, type](const SensorSourceRegistration& registration) {
+            return registration.kind == SensorSourceKind::BUS &&
+                   registration.interface_name == interface_name &&
+                   registration.type == type;
+        });
+    if (duplicate_interface_type != source_registrations_.end()) {
+        return StatusCode::ERROR_ALREADY_EXISTS;
+    }
+
     SensorSourceRegistration registration;
     registration.source_id = source_id;
     registration.interface_name = interface_name;
+    registration.physical_sensor_id = physical_sensor_id;
     registration.kind = SensorSourceKind::BUS;
     registration.type = type;
     registration.nominal_rate_hz = nominal_rate_hz;
@@ -2317,6 +2342,7 @@ StatusCode SensorInterface::registerBusSensorSource(
     SensorSourceRuntimeStatus runtime_status;
     runtime_status.source_id = source_id;
     runtime_status.interface_name = interface_name;
+    runtime_status.physical_sensor_id = physical_sensor_id;
     runtime_status.type = type;
     runtime_status.configured = true;
     source_runtime_status_[source_id] = std::move(runtime_status);
@@ -2371,20 +2397,25 @@ bool SensorInterface::checkBusSensorRedundancyCompliance() const {
         SensorSourceType::POSITION};
 
     for (const auto type : critical_types) {
-        std::vector<std::string> interfaces;
+        std::vector<std::string> independent_sources;
         for (const auto& registration : source_registrations_) {
             if (registration.kind != SensorSourceKind::BUS ||
                 !registration.critical || registration.type != type) {
                 continue;
             }
 
-            if (std::find(interfaces.begin(), interfaces.end(),
-                          registration.interface_name) == interfaces.end()) {
-                interfaces.push_back(registration.interface_name);
+            const std::string& source_identity =
+                type == SensorSourceType::ANGLE_OF_ATTACK
+                    ? registration.physical_sensor_id
+                    : registration.interface_name;
+            if (!source_identity.empty() &&
+                std::find(independent_sources.begin(), independent_sources.end(),
+                          source_identity) == independent_sources.end()) {
+                independent_sources.push_back(source_identity);
             }
         }
 
-        if (interfaces.size() < 2) {
+        if (independent_sources.size() < 2) {
             return false;
         }
     }
@@ -2407,7 +2438,7 @@ bool SensorInterface::checkBusSensorRedundancyCompliance(
         SensorSourceType::POSITION};
 
     for (const auto type : critical_types) {
-        std::vector<std::string> active_interfaces;
+        std::vector<std::string> active_independent_sources;
         for (const auto& registration : source_registrations_) {
             if (registration.kind != SensorSourceKind::BUS ||
                 !registration.critical || registration.type != type) {
@@ -2421,13 +2452,19 @@ bool SensorInterface::checkBusSensorRedundancyCompliance(
                 continue;
             }
 
-            if (std::find(active_interfaces.begin(), active_interfaces.end(),
-                          registration.interface_name) == active_interfaces.end()) {
-                active_interfaces.push_back(registration.interface_name);
+            const std::string& source_identity =
+                type == SensorSourceType::ANGLE_OF_ATTACK
+                    ? registration.physical_sensor_id
+                    : registration.interface_name;
+            if (!source_identity.empty() &&
+                std::find(active_independent_sources.begin(),
+                          active_independent_sources.end(), source_identity) ==
+                    active_independent_sources.end()) {
+                active_independent_sources.push_back(source_identity);
             }
         }
 
-        if (active_interfaces.size() < 2) {
+        if (active_independent_sources.size() < 2) {
             return false;
         }
     }

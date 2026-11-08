@@ -716,19 +716,40 @@ AircraftState DataFusionManager::combineStates(
     }
 
     combined.sensor_status = states[reference_index].sensor_status;
-    combined.sensor_status.aoa_primary_valid = true;
-    combined.sensor_status.aoa_secondary_valid = true;
-    combined.sensor_status.aoa_tertiary_valid = false;
-    combined.sensor_status.aoa_computed_valid = false;
     combined.sensor_status.airspeed_primary_valid = true;
     combined.sensor_status.airspeed_secondary_valid = true;
     combined.sensor_status.airspeed_standby_valid = true;
+    const auto retainConsistentAoASensorId = [](
+        std::string& combined_id, const std::string& source_id) {
+        if (combined_id.empty() || source_id.empty() || combined_id != source_id) {
+            combined_id.clear();
+        }
+    };
     for (std::size_t index = 0; index < estimate_count; ++index) {
         const SensorStatus& status = states[index].sensor_status;
+        retainConsistentAoASensorId(combined.sensor_status.aoa_primary_sensor_id,
+                                    status.aoa_primary_sensor_id);
+        retainConsistentAoASensorId(combined.sensor_status.aoa_secondary_sensor_id,
+                                    status.aoa_secondary_sensor_id);
+        retainConsistentAoASensorId(combined.sensor_status.aoa_tertiary_sensor_id,
+                                    status.aoa_tertiary_sensor_id);
         combined.sensor_status.aoa_primary_valid =
             combined.sensor_status.aoa_primary_valid && status.aoa_primary_valid;
         combined.sensor_status.aoa_secondary_valid =
             combined.sensor_status.aoa_secondary_valid && status.aoa_secondary_valid;
+        combined.sensor_status.aoa_tertiary_valid =
+            combined.sensor_status.aoa_tertiary_valid && status.aoa_tertiary_valid;
+        combined.sensor_status.aoa_computed_valid =
+            combined.sensor_status.aoa_computed_valid && status.aoa_computed_valid;
+        combined.sensor_status.aoa_primary_reading_available =
+            combined.sensor_status.aoa_primary_reading_available &&
+            status.aoa_primary_reading_available;
+        combined.sensor_status.aoa_secondary_reading_available =
+            combined.sensor_status.aoa_secondary_reading_available &&
+            status.aoa_secondary_reading_available;
+        combined.sensor_status.aoa_tertiary_reading_available =
+            combined.sensor_status.aoa_tertiary_reading_available &&
+            status.aoa_tertiary_reading_available;
         combined.sensor_status.airspeed_primary_valid =
             combined.sensor_status.airspeed_primary_valid && status.airspeed_primary_valid;
         combined.sensor_status.airspeed_secondary_valid =

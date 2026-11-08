@@ -38,7 +38,9 @@ StatusCode registerApplicationSensors(SensorInterface& sensor_interface) {
 StatusCode registerApplicationBusSensors(
     SensorInterface& sensor_interface,
     const std::string& primary_bus_name,
-    const std::string& secondary_bus_name) {
+    const std::string& secondary_bus_name,
+    const std::string& primary_aoa_sensor_id,
+    const std::string& secondary_aoa_sensor_id) {
     if (primary_bus_name.empty() || secondary_bus_name.empty() ||
         primary_bus_name == secondary_bus_name) {
         return StatusCode::ERROR_INVALID_PARAMETER;
@@ -68,12 +70,19 @@ StatusCode registerApplicationBusSensors(
                 std::string("ARINC429_") +
                 (bus_name == primary_bus_name ? "PRIMARY_" : "SECONDARY_") +
                 definition.suffix;
+            const std::string physical_sensor_id =
+                definition.type != SensorInterface::SensorSourceType::ANGLE_OF_ATTACK
+                    ? std::string()
+                    : bus_name == primary_bus_name
+                        ? primary_aoa_sensor_id
+                        : secondary_aoa_sensor_id;
             const StatusCode status = sensor_interface.registerBusSensorSource(
                 source_id,
                 bus_name,
                 definition.type,
                 50.0,
-                definition.redundancy_group);
+                definition.redundancy_group,
+                physical_sensor_id);
             if (status != StatusCode::OK) {
                 for (size_t index = 0; index < registered_count; ++index) {
                     sensor_interface.unregisterBusSensorSource(registered_ids[index]);

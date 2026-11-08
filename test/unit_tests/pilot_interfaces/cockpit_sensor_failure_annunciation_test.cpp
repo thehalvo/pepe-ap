@@ -51,9 +51,13 @@ protected:
                     std::string("BUS_") + channel;
                 const std::string source_id =
                     std::string("ARINC429_") + channel + "_" + source.first;
+                const std::string physical_sensor_id =
+                    source.second == SensorSourceType::ANGLE_OF_ATTACK
+                        ? std::string("AOA_PROBE_") + channel
+                        : std::string();
                 ASSERT_EQ(sensor_interface_.registerBusSensorSource(
                               source_id, interface_name, source.second, 50.0,
-                              source.first),
+                              source.first, physical_sensor_id),
                           StatusCode::OK);
             }
         }

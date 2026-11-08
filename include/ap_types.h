@@ -243,6 +243,9 @@ struct SensorStatus {
     bool aoa_primary_reading_available = false;   // Set when the primary channel reports a value
     bool aoa_secondary_reading_available = false; // Set when the secondary channel reports a value
     bool aoa_tertiary_reading_available = false;  // Set when the tertiary channel reports a value
+    std::string aoa_primary_sensor_id;
+    std::string aoa_secondary_sensor_id;
+    std::string aoa_tertiary_sensor_id;
 
     // Triplex AOA sensor values for voting per SR-SP-05
     // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
@@ -274,6 +277,46 @@ struct SensorStatus {
     // Sensor degradation indicators
     bool aoa_degraded = false;          // AOA data quality degraded
     bool airspeed_degraded = false;     // Airspeed data quality degraded
+
+    int countValidPhysicalAoASensors() const {
+        int identified_count = 0;
+        bool unknown_sensor_valid = false;
+        bool primary_identified = aoa_primary_valid &&
+                                  !aoa_primary_sensor_id.empty();
+        bool secondary_identified = aoa_secondary_valid &&
+                                    !aoa_secondary_sensor_id.empty();
+
+        if (aoa_primary_valid) {
+            if (primary_identified) {
+                ++identified_count;
+            } else {
+                unknown_sensor_valid = true;
+            }
+        }
+
+        if (aoa_secondary_valid) {
+            if (!secondary_identified) {
+                unknown_sensor_valid = true;
+            } else if (!primary_identified ||
+                       aoa_secondary_sensor_id != aoa_primary_sensor_id) {
+                ++identified_count;
+            }
+        }
+
+        if (aoa_tertiary_valid) {
+            if (aoa_tertiary_sensor_id.empty()) {
+                unknown_sensor_valid = true;
+            } else if ((!primary_identified ||
+                        aoa_tertiary_sensor_id != aoa_primary_sensor_id) &&
+                       (!secondary_identified ||
+                        aoa_tertiary_sensor_id != aoa_secondary_sensor_id)) {
+                ++identified_count;
+            }
+        }
+
+        return identified_count > 0 ? identified_count
+                                    : static_cast<int>(unknown_sensor_valid);
+    }
 
     // Timestamp of last validity update
     TimePoint last_update = std::chrono::steady_clock::now();

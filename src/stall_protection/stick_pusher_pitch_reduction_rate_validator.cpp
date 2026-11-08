@@ -699,6 +699,15 @@ AircraftState StickPusherPitchReductionRateValidator::createStateFromCondition(
     state.sensor_status.aoa_primary_valid = true;
     state.sensor_status.aoa_secondary_valid = true;
     state.sensor_status.aoa_tertiary_valid = true;
+    state.sensor_status.aoa_primary_deg = condition.initial_aoa_deg;
+    state.sensor_status.aoa_secondary_deg = condition.initial_aoa_deg;
+    state.sensor_status.aoa_tertiary_deg = condition.initial_aoa_deg;
+    state.sensor_status.aoa_primary_reading_available = true;
+    state.sensor_status.aoa_secondary_reading_available = true;
+    state.sensor_status.aoa_tertiary_reading_available = true;
+    state.sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    state.sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
+    state.sensor_status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
     state.sensor_status.any_aoa_valid = true;
     state.sensor_status.all_aoa_invalid = false;
     state.sensor_status.airspeed_primary_valid = true;

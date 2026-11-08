@@ -79,6 +79,8 @@ protected:
         // Ensure sensors are valid
         state.sensor_status.aoa_primary_valid = true;
         state.sensor_status.aoa_secondary_valid = true;
+        state.sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+        state.sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
         state.sensor_status.any_aoa_valid = true;
         state.sensor_status.all_aoa_invalid = false;
         state.sensor_status.airspeed_primary_valid = true;

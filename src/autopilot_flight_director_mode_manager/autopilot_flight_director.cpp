@@ -1414,15 +1414,17 @@ AircraftState AutopilotFlightDirector::buildModeEngagementStateUnlocked(
     state.envelope_protection_active = false;
     state.sensor_validity_flags = 0xFFFFU;
     state.radio_altitude = state.radar_altitude;
-    state.sensor_status.aoa_primary_valid = true;
-    state.sensor_status.aoa_secondary_valid = true;
+    state.sensor_status.aoa_primary_valid = false;
+    state.sensor_status.aoa_secondary_valid = false;
+    state.sensor_status.aoa_tertiary_valid = false;
+    state.sensor_status.aoa_primary_reading_available = false;
+    state.sensor_status.aoa_secondary_reading_available = false;
+    state.sensor_status.aoa_tertiary_reading_available = false;
+    state.sensor_status.aoa_computed_valid = true;
+    state.sensor_status.aoa_computed_deg = state.angle_of_attack;
     state.sensor_status.airspeed_primary_valid = true;
     state.sensor_status.airspeed_secondary_valid = true;
     state.sensor_status.airspeed_standby_valid = true;
-    state.sensor_status.aoa_primary_deg = state.angle_of_attack;
-    state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
-    state.sensor_status.aoa_primary_quality = 1.0;
-    state.sensor_status.aoa_secondary_quality = 1.0;
     state.sensor_status.updateAggregateStatus();
 
     state.flight_phase = getEngagementValidationPhase(mode);

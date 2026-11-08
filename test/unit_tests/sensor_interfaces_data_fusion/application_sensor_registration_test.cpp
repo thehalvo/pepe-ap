@@ -1,5 +1,6 @@
 #include "application_sensor_registration.h"
 #include "sensor_interface.h"
+#include <array>
 #include <chrono>
 #include <gtest/gtest.h>
 #include <vector>
@@ -58,7 +59,7 @@ TEST(ApplicationSensorRegistrationTest, RegistersRedundantSources) {
     EXPECT_TRUE(sensor_data.rates_valid);
 }
 
-TEST(ApplicationSensorRegistrationTest, RegistersRedundantBusSources) {
+TEST(ApplicationSensorRegistrationTest, DoesNotInferAoARedundancyFromBusPaths) {
     SensorInterface sensor_interface;
 
     ASSERT_EQ(registerApplicationBusSensors(
@@ -67,7 +68,7 @@ TEST(ApplicationSensorRegistrationTest, RegistersRedundantBusSources) {
                   "secondary_sensor_bus"),
               StatusCode::OK);
     EXPECT_EQ(sensor_interface.getRegisteredBusSensorSourceCount(), 8U);
-    EXPECT_TRUE(sensor_interface.checkBusSensorRedundancyCompliance());
+    EXPECT_FALSE(sensor_interface.checkBusSensorRedundancyCompliance());
 
     EXPECT_EQ(registerApplicationBusSensors(
                   sensor_interface,
@@ -79,6 +80,70 @@ TEST(ApplicationSensorRegistrationTest, RegistersRedundantBusSources) {
                   "ARINC429_PRIMARY_AIR_DATA"),
               StatusCode::OK);
     EXPECT_EQ(sensor_interface.getRegisteredBusSensorSourceCount(), 7U);
+    EXPECT_FALSE(sensor_interface.checkBusSensorRedundancyCompliance());
+}
+
+TEST(ApplicationSensorRegistrationTest, AcceptsConfiguredIndependentAoAProbes) {
+    SensorInterface sensor_interface;
+
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus",
+                  "AOA_PROBE_LEFT",
+                  "AOA_PROBE_RIGHT"),
+              StatusCode::OK);
+    EXPECT_TRUE(sensor_interface.checkBusSensorRedundancyCompliance());
+}
+
+TEST(ApplicationSensorRegistrationTest, RequiresDistinctPhysicalAoASensorIdentities) {
+    SensorInterface sensor_interface;
+    const std::array<SensorInterface::SensorSourceType, 4> source_types = {
+        SensorInterface::SensorSourceType::AIR_DATA,
+        SensorInterface::SensorSourceType::INERTIAL,
+        SensorInterface::SensorSourceType::ANGLE_OF_ATTACK,
+        SensorInterface::SensorSourceType::POSITION};
+
+    for (const auto type : source_types) {
+        for (const auto& channel : {std::string("PRIMARY"),
+                                    std::string("SECONDARY")}) {
+            const std::string interface_name = "BUS_" + channel;
+            const std::string source_id =
+                channel + "_" + std::to_string(static_cast<int>(type));
+            const std::string physical_sensor_id =
+                type == SensorInterface::SensorSourceType::ANGLE_OF_ATTACK
+                    ? "AOA_PROBE_SHARED"
+                    : std::string();
+            ASSERT_EQ(sensor_interface.registerBusSensorSource(
+                          source_id, interface_name, type, 50.0, "TEST_GROUP",
+                          physical_sensor_id),
+                      StatusCode::OK);
+        }
+    }
+
+    EXPECT_FALSE(sensor_interface.checkBusSensorRedundancyCompliance());
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const SensorData primary = makeBusSourceData(215.0, 40.0);
+    const SensorData secondary = makeBusSourceData(215.5, 40.001);
+    const std::vector<SensorInterface::RedundantSourceSample> samples = {
+        {"BUS_PRIMARY", primary},
+        {"BUS_SECONDARY", secondary}};
+
+    EXPECT_EQ(sensor_interface.updateFromRedundantSources(samples, secondary),
+              StatusCode::OK);
+    EXPECT_FALSE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_LE(sensor_interface.getSensorData().signalQuality, 0.75);
+}
+
+TEST(ApplicationSensorRegistrationTest, AllowsAoASensorRegistrationWithoutProvenIdentity) {
+    SensorInterface sensor_interface;
+
+    EXPECT_EQ(sensor_interface.registerBusSensorSource(
+                  "AOA_PRIMARY", "BUS_PRIMARY",
+                  SensorInterface::SensorSourceType::ANGLE_OF_ATTACK,
+                  50.0, "AOA_BUS"),
+              StatusCode::OK);
     EXPECT_FALSE(sensor_interface.checkBusSensorRedundancyCompliance());
 }
 
@@ -100,18 +165,49 @@ TEST(ApplicationSensorRegistrationTest, PublishesAndTracksRedundantBusSources) {
 
     ASSERT_EQ(sensor_interface.updateFromRedundantSources(samples, secondary),
               StatusCode::OK);
-    EXPECT_TRUE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
-    EXPECT_EQ(sensor_interface.getSensorFaultStatus() & 0x40U, 0U);
+    EXPECT_FALSE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_NE(sensor_interface.getSensorFaultStatus() & 0x40U, 0U);
 
     const auto runtime_status = sensor_interface.getSensorSourceRuntimeStatus();
     ASSERT_EQ(runtime_status.size(), 8U);
+    std::vector<std::string> aoa_physical_sensor_ids;
     for (const auto& status : runtime_status) {
         EXPECT_TRUE(status.configured);
         EXPECT_TRUE(status.valid);
         EXPECT_TRUE(status.fresh);
         EXPECT_EQ(status.accepted_updates, 1U);
         EXPECT_EQ(status.rejected_updates, 0U);
+        if (status.type == SensorInterface::SensorSourceType::ANGLE_OF_ATTACK) {
+            aoa_physical_sensor_ids.push_back(status.physical_sensor_id);
+        }
     }
+    ASSERT_EQ(aoa_physical_sensor_ids.size(), 2U);
+    EXPECT_TRUE(aoa_physical_sensor_ids[0].empty());
+    EXPECT_TRUE(aoa_physical_sensor_ids[1].empty());
+}
+
+TEST(ApplicationSensorRegistrationTest, TracksConfiguredIndependentAoAProbesAtRuntime) {
+    SensorInterface sensor_interface;
+
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface,
+                  "primary_sensor_bus",
+                  "secondary_sensor_bus",
+                  "AOA_PROBE_LEFT",
+                  "AOA_PROBE_RIGHT"),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const SensorData primary = makeBusSourceData(215.0, 40.0);
+    const SensorData secondary = makeBusSourceData(215.5, 40.001);
+    const std::vector<SensorInterface::RedundantSourceSample> samples = {
+        {"primary_sensor_bus", primary},
+        {"secondary_sensor_bus", secondary}};
+
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(samples, secondary),
+              StatusCode::OK);
+    EXPECT_TRUE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_EQ(sensor_interface.getSensorFaultStatus() & 0x40U, 0U);
 }
 
 TEST(ApplicationSensorRegistrationTest, RunsAnomalyDetectionOnRedundantBusData) {

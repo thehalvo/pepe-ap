@@ -61,6 +61,12 @@ protected:
         state.sensor_status.aoa_primary_valid = primary_valid;
         state.sensor_status.aoa_secondary_valid = secondary_valid;
         state.sensor_status.aoa_tertiary_valid = tertiary_valid;
+        state.sensor_status.aoa_primary_reading_available = primary_valid;
+        state.sensor_status.aoa_secondary_reading_available = secondary_valid;
+        state.sensor_status.aoa_tertiary_reading_available = tertiary_valid;
+        state.sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+        state.sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
+        state.sensor_status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
 
         // Set quality factors
         state.sensor_status.aoa_primary_quality = primary_valid ? 1.0 : 0.0;

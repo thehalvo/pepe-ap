@@ -535,6 +535,9 @@ TEST_F(SPSFlightConditionThresholdMapperTest, UpdateConditionsFromAircraftState)
     state.sensor_status.aoa_primary_valid = true;
     state.sensor_status.aoa_secondary_valid = true;
     state.sensor_status.aoa_tertiary_valid = true;
+    state.sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    state.sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
+    state.sensor_status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
 
     AtmosphericConditions atm;
     atm.turbulence = EnvironmentalCondition::LIGHT_TURBULENCE;

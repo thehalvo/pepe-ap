@@ -346,6 +346,7 @@ public:
     struct SensorSourceRegistration {
         std::string source_id;
         std::string interface_name;
+        std::string physical_sensor_id;
         SensorSourceKind kind{SensorSourceKind::DIRECT};
         SensorSourceType type{SensorSourceType::AIR_DATA};
         double nominal_rate_hz{0.0};
@@ -361,6 +362,7 @@ public:
     struct SensorSourceRuntimeStatus {
         std::string source_id;
         std::string interface_name;
+        std::string physical_sensor_id;
         SensorSourceType type{SensorSourceType::AIR_DATA};
         bool configured{false};
         bool valid{false};
@@ -479,7 +481,8 @@ public:
         const std::string& interface_name,
         SensorSourceType type,
         double nominal_rate_hz,
-        const std::string& redundancy_group);
+        const std::string& redundancy_group,
+        const std::string& physical_sensor_id = {});
 
     StatusCode unregisterBusSensorSource(const std::string& source_id);
 

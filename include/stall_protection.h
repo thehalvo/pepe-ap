@@ -1769,8 +1769,6 @@ private:
      */
     bool validateAoASensorCrossCheck(const AircraftState& state) const;
 
-    AircraftState normalizeAoASensorState(const AircraftState& state) const;
-
     /**
      * @brief Build sensor measurements from aircraft state for voting
      * @param state Current aircraft state

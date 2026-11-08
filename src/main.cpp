@@ -246,16 +246,20 @@ int main(int argc, char** argv) {
 
     auto arinc_sensor_adapter =
         avionics::ARINC429SensorInputAdapterFactory::createDualRedundant();
-    const auto getSensorBusName = [](const char* variable,
-                                     const char* default_name) {
+    const auto getSensorConfiguration = [](const char* variable,
+                                           const char* default_value) {
         const char* value = std::getenv(variable);
         return std::string(value != nullptr && value[0] != '\0' ? value
-                                                                 : default_name);
+                                                                 : default_value);
     };
-    const std::string primary_sensor_bus_name = getSensorBusName(
+    const std::string primary_sensor_bus_name = getSensorConfiguration(
         "AP_SENSOR_ARINC429_PRIMARY", "application_sensor_bus_primary");
-    const std::string secondary_sensor_bus_name = getSensorBusName(
+    const std::string secondary_sensor_bus_name = getSensorConfiguration(
         "AP_SENSOR_ARINC429_SECONDARY", "application_sensor_bus_secondary");
+    const std::string primary_aoa_sensor_id = getSensorConfiguration(
+        "AP_SENSOR_AOA_PRIMARY_ID", "");
+    const std::string secondary_aoa_sensor_id = getSensorConfiguration(
+        "AP_SENSOR_AOA_SECONDARY_ID", "");
 
     avionics::ARINC429Interface::Config primary_sensor_bus_config;
     primary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
@@ -272,7 +276,9 @@ int main(int argc, char** argv) {
     if (registerApplicationBusSensors(
             *sensor_interface,
             primary_sensor_bus_name,
-            secondary_sensor_bus_name) != StatusCode::OK) {
+            secondary_sensor_bus_name,
+            primary_aoa_sensor_id,
+            secondary_aoa_sensor_id) != StatusCode::OK) {
         std::cerr << "Failed to register bus sensor sources" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to register bus sensor sources");
         return 1;

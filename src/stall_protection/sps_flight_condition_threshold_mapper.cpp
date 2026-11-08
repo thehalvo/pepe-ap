@@ -209,9 +209,8 @@ SPSFlightConditionParameters SPSFlightConditionThresholdMapper::updateConditions
 
     // Sensor health
     conditions.sensor_degradation = state.sensor_degradation;
-    conditions.valid_aoa_sensors = state.sensor_status.aoa_primary_valid +
-                                   state.sensor_status.aoa_secondary_valid +
-                                   state.sensor_status.aoa_tertiary_valid;
+    conditions.valid_aoa_sensors =
+        state.sensor_status.countValidPhysicalAoASensors();
 
     // Update reference values based on aircraft configuration
     conditions.updateReferenceValues(

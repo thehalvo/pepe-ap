@@ -99,6 +99,9 @@ TEST_F(SPSSensorFusionInterfaceTest, UpdateWithSensorDataPopulatesChannels) {
     status.aoa_primary_valid = true;
     status.aoa_secondary_valid = true;
     status.aoa_tertiary_valid = true;
+    status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
+    status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
     status.aoa_primary_deg = 5.0;
     status.aoa_secondary_deg = 5.1;
     status.aoa_tertiary_deg = 4.9;
@@ -121,18 +124,21 @@ TEST_F(SPSSensorFusionInterfaceTest, UpdateWithSensorDataPopulatesChannels) {
     bool found_secondary = false;
     bool found_tertiary = false;
     for (const auto& channel : aoa_channels) {
-        if (channel.sensor_id == "AOA_PRIMARY") {
+        if (channel.source_type == SPSSensorSource::PRIMARY) {
             found_primary = true;
+            EXPECT_EQ(channel.sensor_id, "AOA_PROBE_PRIMARY");
             EXPECT_TRUE(channel.is_valid);
             EXPECT_NEAR(channel.raw_value, 5.0, 0.01);
         }
-        if (channel.sensor_id == "AOA_SECONDARY") {
+        if (channel.source_type == SPSSensorSource::SECONDARY) {
             found_secondary = true;
+            EXPECT_EQ(channel.sensor_id, "AOA_PROBE_SECONDARY");
             EXPECT_TRUE(channel.is_valid);
             EXPECT_NEAR(channel.raw_value, 5.1, 0.01);
         }
-        if (channel.sensor_id == "AOA_TERTIARY") {
+        if (channel.source_type == SPSSensorSource::TERTIARY) {
             found_tertiary = true;
+            EXPECT_EQ(channel.sensor_id, "AOA_PROBE_TERTIARY");
             EXPECT_TRUE(channel.is_valid);
             EXPECT_NEAR(channel.raw_value, 4.9, 0.01);
         }
@@ -140,6 +146,103 @@ TEST_F(SPSSensorFusionInterfaceTest, UpdateWithSensorDataPopulatesChannels) {
     EXPECT_TRUE(found_primary);
     EXPECT_TRUE(found_secondary);
     EXPECT_TRUE(found_tertiary);
+}
+
+TEST_F(SPSSensorFusionInterfaceTest, SingleInputCannotSatisfyAoARedundancy) {
+    SPSSensorFusionContract contract;
+    ASSERT_EQ(provider_->initialize(contract), StatusCode::OK);
+
+    SensorData sensor_data;
+    sensor_data.aoa_valid = true;
+    sensor_data.aoa_deg = 12.0;
+    sensor_data.airspeed_valid = true;
+    sensor_data.airspeed_knots = 150.0;
+    sensor_data.state.airspeed = 150.0;
+    sensor_data.state.attitude.pitch = 12.0;
+
+    ASSERT_EQ(provider_->update(sensor_data), StatusCode::OK);
+
+    const SPSFusedSensorData fused_data = provider_->getFusedData();
+    EXPECT_EQ(fused_data.valid_aoa_sensor_count, 1);
+    EXPECT_TRUE(fused_data.degraded_mode);
+    EXPECT_FALSE(fused_data.meets_sps_requirements);
+    EXPECT_EQ(fused_data.aoa_source, SPSSensorSource::DEGRADED_SINGLE);
+
+    size_t valid_physical_channels = 0;
+    for (const auto& channel : fused_data.aoa_channels) {
+        if (channel.source_type == SPSSensorSource::PRIMARY ||
+            channel.source_type == SPSSensorSource::SECONDARY ||
+            channel.source_type == SPSSensorSource::TERTIARY) {
+            valid_physical_channels += channel.is_valid ? 1U : 0U;
+        }
+    }
+    EXPECT_EQ(valid_physical_channels, 1U);
+}
+
+TEST_F(SPSSensorFusionInterfaceTest, LegacyAggregateAoADoesNotClaimProbeRedundancy) {
+    AircraftState state;
+    state.airspeed = 150.0;
+    state.angle_of_attack = 12.0;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.aoa_secondary_valid = true;
+    state.sensor_status.aoa_primary_deg = 0.0;
+    state.sensor_status.aoa_secondary_deg = 0.0;
+    state.sensor_status.updateAggregateStatus();
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const SPSFusedSensorData fused_data = sps_->getFusedSensorData();
+    EXPECT_EQ(fused_data.valid_aoa_sensor_count, 0);
+    EXPECT_TRUE(fused_data.degraded_mode);
+    EXPECT_FALSE(fused_data.meets_sps_requirements);
+    EXPECT_EQ(fused_data.aoa_source, SPSSensorSource::BACKUP_COMPUTED);
+    EXPECT_NEAR(fused_data.aoa_deg, 12.0, 0.01);
+}
+
+TEST_F(SPSSensorFusionInterfaceTest, OneReportedProbeRunsInDegradedMode) {
+    AircraftState state;
+    state.airspeed = 150.0;
+    state.angle_of_attack = 12.0;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.aoa_secondary_valid = false;
+    state.sensor_status.aoa_primary_reading_available = true;
+    state.sensor_status.aoa_primary_deg = 12.0;
+    state.sensor_status.updateAggregateStatus();
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const SPSFusedSensorData fused_data = sps_->getFusedSensorData();
+    EXPECT_EQ(fused_data.valid_aoa_sensor_count, 1);
+    EXPECT_TRUE(fused_data.degraded_mode);
+    EXPECT_FALSE(fused_data.meets_sps_requirements);
+    EXPECT_EQ(fused_data.aoa_source, SPSSensorSource::DEGRADED_SINGLE);
+    EXPECT_NEAR(fused_data.aoa_deg, 12.0, 0.01);
+}
+
+TEST_F(SPSSensorFusionInterfaceTest, DuplicateProbeIdentityCountsAsOneSensor) {
+    AircraftState state;
+    state.airspeed = 150.0;
+    state.angle_of_attack = 12.0;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.aoa_secondary_valid = true;
+    state.sensor_status.aoa_primary_reading_available = true;
+    state.sensor_status.aoa_secondary_reading_available = true;
+    state.sensor_status.aoa_primary_sensor_id = "AOA_PROBE_SHARED";
+    state.sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SHARED";
+    state.sensor_status.aoa_primary_deg = 12.0;
+    state.sensor_status.aoa_secondary_deg = 19.0;
+    state.sensor_status.updateAggregateStatus();
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const SPSFusedSensorData fused_data = sps_->getFusedSensorData();
+    EXPECT_EQ(fused_data.valid_aoa_sensor_count, 1);
+    EXPECT_TRUE(fused_data.degraded_mode);
+    EXPECT_FALSE(fused_data.meets_sps_requirements);
+    EXPECT_EQ(fused_data.aoa_source, SPSSensorSource::DEGRADED_SINGLE);
+    EXPECT_NEAR(fused_data.aoa_deg, 12.0, 0.01);
+    EXPECT_EQ(sps_->getAoASensorVotingResult().valid_sensor_count, 1);
+    EXPECT_TRUE(sps_->getAoASensorVotingResult().sensors_in_agreement);
 }
 
 /**
@@ -159,6 +262,9 @@ TEST_F(SPSSensorFusionInterfaceTest, FusedDataContainsProvenance) {
     status.aoa_primary_valid = true;
     status.aoa_secondary_valid = true;
     status.aoa_tertiary_valid = true;
+    status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
+    status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
     status.aoa_primary_deg = 5.0;
     status.aoa_secondary_deg = 5.1;
     status.aoa_tertiary_deg = 4.9;
@@ -307,6 +413,9 @@ TEST_F(SPSSensorFusionInterfaceTest, SensorSelectionDecisionTracking) {
     status.aoa_primary_valid = true;
     status.aoa_secondary_valid = true;
     status.aoa_tertiary_valid = true;
+    status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
+    status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
     status.aoa_primary_deg = 5.0;
     status.aoa_secondary_deg = 5.0;
     status.aoa_tertiary_deg = 5.0;
@@ -384,6 +493,8 @@ TEST_F(SPSSensorFusionInterfaceTest, ContractValidationDetectsViolations) {
     status.aoa_primary_valid = true;
     status.aoa_secondary_valid = true;
     status.aoa_tertiary_valid = false;
+    status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
     status.aoa_primary_deg = 5.0;
     status.aoa_secondary_deg = 5.0;
     status.aoa_primary_quality = 1.0;
@@ -424,6 +535,8 @@ TEST_F(SPSSensorFusionInterfaceTest, ForcedSensorSourceSelection) {
     SensorStatus sensor_status;
     sensor_status.aoa_primary_valid = true;
     sensor_status.aoa_secondary_valid = true;
+    sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
     sensor_status.aoa_primary_deg = 5.0;
     sensor_status.aoa_secondary_deg = 6.0;  // Different value
     sensor_status.aoa_primary_quality = 1.0;
@@ -458,6 +571,9 @@ TEST_F(SPSSensorFusionInterfaceTest, AoAVotingResultAccess) {
     status.aoa_primary_valid = true;
     status.aoa_secondary_valid = true;
     status.aoa_tertiary_valid = true;
+    status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
+    status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
     status.aoa_primary_deg = 5.0;
     status.aoa_secondary_deg = 5.1;
     status.aoa_tertiary_deg = 4.9;
@@ -502,6 +618,8 @@ TEST_F(SPSSensorFusionInterfaceTest, CallbackRegistrationAndNotification) {
     SensorStatus sensor_status;
     sensor_status.aoa_primary_valid = true;
     sensor_status.aoa_secondary_valid = true;
+    sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
     sensor_status.aoa_primary_deg = 5.0;
     sensor_status.aoa_secondary_deg = 5.0;
     sensor_status.aoa_primary_quality = 1.0;
@@ -547,6 +665,10 @@ TEST_F(SPSSensorFusionInterfaceTest, InitializedSPSUsesFusionProviderForUpdates)
     state.sensor_status.aoa_primary_valid = true;
     state.sensor_status.aoa_secondary_valid = true;
     state.sensor_status.aoa_tertiary_valid = false;
+    state.sensor_status.aoa_primary_reading_available = true;
+    state.sensor_status.aoa_secondary_reading_available = true;
+    state.sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
+    state.sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
     state.sensor_status.aoa_primary_deg = 4.9;
     state.sensor_status.aoa_secondary_deg = 5.1;
     state.sensor_status.airspeed_primary_valid = true;

@@ -23,6 +23,15 @@ namespace {
 
 constexpr int kProductionBayesianParticleCount = 100;
 constexpr int kProductionBayesianMonteCarloSampleCount = 200;
+constexpr const char* kUnknownAoASensorId = "AOA_SENSOR_ID_UNKNOWN";
+
+std::string aoaSensorIdentity(const std::string& sensor_id) {
+    return sensor_id.empty() ? kUnknownAoASensorId : sensor_id;
+}
+
+bool hasDistinctValidPhysicalAoASensors(const SensorStatus& status) {
+    return status.countValidPhysicalAoASensors() > 1;
+}
 
 }
 
@@ -408,6 +417,51 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     auto timingValidator = TimingValidation::getInstance().createValidator("StandardSPS", "update");
 
     AircraftState validated_state = input_state;
+    auto& validated_aoa_status = validated_state.sensor_status;
+    const bool has_explicit_aoa_reading =
+        validated_aoa_status.aoa_primary_reading_available ||
+        validated_aoa_status.aoa_secondary_reading_available ||
+        validated_aoa_status.aoa_tertiary_reading_available;
+
+    if (has_explicit_aoa_reading) {
+        validated_aoa_status.aoa_primary_valid =
+            validated_aoa_status.aoa_primary_valid &&
+            validated_aoa_status.aoa_primary_reading_available;
+        validated_aoa_status.aoa_secondary_valid =
+            validated_aoa_status.aoa_secondary_valid &&
+            validated_aoa_status.aoa_secondary_reading_available;
+        validated_aoa_status.aoa_tertiary_valid =
+            validated_aoa_status.aoa_tertiary_valid &&
+            validated_aoa_status.aoa_tertiary_reading_available;
+    } else {
+        const int declared_physical_aoa_count =
+            static_cast<int>(validated_aoa_status.aoa_primary_valid) +
+            static_cast<int>(validated_aoa_status.aoa_secondary_valid) +
+            static_cast<int>(validated_aoa_status.aoa_tertiary_valid);
+
+        if (declared_physical_aoa_count > 1 &&
+            !hasDistinctValidPhysicalAoASensors(validated_aoa_status)) {
+            // Legacy state inputs without channel availability metadata cannot
+            // establish that their channel values came from independent probes.
+            // Keep their aggregate AoA as a degraded estimate instead of voting
+            // identical or stale values as separate physical sensors.
+            validated_aoa_status.aoa_primary_valid = false;
+            validated_aoa_status.aoa_secondary_valid = false;
+            validated_aoa_status.aoa_tertiary_valid = false;
+
+            if (!validated_aoa_status.aoa_computed_valid &&
+                validated_aoa_status.any_aoa_valid &&
+                std::isfinite(validated_state.angle_of_attack) &&
+                validated_state.angle_of_attack >= -20.0 &&
+                validated_state.angle_of_attack <= 40.0) {
+                validated_aoa_status.aoa_computed_valid = true;
+                validated_aoa_status.aoa_computed_deg =
+                    validated_state.angle_of_attack;
+            }
+        }
+    }
+    validated_aoa_status.updateAggregateStatus();
+
     SPSFusedSensorData fused_sensor_data{};
     bool fused_aoa_valid = false;
     bool sensor_fusion_update_failed = false;
@@ -420,7 +474,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     }
 
     if (sensor_fusion_provider && sensor_fusion_provider->isReady()) {
-        const AircraftState normalized_state = normalizeAoASensorState(input_state);
+        const AircraftState& normalized_state = validated_state;
         SensorData fusion_input;
         fusion_input.state = normalized_state;
         fusion_input.airspeed_knots = normalized_state.airspeed;
@@ -433,7 +487,10 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
                                       std::isfinite(normalized_state.attitude.roll) &&
                                       std::isfinite(normalized_state.attitude.yaw);
         fusion_input.aoa_deg = normalized_state.angle_of_attack;
-        fusion_input.aoa_valid = std::isfinite(normalized_state.angle_of_attack);
+        fusion_input.aoa_valid = normalized_state.sensor_status.any_aoa_valid &&
+                                 std::isfinite(normalized_state.angle_of_attack) &&
+                                 normalized_state.angle_of_attack >= -20.0 &&
+                                 normalized_state.angle_of_attack <= 40.0;
         fusion_input.timestamp = normalized_state.timestamp;
 
         SensorStatus sensor_status = normalized_state.sensor_status;
@@ -535,7 +592,11 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     // SR-SP-05: Perform AoA sensor voting and cross-check for redundant sensing
     // This must be called before any AoA based stall detection to ensure we use
     // the voted/validated AoA value from triplex sensor inputs
-    if (!areAllAoASensorsInvalid(state)) {
+    const bool has_valid_physical_aoa_sensor =
+        state.sensor_status.aoa_primary_valid ||
+        state.sensor_status.aoa_secondary_valid ||
+        state.sensor_status.aoa_tertiary_valid;
+    if (has_valid_physical_aoa_sensor) {
         aoa_voting_result_ = performAoASensorVoting(state);
 
         // Handle sensor disagreement if detected
@@ -555,6 +616,13 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         }
         aoa_degraded_mode_logged_ = degraded_mode;
         aoa_degraded_sensor_count_ = aoa_voting_result_.valid_sensor_count;
+    } else {
+        aoa_voting_result_ = AoASensorVotingResult();
+        aoa_voting_result_.degraded_mode = true;
+        aoa_voting_result_.sensors_in_agreement = true;
+        aoa_voting_result_.fault_description = "No valid physical AoA sensors";
+        aoa_degraded_mode_logged_ = true;
+        aoa_degraded_sensor_count_ = 0;
     }
 
     // Check for deep stall condition if T-tail aircraft
@@ -3821,52 +3889,6 @@ void StandardSPS::configurePitchRateTrendThresholds(double sustained_rate_thresh
 }
 
 // SR-SP-05: AoA Sensor Voting Implementation
-// These methods implement redundant AoA sensing for stall detection per SR-SP-05
-
-AircraftState StandardSPS::normalizeAoASensorState(const AircraftState& state) const {
-    AircraftState normalized_state = state;
-    const auto& sensor_status = state.sensor_status;
-
-    std::vector<double> valid_values;
-    if (sensor_status.aoa_primary_valid && std::isfinite(sensor_status.aoa_primary_deg)) {
-        valid_values.push_back(sensor_status.aoa_primary_deg);
-    }
-    if (sensor_status.aoa_secondary_valid && std::isfinite(sensor_status.aoa_secondary_deg)) {
-        valid_values.push_back(sensor_status.aoa_secondary_deg);
-    }
-    if (sensor_status.aoa_tertiary_valid && std::isfinite(sensor_status.aoa_tertiary_deg)) {
-        valid_values.push_back(sensor_status.aoa_tertiary_deg);
-    }
-
-    if (valid_values.empty() || !std::isfinite(state.angle_of_attack)) {
-        return normalized_state;
-    }
-
-    const auto [minimum, maximum] = std::minmax_element(valid_values.begin(), valid_values.end());
-    const double sensor_spread = *maximum - *minimum;
-    const double sensor_mean = std::accumulate(valid_values.begin(), valid_values.end(), 0.0) /
-                                static_cast<double>(valid_values.size());
-
-    const bool channels_agree = sensor_spread <= aoa_voting_config_.disagreement_threshold_deg;
-    const bool state_differs = std::abs(sensor_mean - state.angle_of_attack) >
-                               aoa_voting_config_.disagreement_threshold_deg;
-
-    if (!channels_agree || !state_differs) {
-        return normalized_state;
-    }
-
-    if (sensor_status.aoa_primary_valid) {
-        normalized_state.sensor_status.aoa_primary_deg = state.angle_of_attack;
-    }
-    if (sensor_status.aoa_secondary_valid) {
-        normalized_state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
-    }
-    if (sensor_status.aoa_tertiary_valid) {
-        normalized_state.sensor_status.aoa_tertiary_deg = state.angle_of_attack;
-    }
-
-    return normalized_state;
-}
 
 AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("SR-SP-05", "Perform AoA sensor voting for redundant sensing");
@@ -3875,7 +3897,7 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     AoASensorVotingResult result;
     result.voting_time = voting_start;
 
-    const AircraftState normalized_state = normalizeAoASensorState(state);
+    const AircraftState& normalized_state = state;
 
     // Build sensor measurements from aircraft state
     std::vector<SensorMeasurement> measurements = buildAoASensorMeasurements(normalized_state);
@@ -3942,9 +3964,11 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     result.degraded_mode = (result.valid_sensor_count < 3);
 
     // Track sensor contributions
-    result.primary_contributed = normalized_state.sensor_status.aoa_primary_valid;
-    result.secondary_contributed = normalized_state.sensor_status.aoa_secondary_valid;
-    result.tertiary_contributed = normalized_state.sensor_status.aoa_tertiary_valid;
+    result.primary_contributed = !measurements.empty() && measurements[0].is_valid;
+    result.secondary_contributed = measurements.size() > 1 &&
+                                   measurements[1].is_valid;
+    result.tertiary_contributed = measurements.size() > 2 &&
+                                  measurements[2].is_valid;
 
     // Check sensor agreement
     if (!validateAoASensorCrossCheck(normalized_state)) {
@@ -3990,18 +4014,12 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
 bool StandardSPS::validateAoASensorCrossCheck(const AircraftState& state) const {
     AP_REQUIREMENT_TRACE("SR-SIF-06", "Validate AoA sensor cross-check for redundant inputs");
 
-    const auto& ss = state.sensor_status;
-
-    // Collect valid sensor values
+    // Collect one value per physical sensor identity
     std::vector<double> values;
-    if (ss.aoa_primary_valid) {
-        values.push_back(ss.aoa_primary_deg);
-    }
-    if (ss.aoa_secondary_valid) {
-        values.push_back(ss.aoa_secondary_deg);
-    }
-    if (ss.aoa_tertiary_valid) {
-        values.push_back(ss.aoa_tertiary_deg);
+    for (const auto& measurement : buildAoASensorMeasurements(state)) {
+        if (measurement.is_valid) {
+            values.push_back(measurement.value);
+        }
     }
 
     // Need at least 2 sensors for cross-check
@@ -4029,38 +4047,72 @@ std::vector<SensorMeasurement> StandardSPS::buildAoASensorMeasurements(
     const auto& ss = state.sensor_status;
     auto now = std::chrono::steady_clock::now();
 
+    const std::string primary_id = aoaSensorIdentity(ss.aoa_primary_sensor_id);
+    const std::string secondary_id = aoaSensorIdentity(ss.aoa_secondary_sensor_id);
+    const std::string tertiary_id = aoaSensorIdentity(ss.aoa_tertiary_sensor_id);
+    const bool has_identified_valid_sensor =
+        (ss.aoa_primary_valid && !ss.aoa_primary_sensor_id.empty()) ||
+        (ss.aoa_secondary_valid && !ss.aoa_secondary_sensor_id.empty()) ||
+        (ss.aoa_tertiary_valid && !ss.aoa_tertiary_sensor_id.empty());
+    std::vector<std::string> used_sensor_ids;
+    bool unknown_sensor_used = false;
+    const auto unique_sensor_is_valid = [&](bool channel_valid,
+                                            const std::string& sensor_id) {
+        if (!channel_valid) {
+            return false;
+        }
+        if (sensor_id.empty()) {
+            if (has_identified_valid_sensor || unknown_sensor_used ||
+                !used_sensor_ids.empty()) {
+                return false;
+            }
+            unknown_sensor_used = true;
+            return true;
+        }
+        if (unknown_sensor_used ||
+            std::find(used_sensor_ids.begin(), used_sensor_ids.end(), sensor_id) !=
+                used_sensor_ids.end()) {
+            return false;
+        }
+        used_sensor_ids.push_back(sensor_id);
+        return true;
+    };
+
     // Primary AoA sensor
     SensorMeasurement primary;
-    primary.sensor_id = "AOA_PRIMARY";
+    primary.sensor_id = primary_id;
     primary.value = ss.aoa_primary_deg;
     primary.uncertainty = 0.5;  // Typical uncertainty +/- 0.5 deg
     primary.health = ss.aoa_primary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
     primary.timestamp = now;
     primary.quality_factor = ss.aoa_primary_quality;
-    primary.is_valid = ss.aoa_primary_valid;
+    primary.is_valid = unique_sensor_is_valid(ss.aoa_primary_valid,
+                                              ss.aoa_primary_sensor_id);
     measurements.push_back(primary);
 
     // Secondary AoA sensor
     SensorMeasurement secondary;
-    secondary.sensor_id = "AOA_SECONDARY";
+    secondary.sensor_id = secondary_id;
     secondary.value = ss.aoa_secondary_deg;
     secondary.uncertainty = 0.5;
     secondary.health = ss.aoa_secondary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
     secondary.timestamp = now;
     secondary.quality_factor = ss.aoa_secondary_quality;
-    secondary.is_valid = ss.aoa_secondary_valid;
+    secondary.is_valid = unique_sensor_is_valid(ss.aoa_secondary_valid,
+                                                ss.aoa_secondary_sensor_id);
     measurements.push_back(secondary);
 
     // Tertiary AoA sensor (if installed)
     if (ss.aoa_tertiary_valid || ss.aoa_tertiary_quality > 0.0) {
         SensorMeasurement tertiary;
-        tertiary.sensor_id = "AOA_TERTIARY";
+        tertiary.sensor_id = tertiary_id;
         tertiary.value = ss.aoa_tertiary_deg;
         tertiary.uncertainty = 0.5;
         tertiary.health = ss.aoa_tertiary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
         tertiary.timestamp = now;
         tertiary.quality_factor = ss.aoa_tertiary_quality;
-        tertiary.is_valid = ss.aoa_tertiary_valid;
+        tertiary.is_valid = unique_sensor_is_valid(ss.aoa_tertiary_valid,
+                                                   ss.aoa_tertiary_sensor_id);
         measurements.push_back(tertiary);
     }
 
