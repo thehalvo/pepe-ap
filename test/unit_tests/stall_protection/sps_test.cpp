@@ -280,6 +280,35 @@ TEST_F(StallProtectionTest, StallWarning) {
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
 }
 
+TEST_F(StallProtectionTest, ShakerSpeedMarginUsesCurrentStallSpeedEstimate) {
+    ASSERT_NE(dynamic_cast<StandardSPS*>(sps.get()), nullptr);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 120.0;
+    state.angle_of_attack = 2.0;
+    state.vstall_current = 112.0;
+
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_GT(sps->getStickShakerStatus().intensity, 0.0);
+}
+
+TEST_F(StallProtectionTest, ShakerStillActivatesWhenInitialMarginIsBelowFiveKnots) {
+    ASSERT_NE(dynamic_cast<StandardSPS*>(sps.get()), nullptr);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 115.0;
+    state.angle_of_attack = 2.0;
+    state.vstall_current = 112.0;
+
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+}
+
 /**
  * @test Verify stall protection with stick pusher activation
  * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify

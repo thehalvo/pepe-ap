@@ -5,8 +5,34 @@
 #include <iomanip>
 #include <cmath>
 #include <unordered_set>
+#include <limits>
 
 namespace ap {
+
+namespace {
+
+constexpr double kApproachSpeedToStallSpeedFactor = 1.3;
+
+double getEstimatedStallSpeed(const AircraftState& state,
+                              const std::vector<EnvelopeLimit>& limits) {
+    if (std::isfinite(state.vstall_current) && state.vstall_current > 0.0) {
+        return state.vstall_current;
+    }
+
+    const auto minimum_speed_limit = std::find_if(
+        limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+            return limit.type == LimitType::MIN_SPEED;
+        });
+    if (minimum_speed_limit != limits.end() &&
+        std::isfinite(minimum_speed_limit->hard_limit) &&
+        minimum_speed_limit->hard_limit > 0.0) {
+        return minimum_speed_limit->hard_limit / kApproachSpeedToStallSpeedFactor;
+    }
+
+    return std::numeric_limits<double>::quiet_NaN();
+}
+
+} // namespace
 
 FEPWarningCoordinator::FEPWarningCoordinator(WarningSystem* warning_system,
                                             ExternalWarningInterface* external_warning,
@@ -227,12 +253,13 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
     // Activate or deactivate stick shaker
     bool was_active = stick_shaker_state_.active;
+    const double estimated_stall_speed = getEstimatedStallSpeed(state, limits);
 
     if (should_activate && !was_active) {
         // Activate stick shaker
         StatusCode status = stick_shaker_->activate(intensity,
                                                    state.airspeed,
-                                                   100.0);
+                                                   estimated_stall_speed);
         if (status != StatusCode::OK) {
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                         "Failed to activate stick shaker");
@@ -327,7 +354,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
         if (std::abs(stick_shaker_state_.intensity - intensity) > 0.1) {
             StatusCode status = stick_shaker_->activate(intensity,
                                                        state.airspeed,
-                                                       100.0);
+                                                       estimated_stall_speed);
             if (status == StatusCode::OK) {
                 stick_shaker_state_.intensity = intensity;
             }

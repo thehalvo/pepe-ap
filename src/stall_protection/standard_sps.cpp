@@ -762,7 +762,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         const double estimated_stall_speed = estimateStallSpeedFromConfiguration(state);
         const double speed_margin = state.airspeed - estimated_stall_speed;
         const double activation_margin = MIN_WARNING_MARGIN_KNOTS + 4.0;
-        if (speed_margin > 0.0 &&
+        if (std::isfinite(speed_margin) &&
             speed_margin <= activation_margin &&
             static_cast<int>(state_) < static_cast<int>(StallProtectionState::STALL_WARNING)) {
             state_ = StallProtectionState::STALL_WARNING;
@@ -1441,7 +1441,7 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
     const double previous_intensity = stick_shaker_.intensity;
     
     // Calculate estimated stall speed based on current configuration
-    if (state.airspeed > 0.0) {
+    if (std::isfinite(state.airspeed) && state.airspeed > 0.0) {
         estimated_stall_speed = estimateStallSpeedFromConfiguration(state);
     }
     
@@ -1455,28 +1455,25 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
     } else if (state_ >= StallProtectionState::STALL_WARNING) {
         const bool safety_continuation =
             state_ == StallProtectionState::STALL_PROTECTION || was_active;
-        const bool margin_enforced = safety_continuation ||
+        if (!safety_continuation) {
             enforceWarningMargin(state.airspeed, estimated_stall_speed);
-        
-        if ((margin_enforced && meets_5_knot_requirement) || safety_continuation) {
-            activate_shaker = true;
-            if (safety_continuation && !meets_5_knot_requirement) {
-                intensity = std::max(0.5, previous_intensity);
-            } else {
-                double normalized_margin = std::max(0.0, filtered_aoa_margin_ / warning_margin_);
-                intensity = 1.0 - normalized_margin;
-            }
+        }
+
+        activate_shaker = true;
+        if (!meets_5_knot_requirement) {
+            intensity = std::max(0.5, previous_intensity);
         } else {
-            // Log certification violation
-            std::cout << "CERTIFICATION VIOLATION: Stick shaker activation blocked - margin enforcement failed" << std::endl;
+            const double normalized_margin = std::max(
+                0.0, filtered_aoa_margin_ / warning_margin_);
+            intensity = std::clamp(1.0 - normalized_margin, 0.3, 1.0);
         }
     } 
     // Predictive activation: predicted stall with high confidence and close time-to-stall
     else if (predicted_stall_ && prediction_confidence_ > 0.8 && 
             predicted_time_to_stall_sec_ < prediction_window_sec_ * 0.5) {
-        // For predictive activation, still require at least 3-knot margin for safety
-        if (speed_margin >= 3.0) {
+        if (std::isfinite(speed_margin)) {
             activate_shaker = true;
+            enforceWarningMargin(state.airspeed, estimated_stall_speed);
             
             // Calculate intensity based on prediction confidence and time-to-stall
             double time_factor = std::max(0.0, 1.0 - (predicted_time_to_stall_sec_ / prediction_window_sec_));
@@ -1484,64 +1481,46 @@ void StandardSPS::updateStickShaker(const AircraftState& state) {
             
             // More subtle intensity for predicted stalls - max 70% of full intensity
             intensity = 0.7 * time_factor * confidence_factor;
-        } else {
-            std::cout << "WARNING: Predictive stick shaker activation blocked - insufficient speed margin: " 
-                      << speed_margin << " knots" << std::endl;
         }
     }
     
     if (activate_shaker) {
-        // Perform final validation of 5-knot margin requirement before activation
-        const bool safety_activation =
-            state_ == StallProtectionState::STALL_PROTECTION || was_active;
-        if (state_ == StallProtectionState::STALLED || safety_activation ||
-            validateStickShakerMargin(state.airspeed, estimated_stall_speed)) {
-            // Activate stick shaker with calculated intensity and airspeed information
-            // This also records certification-required margin data
+        if (!was_active && state_ != StallProtectionState::STALLED) {
+            validateStickShakerMargin(state.airspeed, estimated_stall_speed);
+        }
+
+        const bool intensity_changed =
+            std::abs(intensity - previous_intensity) > 1.0e-6;
+        if (!was_active || intensity_changed) {
+            // Activate stick shaker with the estimated stall speed for margin tracking.
             StatusCode status = stick_shaker_controller_->activate(
                 intensity, state.airspeed, estimated_stall_speed);
-            
+
             if (status != StatusCode::OK) {
-                std::cout << "WARNING: Failed to activate stick shaker: " 
+                std::cout << "WARNING: Failed to activate stick shaker: "
                           << static_cast<int>(status) << std::endl;
             }
-            
-            // Use hardware interface if available
-            const bool intensity_changed =
-                std::abs(intensity - previous_intensity) > 1.0e-6;
-            if (stick_shaker_hw_ && hardware_interfaces_initialized_ &&
-                (!was_active || intensity_changed)) {
-                // Apply configuration-specific vibration pattern
-                double frequency = 5.0;  // Base frequency
-                double amplitude = intensity;
-                
-                // Adjust pattern based on configuration
-                if (current_config_data_.flap_position > 20.0) {
-                    // Landing configuration - more pronounced shaking
-                    frequency = 7.0;
-                    amplitude = std::min(1.0, intensity * 1.2);
-                }
-                
-                stick_shaker_hw_->activateShaker(amplitude, 100);
+        }
+
+        // Use hardware interface if available
+        if (stick_shaker_hw_ && hardware_interfaces_initialized_ &&
+            (!was_active || intensity_changed)) {
+            // Apply configuration-specific vibration pattern
+            double amplitude = intensity;
+
+            // Adjust pattern based on configuration
+            if (current_config_data_.flap_position > 20.0) {
+                amplitude = std::min(1.0, intensity * 1.2);
             }
-            
-            // Update internal status structure for API compatibility
-            stick_shaker_.active = stick_shaker_controller_->isActive();
-            stick_shaker_.intensity = stick_shaker_controller_->getIntensity();
-            if (!was_active && stick_shaker_.active) {
-                // Just activated
-                stick_shaker_.start_time = std::chrono::steady_clock::now();
-            }
-        } else {
-            // Margin validation failed - do not activate
-            stick_shaker_controller_->deactivate();
-            stick_shaker_.active = false;
-            stick_shaker_.intensity = 0.0;
-            
-            // Deactivate hardware shaker if available
-            if (stick_shaker_hw_ && hardware_interfaces_initialized_ && was_active) {
-                stick_shaker_hw_->deactivateShaker(200);
-            }
+
+            stick_shaker_hw_->activateShaker(amplitude, 100);
+        }
+
+        // Update internal status structure for API compatibility
+        stick_shaker_.active = stick_shaker_controller_->isActive();
+        stick_shaker_.intensity = stick_shaker_controller_->getIntensity();
+        if (!was_active && stick_shaker_.active) {
+            stick_shaker_.start_time = std::chrono::steady_clock::now();
         }
     } else {
         // Deactivate stick shaker
@@ -3285,43 +3264,57 @@ double StandardSPS::calculateAirspeedRate(const AircraftState& state) {
 double StandardSPS::estimateStallSpeedFromConfiguration(const AircraftState& state) const {
     AP_REQUIREMENT_TRACE("DR-SP-04", "Estimate stall speed when AOA unavailable");
 
+    if (std::isfinite(state.vstall_current) && state.vstall_current > 0.0) {
+        return state.vstall_current;
+    }
+
     // Use configuration data to estimate stall speed
     // Base stall speed from aircraft configuration
     double base_stall_speed = aircraft_config_.stall_params.base_stall_speed_kts;
-    if (base_stall_speed <= 0.0) {
+    if (!std::isfinite(base_stall_speed) || base_stall_speed <= 0.0) {
         base_stall_speed = 100.0;  // Default fallback
     }
 
     // Apply configuration-specific factor
     double config_factor = current_config_data_.stall_speed_factor;
-    if (config_factor <= 0.0) {
+    if (!std::isfinite(config_factor) || config_factor <= 0.0) {
         config_factor = 1.0;
     }
 
     // Apply weight correction (stall speed varies with sqrt of weight ratio)
     double weight_factor = 1.0;
-    if (state.weight_kg > 0.0 && aircraft_config_.mtow_kg > 0.0) {
-        weight_factor = std::sqrt(state.weight_kg / aircraft_config_.mtow_kg);
+    const double current_weight_kg = state.weight_kg > 0.0 ? state.weight_kg : state.weight;
+    if (std::isfinite(current_weight_kg) && current_weight_kg > 0.0 &&
+        std::isfinite(aircraft_config_.mtow_kg) && aircraft_config_.mtow_kg > 0.0) {
+        weight_factor = std::sqrt(std::clamp(
+            current_weight_kg / aircraft_config_.mtow_kg, 0.25, 4.0));
     }
 
     // Apply ice contamination if present
     double ice_factor = 1.0;
-    if (ice_contamination_factor_ > 0.0) {
-        ice_factor = 1.0 + (ice_contamination_factor_ * 0.25);  // Up to 25% increase
+    if (std::isfinite(ice_contamination_factor_) && ice_contamination_factor_ > 0.0) {
+        ice_factor = 1.0 + (std::min(1.0, ice_contamination_factor_) * 0.25);
     }
 
-    // Apply bank angle correction (stall speed increases with bank)
-    double bank_factor = 1.0;
-    double bank_rad = std::abs(state.attitude.roll) * M_PI / 180.0;
-    if (bank_rad > 0.1) {
-        // Vs increases by 1/sqrt(cos(bank))
-        bank_factor = 1.0 / std::sqrt(std::max(0.3, std::cos(bank_rad)));
-    }
+    const double bank_rad = std::clamp(
+        std::abs(state.attitude.roll) * M_PI / 180.0,
+        0.0,
+        80.0 * M_PI / 180.0);
+    const double bank_load_factor = 1.0 / std::max(0.17, std::cos(bank_rad));
+    const double measured_nz = std::isfinite(state.nz) ? std::abs(state.nz) : 1.0;
+    const double measured_load_factor = std::isfinite(state.load_factor_g)
+        ? std::abs(state.load_factor_g)
+        : 1.0;
+    const double effective_load_factor = std::max(
+        {1.0, bank_load_factor, measured_nz, measured_load_factor});
+    const double load_factor_adjustment = std::sqrt(effective_load_factor);
 
     double estimated_stall_speed = base_stall_speed * config_factor * weight_factor *
-                                   ice_factor * bank_factor;
+                                   ice_factor * load_factor_adjustment;
 
-    return estimated_stall_speed;
+    return std::isfinite(estimated_stall_speed) && estimated_stall_speed > 0.0
+        ? estimated_stall_speed
+        : base_stall_speed;
 }
 
 double StandardSPS::calculateAirspeedTrend() const {

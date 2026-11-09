@@ -729,6 +729,10 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Store the current state
     current_state_ = state;
+    if ((!std::isfinite(current_state_.weight_kg) || current_state_.weight_kg <= 0.0) &&
+        std::isfinite(current_state_.weight) && current_state_.weight > 0.0) {
+        current_state_.weight_kg = current_state_.weight;
+    }
     const bool load_factor_field_is_authoritative =
         std::isfinite(current_state_.load_factor_g) &&
         std::abs(current_state_.load_factor_g - 1.0) >
@@ -810,6 +814,10 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Calculate dynamic envelope limits based on current state
     DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(current_state_);
+    if (!std::isfinite(current_state_.vstall_current) ||
+        current_state_.vstall_current <= 0.0) {
+        current_state_.vstall_current = dynamic_limits.vstall_current;
+    }
 
     // Calculate adaptive margins if enabled
     DynamicMargins adaptive_margins;
@@ -2324,11 +2332,25 @@ StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const Enve
         }
     }
     
+    double estimated_stall_speed = state.vstall_current;
+    if (!std::isfinite(estimated_stall_speed) || estimated_stall_speed <= 0.0) {
+        AircraftState stall_estimate_state = state;
+        if ((!std::isfinite(stall_estimate_state.weight_kg) ||
+             stall_estimate_state.weight_kg <= 0.0) &&
+            std::isfinite(stall_estimate_state.weight) &&
+            stall_estimate_state.weight > 0.0) {
+            stall_estimate_state.weight_kg = stall_estimate_state.weight;
+        }
+        estimated_stall_speed = envelope_calculator_
+            ? envelope_calculator_->calculateLimits(stall_estimate_state).vstall_current
+            : 0.0;
+    }
+
     // Activate or deactivate stick shaker based on state
     if (should_activate && !stick_shaker_active_) {
         StatusCode status = stick_shaker_->activate(intensity,
                                                    state.airspeed,
-                                                   state.airspeed_reference);
+                                                   estimated_stall_speed);
         if (status != StatusCode::OK) {
             return status;
         }
@@ -2361,7 +2383,7 @@ StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const Enve
         if (stick_shaker_->getIntensity() != intensity) {
             StatusCode status = stick_shaker_->activate(intensity,
                                                        state.airspeed,
-                                                       state.airspeed_reference);
+                                                       estimated_stall_speed);
             if (status != StatusCode::OK) {
                 return status;
             }

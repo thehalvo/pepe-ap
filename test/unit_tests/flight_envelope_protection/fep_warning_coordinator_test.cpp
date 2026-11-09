@@ -135,6 +135,21 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnStallAoA) {
     EXPECT_LE(shaker_state.response_time.count(), 200);  // DO-178C requirement
 }
 
+TEST_F(FEPWarningCoordinatorTest, StickShakerMarginUsesCurrentStallSpeedEstimate) {
+    state_.airspeed = 150.0;
+    state_.angle_of_attack = 14.0;
+    state_.vstall_current = 146.0;
+    const EnvelopeLimit approaching_stall = createLimit(
+        LimitType::MAX_AOA, 13.0, 15.0, 14.0, true, false,
+        "Maximum Angle of Attack");
+
+    ASSERT_EQ(coordinator_->updateWarnings({approaching_stall}, state_), StatusCode::OK);
+
+    EXPECT_TRUE(coordinator_->getStickShakerState().active);
+    EXPECT_NE(stick_shaker_->getActivationStatistics().find("violations: 1"),
+              std::string::npos);
+}
+
 TEST_F(FEPWarningCoordinatorTest, StickShakerUsesCockpitWarningPathAndClearsOnRecovery) {
     state_.angle_of_attack = 14.0;
     const EnvelopeLimit approaching_stall = createLimit(
