@@ -1278,11 +1278,11 @@ protected:
      * @return true if margin meets requirement, false otherwise
      */
     bool validateStickShakerMargin(double airspeed, double stall_speed) const;
-    
+
     /**
-     * @brief Validate 3-second warning duration requirement before stall
+     * @brief Validate measured warning duration before a stall
      * @param state Current aircraft state
-     * @return true if warning duration meets requirement, false otherwise
+     * @return true until a stalled state confirms a duration violation
      */
     bool validateWarningDuration(const AircraftState& state) const;
     
@@ -1300,11 +1300,11 @@ protected:
      * @return true if margin enforcement successful
      */
     bool enforceWarningMargin(double airspeed, double stall_speed);
-    
+
     /**
-     * @brief Enforce 3-second warning time requirement
+     * @brief Enforce the early warning threshold for the required lead time
      * @param state Current aircraft state
-     * @return true if warning timing enforcement successful
+     * @return true when the warning threshold is satisfied
      */
     bool enforceWarningTiming(const AircraftState& state);
     
@@ -1462,8 +1462,7 @@ protected:
      * @return true if stall protection has priority, false otherwise
      */
     bool hasProtectionPriority(const ProtectionStatus& other_status) const;
-    
-    // Warning duration tracking for 3-second requirement validation
+
     mutable std::chrono::steady_clock::time_point warning_start_time_;
     mutable bool warning_duration_tracked_;
     
@@ -1473,7 +1472,10 @@ protected:
     
     // Timing enforcement parameters
     static constexpr double MIN_WARNING_MARGIN_KNOTS = 5.0;  // 5-knot margin requirement
-    static constexpr double MIN_WARNING_DURATION_SEC = 3.0;   // 3-second warning requirement
+    static constexpr double MIN_WARNING_DURATION_SEC = 3.0;   // Three second warning requirement
+    static constexpr double WARNING_SAMPLE_PERIOD_SEC = 0.02;
+    static constexpr double APPROACH_WARNING_HYSTERESIS_DEG = 0.5;
+    static constexpr double APPROACH_WARNING_HYSTERESIS_KTS = 2.0;
     static constexpr double MAX_PUSHER_ACTIVATION_SEC = 1.0;  // 1-second pusher activation
     static constexpr double TARGET_AOA_REDUCTION_RATE = 2.0;  // 2°/second AoA reduction
     
@@ -1511,12 +1513,16 @@ protected:
     AircraftState previous_state_;
     std::chrono::steady_clock::time_point previous_update_time_;
     bool previous_state_valid_;
+    double observed_aoa_rate_deg_per_sec_;
     
-    // Enhanced warning duration tracking
+    // Measured warning duration tracking
     struct WarningDurationTracker {
         std::chrono::steady_clock::time_point start_time;
+        std::chrono::steady_clock::time_point last_state_timestamp;
+        std::chrono::steady_clock::time_point last_wall_time;
         double accumulated_duration_sec;
         bool active;
+        bool duration_violation_recorded;
         StallProtectionState warning_level;
     } warning_duration_tracker_;
     
@@ -1609,11 +1615,16 @@ protected:
     
 private:
     /**
-     * @brief Enhanced 3-second warning duration enforcement
-     * @param state Current aircraft state
-     * @return true if warning duration requirement is being enforced
+     * @brief Calculate the AoA margin that starts the minimum duration warning
+     * @return AoA margin required for the configured warning lead time
      */
-    bool enforceEnhancedWarningDuration(const AircraftState& state);
+    double calculateWarningLeadMargin() const;
+
+    /**
+     * @brief Track elapsed warning time from aircraft state timestamps
+     * @param state Current aircraft state
+     */
+    void trackWarningDuration(const AircraftState& state);
 
     /**
      * @brief Validate warning threshold accuracy at runtime per PR-SP-06

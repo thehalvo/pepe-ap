@@ -67,6 +67,7 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       warning_threshold_accuracy_valid_(true),
       last_accuracy_check_time_(std::chrono::steady_clock::now()),
       previous_state_valid_(false),
+      observed_aoa_rate_deg_per_sec_(0.0),
       pitch_rate_contribution_(0.0),
       integrated_pitch_effect_(0.0),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
@@ -131,9 +132,14 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
 
     // Initialize warning duration tracker
     warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
+    warning_duration_tracker_.last_state_timestamp = std::chrono::steady_clock::now();
+    warning_duration_tracker_.last_wall_time = std::chrono::steady_clock::now();
     warning_duration_tracker_.accumulated_duration_sec = 0.0;
     warning_duration_tracker_.active = false;
+    warning_duration_tracker_.duration_violation_recorded = false;
     warning_duration_tracker_.warning_level = StallProtectionState::NORMAL;
+    warning_start_time_ = std::chrono::steady_clock::now();
+    warning_duration_tracked_ = false;
     
     // Initialize nuisance prevention state
     nuisance_prevention_.filtered_aoa_rate = 0.0;
@@ -237,6 +243,18 @@ StatusCode StandardSPS::initialize() {
     AP_REQUIREMENT_TRACE("STALL-1.1", "Initialize monitoring of AoA, airspeed trends, and pitch rates for stall detection");
     AP_REQUIREMENT_TRACE("STALL-3.1", "Initialize DAL A stall protection logic with DO-178C MC/DC coverage");
 
+    const auto& stall_parameters = aircraft_config_.stall_params;
+    if (!std::isfinite(stall_parameters.nominal_max_aoa_rate_deg_per_sec) ||
+        stall_parameters.nominal_max_aoa_rate_deg_per_sec <= 0.0 ||
+        !std::isfinite(stall_parameters.nominal_max_deceleration_kts_per_sec) ||
+        stall_parameters.nominal_max_deceleration_kts_per_sec <= 0.0 ||
+        !std::isfinite(stall_parameters.warning_annunciation_latency_sec) ||
+        stall_parameters.warning_annunciation_latency_sec < 0.0) {
+        AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                        "Stall warning timing configuration is invalid");
+        return StatusCode::INVALID_CONFIGURATION;
+    }
+
     std::shared_ptr<ISPSSensorFusionInterface> configured_sensor_fusion;
     bool sensor_fusion_active = false;
     {
@@ -280,9 +298,11 @@ StatusCode StandardSPS::initialize() {
     filtered_aoa_margin_ = 0.0;
     filtered_margin_initialized_ = false;
     previous_state_valid_ = false;
+    observed_aoa_rate_deg_per_sec_ = 0.0;
     aoa_degraded_mode_logged_ = false;
     aoa_degraded_sensor_count_ = -1;
     warning_margin_violation_logged_ = false;
+    warning_timing_violations_ = 0;
     last_warning_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     last_pusher_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     last_update_time_ms_ = std::numeric_limits<double>::quiet_NaN();
@@ -294,14 +314,17 @@ StatusCode StandardSPS::initialize() {
     force_gradient_configuration_valid_ = false;
     pitch_rate_contribution_ = 0.0;
     integrated_pitch_effect_ = 0.0;
-    warning_start_time_ = std::chrono::steady_clock::now();
-    warning_duration_tracked_ = false;
     critical_aoa_start_time_ = std::chrono::steady_clock::now();
     critical_aoa_tracked_ = false;
     warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
+    warning_duration_tracker_.last_state_timestamp = std::chrono::steady_clock::now();
+    warning_duration_tracker_.last_wall_time = std::chrono::steady_clock::now();
     warning_duration_tracker_.accumulated_duration_sec = 0.0;
     warning_duration_tracker_.active = false;
+    warning_duration_tracker_.duration_violation_recorded = false;
     warning_duration_tracker_.warning_level = StallProtectionState::NORMAL;
+    warning_start_time_ = std::chrono::steady_clock::now();
+    warning_duration_tracked_ = false;
     
     // Reset predictive stall detection state
     predicted_stall_ = false;
@@ -656,6 +679,19 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         filtered_aoa_margin_ = airspeed_margin * 0.25;
         aoa_margin_ = filtered_aoa_margin_;
 
+        const double observed_deceleration = std::max(
+            0.0,
+            -airspeed_backup_state_.filtered_airspeed_rate);
+        const double effective_deceleration = std::max(
+            aircraft_config_.stall_params.nominal_max_deceleration_kts_per_sec,
+            observed_deceleration);
+        const double warning_lead_time = MIN_WARNING_DURATION_SEC +
+            aircraft_config_.stall_params.warning_annunciation_latency_sec +
+            WARNING_SAMPLE_PERIOD_SEC;
+        const double warning_lead_speed_margin = std::max(
+            AIRSPEED_STALL_MARGIN_KTS * 1.5,
+            effective_deceleration * warning_lead_time);
+
         // Determine state based on airspeed backup warning
         if (airspeed_margin <= 0.0) {
             state_ = StallProtectionState::STALLED;
@@ -668,7 +704,10 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
             } else {
                 state_ = StallProtectionState::STALL_WARNING;
             }
-        } else if (airspeed_margin < AIRSPEED_STALL_MARGIN_KTS * 1.5) {
+        } else if (airspeed_margin < warning_lead_speed_margin ||
+                   (previous_state != StallProtectionState::NORMAL &&
+                    airspeed_margin < warning_lead_speed_margin +
+                                         APPROACH_WARNING_HYSTERESIS_KTS)) {
             state_ = StallProtectionState::APPROACHING_STALL;
         } else {
             state_ = StallProtectionState::NORMAL;
@@ -722,6 +761,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         predicted_aoa_margin_ = filtered_aoa_margin_ - pitch_prediction_adjustment;
 
         const double classification_margin = pitch_adjusted_margin;
+        const double warning_lead_margin = calculateWarningLeadMargin();
 
         // Check for nuisance conditions before state determination
         bool nuisance_detected = detectNuisanceConditions(state);
@@ -747,13 +787,11 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
                 std::cout << "Nuisance prevention: Suppressing stall warning (confidence: "
                           << confidence_factor << ")" << std::endl;
             }
-        } else if (classification_margin < warning_margin_ * 1.5) {
-            // Approaching warning threshold - apply lighter nuisance prevention
-            if (!nuisance_detected || confidence_factor > 0.5) {
-                state_ = StallProtectionState::APPROACHING_STALL;
-            } else {
-                state_ = StallProtectionState::NORMAL;
-            }
+        } else if (classification_margin < warning_lead_margin ||
+                   (previous_state != StallProtectionState::NORMAL &&
+                    classification_margin < warning_lead_margin +
+                                                APPROACH_WARNING_HYSTERESIS_DEG)) {
+            state_ = StallProtectionState::APPROACHING_STALL;
         } else {
             // Normal operation
             state_ = StallProtectionState::NORMAL;
@@ -902,11 +940,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         }
     }
     
-    // Enforce enhanced 3-second warning duration requirement
-    bool warning_duration_enforced = enforceEnhancedWarningDuration(state);
-    if (!warning_duration_enforced) {
-        std::cout << "WARNING: Enhanced 3-second warning duration enforcement active" << std::endl;
-    }
+    trackWarningDuration(state);
     
     // Update stick shaker and pusher with timing validation per Section 5.2
     const bool shaker_was_active = stick_shaker_.active;
@@ -1563,45 +1597,6 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
     return meets_requirement;
 }
 
-bool StandardSPS::validateWarningDuration(const AircraftState& state) const {
-    AP_REQUIREMENT_TRACE("STALL-2.2", "Validate 3 second warning duration requirement before stall");
-
-    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING ||
-                             state_ == StallProtectionState::APPROACHING_STALL);
-
-    if (in_warning_state) {
-        if (!warning_duration_tracked_) {
-            warning_start_time_ = std::chrono::steady_clock::now();
-            warning_duration_tracked_ = true;
-        }
-
-        auto current_time = std::chrono::steady_clock::now();
-        double warning_duration_sec = std::chrono::duration<double>(current_time - warning_start_time_).count();
-
-        double estimated_time_to_stall = std::numeric_limits<double>::max();
-
-        if (predicted_stall_ && predicted_time_to_stall_sec_ < std::numeric_limits<double>::max()) {
-            estimated_time_to_stall = predicted_time_to_stall_sec_;
-        } else if (filtered_aoa_margin_ > 0.0) {
-            estimated_time_to_stall = filtered_aoa_margin_ * 2.0;
-        }
-
-        double remaining_warning_time = estimated_time_to_stall - warning_duration_sec;
-        bool meets_requirement = (remaining_warning_time >= 3.0) || (warning_duration_sec >= 3.0);
-
-        if (!meets_requirement && estimated_time_to_stall < std::numeric_limits<double>::max()) {
-            std::cout << "CERTIFICATION WARNING: 3 second warning duration requirement may not be met"
-                      << " Warning duration: " << warning_duration_sec << " seconds,"
-                      << " Estimated time to stall: " << estimated_time_to_stall << " seconds" << std::endl;
-        }
-
-        return meets_requirement;
-    } else {
-        warning_duration_tracked_ = false;
-        return true;
-    }
-}
-
 bool StandardSPS::validateStickPusherTiming(const AircraftState& state) const {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Validate stick pusher 1 second activation timing requirement");
 
@@ -1833,8 +1828,7 @@ StatusCode StandardSPS::initializeWarnings() {
     approaching_config.priority = WarningPriority::LOW;
     approaching_config.type = WarningType::VISUAL;
     approaching_config.repeatable = false;
-    approaching_config.auto_reset = true;
-    approaching_config.duration = std::chrono::milliseconds(5000);  // 5 seconds
+    approaching_config.auto_reset = false;
     approaching_config.visual_intensity = 0.5;
     approaching_config.visual_color = "amber";
     approaching_config.source = Subsystem::STALL_PROTECTION;
@@ -2310,52 +2304,6 @@ bool StandardSPS::enforceWarningMargin(double airspeed, double stall_speed) {
     return true;
 }
 
-bool StandardSPS::enforceWarningTiming(const AircraftState& state) {
-    AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 3-second warning time requirement");
-    
-    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING || 
-                             state_ == StallProtectionState::APPROACHING_STALL);
-    
-    if (in_warning_state) {
-        if (!warning_duration_tracked_) {
-            warning_start_time_ = std::chrono::steady_clock::now();
-            warning_duration_tracked_ = true;
-        }
-        
-        auto current_time = std::chrono::steady_clock::now();
-        double warning_duration_sec = std::chrono::duration<double>(current_time - warning_start_time_).count();
-        
-        // Calculate remaining time to critical condition
-        double time_to_critical = std::numeric_limits<double>::max();
-        if (filtered_aoa_margin_ > 0.0 && previous_state_valid_) {
-            // Estimate AoA rate of change
-            auto time_delta = std::chrono::duration<double>(current_time - previous_update_time_).count();
-            if (time_delta > 0.0) {
-                double aoa_rate = (previous_state_.angle_of_attack - state.angle_of_attack) / time_delta;
-                if (aoa_rate < 0.0) { // AoA increasing (negative rate means increasing AoA)
-                    time_to_critical = filtered_aoa_margin_ / (-aoa_rate);
-                }
-            }
-        }
-        
-        // Enforce 3-second minimum warning duration
-        double required_warning_time = std::min(MIN_WARNING_DURATION_SEC, time_to_critical - MIN_WARNING_DURATION_SEC);
-        bool timing_adequate = (warning_duration_sec >= required_warning_time) || (time_to_critical > MIN_WARNING_DURATION_SEC);
-        
-        if (!timing_adequate) {
-            warning_timing_violations_++;
-            std::cout << "ENFORCEMENT: 3-second warning timing requirement violated - Warning duration: " 
-                      << warning_duration_sec << " seconds, Time to critical: " << time_to_critical 
-                      << " seconds (Violation #" << warning_timing_violations_ << ")" << std::endl;
-            return false;
-        }
-    } else {
-        warning_duration_tracked_ = false;
-    }
-    
-    return true;
-}
-
 bool StandardSPS::enforcePusherTiming(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 1-second stick pusher activation timing requirement");
     
@@ -2479,93 +2427,92 @@ double StandardSPS::calculateElevatorForAoARate(double current_aoa, double targe
     return normalized_elevator;
 }
 
-bool StandardSPS::enforceEnhancedWarningDuration(const AircraftState& state) {
-    AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce enhanced 3-second warning duration with predictive capability");
-    
-    // Determine if we're in a warning state
-    bool in_warning_state = (state_ == StallProtectionState::STALL_WARNING || 
-                             state_ == StallProtectionState::APPROACHING_STALL);
-    
-    if (in_warning_state) {
-        // Update warning duration tracker
-        if (!warning_duration_tracker_.active || 
-            warning_duration_tracker_.warning_level != state_) {
-            // Start new warning period or level changed
-            warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
-            warning_duration_tracker_.accumulated_duration_sec = 0.0;
-            warning_duration_tracker_.active = true;
-            warning_duration_tracker_.warning_level = state_;
-        } else {
-            // Update accumulated duration
-            auto current_time = std::chrono::steady_clock::now();
-            double delta_time = std::chrono::duration<double>(
-                current_time - warning_duration_tracker_.start_time).count();
-            warning_duration_tracker_.accumulated_duration_sec = delta_time;
-        }
-        
-        // Calculate time to critical condition using multiple sources
-        double time_to_critical = std::numeric_limits<double>::max();
-        
-        // Source 1: Predictive stall detector
-        if (predicted_stall_ && predicted_time_to_stall_sec_ < std::numeric_limits<double>::max()) {
-            time_to_critical = std::min(time_to_critical, predicted_time_to_stall_sec_);
-        }
-        
-        // Source 2: AoA rate-based prediction
-        if (previous_state_valid_) {
-            auto time_delta = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - previous_update_time_).count();
-            if (time_delta > 0.01) {  // Minimum time delta to avoid division issues
-                double aoa_rate = (state.angle_of_attack - previous_state_.angle_of_attack) / time_delta;
-                
-                // Include pitch rate contribution
-                double pitch_contribution = calculatePitchRateContribution(state);
-                double total_aoa_rate = aoa_rate + pitch_contribution;
-                
-                if (total_aoa_rate > 0.1) {  // AoA increasing
-                    double margin_to_critical = filtered_aoa_margin_ - protection_margin_;
-                    if (margin_to_critical > 0.0) {
-                        double rate_based_time = margin_to_critical / total_aoa_rate;
-                        time_to_critical = std::min(time_to_critical, rate_based_time);
-                    }
-                }
-            }
-        }
-        
-        // Check if we have sufficient warning time
-        double total_warning_time = warning_duration_tracker_.accumulated_duration_sec + time_to_critical;
-        bool sufficient_warning = (total_warning_time >= MIN_WARNING_DURATION_SEC);
-        
-        if (!sufficient_warning) {
-            warning_timing_violations_++;
-            std::cout << "ENFORCEMENT: Enhanced 3-second warning - Accumulated: " 
-                      << warning_duration_tracker_.accumulated_duration_sec 
-                      << "s, Time to critical: " << time_to_critical 
-                      << "s, Total: " << total_warning_time << "s (Violation #" 
-                      << warning_timing_violations_ << ")" << std::endl;
-            
-            // Enforcement action: Extend warning threshold dynamically
-            if (time_to_critical < 1.5) {
-                // Less than 1.5 seconds to critical - increase warning sensitivity
-                warning_margin_ = std::min(warning_margin_ * 1.1, warning_margin_ + 2.0);
-                std::cout << "  Enforcement: Increased warning margin to " << warning_margin_ 
-                          << " degrees to ensure 3-second warning" << std::endl;
-            }
-            
-            return false;
-        }
-        
-        return true;
-    } else {
-        // Not in warning state - reset tracker
-        if (warning_duration_tracker_.active) {
-            std::cout << "Warning duration ended - Total duration: " 
-                      << warning_duration_tracker_.accumulated_duration_sec << " seconds" << std::endl;
-        }
+double StandardSPS::calculateWarningLeadMargin() const {
+    // The configured rate is the nominal operating bound. A higher measured rate
+    // moves the visual alert earlier, and timing reserves include display and sample delay.
+    const double configured_rate =
+        aircraft_config_.stall_params.nominal_max_aoa_rate_deg_per_sec;
+    const double effective_rate = std::max(
+        configured_rate,
+        std::max(0.0, observed_aoa_rate_deg_per_sec_));
+    const double required_lead_time = MIN_WARNING_DURATION_SEC +
+        aircraft_config_.stall_params.warning_annunciation_latency_sec +
+        WARNING_SAMPLE_PERIOD_SEC;
+    const double duration_based_margin = effective_rate * required_lead_time;
+
+    return std::max(warning_margin_ * 1.5, duration_based_margin);
+}
+
+void StandardSPS::trackWarningDuration(const AircraftState& state) {
+    AP_REQUIREMENT_TRACE("STALL-2.2", "Track measured warning duration from state timestamps");
+
+    const auto wall_time = std::chrono::steady_clock::now();
+    const bool warning_active = state_ >= StallProtectionState::APPROACHING_STALL;
+
+    if (!warning_active) {
         warning_duration_tracker_.active = false;
+        warning_duration_tracker_.duration_violation_recorded = false;
         warning_duration_tracker_.accumulated_duration_sec = 0.0;
+        warning_duration_tracked_ = false;
+        return;
+    }
+
+    if (!warning_duration_tracker_.active) {
+        warning_duration_tracker_.start_time = state.timestamp;
+        warning_duration_tracker_.last_state_timestamp = state.timestamp;
+        warning_duration_tracker_.last_wall_time = wall_time;
+        warning_duration_tracker_.accumulated_duration_sec = 0.0;
+        warning_duration_tracker_.duration_violation_recorded = false;
+        warning_duration_tracker_.active = true;
+        warning_start_time_ = wall_time;
+        warning_duration_tracked_ = true;
+    } else {
+        const double source_delta = std::chrono::duration<double>(
+            state.timestamp - warning_duration_tracker_.last_state_timestamp).count();
+        const double wall_delta = std::chrono::duration<double>(
+            wall_time - warning_duration_tracker_.last_wall_time).count();
+        const bool source_time_valid = source_delta >= 0.001 && source_delta <= 1.0;
+        warning_duration_tracker_.accumulated_duration_sec += source_time_valid
+            ? source_delta
+            : std::max(0.0, wall_delta);
+        warning_duration_tracker_.last_state_timestamp = state.timestamp;
+        warning_duration_tracker_.last_wall_time = wall_time;
+    }
+
+    warning_duration_tracker_.warning_level = state_;
+    if (state_ == StallProtectionState::STALLED &&
+        warning_duration_tracker_.accumulated_duration_sec < MIN_WARNING_DURATION_SEC &&
+        !warning_duration_tracker_.duration_violation_recorded) {
+        ++warning_timing_violations_;
+        warning_duration_tracker_.duration_violation_recorded = true;
+        std::cout << "Measured warning lead time was below the minimum: "
+                  << warning_duration_tracker_.accumulated_duration_sec
+                  << " seconds" << std::endl;
+    }
+}
+
+bool StandardSPS::validateWarningDuration(const AircraftState& state) const {
+    const bool stalled = state_ == StallProtectionState::STALLED ||
+        calculateAoAMargin(state) < 0.0;
+    if (!stalled) {
         return true;
     }
+
+    return warning_duration_tracker_.active &&
+        warning_duration_tracker_.accumulated_duration_sec >= MIN_WARNING_DURATION_SEC;
+}
+
+bool StandardSPS::enforceWarningTiming(const AircraftState& state) {
+    const double warning_lead_margin = calculateWarningLeadMargin();
+    const double current_margin = calculateAoAMargin(state);
+
+    if (state_ < StallProtectionState::APPROACHING_STALL &&
+        current_margin <= warning_lead_margin) {
+        state_ = StallProtectionState::APPROACHING_STALL;
+    }
+
+    return state_ >= StallProtectionState::APPROACHING_STALL ||
+        current_margin > warning_lead_margin;
 }
 
 bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
@@ -2658,6 +2605,11 @@ void StandardSPS::updateNuisancePrevention(const AircraftState& state) {
         nuisance_prevention_.turbulence_level = 0.0;
         previous_state_ = state;
         previous_update_time_ = current_time;
+    observed_aoa_rate_deg_per_sec_ = std::max(
+        0.0,
+        std::isfinite(state.aoa_rate_deg_per_sec)
+            ? static_cast<double>(state.aoa_rate_deg_per_sec)
+            : 0.0);
         previous_state_valid_ = true;
         return;
     }
@@ -2672,13 +2624,33 @@ void StandardSPS::updateNuisancePrevention(const AircraftState& state) {
     const auto sample_time = source_timestamp_usable ? state.timestamp : current_time;
 
     if (dt < 0.001) {
+        observed_aoa_rate_deg_per_sec_ = std::max(
+            0.0,
+            std::isfinite(state.aoa_rate_deg_per_sec)
+                ? static_cast<double>(state.aoa_rate_deg_per_sec)
+                : 0.0);
         previous_state_ = state;
         previous_update_time_ = current_time;
         return;
     }
     
-    // Calculate rates
-    double aoa_rate = (state.angle_of_attack - previous_state_.angle_of_attack) / dt;
+    const bool aoa_source_changed =
+        state.origin != previous_state_.origin ||
+        state.sensor_status.aoa_primary_valid != previous_state_.sensor_status.aoa_primary_valid ||
+        state.sensor_status.aoa_secondary_valid != previous_state_.sensor_status.aoa_secondary_valid ||
+        state.sensor_status.aoa_tertiary_valid != previous_state_.sensor_status.aoa_tertiary_valid ||
+        state.sensor_status.aoa_computed_valid != previous_state_.sensor_status.aoa_computed_valid;
+
+    // A source handoff can create a step in reported AoA without aircraft motion.
+    const double aoa_rate = aoa_source_changed
+        ? 0.0
+        : (state.angle_of_attack - previous_state_.angle_of_attack) / dt;
+    const double reported_aoa_rate = std::isfinite(state.aoa_rate_deg_per_sec)
+        ? static_cast<double>(state.aoa_rate_deg_per_sec)
+        : 0.0;
+    observed_aoa_rate_deg_per_sec_ = std::max(
+        0.0,
+        std::max(reported_aoa_rate, std::isfinite(aoa_rate) ? aoa_rate : 0.0));
     double pitch_rate_change = (state.pitch_rate - previous_state_.pitch_rate) / dt;
     
     const bool current_vertical_acceleration_valid =

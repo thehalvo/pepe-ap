@@ -172,6 +172,9 @@ struct StallProtectionParameters {
     double base_stall_speed_kts = 100.0;    // Base stall speed in knots (clean config, 1g)
     double warning_margin_deg = 3.0;        // Warning margin before stall in degrees
     double protection_margin_deg = 2.0;     // Protection margin before stall in degrees
+    double nominal_max_aoa_rate_deg_per_sec = 2.0; // Default nominal AoA increase limit
+    double nominal_max_deceleration_kts_per_sec = 4.0; // Default nominal deceleration limit
+    double warning_annunciation_latency_sec = 0.5; // Maximum warning display delay
     double max_stick_shaker_intensity = 1.0; // Maximum stick shaker intensity
     double max_stick_pusher_force = 1.0;     // Maximum stick pusher force
 };

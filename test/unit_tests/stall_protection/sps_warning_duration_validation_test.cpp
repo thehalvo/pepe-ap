@@ -260,6 +260,37 @@ TEST_F(SPSWarningDurationValidationTest, FastDecelerationScenario) {
     std::cout << validator_->generateTestLog(result) << std::endl;
 }
 
+TEST_F(SPSWarningDurationValidationTest, NominalAoARateIncludesAnnunciationTime) {
+    AircraftConfiguration bounded_config = config_;
+    bounded_config.stall_params.warning_margin_deg = 3.0;
+    bounded_config.stall_params.nominal_max_aoa_rate_deg_per_sec = 2.0;
+    bounded_config.stall_params.warning_annunciation_latency_sec = 0.5;
+
+    auto bounded_sps = std::make_unique<StandardSPS>(bounded_config);
+    ASSERT_EQ(bounded_sps->initialize(), StatusCode::OK);
+    bounded_sps->setStallAoA(15.0);
+    bounded_sps->setWarningMargin(3.0);
+
+    SPSWarningDurationValidator bounded_validator(bounded_config);
+    bounded_validator.setTimeStep(0.02);
+
+    SPSWarningDurationValidator::ApproachScenario scenario;
+    scenario.scenario_name = "Nominal AoA rate with display delay";
+    scenario.initial_airspeed_kts = 160.0;
+    scenario.deceleration_rate_kts_sec = 1.0;
+    scenario.initial_aoa_deg = 2.0;
+    scenario.aoa_rate_deg_sec = 2.0;
+    scenario.conditions.altitude_ft = 10000.0;
+
+    const auto result = bounded_validator.validateScenario(bounded_sps.get(), scenario);
+
+    EXPECT_TRUE(result.meets_requirement)
+        << "Warning lead time must remain above the minimum for the configured nominal AoA rate";
+    EXPECT_GE(result.warning_duration_sec,
+              3.0 + bounded_config.stall_params.warning_annunciation_latency_sec)
+        << "Measured warning lead time must include the configured display delay";
+}
+
 /**
  * @test Warning margin validation
  * @requirement [VR-SP-03] Tests shall verify measured AoA at warning onset versus
