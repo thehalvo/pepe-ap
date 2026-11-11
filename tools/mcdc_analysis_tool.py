@@ -107,7 +107,7 @@ class MCDCAnalyzer:
                 'stallDetection', 'stickShaker', 'stickPusher', 
                 'updateStickShaker', 'updateStickPusher', 'protectCommands',
                 'validateStickShakerMargin', 'validateWarningDuration', 
-                'validateStickPusherTiming', 'coordinateWithOtherProtections',
+                'recordPusherTimingViolation', 'coordinateWithOtherProtections',
                 'hasProtectionPriority', 'determineCurrentPriority'
             ],
             'timing_requirements': {
@@ -888,7 +888,7 @@ class MCDCAnalyzer:
                     timing_functions = [
                         'validateStickShakerMargin',
                         'validateWarningDuration', 
-                        'validateStickPusherTiming'
+                        'recordPusherTimingViolation'
                     ]
                     
                     validation['timing_requirements_validated'] = all(
@@ -899,7 +899,7 @@ class MCDCAnalyzer:
                     margin_patterns = [
                         r'speed_margin\s*>=\s*5\.0',
                         r'warning_duration_sec\s*>=\s*3\.0',
-                        r'exceedance_duration_sec\s*>=\s*1\.0'
+                        r'exceedance_duration_sec\s*>=\s*MAX_PUSHER_ACTIVATION_SEC'
                     ]
                     
                     validation['margin_requirements_validated'] = all(

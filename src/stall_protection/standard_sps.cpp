@@ -303,6 +303,7 @@ StatusCode StandardSPS::initialize() {
     aoa_degraded_sensor_count_ = -1;
     warning_margin_violation_logged_ = false;
     warning_timing_violations_ = 0;
+    pusher_timing_violations_ = 0;
     last_warning_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     last_pusher_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     last_update_time_ms_ = std::numeric_limits<double>::quiet_NaN();
@@ -956,11 +957,6 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     const bool pusher_was_active = stick_pusher_.active;
     auto pusher_start = std::chrono::steady_clock::now();
 
-    // Validate stick pusher timing requirement before update
-    bool pusher_timing_valid = validateStickPusherTiming(state);
-    if (!pusher_timing_valid) {
-        std::cout << "WARNING: Stick pusher timing requirement validation failed" << std::endl;
-    }
     updateStickPusher(state);
     auto pusher_time = std::chrono::steady_clock::now() - pusher_start;
     double pusherTimeMs = std::chrono::duration<double, std::milli>(pusher_time).count();
@@ -1289,6 +1285,7 @@ std::map<std::string, double> StandardSPS::getPerformanceMetrics() const {
     metrics["last_pusher_response_time_ms"] = last_pusher_response_time_ms_;
     metrics["warning_activation_count"] = static_cast<double>(warning_activation_count_);
     metrics["pusher_activation_count"] = static_cast<double>(pusher_activation_count_);
+    metrics["pusher_timing_violations"] = static_cast<double>(pusher_timing_violations_);
     metrics["warning_margin_deg"] = warning_margin_;
     if (metrics_) {
         const auto recent_activations = metrics_->getRecentActivations(1);
@@ -1597,52 +1594,14 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
     return meets_requirement;
 }
 
-bool StandardSPS::validateStickPusherTiming(const AircraftState& state) const {
-    AP_REQUIREMENT_TRACE("STALL-2.2", "Validate stick pusher 1 second activation timing requirement");
-
-    bool critical_aoa_exceeded = (state_ >= StallProtectionState::STALL_PROTECTION);
-
-    if (critical_aoa_exceeded) {
-        if (!critical_aoa_tracked_) {
-            critical_aoa_start_time_ = std::chrono::steady_clock::now();
-            critical_aoa_tracked_ = true;
-        }
-
-        auto current_time = std::chrono::steady_clock::now();
-        double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();
-
-        bool should_be_active = (exceedance_duration_sec >= 1.0);
-        bool is_active = stick_pusher_.active;
-
-        bool meets_requirement = true;
-        if (should_be_active && !is_active) {
-            std::cout << "CERTIFICATION VIOLATION: Stick pusher timing requirement failed"
-                      << " Critical AoA exceeded for " << exceedance_duration_sec
-                      << " seconds but pusher not activated (requirement: 1.0 second)" << std::endl;
-            meets_requirement = false;
-        } else if (is_active && exceedance_duration_sec > 1.5) {
-            std::cout << "CERTIFICATION WARNING: Stick pusher activation delay"
-                      << " Activated after " << exceedance_duration_sec
-                      << " seconds (requirement: 1.0 second)" << std::endl;
-        }
-
-        return meets_requirement;
-    } else {
-        critical_aoa_tracked_ = false;
-        return true;
-    }
-}
-
 void StandardSPS::updateStickPusher(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Stick pusher activation with 1-second timing and 2°/second AoA reduction rate enforcement");
     
-    // Enforce timing requirements before updating pusher status
-    bool timing_enforced = enforcePusherTiming(state);
+    recordPusherTimingViolation(state);
     
     // Update stick pusher status based on AoA margin
     if (state_ >= StallProtectionState::STALL_PROTECTION) {
-        // Activate stick pusher if not already active and timing enforcement successful
-        if (!stick_pusher_.active && timing_enforced) {
+        if (!stick_pusher_.active) {
             stick_pusher_.active = true;
             stick_pusher_.start_time = std::chrono::steady_clock::now();
 
@@ -2304,9 +2263,7 @@ bool StandardSPS::enforceWarningMargin(double airspeed, double stall_speed) {
     return true;
 }
 
-bool StandardSPS::enforcePusherTiming(const AircraftState& state) {
-    AP_REQUIREMENT_TRACE("STALL-2.2", "Enforce 1-second stick pusher activation timing requirement");
-    
+void StandardSPS::recordPusherTimingViolation(const AircraftState& state) {
     bool critical_aoa_exceeded = (state_ >= StallProtectionState::STALL_PROTECTION);
     
     if (critical_aoa_exceeded) {
@@ -2318,22 +2275,21 @@ bool StandardSPS::enforcePusherTiming(const AircraftState& state) {
         auto current_time = std::chrono::steady_clock::now();
         double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();
         
-        // Enforce 1-second activation requirement
         if (exceedance_duration_sec >= MAX_PUSHER_ACTIVATION_SEC && !stick_pusher_.active) {
             pusher_timing_violations_++;
-            std::cout << "ENFORCEMENT: Stick pusher timing requirement violated - Critical AoA exceeded for " 
-                      << exceedance_duration_sec << " seconds without pusher activation (Violation #" 
-                      << pusher_timing_violations_ << ")" << std::endl;
-            
-            // Force pusher activation to meet requirement
-            return true; // Allow activation despite violation
+            try {
+                AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                    "Stick pusher activation timing violation: critical AoA exceeded for " +
+                    std::to_string(exceedance_duration_sec) + " seconds, limit " +
+                    std::to_string(MAX_PUSHER_ACTIVATION_SEC) + " seconds, AoA " +
+                    std::to_string(state.angle_of_attack) + " degrees, violation count " +
+                    std::to_string(pusher_timing_violations_) +
+                    "; stick pusher activation remains permitted");
+            } catch (...) {
+            }
         }
-        
-        // Allow activation if within timing requirement
-        return (exceedance_duration_sec <= MAX_PUSHER_ACTIVATION_SEC) || stick_pusher_.active;
     } else {
         critical_aoa_tracked_ = false;
-        return true;
     }
 }
 

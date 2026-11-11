@@ -190,10 +190,10 @@ void SPSMCDCCoverageReporter::registerStickPusherDecisions() {
     SPSDecisionPoint pusher_timing;
     pusher_timing.decision_id = "SPS_PUSHER_TIMING_VALIDATION";
     pusher_timing.description = "1-second pusher activation timing requirement";
-    pusher_timing.source_location = "standard_sps.cpp:validateStickPusherTiming";
+    pusher_timing.source_location = "standard_sps.cpp:recordPusherTimingViolation";
     pusher_timing.conditions = {
-        "filtered_aoa_margin_ < protection_margin_",
-        "exceedance_duration_sec >= 1.0",
+        "state_ >= STALL_PROTECTION",
+        "exceedance_duration_sec >= MAX_PUSHER_ACTIVATION_SEC",
         "!stick_pusher_.active"
     };
     pusher_timing.num_conditions = 3;

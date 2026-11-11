@@ -171,7 +171,17 @@ double StallProtectionMetrics::getFEPCoordinationEffectiveness() const {
 }
 
 std::string StallProtectionMetrics::generateComplianceReport() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    size_t activation_count = 0;
+    size_t aoa_reduction_count = 0;
+    size_t margin_validation_count = 0;
+    size_t fep_coordination_count = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        activation_count = activations_.size();
+        aoa_reduction_count = aoa_reductions_.size();
+        margin_validation_count = margin_validations_.size();
+        fep_coordination_count = fep_coordinations_.size();
+    }
     
     std::stringstream report;
     report << std::fixed << std::setprecision(2);
@@ -215,17 +225,15 @@ std::string StallProtectionMetrics::generateComplianceReport() const {
     
     // Summary statistics
     report << "SUMMARY STATISTICS:\n";
-    report << "   Total Activations: " << activations_.size() << "\n";
-    report << "   Total AoA Reductions: " << aoa_reductions_.size() << "\n";
-    report << "   Total Margin Validations: " << margin_validations_.size() << "\n";
-    report << "   Total FEP Coordinations: " << fep_coordinations_.size() << "\n";
+    report << "   Total Activations: " << activation_count << "\n";
+    report << "   Total AoA Reductions: " << aoa_reduction_count << "\n";
+    report << "   Total Margin Validations: " << margin_validation_count << "\n";
+    report << "   Total FEP Coordinations: " << fep_coordination_count << "\n";
     
     return report.str();
 }
 
 std::map<std::string, double> StallProtectionMetrics::getMetricsSummary() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
     std::map<std::string, double> metrics;
     
     metrics["nuisance_rate_percent"] = getNuisanceRate() * 100;
@@ -233,11 +241,15 @@ std::map<std::string, double> StallProtectionMetrics::getMetricsSummary() const 
     metrics["aoa_reduction_compliance_percent"] = getAoAReductionCompliance() * 100;
     metrics["margin_validation_compliance_percent"] = getMarginValidationCompliance() * 100;
     metrics["fep_coordination_effectiveness_percent"] = getFEPCoordinationEffectiveness() * 100;
-    metrics["total_activations"] = static_cast<double>(activations_.size());
-    metrics["total_nuisance_activations"] = static_cast<double>(
-        std::count_if(activations_.begin(), activations_.end(),
-            [](const StallProtectionActivation& act) { return act.was_nuisance; }));
     metrics["certification_compliant"] = meetsCertificationRequirements() ? 1.0 : 0.0;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        metrics["total_activations"] = static_cast<double>(activations_.size());
+        metrics["total_nuisance_activations"] = static_cast<double>(
+            std::count_if(activations_.begin(), activations_.end(),
+                [](const StallProtectionActivation& act) { return act.was_nuisance; }));
+    }
     
     return metrics;
 }

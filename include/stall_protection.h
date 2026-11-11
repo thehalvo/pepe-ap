@@ -1287,13 +1287,6 @@ protected:
     bool validateWarningDuration(const AircraftState& state) const;
     
     /**
-     * @brief Validate stick pusher timing requirement (1-second activation)
-     * @param state Current aircraft state
-     * @return true if timing meets requirement, false otherwise
-     */
-    bool validateStickPusherTiming(const AircraftState& state) const;
-    
-    /**
      * @brief Enforce 5-knot pre-stall warning margin
      * @param airspeed Current airspeed in knots
      * @param stall_speed Estimated stall speed in knots
@@ -1308,12 +1301,7 @@ protected:
      */
     bool enforceWarningTiming(const AircraftState& state);
     
-    /**
-     * @brief Enforce 1-second stick pusher activation timing
-     * @param state Current aircraft state
-     * @return true if pusher timing enforcement successful
-     */
-    bool enforcePusherTiming(const AircraftState& state);
+    void recordPusherTimingViolation(const AircraftState& state);
     
     /**
      * @brief Enforce 2°/second AoA reduction rate for stick pusher

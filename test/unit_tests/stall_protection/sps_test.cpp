@@ -33,13 +33,29 @@
 #include "stall_protection.h"
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "logger.h"
 #include "test_utils.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <chrono>
+#include <mutex>
+#include <vector>
 
 namespace ap {
 namespace test {
+
+class TimingInspectableStandardSPS final : public StandardSPS {
+public:
+    using StandardSPS::StandardSPS;
+
+    void activateWithExpiredPusherDeadline(const AircraftState& state) {
+        state_ = StallProtectionState::STALL_PROTECTION;
+        critical_aoa_tracked_ = true;
+        critical_aoa_start_time_ = std::chrono::steady_clock::now() -
+                                   std::chrono::milliseconds(1200);
+        updateStickPusher(state);
+    }
+};
 
 class StallProtectionTest : public ::testing::Test {
 protected:
@@ -637,6 +653,38 @@ TEST_F(StallProtectionTest, StickPusherTiming) {
             << "Stick pusher activation took " << activation_duration 
             << " ms, which exceeds the required 1 second (1000 ms)";
     }
+}
+
+TEST_F(StallProtectionTest, LatePusherTimingViolationIsLoggedWithoutBlockingActivation) {
+    TimingInspectableStandardSPS timing_sps(config_);
+    ASSERT_EQ(timing_sps.initialize(), StatusCode::OK);
+
+    std::mutex records_mutex;
+    std::vector<LogMessage> timing_logs;
+    auto& logger = Logger::getInstance();
+    const int handler_id = logger.addLogHandler(
+        [&records_mutex, &timing_logs](const LogMessage& message) {
+            if (message.message.find("Stick pusher activation timing violation") != std::string::npos) {
+                std::lock_guard<std::mutex> lock(records_mutex);
+                timing_logs.push_back(message);
+            }
+        },
+        LogLevel::WARNING);
+
+    AircraftState critical_state = TestUtils::createTestAircraftState();
+    critical_state.angle_of_attack = 15.0;
+    timing_sps.activateWithExpiredPusherDeadline(critical_state);
+    logger.removeLogHandler(handler_id);
+
+    EXPECT_TRUE(timing_sps.getStickPusherStatus().active);
+    const auto metrics = timing_sps.getPerformanceMetrics();
+    ASSERT_NE(metrics.find("pusher_timing_violations"), metrics.end());
+    EXPECT_DOUBLE_EQ(metrics.at("pusher_timing_violations"), 1.0);
+
+    std::lock_guard<std::mutex> lock(records_mutex);
+    ASSERT_EQ(timing_logs.size(), 1U);
+    EXPECT_EQ(timing_logs.front().level, LogLevel::WARNING);
+    EXPECT_NE(timing_logs.front().message.find("activation remains permitted"), std::string::npos);
 }
 
 /**
