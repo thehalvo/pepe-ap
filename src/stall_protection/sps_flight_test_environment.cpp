@@ -1,4 +1,5 @@
 #include "sps_flight_test_environment.h"
+#include "stall_protection/simplified_elevator_model.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <cmath>
@@ -509,7 +510,10 @@ AircraftState SPSFlightTestEnvironment::simulateAerodynamics(
     // Update velocities (very simplified)
     double flight_path_rate = (thrust - drag - weight * sin(current.pitch * M_PI / 180.0)) /
                              (weight / 32.2);
-    double pitch_rate = commands.elevator * 30.0; // deg/sec max
+    const double pitch_rate = SimplifiedElevatorModel::predictAoARate(
+        commands.elevator,
+        current.airspeed,
+        current.angle_of_attack);
 
     // Integrate states
     next.pitch += pitch_rate * dt;

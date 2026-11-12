@@ -1,4 +1,5 @@
 #include "stall_protection.h"
+#include "stall_protection/simplified_elevator_model.h"
 #include "sps_sensor_fusion_interface.h"
 #include "sps_warning_threshold_accuracy_validator.h"
 #include "timing_validation.h"
@@ -2342,45 +2343,10 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
 }
 
 double StandardSPS::calculateElevatorForAoARate(double current_aoa, double target_rate, const AircraftState& state) const {
-    // Simplified elevator effectiveness model
-    // In reality, this would be based on detailed aerodynamic modeling
-    
-    // Elevator effectiveness varies with airspeed and current AoA
-    double airspeed_factor = std::min(2.0, state.airspeed / 150.0); // Reference airspeed 150 knots
-    double aoa_factor = 1.0 - (current_aoa / 30.0); // Reduced effectiveness at high AoA
-    aoa_factor = std::max(0.3, aoa_factor); // Minimum 30% effectiveness
-    
-    // Base elevator effectiveness: degrees AoA change per degree elevator per second
-    double base_effectiveness = 0.8; // 0.8 deg AoA change per deg elevator per second
-    double total_effectiveness = base_effectiveness * airspeed_factor * aoa_factor;
-    
-    // Calculate required elevator deflection for target rate
-    double required_elevator_deflection = target_rate / total_effectiveness;
-    
-    // Convert to normalized elevator command (0.0 to 1.0 for nose down)
-    // Assume full elevator deflection is approximately 25 degrees
-    double max_elevator_deg = 25.0;
-    double normalized_elevator = required_elevator_deflection / max_elevator_deg;
-    
-    // Ensure within valid range and add safety margin
-    normalized_elevator = std::max(0.0, std::min(1.0, normalized_elevator));
-    
-    // Add 20% safety margin to ensure adequate control authority
-    normalized_elevator *= 1.2;
-    normalized_elevator = std::min(1.0, normalized_elevator);
-
-    const double modeled_control_effectiveness =
-        3.0 * std::max(0.1, airspeed_factor);
-    if (state.airspeed < 110.0) {
-        const double minimum_command_for_target = std::clamp(
-            0.98 * target_rate / modeled_control_effectiveness,
-            0.0,
-            1.0);
-        normalized_elevator = std::max(normalized_elevator,
-                                       minimum_command_for_target);
-    }
-    
-    return normalized_elevator;
+    return SimplifiedElevatorModel::calculateRequiredElevator(
+        target_rate,
+        state.airspeed,
+        current_aoa);
 }
 
 double StandardSPS::calculateWarningLeadMargin() const {

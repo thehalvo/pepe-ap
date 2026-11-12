@@ -4,6 +4,7 @@ find_package(Eigen3 REQUIRED)
 # Create the Stall Protection library
 add_library(stall_protection STATIC
     standard_sps.cpp
+    simplified_elevator_model.cpp
     enhanced_stall_protection.cpp
     stall_protection_metrics.cpp
     sps_reversionary_coordinator.cpp

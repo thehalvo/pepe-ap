@@ -29,6 +29,7 @@
 
 #include <gtest/gtest.h>
 #include "stall_protection.h"
+#include "stall_protection/simplified_elevator_model.h"
 #include "flight_envelope_protection.h"
 #include "test_helpers.h"
 #include "certification.h"
@@ -149,6 +150,7 @@ TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
     std::vector<double> aoa_history;
     std::vector<double> time_history;
     std::vector<double> elevator_history;
+    std::vector<bool> pusher_active_history;
     
     auto start_time = std::chrono::steady_clock::now();
     double initial_aoa = state.angle_of_attack;
@@ -169,17 +171,17 @@ TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
         aoa_history.push_back(state.angle_of_attack);
         time_history.push_back(elapsed);
         elevator_history.push_back(protected_commands.elevator);
-        
-        // Simulate AoA response to elevator command
-        // Simplified model: AoA rate = -k * elevator * airspeed_factor
-        double k = 3.0;  // Control effectiveness
-        double airspeed_factor = state.airspeed / 150.0;
-        double aoa_rate = -k * protected_commands.elevator * airspeed_factor;
+        pusher_active_history.push_back(sps_->getStickPusherStatus().active);
         
         const double simulation_dt = i == 0
             ? 0.1
             : elapsed - time_history[i - 1];
-        state.angle_of_attack += aoa_rate * simulation_dt;
+        const double aoa_reduction_rate =
+            SimplifiedElevatorModel::predictAoAReductionRate(
+                protected_commands.elevator,
+                state.airspeed,
+                state.angle_of_attack);
+        state.angle_of_attack -= aoa_reduction_rate * simulation_dt;
         state.angle_of_attack = std::max(0.0, state.angle_of_attack);  // Limit to positive
         
         // Update SPS with new state
@@ -220,10 +222,23 @@ TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
     // Verify 2°/second reduction rate is achieved
     EXPECT_LE(avg_rate, -1.8) << "Average AoA reduction rate should be at least 1.8°/s (allowing 10% margin)";
     
-    // Verify elevator commands were properly enforced
-    for (const auto& elevator : elevator_history) {
-        EXPECT_GT(elevator, 0.2) << "Elevator should be significantly increased from pilot's 0.1 command";
+    // Verify elevator commands were properly enforced while protection is active
+    size_t active_pusher_samples = 0;
+    for (size_t i = 0; i < elevator_history.size(); ++i) {
+        if (!pusher_active_history[i]) {
+            continue;
+        }
+
+        ++active_pusher_samples;
+        const double required_elevator =
+            SimplifiedElevatorModel::calculateRequiredElevator(
+                2.0,
+                state.airspeed,
+                aoa_history[i]);
+        EXPECT_GE(elevator_history[i] + 1.0e-9, required_elevator)
+            << "Elevator must meet the modeled AoA reduction command while the pusher is active";
     }
+    EXPECT_GT(active_pusher_samples, 0U);
 }
 
 // Combined test: Pitch rate prediction prevents deep stall
@@ -294,7 +309,7 @@ TEST_F(StallProtectionPerformanceTest, TimingRequirements) {
     commands.elevator = -0.2;  // Pilot pulling up
     
     auto protect_start = std::chrono::high_resolution_clock::now();
-    ControlCommands protected_commands = sps_->protectCommands(commands);
+    sps_->protectCommands(commands);
     auto protect_end = std::chrono::high_resolution_clock::now();
     
     double update_time_ms = std::chrono::duration<double, std::milli>(update_end - start).count();

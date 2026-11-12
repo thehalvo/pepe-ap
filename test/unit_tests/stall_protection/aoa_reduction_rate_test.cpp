@@ -31,11 +31,71 @@
 
 #include <gtest/gtest.h>
 #include "stall_protection.h"
+#include "stall_protection/simplified_elevator_model.h"
 #include "test_helpers.h"
 #include <cmath>
+#include <limits>
 
 namespace ap {
 namespace test {
+
+TEST(SimplifiedElevatorModelTest, PredictsReductionFromCommandAndFlightState) {
+    EXPECT_NEAR(
+        SimplifiedElevatorModel::predictAoAReductionRate(0.1, 150.0, 0.0),
+        2.0,
+        1.0e-9);
+    EXPECT_NEAR(
+        SimplifiedElevatorModel::predictAoAReductionRate(0.5, 150.0, 15.0),
+        5.0,
+        1.0e-9);
+}
+
+TEST(SimplifiedElevatorModelTest, RequiredCommandIncludesReserveAndInvertsResponse) {
+    const double command =
+        SimplifiedElevatorModel::calculateRequiredElevator(2.0, 150.0, 15.0);
+
+    EXPECT_NEAR(command, 0.24, 1.0e-9);
+    EXPECT_GE(
+        SimplifiedElevatorModel::predictAoAReductionRate(command, 150.0, 15.0),
+        2.0);
+}
+
+TEST(SimplifiedElevatorModelTest, ReducesPredictedAuthorityAtLowSpeedAndHighAoA) {
+    const double nominal_rate =
+        SimplifiedElevatorModel::predictAoAReductionRate(1.0, 150.0, 10.0);
+    const double low_speed_rate =
+        SimplifiedElevatorModel::predictAoAReductionRate(1.0, 75.0, 10.0);
+    const double high_aoa_rate =
+        SimplifiedElevatorModel::predictAoAReductionRate(1.0, 150.0, 25.0);
+
+    EXPECT_LT(low_speed_rate, nominal_rate);
+    EXPECT_LT(high_aoa_rate, nominal_rate);
+}
+
+TEST(SimplifiedElevatorModelTest, BoundsCommandsAndRejectsInvalidInputs) {
+    EXPECT_DOUBLE_EQ(
+        SimplifiedElevatorModel::predictAoAReductionRate(-0.5, 150.0, 10.0),
+        0.0);
+    EXPECT_DOUBLE_EQ(
+        SimplifiedElevatorModel::predictAoAReductionRate(2.0, 150.0, 10.0),
+        SimplifiedElevatorModel::predictAoAReductionRate(1.0, 150.0, 10.0));
+    EXPECT_DOUBLE_EQ(
+        SimplifiedElevatorModel::predictAoAReductionRate(
+            std::numeric_limits<double>::quiet_NaN(), 150.0, 10.0),
+        0.0);
+    EXPECT_DOUBLE_EQ(
+        SimplifiedElevatorModel::calculateRequiredElevator(2.0, 0.0, 10.0),
+        1.0);
+}
+
+TEST(SimplifiedElevatorModelTest, ElevatorDirectionMatchesPitchResponseConvention) {
+    EXPECT_LT(
+        SimplifiedElevatorModel::predictAoARate(0.5, 150.0, 10.0),
+        0.0);
+    EXPECT_GT(
+        SimplifiedElevatorModel::predictAoARate(-0.5, 150.0, 10.0),
+        0.0);
+}
 
 class AoAReductionRateTest : public ::testing::Test {
 protected:
@@ -389,12 +449,11 @@ TEST_F(AoAReductionRateTest, MeasuredAoAReductionRateValidation) {
         sps_->update(state);
         ControlCommands protected_commands = sps_->protectCommands(commands);
 
-        // Simulate AoA reduction based on elevator deflection
-        // Use the normalized command and the full elevator travel in the aerodynamic model
-        double airspeed_factor = state.airspeed / 150.0;
-        double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
-        double aoa_reduction_rate = protected_commands.elevator * 25.0 * 0.8 *
-                                    airspeed_factor * aoa_factor;
+        const double aoa_reduction_rate =
+            SimplifiedElevatorModel::predictAoAReductionRate(
+                protected_commands.elevator,
+                state.airspeed,
+                state.angle_of_attack);
 
         // Update AoA for next iteration
         double dt = update_interval_ms / 1000.0; // Convert to seconds
@@ -446,10 +505,11 @@ TEST_F(AoAReductionRateTest, RealTimeAoAReductionTracking) {
         ControlCommands protected_commands = sps_->protectCommands(commands);
 
         // Simulate AoA reduction
-        double airspeed_factor = state.airspeed / 150.0;
-        double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
-        double aoa_reduction_rate = protected_commands.elevator * 25.0 * 0.8 *
-                                    airspeed_factor * aoa_factor;
+        const double aoa_reduction_rate =
+            SimplifiedElevatorModel::predictAoAReductionRate(
+                protected_commands.elevator,
+                state.airspeed,
+                state.angle_of_attack);
         state.angle_of_attack -= aoa_reduction_rate * 0.05; // 50ms update
 
         measured_rates.push_back(aoa_reduction_rate);
@@ -560,10 +620,11 @@ TEST_F(AoAReductionRateTest, SustainedAoAReductionRate) {
         ControlCommands protected_commands = sps_->protectCommands(commands);
 
         // Simulate AoA reduction
-        double airspeed_factor = state.airspeed / 150.0;
-        double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
-        double aoa_rate = protected_commands.elevator * 25.0 * 0.8 *
-                          airspeed_factor * aoa_factor;
+        const double aoa_rate =
+            SimplifiedElevatorModel::predictAoAReductionRate(
+                protected_commands.elevator,
+                state.airspeed,
+                state.angle_of_attack);
         state.angle_of_attack -= aoa_rate * 0.05;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -613,10 +674,11 @@ TEST_F(AoAReductionRateTest, LowAirspeedRateValidation) {
     EXPECT_GE(protected_commands.elevator, 0.5) << "Low airspeed requires high elevator authority for 2 deg/sec";
 
     // Verify rate can still be achieved
-    double airspeed_factor = state.airspeed / 150.0;
-    double aoa_factor = std::max(0.3, 1.0 - state.angle_of_attack / 30.0);
-    double expected_rate = protected_commands.elevator * 25.0 * 0.8 *
-                           airspeed_factor * aoa_factor;
+    const double expected_rate =
+        SimplifiedElevatorModel::predictAoAReductionRate(
+            protected_commands.elevator,
+            state.airspeed,
+            state.angle_of_attack);
     std::cout << "Expected rate at low airspeed: " << expected_rate << " deg/sec" << std::endl;
 
     // Rate should still approach target even at low airspeed
