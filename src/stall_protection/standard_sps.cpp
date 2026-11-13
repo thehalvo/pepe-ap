@@ -666,9 +666,15 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     StallProtectionState previous_state = state_;
 
     // DR-SP-04: Check if all AOA sensors are invalid - use airspeed backup
-    if (areAllAoASensorsInvalid(state)) {
+    const bool aoa_sensors_invalid = areAllAoASensorsInvalid(state);
+    const bool backup_airspeed_usable = hasUsableBackupAirspeed(state);
+    if (aoa_sensors_invalid) {
         AP_REQUIREMENT_TRACE("DR-SP-04", "Using airspeed backup for stall warning - AOA sensors invalid");
+    }
 
+    if (aoa_sensors_invalid && !backup_airspeed_usable) {
+        state_ = previous_state;
+    } else if (aoa_sensors_invalid) {
         // Use airspeed backup warning logic instead of AOA-based detection
         bool airspeed_warning = evaluateAirspeedBackupWarning(state);
 
@@ -695,17 +701,12 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
             effective_deceleration * warning_lead_time);
 
         // Determine state based on airspeed backup warning
-        if (airspeed_margin <= 0.0) {
+        if (airspeed_margin < -AIRSPEED_STALL_MARGIN_KTS) {
             state_ = StallProtectionState::STALLED;
+        } else if (airspeed_margin < -AIRSPEED_STALL_MARGIN_KTS / 3.0) {
+            state_ = StallProtectionState::STALL_PROTECTION;
         } else if (airspeed_warning) {
-            // Calculate severity based on margin
-            if (airspeed_margin < -AIRSPEED_STALL_MARGIN_KTS) {
-                state_ = StallProtectionState::STALLED;
-            } else if (airspeed_margin < -AIRSPEED_STALL_MARGIN_KTS / 3.0) {
-                state_ = StallProtectionState::STALL_PROTECTION;
-            } else {
-                state_ = StallProtectionState::STALL_WARNING;
-            }
+            state_ = StallProtectionState::STALL_WARNING;
         } else if (airspeed_margin < warning_lead_speed_margin ||
                    (previous_state != StallProtectionState::NORMAL &&
                     airspeed_margin < warning_lead_speed_margin +
@@ -3045,6 +3046,12 @@ bool StandardSPS::areAllAoASensorsInvalid(const AircraftState& state) const {
     return state.sensor_status.all_aoa_invalid;
 }
 
+bool StandardSPS::hasUsableBackupAirspeed(const AircraftState& state) const {
+    return state.sensor_status.any_airspeed_valid &&
+           std::isfinite(state.airspeed) &&
+           state.airspeed >= MIN_AIRSPEED_FOR_BACKUP_KTS;
+}
+
 void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("DR-SP-04", "Update airspeed backup stall warning state");
 
@@ -3092,6 +3099,16 @@ void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state) {
 
     // Update airspeed history and rate tracking if in backup mode
     if (airspeed_backup_state_.active) {
+        if (!hasUsableBackupAirspeed(state)) {
+            airspeed_backup_state_.airspeed_rate_kts_per_sec = 0.0;
+            airspeed_backup_state_.filtered_airspeed_rate = 0.0;
+            airspeed_backup_state_.accumulated_deceleration = 0.0;
+            airspeed_backup_state_.last_airspeed_valid = false;
+            airspeed_backup_state_.airspeed_history.clear();
+            airspeed_backup_state_.airspeed_time_history.clear();
+            return;
+        }
+
         // Update time in backup mode
         airspeed_backup_state_.time_in_backup_mode_sec = std::chrono::duration<double>(
             current_time - airspeed_backup_state_.backup_mode_start_time).count();
@@ -3256,9 +3273,7 @@ bool StandardSPS::evaluateAirspeedBackupWarning(const AircraftState& state) {
         return false;
     }
 
-    // Check if airspeed is valid and above minimum
-    if (!state.sensor_status.any_airspeed_valid ||
-        state.airspeed < MIN_AIRSPEED_FOR_BACKUP_KTS) {
+    if (!hasUsableBackupAirspeed(state)) {
         // Cannot provide backup warning without valid airspeed
         return false;
     }
@@ -4902,34 +4917,13 @@ bool StandardSPS::validateWarningThresholdAccuracy(const AircraftState& state) {
     // Calculate the stall AoA for current configuration and conditions
     double stall_aoa = calculateStallAoA(state);
 
-    // The specified warning threshold is (stall_aoa - warning_margin_)
-    // This is the AoA at which stall warning should activate
-    last_specified_warning_threshold_deg_ = stall_aoa - warning_margin_;
-
-    // The computed warning threshold is where the warning actually activates
-    // This depends on the filtered_aoa_margin_ comparison against warning_margin_
-    // Warning activates when: filtered_aoa_margin_ < warning_margin_
-    // Which means: current_aoa > (stall_aoa - warning_margin_)
-    // So the computed threshold is: stall_aoa - warning_margin_
-    // But the actual activation point may differ due to filtering, configuration adjustments, etc.
-
-    // To compute the actual threshold, we need to consider all the adjustments
-    // that affect when warning_margin_ comparison triggers
-
-    // The effective warning threshold considers:
-    // 1. Base stall AoA (calculated for configuration)
-    // 2. Ice contamination adjustments
-    // 3. Approach phase margin
-    // 4. Thrust asymmetry
-    // These are already factored into calculateStallAoA, so the computed threshold
-    // should be: effective_stall_aoa - warning_margin_
-
+    // Use the aircraft configuration as the specified threshold reference.
+    // The computed threshold uses the effective values applied by the runtime logic.
+    const double base_warning_threshold =
+        base_stall_aoa_ - aircraft_config_.stall_params.warning_margin_deg;
+    last_specified_warning_threshold_deg_ = base_warning_threshold;
     last_computed_warning_threshold_deg_ = stall_aoa - warning_margin_;
 
-    // Calculate the threshold error
-    // In this case, since both use the same formula, the error comes from
-    // the difference between the base specification and current configuration
-    double base_warning_threshold = base_stall_aoa_ - aircraft_config_.stall_params.warning_margin_deg;
     last_threshold_error_deg_ = std::abs(last_computed_warning_threshold_deg_ -
                                           last_specified_warning_threshold_deg_);
 

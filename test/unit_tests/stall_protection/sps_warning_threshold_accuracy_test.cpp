@@ -597,7 +597,7 @@ protected:
         state.gear_extended = false;
         state.temperature_c = 15.0;
         state.weight_lbs = 50000.0;
-        state.cg_mac = 0.25;
+        state.cg_mac = 25.0;
         state.bank_angle = 0.0;
         state.load_factor_g = 1.0;
         return state;
@@ -636,6 +636,29 @@ TEST_F(SPSRuntimeThresholdAccuracyTest, RuntimeAccuracyCheckDuringUpdate) {
     // In nominal conditions, accuracy should be valid
     EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid());
     EXPECT_LE(std::abs(sps_->getLastWarningThresholdError()), 1.0);
+}
+
+TEST_F(SPSRuntimeThresholdAccuracyTest, RuntimeThresholdMismatchIsDetected) {
+    AircraftState state = createNominalState();
+    sps_->setWarningMargin(5.0);
+
+    const StatusCode status = sps_->update(state);
+    ASSERT_EQ(status, StatusCode::OK);
+
+    EXPECT_FALSE(sps_->isWarningThresholdAccuracyValid());
+    EXPECT_EQ(sps_->getWarningThresholdAccuracyViolationCount(), 1u);
+
+    double computed_threshold = 0.0;
+    double specified_threshold = 0.0;
+    double error = 0.0;
+    bool within_tolerance = true;
+    ASSERT_TRUE(sps_->getWarningThresholdAccuracyStatus(
+        computed_threshold, specified_threshold, error, within_tolerance));
+
+    EXPECT_DOUBLE_EQ(specified_threshold, 11.0);
+    EXPECT_DOUBLE_EQ(computed_threshold, 9.0);
+    EXPECT_DOUBLE_EQ(error, 2.0);
+    EXPECT_FALSE(within_tolerance);
 }
 
 /**

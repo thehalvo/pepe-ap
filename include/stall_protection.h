@@ -1894,6 +1894,8 @@ private:
     static constexpr double AIRSPEED_RATE_FILTER_ALPHA = 0.3;   // Low-pass filter coefficient
     static constexpr double MIN_AIRSPEED_FOR_BACKUP_KTS = 60.0; // Min airspeed for valid backup
 
+    bool hasUsableBackupAirspeed(const AircraftState& state) const;
+
     /**
      * @brief Check if airspeed backup stall warning should be activated
      * @param state Current aircraft state

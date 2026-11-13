@@ -153,6 +153,32 @@ TEST_F(AirspeedBackupStallWarningTest, StallWarningTriggersOnLowAirspeed) {
         << "Expected warning state with low airspeed margin";
 }
 
+TEST_F(AirspeedBackupStallWarningTest, SeverityThresholdsRemainReachable) {
+    AircraftState state = createAoAFailedState();
+    state.vstall_current = 100.0;
+
+    state.airspeed = 84.0;
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALLED);
+
+    state.airspeed = 94.0;
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALL_PROTECTION);
+
+    state.airspeed = 104.0;
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALL_WARNING);
+}
+
+TEST_F(AirspeedBackupStallWarningTest, BelowMinimumBackupAirspeedPreservesState) {
+    AircraftState state = createAoAFailedState();
+    state.airspeed = 50.0;
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    EXPECT_EQ(sps_->getState(), StallProtectionState::NORMAL);
+}
+
 /**
  * @test Verify rapid deceleration triggers stall warning in backup mode
  * @requirement [DR-SP-04] AoA based stall warning with airspeed backup

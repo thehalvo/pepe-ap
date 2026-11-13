@@ -613,7 +613,7 @@ TEST_F(FEPStallProtectionIntegrationTest, StallWarningThreshold) {
     // Find a reference stall speed by gradually decreasing airspeed
     double stall_speed = 0.0;
     
-    for (double speed = 200.0; speed >= 100.0; speed -= 5.0) {
+    for (double speed = 200.0; speed >= 60.0; speed -= 5.0) {
         AircraftState test_state = normal_state_;
         test_state.airspeed = speed;
         test_state.angle_of_attack = 10.0;  // Fixed high AoA
@@ -1238,7 +1238,7 @@ TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
     
     // Find stall speed
     double stall_speed = 0.0;
-    for (double speed = shaker_activation_speed; speed >= 100.0; speed -= 2.0) {
+    for (double speed = shaker_activation_speed; speed >= 60.0; speed -= 2.0) {
         AircraftState test_state = normal_state_;
         test_state.airspeed = speed;
         test_state.angle_of_attack = 12.0;
