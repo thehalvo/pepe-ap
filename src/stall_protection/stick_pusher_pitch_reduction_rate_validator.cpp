@@ -95,7 +95,7 @@ StickPusherPitchReductionRateValidator::validateCondition(
         sample.pitch_deg = state.attitude.pitch;
         sample.pitch_rate_deg_sec = state.pitch_rate;
         sample.elevator_command = protected_commands.elevator;
-        sample.pusher_force = pusher_status.force;
+        sample.pusher_force = pusher_status.force_command_normalized;
         sample.pusher_active = pusher_status.active;
 
         // Calculate AoA rate from previous sample
@@ -725,24 +725,32 @@ AircraftState StickPusherPitchReductionRateValidator::simulatePitchResponse(
 
     AircraftState new_state = state;
 
-    // Get stick pusher status for force
+    // Pusher force status is a normalized actuator demand, not an elevator command.
     StickPusherStatus pusher_status = sps->getStickPusherStatus();
 
-    // Calculate pitch response
-    // Pitch rate change depends on elevator deflection and pusher force
-    double elevator_effect = commands.elevator;
-    double pusher_effect = pusher_status.force;
-
-    // Combined pitch authority
-    double total_pitch_authority = elevator_effect + pusher_effect;
-
-    // Calculate pitch rate change
-    // Control effectiveness varies with airspeed
+    // Elevator demand drives the pitch response. Pusher force has its own direct
+    // AoA reduction model below and is never added to the normalized elevator demand.
+    const NormalizedElevatorCommand elevator_command =
+        NormalizedElevatorCommand::fromRaw(commands.elevator);
+    const double rated_pusher_force_newtons =
+        aircraft_config_.stall_params.max_stick_pusher_force_newtons;
+    const PusherForceNewtons pusher_force = PusherForceNewtons::fromRaw(
+        pusher_status.commanded_force_newtons.value,
+        rated_pusher_force_newtons);
     double airspeed_factor = state.airspeed / 150.0;
     double control_effectiveness = 5.0 * airspeed_factor;  // deg/sec^2 per unit command
 
-    // Target pitch rate from control input (negative = nose down)
-    double target_pitch_rate = -total_pitch_authority * control_effectiveness;
+    // Convert each actuator demand to pitch rate in its own unit domain.
+    const double elevator_target_pitch_rate = -elevator_command.value * control_effectiveness;
+    const double pusher_force_fraction = std::isfinite(rated_pusher_force_newtons) &&
+            rated_pusher_force_newtons > 0.0
+        ? std::clamp(pusher_force.value / rated_pusher_force_newtons, 0.0, 1.0)
+        : 0.0;
+    const double pusher_target_pitch_rate = pusher_status.active
+        ? -pusher_force_fraction *
+            aircraft_config_.stall_params.max_stick_pusher_pitch_rate_deg_per_sec
+        : 0.0;
+    const double target_pitch_rate = elevator_target_pitch_rate + pusher_target_pitch_rate;
 
     // Pitch rate dynamics (first order lag)
     double pitch_rate_time_constant = 0.3;  // seconds
@@ -764,7 +772,7 @@ AircraftState StickPusherPitchReductionRateValidator::simulatePitchResponse(
     // When pusher is active, it directly reduces AoA
     if (pusher_status.active) {
         // Pusher contributes to AoA reduction
-        aoa_rate -= pusher_status.force * MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC * 1.5;
+        aoa_rate -= pusher_force_fraction * MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC * 1.5;
     }
 
     const double minimum_aoa = aircraft_config_.envelope_limits.min_aoa_deg.hard_limit;

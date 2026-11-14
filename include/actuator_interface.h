@@ -48,7 +48,7 @@ enum class ActuatorHealth {
 struct ActuatorCommand {
     double position;                  // Commanded position (-1.0 to 1.0 or degrees)
     double rate;                      // Commanded rate (units/second)
-    double force;                     // Commanded force (0.0 to 1.0)
+    double force;                     // Normalized force command for actuators using normalized force control
     bool engage;                      // Engage/disengage command
     std::chrono::steady_clock::time_point timestamp;
     
@@ -265,9 +265,9 @@ public:
     
     /**
      * @brief Activate stick pusher with specified force profile
-     * @param initial_force Initial force (0.0 to 1.0)
+     * @param initial_force Initial normalized pusher force command (0.0 to 1.0)
      * @param ramp_rate Force ramp rate (units/second)
-     * @param max_force Maximum force (0.0 to 1.0)
+     * @param max_force Maximum normalized pusher force command (0.0 to 1.0)
      * @return Status code
      */
     virtual StatusCode activatePusher(double initial_force, 

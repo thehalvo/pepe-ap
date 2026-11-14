@@ -29,6 +29,7 @@
 #include "actuator_interface.h"
 #include "certification.h"
 #include "../../../test/test_utils.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <thread>
@@ -138,13 +139,20 @@ protected:
             ControlCommands protected_commands = sps_->protectCommands(commands);
 
             // Simulate pitch response
-            double elevator_effect = protected_commands.elevator;
-            double pusher_force = sps_->getStickPusherStatus().force;
-            double total_authority = elevator_effect + pusher_force;
-
-            // AoA rate from control authority
+            const double elevator_command = std::clamp(
+                protected_commands.elevator,
+                -1.0,
+                1.0);
+            const double pusher_force_command = std::clamp(
+                sps_->getStickPusherStatus().force_command_normalized,
+                0.0,
+                1.0);
             double airspeed_factor = state.airspeed / 150.0;
-            double aoa_rate = -total_authority * 3.0 * airspeed_factor;
+            const double elevator_aoa_rate =
+                -elevator_command * 3.0 * airspeed_factor;
+            const double pusher_aoa_rate =
+                -pusher_force_command * 4.5 * airspeed_factor;
+            double aoa_rate = elevator_aoa_rate + pusher_aoa_rate;
 
             state.angle_of_attack += aoa_rate * dt;
             state.angle_of_attack = std::max(0.0, state.angle_of_attack);

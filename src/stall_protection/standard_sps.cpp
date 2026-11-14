@@ -106,7 +106,8 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     
     // Initialize stick pusher
     stick_pusher_.active = false;
-    stick_pusher_.force = 0.0;
+    stick_pusher_.force_command_normalized = 0.0;
+    stick_pusher_.commanded_force_newtons = {};
     stick_pusher_.start_time = std::chrono::steady_clock::now();
     
     // Initialize protection status
@@ -250,9 +251,16 @@ StatusCode StandardSPS::initialize() {
         !std::isfinite(stall_parameters.nominal_max_deceleration_kts_per_sec) ||
         stall_parameters.nominal_max_deceleration_kts_per_sec <= 0.0 ||
         !std::isfinite(stall_parameters.warning_annunciation_latency_sec) ||
-        stall_parameters.warning_annunciation_latency_sec < 0.0) {
+        stall_parameters.warning_annunciation_latency_sec < 0.0 ||
+        !std::isfinite(stall_parameters.max_stick_pusher_force) ||
+        stall_parameters.max_stick_pusher_force <= 0.0 ||
+        stall_parameters.max_stick_pusher_force > 1.0 ||
+        !std::isfinite(stall_parameters.max_stick_pusher_force_newtons) ||
+        stall_parameters.max_stick_pusher_force_newtons <= 0.0 ||
+        !std::isfinite(stall_parameters.max_stick_pusher_pitch_rate_deg_per_sec) ||
+        stall_parameters.max_stick_pusher_pitch_rate_deg_per_sec <= 0.0) {
         AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
-                        "Stall warning timing configuration is invalid");
+                        "Stall protection force or timing configuration is invalid");
         return StatusCode::INVALID_CONFIGURATION;
     }
 
@@ -341,7 +349,8 @@ StatusCode StandardSPS::initialize() {
     
     // Reset stick pusher
     stick_pusher_.active = false;
-    stick_pusher_.force = 0.0;
+    stick_pusher_.force_command_normalized = 0.0;
+    stick_pusher_.commanded_force_newtons = {};
     stick_pusher_.start_time = std::chrono::steady_clock::now();
     
     // Reset protection status
@@ -588,6 +597,8 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         state_ = StallProtectionState::NORMAL;
         stick_shaker_.active = false;
         stick_pusher_.active = false;
+        stick_pusher_.force_command_normalized = 0.0;
+        stick_pusher_.commanded_force_newtons = {};
         predicted_stall_ = false;
         last_update_time_ms_ = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - update_start_time).count();
@@ -1172,23 +1183,21 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             
             // If stick pusher is active, override elevator command with AoA reduction rate enforcement
             if (stick_pusher_.active) {
-                double required_elevator = calculateElevatorForAoARate(
+                const NormalizedElevatorCommand required_elevator = calculateElevatorForAoARate(
                     current_state_.angle_of_attack,
                     TARGET_AOA_REDUCTION_RATE,
                     current_state_);
-                if (commands.elevator >= required_elevator) {
-                    protected_commands.elevator = commands.elevator;
-                } else if (state_ == StallProtectionState::STALLED &&
-                           std::abs(commands.elevator) < 1.0e-6) {
-                    protected_commands.elevator = std::max(
-                        required_elevator,
-                        std::clamp(
-                            aircraft_config_.stall_params.max_stick_pusher_force,
-                            0.0,
-                            1.0));
-                } else {
-                    protected_commands.elevator = required_elevator;
+                NormalizedElevatorCommand selected_elevator =
+                    NormalizedElevatorCommand::fromRaw(commands.elevator);
+                if (selected_elevator.value < required_elevator.value) {
+                    if (state_ == StallProtectionState::STALLED &&
+                        std::abs(selected_elevator.value) < 1.0e-6) {
+                        selected_elevator = NormalizedElevatorCommand::fromRaw(1.0);
+                    } else {
+                        selected_elevator = required_elevator;
+                    }
                 }
+                protected_commands.elevator = selected_elevator.value;
                 
                 // Enforce 2°/second AoA reduction rate requirement
                 bool rate_enforced = enforceAoAReductionRate(current_state_, protected_commands);
@@ -1244,6 +1253,8 @@ void StandardSPS::setEnabled(bool enabled) {
         // Reset stick shaker and pusher when disabled
         stick_shaker_.active = false;
         stick_pusher_.active = false;
+        stick_pusher_.force_command_normalized = 0.0;
+        stick_pusher_.commanded_force_newtons = {};
         state_ = StallProtectionState::NORMAL;
     }
 }
@@ -1652,26 +1663,29 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
             );
 
             // Apply calibrated values
-            stick_pusher_.force = std::max(
-                calibration.base_force,
-                calculateElevatorForAoARate(
-                    state.angle_of_attack,
-                    TARGET_AOA_REDUCTION_RATE,
-                    state));
+            const double calibrated_force_limit = std::min(
+                aircraft_config_.stall_params.max_stick_pusher_force,
+                NormalizedPusherForceCommand::fromRaw(calibration.max_force_limit).value);
+            const NormalizedPusherForceCommand calibrated_force =
+                NormalizedPusherForceCommand::fromRaw(
+                    calibration.base_force,
+                    calibrated_force_limit);
+            stick_pusher_.force_command_normalized = calibrated_force.value;
             if (state_ == StallProtectionState::STALLED) {
-                stick_pusher_.force = std::clamp(
-                    aircraft_config_.stall_params.max_stick_pusher_force,
-                    0.0,
-                    1.0);
+                stick_pusher_.force_command_normalized = NormalizedPusherForceCommand::fromRaw(
+                    calibrated_force_limit,
+                    calibrated_force_limit).value;
             }
 
             // Use hardware interface if available
             if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
                 // Activate hardware pusher with calibrated parameters
                 stick_pusher_hw_->activatePusher(
-                    stick_pusher_.force * calibration.initial_force_ratio,
+                    NormalizedPusherForceCommand::fromRaw(
+                        stick_pusher_.force_command_normalized * calibration.initial_force_ratio,
+                        calibrated_force_limit).value,
                     1.0 / calibration.ramp_time_sec,  // Convert to rate
-                    stick_pusher_.force
+                    stick_pusher_.force_command_normalized
                 );
 
                 // Apply calibrated modulation for buffet
@@ -1686,21 +1700,19 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
         } else {
             // Fallback to simple force calculation
             double normalized_margin = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
-            stick_pusher_.force = 0.5 + 0.5 * (1.0 - normalized_margin);
-
-            // Ensure minimum pusher force for effective AoA reduction
-            stick_pusher_.force = std::max(0.3, stick_pusher_.force);
-            stick_pusher_.force = std::max(
-                stick_pusher_.force,
-                calculateElevatorForAoARate(
-                    state.angle_of_attack,
-                    TARGET_AOA_REDUCTION_RATE,
-                    state));
-            if (state_ == StallProtectionState::STALLED) {
-                stick_pusher_.force = std::clamp(
+            const double fallback_force_command = std::max(
+                std::min(0.3, std::clamp(
                     aircraft_config_.stall_params.max_stick_pusher_force,
                     0.0,
-                    1.0);
+                    1.0)),
+                0.5 + 0.5 * (1.0 - normalized_margin));
+            stick_pusher_.force_command_normalized = NormalizedPusherForceCommand::fromRaw(
+                fallback_force_command,
+                aircraft_config_.stall_params.max_stick_pusher_force).value;
+            if (state_ == StallProtectionState::STALLED) {
+                stick_pusher_.force_command_normalized = NormalizedPusherForceCommand::fromRaw(
+                    aircraft_config_.stall_params.max_stick_pusher_force,
+                    aircraft_config_.stall_params.max_stick_pusher_force).value;
             }
 
             // Use hardware interface if available
@@ -1717,9 +1729,11 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
 
                 // Activate hardware pusher
                 stick_pusher_hw_->activatePusher(
-                    stick_pusher_.force * 0.3,  // Initial force (30% of target)
+                    NormalizedPusherForceCommand::fromRaw(
+                        stick_pusher_.force_command_normalized * 0.3,
+                        aircraft_config_.stall_params.max_stick_pusher_force).value,
                     1.5,                         // Ramp rate (0 to full in ~0.67 seconds)
-                    stick_pusher_.force          // Maximum force
+                    stick_pusher_.force_command_normalized // Maximum normalized force command
                 );
 
                 // Apply modulation if needed
@@ -1739,7 +1753,13 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
                     handlePilotOverride(pilot_force);
                 }
             }
+
         }
+
+        stick_pusher_.commanded_force_newtons = PusherForceNewtons::fromRaw(
+            stick_pusher_.force_command_normalized *
+                aircraft_config_.stall_params.max_stick_pusher_force_newtons,
+            aircraft_config_.stall_params.max_stick_pusher_force_newtons);
     } else {
         // Complete AoA reduction tracking before deactivating pusher
         if (stick_pusher_.active && aoa_reduction_tracker_) {
@@ -1762,7 +1782,8 @@ void StandardSPS::updateStickPusher(const AircraftState& state) {
         // Deactivate stick pusher
         bool was_active = stick_pusher_.active;
         stick_pusher_.active = false;
-        stick_pusher_.force = 0.0;
+        stick_pusher_.force_command_normalized = 0.0;
+        stick_pusher_.commanded_force_newtons = {};
 
         // Deactivate hardware pusher if available
         if (stick_pusher_hw_ && hardware_interfaces_initialized_ && was_active) {
@@ -2309,7 +2330,10 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
     }
 
     // Calculate required elevator deflection for target AoA reduction rate
-    double required_elevator = calculateElevatorForAoARate(state.angle_of_attack, TARGET_AOA_REDUCTION_RATE, state);
+    NormalizedElevatorCommand required_elevator = calculateElevatorForAoARate(
+        state.angle_of_attack,
+        TARGET_AOA_REDUCTION_RATE,
+        state);
 
     // Check if we're achieving the target rate in real-time
     bool achieving_target_rate = false;
@@ -2323,16 +2347,16 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
             double correction_factor = 1.0 + (rate_deficit / TARGET_AOA_REDUCTION_RATE) * 0.5; // Up to 50% increase
 
             // Apply correction to required elevator
-            required_elevator *= correction_factor;
-            required_elevator = std::min(1.0, required_elevator); // Cap at maximum deflection
+            required_elevator = NormalizedElevatorCommand::fromRaw(
+                required_elevator.value * correction_factor);
 
         }
     }
 
     // Enforce minimum elevator deflection to achieve target rate
-    if (commands.elevator < required_elevator) {
+    if (commands.elevator < required_elevator.value) {
         aoa_rate_violations_++;
-        commands.elevator = required_elevator;
+        commands.elevator = required_elevator.value;
     }
 
     // Update previous state for rate calculations
@@ -2343,11 +2367,15 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
     return true;
 }
 
-double StandardSPS::calculateElevatorForAoARate(double current_aoa, double target_rate, const AircraftState& state) const {
-    return SimplifiedElevatorModel::calculateRequiredElevator(
-        target_rate,
-        state.airspeed,
-        current_aoa);
+NormalizedElevatorCommand StandardSPS::calculateElevatorForAoARate(
+    double current_aoa,
+    double target_rate,
+    const AircraftState& state) const {
+    return NormalizedElevatorCommand::fromRaw(
+        SimplifiedElevatorModel::calculateRequiredElevator(
+            target_rate,
+            state.airspeed,
+            current_aoa));
 }
 
 double StandardSPS::calculateWarningLeadMargin() const {
@@ -4760,7 +4788,10 @@ StatusCode StandardSPS::initializeFDRIntegration(FlightDataRecorderInterface* fd
         return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
     }
 
-    StatusCode status = fdr_integration_->initialize(fdr_interface, config);
+    SPSFDRConfig recorder_config = config;
+    recorder_config.max_stick_pusher_force_newtons =
+        aircraft_config_.stall_params.max_stick_pusher_force_newtons;
+    StatusCode status = fdr_integration_->initialize(fdr_interface, recorder_config);
     if (status != StatusCode::SUCCESS) {
         AP_LOG_ERROR(Subsystem::STALL_PROTECTION,"Failed to initialize SPS FDR integration");
         fdr_integration_.reset();
@@ -4812,7 +4843,7 @@ StatusCode StandardSPS::recordToFDR(const AircraftState& state) {
             now - stick_pusher_.start_time).count();
 
         fdr_integration_->recordStickPusherActivation(
-            stick_pusher_.force,
+            stick_pusher_.force_command_normalized,
             aoa_margin_,
             activation_latency_ms);
     }

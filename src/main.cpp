@@ -831,7 +831,9 @@ int main(int argc, char** argv) {
             std::cout << "Stick Shaker: " << (shaker_status.active ? "ACTIVE" : "Inactive")
                      << " (Intensity: " << shaker_status.intensity << ")" << std::endl;
             std::cout << "Stick Pusher: " << (pusher_status.active ? "ACTIVE" : "Inactive")
-                     << " (Force: " << pusher_status.force << ")" << std::endl;
+                     << " (Normalized command: " << pusher_status.force_command_normalized
+                     << ", commanded force: " << pusher_status.commanded_force_newtons.value
+                     << " N)" << std::endl;
         
             std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();
             if (!active_warnings.empty()) {

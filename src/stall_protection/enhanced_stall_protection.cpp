@@ -315,13 +315,13 @@ AoAReductionEvent EnhancedStallProtection::trackAndEnforceAoAReduction(
     // Check if we need to enforce stronger elevator command
     if (!aoa_tracker_->isAchievingTargetRate() && status["duration_seconds"] > 0.5) {
         // Calculate required elevator for 2°/sec reduction
-        double required_elevator = calculateElevatorForAoARate(
+        const NormalizedElevatorCommand required_elevator = calculateElevatorForAoARate(
             state.angle_of_attack, 2.0, state);
         
-        if (commands.elevator < required_elevator) {
+        if (commands.elevator < required_elevator.value) {
             std::cout << "Enforcing AoA reduction rate: Increasing elevator from " 
-                      << commands.elevator << " to " << required_elevator << std::endl;
-            commands.elevator = required_elevator;
+                      << commands.elevator << " to " << required_elevator.value << std::endl;
+            commands.elevator = required_elevator.value;
         }
     }
     

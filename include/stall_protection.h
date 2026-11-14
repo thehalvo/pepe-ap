@@ -12,6 +12,7 @@
 #include "predictive_stall_detector.h"
 #include "actuator_interface.h"
 #include "stick_pusher_force_calibration.h"
+#include "stall_protection/control_demand_units.h"
 #include "warning_system.h"
 #include "stick_shaker.h"
 #include <chrono>
@@ -153,9 +154,10 @@ struct StickShakerStatus {
  * @brief Stick Pusher status
  */
 struct StickPusherStatus {
-    bool active;                                  // Whether the pusher is active
-    double force;                                 // Force of the push (0.0 to 1.0)
-    std::chrono::steady_clock::time_point start_time; // Time the pusher was activated
+    bool active = false;                                  // Whether the pusher is active
+    double force_command_normalized = 0.0;                // Normalized actuator force command (0.0 to 1.0)
+    PusherForceNewtons commanded_force_newtons{};         // Calibrated physical pusher force demand in newtons
+    std::chrono::steady_clock::time_point start_time{};   // Time the pusher was activated
 };
 
 /**
@@ -1318,7 +1320,10 @@ protected:
      * @param state Current aircraft state
      * @return Required elevator deflection (-1.0 to 1.0)
      */
-    double calculateElevatorForAoARate(double current_aoa, double target_rate, const AircraftState& state) const;
+    NormalizedElevatorCommand calculateElevatorForAoARate(
+        double current_aoa,
+        double target_rate,
+        const AircraftState& state) const;
     
     /**
      * @brief Update warnings based on current state

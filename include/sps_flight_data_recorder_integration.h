@@ -59,6 +59,7 @@ namespace SPSFDRParameters {
     constexpr uint16_t AOA_REDUCTION_RATE = 128;
     constexpr uint16_t RESPONSE_TIME_MS = 129;
     constexpr uint16_t CERTIFICATION_COMPLIANT = 130;
+    constexpr uint16_t STICK_PUSHER_FORCE_NEWTONS = 131;
 }
 
 /**
@@ -97,6 +98,7 @@ struct SPSFDRConfig {
     bool record_certification_data = true;
     bool record_sensor_voting_details = true;
     bool record_timing_metrics = true;
+    double max_stick_pusher_force_newtons = 1.0; // Physical scale used for the force telemetry parameter.
     std::chrono::microseconds max_recording_latency{5000};
 };
 
@@ -118,7 +120,8 @@ struct SPSTelemetrySnapshot {
     bool stick_shaker_active;
     double stick_shaker_intensity;
     bool stick_pusher_active;
-    double stick_pusher_force;
+    double stick_pusher_force; // Normalized pusher force command from 0.0 to 1.0
+    double stick_pusher_force_newtons;
 
     bool predicted_stall;
     double time_to_stall_sec;

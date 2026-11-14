@@ -7,6 +7,7 @@
 #include <iomanip>
 #include <cmath>
 #include <algorithm>
+#include <limits>
 
 namespace ap {
 
@@ -33,6 +34,18 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
     if (initialized_) {
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION, "SPS FDR integration already initialized");
         return StatusCode::ALREADY_INITIALIZED;
+    }
+
+    const float configured_pusher_force_limit = static_cast<float>(
+        config.max_stick_pusher_force_newtons);
+    const float pusher_force_resolution = configured_pusher_force_limit / 32767.0f;
+    if (!std::isfinite(config.max_stick_pusher_force_newtons) ||
+        config.max_stick_pusher_force_newtons <= 0.0 ||
+        !std::isfinite(configured_pusher_force_limit) ||
+        configured_pusher_force_limit <= 0.0f ||
+        !std::isfinite(pusher_force_resolution) ||
+        pusher_force_resolution <= 0.0f) {
+        return StatusCode::INVALID_CONFIGURATION;
     }
 
     config_ = config;
@@ -103,6 +116,10 @@ StatusCode SPSFlightDataRecorderIntegration::registerSPSParameters() {
         return StatusCode::NOT_INITIALIZED;
     }
 
+    const float configured_pusher_force_limit = static_cast<float>(
+        config_.max_stick_pusher_force_newtons);
+    const float pusher_force_resolution = configured_pusher_force_limit / 32767.0f;
+
     registered_parameters_.clear();
 
     StatusCode status = StatusCode::SUCCESS;
@@ -153,6 +170,21 @@ StatusCode SPSFlightDataRecorderIntegration::registerSPSParameters() {
         SPSFDRParameters::STICK_PUSHER_FORCE, "Stick Pusher Force", "percent",
         FDRParameterType::SUPPLEMENTAL, config_.actuator_recording_rate,
         0.0f, 100.0f, 1.0f, 7, false, "FR-SP-05", false);
+    if (status != StatusCode::SUCCESS) return status;
+
+    status = registerParameter(
+        SPSFDRParameters::STICK_PUSHER_FORCE_NEWTONS,
+        "Stick Pusher Commanded Force",
+        "newtons",
+        FDRParameterType::SUPPLEMENTAL,
+        config_.actuator_recording_rate,
+        0.0f,
+        configured_pusher_force_limit,
+        pusher_force_resolution,
+        15,
+        false,
+        "DR-SP-02",
+        false);
     if (status != StatusCode::SUCCESS) return status;
 
     status = registerParameter(
@@ -385,7 +417,8 @@ SPSTelemetrySnapshot SPSFlightDataRecorderIntegration::buildSnapshot(
 
     auto pusher_status = sps->getStickPusherStatus();
     snapshot.stick_pusher_active = pusher_status.active;
-    snapshot.stick_pusher_force = pusher_status.force;
+    snapshot.stick_pusher_force = pusher_status.force_command_normalized;
+    snapshot.stick_pusher_force_newtons = pusher_status.commanded_force_newtons.value;
 
     snapshot.predicted_stall = sps->isPredictedStall();
     snapshot.time_to_stall_sec = sps->getPredictedTimeToStall();
@@ -445,6 +478,8 @@ StatusCode SPSFlightDataRecorderIntegration::recordSnapshotParameters(
     values[SPSFDRParameters::STICK_SHAKER_INTENSITY] = snapshot.stick_shaker_intensity * 100.0;
     values[SPSFDRParameters::STICK_PUSHER_ACTIVE] = snapshot.stick_pusher_active ? 1.0 : 0.0;
     values[SPSFDRParameters::STICK_PUSHER_FORCE] = snapshot.stick_pusher_force * 100.0;
+    values[SPSFDRParameters::STICK_PUSHER_FORCE_NEWTONS] =
+        snapshot.stick_pusher_force_newtons;
     values[SPSFDRParameters::PREDICTED_STALL] = snapshot.predicted_stall ? 1.0 : 0.0;
 
     double time_to_stall = snapshot.time_to_stall_sec;

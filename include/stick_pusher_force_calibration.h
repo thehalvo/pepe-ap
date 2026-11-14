@@ -61,13 +61,13 @@ struct FlightConditionParameters {
  * @brief Stick pusher force calibration data point
  */
 struct ForceCalibrationPoint {
-    double base_force;           // Base pusher force (0.0-1.0)
-    double force_gradient;       // Force increase rate per degree AoA
+    double base_force;           // Normalized pusher force command (0.0-1.0)
+    double force_gradient;       // Normalized force command increase per degree AoA
     double initial_force_ratio;  // Initial force as ratio of base force
     double ramp_time_sec;        // Time to reach full force
     double modulation_amplitude; // Force modulation amplitude for buffet
     double modulation_frequency; // Force modulation frequency in Hz
-    double max_force_limit;      // Maximum allowable force
+    double max_force_limit;      // Maximum normalized pusher force command
 
     ForceCalibrationPoint()
         : base_force(0.5),

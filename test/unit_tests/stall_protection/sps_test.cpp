@@ -152,7 +152,7 @@ TEST_F(StallProtectionTest, Initialization) {
     // Stick pusher should be inactive
     StickPusherStatus pusher = sps->getStickPusherStatus();
     EXPECT_FALSE(pusher.active);
-    EXPECT_DOUBLE_EQ(pusher.force, 0.0);
+    EXPECT_DOUBLE_EQ(pusher.force_command_normalized, 0.0);
 }
 
 /**
@@ -357,7 +357,7 @@ TEST_F(StallProtectionTest, StallProtection) {
     // Both stick shaker and pusher should be active
     EXPECT_TRUE(sps->getStickShakerStatus().active);
     EXPECT_TRUE(sps->getStickPusherStatus().active);
-    EXPECT_GT(sps->getStickPusherStatus().force, 0.0);
+    EXPECT_GT(sps->getStickPusherStatus().force_command_normalized, 0.0);
     
     // AoA margin should be very small but still positive
     EXPECT_GT(sps->getAoAMargin(), 0.0);
@@ -397,7 +397,7 @@ TEST_F(StallProtectionTest, StalledCondition) {
     EXPECT_TRUE(sps->getStickPusherStatus().active);
     
     // Stick pusher should be at max force
-    EXPECT_NEAR(sps->getStickPusherStatus().force, 1.0, 0.1);
+    EXPECT_NEAR(sps->getStickPusherStatus().force_command_normalized, 1.0, 0.1);
     
     // AoA margin should be negative (stalled)
     EXPECT_LT(sps->getAoAMargin(), 0.0);
@@ -411,6 +411,38 @@ TEST_F(StallProtectionTest, StalledCondition) {
     
     // Aileron should be reduced (to limit roll during recovery)
     EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
+}
+
+TEST_F(StallProtectionTest, PusherForceLimitDoesNotSetElevatorCommand) {
+    AircraftConfiguration limited_config = config_;
+    limited_config.stall_params.max_stick_pusher_force = 0.2;
+    limited_config.stall_params.max_stick_pusher_force_newtons = 300.0;
+    auto limited_sps = createSPS(limited_config);
+    ASSERT_NE(limited_sps, nullptr);
+    ASSERT_EQ(limited_sps->initialize(), StatusCode::OK);
+
+    const AircraftState state = createHighAoAState(17.0);
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_EQ(sps->update(state), StatusCode::OK);
+        ASSERT_EQ(limited_sps->update(state), StatusCode::OK);
+    }
+
+    ASSERT_EQ(sps->getState(), StallProtectionState::STALLED);
+    ASSERT_EQ(limited_sps->getState(), StallProtectionState::STALLED);
+
+    const double unrestricted_pusher_force = sps->getStickPusherStatus().force_command_normalized;
+    const StickPusherStatus limited_pusher_status = limited_sps->getStickPusherStatus();
+    const double limited_pusher_force = limited_pusher_status.force_command_normalized;
+    EXPECT_GT(unrestricted_pusher_force, limited_pusher_force);
+    EXPECT_NEAR(limited_pusher_force, 0.2, 1.0e-9);
+    EXPECT_NEAR(limited_pusher_status.commanded_force_newtons.value, 60.0, 1.0e-9);
+
+    const ControlCommands neutral_commands = createNeutralCommands();
+    const ControlCommands unrestricted_commands = sps->protectCommands(neutral_commands);
+    const ControlCommands limited_commands = limited_sps->protectCommands(neutral_commands);
+
+    EXPECT_DOUBLE_EQ(unrestricted_commands.elevator, 1.0);
+    EXPECT_DOUBLE_EQ(limited_commands.elevator, unrestricted_commands.elevator);
 }
 
 /**

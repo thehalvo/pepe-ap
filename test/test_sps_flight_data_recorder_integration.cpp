@@ -240,6 +240,29 @@ TEST_F(SPSFlightDataRecorderIntegrationTest, GetLastSnapshot) {
     EXPECT_NEAR(snapshot.airspeed_kts, 150.0, 0.1);
 }
 
+TEST_F(SPSFlightDataRecorderIntegrationTest, PusherTelemetrySeparatesForceUnits) {
+    AircraftConfiguration aircraft_config = createTestAircraftConfiguration();
+    aircraft_config.stall_params.max_stick_pusher_force_newtons = 300.0;
+    sps_ = std::make_unique<StandardSPS>(aircraft_config, nullptr);
+
+    SPSFDRConfig recorder_config;
+    recorder_config.max_stick_pusher_force_newtons = 300.0;
+    ASSERT_EQ(fdr_integration_->initialize(nullptr, recorder_config), StatusCode::SUCCESS);
+    ASSERT_EQ(sps_->initialize(), StatusCode::OK);
+
+    AircraftState state = createStallWarningState();
+    state.angle_of_attack = 18.0;
+    for (int i = 0; i < 10; ++i) {
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    }
+    ASSERT_TRUE(sps_->getStickPusherStatus().active);
+
+    ASSERT_EQ(fdr_integration_->recordTelemetry(sps_.get(), state), StatusCode::SUCCESS);
+    const SPSTelemetrySnapshot snapshot = fdr_integration_->getLastSnapshot();
+    EXPECT_NEAR(snapshot.stick_pusher_force, 1.0, 1.0e-9);
+    EXPECT_NEAR(snapshot.stick_pusher_force_newtons, 300.0, 1.0e-9);
+}
+
 TEST_F(SPSFlightDataRecorderIntegrationTest, MetricsTracking) {
     SPSFDRConfig config;
     StatusCode status = fdr_integration_->initialize(nullptr, config);

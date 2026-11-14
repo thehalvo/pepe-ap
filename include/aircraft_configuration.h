@@ -176,7 +176,9 @@ struct StallProtectionParameters {
     double nominal_max_deceleration_kts_per_sec = 4.0; // Default nominal deceleration limit
     double warning_annunciation_latency_sec = 0.5; // Maximum warning display delay
     double max_stick_shaker_intensity = 1.0; // Maximum stick shaker intensity
-    double max_stick_pusher_force = 1.0;     // Maximum stick pusher force
+    double max_stick_pusher_force = 1.0;     // Maximum normalized stick pusher force command (0.0 to 1.0)
+    double max_stick_pusher_force_newtons = 1.0; // Simulation default. Set the rated actuator force in newtons for aircraft use.
+    double max_stick_pusher_pitch_rate_deg_per_sec = 5.0; // Simulation default pitch rate contribution at rated actuator force.
 };
 
 /**

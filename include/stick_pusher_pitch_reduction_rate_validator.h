@@ -96,8 +96,8 @@ public:
         double pitch_deg;                 // Pitch angle
         double pitch_rate_deg_sec;        // Pitch rate
         double aoa_rate_deg_sec;          // AoA rate
-        double elevator_command;          // Elevator command (0-1)
-        double pusher_force;              // Pusher force (0-1)
+        double elevator_command;          // Normalized elevator command (-1 to 1)
+        double pusher_force;              // Normalized pusher force command (0 to 1)
         bool pusher_active;               // Pusher active status
     };
 
