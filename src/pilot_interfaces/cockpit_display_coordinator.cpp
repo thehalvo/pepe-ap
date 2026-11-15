@@ -1,6 +1,7 @@
 #include "cockpit_display_coordinator.h"
 #include "arinc664_display_driver.h"
 #include "cockpit_display_renderer.h"
+#include "stall_protection.h"
 #include <chrono>
 #include <algorithm>
 #include <array>
@@ -63,7 +64,8 @@ void CockpitDisplayCoordinator::initialize(
     NavigationDatabaseManager* nav_db,
     TCASInterface* tcas,
     WeatherRadarInterface* weather_radar,
-    WarningSystem* warning_system) {
+    WarningSystem* warning_system,
+    std::shared_ptr<ap::StallProtectionSystem> stall_protection) {
 
     if (afd_ != afd && afd_ && annunciation_callback_id_ > 0) {
         afd_->getAnnunciationManager().unregisterDisplayUpdateCallback(
@@ -79,7 +81,11 @@ void CockpitDisplayCoordinator::initialize(
     sensor_interface_ = sensors;
     sensor_failure_monitor_start_ = std::chrono::steady_clock::now();
     warning_system_ = warning_system;
+    stall_protection_system_ = std::move(stall_protection);
+    pfd_->setStallProtectionSystem(stall_protection_system_.get());
     aural_system_ = nullptr;
+    direct_stall_annunciation_active_ = false;
+    direct_stall_audio_active_ = false;
 
     if (sensor_interface_) {
         sensor_interface_->getValidationManager().setCrewAlertDispatcher(
@@ -993,13 +999,66 @@ void CockpitDisplayCoordinator::coordinateWarnings() {
     if (!pfd_) return;
     
     const PFDData& pfd_data = pfd_->getDisplayData();
-    
-    // Check for warning conditions
-    if (pfd_data.warnings.stall_warning) {
-        addAlert("STALL", DisplayPriority::CRITICAL, false, 0);
+
+    const bool stall_warning_active = pfd_data.warnings.stall_warning;
+    bool stall_warning_system_active = false;
+    if (warning_system_) {
+        const auto active_warnings = warning_system_->getActiveWarnings();
+        stall_warning_system_active = std::any_of(
+            active_warnings.begin(), active_warnings.end(),
+            [](const ap::ActiveWarning& warning) {
+                const bool stall_warning =
+                    warning.config.id == "STALL_WARNING" ||
+                    warning.config.id == "STALL_PROTECTION" ||
+                    warning.config.id == "AIRCRAFT_STALLED" ||
+                    warning.config.id == "AIRSPEED_BACKUP_STALL_WARNING";
+                return stall_warning &&
+                       (warning.state == ap::WarningState::ACTIVE ||
+                        warning.state == ap::WarningState::SILENCED);
+            });
+    }
+
+    const bool direct_stall_warning_active =
+        stall_warning_active && !stall_warning_system_active;
+    if (direct_stall_warning_active && !direct_stall_annunciation_active_) {
+        addAlert("STALL WARNING", DisplayPriority::CRITICAL, false, 0,
+                 "STALL_PROTECTION_DIRECT", true);
+        const auto alerts = getActiveAlerts();
+        const auto stall_alert = std::find_if(
+            alerts.begin(), alerts.end(),
+            [](const DisplayAlert& alert) {
+                return alert.source_id == "STALL_PROTECTION_DIRECT";
+            });
+        if (stall_alert != alerts.end()) {
+            publishWarningAnnunciation(*stall_alert, true);
+        }
+        direct_stall_annunciation_active_ = true;
+    } else if (!direct_stall_warning_active && direct_stall_annunciation_active_) {
+        removeAlertBySourceId("STALL_PROTECTION_DIRECT");
+        direct_stall_annunciation_active_ = false;
+    }
+
+    if (direct_stall_warning_active && aural_system_ &&
+        !direct_stall_audio_active_) {
         queueAuralAlert("STALL STALL", 1.0f, true);
+        direct_stall_audio_active_ = true;
+    } else if (!direct_stall_warning_active && direct_stall_audio_active_) {
+        {
+            std::lock_guard<std::mutex> lock(aural_mutex_);
+            aural_queue_.erase(
+                std::remove_if(aural_queue_.begin(), aural_queue_.end(),
+                    [](const AuralCommand& command) {
+                        return command.callout == "STALL STALL";
+                    }),
+                aural_queue_.end());
+        }
+        if (aural_system_) {
+            aural_system_->cancelAlert("STALL STALL");
+        }
+        direct_stall_audio_active_ = false;
     }
     
+    // Check for warning conditions
     if (pfd_data.warnings.overspeed_warning) {
         addAlert("OVERSPEED", DisplayPriority::WARNING, false, 0);
         queueAuralAlert("OVERSPEED", 1.0f, true);

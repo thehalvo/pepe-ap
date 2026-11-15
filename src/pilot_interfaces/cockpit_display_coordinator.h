@@ -19,6 +19,7 @@
 namespace ap {
 class ARINC664DisplayDriver;
 class CockpitDisplayRenderer;
+class StallProtectionSystem;
 struct ModeSelectRequestPayload;
 }
 
@@ -63,7 +64,8 @@ public:
                    NavigationDatabaseManager* nav_db,
                    TCASInterface* tcas,
                    WeatherRadarInterface* weather_radar,
-                   WarningSystem* warning_system);
+                   WarningSystem* warning_system,
+                   std::shared_ptr<ap::StallProtectionSystem> stall_protection = {});
 
     bool connectMCPInputDriver(
         std::shared_ptr<ap::ARINC664DisplayDriver> driver);
@@ -143,6 +145,7 @@ private:
     ap::SensorInterface* sensor_interface_{nullptr};
     ap::AuralAlertSystem* aural_system_{nullptr};
     ap::WarningSystem* warning_system_{nullptr};
+    std::shared_ptr<ap::StallProtectionSystem> stall_protection_system_;
     
     // Alert management
     std::vector<DisplayAlert> active_alerts_;
@@ -154,6 +157,8 @@ private:
     mutable std::mutex aural_mutex_;
     bool aural_playing_{false};
     uint32_t aural_end_time_ms_{0};
+    bool direct_stall_annunciation_active_{false};
+    bool direct_stall_audio_active_{false};
     
     // Display state
     struct DisplayState {

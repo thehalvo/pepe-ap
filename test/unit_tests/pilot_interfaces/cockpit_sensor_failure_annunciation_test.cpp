@@ -3,6 +3,7 @@
 #include "cockpit_display_renderer.h"
 #include "sensor_interface.h"
 #include "sensor_reasonableness_bounds.h"
+#include "stall_protection.h"
 #include "warning_system.h"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -213,6 +214,7 @@ TEST_F(CockpitSensorFailureAnnunciationTest,
     warning_config.priority = ap::WarningPriority::MEDIUM;
     warning_config.type = ap::WarningType::COMBINED;
     warning_config.repeatable = true;
+    warning_config.repeat_interval = std::chrono::milliseconds(10);
     warning_config.auto_reset = true;
     warning_config.source = ap::Subsystem::ENVELOPE_PROTECTION;
     ASSERT_EQ(warning_system->registerWarning(warning_config), StatusCode::OK);
@@ -264,6 +266,12 @@ TEST_F(CockpitSensorFailureAnnunciationTest,
     const auto aural_alerts = aural_system->getActiveAlerts();
     EXPECT_NE(aural_alerts.find(warning_config.id), aural_alerts.end());
 
+    ASSERT_EQ(aural_system->cancelAlert(warning_config.id), StatusCode::OK);
+    ASSERT_EQ(aural_system->update(0.02), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    ASSERT_EQ(warning_system->update(0.02), StatusCode::OK);
+    EXPECT_EQ(aural_system->getPlaybackStatus().queue_size, 1);
+
     ASSERT_EQ(warning_system->deactivateWarning(warning_config.id), StatusCode::OK);
     cockpit_.update(0.02);
     const size_t warnings_after_clear = display_callback->warnings.size();
@@ -275,6 +283,73 @@ TEST_F(CockpitSensorFailureAnnunciationTest,
     const auto aural_alerts_after_clear = aural_system->getActiveAlerts();
     EXPECT_EQ(aural_alerts_after_clear.find(warning_config.id),
               aural_alerts_after_clear.end());
+
+    cockpit_.disconnectDisplayRenderer();
+    EXPECT_EQ(renderer.stop(), StatusCode::SUCCESS);
+    EXPECT_EQ(renderer.shutdown(), StatusCode::SUCCESS);
+}
+
+TEST_F(CockpitSensorFailureAnnunciationTest,
+       StallProtectionStateReachesPrimaryDisplayAndWarningAnnunciation) {
+    auto stall_protection = std::make_shared<ap::StandardSPS>(
+        ap::AircraftConfiguration{});
+    ASSERT_EQ(stall_protection->initialize(), StatusCode::OK);
+
+    ap::AircraftState state;
+    state.airspeed = 120.0;
+    state.altitude = 10000.0;
+    state.angle_of_attack = 2.0;
+    state.vstall_current = 112.0;
+    state.nx = 0.0;
+    state.ny = 0.0;
+    state.nz = 1.0;
+    ASSERT_EQ(stall_protection->update(state), StatusCode::OK);
+    ASSERT_TRUE(stall_protection->getStickShakerStatus().active);
+
+    cockpit_.initialize(nullptr, &sensor_interface_, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, stall_protection);
+
+    ap::CockpitDisplayRenderer renderer;
+    ap::DisplayHardwareConfig pfd_config{};
+    pfd_config.display_type = ap::DisplayType::PRIMARY_FLIGHT_DISPLAY;
+    pfd_config.width_pixels = 1024;
+    pfd_config.height_pixels = 768;
+    pfd_config.color_depth_bits = 32;
+    pfd_config.refresh_rate_hz = 60.0;
+    pfd_config.double_buffered = true;
+    pfd_config.hardware_id = "PFD_STALL_TEST";
+    pfd_config.display_id = 0;
+
+    ap::DisplayHardwareConfig nd_config = pfd_config;
+    nd_config.display_type = ap::DisplayType::NAVIGATION_DISPLAY;
+    nd_config.hardware_id = "ND_STALL_TEST";
+    nd_config.display_id = 1;
+
+    ASSERT_EQ(renderer.initialize(pfd_config, nd_config), StatusCode::SUCCESS);
+    auto display_callback = std::make_shared<RecordingDisplayCallback>();
+    renderer.registerRenderCallback(display_callback);
+    ASSERT_EQ(renderer.start(), StatusCode::SUCCESS);
+    ASSERT_TRUE(cockpit_.connectDisplayRenderer(&renderer));
+
+    cockpit_.update(0.02);
+
+    ASSERT_TRUE(cockpit_.getPFD()->getDisplayData().warnings.stall_warning);
+    const auto alerts = cockpit_.getActiveAlerts();
+    const auto stall_alert = std::find_if(
+        alerts.begin(), alerts.end(),
+        [](const pilot_interfaces::DisplayAlert& alert) {
+            return alert.source_id == "STALL_PROTECTION_DIRECT";
+        });
+    ASSERT_NE(stall_alert, alerts.end());
+    ASSERT_FALSE(display_callback->warnings.empty());
+    EXPECT_EQ(display_callback->warnings.back().message, "STALL WARNING");
+    EXPECT_EQ(display_callback->warnings.back().severity, 0);
+    EXPECT_TRUE(display_callback->warnings.back().aural_active);
+
+    stall_protection->setEnabled(false);
+    cockpit_.update(0.02);
+    EXPECT_FALSE(cockpit_.getPFD()->getDisplayData().warnings.stall_warning);
+    EXPECT_TRUE(cockpit_.getActiveAlerts().empty());
 
     cockpit_.disconnectDisplayRenderer();
     EXPECT_EQ(renderer.stop(), StatusCode::SUCCESS);

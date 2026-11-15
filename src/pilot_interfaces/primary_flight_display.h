@@ -11,6 +11,10 @@
 #include <mutex>
 #include <atomic>
 
+namespace ap {
+class StallProtectionSystem;
+}
+
 namespace pilot_interfaces {
 
 using ap::AutopilotMode;
@@ -186,6 +190,8 @@ public:
                    SensorInterface* sensors,
                    FlightEnvelopeProtection* fep,
                    WarningSystem* warnings);
+
+    void setStallProtectionSystem(ap::StallProtectionSystem* stall_protection);
     
     // Configuration
     void setConfiguration(const PFDConfiguration& config);
@@ -234,6 +240,7 @@ private:
     SensorInterface* sensors_{nullptr};
     FlightEnvelopeProtection* fep_{nullptr};
     WarningSystem* warnings_{nullptr};
+    ap::StallProtectionSystem* stall_protection_{nullptr};
     
     // Display configuration
     PFDConfiguration config_;

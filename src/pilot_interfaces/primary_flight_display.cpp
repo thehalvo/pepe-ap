@@ -1,4 +1,5 @@
 #include "primary_flight_display.h"
+#include "stall_protection.h"
 #include <chrono>
 #include <algorithm>
 #include <sstream>
@@ -51,6 +52,11 @@ void PrimaryFlightDisplay::initialize(AutopilotFlightDirector* afd,
     sensors_ = sensors;
     fep_ = fep;
     warnings_ = warnings;
+}
+
+void PrimaryFlightDisplay::setStallProtectionSystem(
+    ap::StallProtectionSystem* stall_protection) {
+    stall_protection_ = stall_protection;
 }
 
 void PrimaryFlightDisplay::setConfiguration(const PFDConfiguration& config) {
@@ -295,21 +301,37 @@ void PrimaryFlightDisplay::updateTextAnnunciations() {
 }
 
 void PrimaryFlightDisplay::updateWarningsAndLimits() {
-    if (!fep_) return;
+    if (!fep_ && !stall_protection_) return;
     
     std::lock_guard<std::mutex> lock(data_mutex_);
-    
-    // Get FEP protection status for envelope limits
-    display_data_.warnings.envelope_protection_active = fep_->isProtectionActive();
+
     display_data_.warnings.max_bank_angle = 30.0f;
     display_data_.warnings.min_pitch = -15.0f;
     display_data_.warnings.max_pitch = 30.0f;
 
-    // Check warning conditions using protection status
-    auto stall_status = fep_->getProtectionStatus(ap::LimitType::MAX_AOA);
-    auto speed_status = fep_->getProtectionStatus(ap::LimitType::MAX_SPEED);
-    display_data_.warnings.stall_warning = stall_status.active;
-    display_data_.warnings.overspeed_warning = speed_status.active;
+    if (fep_) {
+        display_data_.warnings.envelope_protection_active = fep_->isProtectionActive();
+        const auto speed_status = fep_->getProtectionStatus(ap::LimitType::MAX_SPEED);
+        display_data_.warnings.overspeed_warning = speed_status.active;
+    } else {
+        display_data_.warnings.envelope_protection_active = false;
+        display_data_.warnings.overspeed_warning = false;
+    }
+
+    if (stall_protection_) {
+        const ap::StallProtectionState stall_state = stall_protection_->getState();
+        const ap::StickShakerStatus shaker_status =
+            stall_protection_->getStickShakerStatus();
+        display_data_.warnings.stall_warning =
+            shaker_status.active ||
+            stall_state == ap::StallProtectionState::STALL_WARNING ||
+            stall_state == ap::StallProtectionState::STALL_PROTECTION ||
+            stall_state == ap::StallProtectionState::STALLED;
+    } else if (fep_) {
+        const auto stall_status = fep_->getProtectionStatus(ap::LimitType::MAX_AOA);
+        display_data_.warnings.stall_warning = stall_status.active;
+    }
+
     display_data_.warnings.bank_angle_warning =
         std::abs(display_data_.attitude.roll) > 25.0f;
 }

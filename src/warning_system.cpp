@@ -492,6 +492,7 @@ StatusCode StandardWarningSystem::update(double dt) {
                 if (warning.config.type == WarningType::AURAL || 
                     warning.config.type == WarningType::COMBINED) {
                     playAuralWarning(warning);
+                    notifyCallbacks(warning);
                 }
             }
         }

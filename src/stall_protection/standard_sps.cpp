@@ -1819,7 +1819,7 @@ StatusCode StandardSPS::initializeWarnings() {
     WarningConfig warning_config;
     warning_config.id = "STALL_WARNING";
     warning_config.message = "STALL WARNING";
-    warning_config.priority = WarningPriority::MEDIUM;
+    warning_config.priority = WarningPriority::HIGH;
     warning_config.type = WarningType::COMBINED;
     warning_config.repeatable = true;
     warning_config.auto_reset = false;

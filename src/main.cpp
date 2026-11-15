@@ -581,7 +581,8 @@ int main(int argc, char** argv) {
         navigation_database.get(),
         nullptr,
         nullptr,
-        warning_system.get());
+        warning_system.get(),
+        sps);
     if (!cockpit_display.connectDisplayOutput(cockpit_display_driver) ||
         !cockpit_display.connectMCPInputDriver(cockpit_display_driver) ||
         cockpit_display_driver->start() != StatusCode::SUCCESS) {
