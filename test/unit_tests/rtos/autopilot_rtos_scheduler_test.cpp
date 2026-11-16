@@ -418,6 +418,10 @@ TEST_F(AutopilotRTOSSchedulerTest, TaskCreationDelegatesToExternalRTOS) {
     scheduler.initialize(mock_rtos_.get());
     scheduler.configureTasks();
 
+    ASSERT_EQ(
+        scheduler.registerTaskFunction("flight_control_computer", []() {}),
+        TaskRegistrationStatus::SUCCESS);
+
     bool result = scheduler.createRTOSTasks();
     EXPECT_TRUE(result) << "Task creation should succeed";
 
@@ -425,12 +429,13 @@ TEST_F(AutopilotRTOSSchedulerTest, TaskCreationDelegatesToExternalRTOS) {
     EXPECT_GT(mock_task->getCreatedTaskCount(), 0)
         << "Tasks should be created in external RTOS";
 
-    EXPECT_TRUE(mock_task->hasTask("pitch_control_law"))
-        << "Pitch control law task should be created in external RTOS";
-    EXPECT_TRUE(mock_task->hasTask("roll_control_law"))
-        << "Roll control law task should be created in external RTOS";
-    EXPECT_TRUE(mock_task->hasTask("yaw_control_law"))
-        << "Yaw control law task should be created in external RTOS";
+    EXPECT_TRUE(mock_task->hasTask("flight_control_computer"))
+        << "FCC task should be created in external RTOS";
+    EXPECT_FALSE(mock_task->hasTask("pitch_control_law"));
+    EXPECT_FALSE(mock_task->hasTask("roll_control_law"));
+    EXPECT_FALSE(mock_task->hasTask("yaw_control_law"));
+
+    scheduler.stopTasks();
 }
 
 /**

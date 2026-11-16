@@ -31,6 +31,7 @@
 #include "error_management.h"
 #include "logger.h"
 #include "hal/board_support_package.h"
+#include "rtos_integration.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -55,7 +56,7 @@ int main(int argc, char** argv) {
     std::cout << "Autopilot System - Starting up..." << std::endl;
     
     // Initialize logger
-    Logger::getInstance().initialize(LogLevel::DEBUG, LogLevel::DEBUG);
+    Logger::getInstance().initialize(LogLevel::INFO, LogLevel::DEBUG);
     
     // Initialize error manager
     ErrorManager::getInstance().initialize();
@@ -670,9 +671,20 @@ int main(int argc, char** argv) {
 
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
 
-    if (fcc->start() != StatusCode::OK) {
+    if (!initializeRTOS()) {
+        std::cerr << "Failed to initialize deterministic RTOS runtime" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to initialize deterministic RTOS runtime");
+        arinc_sensor_adapter->stopReception();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
+
+    if (fcc->startWithRTOS() != StatusCode::OK) {
         std::cerr << "Failed to start flight control computer" << std::endl;
         arinc_sensor_adapter->stopReception();
+        stopRTOS();
         fcc->disconnectARINC653HealthMonitor();
         arinc653_health_monitor.stop();
         return 1;
@@ -683,6 +695,7 @@ int main(int argc, char** argv) {
         AP_LOG_ERROR(Subsystem::GENERAL,
                      "Failed to start cockpit display status path");
         fcc->stop();
+        stopRTOS();
         arinc_sensor_adapter->stopReception();
         fcc->disconnectARINC653HealthMonitor();
         arinc653_health_monitor.stop();
@@ -868,7 +881,15 @@ int main(int argc, char** argv) {
     arinc_sensor_adapter->stopReception();
 
     // Stop the FCC
-    fcc->stop();
+    const StatusCode fcc_stop_status = fcc->stop();
+    if (fcc_stop_status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC did not stop cleanly");
+    }
+    if (!stopRTOS()) {
+        AP_LOG_ERROR(Subsystem::RTOS,
+                     "RTOS runtime did not stop cleanly");
+    }
     cockpit_display_driver->stop();
     cockpit_display.disconnectDisplayOutput();
     cockpit_display.disconnectMCPInputDriver();

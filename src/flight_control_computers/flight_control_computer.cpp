@@ -27,6 +27,8 @@
 #include "fcc_memory_protection_controller.h"
 #include "sensor_reasonableness_bounds.h"
 #include "arinc653_health_monitor.h"
+#include "autopilot_rtos_scheduler.h"
+#include "rtos_integration.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -573,6 +575,40 @@ StatusCode FlightControlComputer::initialize() {
 
 // Start the FCC control loop
 StatusCode FlightControlComputer::start() {
+    return startImpl(false);
+}
+
+StatusCode FlightControlComputer::startWithRTOS() {
+    if (running_) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "FCC is already running and cannot change task ownership");
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    RTOSIntegrationManager& rtos_manager = getRTOSIntegrationManager();
+    if (!rtos_manager.isInitialized()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC cannot start because the RTOS runtime is not initialized");
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    const TaskRegistrationStatus registration = scheduler.registerTaskFunction(
+        "flight_control_computer", [this]() { controlLoop(); });
+    if (registration != TaskRegistrationStatus::SUCCESS) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC control task could not be registered with the RTOS scheduler");
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    const StatusCode status = startImpl(true);
+    if (status != StatusCode::OK && scheduler.hasTaskFunction("flight_control_computer")) {
+        scheduler.unregisterTaskFunction("flight_control_computer");
+    }
+    return status;
+}
+
+StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
     AP_REQUIREMENT_TRACE("SR-FCC-08", "Enable watchdog monitoring to detect software lockup within 50ms");
     AP_REQUIREMENT_TRACE("DR-FCC-05", "Enable runtime memory protection enforcement");
 
@@ -631,15 +667,21 @@ StatusCode FlightControlComputer::start() {
     }
 
     running_ = true;
-    try {
-        cpu_utilization_measurement_valid_ = false;
-        processor_utilization_meter_.reset();
-        control_thread_ = std::make_unique<std::thread>(&FlightControlComputer::controlLoop, this);
-    } catch (const std::exception& exception) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "Unable to create FCC control thread: " + std::string(exception.what()));
-        stop();
-        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    cpu_utilization_measurement_valid_ = false;
+    processor_utilization_meter_.reset();
+    if (use_rtos_task) {
+        rtos_task_managed_ = true;
+    } else {
+        try {
+            control_thread_ = std::make_unique<std::thread>(
+                &FlightControlComputer::controlLoop, this);
+        } catch (const std::exception& exception) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "Unable to create FCC control thread: " +
+                         std::string(exception.what()));
+            stop();
+            return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+        }
     }
 
     const StatusCode scheduler_status =
@@ -651,12 +693,20 @@ StatusCode FlightControlComputer::start() {
         return scheduler_status;
     }
 
+    if (use_rtos_task && !startRTOS()) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "RTOS scheduler failed to start the FCC control task");
+        stop();
+        stopRTOS();
+        return StatusCode::ERROR_GENERAL;
+    }
+
     return StatusCode::OK;
 }
 
 // Stop the FCC control loop
 StatusCode FlightControlComputer::stop() {
-    if (!running_) {
+    if (!running_ && !rtos_task_managed_) {
         BITScheduler::getInstance().stopForFlightControlComputer(this);
         return StatusCode::OK; // Already stopped
     }
@@ -665,6 +715,16 @@ StatusCode FlightControlComputer::stop() {
 
     if (control_thread_ && control_thread_->joinable()) {
         control_thread_->join();
+    }
+
+    if (rtos_task_managed_) {
+        const bool unregistered = getAutopilotRTOSScheduler().unregisterTaskFunction(
+            "flight_control_computer");
+        if (!unregistered) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                           "FCC control task was not registered during shutdown");
+        }
+        rtos_task_managed_ = false;
     }
 
     // Disable watchdog monitoring after control loop has stopped [SR-FCC-08]
@@ -1078,6 +1138,30 @@ void FlightControlComputer::controlLoop() {
     // Control loop timing variables
     auto cycle_duration = milliseconds(static_cast<long>(cycle_time_ms_));
     auto next_execution_time = steady_clock::now();
+
+    RTOSTimeInterface* rtos_time_interface = nullptr;
+    uint32_t rtos_period_ticks = 0;
+    uint32_t rtos_tick_frequency = 0;
+    uint32_t next_rtos_release_tick = 0;
+    if (rtos_task_managed_) {
+        RTOSSystemInterface* rtos_system = getRTOSInterface();
+        rtos_time_interface = rtos_system ? rtos_system->getTimeInterface() : nullptr;
+        if (rtos_time_interface) {
+            rtos_tick_frequency = rtos_time_interface->getTickFrequency();
+            const auto period_ms = static_cast<uint32_t>(
+                std::max(1L, std::lround(cycle_time_ms_)));
+            rtos_period_ticks = rtos_time_interface->millisecondsToTicks(period_ms);
+        }
+        if (!rtos_time_interface || rtos_tick_frequency == 0 ||
+            rtos_period_ticks == 0) {
+            healthy_ = false;
+            running_ = false;
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "FCC RTOS task has no representable periodic release");
+            return;
+        }
+        next_rtos_release_tick = rtos_time_interface->getTickCount();
+    }
     
     // Initialize scheduled execution time for jitter tracking
     scheduled_execution_time_ = next_execution_time;
@@ -1112,7 +1196,9 @@ void FlightControlComputer::controlLoop() {
     TimePoint previous_cycle_start_time;
     
     // Main control loop
-    while (running_) {
+    while (running_ &&
+           (!rtos_task_managed_ ||
+            getAutopilotRTOSScheduler().areTasksRunning())) {
         steady_clock::duration execution_time{};
         double execution_time_ms = 0.0;
         PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();
@@ -1733,10 +1819,29 @@ void FlightControlComputer::controlLoop() {
             next_execution_time += cycle_duration;
         }
 
-        scheduled_execution_time_ = next_execution_time;
-        wait_until_deadline(next_execution_time);
+        if (rtos_task_managed_) {
+            next_rtos_release_tick += rtos_period_ticks;
+            uint32_t current_tick = rtos_time_interface->getTickCount();
+            if (static_cast<int32_t>(current_tick - next_rtos_release_tick) >= 0) {
+                next_rtos_release_tick = current_tick;
+            }
+            const int32_t ticks_until_release = static_cast<int32_t>(
+                next_rtos_release_tick - current_tick);
+            const auto release_delay = std::chrono::nanoseconds(
+                static_cast<int64_t>(ticks_until_release) * 1000000000LL /
+                rtos_tick_frequency);
+            scheduled_execution_time_ = steady_clock::now() + release_delay;
+            rtos_time_interface->delayUntilTick(next_rtos_release_tick);
+        } else {
+            scheduled_execution_time_ = next_execution_time;
+            wait_until_deadline(next_execution_time);
+        }
     }
     
+    if (rtos_task_managed_ &&
+        !getAutopilotRTOSScheduler().areTasksRunning()) {
+        running_ = false;
+    }
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "FCC control loop stopped");
 }
 

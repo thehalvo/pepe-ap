@@ -2,53 +2,52 @@
 #define AP_RTOS_INTEGRATION_H
 
 #include "rtos_integration_specification.h"
-#include "autopilot_rtos_scheduler.h"
+#include <memory>
+#include <mutex>
+#include <string>
 
 namespace ap {
 
 class AutopilotRTOSScheduler;
 class RTOSFactoryInterface;
-class RTOSSystemInterface;
 
 class RTOSIntegrationManager {
 public:
-    static RTOSIntegrationManager& getInstance() {
-        static RTOSIntegrationManager instance;
-        return instance;
-    }
+    static RTOSIntegrationManager& getInstance();
+    static AutopilotRTOSConfig getDefaultConfig();
 
-    static AutopilotRTOSConfig getDefaultConfig() {
-        return AutopilotRTOSConfig{};
-    }
+    bool initialize(const AutopilotRTOSConfig& config);
+    bool start();
+    bool stop();
+    bool isInitialized() const;
+    bool isRunning() const;
+    RTOSSystemInterface* getRTOSInterface() const;
+    std::string getStatusInfo() const;
 
-    bool initialize(const AutopilotRTOSConfig& config) {
-        (void)config;
-        initialized_ = true;
-        return true;
-    }
-
-    bool start() { return true; }
-    bool stop() { return true; }
-
-    RTOSSystemInterface* getRTOSInterface() { return nullptr; }
-    std::string getStatusInfo() const { return "RTOS Integration Active"; }
+    RTOSIntegrationManager(const RTOSIntegrationManager&) = delete;
+    RTOSIntegrationManager& operator=(const RTOSIntegrationManager&) = delete;
 
 private:
-    RTOSIntegrationManager() : initialized_(false) {}
-    bool initialized_;
+    RTOSIntegrationManager() = default;
+    ~RTOSIntegrationManager();
+
+    bool initializeInterTaskCommunication();
+    bool initializeTimePartitioning();
+    bool initializePerformanceMonitoring();
+
+    mutable std::mutex lifecycle_mutex_;
+    std::unique_ptr<RTOSSystemInterface> rtos_;
+    bool initialized_{false};
+    bool running_{false};
 };
 
-inline RTOSIntegrationManager& getRTOSIntegrationManager() {
-    return RTOSIntegrationManager::getInstance();
-}
-
+RTOSIntegrationManager& getRTOSIntegrationManager();
 AutopilotRTOSScheduler& getAutopilotRTOSScheduler();
 RTOSFactoryInterface& getRTOSFactory();
 
 inline bool initializeRTOS() {
     return getRTOSIntegrationManager().initialize(
-        RTOSIntegrationManager::getDefaultConfig()
-    );
+        RTOSIntegrationManager::getDefaultConfig());
 }
 
 inline bool initializeRTOS(const AutopilotRTOSConfig& config) {
@@ -73,4 +72,4 @@ inline std::string getRTOSStatusInfo() {
 
 } // namespace ap
 
-#endif // AP_RTOS_INTEGRATION_H
+#endif

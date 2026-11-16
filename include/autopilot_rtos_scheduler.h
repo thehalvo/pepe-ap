@@ -57,6 +57,8 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <atomic>
 
 namespace ap {
 
@@ -201,6 +203,8 @@ public:
      * @return true if all tasks were created successfully
      */
     bool createRTOSTasks();
+    void stopTasks();
+    bool areTasksRunning() const noexcept;
 
     /**
      * @brief Verify external RTOS delegation (DR-AFDM-03)
@@ -338,6 +342,10 @@ private:
     std::map<std::string, AutopilotTaskFunction> task_functions_;
     std::map<std::string, uint32_t> task_wcets_ms_;
     mutable std::mutex task_function_mutex_;
+    std::condition_variable task_function_cv_;
+    std::map<std::string, uint64_t> active_task_calls_;
+    std::vector<std::string> created_task_names_;
+    std::atomic<bool> tasks_running_{false};
     bool initialized_;
     bool tasks_configured_;
 

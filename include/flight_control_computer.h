@@ -271,6 +271,8 @@ public:
      */
     virtual StatusCode start();
 
+    StatusCode startWithRTOS();
+
     /**
      * @brief Stop the FCC control loop
      * @return Status code indicating success or failure
@@ -1340,6 +1342,7 @@ private:
      * @brief Main control loop function
      */
     void controlLoop();
+    StatusCode startImpl(bool use_rtos_task);
     
     /**
      * @brief Process sensor data and update internal state
@@ -1521,6 +1524,7 @@ private:
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;
+    bool rtos_task_managed_{false};
     mutable std::mutex data_mutex_;
     
     // Subcomponents

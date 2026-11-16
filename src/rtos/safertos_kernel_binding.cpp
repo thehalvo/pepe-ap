@@ -56,9 +56,12 @@
 
 #include <map>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
+#include <algorithm>
 #include <cstring>
 #include <chrono>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -92,6 +95,85 @@ public:
                 vTaskDelete(info.handle);
             }
         }
+#else
+        std::vector<std::thread> threads;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& [name, task_thread] : simulation_threads_) {
+                (void)name;
+                threads.push_back(std::move(task_thread));
+            }
+            simulation_threads_.clear();
+            tasks_.clear();
+        }
+        for (auto& task_thread : threads) {
+            if (task_thread.joinable()) {
+                if (task_thread.get_id() == std::this_thread::get_id()) {
+                    task_thread.detach();
+                } else {
+                    task_thread.join();
+                }
+            }
+        }
+#endif
+    }
+
+    bool startSimulationTasks() {
+#if SAFERTOS_AVAILABLE
+        return true;
+#else
+        std::lock_guard<std::mutex> lock(mutex_);
+        simulation_start_ready_ = false;
+        simulation_start_cancelled_ = false;
+
+        for (auto& [name, info] : tasks_) {
+            auto thread_it = simulation_threads_.find(name);
+            if (thread_it == simulation_threads_.end()) {
+                simulation_start_cancelled_ = true;
+                simulation_start_cv_.notify_all();
+                return false;
+            }
+
+            try {
+                thread_it->second = std::thread(
+                    [this, task_function = info.task_function]() mutable {
+                        {
+                            std::unique_lock<std::mutex> start_lock(mutex_);
+                            simulation_start_cv_.wait(start_lock, [this]() {
+                                return simulation_start_ready_ ||
+                                       simulation_start_cancelled_;
+                            });
+                            if (simulation_start_cancelled_) {
+                                return;
+                            }
+                        }
+
+                        try {
+                            if (task_function) {
+                                task_function();
+                            }
+                        } catch (const std::exception& exception) {
+                            AP_LOG_CRITICAL(Subsystem::RTOS,
+                                "Simulated RTOS task failed: " +
+                                std::string(exception.what()));
+                        } catch (...) {
+                            AP_LOG_CRITICAL(Subsystem::RTOS,
+                                "Simulated RTOS task failed with an unknown exception");
+                        }
+                    });
+            } catch (const std::exception& exception) {
+                simulation_start_cancelled_ = true;
+                simulation_start_cv_.notify_all();
+                AP_LOG_ERROR(Subsystem::RTOS,
+                    "SafeRTOS: Unable to launch simulated task: " +
+                    std::string(exception.what()));
+                return false;
+            }
+        }
+
+        simulation_start_ready_ = true;
+        simulation_start_cv_.notify_all();
+        return true;
 #endif
     }
 
@@ -100,6 +182,11 @@ public:
                    uint32_t stack_size,
                    std::function<void()> task_function) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (tasks_.find(name) != tasks_.end()) {
+            AP_LOG_WARNING(Subsystem::RTOS,
+                           "SafeRTOS: Task already exists: " + name);
+            return false;
+        }
 
         AP_LOG_INFO(Subsystem::RTOS,
             "SafeRTOS: Creating task '" + name + "' with priority " +
@@ -157,11 +244,22 @@ public:
 
         info.status = RTOSTaskStatus::RUNNING;
 #else
-        // Simulation mode
         info.status = RTOSTaskStatus::RUNNING;
 #endif
 
         tasks_[name] = info;
+
+#if !SAFERTOS_AVAILABLE
+        try {
+            simulation_threads_.emplace(name, std::thread{});
+        } catch (const std::exception& exception) {
+            tasks_.erase(name);
+            AP_LOG_ERROR(Subsystem::RTOS,
+                "SafeRTOS: Unable to register simulated task: " +
+                std::string(exception.what()));
+            return false;
+        }
+#endif
 
         AP_LOG_INFO(Subsystem::RTOS,
             "SafeRTOS: Task '" + name + "' created successfully");
@@ -170,20 +268,36 @@ public:
     }
 
     bool deleteTask(const std::string& name) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        auto it = tasks_.find(name);
-        if (it == tasks_.end()) {
-            return false;
-        }
+        std::thread simulation_thread;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto it = tasks_.find(name);
+            if (it == tasks_.end()) {
+                return false;
+            }
 
 #if SAFERTOS_AVAILABLE
-        if (it->second.handle != nullptr) {
-            vTaskDelete(it->second.handle);
-        }
+            if (it->second.handle != nullptr) {
+                vTaskDelete(it->second.handle);
+            }
+#else
+            const auto thread_it = simulation_threads_.find(name);
+            if (thread_it != simulation_threads_.end()) {
+                simulation_thread = std::move(thread_it->second);
+                simulation_threads_.erase(thread_it);
+            }
 #endif
 
-        tasks_.erase(it);
+            tasks_.erase(it);
+        }
+
+        if (simulation_thread.joinable()) {
+            if (simulation_thread.get_id() == std::this_thread::get_id()) {
+                simulation_thread.detach();
+            } else {
+                simulation_thread.join();
+            }
+        }
 
         AP_LOG_INFO(Subsystem::RTOS,
             "SafeRTOS: Task '" + name + "' deleted");
@@ -282,7 +396,11 @@ private:
     };
 
     mutable std::mutex mutex_;
+    std::condition_variable simulation_start_cv_;
     std::map<std::string, TaskInfo> tasks_;
+    std::map<std::string, std::thread> simulation_threads_;
+    bool simulation_start_ready_{false};
+    bool simulation_start_cancelled_{false};
     std::atomic<uint32_t> next_task_id_;
 };
 
@@ -1223,7 +1341,10 @@ public:
     }
 
     uint32_t millisecondsToTicks(uint32_t ms) const override {
-        return (ms * tick_rate_hz_) / 1000;
+        const uint64_t ticks =
+            (static_cast<uint64_t>(ms) * tick_rate_hz_) / 1000;
+        return static_cast<uint32_t>(std::min<uint64_t>(
+            ticks, std::numeric_limits<uint32_t>::max()));
     }
 
     uint32_t ticksToMilliseconds(uint32_t ticks) const override {
@@ -1240,16 +1361,22 @@ public:
 
     void delayUntilTick(uint32_t tick_count) override {
 #if SAFERTOS_AVAILABLE
-        TickType_t previous_wake = xTaskGetTickCount();
-        TickType_t delay = tick_count - previous_wake;
-        if (delay > 0) {
-            vTaskDelayUntil(&previous_wake, delay);
+        const TickType_t current_tick = xTaskGetTickCount();
+        const int32_t ticks_to_wait =
+            static_cast<int32_t>(static_cast<TickType_t>(tick_count - current_tick));
+        if (ticks_to_wait > 0) {
+            TickType_t previous_wake = current_tick;
+            vTaskDelayUntil(&previous_wake, static_cast<TickType_t>(ticks_to_wait));
         }
 #else
         uint32_t current = getTickCount();
-        if (tick_count > current) {
-            uint32_t delay_ms = ticksToMilliseconds(tick_count - current);
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        const int32_t ticks_to_wait =
+            static_cast<int32_t>(static_cast<uint32_t>(tick_count - current));
+        if (ticks_to_wait > 0) {
+            const auto delay_ns = std::chrono::nanoseconds(
+                static_cast<int64_t>(ticks_to_wait) * 1000000000LL /
+                tick_rate_hz_);
+            std::this_thread::sleep_for(delay_ns);
         }
 #endif
     }
@@ -1307,6 +1434,12 @@ public:
 #if SAFERTOS_AVAILABLE
         vTaskStartScheduler();
         // This should not return
+#else
+        if (!task_interface_->startSimulationTasks()) {
+            AP_LOG_ERROR(Subsystem::RTOS,
+                         "SafeRTOS: Unable to start simulated task set");
+            return false;
+        }
 #endif
 
         scheduler_running_ = true;

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <exception>
 #include <utility>
 
 namespace ap {
@@ -24,6 +25,8 @@ AutopilotRTOSScheduler& AutopilotRTOSScheduler::getInstance() {
 }
 
 bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
+    tasks_running_.store(false);
+    created_task_names_.clear();
     rtos_ = nullptr;
     initialized_ = false;
     tasks_configured_ = false;
@@ -32,6 +35,7 @@ bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
     {
         std::lock_guard<std::mutex> lock(task_function_mutex_);
         task_functions_.clear();
+        active_task_calls_.clear();
     }
 
     if (!rtos_interface) {
@@ -245,49 +249,16 @@ bool AutopilotRTOSScheduler::configureTasks() {
 }
 
 void AutopilotRTOSScheduler::createFCCTasks() {
-    RTOSTaskConfig pitch_task;
-    pitch_task.name = "pitch_control_law";
-    pitch_task.priority = RTOSPriority::CONTROL_LAWS;
-    pitch_task.stack_size = 4096;
-    pitch_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
-    pitch_task.period_ms = 20;
-    pitch_task.max_execution_time_ms = 1;
-    pitch_task.is_periodic = true;
-    task_configs_.push_back(pitch_task);
-    task_wcets_ms_[pitch_task.name] = pitch_task.max_execution_time_ms;
-
-    RTOSTaskConfig roll_task;
-    roll_task.name = "roll_control_law";
-    roll_task.priority = RTOSPriority::CONTROL_LAWS;
-    roll_task.stack_size = 4096;
-    roll_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
-    roll_task.period_ms = 20;
-    roll_task.max_execution_time_ms = 1;
-    roll_task.is_periodic = true;
-    task_configs_.push_back(roll_task);
-    task_wcets_ms_[roll_task.name] = roll_task.max_execution_time_ms;
-
-    RTOSTaskConfig yaw_task;
-    yaw_task.name = "yaw_control_law";
-    yaw_task.priority = RTOSPriority::CONTROL_LAWS;
-    yaw_task.stack_size = 4096;
-    yaw_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
-    yaw_task.period_ms = 20;
-    yaw_task.max_execution_time_ms = 1;
-    yaw_task.is_periodic = true;
-    task_configs_.push_back(yaw_task);
-    task_wcets_ms_[yaw_task.name] = yaw_task.max_execution_time_ms;
-
-    RTOSTaskConfig actuator_cmd_task;
-    actuator_cmd_task.name = "actuator_command";
-    actuator_cmd_task.priority = RTOSPriority::CONTROL_LAWS;
-    actuator_cmd_task.stack_size = 4096;
-    actuator_cmd_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
-    actuator_cmd_task.period_ms = 20;
-    actuator_cmd_task.max_execution_time_ms = 1;
-    actuator_cmd_task.is_periodic = true;
-    task_configs_.push_back(actuator_cmd_task);
-    task_wcets_ms_[actuator_cmd_task.name] = actuator_cmd_task.max_execution_time_ms;
+    RTOSTaskConfig flight_control_task;
+    flight_control_task.name = "flight_control_computer";
+    flight_control_task.priority = RTOSPriority::CONTROL_LAWS;
+    flight_control_task.stack_size = 16384;
+    flight_control_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
+    flight_control_task.period_ms = 20;
+    flight_control_task.max_execution_time_ms = 4;
+    flight_control_task.is_periodic = true;
+    task_configs_.push_back(flight_control_task);
+    task_wcets_ms_[flight_control_task.name] = flight_control_task.max_execution_time_ms;
 
     AP_LOG_INFO(Subsystem::RTOS,
         "Created FCC task configurations (PR-FCC-01: 20ms period, 50Hz)");
@@ -526,9 +497,17 @@ bool AutopilotRTOSScheduler::createRTOSTasks() {
     AP_LOG_INFO(Subsystem::RTOS,
         "Creating tasks in external RTOS (delegated per DR-AFDM-03)");
 
+    if (tasks_running_.exchange(true)) {
+        AP_LOG_WARNING(Subsystem::RTOS, "RTOS task set is already active");
+        return false;
+    }
+    created_task_names_.clear();
     bool all_tasks_created = true;
 
     for (const auto& config : task_configs_) {
+        if (!hasTaskFunction(config.name)) {
+            continue;
+        }
         std::function<void()> task_wrapper = createTaskWrapper(config);
 
         AP_LOG_DEBUG(Subsystem::RTOS,
@@ -547,20 +526,58 @@ bool AutopilotRTOSScheduler::createRTOSTasks() {
             AP_LOG_ERROR(Subsystem::RTOS,
                 "External RTOS failed to create task: " + config.name);
             all_tasks_created = false;
+            break;
         }
+        created_task_names_.push_back(config.name);
     }
 
     if (all_tasks_created) {
         AP_LOG_INFO(Subsystem::RTOS,
             "All tasks created in external RTOS. Preemption, context switching, "
             "and real time enforcement delegated to external RTOS.");
+    } else {
+        stopTasks();
     }
 
     return all_tasks_created;
 }
 
+void AutopilotRTOSScheduler::stopTasks() {
+    tasks_running_.store(false);
+    if (!rtos_) {
+        created_task_names_.clear();
+        return;
+    }
+
+    RTOSTaskInterface* task_interface = rtos_->getTaskInterface();
+    if (!task_interface) {
+        created_task_names_.clear();
+        return;
+    }
+
+    for (auto it = created_task_names_.rbegin();
+         it != created_task_names_.rend(); ++it) {
+        if (!task_interface->deleteTask(*it)) {
+            AP_LOG_WARNING(Subsystem::RTOS,
+                           "Unable to delete RTOS task: " + *it);
+        }
+    }
+    created_task_names_.clear();
+}
+
+bool AutopilotRTOSScheduler::areTasksRunning() const noexcept {
+    return tasks_running_.load();
+}
+
 std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(const RTOSTaskConfig& config) {
     return [this, config]() {
+        if (config.name == "flight_control_computer") {
+            if (tasks_running_.load()) {
+                executeTask(config.name);
+            }
+            return;
+        }
+
         RTOSTimeInterface* time_interface = rtos_->getTimeInterface();
         if (!time_interface) {
             AP_LOG_ERROR(Subsystem::RTOS,
@@ -569,12 +586,21 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(const RTOSTaskCo
         }
 
         uint32_t period_ticks = time_interface->millisecondsToTicks(config.period_ms);
+        if (period_ticks == 0) {
+            AP_LOG_ERROR(Subsystem::RTOS,
+                         "RTOS tick rate cannot represent task period: " + config.name);
+            tasks_running_.store(false);
+            return;
+        }
         uint32_t next_release_tick = time_interface->getTickCount() + period_ticks;
 
-        while (true) {
+        while (tasks_running_.load()) {
             uint32_t start_tick = time_interface->getTickCount();
 
             executeTask(config.name);
+            if (!tasks_running_.load()) {
+                break;
+            }
 
             uint32_t end_tick = time_interface->getTickCount();
             uint32_t execution_ticks = end_tick - start_tick;
@@ -589,6 +615,10 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(const RTOSTaskCo
 
             time_interface->delayUntilTick(next_release_tick);
             next_release_tick += period_ticks;
+            const uint32_t after_wait_tick = time_interface->getTickCount();
+            if (static_cast<int32_t>(after_wait_tick - next_release_tick) >= 0) {
+                next_release_tick = after_wait_tick + period_ticks;
+            }
         }
     };
 }
@@ -600,11 +630,36 @@ void AutopilotRTOSScheduler::executeTask(const std::string& task_name) {
         const auto it = task_functions_.find(task_name);
         if (it != task_functions_.end()) {
             task_function = it->second;
+            if (task_function) {
+                ++active_task_calls_[task_name];
+            }
         }
     }
 
     if (task_function) {
-        task_function();
+        bool failed = false;
+        try {
+            task_function();
+        } catch (const std::exception& exception) {
+            failed = true;
+            AP_LOG_CRITICAL(Subsystem::RTOS,
+                "RTOS task failed: " + task_name + ": " + exception.what());
+        } catch (...) {
+            failed = true;
+            AP_LOG_CRITICAL(Subsystem::RTOS,
+                "RTOS task failed with an unknown exception: " + task_name);
+        }
+        {
+            std::lock_guard<std::mutex> lock(task_function_mutex_);
+            auto active_it = active_task_calls_.find(task_name);
+            if (active_it != active_task_calls_.end() && active_it->second > 0) {
+                --active_it->second;
+            }
+        }
+        task_function_cv_.notify_all();
+        if (failed) {
+            tasks_running_.store(false);
+        }
     } else {
         AP_LOG_TRACE(Subsystem::RTOS, "Executing task: " + task_name);
     }
@@ -721,13 +776,18 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunction(
 }
 
 bool AutopilotRTOSScheduler::unregisterTaskFunction(const std::string& name) {
-    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    std::unique_lock<std::mutex> lock(task_function_mutex_);
     const auto function_it = task_functions_.find(name);
     if (function_it == task_functions_.end() || !function_it->second) {
         return false;
     }
 
     task_functions_.erase(function_it);
+    task_function_cv_.wait(lock, [this, &name]() {
+        const auto active_it = active_task_calls_.find(name);
+        return active_it == active_task_calls_.end() || active_it->second == 0;
+    });
+    active_task_calls_.erase(name);
     AP_LOG_INFO(Subsystem::RTOS,
         "Unregistered task function: " + name);
     return true;
