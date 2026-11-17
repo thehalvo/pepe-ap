@@ -7,6 +7,10 @@
 #include <memory>
 #include <functional>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace ap {
 
@@ -117,95 +121,39 @@ public:
     using TimeoutCallback = std::function<void()>;
 
     SoftwareWatchdogMonitor() = default;
-    ~SoftwareWatchdogMonitor() override = default;
+    ~SoftwareWatchdogMonitor() override;
 
-    WatchdogResult enable(uint32_t timeout_ms) override {
-        if (timeout_ms < 10 || timeout_ms > 1000) {
-            return WatchdogResult::ERROR_INVALID_PARAMETER;
-        }
-        if (enabled_) {
-            return WatchdogResult::ERROR_ALREADY_ENABLED;
-        }
-
-        timeout_ms_ = timeout_ms;
-        kick_count_ = 0;
-        missed_deadline_count_ = 0;
-        last_kick_time_ = std::chrono::steady_clock::now();
-        deadline_missed_ = false;
-        enabled_ = true;
-
-        return WatchdogResult::SUCCESS;
-    }
-
-    WatchdogResult kick() override {
-        if (!enabled_) {
-            return WatchdogResult::ERROR_NOT_ENABLED;
-        }
-
-        auto now = std::chrono::steady_clock::now();
-        auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - last_kick_time_).count();
-
-        // Check if we exceeded the expected deadline (for monitoring)
-        if (elapsed > static_cast<int64_t>(timeout_ms_)) {
-            deadline_missed_ = true;
-            missed_deadline_count_++;
-            last_deadline_miss_time_ = now;
-
-            if (timeout_callback_) {
-                timeout_callback_();
-            }
-        } else {
-            deadline_missed_ = false;
-        }
-
-        last_kick_time_ = now;
-        kick_count_++;
-
-        return WatchdogResult::SUCCESS;
-    }
-
-    WatchdogResult disable() override {
-        if (!enabled_) {
-            return WatchdogResult::ERROR_NOT_ENABLED;
-        }
-
-        enabled_ = false;
-        return WatchdogResult::SUCCESS;
-    }
-
-    bool isEnabled() const override {
-        return enabled_;
-    }
-
-    WatchdogStatus getStatus() const override {
-        WatchdogStatus status;
-        status.enabled = enabled_;
-        status.timeout_ms = timeout_ms_;
-        status.kick_count = kick_count_;
-        status.missed_deadline_count = missed_deadline_count_;
-        status.last_kick_time = last_kick_time_;
-        status.last_deadline_miss_time = last_deadline_miss_time_;
-        return status;
-    }
-
-    uint32_t getTimeoutMs() const override {
-        return timeout_ms_;
-    }
-
-    bool wasDeadlineMissed() const override {
-        return deadline_missed_;
-    }
+    WatchdogResult enable(uint32_t timeout_ms) override;
+    WatchdogResult kick() override;
+    WatchdogResult disable() override;
+    bool isEnabled() const override;
+    WatchdogStatus getStatus() const override;
+    uint32_t getTimeoutMs() const override;
+    bool wasDeadlineMissed() const override;
 
     /**
      * @brief Set callback to invoke when deadline is missed
      * @param callback Function to call on deadline miss
      */
     void setTimeoutCallback(TimeoutCallback callback) {
-        timeout_callback_ = std::move(callback);
+        std::lock_guard<std::mutex> lock(mutex_);
+        timeout_callbacks_.clear();
+        if (callback) {
+            timeout_callbacks_.push_back(std::move(callback));
+        }
+    }
+
+    void addTimeoutCallback(TimeoutCallback callback) {
+        if (!callback) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        timeout_callbacks_.push_back(std::move(callback));
     }
 
 private:
+    void monitorLoop();
+
     std::atomic<bool> enabled_{false};
     uint32_t timeout_ms_{0};
     std::atomic<uint64_t> kick_count_{0};
@@ -213,7 +161,12 @@ private:
     std::chrono::steady_clock::time_point last_kick_time_;
     std::chrono::steady_clock::time_point last_deadline_miss_time_;
     std::atomic<bool> deadline_missed_{false};
-    TimeoutCallback timeout_callback_;
+    std::vector<TimeoutCallback> timeout_callbacks_;
+    mutable std::mutex mutex_;
+    std::condition_variable condition_;
+    std::thread monitor_thread_;
+    bool shutdown_requested_{false};
+    uint64_t kick_generation_{0};
 };
 
 } // namespace ap temporarily closed for forward declaration

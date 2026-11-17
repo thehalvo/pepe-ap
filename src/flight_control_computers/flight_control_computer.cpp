@@ -290,6 +290,7 @@ FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config
     fault_detector_ = std::make_unique<FaultDetector>();
     watchdog_monitor_ = std::shared_ptr<WatchdogMonitor>(
         WatchdogMonitorFactory::createSoftwareWatchdog());
+    attachWatchdogTimeoutCallback(watchdog_monitor_);
 
     // Create control surface deflection components
     control_surface_mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(aircraft_config_);
@@ -629,19 +630,12 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
         return StatusCode::ERROR_BIT_FAILURE;
     }
 
-    // Enable watchdog monitoring before starting the control loop [SR-FCC-08]
-    if (watchdog_monitor_) {
-        WatchdogResult wd_result = watchdog_monitor_->enable(FCC_WATCHDOG_TIMEOUT_MS);
-        if (wd_result != WatchdogResult::SUCCESS) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "Failed to enable watchdog monitor (result: " +
-                          std::to_string(static_cast<int>(wd_result)) + ")");
-            // Continue without watchdog - log for certification evidence
-            // In production, this might be a critical failure
-        } else {
-            AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                       "Watchdog monitor enabled with " +
-                       std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
+    if (!wcet_analysis_enabled_.load(std::memory_order_acquire)) {
+        const StatusCode wcet_status = enableWCETAnalysis();
+        if (wcet_status != StatusCode::OK) {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "FCC cannot start without active WCET runtime enforcement");
+            return wcet_status;
         }
     }
 
@@ -665,6 +659,27 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
         AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
                      "Memory protection is not initialized; FCC startup continues");
     }
+
+    if (!watchdog_monitor_) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "FCC cannot start without an active watchdog monitor");
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    watchdog_timeout_latched_->store(false, std::memory_order_release);
+    watchdog_failure_handled_.store(false, std::memory_order_release);
+    const WatchdogResult wd_result = watchdog_monitor_->enable(FCC_WATCHDOG_TIMEOUT_MS);
+    if (wd_result != WatchdogResult::SUCCESS) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "FCC cannot start because its watchdog could not be enabled");
+        if (wcet_analysis_enabled_.load(std::memory_order_acquire)) {
+            disableWCETAnalysis();
+        }
+        return StatusCode::ERROR_GENERAL;
+    }
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Watchdog monitor enabled with " +
+                std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
 
     running_ = true;
     cpu_utilization_measurement_valid_ = false;
@@ -766,7 +781,30 @@ StatusCode FlightControlComputer::stop() {
 void FlightControlComputer::setWatchdogMonitor(std::shared_ptr<WatchdogMonitor> watchdog) {
     AP_REQUIREMENT_TRACE("SR-FCC-08", "Watchdog monitoring to detect software lockup within 50ms");
     watchdog_monitor_ = std::move(watchdog);
+    attachWatchdogTimeoutCallback(watchdog_monitor_);
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Watchdog monitor configured for FCC control loop");
+}
+
+void FlightControlComputer::attachWatchdogTimeoutCallback(
+    const std::shared_ptr<WatchdogMonitor>& watchdog) {
+    const auto software_watchdog =
+        std::dynamic_pointer_cast<SoftwareWatchdogMonitor>(watchdog);
+    if (!software_watchdog) {
+        watchdog_callback_owner_.reset();
+        return;
+    }
+
+    if (watchdog_callback_owner_.lock() == software_watchdog) {
+        return;
+    }
+
+    const std::weak_ptr<std::atomic<bool>> timeout_state = watchdog_timeout_latched_;
+    software_watchdog->addTimeoutCallback([timeout_state]() {
+        if (const auto state = timeout_state.lock()) {
+            state->store(true, std::memory_order_release);
+        }
+    });
+    watchdog_callback_owner_ = software_watchdog;
 }
 
 // Get current watchdog status
@@ -1116,6 +1154,14 @@ Milliseconds FlightControlComputer::getLastExecutionDuration() const {
     return last_execution_duration_ms_.load();
 }
 
+uint64_t FlightControlComputer::getExecutionBudgetOverrunCount() const noexcept {
+    return execution_budget_overrun_count_.load(std::memory_order_relaxed);
+}
+
+Milliseconds FlightControlComputer::getMaximumExecutionBudgetOverrun() const noexcept {
+    return maximum_execution_budget_overrun_ms_.load(std::memory_order_relaxed);
+}
+
 // Main control loop function
 void FlightControlComputer::controlLoop() {
     AP_REQUIREMENT_TRACE("FCC-2.1", "Execute FCC iteration cycle within 20ms timing constraint");
@@ -1215,6 +1261,47 @@ void FlightControlComputer::controlLoop() {
         
         // Record start time and track jitter
         auto start_time = steady_clock::now();
+        const auto cycle_budget_duration = duration_cast<ExecutionBudget::Duration>(
+            duration<double, std::milli>(std::min(cycle_time_ms_, 20.0)));
+        ExecutionBudget cycle_budget(cycle_budget_duration, start_time);
+        bool cycle_budget_overrun_reported = false;
+        const auto runtime_checkpoint = [&]() {
+            return cycle_budget.checkpoint() &&
+                !watchdog_timeout_latched_->load(std::memory_order_acquire);
+        };
+        const auto report_cycle_budget_overrun = [&](steady_clock::time_point now) {
+            if (cycle_budget_overrun_reported) {
+                return;
+            }
+            cycle_budget_overrun_reported = true;
+            if (watchdog_timeout_latched_->load(std::memory_order_acquire) &&
+                watchdog_failure_handled_.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            execution_budget_overrun_count_.fetch_add(1, std::memory_order_relaxed);
+            const double overrun_ms = duration<double, std::milli>(
+                cycle_budget.overrun(now)).count();
+            double previous_max = maximum_execution_budget_overrun_ms_.load(
+                std::memory_order_relaxed);
+            while (overrun_ms > previous_max &&
+                   !maximum_execution_budget_overrun_ms_.compare_exchange_weak(
+                       previous_max, overrun_ms, std::memory_order_relaxed)) {
+            }
+
+            if (redundancy_manager_) {
+                const int active_channel = redundancy_manager_->getActiveChannel();
+                if (active_channel >= 0 &&
+                    redundancy_manager_->getChannelHealth(active_channel) !=
+                        ChannelHealth::FAILED) {
+                    redundancy_manager_->reportChannelFailure(
+                        active_channel,
+                        "FCC control cycle exceeded its execution budget");
+                }
+            }
+
+            AP_FCC_WARNING(FCCErrors::CYCLE_TIME_BUDGET_EXCEEDED,
+                           "FCC control cycle execution budget expired before cycle completion");
+        };
         actual_execution_time_ = start_time;
 
         if (previous_cycle_start_time != TimePoint()) {
@@ -1229,7 +1316,9 @@ void FlightControlComputer::controlLoop() {
             certification_manager_->getLoopDelayValidator()->startMeasurement(cycle_id);
         }
 
-        const StatusCode afdm_command_status = processAFDMCommandInterface();
+        const StatusCode afdm_command_status = runtime_checkpoint()
+            ? processAFDMCommandInterface()
+            : StatusCode::ERROR_TIMEOUT;
         if (afdm_command_status != StatusCode::OK &&
             afdm_command_status != StatusCode::ERROR_TIMEOUT &&
             afdm_command_status != StatusCode::ERROR_NOT_INITIALIZED &&
@@ -1278,10 +1367,12 @@ void FlightControlComputer::controlLoop() {
         // Process sensor data with performance tracking
         auto validation_start = steady_clock::now();
         StatusCode sensor_processing_status = StatusCode::OK;
-        {
+        if (runtime_checkpoint()) {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "processSensorData", "FlightControlComputer");
             sensor_processing_status = processSensorData(sensor_data);
+        } else {
+            sensor_processing_status = StatusCode::ERROR_TIMEOUT;
         }
         auto validation_end = steady_clock::now();
         timing_breakdown.dataValidationTime = 
@@ -1289,7 +1380,7 @@ void FlightControlComputer::controlLoop() {
 
         FMSGuidanceTargets fms_guidance;
 
-        if (sensor_data_available && fms_nav_interface) {
+        if (runtime_checkpoint() && sensor_data_available && fms_nav_interface) {
             const auto navigation_start = steady_clock::now();
             const StatusCode navigation_status =
                 fms_nav_interface->processNavigationData(sensor_data.state);
@@ -1359,7 +1450,7 @@ void FlightControlComputer::controlLoop() {
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "performHealthCheck", "FlightControlComputer");
-            if (sensor_data_available) {
+            if (runtime_checkpoint() && sensor_data_available) {
                 performHealthCheck();
             }
         }
@@ -1368,7 +1459,7 @@ void FlightControlComputer::controlLoop() {
         {
             auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
                 "comprehensiveFaultDetection", "FlightControlComputer");
-            if (sensor_data_available) {
+            if (runtime_checkpoint() && sensor_data_available) {
                 performComprehensiveFaultDetection(sensor_data, last_execution_duration_ms_);
             }
         }
@@ -1377,7 +1468,7 @@ void FlightControlComputer::controlLoop() {
             duration_cast<duration<double, std::milli>>(health_end - health_start).count();
 
         // Validate memory protection is active [DR-FCC-05]
-        if (memory_protection_controller_ &&
+        if (runtime_checkpoint() && memory_protection_controller_ &&
             memory_protection_controller_->isProtectionEnabled()) {
             if (!memory_protection_controller_->validateControlLoopProtection()) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
@@ -1387,7 +1478,7 @@ void FlightControlComputer::controlLoop() {
         }
 
         // SR-FCC-05: Check for safe state entry conditions and handle automatic recovery
-        if (safe_state_initialized_.load()) {
+        if (runtime_checkpoint() && safe_state_initialized_.load()) {
             // Update safe state monitor with current channel status from redundancy manager
             updateSafeStateMonitorFromChannels();
 
@@ -1404,7 +1495,8 @@ void FlightControlComputer::controlLoop() {
             }
         }
 
-        if (sensor_data_available && sensor_processing_status == StatusCode::OK &&
+        if (runtime_checkpoint() && sensor_data_available &&
+            sensor_processing_status == StatusCode::OK &&
             !sensor_input_rejected && healthy_) {
             if (certification_manager_) {
                 certification_manager_->getLoopDelayValidator()->recordTimestamp(
@@ -1464,7 +1556,7 @@ void FlightControlComputer::controlLoop() {
             bool in_safe_state = safe_state_manager_ && safe_state_manager_->isInSafeState();
             safe_state_active = in_safe_state;
 
-            if (in_safe_state) {
+            if (runtime_checkpoint() && in_safe_state) {
                 // Use safe state commands while allowing pilot manual override
                 SafeStateControlCommands safe_cmds = safe_state_manager_->getCurrentCommands();
                 if (safe_cmds.valid && control_surface_mixer_) {
@@ -1491,7 +1583,7 @@ void FlightControlComputer::controlLoop() {
                         }
                     }
                 }
-            } else if (healthy_ && sensor_data_available &&
+            } else if (runtime_checkpoint() && healthy_ && sensor_data_available &&
                        sensor_processing_status == StatusCode::OK &&
                        !sensor_input_rejected) {
                 Feet active_target_altitude;
@@ -1576,7 +1668,8 @@ void FlightControlComputer::controlLoop() {
                 commands = ControlCommands{};
             }
 
-            if (healthy_ && sensor_processing_status == StatusCode::OK &&
+            if (runtime_checkpoint() && healthy_ &&
+                sensor_processing_status == StatusCode::OK &&
                 !sensor_input_rejected) {
                 commands = applyProtectionCommands(commands, sensor_data.state);
             }
@@ -1588,11 +1681,9 @@ void FlightControlComputer::controlLoop() {
 
         // Convert control commands to control surface deflections
         ControlSurfaceDeflections surface_deflections;
-        if (control_surface_mixer_) {
-            auto mixer_start = steady_clock::now();
+        if (runtime_checkpoint() && control_surface_mixer_) {
             double dt = cycle_time_ms_ / 1000.0;  // Convert to seconds
             surface_deflections = control_surface_mixer_->mix(commands, sensor_data.state, dt);
-            auto mixer_end = steady_clock::now();
 
             AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
                         "Control surface deflections - Elevator: " +
@@ -1603,38 +1694,48 @@ void FlightControlComputer::controlLoop() {
 
         // Store the generated commands and simulate actuator command time
         auto actuator_start = steady_clock::now();
-        {
+        const auto actuator_commit_time = steady_clock::now();
+        const bool actuator_commit_permitted =
+            cycle_budget.permitsActuatorCommit(actuator_commit_time) &&
+            !watchdog_timeout_latched_->load(std::memory_order_acquire);
+        if (!actuator_commit_permitted) {
+            report_cycle_budget_overrun(actuator_commit_time);
+        } else {
+            // Send deflections to actuators
+            if (control_surface_actuator_manager_ && (healthy_ || safe_state_active)) {
+                int failover_count = last_physical_failover_count_;
+                if (redundancy_manager_) {
+                    failover_count = redundancy_manager_->getFailoverCount();
+                    failover_transient_output = failover_count !=
+                        last_physical_failover_count_;
+                }
+
+                StatusCode actuator_status = failover_transient_output
+                    ? control_surface_actuator_manager_->sendFailoverCommands(surface_deflections)
+                    : control_surface_actuator_manager_->sendCommands(surface_deflections);
+                last_physical_failover_count_ = failover_count;
+                if (actuator_status != StatusCode::OK) {
+                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                                 "Failed to send actuator commands");
+                }
+            }
+
             std::lock_guard<std::mutex> lock(data_mutex_);
             control_commands_ = commands;
-        }
-
-        // Send deflections to actuators
-        if (control_surface_actuator_manager_ && (healthy_ || safe_state_active)) {
-            int failover_count = last_physical_failover_count_;
-            if (redundancy_manager_) {
-                failover_count = redundancy_manager_->getFailoverCount();
-                failover_transient_output = failover_count !=
-                    last_physical_failover_count_;
-            }
-
-            StatusCode actuator_status = failover_transient_output
-                ? control_surface_actuator_manager_->sendFailoverCommands(surface_deflections)
-                : control_surface_actuator_manager_->sendCommands(surface_deflections);
-            last_physical_failover_count_ = failover_count;
-            if (actuator_status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                             "Failed to send actuator commands");
-            }
         }
         auto actuator_end = steady_clock::now();
 
         // Update mode transition tracking [DR-AFDM-02]
         // Check if current transition should be marked complete
-        updateModeTransitionStatus();
+        if (runtime_checkpoint()) {
+            updateModeTransitionStatus();
+        }
 
         // Update cockpit display status data for 10 Hz transmission [IR-FCC-04]
         // Called at 50 Hz control loop rate, interface handles 10 Hz transmission
-        updateCockpitDisplayStatus();
+        if (runtime_checkpoint()) {
+            updateCockpitDisplayStatus();
+        }
 
         // Complete loop delay measurement for certification
         if (certification_manager_) {
@@ -1676,6 +1777,10 @@ void FlightControlComputer::controlLoop() {
             duration<double, std::milli>(execution_time).count();
         last_execution_duration_ms_ = execution_time_ms;
         timing_breakdown.totalCycleTime = execution_time_ms;
+        if (cycle_budget.expired(end_time) ||
+            watchdog_timeout_latched_->load(std::memory_order_acquire)) {
+            report_cycle_budget_overrun(end_time);
+        }
 
         if (execution_time_ms > cycle_time_ms_) {
             AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
@@ -4767,6 +4872,10 @@ StatusCode FlightControlComputer::enableWCETAnalysis(
     AP_REQUIREMENT_TRACE("DR-FCC-04", "Enable deterministic real time scheduling with WCET analysis");
     AP_REQUIREMENT_TRACE("CR-PT-05", "Enable worst case execution time analysis for time critical functions");
 
+    if (running_) {
+        return StatusCode::ERROR_GENERAL;
+    }
+
     std::lock_guard<std::mutex> lock(data_mutex_);
 
     // Store analysis options
@@ -4778,6 +4887,13 @@ StatusCode FlightControlComputer::enableWCETAnalysis(
     // Configure the WCET analysis tools
     auto& wcet_tools = WCETAnalysisTools::getInstance();
     wcet_tools.configureAnalysis(wcet_options_);
+    std::vector<std::string> monitored_functions;
+    monitored_functions.reserve(wcet_requirements_.size());
+    for (const auto& [id, requirement] : wcet_requirements_) {
+        (void)id;
+        monitored_functions.push_back(requirement.function_name);
+    }
+    wcet_tools.prepareRuntimeMonitoring(monitored_functions, 2048);
 
     // Register requirements with WCET tools
     for (const auto& [id, req] : wcet_requirements_) {
@@ -4808,6 +4924,10 @@ StatusCode FlightControlComputer::enableWCETAnalysis(
 // Disable WCET analysis
 StatusCode FlightControlComputer::disableWCETAnalysis() {
     AP_REQUIREMENT_TRACE("DR-FCC-04", "Disable WCET analysis");
+
+    if (running_) {
+        return StatusCode::ERROR_GENERAL;
+    }
 
     std::lock_guard<std::mutex> lock(data_mutex_);
 

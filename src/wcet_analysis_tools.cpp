@@ -21,6 +21,55 @@
 
 namespace ap {
 
+WCETSampleBuffer::WCETSampleBuffer(size_t capacity)
+    : capacity_(std::max<size_t>(1, capacity)),
+      next_index_(0) {
+    samples_.reserve(capacity_);
+}
+
+void WCETSampleBuffer::setCapacity(size_t capacity) {
+    capacity_ = std::max<size_t>(1, capacity);
+    if (samples_.size() > capacity_) {
+        samples_.erase(samples_.begin(), samples_.begin() +
+            static_cast<std::ptrdiff_t>(samples_.size() - capacity_));
+    }
+    samples_.reserve(capacity_);
+    next_index_ = samples_.size() == capacity_ ? 0 : samples_.size();
+}
+
+void WCETSampleBuffer::push_back(double sample) {
+    if (samples_.size() < capacity_) {
+        samples_.push_back(sample);
+        if (samples_.size() == capacity_) {
+            next_index_ = 0;
+        }
+        return;
+    }
+
+    samples_[next_index_] = sample;
+    next_index_ = (next_index_ + 1) % capacity_;
+}
+
+std::vector<double> WCETSampleBuffer::snapshot() const {
+    return samples_;
+}
+
+size_t WCETSampleBuffer::size() const noexcept {
+    return samples_.size();
+}
+
+bool WCETSampleBuffer::empty() const noexcept {
+    return samples_.empty();
+}
+
+std::vector<double>::const_iterator WCETSampleBuffer::begin() const noexcept {
+    return samples_.begin();
+}
+
+std::vector<double>::const_iterator WCETSampleBuffer::end() const noexcept {
+    return samples_.end();
+}
+
 // Static analyzer implementations (forward declarations)
 class WCETAnalysisTools::StaticWCETAnalyzer : public WCETAnalysisTools::WCETAnalyzerInterface {
 public:
@@ -277,7 +326,11 @@ void WCETAnalysisTools::addAnnotation(const WCETAnnotation& annotation) {
 void WCETAnalysisTools::recordExecutionTime(const std::string& function_name,
                                          double execution_time_ns,
                                          const std::string& execution_path) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::unique_lock<std::mutex> lock(data_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        dropped_runtime_samples_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     execution_times_[function_name].push_back(execution_time_ns);
     
     if (!execution_path.empty()) {
@@ -286,6 +339,27 @@ void WCETAnalysisTools::recordExecutionTime(const std::string& function_name,
     
     // Invalidate cached result if it exists
     results_cache_.erase(function_name);
+}
+
+void WCETAnalysisTools::prepareRuntimeMonitoring(
+    const std::vector<std::string>& function_names,
+    size_t sample_capacity) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    for (const auto& function_name : function_names) {
+        if (function_name.empty()) {
+            continue;
+        }
+        auto it = execution_times_.find(function_name);
+        if (it == execution_times_.end()) {
+            execution_times_.try_emplace(function_name, sample_capacity);
+        } else {
+            it->second.setCapacity(sample_capacity);
+        }
+    }
+}
+
+uint64_t WCETAnalysisTools::getDroppedRuntimeSampleCount() const noexcept {
+    return dropped_runtime_samples_.load(std::memory_order_relaxed);
 }
 
 // Build code model for a function using measurement data and annotations
@@ -1354,7 +1428,7 @@ WCETAnalysisTools::MeasurementBasedWCETAnalyzer::analyze(const std::string& func
     }
     
     // Calculate statistics
-    std::vector<double> sorted_times = execution_times;
+    std::vector<double> sorted_times = execution_times.snapshot();
     std::sort(sorted_times.begin(), sorted_times.end());
     
     double min_time = sorted_times.front();
@@ -2432,7 +2506,7 @@ WCETAnalysisTools::ProbabilisticWCETAnalyzer::analyze(
     }
     
     // Calculate statistics
-    std::vector<double> sorted_times = execution_times;
+    std::vector<double> sorted_times = execution_times.snapshot();
     std::sort(sorted_times.begin(), sorted_times.end());
     
     double min_time = sorted_times.front();

@@ -15,6 +15,7 @@
 #include "sensor_reasonableness_bounds.h"
 #include "watchdog_monitor.h"
 #include "wcet_analysis_tools.h"
+#include "execution_budget.h"
 #include "processor_utilization_meter.h"
 #include "hal/board_support_package.h"
 #include "hal/platform/platform_hal.h"
@@ -475,6 +476,8 @@ public:
      * @return Measured execution duration in milliseconds
      */
     Milliseconds getLastExecutionDuration() const;
+    uint64_t getExecutionBudgetOverrunCount() const noexcept;
+    Milliseconds getMaximumExecutionBudgetOverrun() const noexcept;
     
     /**
      * @brief Set aircraft configuration
@@ -1521,6 +1524,8 @@ private:
     ProcessorUtilizationMeter processor_utilization_meter_;
     std::atomic<Milliseconds> last_cycle_time_;
     std::atomic<Milliseconds> last_execution_duration_ms_{0.0};
+    std::atomic<uint64_t> execution_budget_overrun_count_{0};
+    std::atomic<Milliseconds> maximum_execution_budget_overrun_ms_{0.0};
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;
@@ -1597,6 +1602,8 @@ private:
      * @requirement CR-PT-05 WCET requirement initialization
      */
     void initializeWCETRequirements();
+    void attachWatchdogTimeoutCallback(
+        const std::shared_ptr<WatchdogMonitor>& watchdog);
 
     void registerWCETRequirementLocked(
         const std::string& function_name,
@@ -1725,6 +1732,10 @@ private:
 
     // Watchdog monitor for control loop lockup detection [SR-FCC-08]
     std::shared_ptr<WatchdogMonitor> watchdog_monitor_;
+    std::shared_ptr<std::atomic<bool>> watchdog_timeout_latched_{
+        std::make_shared<std::atomic<bool>>(false)};
+    std::atomic<bool> watchdog_failure_handled_{false};
+    std::weak_ptr<SoftwareWatchdogMonitor> watchdog_callback_owner_;
 
     // FMS navigation interface for direct FMS-FCC communication [IR-FCC-06]
     std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface_;

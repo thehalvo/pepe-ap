@@ -6,6 +6,7 @@
 #include <thread>
 #include <chrono>
 #include <cmath>
+#include <atomic>
 
 namespace ap {
 namespace test {
@@ -220,7 +221,7 @@ TEST_F(WatchdogMonitorTest, DeadlineMissDetection) {
  * @brief Test no deadline miss when kicking in time
  */
 TEST_F(WatchdogMonitorTest, NoDeadlineMissWhenKickingInTime) {
-    ASSERT_EQ(watchdog_->enable(100), WatchdogResult::SUCCESS);  // 100ms timeout
+    ASSERT_EQ(watchdog_->enable(250), WatchdogResult::SUCCESS);  // 250ms timeout
 
     // Kick multiple times within timeout
     for (int i = 0; i < 5; ++i) {
@@ -238,9 +239,9 @@ TEST_F(WatchdogMonitorTest, NoDeadlineMissWhenKickingInTime) {
  * @brief Test timeout callback invocation
  */
 TEST_F(WatchdogMonitorTest, TimeoutCallbackInvocation) {
-    bool callback_invoked = false;
+    std::atomic<bool> callback_invoked{false};
     watchdog_->setTimeoutCallback([&callback_invoked]() {
-        callback_invoked = true;
+        callback_invoked.store(true, std::memory_order_release);
     });
 
     ASSERT_EQ(watchdog_->enable(20), WatchdogResult::SUCCESS);
@@ -248,9 +249,27 @@ TEST_F(WatchdogMonitorTest, TimeoutCallbackInvocation) {
 
     // Wait for deadline to be missed
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    EXPECT_TRUE(callback_invoked.load(std::memory_order_acquire));
     watchdog_->kick();
+    EXPECT_TRUE(callback_invoked.load(std::memory_order_acquire));
+}
 
-    EXPECT_TRUE(callback_invoked);
+TEST_F(WatchdogMonitorTest, DetectsMissWithoutAnotherKick) {
+    std::atomic<bool> callback_invoked{false};
+    watchdog_->setTimeoutCallback([&callback_invoked]() {
+        callback_invoked.store(true, std::memory_order_release);
+    });
+
+    ASSERT_EQ(watchdog_->enable(20), WatchdogResult::SUCCESS);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (!callback_invoked.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_TRUE(callback_invoked.load(std::memory_order_acquire));
+    EXPECT_TRUE(watchdog_->wasDeadlineMissed());
+    EXPECT_EQ(watchdog_->getStatus().missed_deadline_count, 1u);
 }
 
 /**

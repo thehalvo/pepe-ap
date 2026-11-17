@@ -326,6 +326,15 @@ add_test(NAME fcc_enhanced_test COMMAND fcc_enhanced_test)
 add_test(NAME fcc_performance_validation_test COMMAND fcc_performance_validation_test)
 add_test(NAME fcc_safety_redundancy_test COMMAND fcc_safety_redundancy_test)
 add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
+
+add_executable(execution_budget_test
+    execution_budget_test.cpp
+)
+target_link_libraries(execution_budget_test PRIVATE
+    gtest
+    gtest_main
+)
+add_test(NAME execution_budget_test COMMAND execution_budget_test)
 add_test(NAME fcc_safe_state_test COMMAND fcc_safe_state_test)
 add_test(NAME arinc653_fcc_safe_state_test COMMAND arinc653_fcc_safe_state_test)
 add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resolution_test)

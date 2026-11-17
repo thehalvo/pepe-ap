@@ -60,6 +60,29 @@ TEST_F(FCCWCETAnalysisTest, EnableWCETAnalysis) {
     EXPECT_TRUE(fcc_->isWCETAnalysisEnabled());
 }
 
+TEST_F(FCCWCETAnalysisTest, RuntimeSamplesUseBoundedHistory) {
+    const std::string function_name = "runtime_sample_ring_test";
+    auto& tools = WCETAnalysisTools::getInstance();
+    tools.prepareRuntimeMonitoring({function_name}, 8);
+
+    for (size_t sample = 0; sample < 20; ++sample) {
+        tools.recordExecutionTime(function_name, static_cast<double>(sample + 1));
+    }
+
+    const auto result = tools.analyzeFunction(
+        function_name, WCETAnalysisTools::AnalysisMethod::MEASUREMENT_BASED);
+    EXPECT_EQ(result.sample_count, 8u);
+    EXPECT_DOUBLE_EQ(result.wcet_measured_ns, 20.0);
+}
+
+TEST_F(FCCWCETAnalysisTest, CannotDisableRuntimeAnalysisWhileRunning) {
+    ASSERT_EQ(fcc_->enableWCETAnalysis(), StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    EXPECT_EQ(fcc_->disableWCETAnalysis(), StatusCode::ERROR_GENERAL);
+    EXPECT_TRUE(fcc_->isWCETAnalysisEnabled());
+    EXPECT_EQ(fcc_->stop(), StatusCode::OK);
+}
+
 /**
  * @test DR-FCC-04: Disable WCET analysis
  * Verify that WCET analysis can be disabled

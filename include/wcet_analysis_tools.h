@@ -16,6 +16,24 @@
 
 namespace ap {
 
+class WCETSampleBuffer {
+public:
+    explicit WCETSampleBuffer(size_t capacity = 2048);
+
+    void setCapacity(size_t capacity);
+    void push_back(double sample);
+    std::vector<double> snapshot() const;
+    size_t size() const noexcept;
+    bool empty() const noexcept;
+    std::vector<double>::const_iterator begin() const noexcept;
+    std::vector<double>::const_iterator end() const noexcept;
+
+private:
+    std::vector<double> samples_;
+    size_t capacity_;
+    size_t next_index_;
+};
+
 /**
  * @brief Advanced Worst-Case Execution Time (WCET) analysis tools for DO-178C certification
  *
@@ -303,6 +321,10 @@ public:
     void recordExecutionTime(const std::string& function_name,
                            double execution_time_ns,
                            const std::string& execution_path = "");
+
+    void prepareRuntimeMonitoring(const std::vector<std::string>& function_names,
+                                  size_t sample_capacity = 2048);
+    uint64_t getDroppedRuntimeSampleCount() const noexcept;
     
     /**
      * @brief Build code model for a function
@@ -429,12 +451,13 @@ private:
     AnalysisOptions options_;
     std::map<std::string, WCETRequirement> requirements_;
     std::map<std::string, std::vector<WCETAnnotation>> annotations_;
-    std::map<std::string, std::vector<double>> execution_times_;
-    std::map<std::string, std::map<std::string, std::vector<double>>> path_execution_times_;
+    std::map<std::string, WCETSampleBuffer> execution_times_;
+    std::map<std::string, std::map<std::string, WCETSampleBuffer>> path_execution_times_;
     std::map<std::string, WCETResult> results_cache_;
     std::map<std::string, CodeStructureModel> code_models_;
     
     std::atomic<bool> monitoring_active_;
+    std::atomic<uint64_t> dropped_runtime_samples_{0};
     std::map<std::string, size_t> wcet_violations_;
     
     // Integration with existing tools
