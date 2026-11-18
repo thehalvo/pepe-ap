@@ -29,7 +29,8 @@ enum class SafeStateEntryCondition {
     WATCHDOG_TIMEOUT,               // Watchdog detected lockup on all channels
     ACTUATOR_COMPLETE_FAILURE,      // All actuator paths unavailable
     POWER_CRITICAL_FAILURE,         // Critical power loss to FCC
-    MANUAL_ACTIVATION               // Pilot/system commanded safe state
+    MANUAL_ACTIVATION,              // Pilot/system commanded safe state
+    TIMING_VIOLATION                // FCC control cycle exceeded its deadline
 };
 
 /**
@@ -242,6 +243,8 @@ public:
      */
     void notifyWatchdogTimeout(int channel_id);
 
+    void notifyTimingViolation();
+
     /**
      * @brief Get current channel statuses
      * @return Vector of channel failure statuses
@@ -283,6 +286,7 @@ private:
 
     // Sensor failure tracking
     bool all_sensors_failed_ = false;
+    bool timing_violation_ = false;
 
     // Watchdog tracking
     std::vector<bool> watchdog_timeouts_;

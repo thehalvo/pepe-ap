@@ -189,6 +189,15 @@ TEST_F(FCCSafeStateMonitorTest, CheckEntryConditions_WatchdogTimeout) {
     EXPECT_EQ(condition, SafeStateEntryCondition::WATCHDOG_TIMEOUT);
 }
 
+TEST_F(FCCSafeStateMonitorTest, CheckEntryConditions_TimingViolation) {
+    monitor_->notifyTimingViolation();
+
+    EXPECT_EQ(monitor_->checkEntryConditions(), SafeStateEntryCondition::TIMING_VIOLATION);
+
+    monitor_->reset();
+    EXPECT_EQ(monitor_->checkEntryConditions(), SafeStateEntryCondition::NONE);
+}
+
 TEST_F(FCCSafeStateMonitorTest, CheckEntryConditions_PersistentDisagreement) {
     // Record many disagreements to trigger persistent condition
     for (int i = 0; i < 15; ++i) {

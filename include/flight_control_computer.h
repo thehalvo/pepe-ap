@@ -21,6 +21,7 @@
 #include "hal/platform/platform_hal.h"
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -1526,6 +1527,8 @@ private:
     std::atomic<Milliseconds> last_execution_duration_ms_{0.0};
     std::atomic<uint64_t> execution_budget_overrun_count_{0};
     std::atomic<Milliseconds> maximum_execution_budget_overrun_ms_{0.0};
+    std::atomic<bool> timing_violation_latched_{false};
+    std::atomic<int64_t> timing_violation_time_ms_{0};
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;

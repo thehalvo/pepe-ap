@@ -418,7 +418,7 @@ TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithoutWatchdog) {
     fcc_no_wd->stop();
 }
 
-TEST_F(FCCWatchdogIntegrationTest, TimingOverrunKeepsControlOutputActive) {
+TEST_F(FCCWatchdogIntegrationTest, TimingOverrunEntersSafeStateAndInhibitsAutopilotCommands) {
     auto delayed_watchdog = std::make_shared<DelayedWatchdogMonitor>(
         std::chrono::milliseconds(25));
     fcc_->setWatchdogMonitor(delayed_watchdog);
@@ -428,22 +428,34 @@ TEST_F(FCCWatchdogIntegrationTest, TimingOverrunKeepsControlOutputActive) {
     ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
 
-    const auto deadline = std::chrono::steady_clock::now() +
+    const auto safe_state_deadline = std::chrono::steady_clock::now() +
         std::chrono::seconds(2);
-    while (fcc_->getLastExecutionDuration() <= 20.0 &&
-           std::chrono::steady_clock::now() < deadline) {
+    while (!fcc_->isInSafeState() &&
+           std::chrono::steady_clock::now() < safe_state_deadline) {
         EXPECT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
-    ASSERT_GT(fcc_->getLastExecutionDuration(), 20.0);
-    EXPECT_TRUE(fcc_->isHealthy());
-    EXPECT_FALSE(fcc_->isInSafeState());
+    ASSERT_TRUE(fcc_->isInSafeState());
+    EXPECT_EQ(fcc_->getSafeStateEntryCondition(), SafeStateEntryCondition::TIMING_VIOLATION);
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(fcc_->attemptSafeStateRecovery());
 
-    const ControlCommands commands = fcc_->getControlCommands();
-    EXPECT_GT(std::abs(commands.elevator) +
-              std::abs(commands.aileron) +
-              std::abs(commands.rudder), 1.0e-6);
+    const auto safe_command_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(500);
+    ControlCommands commands;
+    do {
+        commands = fcc_->getControlCommands();
+        if (std::abs(commands.elevator) + std::abs(commands.aileron) +
+                std::abs(commands.rudder) <= 1.0e-6) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (std::chrono::steady_clock::now() < safe_command_deadline);
+
+    EXPECT_NEAR(commands.elevator, 0.0, 1.0e-6);
+    EXPECT_NEAR(commands.aileron, 0.0, 1.0e-6);
+    EXPECT_NEAR(commands.rudder, 0.0, 1.0e-6);
 }
 
 /**

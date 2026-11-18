@@ -1274,8 +1274,26 @@ void FlightControlComputer::controlLoop() {
                 return;
             }
             cycle_budget_overrun_reported = true;
-            if (watchdog_timeout_latched_->load(std::memory_order_acquire) &&
-                watchdog_failure_handled_.exchange(true, std::memory_order_acq_rel)) {
+            const bool deadline_missed = cycle_budget.expired(now);
+            const bool watchdog_missed =
+                watchdog_timeout_latched_->load(std::memory_order_acquire);
+            if (deadline_missed) {
+                const auto violation_time_ms = std::chrono::duration_cast<
+                    std::chrono::milliseconds>(now.time_since_epoch()).count();
+                timing_violation_time_ms_.store(
+                    violation_time_ms, std::memory_order_relaxed);
+                timing_violation_latched_.store(true, std::memory_order_release);
+                if (safe_state_monitor_) {
+                    safe_state_monitor_->notifyTimingViolation();
+                }
+            }
+            if (watchdog_missed && safe_state_monitor_) {
+                safe_state_monitor_->notifyWatchdogTimeout(-1);
+            }
+            const bool watchdog_already_handled = watchdog_missed &&
+                watchdog_failure_handled_.exchange(true, std::memory_order_acq_rel);
+            if (watchdog_already_handled && !deadline_missed) {
+                checkAndEnterSafeState();
                 return;
             }
             execution_budget_overrun_count_.fetch_add(1, std::memory_order_relaxed);
@@ -1301,6 +1319,7 @@ void FlightControlComputer::controlLoop() {
 
             AP_FCC_WARNING(FCCErrors::CYCLE_TIME_BUDGET_EXCEEDED,
                            "FCC control cycle execution budget expired before cycle completion");
+            checkAndEnterSafeState();
         };
         actual_execution_time_ = start_time;
 
@@ -1697,7 +1716,9 @@ void FlightControlComputer::controlLoop() {
         const auto actuator_commit_time = steady_clock::now();
         const bool actuator_commit_permitted =
             cycle_budget.permitsActuatorCommit(actuator_commit_time) &&
-            !watchdog_timeout_latched_->load(std::memory_order_acquire);
+            !watchdog_timeout_latched_->load(std::memory_order_acquire) &&
+            (!timing_violation_latched_.load(std::memory_order_acquire) ||
+             safe_state_active);
         if (!actuator_commit_permitted) {
             report_cycle_budget_overrun(actuator_commit_time);
         } else {
@@ -6016,6 +6037,11 @@ bool FlightControlComputer::attemptSafeStateRecovery() {
     bool recovered = safe_state_manager_->attemptRecovery();
     if (recovered) {
         safe_state_recovery_count_++;
+        timing_violation_time_ms_.store(0, std::memory_order_relaxed);
+        timing_violation_latched_.store(false, std::memory_order_release);
+        if (safe_state_monitor_) {
+            safe_state_monitor_->reset();
+        }
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                    "SR-FCC-05: Successfully recovered from safe state");
     }
@@ -6114,6 +6140,8 @@ std::string FlightControlComputer::generateSafeStateCertificationReport() const 
                 report << "SENSOR_COMPLETE_FAILURE"; break;
             case SafeStateEntryCondition::WATCHDOG_TIMEOUT:
                 report << "WATCHDOG_TIMEOUT"; break;
+            case SafeStateEntryCondition::TIMING_VIOLATION:
+                report << "TIMING_VIOLATION"; break;
             case SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE:
                 report << "ACTUATOR_COMPLETE_FAILURE"; break;
             case SafeStateEntryCondition::POWER_CRITICAL_FAILURE:
@@ -6519,6 +6547,8 @@ void FlightControlComputer::attemptAutomaticSafeStateRecovery() {
             if (safe_state_monitor_) {
                 safe_state_monitor_->reset();
             }
+            timing_violation_time_ms_.store(0, std::memory_order_relaxed);
+            timing_violation_latched_.store(false, std::memory_order_release);
 
             AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                        "SR-FCC-05: Automatic recovery from safe state successful");
@@ -6581,6 +6611,18 @@ bool FlightControlComputer::safeStateRecoveryCheck() {
     // Check if channels have recovered sufficiently for safe recovery
     if (!redundancy_manager_) {
         return false;
+    }
+
+    if (timing_violation_latched_.load(std::memory_order_acquire)) {
+        const int64_t violation_time_ms =
+            timing_violation_time_ms_.load(std::memory_order_relaxed);
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (violation_time_ms <= 0 || now_ms < violation_time_ms ||
+            static_cast<double>(now_ms - violation_time_ms) <
+                safe_state_behavior_.min_stable_time_for_recovery) {
+            return false;
+        }
     }
 
     // System must be in at least degraded health (not failed)

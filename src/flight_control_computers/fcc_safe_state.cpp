@@ -43,6 +43,7 @@ StatusCode FCCSafeStateMonitor::initialize(int num_channels) {
 
     disagreement_history_.clear();
     all_sensors_failed_ = false;
+    timing_violation_ = false;
     external_partition_health_.clear();
     external_module_failed_ = false;
     external_module_power_failure_ = false;
@@ -191,6 +192,10 @@ SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditions() {
         return SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE;
     }
 
+    if (timing_violation_) {
+        return SafeStateEntryCondition::TIMING_VIOLATION;
+    }
+
     // All channels degraded (but not failed)
     if (failed_count == 0 && degraded_count == num_channels_) {
         return SafeStateEntryCondition::ALL_CHANNELS_DEGRADED;
@@ -316,6 +321,11 @@ void FCCSafeStateMonitor::notifyWatchdogTimeout(int channel_id) {
     }
 }
 
+void FCCSafeStateMonitor::notifyTimingViolation() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    timing_violation_ = true;
+}
+
 std::vector<ChannelFailureStatus> FCCSafeStateMonitor::getChannelStatuses() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return getChannelStatusesUnlocked();
@@ -334,6 +344,7 @@ void FCCSafeStateMonitor::reset() {
     std::fill(watchdog_timeouts_.begin(), watchdog_timeouts_.end(), false);
     disagreement_history_.clear();
     all_sensors_failed_ = false;
+    timing_violation_ = false;
 }
 
 // =============================================================================
@@ -581,6 +592,7 @@ SafeStateCertificationReport FCCSafeStateManager::generateCertificationReport() 
         "CROSS_CHANNEL_PERSISTENT_DISAGREEMENT: Persistent cross-channel data mismatch",
         "SENSOR_COMPLETE_FAILURE: All redundant sensors for critical data have failed",
         "WATCHDOG_TIMEOUT: Watchdog timeout detected on all channels",
+        "TIMING_VIOLATION: FCC control cycle exceeded its deadline",
         "ACTUATOR_COMPLETE_FAILURE: All actuator paths unavailable",
         "POWER_CRITICAL_FAILURE: Critical power loss to FCC",
         "MANUAL_ACTIVATION: Pilot or system commanded safe state entry"
@@ -777,6 +789,9 @@ void FCCSafeStateManager::executeCrewAlert() {
             case SafeStateEntryCondition::WATCHDOG_TIMEOUT:
                 message = "FCC FAIL - WATCHDOG TIMEOUT";
                 break;
+            case SafeStateEntryCondition::TIMING_VIOLATION:
+                message = "FCC FAIL TIMING VIOLATION";
+                break;
             case SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE:
                 message = "FCC FAIL - ACTUATOR FAILURE";
                 break;
@@ -851,6 +866,8 @@ std::string FCCSafeStateManager::conditionToString(SafeStateEntryCondition condi
             return "SENSOR_COMPLETE_FAILURE";
         case SafeStateEntryCondition::WATCHDOG_TIMEOUT:
             return "WATCHDOG_TIMEOUT";
+        case SafeStateEntryCondition::TIMING_VIOLATION:
+            return "TIMING_VIOLATION";
         case SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE:
             return "ACTUATOR_COMPLETE_FAILURE";
         case SafeStateEntryCondition::POWER_CRITICAL_FAILURE:
