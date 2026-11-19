@@ -312,7 +312,7 @@ TEST_F(FCCWatchdogIntegrationTest, FCCStartsWithWatchdogEnabled) {
     EXPECT_EQ(watchdog_->getTimeoutMs(), FCC_WATCHDOG_TIMEOUT_MS);
 }
 
-TEST(ActiveFCCStartupTest, ConfiguresWatchdogByDefault) {
+TEST(ActiveFCCStartupTest, StartsWithoutInjectedWatchdog) {
     FlightControlComputer fcc(100.0);
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
 
@@ -323,9 +323,10 @@ TEST(ActiveFCCStartupTest, ConfiguresWatchdogByDefault) {
     ASSERT_EQ(fcc.start(), StatusCode::OK);
 
     const WatchdogStatus during_start = fcc.getWatchdogStatus();
-    EXPECT_TRUE(during_start.enabled);
-    EXPECT_EQ(during_start.timeout_ms, FCC_WATCHDOG_TIMEOUT_MS);
-    fcc.stop();
+    EXPECT_FALSE(during_start.enabled);
+    EXPECT_EQ(during_start.timeout_ms, 0u);
+    EXPECT_EQ(during_start.kick_count, 0u);
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
 }
 
 TEST(ActiveFCCStartupTest, DoesNotRequireMemoryProtection) {
@@ -414,8 +415,21 @@ TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithoutWatchdog) {
 
     // Verify FCC is healthy
     EXPECT_TRUE(fcc_no_wd->isHealthy());
+    EXPECT_FALSE(fcc_no_wd->getWatchdogStatus().enabled);
 
     fcc_no_wd->stop();
+}
+
+TEST_F(FCCWatchdogIntegrationTest, WatchdogCanBeRemovedBeforeStartup) {
+    fcc_->setWatchdogMonitor(nullptr);
+
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    EXPECT_FALSE(watchdog_->isEnabled());
+    EXPECT_FALSE(fcc_->getWatchdogStatus().enabled);
+    EXPECT_TRUE(fcc_->isHealthy());
+    EXPECT_EQ(fcc_->stop(), StatusCode::OK);
 }
 
 TEST_F(FCCWatchdogIntegrationTest, TimingOverrunEntersSafeStateAndInhibitsAutopilotCommands) {

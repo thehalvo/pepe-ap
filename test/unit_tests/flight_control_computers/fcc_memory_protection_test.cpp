@@ -18,6 +18,7 @@
 #include "fcc_memory_protection_controller.h"
 #include "flight_control_computer.h"
 #include "hal/memory_protection.h"
+#include "hal/platform/platform_hal.h"
 #include <memory>
 #include <chrono>
 #include <thread>
@@ -147,7 +148,7 @@ TEST_F(FCCMemoryProtectionTest, InitializeHandlesMPUFailure) {
 
     StatusCode result = controller_->initialize(mock_mpu_);
 
-    EXPECT_EQ(result, StatusCode::HARDWARE_ERROR);
+    EXPECT_EQ(result, StatusCode::ERROR_HARDWARE_FAILURE);
 }
 
 // =============================================================================
@@ -590,6 +591,34 @@ TEST_F(FCCMemoryProtectionTest, FCCMemoryProtectionStatusReporting) {
 
     // Still not enabled (not initialized)
     EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+}
+
+TEST_F(FCCMemoryProtectionTest, InitializesWhenPlatformIsInjectedFirst) {
+    auto platform_hal = std::make_shared<platform::SimulationHAL>();
+    auto controller = std::make_shared<FCCMemoryProtectionController>();
+    FlightControlComputer fcc;
+
+    fcc.setPlatformHAL(platform_hal);
+    fcc.setMemoryProtectionController(controller);
+
+    EXPECT_TRUE(controller->isInitialized());
+    const auto status = fcc.getMemoryProtectionStatus();
+    EXPECT_TRUE(status.all_regions_configured);
+    EXPECT_EQ(status.active_region_count, 9u);
+}
+
+TEST_F(FCCMemoryProtectionTest, InitializesWhenControllerIsInjectedFirst) {
+    auto platform_hal = std::make_shared<platform::SimulationHAL>();
+    auto controller = std::make_shared<FCCMemoryProtectionController>();
+    FlightControlComputer fcc;
+
+    fcc.setMemoryProtectionController(controller);
+    fcc.setPlatformHAL(platform_hal);
+
+    EXPECT_TRUE(controller->isInitialized());
+    const auto status = fcc.getMemoryProtectionStatus();
+    EXPECT_TRUE(status.all_regions_configured);
+    EXPECT_EQ(status.active_region_count, 9u);
 }
 
 // =============================================================================

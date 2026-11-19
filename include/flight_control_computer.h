@@ -609,7 +609,8 @@ public:
      * @brief Set watchdog monitor for control loop monitoring
      *
      * The watchdog monitor is used to detect software lockup conditions
-     * in the FCC control loop per requirement [SR-FCC-08].
+     * in the FCC control loop per requirement [SR-FCC-08]. It is optional
+     * and must be configured before the FCC starts.
      *
      * @param watchdog Watchdog monitor instance
      */
@@ -1627,6 +1628,8 @@ private:
      * handles the 10 Hz transmission rate independently.
      */
     void updateCockpitDisplayStatus();
+
+    void initializeMemoryProtectionIfAvailable();
 
     /**
      * @brief Start tracking a mode transition [DR-AFDM-02]

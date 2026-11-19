@@ -288,9 +288,6 @@ FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config
     control_law_ = std::make_unique<ControlLawManager>(aircraft_config_);
     redundancy_manager_ = std::make_unique<RedundancyManager>(aircraft_config_);
     fault_detector_ = std::make_unique<FaultDetector>();
-    watchdog_monitor_ = std::shared_ptr<WatchdogMonitor>(
-        WatchdogMonitorFactory::createSoftwareWatchdog());
-    attachWatchdogTimeoutCallback(watchdog_monitor_);
 
     // Create control surface deflection components
     control_surface_mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(aircraft_config_);
@@ -318,6 +315,9 @@ FlightControlComputer::~FlightControlComputer() {
     disconnectARINC653HealthMonitor();
 
     stop();
+    if (memory_protection_controller_) {
+        memory_protection_controller_->setFailsafeCallback({});
+    }
     BITScheduler::getInstance().unregisterFlightControlComputer(this);
 }
 
@@ -610,9 +610,6 @@ StatusCode FlightControlComputer::startWithRTOS() {
 }
 
 StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
-    AP_REQUIREMENT_TRACE("SR-FCC-08", "Enable watchdog monitoring to detect software lockup within 50ms");
-    AP_REQUIREMENT_TRACE("DR-FCC-05", "Enable runtime memory protection enforcement");
-
     if (running_) {
         const StatusCode scheduler_status =
             BITScheduler::getInstance().startForFlightControlComputer(this);
@@ -660,26 +657,28 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
                      "Memory protection is not initialized; FCC startup continues");
     }
 
-    if (!watchdog_monitor_) {
-        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
-                        "FCC cannot start without an active watchdog monitor");
-        return StatusCode::ERROR_NOT_INITIALIZED;
-    }
-
     watchdog_timeout_latched_->store(false, std::memory_order_release);
     watchdog_failure_handled_.store(false, std::memory_order_release);
-    const WatchdogResult wd_result = watchdog_monitor_->enable(FCC_WATCHDOG_TIMEOUT_MS);
-    if (wd_result != WatchdogResult::SUCCESS) {
-        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
-                        "FCC cannot start because its watchdog could not be enabled");
-        if (wcet_analysis_enabled_.load(std::memory_order_acquire)) {
-            disableWCETAnalysis();
+    if (watchdog_monitor_) {
+        AP_REQUIREMENT_TRACE("SR-FCC-08",
+                             "Enable injected watchdog monitoring to detect software lockup within 50ms");
+        const WatchdogResult wd_result =
+            watchdog_monitor_->enable(FCC_WATCHDOG_TIMEOUT_MS);
+        if (wd_result != WatchdogResult::SUCCESS) {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "FCC cannot start because its injected watchdog could not be enabled");
+            if (wcet_analysis_enabled_.load(std::memory_order_acquire)) {
+                disableWCETAnalysis();
+            }
+            return StatusCode::ERROR_GENERAL;
         }
-        return StatusCode::ERROR_GENERAL;
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Injected watchdog monitor enabled with " +
+                    std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
+    } else {
+        AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
+                     "No watchdog monitor is configured; FCC startup continues");
     }
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "Watchdog monitor enabled with " +
-                std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
 
     running_ = true;
     cpu_utilization_measurement_valid_ = false;
@@ -780,9 +779,21 @@ StatusCode FlightControlComputer::stop() {
 // Set watchdog monitor for control loop monitoring [SR-FCC-08]
 void FlightControlComputer::setWatchdogMonitor(std::shared_ptr<WatchdogMonitor> watchdog) {
     AP_REQUIREMENT_TRACE("SR-FCC-08", "Watchdog monitoring to detect software lockup within 50ms");
+    if (running_.load(std::memory_order_acquire)) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC watchdog monitor cannot change while the FCC is running");
+        return;
+    }
+
     watchdog_monitor_ = std::move(watchdog);
     attachWatchdogTimeoutCallback(watchdog_monitor_);
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Watchdog monitor configured for FCC control loop");
+    if (watchdog_monitor_) {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Watchdog monitor configured for FCC control loop");
+    } else {
+        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                    "Watchdog monitor removed from FCC control loop");
+    }
 }
 
 void FlightControlComputer::attachWatchdogTimeoutCallback(
@@ -4587,6 +4598,17 @@ void FlightControlComputer::setMemoryProtectionController(
 
     AP_REQUIREMENT_TRACE("DR-FCC-05", "Configure runtime memory protection enforcement");
 
+    if (running_.load(std::memory_order_acquire)) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC memory protection controller cannot change while the FCC is running");
+        return;
+    }
+
+    if (memory_protection_controller_ &&
+        memory_protection_controller_ != memory_protection) {
+        memory_protection_controller_->setFailsafeCallback({});
+    }
+
     memory_protection_controller_ = std::move(memory_protection);
 
     if (memory_protection_controller_) {
@@ -4607,6 +4629,8 @@ void FlightControlComputer::setMemoryProtectionController(
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                     "DR-FCC-05: Memory protection controller configured for FCC");
     }
+
+    initializeMemoryProtectionIfAvailable();
 }
 
 // Set platform HAL for hardware access [DR-FCC-05]
@@ -4615,37 +4639,55 @@ void FlightControlComputer::setPlatformHAL(
 
     AP_REQUIREMENT_TRACE("DR-FCC-05", "Configure platform HAL for MPU access");
 
+    if (running_.load(std::memory_order_acquire)) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC platform HAL cannot change while the FCC is running");
+        return;
+    }
+
     platform_hal_ = std::move(platform_hal);
 
-    // If we have both HAL and memory protection controller, initialize MPU
-    if (platform_hal_ && memory_protection_controller_) {
-        auto mpu = platform_hal_->get_mpu();
-        if (mpu) {
-            auto status = memory_protection_controller_->initialize(mpu);
-            if (status == StatusCode::OK) {
-                // Configure default regions
-                status = memory_protection_controller_->configureDefaultRegions();
-                if (status == StatusCode::OK) {
-                    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                                "DR-FCC-05: Memory protection initialized with default regions");
-                } else {
-                    AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                                 "DR-FCC-05: Failed to configure default memory regions");
-                }
-            } else {
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                             "DR-FCC-05: Failed to initialize memory protection");
-            }
-        } else {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                           "DR-FCC-05: Platform HAL does not provide MPU interface");
-        }
-    }
+    initializeMemoryProtectionIfAvailable();
 
     if (platform_hal_) {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                     "DR-FCC-05: Platform HAL configured for FCC");
     }
+}
+
+void FlightControlComputer::initializeMemoryProtectionIfAvailable() {
+    if (!platform_hal_ || !memory_protection_controller_) {
+        return;
+    }
+
+    if (!memory_protection_controller_->isInitialized()) {
+        auto mpu = platform_hal_->get_mpu();
+        if (!mpu) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                           "DR-FCC-05: Platform HAL does not provide MPU interface");
+            return;
+        }
+
+        const StatusCode status = memory_protection_controller_->initialize(mpu);
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "DR-FCC-05: Failed to initialize memory protection");
+            return;
+        }
+    }
+
+    if (!memory_protection_controller_->getStatus().all_regions_configured) {
+        const StatusCode status =
+            memory_protection_controller_->configureDefaultRegions();
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "DR-FCC-05: Failed to configure default memory regions");
+            return;
+        }
+    }
+
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "DR-FCC-05: Memory protection initialized with default regions");
 }
 
 void FlightControlComputer::setBoardSupportPackage(

@@ -137,6 +137,17 @@ target_link_libraries(fcc_watchdog_monitor_test PRIVATE
     autopilot_system
 )
 
+add_executable(fcc_memory_protection_test
+    fcc_memory_protection_test.cpp
+)
+target_link_libraries(fcc_memory_protection_test PRIVATE
+    gtest
+    gtest_main
+    gmock
+    fcc
+    autopilot_system
+)
+
 # FCC safe state tests [SR-FCC-09]
 add_executable(fcc_safe_state_test
     test_fcc_safe_state.cpp
@@ -326,6 +337,7 @@ add_test(NAME fcc_enhanced_test COMMAND fcc_enhanced_test)
 add_test(NAME fcc_performance_validation_test COMMAND fcc_performance_validation_test)
 add_test(NAME fcc_safety_redundancy_test COMMAND fcc_safety_redundancy_test)
 add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
+add_test(NAME fcc_memory_protection_test COMMAND fcc_memory_protection_test)
 
 add_executable(execution_budget_test
     execution_budget_test.cpp

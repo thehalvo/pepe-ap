@@ -31,6 +31,7 @@
 #include "error_management.h"
 #include "logger.h"
 #include "hal/board_support_package.h"
+#include "watchdog_monitor.h"
 #include "rtos_integration.h"
 #include <array>
 #include <atomic>
@@ -192,8 +193,11 @@ int main(int argc, char** argv) {
                      "Failed to create FCC board support package");
         return 1;
     }
-    fcc->setBoardSupportPackage(
-        std::shared_ptr<autopilot::hal::BoardSupportPackage>(std::move(fcc_bsp)));
+    auto shared_fcc_bsp =
+        std::shared_ptr<autopilot::hal::BoardSupportPackage>(std::move(fcc_bsp));
+    fcc->setBoardSupportPackage(shared_fcc_bsp);
+    fcc->setWatchdogMonitor(std::shared_ptr<WatchdogMonitor>(
+        WatchdogMonitorFactory::createHardwareWatchdog(shared_fcc_bsp)));
 
     auto afdm_fcc_command_interface =
         std::make_shared<AFDMFCCCommandInterface>();
