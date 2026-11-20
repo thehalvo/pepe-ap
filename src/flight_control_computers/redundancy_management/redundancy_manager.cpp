@@ -10,80 +10,6 @@
 
 namespace ap {
 
-namespace {
-
-FCCPhysicalChannelConfiguration makeDefaultPhysicalChannelConfiguration(int channel_id) {
-    FCCPhysicalChannelConfiguration configuration;
-    configuration.channel_id = channel_id;
-
-    configuration.power_supply.supply_id = "FCC_PSU_" + std::to_string(channel_id);
-    configuration.power_supply.supply_type = "PRIMARY";
-    configuration.power_supply.voltage_nominal = 28.0;
-    configuration.power_supply.current_max_amps = 20.0;
-    if (channel_id == 0) {
-        configuration.power_supply.power_source = "ENGINE_1";
-    } else if (channel_id == 1) {
-        configuration.power_supply.power_source = "ENGINE_2";
-    } else if (channel_id == 2) {
-        configuration.power_supply.power_source = "APU";
-    } else {
-        configuration.power_supply.power_source = "AUX_" + std::to_string(channel_id);
-    }
-    configuration.power_supply.has_ups_backup = true;
-    configuration.power_supply.holdover_time_ms = 500.0;
-
-    static const char* manufacturers[] = {"Freescale", "Texas Instruments", "Intel"};
-    static const char* architectures[] = {"PowerPC", "ARM", "x86"};
-    const size_t processor_index = static_cast<size_t>(channel_id) % 3;
-    configuration.processor.processor_id = "FCC_CPU_" + std::to_string(channel_id);
-    configuration.processor.processor_type = "Flight Control Processor " + std::to_string(channel_id);
-    configuration.processor.manufacturer = manufacturers[processor_index];
-    configuration.processor.architecture = architectures[processor_index];
-    configuration.processor.core_count = 4;
-    configuration.processor.clock_speed_mhz = 1000.0;
-    configuration.processor.memory_type = "ECC SDRAM";
-    configuration.processor.memory_size_mb = 512;
-    configuration.processor.has_ecc_memory = true;
-    configuration.processor.has_watchdog = true;
-
-    configuration.physical_location.location_id = "FCC_LOCATION_" + std::to_string(channel_id);
-    if (channel_id == 0) {
-        configuration.physical_location.avionics_bay = "FORWARD";
-    } else if (channel_id == 1) {
-        configuration.physical_location.avionics_bay = "AFT";
-    } else {
-        configuration.physical_location.avionics_bay = "CENTER";
-    }
-    configuration.physical_location.x_position_m = static_cast<double>(channel_id) * 2.0;
-    configuration.physical_location.y_position_m = 0.0;
-    configuration.physical_location.z_position_m = 0.0;
-    configuration.physical_location.min_separation_m = 1.0;
-    configuration.physical_location.cooling_zone = "FCC_COOLING_" + std::to_string(channel_id);
-    configuration.physical_location.fire_suppression = true;
-
-    configuration.io_board.board_id = "FCC_IO_" + std::to_string(channel_id);
-    configuration.io_board.board_type = "Flight Control Interface";
-    configuration.io_board.supported_protocols = {"ARINC429", "AFDX"};
-    configuration.io_board.input_channels = 16;
-    configuration.io_board.output_channels = 8;
-    configuration.io_board.galvanic_isolation = true;
-    configuration.io_board.isolation_voltage = 500.0;
-
-    return configuration;
-}
-
-std::vector<FCCPhysicalChannelConfiguration> makeDefaultPhysicalChannelConfigurations(
-    int num_channels) {
-    std::vector<FCCPhysicalChannelConfiguration> configurations;
-    configurations.reserve(static_cast<size_t>(num_channels));
-    for (int channel_id = 0; channel_id < num_channels; ++channel_id) {
-        configurations.push_back(makeDefaultPhysicalChannelConfiguration(channel_id));
-    }
-    return configurations;
-}
-
-}
-
 RedundancyManager::RedundancyManager()
     : RedundancyManager(AircraftConfiguration{}) {
 }
@@ -194,9 +120,8 @@ StatusCode RedundancyManager::initialize(
     }
 
     std::vector<FCCPhysicalChannelConfiguration> resolved_physical_channels;
-    if (physical_channels.empty()) {
-        resolved_physical_channels = makeDefaultPhysicalChannelConfigurations(num_channels);
-    } else {
+    std::shared_ptr<PhysicalChannelSeparation> channel_separation;
+    if (!physical_channels.empty()) {
         if (physical_channels.size() != static_cast<size_t>(num_channels)) {
             AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_CONFIGURATION_ERROR,
                         "Physical channel configuration count does not match channel count");
@@ -216,33 +141,33 @@ StatusCode RedundancyManager::initialize(
             resolved_physical_channels[static_cast<size_t>(configuration.channel_id)] = configuration;
             configured[static_cast<size_t>(configuration.channel_id)] = true;
         }
-    }
 
-    ChannelSeparationRequirements separation_requirements;
-    auto channel_separation = std::make_shared<PhysicalChannelSeparation>(
-        num_channels, separation_requirements);
+        ChannelSeparationRequirements separation_requirements;
+        channel_separation = std::make_shared<PhysicalChannelSeparation>(
+            num_channels, separation_requirements);
 
-    for (const auto& configuration : resolved_physical_channels) {
-        const int channel_id = configuration.channel_id;
-        if (channel_separation->configurePowerSupply(
-                channel_id, configuration.power_supply) != StatusCode::OK ||
-            channel_separation->configureProcessor(
-                channel_id, configuration.processor) != StatusCode::OK ||
-            channel_separation->configurePhysicalLocation(
-                channel_id, configuration.physical_location) != StatusCode::OK ||
-            channel_separation->configureIOBoard(
-                channel_id, configuration.io_board) != StatusCode::OK) {
+        for (const auto& configuration : resolved_physical_channels) {
+            const int channel_id = configuration.channel_id;
+            if (channel_separation->configurePowerSupply(
+                    channel_id, configuration.power_supply) != StatusCode::OK ||
+                channel_separation->configureProcessor(
+                    channel_id, configuration.processor) != StatusCode::OK ||
+                channel_separation->configurePhysicalLocation(
+                    channel_id, configuration.physical_location) != StatusCode::OK ||
+                channel_separation->configureIOBoard(
+                    channel_id, configuration.io_board) != StatusCode::OK) {
+                AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_CONFIGURATION_ERROR,
+                            "Invalid physical configuration for channel " +
+                            std::to_string(channel_id));
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+        }
+
+        if (!channel_separation->validateSeparation()) {
             AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_CONFIGURATION_ERROR,
-                        "Invalid physical configuration for channel " +
-                        std::to_string(channel_id));
+                        "Physical channel separation validation failed");
             return StatusCode::ERROR_INVALID_PARAMETER;
         }
-    }
-
-    if (!channel_separation->validateSeparation()) {
-        AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_CONFIGURATION_ERROR,
-                    "Physical channel separation validation failed");
-        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     num_channels_ = num_channels;
@@ -254,8 +179,11 @@ StatusCode RedundancyManager::initialize(
     // Create the channels
     for (int i = 0; i < num_channels; i++) {
         try {
-            auto channel = std::make_unique<FCCChannel>(
-                i, aircraft_config_, physical_channel_configs_[static_cast<size_t>(i)]);
+            auto channel = physical_channel_configs_.empty()
+                ? std::make_unique<FCCChannel>(i, aircraft_config_)
+                : std::make_unique<FCCChannel>(
+                    i, aircraft_config_,
+                    physical_channel_configs_[static_cast<size_t>(i)]);
             StatusCode status = channel->initialize();
             
             if (status != StatusCode::OK) {
@@ -2313,7 +2241,7 @@ bool RedundancyManager::runBuiltInTest() {
         }
     }
 
-    if (!channel_separation_ || !channel_separation_->validateSeparation()) {
+    if (channel_separation_ && !channel_separation_->validateSeparation()) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
             "Physical channel separation validation failed");
         all_pass = false;

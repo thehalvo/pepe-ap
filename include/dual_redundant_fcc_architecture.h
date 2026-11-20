@@ -19,6 +19,7 @@ namespace ap {
  * @brief Configuration for dual-redundant FCC operation
  */
 struct DualRedundantConfig {
+    bool require_independent_physical_channels = false;
     bool enable_hot_standby = true;          // Enable hot standby mode
     bool enable_cross_monitoring = true;     // Enable continuous cross-channel monitoring
     bool enable_predictive_health = true;    // Enable predictive health monitoring

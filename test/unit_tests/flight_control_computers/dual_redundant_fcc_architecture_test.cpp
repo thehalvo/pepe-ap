@@ -23,6 +23,9 @@ protected:
         config_.sensor_mismatch_threshold = 0.05;
         config_.max_failover_time_ms = 100.0;
         config_.transient_suppression_ms = 50.0;
+        config_.require_independent_physical_channels = true;
+        config_.physical_channels =
+            TestUtils::createDualPhysicalChannelConfigurations();
 
         // Create architecture
         fcc_architecture_ = std::make_unique<DualRedundantFCCArchitecture>(config_);

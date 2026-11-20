@@ -24,11 +24,15 @@ StatusCode PhysicalChannelSeparation::configurePowerSupply(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (config.supply_id.empty()) {
+    if (config.supply_id.empty() || config.supply_type.empty() ||
+        config.power_source.empty() || !std::isfinite(config.voltage_nominal) ||
+        !std::isfinite(config.current_max_amps) ||
+        !std::isfinite(config.holdover_time_ms)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (config.voltage_nominal <= 0.0 || config.current_max_amps <= 0.0) {
+    if (config.voltage_nominal <= 0.0 || config.current_max_amps <= 0.0 ||
+        config.holdover_time_ms < 0.0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -47,11 +51,14 @@ StatusCode PhysicalChannelSeparation::configureProcessor(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (config.processor_id.empty()) {
+    if (config.processor_id.empty() || config.processor_type.empty() ||
+        config.manufacturer.empty() || config.architecture.empty() ||
+        config.memory_type.empty() || !std::isfinite(config.clock_speed_mhz)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (config.clock_speed_mhz <= 0.0 || config.core_count <= 0) {
+    if (config.clock_speed_mhz <= 0.0 || config.core_count <= 0 ||
+        config.memory_size_mb == 0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -70,7 +77,11 @@ StatusCode PhysicalChannelSeparation::configurePhysicalLocation(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (config.location_id.empty()) {
+    if (config.location_id.empty() || config.avionics_bay.empty() ||
+        config.cooling_zone.empty() || !std::isfinite(config.x_position_m) ||
+        !std::isfinite(config.y_position_m) ||
+        !std::isfinite(config.z_position_m) ||
+        !std::isfinite(config.min_separation_m)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -93,11 +104,17 @@ StatusCode PhysicalChannelSeparation::configureIOBoard(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (config.board_id.empty()) {
+    if (config.board_id.empty() || config.board_type.empty() ||
+        config.supported_protocols.empty() ||
+        !std::isfinite(config.isolation_voltage)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (config.input_channels < 0 || config.output_channels < 0) {
+    if (config.input_channels <= 0 || config.output_channels <= 0 ||
+        (config.galvanic_isolation && config.isolation_voltage <= 0.0) ||
+        std::any_of(config.supported_protocols.begin(),
+                    config.supported_protocols.end(),
+                    [](const std::string& protocol) { return protocol.empty(); })) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -129,6 +146,24 @@ bool PhysicalChannelSeparation::validateSeparationUnlocked() const {
 
     if (requirements_.diverse_processors_required && !validateProcessorDiversity()) {
         all_valid = false;
+    }
+
+    if (requirements_.separate_cooling_zones) {
+        for (int first = 0; first < num_channels_; ++first) {
+            for (int second = first + 1; second < num_channels_; ++second) {
+                const auto first_location = location_configs_.find(first);
+                const auto second_location = location_configs_.find(second);
+                if (first_location != location_configs_.end() &&
+                    second_location != location_configs_.end() &&
+                    first_location->second.cooling_zone ==
+                        second_location->second.cooling_zone) {
+                    validation_issues_.push_back(
+                        "Channels share cooling zone: " +
+                        first_location->second.cooling_zone);
+                    all_valid = false;
+                }
+            }
+        }
     }
 
     if (!validatePhysicalDistances()) {
@@ -738,6 +773,12 @@ bool PhysicalChannelSeparation::validateProcessorDiversity() const {
             bool same_architecture = (proc_a->second.architecture == proc_b->second.architecture);
             bool same_type = (proc_a->second.processor_type == proc_b->second.processor_type);
 
+            if (proc_a->second.processor_id == proc_b->second.processor_id) {
+                validation_issues_.push_back(
+                    "Channels share processor identity: " + proc_a->second.processor_id);
+                sufficient_diversity = false;
+            }
+
             if (same_manufacturer && same_architecture && same_type) {
                 std::ostringstream oss;
                 oss << "Channels " << i << " and " << j
@@ -761,9 +802,21 @@ bool PhysicalChannelSeparation::validatePhysicalDistances() const {
 
     for (int i = 0; i < num_channels_; ++i) {
         for (int j = i + 1; j < num_channels_; ++j) {
-            double separation = getPhysicalSeparationUnlocked(i, j);
+            const auto location_a = location_configs_.find(i);
+            const auto location_b = location_configs_.find(j);
+            if (location_a != location_configs_.end() &&
+                location_b != location_configs_.end() &&
+                location_a->second.location_id == location_b->second.location_id) {
+                validation_issues_.push_back(
+                    "Channels share physical location identity: " +
+                    location_a->second.location_id);
+                adequate_separation = false;
+            }
 
-            if (separation < requirements_.min_physical_separation_m) {
+            const double separation = getPhysicalSeparationUnlocked(i, j);
+
+            if (!std::isfinite(separation) ||
+                separation < requirements_.min_physical_separation_m) {
                 std::ostringstream oss;
                 oss << "Channels " << i << " and " << j
                     << " physical separation (" << std::fixed << std::setprecision(2)

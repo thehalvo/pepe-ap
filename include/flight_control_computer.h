@@ -786,6 +786,9 @@ public:
      */
     ControlSurfaceActuatorManager* getControlSurfaceActuatorManager() const;
 
+    StatusCode setControlSurfaceActuatorManager(
+        std::shared_ptr<ControlSurfaceActuatorManager> manager);
+
     /**
      * @brief Get current control surface deflections
      * @return Current control surface deflections in degrees
@@ -1549,7 +1552,8 @@ private:
 
     // Control surface deflection components
     std::unique_ptr<ControlSurfaceMixer> control_surface_mixer_;
-    std::unique_ptr<ControlSurfaceActuatorManager> control_surface_actuator_manager_;
+    std::shared_ptr<ControlSurfaceActuatorManager> control_surface_actuator_manager_;
+    std::atomic<bool> control_surface_actuator_manager_initialized_{false};
 
     // Last execution timestamp
     TimePoint last_execution_time_;

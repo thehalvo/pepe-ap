@@ -19,6 +19,11 @@ class FCCHardwareInstance;
 class PhysicalChannelSeparation;
 class TimingCertificationEvidence;
 
+enum class FCCHardwareExecutionMode {
+    PHYSICAL,
+    SIMULATION
+};
+
 /**
  * @brief Voting data from a single channel
  */
@@ -75,7 +80,11 @@ struct FCCHardwareConfig {
     bool independent_cooling = false;
     std::string network_interface_id;
     std::string io_board_id;
+    FCCPhysicalChannelConfiguration physical_resources;
+    uint32_t expected_processor_device_id = 0;
+    std::string expected_board_serial_number;
     AircraftConfiguration aircraft_configuration;
+    std::shared_ptr<ControlSurfaceActuatorManager> actuator_manager;
     std::shared_ptr<autopilot::hal::BoardSupportPackage> board_support_package;
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
 };
@@ -95,7 +104,9 @@ public:
      * @param config Hardware configuration for this instance
      * @param update_rate Control loop update rate in Hertz
      */
-    FCCHardwareInstance(const FCCHardwareConfig& config, Hertz update_rate = 50.0);
+    FCCHardwareInstance(const FCCHardwareConfig& config,
+                        Hertz update_rate = 50.0,
+                        bool require_physical_hardware = false);
     
     ~FCCHardwareInstance();
     
@@ -134,6 +145,8 @@ public:
      * @return true if hardware is operating normally
      */
     bool isHardwareHealthy() const;
+
+    bool hasIndependentPhysicalActuators() const;
     
     /**
      * @brief Get hardware status
@@ -257,6 +270,8 @@ private:
     std::atomic<bool> monitoring_;
     std::atomic<bool> initialized_;
     std::atomic<bool> started_;
+    bool require_physical_hardware_ = false;
+    StatusCode actuator_manager_injection_status_ = StatusCode::OK;
     uint64_t input_sequence_ = 0;
     
     // Cross-channel communication
@@ -281,7 +296,10 @@ public:
      * @brief Constructor
      * @param num_instances Number of FCC hardware instances (typically 3 for triplex)
      */
-    explicit MultiFCCHardwareArchitecture(int num_instances = 3);
+    explicit MultiFCCHardwareArchitecture(
+        int num_instances = 3,
+        FCCHardwareExecutionMode execution_mode =
+            FCCHardwareExecutionMode::PHYSICAL);
     
     ~MultiFCCHardwareArchitecture();
     
@@ -336,6 +354,10 @@ public:
      * @return true if at least 2 FCC instances are healthy
      */
     bool meetsRedundancyRequirements() const;
+
+    bool isPhysicalRedundancyEstablished() const {
+        return physical_redundancy_established_.load();
+    }
     
     /**
      * @brief Perform cross-channel data exchange
@@ -415,6 +437,7 @@ private:
     // FCC hardware instances
     std::vector<std::shared_ptr<FCCHardwareInstance>> fcc_instances_;
     int num_instances_;
+    FCCHardwareExecutionMode execution_mode_;
     
     // Physical separation and synchronization
     std::shared_ptr<PhysicalChannelSeparation> channel_separation_;
@@ -426,6 +449,7 @@ private:
     // System status
     std::atomic<bool> system_healthy_;
     std::atomic<int> healthy_instance_count_;
+    std::atomic<bool> physical_redundancy_established_{false};
     uint64_t input_sequence_ = 0;
     
     // Voting and fault detection

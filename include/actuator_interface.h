@@ -131,6 +131,21 @@ struct ActuatorConfig {
 };
 
 /**
+ * @brief Runtime identity reported by a physical actuator driver
+ *
+ * These values must come from the initialized hardware interface. Configuration
+ * labels alone do not establish independent physical actuator paths.
+ */
+struct ActuatorHardwareIdentity {
+    bool verified = false;
+    std::string actuator_serial_number;
+    std::string controller_serial_number;
+    std::string power_source_serial_number;
+    std::string io_board_serial_number;
+    std::string isolation_domain;
+};
+
+/**
  * @brief Force feedback characteristics for control feel
  */
 struct ForceGradient {
@@ -176,6 +191,14 @@ struct ForceGradient {
 class ActuatorInterface {
 public:
     virtual ~ActuatorInterface() = default;
+
+    /**
+     * @brief Return hardware identity established by the active driver
+     * @return Empty, unverified identity for simulation or unqualified drivers
+     */
+    virtual ActuatorHardwareIdentity getHardwareIdentity() const {
+        return ActuatorHardwareIdentity{};
+    }
     
     /**
      * @brief Initialize the actuator interface

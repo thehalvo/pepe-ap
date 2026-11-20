@@ -438,6 +438,8 @@ StatusCode FlightControlComputer::initialize() {
                     "Failed to initialize control surface actuator manager");
         return status;
     }
+    control_surface_actuator_manager_initialized_.store(
+        true, std::memory_order_release);
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface actuator manager initialized");
 
     // Initialize BIT scheduler
@@ -3521,6 +3523,19 @@ RedundancyManager* FlightControlComputer::getRedundancyManager() const {
 // Get control surface actuator manager
 ControlSurfaceActuatorManager* FlightControlComputer::getControlSurfaceActuatorManager() const {
     return control_surface_actuator_manager_.get();
+}
+
+StatusCode FlightControlComputer::setControlSurfaceActuatorManager(
+    std::shared_ptr<ControlSurfaceActuatorManager> manager) {
+    if (!manager || running_.load(std::memory_order_acquire) ||
+        control_surface_actuator_manager_initialized_.load(
+            std::memory_order_acquire)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    control_surface_actuator_manager_ = std::move(manager);
+    return StatusCode::OK;
 }
 
 // Get current control surface deflections

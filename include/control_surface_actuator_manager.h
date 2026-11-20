@@ -179,6 +179,21 @@ public:
     bool hasRedundantPath(ControlSurfaceType surface_type) const;
 
     /**
+     * @brief Check whether hardware reports two independent actuator paths
+     * @param surface_type Surface to check
+     * @return true only when every path has a distinct verified hardware identity
+     */
+    bool hasIndependentPhysicalPaths(ControlSurfaceType surface_type) const;
+
+    /**
+     * @brief Check independent physical actuator paths for every configured surface
+     * @return true only when every surface is physically redundant
+     */
+    bool hasIndependentPhysicalPaths() const;
+
+    std::vector<ActuatorHardwareIdentity> getHardwareIdentities() const;
+
+    /**
      * @brief Send deflection commands to all actuators
      * @param deflections Control surface deflections from mixer
      * @return Status code

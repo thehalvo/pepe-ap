@@ -84,6 +84,13 @@ StatusCode DualRedundantFCCArchitecture::initialize() {
         aircraft_config = config_.aircraft_config;
     }
 
+    if (config_.require_independent_physical_channels &&
+        config_.physical_channels.size() < 2) {
+        AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_CONFIGURATION_ERROR,
+                    "Physical channel identities are required for this configuration");
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
     // Create redundancy manager with 2 channels
     redundancy_manager_ = std::make_unique<RedundancyManager>(aircraft_config);
     StatusCode status = redundancy_manager_->initialize(2, config_.physical_channels);
@@ -486,7 +493,8 @@ bool DualRedundantFCCArchitecture::runBuiltInTest() {
         all_tests_passed = false;
     }
 
-    if (!hasIndependentPhysicalChannels()) {
+    if (config_.require_independent_physical_channels &&
+        !hasIndependentPhysicalChannels()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                     "Physical channel separation validation failed");
         all_tests_passed = false;

@@ -6,6 +6,7 @@
 #include <sstream>
 #include <iomanip>
 #include <cmath>
+#include <set>
 #include <utility>
 
 namespace ap {
@@ -385,6 +386,69 @@ bool ControlSurfaceActuatorManager::hasRedundantPath(
     ControlSurfaceType surface_type) const {
     const auto it = actuator_map_.find(surface_type);
     return it != actuator_map_.end() && it->second.size() >= 2;
+}
+
+bool ControlSurfaceActuatorManager::hasIndependentPhysicalPaths(
+    ControlSurfaceType surface_type) const {
+    const auto paths = actuator_map_.find(surface_type);
+    if (paths == actuator_map_.end() || paths->second.size() < 2) {
+        return false;
+    }
+
+    std::set<std::string> actuator_serials;
+    std::set<std::string> controller_serials;
+    std::set<std::string> power_source_serials;
+    std::set<std::string> io_board_serials;
+    std::set<std::string> isolation_domains;
+
+    for (const auto& actuator : paths->second) {
+        if (!actuator) {
+            return false;
+        }
+
+        const ActuatorHardwareIdentity identity = actuator->getHardwareIdentity();
+        if (!identity.verified ||
+            identity.actuator_serial_number.empty() ||
+            identity.controller_serial_number.empty() ||
+            identity.power_source_serial_number.empty() ||
+            identity.io_board_serial_number.empty() ||
+            identity.isolation_domain.empty() ||
+            !actuator_serials.insert(identity.actuator_serial_number).second ||
+            !controller_serials.insert(identity.controller_serial_number).second ||
+            !power_source_serials.insert(identity.power_source_serial_number).second ||
+            !io_board_serials.insert(identity.io_board_serial_number).second ||
+            !isolation_domains.insert(identity.isolation_domain).second) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool ControlSurfaceActuatorManager::hasIndependentPhysicalPaths() const {
+    if (actuator_map_.empty()) {
+        return false;
+    }
+
+    return std::all_of(
+        actuator_map_.begin(), actuator_map_.end(),
+        [this](const auto& binding) {
+            return hasIndependentPhysicalPaths(binding.first);
+        });
+}
+
+std::vector<ActuatorHardwareIdentity>
+ControlSurfaceActuatorManager::getHardwareIdentities() const {
+    std::vector<ActuatorHardwareIdentity> identities;
+    for (const auto& [surface_type, actuators] : actuator_map_) {
+        (void)surface_type;
+        for (const auto& actuator : actuators) {
+            identities.push_back(actuator
+                ? actuator->getHardwareIdentity()
+                : ActuatorHardwareIdentity{});
+        }
+    }
+    return identities;
 }
 
 StatusCode ControlSurfaceActuatorManager::sendCommands(

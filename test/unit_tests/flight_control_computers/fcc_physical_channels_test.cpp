@@ -1,5 +1,6 @@
 #include "dual_redundant_fcc_architecture.h"
 #include "multi_fcc_hardware_architecture.h"
+#include "test_utils.h"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <vector>
@@ -42,8 +43,23 @@ SensorData makeValidSensorData() {
     return data;
 }
 
-TEST(FCCPhysicalChannelsTest, DualArchitectureValidatesPhysicalResources) {
+TEST(FCCPhysicalChannelsTest, DualArchitectureDoesNotInferPhysicalResources) {
     DualRedundantConfig config;
+    DualRedundantFCCArchitecture architecture(config);
+    ASSERT_EQ(architecture.initialize(), StatusCode::SUCCESS);
+
+    EXPECT_FALSE(architecture.hasIndependentPhysicalChannels());
+    auto separation = architecture.getChannelSeparation();
+    EXPECT_EQ(separation, nullptr);
+
+    architecture.shutdown();
+}
+
+TEST(FCCPhysicalChannelsTest, DualArchitectureValidatesExplicitPhysicalResources) {
+    DualRedundantConfig config;
+    config.require_independent_physical_channels = true;
+    config.physical_channels =
+        TestUtils::createDualPhysicalChannelConfigurations();
     DualRedundantFCCArchitecture architecture(config);
     ASSERT_EQ(architecture.initialize(), StatusCode::SUCCESS);
 
@@ -53,6 +69,29 @@ TEST(FCCPhysicalChannelsTest, DualArchitectureValidatesPhysicalResources) {
     EXPECT_TRUE(separation->validateSeparation());
 
     architecture.shutdown();
+}
+
+TEST(FCCPhysicalChannelsTest, RejectsSharedPowerSourceAcrossFCCChannels) {
+    DualRedundantConfig config;
+    config.require_independent_physical_channels = true;
+    config.physical_channels =
+        TestUtils::createDualPhysicalChannelConfigurations();
+    config.physical_channels[1].power_supply.power_source =
+        config.physical_channels[0].power_supply.power_source;
+    DualRedundantFCCArchitecture architecture(config);
+
+    EXPECT_EQ(architecture.initialize(), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(architecture.hasIndependentPhysicalChannels());
+}
+
+TEST(FCCPhysicalChannelsTest, PhysicalModeRejectsMissingHardwareEvidence) {
+    MultiFCCHardwareArchitecture architecture(2);
+    const std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+
+    EXPECT_EQ(architecture.initialize(configs),
+              StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(architecture.isPhysicalRedundancyEstablished());
 }
 
 TEST(FCCPhysicalChannelsTest, DualChannelsReceiveOneInputSnapshot) {
@@ -80,14 +119,16 @@ TEST(FCCPhysicalChannelsTest, DualChannelsReceiveOneInputSnapshot) {
 }
 
 TEST(FCCPhysicalChannelsTest, MultiArchitectureProcessesOnSeparateInstances) {
-    MultiFCCHardwareArchitecture architecture(3);
+    MultiFCCHardwareArchitecture architecture(
+        3, FCCHardwareExecutionMode::SIMULATION);
     std::vector<FCCHardwareConfig> configs;
     for (int instance_id = 0; instance_id < 3; ++instance_id) {
         configs.push_back(makeHardwareConfig(instance_id));
     }
 
     ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
-    EXPECT_TRUE(architecture.getChannelSeparation()->validateSeparation());
+    EXPECT_FALSE(architecture.getChannelSeparation()->validateSeparation());
+    EXPECT_FALSE(architecture.isPhysicalRedundancyEstablished());
     ASSERT_EQ(architecture.startAll(), StatusCode::SUCCESS);
 
     const ControlCommands commands = architecture.process(
@@ -114,7 +155,8 @@ TEST(FCCPhysicalChannelsTest, MultiArchitectureProcessesOnSeparateInstances) {
 }
 
 TEST(FCCPhysicalChannelsTest, RedundantInstancesUseTheirAircraftConfiguration) {
-    MultiFCCHardwareArchitecture architecture(2);
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
     std::vector<FCCHardwareConfig> configs;
     for (int instance_id = 0; instance_id < 2; ++instance_id) {
         configs.push_back(makeHardwareConfig(instance_id));
@@ -149,7 +191,8 @@ TEST(FCCPhysicalChannelsTest, RedundantInstancesUseTheirAircraftConfiguration) {
 }
 
 TEST(FCCPhysicalChannelsTest, CrossChannelLinkTransfersChannelData) {
-    MultiFCCHardwareArchitecture architecture(2);
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
     std::vector<FCCHardwareConfig> configs = {
         makeHardwareConfig(0), makeHardwareConfig(1)};
     ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);

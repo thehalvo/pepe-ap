@@ -2,6 +2,7 @@
 
 #include "aircraft_configuration.h"
 #include "ap_types.h"
+#include "physical_channel_separation.h"
 #include <memory>
 
 namespace ap {
@@ -9,6 +10,60 @@ namespace test {
 
 class TestUtils {
 public:
+
+static inline FCCPhysicalChannelConfiguration createPhysicalChannelConfiguration(
+    int channel_id) {
+    FCCPhysicalChannelConfiguration configuration;
+    configuration.channel_id = channel_id;
+
+    const std::string suffix = std::to_string(channel_id);
+    configuration.power_supply.supply_id = "TEST_PSU_" + suffix;
+    configuration.power_supply.supply_type = "PRIMARY";
+    configuration.power_supply.voltage_nominal = 28.0;
+    configuration.power_supply.current_max_amps = 20.0;
+    configuration.power_supply.power_source = "TEST_POWER_SOURCE_" + suffix;
+    configuration.power_supply.has_ups_backup = true;
+    configuration.power_supply.holdover_time_ms = 500.0;
+
+    configuration.processor.processor_id = "TEST_CPU_" + suffix;
+    configuration.processor.processor_type =
+        "TEST_PROCESSOR_TYPE_" + suffix;
+    configuration.processor.manufacturer = "TEST_MANUFACTURER_" + suffix;
+    configuration.processor.architecture = "TEST_ARCHITECTURE_" + suffix;
+    configuration.processor.core_count = 4;
+    configuration.processor.clock_speed_mhz = 1000.0;
+    configuration.processor.memory_type = "ECC SDRAM";
+    configuration.processor.memory_size_mb = 512;
+    configuration.processor.has_ecc_memory = true;
+    configuration.processor.has_watchdog = true;
+
+    configuration.physical_location.location_id = "TEST_LOCATION_" + suffix;
+    configuration.physical_location.avionics_bay =
+        "TEST_BAY_" + suffix;
+    configuration.physical_location.x_position_m =
+        static_cast<double>(channel_id) * 2.0;
+    configuration.physical_location.min_separation_m = 1.0;
+    configuration.physical_location.cooling_zone =
+        "TEST_COOLING_" + suffix;
+    configuration.physical_location.fire_suppression = true;
+
+    configuration.io_board.board_id = "TEST_IO_" + suffix;
+    configuration.io_board.board_type = "TEST_FLIGHT_CONTROL_IO";
+    configuration.io_board.supported_protocols = {"ARINC429", "AFDX"};
+    configuration.io_board.input_channels = 16;
+    configuration.io_board.output_channels = 8;
+    configuration.io_board.galvanic_isolation = true;
+    configuration.io_board.isolation_voltage = 500.0;
+    return configuration;
+}
+
+static inline std::vector<FCCPhysicalChannelConfiguration>
+createDualPhysicalChannelConfigurations() {
+    return {
+        createPhysicalChannelConfiguration(0),
+        createPhysicalChannelConfiguration(1)
+    };
+}
 
 // Create a standard test aircraft configuration
 static inline AircraftConfiguration createTestAircraftConfiguration() {

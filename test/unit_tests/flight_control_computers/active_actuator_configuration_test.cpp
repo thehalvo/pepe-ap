@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ap {
@@ -28,6 +29,71 @@ ControlSurfaceDeflections createDeflections() {
     return deflections;
 }
 
+class HardwareIdentityActuator final : public ActuatorInterface {
+public:
+    HardwareIdentityActuator(ActuatorConfig config,
+                             ActuatorHardwareIdentity identity)
+        : config_(std::move(config)), identity_(std::move(identity)) {}
+
+    ActuatorHardwareIdentity getHardwareIdentity() const override {
+        return identity_;
+    }
+
+    StatusCode initialize(const ActuatorConfig& config) override {
+        config_ = config;
+        return StatusCode::OK;
+    }
+
+    StatusCode sendCommand(const ActuatorCommand&) override {
+        return enabled_ ? StatusCode::OK : StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    StatusCode getStatus(ActuatorStatus& status) override {
+        status.health = enabled_ ? ActuatorHealth::HEALTHY : ActuatorHealth::DEGRADED;
+        return StatusCode::OK;
+    }
+
+    StatusCode performSelfTest() override {
+        return StatusCode::OK;
+    }
+
+    StatusCode setEnabled(bool enable) override {
+        enabled_ = enable;
+        return StatusCode::OK;
+    }
+
+    bool isEnabled() const override {
+        return enabled_;
+    }
+
+    const ActuatorConfig& getConfig() const override {
+        return config_;
+    }
+
+    void registerStatusCallback(
+        std::function<void(const ActuatorStatus&)>) override {}
+
+    std::map<std::string, double> getTimingMetrics() const override {
+        return {};
+    }
+
+private:
+    ActuatorConfig config_;
+    ActuatorHardwareIdentity identity_;
+    bool enabled_ = false;
+};
+
+ActuatorHardwareIdentity createHardwareIdentity(const std::string& suffix) {
+    ActuatorHardwareIdentity identity;
+    identity.verified = true;
+    identity.actuator_serial_number = "ACTUATOR_" + suffix;
+    identity.controller_serial_number = "CONTROLLER_" + suffix;
+    identity.power_source_serial_number = "POWER_" + suffix;
+    identity.io_board_serial_number = "IO_" + suffix;
+    identity.isolation_domain = "ISOLATION_" + suffix;
+    return identity;
+}
+
 }
 
 TEST(ActiveActuatorConfigurationTest, FactoryConfiguresIndependentPaths) {
@@ -39,7 +105,9 @@ TEST(ActiveActuatorConfigurationTest, FactoryConfiguresIndependentPaths) {
 
     for (const auto surface : kConventionalSurfaces) {
         EXPECT_TRUE(manager->hasRedundantPath(surface));
+        EXPECT_FALSE(manager->hasIndependentPhysicalPaths(surface));
     }
+    EXPECT_FALSE(manager->hasIndependentPhysicalPaths());
 
     ASSERT_EQ(manager->initialize(), StatusCode::OK);
     const auto health = manager->getActuatorHealthStatus();
@@ -92,6 +160,37 @@ TEST(ActiveActuatorConfigurationTest, HealthySecondaryPathContinuesAfterPrimaryD
     EXPECT_TRUE(feedback.position_valid);
     EXPECT_EQ(feedback.num_healthy_actuators, 1);
     EXPECT_TRUE(feedback.any_actuator_failed);
+}
+
+TEST(ActiveActuatorConfigurationTest, VerifiesDistinctPhysicalActuatorIdentities) {
+    ControlSurfaceActuatorManager manager;
+
+    ActuatorConfig first_config;
+    first_config.actuator_id = "PHYSICAL_ELEVATOR_A";
+    first_config.min_position = -25.0;
+    first_config.max_position = 25.0;
+    first_config.max_rate = 15.0;
+    ActuatorConfig second_config = first_config;
+    second_config.actuator_id = "PHYSICAL_ELEVATOR_B";
+
+    ASSERT_EQ(manager.addActuator(
+                  ControlSurfaceType::ELEVATOR_LEFT,
+                  std::make_shared<HardwareIdentityActuator>(
+                      first_config, createHardwareIdentity("A")),
+                  true),
+              StatusCode::OK);
+    ASSERT_EQ(manager.addActuator(
+                  ControlSurfaceType::ELEVATOR_LEFT,
+                  std::make_shared<HardwareIdentityActuator>(
+                      second_config, createHardwareIdentity("B")),
+                  true),
+              StatusCode::OK);
+
+    EXPECT_TRUE(manager.hasIndependentPhysicalPaths(
+        ControlSurfaceType::ELEVATOR_LEFT));
+    EXPECT_TRUE(manager.hasIndependentPhysicalPaths());
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    EXPECT_TRUE(manager.hasIndependentPhysicalPaths());
 }
 
 TEST(ActiveActuatorConfigurationTest, FlightControlComputerUsesConfiguredManager) {
