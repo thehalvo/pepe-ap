@@ -16,6 +16,7 @@ endif()
 
 # Create the Sensor Interfaces & Data Fusion library
 add_library(sensor_fusion STATIC
+    aircraft_state_publisher.cpp
     sensor_interface.cpp
     sensor_redundancy.cpp
     time_synchronization.cpp

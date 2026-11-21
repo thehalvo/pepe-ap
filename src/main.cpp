@@ -760,11 +760,23 @@ int main(int argc, char** argv) {
         
         SensorData sensor_data = sensor_interface->getSensorData();
         
-        // Update data fusion
-        data_fusion->update(sensor_data);
-        
-        // Get fused aircraft state
-        AircraftState fused_state = data_fusion->getFusedState();
+        const StatusCode fusion_status = data_fusion->update(sensor_data);
+        if (fusion_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::GENERAL,
+                         "Authoritative aircraft state update failed");
+        }
+
+        const auto state_publication = data_fusion->getLatestPublishedState();
+        if (!state_publication ||
+            !data_fusion->isLatestPublishedStateFresh(
+                std::chrono::milliseconds(100))) {
+            AP_LOG_CRITICAL(Subsystem::GENERAL,
+                            "No fresh authoritative aircraft state is available");
+            afdm->disengageAutopilot();
+            break;
+        }
+
+        const AircraftState& fused_state = state_publication->state;
         
         // Create simulated pilot input
         ControlCommands pilot_input;

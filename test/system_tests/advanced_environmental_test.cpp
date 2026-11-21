@@ -495,6 +495,7 @@ TEST_F(AdvancedEnvironmentalTest, CrosswindControlPerformance) {
 // Test 3: Multi fault scenarios combining sensor failures with system degradation
 TEST_F(AdvancedEnvironmentalTest, MultiFaultScenarios) {
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    allowIndependentScenarioTransitions();
 
     // Define multi fault scenarios
     struct FaultScenario {
@@ -561,6 +562,8 @@ TEST_F(AdvancedEnvironmentalTest, MultiFaultScenarios) {
 
         // Apply initial good data
         for (int i = 0; i < 50; ++i) {
+            test_data.timestamp = steady_clock::now();
+            test_data.state.timestamp = test_data.timestamp;
             ASSERT_EQ(sensor_fusion_->update(test_data), StatusCode::OK);
             ASSERT_EQ(afd_->processInputs(test_data.state, pilot_input), StatusCode::OK);
             ASSERT_EQ(fcc_->updateSensorData(test_data), StatusCode::OK);

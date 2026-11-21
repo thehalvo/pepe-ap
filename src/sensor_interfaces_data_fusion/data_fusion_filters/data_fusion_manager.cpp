@@ -128,7 +128,7 @@ StatusCode DataFusionManager::initialize() {
     }
     
     initialized_ = all_initialized;
-    fused_state_metadata_ = SensorFusionMetadata{};
+    state_publisher_.reset();
     
     return all_initialized ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
@@ -193,13 +193,6 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     // Perform cross-validation between filters
     performCrossValidation(states);
     
-    // Update the fused state
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        fused_state_ = combined_state;
-        fused_state_metadata_ = fused_metadata;
-    }
-    
     // Validate accuracy requirements per Section 3.2
     validateAccuracyRequirements(combined_state, states);
     
@@ -219,6 +212,12 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     // Log successful timing compliance for certification evidence
     if (latency > 40.0) { // Warning threshold at 80% of limit
         std::cout << "WARNING: Data fusion approaching latency limit: " << latency << "ms (80% of 50ms limit)" << std::endl;
+    }
+
+    const StatusCode publish_status =
+        state_publisher_.publish(combined_state, fused_metadata);
+    if (publish_status != StatusCode::OK) {
+        return publish_status;
     }
     
     return StatusCode::OK;
@@ -287,13 +286,6 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     // Perform cross-validation between filters
     performCrossValidation(states);
     
-    // Update the fused state
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        fused_state_ = combined_state;
-        fused_state_metadata_ = fused_metadata;
-    }
-    
     // ENHANCED END-TO-END LATENCY VERIFICATION with synchronized data monitoring
     auto update_end = std::chrono::steady_clock::now();
     double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
@@ -319,6 +311,12 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
         std::cout << "WARNING: Time synchronization offset high: " << synchronized_data.max_time_offset_ms 
                   << "ms (may impact timing compliance)" << std::endl;
     }
+
+    const StatusCode publish_status =
+        state_publisher_.publish(combined_state, fused_metadata);
+    if (publish_status != StatusCode::OK) {
+        return publish_status;
+    }
     
     // Certification compliance logging
     std::cout << "Data fusion timing compliance verified - synchronized data from " 
@@ -329,18 +327,31 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
 }
 
 AircraftState DataFusionManager::getFusedState() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return fused_state_;
+    const auto publication = state_publisher_.getLatestPublication();
+    return publication ? publication->state : AircraftState{};
 }
 
 FusedStateSnapshot DataFusionManager::getFusedStateSnapshot() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return FusedStateSnapshot{fused_state_, fused_state_metadata_};
+    const auto publication = state_publisher_.getLatestPublication();
+    return publication
+        ? FusedStateSnapshot{publication->state, publication->metadata}
+        : FusedStateSnapshot{};
 }
 
 SensorFusionMetadata DataFusionManager::getFusedStateMetadata() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return fused_state_metadata_;
+    const auto publication = state_publisher_.getLatestPublication();
+    return publication ? publication->metadata : SensorFusionMetadata{};
+}
+
+std::optional<AircraftStatePublication>
+DataFusionManager::getLatestPublishedState() const {
+    return state_publisher_.getLatestPublication();
+}
+
+bool DataFusionManager::isLatestPublishedStateFresh(
+    std::chrono::steady_clock::duration maximum_age,
+    TimePoint now) const {
+    return state_publisher_.isFresh(maximum_age, now);
 }
 
 SensorAccuracyValidation::AccuracyStatus

@@ -9,6 +9,7 @@
 #include <thread>
 #include <algorithm>
 #include <numeric>
+#include <limits>
 
 namespace ap {
 namespace test {
@@ -434,6 +435,108 @@ TEST(DataFusionManagerDefaultConfigurationTest, CreatesRedundantKalmanFilters) {
     EXPECT_EQ(metrics.num_valid_filters,
               static_cast<int>(DataFusionManager::DEFAULT_FILTER_COUNT));
     EXPECT_TRUE(metrics.filters_consistent);
+}
+
+TEST(AircraftStatePublisherTest, PublishesValidatedStateWithSequenceAndFreshness) {
+    AircraftStatePublisher publisher;
+    AircraftState state;
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.airspeed = 210.0;
+    state.altitude = 8000.0;
+
+    SensorFusionMetadata metadata;
+    metadata.valid = true;
+    metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    metadata.quality_factor = 0.95;
+    metadata.confidence = 0.9;
+    metadata.fusion_time = state.timestamp;
+
+    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::OK);
+    ASSERT_TRUE(publisher.hasPublication());
+
+    const auto publication = publisher.getLatestPublication();
+    ASSERT_TRUE(publication.has_value());
+    EXPECT_EQ(publication->sequence_number, 1U);
+    EXPECT_DOUBLE_EQ(publication->state.airspeed, 210.0);
+    EXPECT_EQ(publication->metadata.origin,
+              SensorDataOrigin::FUSED_STATE_ESTIMATE);
+    EXPECT_TRUE(publisher.isFresh(std::chrono::milliseconds(100)));
+}
+
+TEST(AircraftStatePublisherTest, RejectsInvalidAndOutOfOrderState) {
+    AircraftStatePublisher publisher;
+    AircraftState state;
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now();
+
+    SensorFusionMetadata metadata;
+    metadata.valid = true;
+    metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    metadata.quality_factor = 1.0;
+    metadata.confidence = 1.0;
+    metadata.fusion_time = state.timestamp;
+
+    AircraftState unfused_state = state;
+    unfused_state.origin = SensorDataOrigin::DIRECT_SENSOR_CHANNEL;
+    EXPECT_EQ(publisher.publish(unfused_state, metadata),
+              StatusCode::ERROR_INVALID_STATE);
+    EXPECT_FALSE(publisher.hasPublication());
+
+    AircraftState nonfinite_state = state;
+    nonfinite_state.vertical_speed = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(publisher.publish(nonfinite_state, metadata),
+              StatusCode::ERROR_INVALID_STATE);
+
+    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::OK);
+    AircraftState stale_state = state;
+    stale_state.timestamp -= std::chrono::milliseconds(1);
+    EXPECT_EQ(publisher.publish(stale_state, metadata),
+              StatusCode::ERROR_INVALID_STATE);
+
+    const auto publication = publisher.getLatestPublication();
+    ASSERT_TRUE(publication.has_value());
+    EXPECT_EQ(publication->sequence_number, 1U);
+}
+
+TEST(AircraftStatePublisherTest, ReportsStaleSamplesAndClearsOnReset) {
+    AircraftStatePublisher publisher;
+    AircraftState state;
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now() -
+                      std::chrono::milliseconds(200);
+
+    SensorFusionMetadata metadata;
+    metadata.valid = true;
+    metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    metadata.quality_factor = 1.0;
+    metadata.confidence = 1.0;
+    metadata.fusion_time = state.timestamp;
+
+    ASSERT_EQ(publisher.publish(state, metadata), StatusCode::OK);
+    EXPECT_FALSE(publisher.isFresh(std::chrono::milliseconds(100)));
+
+    publisher.reset();
+    EXPECT_FALSE(publisher.hasPublication());
+    EXPECT_FALSE(publisher.getLatestPublication().has_value());
+}
+
+TEST(AircraftStatePublisherTest, DoesNotTreatFutureSimulationTimeAsFresh) {
+    AircraftStatePublisher publisher;
+    AircraftState state;
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now() +
+                      std::chrono::seconds(1);
+
+    SensorFusionMetadata metadata;
+    metadata.valid = true;
+    metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    metadata.quality_factor = 1.0;
+    metadata.confidence = 1.0;
+    metadata.fusion_time = state.timestamp;
+
+    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::OK);
+    EXPECT_FALSE(publisher.isFresh(std::chrono::milliseconds(100)));
 }
 
 // Test sensor interface initialization

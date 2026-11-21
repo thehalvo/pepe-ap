@@ -634,6 +634,13 @@ struct FusedStateSnapshot {
     SensorFusionMetadata metadata;
 };
 
+struct AircraftStatePublication {
+    AircraftState state;
+    SensorFusionMetadata metadata;
+    uint64_t sequence_number = 0;
+    TimePoint published_at{};
+};
+
 /**
  * @brief Status code for function returns
  */

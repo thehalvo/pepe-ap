@@ -2,6 +2,7 @@
 #define DATA_FUSION_H
 
 #include "ap_types.h"
+#include "aircraft_state_publisher.h"
 #include "sensor_accuracy_validation.h"
 #include "time_synchronization.h"
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 #include <Eigen/Dense>
 
@@ -422,6 +424,12 @@ public:
 
     SensorFusionMetadata getFusedStateMetadata() const;
 
+    std::optional<AircraftStatePublication> getLatestPublishedState() const;
+
+    bool isLatestPublishedStateFresh(
+        std::chrono::steady_clock::duration maximum_age,
+        TimePoint now = std::chrono::steady_clock::now()) const;
+
     SensorAccuracyValidation::AccuracyStatus getGPSAccuracyStatus() const;
     
     /**
@@ -489,8 +497,7 @@ private:
 
     std::vector<std::unique_ptr<DataFusionFilter>> filters_;
     std::vector<double> filter_weights_;
-    AircraftState fused_state_;
-    SensorFusionMetadata fused_state_metadata_;
+    AircraftStatePublisher state_publisher_;
     SensorAccuracyValidation gps_accuracy_validator_;
     bool initialized_;
     mutable std::mutex mutex_;
