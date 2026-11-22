@@ -207,7 +207,13 @@ int main(int argc, char** argv) {
                      "Failed to initialize AFDM FCC command interface");
         return 1;
     }
-    afdm->setFCCCommandInterface(afdm_fcc_command_interface);
+    if (afdm->setFCCCommandInterface(afdm_fcc_command_interface) !=
+        StatusCode::OK) {
+        std::cerr << "Failed to assign AFDM mode authority" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to assign AFDM mode authority");
+        return 1;
+    }
     fcc->setAFDMCommandInterface(afdm_fcc_command_interface);
     fcc->setSPS(sps);
 

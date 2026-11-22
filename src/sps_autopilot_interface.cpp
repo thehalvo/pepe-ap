@@ -27,14 +27,17 @@ bool AFDMFCCSPSAutopilotInterface::isConfigured() const {
     const auto afdm_commands = afdm->getFCCCommandInterface();
     const auto fcc_commands = fcc->getAFDMCommandInterface();
     return afdm_commands && afdm_commands == fcc_commands &&
-           afdm_commands->isActive();
+           afdm_commands->isActive() &&
+           afdm_commands->isModeAuthorityClaimed() &&
+           fcc->getModeAuthorityOwner() == FCCModeAuthorityOwner::AFDM;
 }
 
 bool AFDMFCCSPSAutopilotInterface::isAutopilotEngaged() const {
     const auto afdm = afdm_.lock();
     const auto fcc = fcc_.lock();
-    if (afdm && afdm->getCurrentState().engaged) {
-        return true;
+    if (afdm) {
+        return afdm->getCurrentState().engaged ||
+               afdm->getCurrentMode() != AutopilotMode::NONE;
     }
     return fcc && fcc->getMode() != AutopilotMode::NONE;
 }
@@ -42,10 +45,7 @@ bool AFDMFCCSPSAutopilotInterface::isAutopilotEngaged() const {
 AutopilotMode AFDMFCCSPSAutopilotInterface::getCurrentMode() const {
     const auto afdm = afdm_.lock();
     if (afdm) {
-        const AutopilotMode afdm_mode = afdm->getCurrentMode();
-        if (afdm_mode != AutopilotMode::NONE) {
-            return afdm_mode;
-        }
+        return afdm->getCurrentMode();
     }
 
     const auto fcc = fcc_.lock();
@@ -85,17 +85,19 @@ StatusCode AFDMFCCSPSAutopilotInterface::requestDisconnect(
 
     const ControlCommands neutral_commands{};
     const auto command_interface = afdm ? afdm->getFCCCommandInterface() : nullptr;
-    if (command_interface && command_interface->isActive()) {
-        AFDMFCCCommandContext context;
-        context.autopilot_engaged = false;
-        context.flight_director_active = false;
-        context.mode_status_valid = true;
-        if (afdm) {
-            context.current_flight_phase =
-                afdm->getCurrentState().current_flight_phase;
-        }
-        return command_interface->publish(
-            neutral_commands, AutopilotMode::NONE, context);
+    if (afdm && command_interface && command_interface->isActive()) {
+        AutopilotState state = afdm->getCurrentState();
+        state.engaged = false;
+        state.fd_active = false;
+        state.flight_director_on = false;
+        state.current_mode = AutopilotMode::NONE;
+        state.lateral_mode = AutopilotMode::NONE;
+        state.vertical_mode = AutopilotMode::NONE;
+        state.armed_lateral_mode = AutopilotMode::NONE;
+        state.armed_vertical_mode = AutopilotMode::NONE;
+        state.mode_transition_in_progress = false;
+        return afdm->publishCommandToFCC(
+            neutral_commands, AutopilotMode::NONE, state);
     }
 
     return fcc->setAutopilotCommands(neutral_commands, AutopilotMode::NONE);

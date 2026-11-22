@@ -555,6 +555,7 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
 
 AutopilotFlightDirector::~AutopilotFlightDirector() {
     unregisterSchedulerTasks();
+    setFCCCommandInterface(nullptr);
 }
 
 StatusCode AutopilotFlightDirector::setWarningSystem(
@@ -3891,10 +3892,36 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
     }
 }
 
-void AutopilotFlightDirector::setFCCCommandInterface(
+StatusCode AutopilotFlightDirector::setFCCCommandInterface(
     std::shared_ptr<AFDMFCCCommandInterface> command_interface) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (fcc_command_interface_ == command_interface) {
+        return StatusCode::OK;
+    }
+
+    if (command_interface) {
+        const StatusCode claim_status =
+            command_interface->claimModeAuthority(this);
+        if (claim_status != StatusCode::OK) {
+            return claim_status;
+        }
+    }
+
+    const std::shared_ptr<AFDMFCCCommandInterface> previous_interface =
+        fcc_command_interface_;
+    if (previous_interface) {
+        const StatusCode release_status =
+            previous_interface->releaseModeAuthority(this);
+        if (release_status != StatusCode::OK) {
+            if (command_interface && command_interface != previous_interface) {
+                command_interface->releaseModeAuthority(this);
+            }
+            return release_status;
+        }
+    }
     fcc_command_interface_ = std::move(command_interface);
+    return StatusCode::OK;
 }
 
 std::shared_ptr<AFDMFCCCommandInterface>
@@ -4021,8 +4048,8 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         mode_status_message);
     context.mode_status_valid = mode_status_result == StatusCode::OK;
 
-    const StatusCode publish_result = command_interface->publish(
-        commands, active_mode, context);
+    const StatusCode publish_result = command_interface->publishFromModeAuthority(
+        this, commands, active_mode, context);
     if (publish_result != StatusCode::OK) {
         return publish_result;
     }

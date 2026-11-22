@@ -158,7 +158,65 @@ bool AFDMFCCCommandInterface::isActive() const {
     return initialized_;
 }
 
+bool AFDMFCCCommandInterface::isModeAuthorityClaimed() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mode_authority_owner_ != nullptr;
+}
+
+StatusCode AFDMFCCCommandInterface::claimModeAuthority(
+    const AutopilotFlightDirector* owner) {
+    if (owner == nullptr) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (mode_authority_owner_ != nullptr && mode_authority_owner_ != owner) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+
+    if (mode_authority_owner_ == nullptr) {
+        discardQueuedMessages();
+        mode_authority_owner_ = owner;
+    }
+    return StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::releaseModeAuthority(
+    const AutopilotFlightDirector* owner) {
+    if (owner == nullptr) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (mode_authority_owner_ != owner) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+
+    discardQueuedMessages();
+    mode_authority_owner_ = nullptr;
+    return StatusCode::OK;
+}
+
 StatusCode AFDMFCCCommandInterface::publish(
+    const ControlCommands& commands,
+    AutopilotMode active_mode,
+    const AFDMFCCCommandContext& context) {
+    return publishInternal(nullptr, commands, active_mode, context);
+}
+
+StatusCode AFDMFCCCommandInterface::publishFromModeAuthority(
+    const AutopilotFlightDirector* owner,
+    const ControlCommands& commands,
+    AutopilotMode active_mode,
+    const AFDMFCCCommandContext& context) {
+    if (owner == nullptr) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    return publishInternal(owner, commands, active_mode, context);
+}
+
+StatusCode AFDMFCCCommandInterface::publishInternal(
+    const AutopilotFlightDirector* owner,
     const ControlCommands& commands,
     AutopilotMode active_mode,
     const AFDMFCCCommandContext& context) {
@@ -166,6 +224,13 @@ StatusCode AFDMFCCCommandInterface::publish(
 
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if ((mode_authority_owner_ == nullptr && owner != nullptr) ||
+        (mode_authority_owner_ != nullptr &&
+         mode_authority_owner_ != owner)) {
+        ++statistics_.rejected_messages;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
 
     if (next_sequence_number_ == std::numeric_limits<uint64_t>::max()) {
@@ -205,6 +270,11 @@ StatusCode AFDMFCCCommandInterface::publishFrame(
 
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if (mode_authority_owner_ != nullptr) {
+        ++statistics_.rejected_messages;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
 
     const StatusCode validation_status = validateMessage(
@@ -247,13 +317,19 @@ StatusCode AFDMFCCCommandInterface::publishFrame(
 StatusCode AFDMFCCCommandInterface::receive(
     AFDMFCCCommandMessage& message,
     std::chrono::milliseconds timeout) {
-    return receiveOne(message, timeout, false);
+    return receiveOne(message, timeout, false, false);
 }
 
 StatusCode AFDMFCCCommandInterface::receiveLatest(
     AFDMFCCCommandMessage& message,
     std::chrono::milliseconds timeout) {
-    return receiveOne(message, timeout, true);
+    return receiveOne(message, timeout, true, false);
+}
+
+StatusCode AFDMFCCCommandInterface::receiveLatestForFCC(
+    AFDMFCCCommandMessage& message,
+    std::chrono::milliseconds timeout) {
+    return receiveOne(message, timeout, true, true);
 }
 
 StatusCode AFDMFCCCommandInterface::peek(AFDMFCCCommandMessage& message) const {
@@ -490,7 +566,8 @@ void AFDMFCCCommandInterface::recordValidationFailure(StatusCode status) {
 StatusCode AFDMFCCCommandInterface::receiveOne(
     AFDMFCCCommandMessage& message,
     std::chrono::milliseconds timeout,
-    bool use_latest) {
+    bool use_latest,
+    bool require_mode_authority) {
     if (timeout.count() < 0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
@@ -498,6 +575,9 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
     std::unique_lock<std::mutex> lock(mutex_);
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    if (require_mode_authority && mode_authority_owner_ == nullptr) {
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
 
     const auto has_message = [this]() {
@@ -541,6 +621,13 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
     ++statistics_.received_messages;
     statistics_.last_received_sequence = last_received_sequence_;
     return StatusCode::OK;
+}
+
+void AFDMFCCCommandInterface::discardQueuedMessages() {
+    statistics_.discarded_messages += queue_size_;
+    queue_head_ = 0U;
+    queue_size_ = 0U;
+    statistics_.queue_depth = 0U;
 }
 
 StatusCode AFDMFCCCommandInterface::acceptSequence(

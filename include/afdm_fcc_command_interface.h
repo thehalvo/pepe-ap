@@ -12,6 +12,9 @@
 
 namespace ap {
 
+class AutopilotFlightDirector;
+class FlightControlComputer;
+
 struct AFDMFCCCommandContext {
     TimePoint timestamp{};
     Feet target_altitude_ft = 0.0;
@@ -101,6 +104,8 @@ public:
     StatusCode shutdown();
     bool isActive() const;
 
+    bool isModeAuthorityClaimed() const;
+
     StatusCode publish(const ControlCommands& commands,
                        AutopilotMode active_mode,
                        const AFDMFCCCommandContext& context = {});
@@ -139,15 +144,33 @@ public:
     static bool isModeValid(uint32_t mode);
 
 private:
+    friend class AutopilotFlightDirector;
+    friend class FlightControlComputer;
+
+    StatusCode claimModeAuthority(const AutopilotFlightDirector* owner);
+    StatusCode releaseModeAuthority(const AutopilotFlightDirector* owner);
+    StatusCode publishFromModeAuthority(
+        const AutopilotFlightDirector* owner,
+        const ControlCommands& commands,
+        AutopilotMode active_mode,
+        const AFDMFCCCommandContext& context);
+    StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message,
+                                   std::chrono::milliseconds timeout);
+    StatusCode publishInternal(const AutopilotFlightDirector* owner,
+                               const ControlCommands& commands,
+                               AutopilotMode active_mode,
+                               const AFDMFCCCommandContext& context);
+    StatusCode receiveOne(AFDMFCCCommandMessage& message,
+                          std::chrono::milliseconds timeout,
+                          bool use_latest,
+                          bool require_mode_authority);
     StatusCode validateMessage(const AFDMFCCCommandMessage& message,
                                uint64_t now_us,
                                bool enforce_age) const;
     void recordValidationFailure(StatusCode status);
-    StatusCode receiveOne(AFDMFCCCommandMessage& message,
-                          std::chrono::milliseconds timeout,
-                          bool use_latest);
     StatusCode acceptSequence(const AFDMFCCCommandMessage& message,
                               bool allow_gap);
+    void discardQueuedMessages();
 
     Config config_;
     mutable std::mutex mutex_;
@@ -159,6 +182,7 @@ private:
     uint64_t next_sequence_number_ = 1U;
     uint64_t last_published_sequence_ = 0U;
     uint64_t last_received_sequence_ = 0U;
+    const AutopilotFlightDirector* mode_authority_owner_ = nullptr;
     Statistics statistics_;
 };
 

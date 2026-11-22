@@ -42,14 +42,26 @@ protected:
 
 TEST_F(SPSAutopilotInterfaceTest, UsesConfiguredAFDMAndFCCInterfaces) {
     ASSERT_TRUE(adapter_->isConfigured());
+    EXPECT_EQ(fcc_->getModeAuthorityOwner(), FCCModeAuthorityOwner::AFDM);
+
+    ASSERT_EQ(afdm_->requestModeChange(AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
 
     ControlCommands autopilot_commands;
     autopilot_commands.pitch = 4.5;
     autopilot_commands.elevator = -0.2;
-    ASSERT_EQ(fcc_->setAutopilotCommands(
-                  autopilot_commands, AutopilotMode::ALTITUDE_HOLD),
+    ASSERT_EQ(afdm_->publishCommandToFCC(
+                  autopilot_commands,
+                  AutopilotMode::ALTITUDE_HOLD,
+                  afdm_->getCurrentState()),
               StatusCode::OK);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
 
+    EXPECT_EQ(fcc_->setAutopilotCommands(
+                  autopilot_commands, AutopilotMode::HEADING_HOLD),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fcc_->setMode(AutopilotMode::HEADING_HOLD),
+              StatusCode::ERROR_ACCESS_DENIED);
     ASSERT_EQ(sps_->setAutopilotInterface(adapter_.get()), StatusCode::OK);
     const AutopilotCoordinationState state =
         sps_->getAutopilotCoordinationState();
@@ -68,12 +80,18 @@ TEST_F(SPSAutopilotInterfaceTest, UsesConfiguredAFDMAndFCCInterfaces) {
 }
 
 TEST_F(SPSAutopilotInterfaceTest, DisconnectPublishesNeutralFCCCommand) {
+    ASSERT_EQ(afdm_->requestModeChange(AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+
     ControlCommands autopilot_commands;
     autopilot_commands.pitch = 3.0;
     autopilot_commands.elevator = -0.3;
-    ASSERT_EQ(fcc_->setAutopilotCommands(
-                  autopilot_commands, AutopilotMode::ALTITUDE_HOLD),
+    ASSERT_EQ(afdm_->publishCommandToFCC(
+                  autopilot_commands,
+                  AutopilotMode::ALTITUDE_HOLD,
+                  afdm_->getCurrentState()),
               StatusCode::OK);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
 
     ASSERT_EQ(adapter_->requestDisconnect(
                   AutopilotDisconnectReason::STICK_PUSHER_ACTIVE),

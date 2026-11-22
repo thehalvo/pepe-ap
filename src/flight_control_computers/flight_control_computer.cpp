@@ -832,6 +832,11 @@ WatchdogStatus FlightControlComputer::getWatchdogStatus() const {
 StatusCode FlightControlComputer::setMode(AutopilotMode mode) {
     std::lock_guard<std::mutex> lock(data_mutex_);
 
+    if (afdm_command_interface_) {
+        pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+
     // Check if mode is actually changing
     if (mode != current_mode_) {
         AutopilotMode previous_mode = current_mode_;
@@ -861,6 +866,13 @@ StatusCode FlightControlComputer::setMode(AutopilotMode mode) {
     }
 
     return StatusCode::OK;
+}
+
+FCCModeAuthorityOwner FlightControlComputer::getModeAuthorityOwner() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return afdm_command_interface_
+        ? FCCModeAuthorityOwner::AFDM
+        : FCCModeAuthorityOwner::FCC;
 }
 
 // Get the current autopilot mode
@@ -4106,6 +4118,12 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
 
     std::lock_guard<std::mutex> lock(data_mutex_);
 
+    if (afdm_command_interface_) {
+        pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
+        pilot_input_metrics_["unauthorized_command_write_attempts"] += 1.0;
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+
     // Store autopilot commands
     autopilot_commands_ = autopilot_commands;
     afdm_command_available_ = false;
@@ -4144,7 +4162,23 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
 void FlightControlComputer::setAFDMCommandInterface(
     std::shared_ptr<AFDMFCCCommandInterface> command_interface) {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (afdm_command_interface_ == command_interface) {
+        return;
+    }
+
     afdm_command_interface_ = std::move(command_interface);
+    current_mode_ = AutopilotMode::NONE;
+    autopilot_commands_ = ControlCommands{};
+    afdm_command_available_ = false;
+    afdm_mode_status_valid_ = false;
+    afdm_autopilot_engaged_ = false;
+    afdm_flight_director_active_ = false;
+    afdm_autothrottle_engaged_ = false;
+    afdm_mode_transition_in_progress_ = false;
+    active_lateral_mode_ = AutopilotMode::NONE;
+    active_vertical_mode_ = AutopilotMode::NONE;
+    armed_lateral_mode_ = AutopilotMode::NONE;
+    armed_vertical_mode_ = AutopilotMode::NONE;
 }
 
 std::shared_ptr<AFDMFCCCommandInterface>
@@ -4170,7 +4204,7 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     }
 
     AFDMFCCCommandMessage message;
-    const StatusCode receive_status = command_interface->receiveLatest(
+    const StatusCode receive_status = command_interface->receiveLatestForFCC(
         message, std::chrono::milliseconds(0));
     if (receive_status != StatusCode::OK) {
         if (receive_status != StatusCode::ERROR_TIMEOUT &&
@@ -4187,6 +4221,11 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         static_cast<AutopilotMode>(message.active_mode);
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
+        if (afdm_command_interface_ != command_interface ||
+            !command_interface->isModeAuthorityClaimed()) {
+            pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
+            return StatusCode::ERROR_ACCESS_DENIED;
+        }
         autopilot_commands_ = message.control_commands;
         current_mode_ = active_mode;
         control_commands_ = message.control_commands;

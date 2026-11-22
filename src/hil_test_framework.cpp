@@ -198,7 +198,12 @@ bool HILTestFramework::initialize(const HILTestConfig& config) {
         fcc_->setAFDMCommandInterface(afdm_fcc_command_interface_);
     }
     if (afd_) {
-        afd_->setFCCCommandInterface(afdm_fcc_command_interface_);
+        const StatusCode authority_status =
+            afd_->setFCCCommandInterface(afdm_fcc_command_interface_);
+        if (authority_status != StatusCode::OK) {
+            std::cerr << "Failed to assign AFDM mode authority" << std::endl;
+            return false;
+        }
     }
     
     // Initialize data logger if enabled

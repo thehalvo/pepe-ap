@@ -168,8 +168,13 @@ TEST_F(AFDMFCCCommandInterfaceTest, AFDMPublishesThroughConnectedInterface) {
     ASSERT_EQ(interface->initialize(), StatusCode::OK);
 
     AutopilotFlightDirector afd(AircraftConfiguration{});
-    afd.setFCCCommandInterface(interface);
+    ASSERT_EQ(afd.setFCCCommandInterface(interface), StatusCode::OK);
     ASSERT_TRUE(afd.isFCCCommandInterfaceConnected());
+    EXPECT_TRUE(interface->isModeAuthorityClaimed());
+
+    EXPECT_EQ(interface->publish(
+                  createCommands(), AutopilotMode::GO_AROUND),
+              StatusCode::ERROR_ACCESS_DENIED);
 
     AutopilotState state;
     state.engaged = true;
@@ -208,18 +213,73 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
     auto interface = std::make_shared<AFDMFCCCommandInterface>();
     ASSERT_EQ(interface->initialize(), StatusCode::OK);
 
+    AutopilotFlightDirector afd(AircraftConfiguration{});
+    ASSERT_EQ(afd.setFCCCommandInterface(interface), StatusCode::OK);
+
+    FlightControlComputer fcc(50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(interface);
+    EXPECT_EQ(fcc.getModeAuthorityOwner(), FCCModeAuthorityOwner::AFDM);
+
+    const ControlCommands commands = createCommands();
+    EXPECT_EQ(fcc.setMode(AutopilotMode::GO_AROUND),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fcc.setAutopilotCommands(commands, AutopilotMode::GO_AROUND),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+
+    AutopilotState state;
+    state.engaged = true;
+    state.fd_active = true;
+    state.target_altitude = 10000.0;
+    state.target_heading = 45.0;
+    state.current_flight_phase = FlightPhase::CRUISE;
+    ASSERT_EQ(afd.publishCommandToFCC(
+                  commands, AutopilotMode::ALTITUDE_HOLD, state),
+              StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_DOUBLE_EQ(fcc.getControlCommands().elevator, commands.elevator);
+    EXPECT_DOUBLE_EQ(fcc.getControlCommands().aileron, commands.aileron);
+    EXPECT_TRUE(fcc.isAFDMCommandInterfaceConnected());
+
+    EXPECT_EQ(fcc.setMode(AutopilotMode::NONE),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+
+    EXPECT_EQ(afd.setFCCCommandInterface(nullptr), StatusCode::OK);
+    fcc.setAFDMCommandInterface(nullptr);
+    EXPECT_EQ(fcc.getModeAuthorityOwner(), FCCModeAuthorityOwner::FCC);
+    EXPECT_EQ(fcc.setMode(AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(interface->shutdown(), StatusCode::OK);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, RejectsUnownedCommandsAndDuplicateModeOwner) {
+    auto interface = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(interface->initialize(), StatusCode::OK);
+
     FlightControlComputer fcc(50.0);
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     fcc.setAFDMCommandInterface(interface);
 
     const ControlCommands commands = createCommands();
-    ASSERT_EQ(interface->publish(commands, AutopilotMode::GO_AROUND),
+    ASSERT_EQ(interface->publish(commands, AutopilotMode::ALTITUDE_HOLD),
               StatusCode::OK);
-    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
-    EXPECT_EQ(fcc.getMode(), AutopilotMode::GO_AROUND);
-    EXPECT_DOUBLE_EQ(fcc.getControlCommands().elevator, commands.elevator);
-    EXPECT_DOUBLE_EQ(fcc.getControlCommands().aileron, commands.aileron);
-    EXPECT_TRUE(fcc.isAFDMCommandInterfaceConnected());
+    EXPECT_EQ(fcc.processAFDMCommandInterface(),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+
+    AutopilotFlightDirector first_owner(AircraftConfiguration{});
+    AutopilotFlightDirector second_owner(AircraftConfiguration{});
+    ASSERT_EQ(first_owner.setFCCCommandInterface(interface), StatusCode::OK);
+    EXPECT_EQ(second_owner.setFCCCommandInterface(interface),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_TRUE(first_owner.isFCCCommandInterfaceConnected());
+    EXPECT_FALSE(second_owner.isFCCCommandInterfaceConnected());
+    EXPECT_EQ(interface->publish(commands, AutopilotMode::HEADING_HOLD),
+              StatusCode::ERROR_ACCESS_DENIED);
+
+    fcc.setAFDMCommandInterface(nullptr);
     ASSERT_EQ(interface->shutdown(), StatusCode::OK);
 }
 

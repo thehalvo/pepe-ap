@@ -1251,7 +1251,7 @@ public:
     ControlCommands generateControlCommands(const AircraftState& state,
                                           const ControlCommands& pilot_input);
 
-    void setFCCCommandInterface(
+    StatusCode setFCCCommandInterface(
         std::shared_ptr<AFDMFCCCommandInterface> command_interface);
 
     std::shared_ptr<AFDMFCCCommandInterface> getFCCCommandInterface() const;

@@ -37,6 +37,11 @@ class ActiveHealthMonitor;
 
 namespace ap {
 
+enum class FCCModeAuthorityOwner : uint8_t {
+    FCC = 0,
+    AFDM = 1
+};
+
 // Forward declarations
 class ControlLawManager;
 class RedundancyManager;
@@ -287,6 +292,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode setMode(AutopilotMode mode);
+
+    FCCModeAuthorityOwner getModeAuthorityOwner() const;
     
     /**
      * @brief Get the current autopilot mode

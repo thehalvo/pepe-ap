@@ -1361,8 +1361,10 @@ StatusCode AutolandSystem::integrateWithFCC(const AutolandGuidanceCommands& guid
             ap_mode = AutopilotMode::LANDING; // Assuming LANDING mode exists
         }
         
-        // Set FCC mode
-        StatusCode mode_result = fcc_->setMode(ap_mode);
+        // Request mode changes through the AFDM when it is configured.
+        StatusCode mode_result = afd_
+            ? afd_->requestModeChange(ap_mode)
+            : fcc_->setMode(ap_mode);
         if (mode_result != StatusCode::SUCCESS) {
             return mode_result;
         }
