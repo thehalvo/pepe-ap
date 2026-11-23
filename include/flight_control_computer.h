@@ -16,6 +16,7 @@
 #include "watchdog_monitor.h"
 #include "wcet_analysis_tools.h"
 #include "execution_budget.h"
+#include "protection_command_arbiter.h"
 #include "processor_utilization_meter.h"
 #include "hal/board_support_package.h"
 #include "hal/platform/platform_hal.h"
@@ -1370,7 +1371,8 @@ private:
 
     ControlCommands applyProtectionCommands(
         const ControlCommands& commands,
-        const AircraftState& state);
+        const AircraftState& state,
+        bool protection_state_valid);
 
     static SensorData normalizeSensorData(const SensorData& sensor_data);
 
@@ -1556,6 +1558,7 @@ private:
     std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator_;
     std::shared_ptr<AFDSPSCoordinationModule> afd_sps_coordinator_;
     std::shared_ptr<FEPStallProtectionCoordinator> fep_sps_coordinator_;
+    ProtectionCommandArbiter protection_command_arbiter_;
 
     // Control surface deflection components
     std::unique_ptr<ControlSurfaceMixer> control_surface_mixer_;

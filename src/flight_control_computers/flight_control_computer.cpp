@@ -1712,11 +1712,6 @@ void FlightControlComputer::controlLoop() {
                 commands = ControlCommands{};
             }
 
-            if (runtime_checkpoint() && healthy_ &&
-                sensor_processing_status == StatusCode::OK &&
-                !sensor_input_rejected) {
-                commands = applyProtectionCommands(commands, sensor_data.state);
-            }
         }
         auto control_end = steady_clock::now();
         timing_breakdown.controlLawComputationTime =
@@ -1724,6 +1719,13 @@ void FlightControlComputer::controlLoop() {
         timing_breakdown.crossChannelCheckTime = 0.0; // Included in control law computation
 
         // Convert control commands to control surface deflections
+        commands = applyProtectionCommands(
+            commands,
+            sensor_data.state,
+            sensor_data_available &&
+                sensor_processing_status == StatusCode::OK &&
+                !sensor_input_rejected);
+
         ControlSurfaceDeflections surface_deflections;
         if (runtime_checkpoint() && control_surface_mixer_) {
             double dt = cycle_time_ms_ / 1000.0;  // Convert to seconds
@@ -2162,7 +2164,8 @@ StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& s
 
 ControlCommands FlightControlComputer::applyProtectionCommands(
     const ControlCommands& commands,
-    const AircraftState& state) {
+    const AircraftState& state,
+    bool protection_state_valid) {
     std::shared_ptr<FlightEnvelopeProtection> fep;
     std::shared_ptr<StallProtectionSystem> sps;
     std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator;
@@ -2174,22 +2177,21 @@ ControlCommands FlightControlComputer::applyProtectionCommands(
         fcc_fep_coordinator = fcc_fep_coordinator_;
     }
 
-    ControlCommands protected_commands = commands;
+    const ProtectionCommandArbitrationResult arbitration =
+        protection_command_arbiter_.arbitrate(
+            commands,
+            state,
+            fep.get(),
+            sps.get(),
+            fcc_fep_coordinator.get(),
+            protection_state_valid);
 
-    if (fcc_fep_coordinator) {
-        protected_commands = fcc_fep_coordinator->coordinate(
-            protected_commands, state);
-    } else if (fep) {
-        protected_commands = fep->protectCommands(protected_commands);
+    if (!arbitration.command_valid) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Protection command arbiter rejected a nonfinite command");
     }
 
-    // Apply stall protection after envelope coordination so its corrective
-    // elevator command reaches the actuator path.
-    if (sps) {
-        protected_commands = sps->protectCommands(protected_commands);
-    }
-
-    return protected_commands;
+    return arbitration.commands;
 }
 
 // Generate control commands based on current mode and state

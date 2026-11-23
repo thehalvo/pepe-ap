@@ -1,0 +1,42 @@
+#ifndef PROTECTION_COMMAND_ARBITER_H
+#define PROTECTION_COMMAND_ARBITER_H
+
+#include "ap_types.h"
+#include <cstdint>
+
+namespace ap {
+
+class FlightEnvelopeProtection;
+class StallProtectionSystem;
+class FCCFEPCoordinationModule;
+
+enum class ProtectionCommandSource : uint8_t {
+    CONTROL_LAW,
+    FLIGHT_ENVELOPE,
+    STALL_PROTECTION,
+    COMBINED,
+    FAIL_SAFE
+};
+
+struct ProtectionCommandArbitrationResult {
+    ControlCommands commands{};
+    ProtectionCommandSource source = ProtectionCommandSource::CONTROL_LAW;
+    bool command_valid = true;
+    bool protection_active = false;
+    bool command_limited = false;
+};
+
+class ProtectionCommandArbiter {
+public:
+    ProtectionCommandArbitrationResult arbitrate(
+        const ControlCommands& control_law_commands,
+        const AircraftState& state,
+        FlightEnvelopeProtection* fep,
+        StallProtectionSystem* sps,
+        FCCFEPCoordinationModule* fep_coordinator,
+        bool protection_state_valid) const;
+};
+
+} // namespace ap
+
+#endif

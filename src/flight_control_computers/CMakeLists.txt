@@ -4,6 +4,7 @@ find_package(Eigen3 REQUIRED NO_MODULE)
 # Create the Flight Control Computer (FCC) library
 add_library(fcc STATIC
     flight_control_computer.cpp
+    protection_command_arbiter.cpp
     ../fep_stall_protection_coordinator.cpp
     processor_utilization_meter.cpp
     mode_specific_control_laws.cpp

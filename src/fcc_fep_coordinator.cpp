@@ -76,12 +76,13 @@ FCCCoordinator::FCCCoordinator(std::shared_ptr<FlightControlComputer> fcc)
 
 CoordinationPriority FCCCoordinator::getCurrentPriority() const {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    const auto fcc = fcc_.lock();
 
-    if (!fcc_ || fcc_->isInSafeState() || fcc_->isInFailsafeMode()) {
+    if (!fcc || fcc->isInSafeState() || fcc->isInFailsafeMode()) {
         return CoordinationPriority::CRITICAL_SAFETY;
     }
 
-    if (!fcc_->isHealthy()) {
+    if (!fcc->isHealthy()) {
         return CoordinationPriority::OPTIMIZATION;
     }
 
@@ -112,7 +113,8 @@ std::map<std::string, double> FCCCoordinator::getCoordinationState() const {
 
     std::map<std::string, double> state;
 
-    if (!fcc_) {
+    const auto fcc = fcc_.lock();
+    if (!fcc) {
         state["fcc_healthy"] = 0.0;
         state["fcc_degraded"] = 1.0;
         state["fcc_cpu_usage"] = 100.0;
@@ -120,10 +122,10 @@ std::map<std::string, double> FCCCoordinator::getCoordinationState() const {
         return state;
     }
 
-    state["fcc_healthy"] = fcc_->isHealthy() ? 1.0 : 0.0;
-    state["fcc_degraded"] = (fcc_->isInSafeState() || fcc_->isInFailsafeMode()) ? 1.0 : 0.0;
-    state["fcc_cpu_usage"] = fcc_->getCpuUtilization();
-    state["fcc_cycle_ms"] = fcc_->getLastExecutionDuration();
+    state["fcc_healthy"] = fcc->isHealthy() ? 1.0 : 0.0;
+    state["fcc_degraded"] = (fcc->isInSafeState() || fcc->isInFailsafeMode()) ? 1.0 : 0.0;
+    state["fcc_cpu_usage"] = fcc->getCpuUtilization();
+    state["fcc_cycle_ms"] = fcc->getLastExecutionDuration();
 
     return state;
 }
@@ -226,11 +228,12 @@ StatusCode FCCFEPCoordinationModule::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Create and register coordinators
-    if (!fcc_ || !fep_ || !framework_) {
+    const auto fcc = fcc_.lock();
+    if (!fcc || !fep_ || !framework_) {
         return StatusCode::INVALID_ARGUMENT;
     }
 
-    fcc_coordinator_ = std::make_shared<FCCCoordinator>(fcc_);
+    fcc_coordinator_ = std::make_shared<FCCCoordinator>(fcc);
     fep_coordinator_ = std::make_shared<FEPCoordinator>(fep_);
 
     auto status = framework_->registerSystem(fcc_coordinator_);
@@ -265,7 +268,8 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     auto start_time = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (!fcc_ || !fep_ || !framework_) {
+    const auto fcc = fcc_.lock();
+    if (!fcc || !fep_ || !framework_) {
         return fcc_commands;
     }
 

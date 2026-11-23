@@ -1,0 +1,278 @@
+#include "protection_command_arbiter.h"
+
+#include "fcc_fep_coordinator.h"
+#include "flight_envelope_protection.h"
+#include "stall_protection.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+
+namespace ap {
+namespace {
+
+struct ProtectionAuthority {
+    ProtectionStatus status;
+    bool reported_active = false;
+    bool aoa_limit_active = false;
+};
+
+constexpr std::array<double ControlCommands::*, 22> COMMAND_FIELDS = {
+    &ControlCommands::elevator,
+    &ControlCommands::aileron,
+    &ControlCommands::rudder,
+    &ControlCommands::throttle,
+    &ControlCommands::pitch,
+    &ControlCommands::roll,
+    &ControlCommands::yaw,
+    &ControlCommands::pitch_trim,
+    &ControlCommands::yaw_trim,
+    &ControlCommands::elevator_trim,
+    &ControlCommands::aileron_trim,
+    &ControlCommands::rudder_trim,
+    &ControlCommands::flaps,
+    &ControlCommands::gear,
+    &ControlCommands::speedbrake,
+    &ControlCommands::spoilers,
+    &ControlCommands::pitch_rate_command,
+    &ControlCommands::roll_rate_command,
+    &ControlCommands::yaw_rate_command,
+    &ControlCommands::speed_change_command,
+    &ControlCommands::pitch_angle_command,
+    &ControlCommands::bank_angle_command
+};
+
+bool commandsAreFinite(const ControlCommands& commands) {
+    return std::all_of(COMMAND_FIELDS.begin(), COMMAND_FIELDS.end(),
+        [&commands](double ControlCommands::*field) {
+            return std::isfinite(commands.*field);
+    });
+}
+
+bool commandsDiffer(const ControlCommands& left, const ControlCommands& right) {
+    return std::any_of(COMMAND_FIELDS.begin(), COMMAND_FIELDS.end(),
+        [&left, &right](double ControlCommands::*field) {
+            return left.*field != right.*field;
+    });
+}
+
+void updateAuthority(ProtectionAuthority& authority,
+                     const ProtectionStatus& candidate) {
+    if (!candidate.active) {
+        return;
+    }
+
+    authority.reported_active = true;
+    if (!authority.status.active ||
+        static_cast<int>(candidate.priority) >
+            static_cast<int>(authority.status.priority) ||
+        (candidate.priority == authority.status.priority &&
+         candidate.activation_time < authority.status.activation_time)) {
+        authority.status = candidate;
+    }
+}
+
+ProtectionAuthority getFEPAuthority(
+    const FlightEnvelopeProtection* fep,
+    const FCCFEPCoordinationModule* coordinator) {
+    ProtectionAuthority authority;
+
+    if (fep) {
+        for (const auto& limit : fep->getLimits()) {
+            const ProtectionStatus status = fep->getProtectionStatus(limit.type);
+            updateAuthority(authority, status);
+            if (status.active &&
+                (limit.type == LimitType::MAX_AOA ||
+                 limit.type == LimitType::MIN_AOA)) {
+                authority.aoa_limit_active = true;
+            }
+        }
+    }
+
+    if (coordinator && (!fep || authority.reported_active)) {
+        const ProtectionStatus status =
+            coordinator->getCurrentState().active_protection;
+        updateAuthority(authority, status);
+    }
+
+    return authority;
+}
+
+bool selectStallProtection(const ProtectionAuthority& fep_authority,
+                           const ProtectionAuthority& sps_authority) {
+    const int fep_priority = static_cast<int>(fep_authority.status.priority);
+    const int sps_priority = static_cast<int>(sps_authority.status.priority);
+
+    if (sps_priority > fep_priority) {
+        return true;
+    }
+    if (fep_priority > sps_priority) {
+        return false;
+    }
+
+    if (sps_authority.reported_active && !fep_authority.reported_active) {
+        return true;
+    }
+    if (fep_authority.reported_active && !sps_authority.reported_active) {
+        return false;
+    }
+
+    if (fep_authority.aoa_limit_active &&
+        sps_authority.status.system == ProtectionSystem::STALL_PROTECTION) {
+        return true;
+    }
+
+    if (fep_authority.reported_active && sps_authority.reported_active &&
+        fep_authority.status.activation_time !=
+            sps_authority.status.activation_time) {
+        return sps_authority.status.activation_time <
+               fep_authority.status.activation_time;
+    }
+
+    return true;
+}
+
+bool limitCommands(ControlCommands& commands) {
+    bool limited = false;
+    const auto apply_limit = [&limited](double& value, double minimum, double maximum) {
+        const double limited_value = std::clamp(value, minimum, maximum);
+        limited = limited || limited_value != value;
+        value = limited_value;
+    };
+
+    apply_limit(commands.elevator, -1.0, 1.0);
+    apply_limit(commands.aileron, -1.0, 1.0);
+    apply_limit(commands.rudder, -1.0, 1.0);
+    apply_limit(commands.pitch_trim, -1.0, 1.0);
+    apply_limit(commands.yaw_trim, -1.0, 1.0);
+    apply_limit(commands.elevator_trim, -1.0, 1.0);
+    apply_limit(commands.aileron_trim, -1.0, 1.0);
+    apply_limit(commands.rudder_trim, -1.0, 1.0);
+    apply_limit(commands.throttle, 0.0, 1.0);
+    apply_limit(commands.flaps, 0.0, 1.0);
+    apply_limit(commands.gear, 0.0, 1.0);
+    apply_limit(commands.speedbrake, 0.0, 1.0);
+    apply_limit(commands.spoilers, 0.0, 1.0);
+
+    return limited;
+}
+
+ProtectionCommandArbitrationResult failSafeResult() {
+    ProtectionCommandArbitrationResult result;
+    result.commands = ControlCommands{};
+    result.source = ProtectionCommandSource::FAIL_SAFE;
+    result.command_valid = false;
+    return result;
+}
+
+} // namespace
+
+ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
+    const ControlCommands& control_law_commands,
+    const AircraftState& state,
+    FlightEnvelopeProtection* fep,
+    StallProtectionSystem* sps,
+    FCCFEPCoordinationModule* fep_coordinator,
+    bool protection_state_valid) const {
+    if (!commandsAreFinite(control_law_commands)) {
+        return failSafeResult();
+    }
+
+    ProtectionCommandArbitrationResult result;
+    result.commands = control_law_commands;
+    result.command_limited = limitCommands(result.commands);
+
+    if (!protection_state_valid) {
+        return result;
+    }
+
+    ControlCommands fep_commands = result.commands;
+    ProtectionAuthority fep_authority;
+    if (fep_coordinator) {
+        fep_commands = fep_coordinator->coordinate(fep_commands, state);
+        fep_authority = getFEPAuthority(fep, fep_coordinator);
+    } else if (fep) {
+        fep_commands = fep->protectCommands(fep_commands);
+        fep_authority = getFEPAuthority(fep, nullptr);
+    }
+
+    if (!commandsAreFinite(fep_commands)) {
+        return failSafeResult();
+    }
+    const bool fep_changed = commandsDiffer(result.commands, fep_commands);
+    if (fep_changed && !fep_authority.status.active) {
+        fep_authority.status.active = true;
+        fep_authority.status.priority = ProtectionPriority::MEDIUM;
+        fep_authority.status.system = ProtectionSystem::PITCH_PROTECTION;
+    }
+
+    ControlCommands sps_commands = result.commands;
+    ProtectionAuthority sps_authority;
+    if (sps) {
+        sps_commands = sps->protectCommands(result.commands);
+        sps_authority.status = sps->getProtectionStatus();
+        sps_authority.reported_active = sps_authority.status.active;
+    }
+
+    if (!commandsAreFinite(sps_commands)) {
+        return failSafeResult();
+    }
+    const bool sps_changed = commandsDiffer(result.commands, sps_commands);
+    if (sps_changed && !sps_authority.status.active) {
+        sps_authority.status.active = true;
+        sps_authority.status.priority = ProtectionPriority::MEDIUM;
+        sps_authority.status.system = ProtectionSystem::STALL_PROTECTION;
+    }
+
+    const bool prefer_sps = selectStallProtection(fep_authority, sps_authority);
+    bool selected_fep = false;
+    bool selected_sps = false;
+    if (fep_changed || sps_changed) {
+        for (double ControlCommands::*field : COMMAND_FIELDS) {
+            const double base_value = result.commands.*field;
+            const double fep_value = fep_commands.*field;
+            const double sps_value = sps_commands.*field;
+            const bool fep_changed_field = fep_value != base_value;
+            const bool sps_changed_field = sps_value != base_value;
+
+            if (fep_changed_field && sps_changed_field) {
+                if (fep_value == sps_value) {
+                    result.commands.*field = fep_value;
+                    selected_sps = prefer_sps;
+                    selected_fep = !prefer_sps;
+                } else if (prefer_sps) {
+                    result.commands.*field = sps_value;
+                    selected_sps = true;
+                } else {
+                    result.commands.*field = fep_value;
+                    selected_fep = true;
+                }
+            } else if (fep_changed_field) {
+                result.commands.*field = fep_value;
+                selected_fep = true;
+            } else if (sps_changed_field) {
+                result.commands.*field = sps_value;
+                selected_sps = true;
+            }
+        }
+    }
+
+    if (selected_fep && selected_sps) {
+        result.source = ProtectionCommandSource::COMBINED;
+    } else if (selected_sps) {
+        result.source = ProtectionCommandSource::STALL_PROTECTION;
+    } else if (selected_fep) {
+        result.source = ProtectionCommandSource::FLIGHT_ENVELOPE;
+    }
+
+    result.protection_active = fep_authority.status.active ||
+                               sps_authority.status.active;
+    if (!commandsAreFinite(result.commands)) {
+        return failSafeResult();
+    }
+    result.command_limited = limitCommands(result.commands) ||
+                             result.command_limited;
+    return result;
+}
+
+} // namespace ap

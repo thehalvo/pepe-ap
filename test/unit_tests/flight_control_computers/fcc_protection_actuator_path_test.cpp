@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,14 +72,36 @@ public:
     ControlCommands protectCommands(const ControlCommands& commands) override {
         received_elevator.store(commands.elevator, std::memory_order_release);
         ControlCommands protected_commands = commands;
-        protected_commands.elevator = commands.elevator + 0.5;
+        protected_commands.elevator = commands.elevator +
+            elevator_offset.load(std::memory_order_acquire);
+        if (change_aileron.load(std::memory_order_acquire)) {
+            protected_commands.aileron = commands.aileron + 0.2;
+        }
+        if (emit_nonfinite.load(std::memory_order_acquire)) {
+            protected_commands.elevator = std::numeric_limits<double>::quiet_NaN();
+        }
         protect_count.fetch_add(1, std::memory_order_release);
         return protected_commands;
+    }
+
+    ProtectionStatus getProtectionStatus() const override {
+        ProtectionStatus status;
+        status.system = ProtectionSystem::STALL_PROTECTION;
+        status.active = status_active.load(std::memory_order_acquire);
+        status.priority = static_cast<ProtectionPriority>(
+            status_priority.load(std::memory_order_acquire));
+        return status;
     }
 
     std::atomic<int> update_count{0};
     std::atomic<int> protect_count{0};
     std::atomic<double> received_elevator{0.0};
+    std::atomic<bool> status_active{false};
+    std::atomic<double> elevator_offset{0.5};
+    std::atomic<bool> change_aileron{false};
+    std::atomic<int> status_priority{
+        static_cast<int>(ProtectionPriority::NONE)};
+    std::atomic<bool> emit_nonfinite{false};
     AircraftState last_state{};
 };
 
@@ -215,11 +238,11 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     EXPECT_GT(fep->protect_count.load(std::memory_order_acquire), 0);
     EXPECT_GT(sps->protect_count.load(std::memory_order_acquire), 0);
     EXPECT_FALSE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
-    EXPECT_EQ(fep->protect_count.load(std::memory_order_acquire),
-              fep->update_count.load(std::memory_order_acquire));
     EXPECT_NEAR(sps->received_elevator.load(std::memory_order_acquire),
-                0.25, 1e-9);
-    EXPECT_NEAR(fcc->getControlCommands().elevator, 0.75, 1e-9);
+                fep->received_elevator.load(std::memory_order_acquire), 1e-9);
+    EXPECT_NEAR(fcc->getControlCommands().elevator,
+                fep->received_elevator.load(std::memory_order_acquire) + 0.5,
+                1e-9);
     EXPECT_GT(actuator->sendCount(), 0);
 
     const auto commands = fcc->getControlSurfaceActuatorManager()->getCurrentCommands();
@@ -234,6 +257,83 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     EXPECT_GT(elevator_command->command.position, 10.0);
     EXPECT_NEAR(elevator_command->command.position,
                 actuator->lastCommand().position, 1e-9);
+}
+
+TEST(FCCProtectionActuatorPathTest, ResolvesConflictingProtectionByPriority) {
+    AircraftConfiguration config;
+    RecordingFEP fep(config);
+    RecordingSPS sps(config);
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = -0.25;
+    requested.valid = true;
+    AircraftState state;
+
+    fep.protection_active.store(true, std::memory_order_release);
+    sps.status_active.store(true, std::memory_order_release);
+    sps.status_priority.store(
+        static_cast<int>(ProtectionPriority::LOW), std::memory_order_release);
+    sps.elevator_offset.store(0.75, std::memory_order_release);
+    sps.change_aileron.store(true, std::memory_order_release);
+    requested.aileron = 0.1;
+
+    auto result = arbiter.arbitrate(
+        requested, state, &fep, &sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_TRUE(result.protection_active);
+    EXPECT_EQ(result.source, ProtectionCommandSource::COMBINED);
+    EXPECT_NEAR(result.commands.elevator, 0.25, 1e-9);
+    EXPECT_NEAR(result.commands.aileron, 0.3, 1e-9);
+
+    sps.status_priority.store(
+        static_cast<int>(ProtectionPriority::EMERGENCY),
+        std::memory_order_release);
+    result = arbiter.arbitrate(
+        requested, state, &fep, &sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::STALL_PROTECTION);
+    EXPECT_NEAR(result.commands.elevator, 0.5, 1e-9);
+    EXPECT_NEAR(result.commands.aileron, 0.3, 1e-9);
+}
+
+TEST(FCCProtectionActuatorPathTest, DoesNotUseStaleProtectionState) {
+    AircraftConfiguration config;
+    RecordingFEP fep(config);
+    RecordingSPS sps(config);
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = 1.5;
+    requested.valid = true;
+
+    const auto result = arbiter.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, false);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_FALSE(result.protection_active);
+    EXPECT_TRUE(result.command_limited);
+    EXPECT_EQ(result.source, ProtectionCommandSource::CONTROL_LAW);
+    EXPECT_NEAR(result.commands.elevator, 1.0, 1e-9);
+    EXPECT_EQ(fep.protect_count.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(sps.protect_count.load(std::memory_order_acquire), 0);
+}
+
+TEST(FCCProtectionActuatorPathTest, RejectsNonfiniteProtectionCommands) {
+    AircraftConfiguration config;
+    RecordingSPS sps(config);
+    sps.emit_nonfinite.store(true, std::memory_order_release);
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = 0.2;
+    requested.valid = true;
+
+    const auto result = arbiter.arbitrate(
+        requested, AircraftState{}, nullptr, &sps, nullptr, true);
+
+    EXPECT_FALSE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FAIL_SAFE);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.0);
 }
 
 TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {

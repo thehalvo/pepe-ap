@@ -50,7 +50,7 @@ public:
     }
 
 private:
-    std::shared_ptr<FlightControlComputer> fcc_;
+    std::weak_ptr<FlightControlComputer> fcc_;
     mutable std::mutex state_mutex_;
 };
 
@@ -229,7 +229,7 @@ private:
     void updateMetrics(const FCCFEPCoordinationState& coord_state);
 
     // Components
-    std::shared_ptr<FlightControlComputer> fcc_;
+    std::weak_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<CrossSystemCoordinationFramework> framework_;
     std::shared_ptr<FCCCoordinator> fcc_coordinator_;
