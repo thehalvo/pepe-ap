@@ -2,6 +2,16 @@
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+add_executable(application_runtime_configuration_test
+    application_runtime_configuration_test.cpp
+)
+target_link_libraries(application_runtime_configuration_test PRIVATE
+    GTest::gtest_main
+    autopilot_system
+)
+add_test(NAME ApplicationRuntimeConfigurationTest
+    COMMAND application_runtime_configuration_test)
+
 # Add subdirectories for each component's unit tests
 
 # Flight Control Computers

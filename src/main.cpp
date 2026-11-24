@@ -20,6 +20,7 @@
 #include "sps_autopilot_interface.h"
 #include "advanced_fault_handling/arinc653_health_monitor.h"
 #include "aircraft_configuration.h"
+#include "application_runtime_configuration.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
 #include "cockpit_display_status_interface.h"
@@ -101,8 +102,23 @@ int main(int argc, char** argv) {
     }
     
     auto& config_manager = AircraftConfigurationManager::getInstance();
-    config_manager.loadConfiguration(selected_type);
-    const auto& aircraft_config = config_manager.getConfiguration();
+    if (!config_manager.loadConfiguration(selected_type)) {
+        std::cerr << "Failed to load aircraft configuration: "
+                  << config_manager.getLastError() << std::endl;
+        return 1;
+    }
+    const ApplicationRuntimeConfiguration runtime_config =
+        ApplicationRuntimeConfiguration::fromEnvironment(
+            config_manager.getConfiguration());
+    std::string configuration_error;
+    if (!runtime_config.validate(configuration_error)) {
+        std::cerr << "Invalid runtime configuration: " << configuration_error
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Invalid runtime configuration: " + configuration_error);
+        return 1;
+    }
+    const auto& aircraft_config = runtime_config.aircraft;
     
     std::cout << "Aircraft: " << aircraft_config.name << " (ID: " << aircraft_config.aircraft_id << ")" << std::endl;
     AP_LOG_INFO(Subsystem::GENERAL, "Aircraft: " + aircraft_config.name + " (ID: " + aircraft_config.aircraft_id + ")");
@@ -184,7 +200,8 @@ int main(int argc, char** argv) {
     autopilot::arinc653::ActiveHealthMonitor arinc653_health_monitor(nullptr);
 
     // Create flight control computer (50Hz nominal update rate)
-    auto fcc = std::make_shared<FlightControlComputer>(aircraft_config, 50.0);
+    auto fcc = std::make_shared<FlightControlComputer>(
+        aircraft_config, runtime_config.fcc_update_rate_hz);
     auto fcc_bsp = autopilot::hal::BSPFactory::create_bsp(
         autopilot::hal::BoardType::SIMULATION_BOARD);
     if (!fcc_bsp) {
@@ -257,39 +274,24 @@ int main(int argc, char** argv) {
 
     auto arinc_sensor_adapter =
         avionics::ARINC429SensorInputAdapterFactory::createDualRedundant();
-    const auto getSensorConfiguration = [](const char* variable,
-                                           const char* default_value) {
-        const char* value = std::getenv(variable);
-        return std::string(value != nullptr && value[0] != '\0' ? value
-                                                                 : default_value);
-    };
-    const std::string primary_sensor_bus_name = getSensorConfiguration(
-        "AP_SENSOR_ARINC429_PRIMARY", "application_sensor_bus_primary");
-    const std::string secondary_sensor_bus_name = getSensorConfiguration(
-        "AP_SENSOR_ARINC429_SECONDARY", "application_sensor_bus_secondary");
-    const std::string primary_aoa_sensor_id = getSensorConfiguration(
-        "AP_SENSOR_AOA_PRIMARY_ID", "");
-    const std::string secondary_aoa_sensor_id = getSensorConfiguration(
-        "AP_SENSOR_AOA_SECONDARY_ID", "");
-
     avionics::ARINC429Interface::Config primary_sensor_bus_config;
     primary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
-    primary_sensor_bus_config.port_name = primary_sensor_bus_name;
+    primary_sensor_bus_config.port_name = runtime_config.primary_sensor_bus;
     auto primary_sensor_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(primary_sensor_bus_config));
 
     avionics::ARINC429Interface::Config secondary_sensor_bus_config;
     secondary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
-    secondary_sensor_bus_config.port_name = secondary_sensor_bus_name;
+    secondary_sensor_bus_config.port_name = runtime_config.secondary_sensor_bus;
     auto secondary_sensor_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(secondary_sensor_bus_config));
 
     if (registerApplicationBusSensors(
             *sensor_interface,
-            primary_sensor_bus_name,
-            secondary_sensor_bus_name,
-            primary_aoa_sensor_id,
-            secondary_aoa_sensor_id) != StatusCode::OK) {
+            runtime_config.primary_sensor_bus,
+            runtime_config.secondary_sensor_bus,
+            runtime_config.primary_aoa_sensor_id,
+            runtime_config.secondary_aoa_sensor_id) != StatusCode::OK) {
         std::cerr << "Failed to register bus sensor sources" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to register bus sensor sources");
         return 1;
@@ -298,13 +300,14 @@ int main(int argc, char** argv) {
     auto cockpit_display_status_interface =
         std::make_shared<CockpitDisplayStatusInterface>();
     DisplayStatusConfig cockpit_display_status_config;
-    cockpit_display_status_config.update_interval = std::chrono::milliseconds(100);
+    cockpit_display_status_config.update_interval = runtime_config.display_status_interval;
     cockpit_display_status_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
-    cockpit_display_status_config.enable_redundant_transmission = true;
+    cockpit_display_status_config.enable_redundant_transmission =
+        runtime_config.redundant_display_status;
 
     avionics::ARINC429Interface::Config cockpit_display_bus_config;
     cockpit_display_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
-    cockpit_display_bus_config.port_name = "application_display_status_bus";
+    cockpit_display_bus_config.port_name = runtime_config.display_status_bus;
     auto cockpit_display_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(cockpit_display_bus_config));
 
@@ -406,10 +409,14 @@ int main(int argc, char** argv) {
     sensor_interface->enable200msValidation(true);
 
     SensorInterface::CrossSensorValidationConfig sensor_validation_config;
-    sensor_validation_config.enableCrossSensorReasonableness = false;
-    sensor_validation_config.enableCorrelationAnalysis = false;
-    sensor_validation_config.enableHealthPrediction = false;
-    sensor_validation_config.enableAnomalyDetection = true;
+    sensor_validation_config.enableCrossSensorReasonableness =
+        runtime_config.sensor_cross_reasonableness;
+    sensor_validation_config.enableCorrelationAnalysis =
+        runtime_config.sensor_correlation_analysis;
+    sensor_validation_config.enableHealthPrediction =
+        runtime_config.sensor_health_prediction;
+    sensor_validation_config.enableAnomalyDetection =
+        runtime_config.sensor_anomaly_detection;
     if (sensor_interface->initializeCrossSensorValidation(
             sensor_validation_config) != StatusCode::OK) {
         std::cerr << "Failed to initialize sensor anomaly detection" << std::endl;
@@ -529,10 +536,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "Connecting configured primary and secondary sensor buses");
     if (arinc_sensor_adapter->connectARINC429Interface(
-            primary_sensor_bus_name, primary_sensor_bus) != StatusCode::OK ||
+            runtime_config.primary_sensor_bus, primary_sensor_bus) != StatusCode::OK ||
         arinc_sensor_adapter->connectARINC429Interface(
-            secondary_sensor_bus_name, secondary_sensor_bus) != StatusCode::OK ||
+            runtime_config.secondary_sensor_bus, secondary_sensor_bus) != StatusCode::OK ||
         arinc_sensor_adapter->connectSensorInterface(sensor_interface) != StatusCode::OK ||
         arinc_sensor_adapter->connectFCC(fcc) != StatusCode::OK) {
         std::cerr << "Failed to connect ARINC sensor input path" << std::endl;
@@ -541,7 +550,8 @@ int main(int argc, char** argv) {
     }
 
     if (!sensor_interface->checkBusSensorRedundancyCompliance(
-            {primary_sensor_bus_name, secondary_sensor_bus_name})) {
+            {runtime_config.primary_sensor_bus,
+             runtime_config.secondary_sensor_bus})) {
         std::cerr << "Connected ARINC sensor paths do not satisfy redundancy requirements"
                   << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
@@ -551,10 +561,9 @@ int main(int argc, char** argv) {
 
     AP_LOG_INFO(Subsystem::GENERAL, "ARINC sensor adapter connected to sensor interface");
 
-    const char* mcp_device_path = std::getenv("AP_AFDX_DEVICE");
     AP_LOG_INFO(Subsystem::GENERAL, "Creating MCP AFDX hardware interface");
     auto mcp_afdx_hal_unique = autopilot::hal::create_afdx_hal(
-        mcp_device_path ? mcp_device_path : "");
+        runtime_config.afdx_device);
     AP_LOG_INFO(Subsystem::GENERAL, "MCP AFDX hardware interface created");
     if (!mcp_afdx_hal_unique ||
         mcp_afdx_hal_unique->initialize() !=
@@ -607,7 +616,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto nd_configuration = cockpit_display.getND()->getConfiguration();
-    nd_configuration.show_weather = false;
+    nd_configuration.show_weather = runtime_config.navigation_weather_visible;
     cockpit_display.getND()->setConfiguration(nd_configuration);
     AP_LOG_INFO(Subsystem::GENERAL,
                 "MCP PFD ND and audio interfaces connected to active runtime");
@@ -626,7 +635,8 @@ int main(int argc, char** argv) {
     std::cout << "Flight phase synchronization established between AFD and FCC" << std::endl;
 
     autopilot::arinc653::HealthMonitoringConfig arinc653_health_config;
-    arinc653_health_config.enable_automatic_recovery = false;
+    arinc653_health_config.enable_automatic_recovery =
+        runtime_config.automatic_partition_recovery;
     if (!arinc653_health_monitor.initialize(arinc653_health_config)) {
         std::cerr << "Failed to initialize ARINC 653 health monitor" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize ARINC 653 health monitor");

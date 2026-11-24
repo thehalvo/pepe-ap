@@ -1,0 +1,41 @@
+#ifndef APPLICATION_RUNTIME_CONFIGURATION_H
+#define APPLICATION_RUNTIME_CONFIGURATION_H
+
+#include "aircraft_configuration.h"
+
+#include <chrono>
+#include <string>
+
+namespace ap {
+
+struct ApplicationRuntimeConfiguration {
+    AircraftConfiguration aircraft;
+
+    double fcc_update_rate_hz = 50.0;
+    std::string primary_sensor_bus = "application_sensor_bus_primary";
+    std::string secondary_sensor_bus = "application_sensor_bus_secondary";
+    std::string primary_aoa_sensor_id;
+    std::string secondary_aoa_sensor_id;
+    std::string display_status_bus = "application_display_status_bus";
+    std::string afdx_device;
+
+    std::chrono::milliseconds display_status_interval{100};
+    bool redundant_display_status = true;
+    bool sensor_anomaly_detection = true;
+    bool sensor_cross_reasonableness = false;
+    bool sensor_correlation_analysis = false;
+    bool sensor_health_prediction = false;
+    bool automatic_partition_recovery = false;
+    bool navigation_weather_visible = false;
+
+    explicit ApplicationRuntimeConfiguration(const AircraftConfiguration& aircraft_config);
+
+    static ApplicationRuntimeConfiguration fromEnvironment(
+        const AircraftConfiguration& aircraft_config);
+
+    bool validate(std::string& error) const;
+};
+
+}
+
+#endif
