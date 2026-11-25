@@ -17,6 +17,7 @@
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <chrono>
+#include <limits>
 #include <random>
 #include <vector>
 #include <Eigen/Dense>
@@ -144,6 +145,47 @@ TEST_F(AdvancedSensorFaultDetectionTest, InitializationTest) {
     // No sensors should be isolated initially
     auto isolated_sensors = fault_detector_->getIsolatedSensors();
     EXPECT_TRUE(isolated_sensors.empty());
+}
+
+TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationReportsCurrentFaults) {
+    SensorData sensor_data = createValidSensorData();
+    ControlCommands commands;
+
+    const auto normal_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_FALSE(normal_report.hasFaults());
+    EXPECT_EQ(normal_report.highest_severity, FaultSeverity::NONE);
+
+    sensor_data.state.angle_of_attack = 25.0;
+    const auto envelope_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_TRUE(envelope_report.hasFaults());
+    EXPECT_EQ(envelope_report.highest_severity, FaultSeverity::CRITICAL);
+
+    sensor_data = createValidSensorData();
+    const auto recovered_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_FALSE(recovered_report.hasFaults());
+    EXPECT_EQ(recovered_report.highest_severity, FaultSeverity::NONE);
+}
+
+TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationDetectsInvalidCommands) {
+    SensorData sensor_data = createValidSensorData();
+    ControlCommands commands;
+    commands.elevator = std::numeric_limits<double>::quiet_NaN();
+
+    const auto report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+
+    EXPECT_TRUE(report.hasFaults());
+    EXPECT_EQ(report.highest_severity, FaultSeverity::CRITICAL);
+    EXPECT_GT(report.detection_time_ms, 0.0);
+
+    EXPECT_EQ(fault_detector_->getHighestSeverity(), FaultSeverity::CRITICAL);
+    const auto statistics = fault_detector_->getStatistics();
+    EXPECT_EQ(statistics.critical_faults, 1U);
+    EXPECT_GT(statistics.max_detection_time, 0.0);
+    EXPECT_TRUE(statistics.meets_200ms_requirement);
 }
 
 /**

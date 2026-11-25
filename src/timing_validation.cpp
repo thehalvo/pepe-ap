@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <fstream>
 #include <cmath>
+#include <cstring>
 
 namespace ap {
 
@@ -333,8 +334,30 @@ void TimingValidation::generateComplianceReport(const std::string& filename) con
 std::atomic<bool> FCCTimingValidation::continuousMonitoringEnabled_{false};
 std::atomic<size_t> FCCTimingValidation::cycleTimeViolations_{0};
 std::atomic<size_t> FCCTimingValidation::loopDelayViolations_{0};
-std::mutex FCCTimingValidation::breakdownMutex_;
-FCCTimingValidation::FCCTimingBreakdown FCCTimingValidation::latestBreakdown_{};
+std::atomic<bool> FCCTimingValidation::cycleTimeEventLatched_{false};
+std::atomic<bool> FCCTimingValidation::loopDelayEventLatched_{false};
+std::atomic_flag FCCTimingValidation::breakdownWriter_ = ATOMIC_FLAG_INIT;
+std::atomic<uint64_t> FCCTimingValidation::breakdownSequence_{0};
+std::atomic<uint64_t> FCCTimingValidation::breakdownValues_[9]{};
+std::atomic<uint64_t> FCCTimingValidation::droppedBreakdownCount_{0};
+FCCSafetyEventRecorder FCCTimingValidation::monitoringEvents_{};
+
+namespace {
+
+uint64_t encodeTimingValue(double value) noexcept {
+    uint64_t encoded = 0;
+    static_assert(sizeof(encoded) == sizeof(value), "Timing values require binary64 storage");
+    std::memcpy(&encoded, &value, sizeof(encoded));
+    return encoded;
+}
+
+double decodeTimingValue(uint64_t encoded) noexcept {
+    double value = 0.0;
+    std::memcpy(&value, &encoded, sizeof(value));
+    return value;
+}
+
+}
 
 void FCCTimingValidation::initialize() {
     auto& validator = TimingValidation::getInstance();
@@ -369,67 +392,107 @@ void FCCTimingValidation::initialize() {
 }
 
 void FCCTimingValidation::validateCycleTime(double cycleTimeMs) {
-    if (cycleTimeMs > 20.0) {
-        cycleTimeViolations_++;
-        Logger::warning("FCC cycle time warning: " + std::to_string(cycleTimeMs) + "ms > 20ms limit");
-    }
-    
-    if (continuousMonitoringEnabled_) {
-        auto& validator = TimingValidation::getInstance();
-        TimingValidation::TimingMeasurement measurement;
-        measurement.startTime = std::chrono::high_resolution_clock::now() - 
-                              std::chrono::microseconds(static_cast<long>(cycleTimeMs * 1000));
-        measurement.endTime = std::chrono::high_resolution_clock::now();
-        measurement.executionTimeMs = cycleTimeMs;
-        measurement.componentName = "FlightControlComputer";
-        measurement.functionName = "controlLoop";
-        measurement.iterationCount = 1;
-        validator.recordTiming(measurement);
+    if (!std::isfinite(cycleTimeMs) || cycleTimeMs < 0.0 || cycleTimeMs > 20.0) {
+        cycleTimeViolations_.fetch_add(1, std::memory_order_relaxed);
+        if (continuousMonitoringEnabled_.load(std::memory_order_relaxed) &&
+            !cycleTimeEventLatched_.exchange(true, std::memory_order_relaxed)) {
+            monitoringEvents_.tryRecord({
+                FCCSafetyEventCode::CYCLE_TIME_VIOLATION, 0, cycleTimeMs, 20.0});
+        }
+    } else {
+        cycleTimeEventLatched_.store(false, std::memory_order_relaxed);
     }
 }
 
 void FCCTimingValidation::validateLoopDelay(double loopDelayMs) {
-    if (loopDelayMs > 40.0) {
-        loopDelayViolations_++;
-        Logger::warning("FCC loop delay warning: " + std::to_string(loopDelayMs) + "ms > 40ms limit");
-    }
-    
-    if (continuousMonitoringEnabled_) {
-        auto& validator = TimingValidation::getInstance();
-        TimingValidation::TimingMeasurement measurement;
-        measurement.startTime = std::chrono::high_resolution_clock::now() - 
-                              std::chrono::microseconds(static_cast<long>(loopDelayMs * 1000));
-        measurement.endTime = std::chrono::high_resolution_clock::now();
-        measurement.executionTimeMs = loopDelayMs;
-        measurement.componentName = "FlightControlComputer";
-        measurement.functionName = "sensorToActuatorLoop";
-        measurement.iterationCount = 1;
-        validator.recordTiming(measurement);
+    if (!std::isfinite(loopDelayMs) || loopDelayMs < 0.0 || loopDelayMs > 40.0) {
+        loopDelayViolations_.fetch_add(1, std::memory_order_relaxed);
+        if (continuousMonitoringEnabled_.load(std::memory_order_relaxed) &&
+            !loopDelayEventLatched_.exchange(true, std::memory_order_relaxed)) {
+            monitoringEvents_.tryRecord({
+                FCCSafetyEventCode::LOOP_DELAY_VIOLATION, 0, loopDelayMs, 40.0});
+        }
+    } else {
+        loopDelayEventLatched_.store(false, std::memory_order_relaxed);
     }
 }
 
 void FCCTimingValidation::recordTimingBreakdown(const FCCTimingBreakdown& breakdown) {
-    std::lock_guard<std::mutex> lock(breakdownMutex_);
-    latestBreakdown_ = breakdown;
-    
-    // Validate cycle time and loop delay
+    if (!breakdownWriter_.test_and_set(std::memory_order_acquire)) {
+        breakdownSequence_.fetch_add(1, std::memory_order_acq_rel);
+        breakdownValues_[0].store(encodeTimingValue(breakdown.sensorReadTime), std::memory_order_relaxed);
+        breakdownValues_[1].store(encodeTimingValue(breakdown.dataValidationTime), std::memory_order_relaxed);
+        breakdownValues_[2].store(encodeTimingValue(breakdown.controlLawComputationTime), std::memory_order_relaxed);
+        breakdownValues_[3].store(encodeTimingValue(breakdown.actuatorCommandTime), std::memory_order_relaxed);
+        breakdownValues_[4].store(encodeTimingValue(breakdown.healthMonitoringTime), std::memory_order_relaxed);
+        breakdownValues_[5].store(encodeTimingValue(breakdown.crossChannelCheckTime), std::memory_order_relaxed);
+        breakdownValues_[6].store(encodeTimingValue(breakdown.totalCycleTime), std::memory_order_relaxed);
+        breakdownValues_[7].store(encodeTimingValue(breakdown.totalLoopDelay), std::memory_order_relaxed);
+        const uint64_t compliance_flags =
+            (breakdown.cycleTimeCompliant ? 1ULL : 0ULL) |
+            (breakdown.loopDelayCompliant ? 2ULL : 0ULL);
+        breakdownValues_[8].store(compliance_flags, std::memory_order_relaxed);
+        breakdownSequence_.fetch_add(1, std::memory_order_release);
+        breakdownWriter_.clear(std::memory_order_release);
+    } else {
+        droppedBreakdownCount_.fetch_add(1, std::memory_order_relaxed);
+    }
+
     validateCycleTime(breakdown.totalCycleTime);
     validateLoopDelay(breakdown.totalLoopDelay);
+
 }
 
 FCCTimingValidation::FCCTimingBreakdown FCCTimingValidation::getLatestBreakdown() {
-    std::lock_guard<std::mutex> lock(breakdownMutex_);
-    return latestBreakdown_;
+    FCCTimingBreakdown breakdown{};
+    for (;;) {
+        const uint64_t sequence_before = breakdownSequence_.load(std::memory_order_acquire);
+        if ((sequence_before & 1U) != 0U) {
+            continue;
+        }
+
+        uint64_t values[9]{};
+        for (size_t index = 0; index < 9; ++index) {
+            values[index] = breakdownValues_[index].load(std::memory_order_relaxed);
+        }
+
+        const uint64_t sequence_after = breakdownSequence_.load(std::memory_order_acquire);
+        if (sequence_before != sequence_after) {
+            continue;
+        }
+
+        breakdown.sensorReadTime = decodeTimingValue(values[0]);
+        breakdown.dataValidationTime = decodeTimingValue(values[1]);
+        breakdown.controlLawComputationTime = decodeTimingValue(values[2]);
+        breakdown.actuatorCommandTime = decodeTimingValue(values[3]);
+        breakdown.healthMonitoringTime = decodeTimingValue(values[4]);
+        breakdown.crossChannelCheckTime = decodeTimingValue(values[5]);
+        breakdown.totalCycleTime = decodeTimingValue(values[6]);
+        breakdown.totalLoopDelay = decodeTimingValue(values[7]);
+        breakdown.cycleTimeCompliant = (values[8] & 1ULL) != 0ULL;
+        breakdown.loopDelayCompliant = (values[8] & 2ULL) != 0ULL;
+        return breakdown;
+    }
+}
+
+bool FCCTimingValidation::tryReadMonitoringEvent(FCCSafetyEvent& event) noexcept {
+    return monitoringEvents_.tryRead(event);
+}
+
+uint64_t FCCTimingValidation::getDroppedMonitoringEventCount() noexcept {
+    return monitoringEvents_.droppedEventCount();
+}
+
+uint64_t FCCTimingValidation::getDroppedBreakdownCount() noexcept {
+    return droppedBreakdownCount_.load(std::memory_order_relaxed);
 }
 
 bool FCCTimingValidation::isCycleTimeCompliant() {
-    std::lock_guard<std::mutex> lock(breakdownMutex_);
-    return latestBreakdown_.cycleTimeCompliant;
+    return getLatestBreakdown().cycleTimeCompliant;
 }
 
 bool FCCTimingValidation::isLoopDelayCompliant() {
-    std::lock_guard<std::mutex> lock(breakdownMutex_);
-    return latestBreakdown_.loopDelayCompliant;
+    return getLatestBreakdown().loopDelayCompliant;
 }
 
 void FCCTimingValidation::enableContinuousMonitoring(bool enable) {
@@ -678,6 +741,8 @@ size_t FCCTimingValidation::getViolationCount() {
 void FCCTimingValidation::resetViolationCount() {
     cycleTimeViolations_ = 0;
     loopDelayViolations_ = 0;
+    cycleTimeEventLatched_.store(false, std::memory_order_relaxed);
+    loopDelayEventLatched_.store(false, std::memory_order_relaxed);
 }
 
 std::vector<AFDTimingValidation::ModeTransitionTiming> AFDTimingValidation::getTransitionHistory() {

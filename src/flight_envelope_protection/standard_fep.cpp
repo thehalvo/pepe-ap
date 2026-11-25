@@ -1104,9 +1104,8 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
                     now - recovery_trajectory_start_time_).count();
 
                 if (!recovery_timeout_occurred_) {
-                    current_recovery_trajectory_ =
-                        recovery_trajectory_optimizer_->updateTrajectory(
-                            current_recovery_trajectory_, current_state_, elapsed);
+                    recovery_trajectory_optimizer_->updateTrajectoryInPlace(
+                        current_recovery_trajectory_, current_state_, elapsed);
                 }
             }
 

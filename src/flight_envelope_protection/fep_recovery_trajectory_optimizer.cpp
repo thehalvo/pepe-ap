@@ -248,14 +248,22 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::updateTrajectory(
     const AircraftState& current_state,
     double time_elapsed) {
     RecoveryTrajectory result = current_trajectory;
+    updateTrajectoryInPlace(result, current_state, time_elapsed);
+    return result;
+}
+
+void FEPRecoveryTrajectoryOptimizer::updateTrajectoryInPlace(
+    RecoveryTrajectory& result,
+    const AircraftState& current_state,
+    double time_elapsed) noexcept {
     if (!result.feasible) {
-        return result;
+        return;
     }
     if (result.waypoints.empty() || !std::isfinite(time_elapsed) ||
         time_elapsed < 0.0 || time_elapsed > result.total_time_sec) {
         result.feasible = false;
         result.recovery_predicted = false;
-        return result;
+        return;
     }
 
     const auto waypoint = std::lower_bound(
@@ -274,7 +282,6 @@ RecoveryTrajectory FEPRecoveryTrajectoryOptimizer::updateTrajectory(
         result.feasible = false;
         result.recovery_predicted = false;
     }
-    return result;
 }
 
 bool FEPRecoveryTrajectoryOptimizer::evaluateFeasibility(

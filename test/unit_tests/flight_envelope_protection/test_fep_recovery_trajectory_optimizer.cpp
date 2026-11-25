@@ -127,6 +127,27 @@ TEST_F(FEPRecoveryTrajectoryOptimizerTest, ExpiredOrDivergedPlanIsNotFeasible) {
         trajectory, scenario.initial_state, trajectory.total_time_sec + 0.01).feasible);
 }
 
+TEST_F(FEPRecoveryTrajectoryOptimizerTest, InPlaceUpdateDoesNotCopyWaypoints) {
+    const RecoveryScenario scenario = nominalScenario();
+    RecoveryTrajectory in_place = optimizer_->computeOptimalTrajectory(scenario);
+    ASSERT_TRUE(in_place.feasible);
+
+    AircraftState diverged = scenario.initial_state;
+    diverged.attitude.roll = 10.0;
+    const auto* waypoint_storage = in_place.waypoints.data();
+    const RecoveryTrajectory copied_result = optimizer_->updateTrajectory(
+        in_place, diverged, 0.0);
+
+    optimizer_->updateTrajectoryInPlace(in_place, diverged, 0.0);
+
+    EXPECT_FALSE(in_place.feasible);
+    EXPECT_FALSE(in_place.recovery_predicted);
+    EXPECT_EQ(in_place.feasible, copied_result.feasible);
+    EXPECT_EQ(in_place.recovery_predicted, copied_result.recovery_predicted);
+    EXPECT_EQ(in_place.waypoints.data(), waypoint_storage);
+    EXPECT_EQ(in_place.waypoints.size(), copied_result.waypoints.size());
+}
+
 TEST_F(FEPRecoveryTrajectoryOptimizerTest, CallbackReportsInfeasiblePlans) {
     bool called = false;
     bool feasible = true;

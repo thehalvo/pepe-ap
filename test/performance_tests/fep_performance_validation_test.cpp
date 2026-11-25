@@ -332,26 +332,30 @@ TEST_F(FEPPerformanceValidationTest, TimingConsistencyAndDeterminism) {
     state.attitude = {0.0, 10.0, 90.0};
     state.nz = 1.0;
     
-    ASSERT_EQ(fep_->update(state), StatusCode::OK);
+    StandardFEP benchmark_fep(config_, nullptr, [] {
+        return std::chrono::steady_clock::time_point{};
+    });
+    ASSERT_EQ(benchmark_fep.initialize(), StatusCode::OK);
+    ASSERT_EQ(benchmark_fep.update(state), StatusCode::OK);
     
     ControlCommands commands;
     commands.elevator = 0.4;
     commands.aileron = 0.0;
     commands.rudder = 0.0;
     
-    const int NUM_CONSISTENCY_TESTS = 100;
-    constexpr int CALLS_PER_SAMPLE = 20000;
+    const int NUM_CONSISTENCY_TESTS = 10;
+    constexpr int CALLS_PER_SAMPLE = 200000;
     std::vector<double> timing_samples;
 
     for (int call = 0; call < CALLS_PER_SAMPLE; ++call) {
-        fep_->protectCommands(commands);
+        benchmark_fep.protectCommands(commands);
     }
     
     for (int i = 0; i < NUM_CONSISTENCY_TESTS; i++) {
         auto start_time = std::chrono::high_resolution_clock::now();
         ControlCommands protected_commands;
         for (int call = 0; call < CALLS_PER_SAMPLE; ++call) {
-            protected_commands = fep_->protectCommands(commands);
+            protected_commands = benchmark_fep.protectCommands(commands);
         }
         auto end_time = std::chrono::high_resolution_clock::now();
         

@@ -119,6 +119,18 @@ target_link_libraries(timing_validation_tests
 # Add test to ctest
 add_test(NAME TimingValidationTests COMMAND timing_validation_tests)
 
+add_executable(fcc_safety_event_recorder_tests
+    fcc_safety_event_recorder_test.cpp
+)
+target_include_directories(fcc_safety_event_recorder_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+)
+target_link_libraries(fcc_safety_event_recorder_tests PRIVATE
+    GTest::gtest_main
+    pthread
+)
+add_test(NAME FCCSafetyEventRecorderTests COMMAND fcc_safety_event_recorder_tests)
+
 # Build timing tolerance specification tests (PR-FEP-01/PR-FCC-01/PR-FCC-02/SR-FCC-06)
 add_executable(timing_tolerance_specification_tests
     timing_tolerance_specification_test.cpp

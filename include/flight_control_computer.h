@@ -16,6 +16,7 @@
 #include "watchdog_monitor.h"
 #include "wcet_analysis_tools.h"
 #include "execution_budget.h"
+#include "fcc_safety_event_recorder.h"
 #include "protection_command_arbiter.h"
 #include "processor_utilization_meter.h"
 #include "hal/board_support_package.h"
@@ -37,6 +38,9 @@ class ActiveHealthMonitor;
 }
 
 namespace ap {
+
+static_assert(std::atomic<double>::is_always_lock_free,
+              "FCC real time metrics require lock free double atomics");
 
 enum class FCCModeAuthorityOwner : uint8_t {
     FCC = 0,
@@ -487,6 +491,8 @@ public:
     Milliseconds getLastExecutionDuration() const;
     uint64_t getExecutionBudgetOverrunCount() const noexcept;
     Milliseconds getMaximumExecutionBudgetOverrun() const noexcept;
+    bool tryReadSafetyEvent(FCCSafetyEvent& event) noexcept;
+    uint64_t getDroppedSafetyEventCount() const noexcept;
     
     /**
      * @brief Set aircraft configuration
@@ -1541,7 +1547,19 @@ private:
     std::atomic<uint64_t> execution_budget_overrun_count_{0};
     std::atomic<Milliseconds> maximum_execution_budget_overrun_ms_{0.0};
     std::atomic<bool> timing_violation_latched_{false};
+    std::atomic<bool> cycle_time_event_latched_{false};
+    std::atomic<bool> cpu_utilization_event_latched_{false};
+    std::atomic<bool> input_output_latency_event_latched_{false};
+    std::atomic<bool> altitude_accuracy_event_latched_{false};
+    std::atomic<bool> heading_accuracy_event_latched_{false};
+    std::atomic<bool> watchdog_event_latched_{false};
+    std::atomic<bool> sensor_data_event_latched_{false};
+    std::atomic<bool> sensor_timing_event_latched_{false};
+    std::atomic<bool> health_check_event_latched_{false};
+    std::atomic<bool> fault_detection_event_latched_{false};
+    std::atomic<bool> fault_detector_timing_event_latched_{false};
     std::atomic<int64_t> timing_violation_time_ms_{0};
+    FCCSafetyEventRecorder safety_event_recorder_;
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;
@@ -1571,7 +1589,11 @@ private:
     // Jitter analysis parameters
     std::string control_loop_name_;
     std::atomic<double> max_observed_jitter_ns_;
-    mutable std::atomic<bool> jitter_requirement_violation_logged_{false};
+    mutable std::atomic<bool> jitter_requirement_violation_latched_{false};
+    static constexpr uint32_t JITTER_HISTORY_CAPACITY = 1000;
+    std::atomic<double> jitter_history_ns_[JITTER_HISTORY_CAPACITY]{};
+    std::atomic<uint64_t> jitter_sample_count_{0};
+    std::atomic<uint64_t> jitter_threshold_violation_count_{0};
     TimePoint scheduled_execution_time_;
     TimePoint actual_execution_time_;
 
@@ -1630,7 +1652,10 @@ private:
 
     // Performance validation helpers
     void validatePerformanceRequirements();
-    void recordAccuracyMetrics();
+    void recordAccuracyMetrics(const SensorData& sensor_data,
+                               AutopilotMode mode,
+                               Feet target_altitude,
+                               Degrees target_heading);
     void checkComplianceThresholds();
     void recordJitterMetrics(const TimePoint& scheduled_time, const TimePoint& actual_time);
 

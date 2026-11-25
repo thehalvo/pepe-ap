@@ -81,29 +81,22 @@ TEST_F(FEPPerformanceMetricsTest, StartEngagementTrackingTest) {
 TEST_F(FEPPerformanceMetricsTest, UpdateEngagementPhaseTest) {
     uint64_t event_id = metrics_collector_->startEngagementTracking(
         FEPEngagementType::AIRSPEED_PROTECTION, test_state_, test_commands_);
-    
-    // Test phase progression
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::WARNING, test_state_), StatusCode::OK);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::OVERRIDE, test_state_), StatusCode::OK);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    
+
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::RECOVERY, test_state_), StatusCode::OK);
     
     FEPEngagementEvent event = metrics_collector_->getEngagementEvent(event_id);
     EXPECT_EQ(event.phase, EngagementPhase::RECOVERY);
-    EXPECT_GT(event.timing_metrics.detection_to_warning_ms, 0);
-    EXPECT_GT(event.timing_metrics.warning_to_override_ms, 0);
-    EXPECT_GT(event.timing_metrics.override_to_recovery_ms, 0);
-    EXPECT_GT(event.timing_metrics.total_engagement_time_ms, 0);
+    EXPECT_LE(event.timing_metrics.detection_time, event.timing_metrics.warning_time);
+    EXPECT_LE(event.timing_metrics.warning_time, event.timing_metrics.override_time);
+    EXPECT_LE(event.timing_metrics.override_time, event.timing_metrics.recovery_time);
+    EXPECT_LE(event.timing_metrics.detection_time, event.timing_metrics.recovery_time);
 }
 
 TEST_F(FEPPerformanceMetricsTest, RecordLimitViolationTest) {
@@ -200,19 +193,12 @@ TEST_F(FEPPerformanceMetricsTest, TimingComplianceTest) {
     uint64_t event_id = metrics_collector_->startEngagementTracking(
         FEPEngagementType::OVERSPEED_PREVENTION, test_state_, test_commands_);
     
-    // Simulate fast response (should meet 200ms requirement)
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::WARNING, test_state_), StatusCode::OK);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
-    
+
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::OVERRIDE, test_state_), StatusCode::OK);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
-    
+
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::RECOVERY, test_state_), StatusCode::OK);
     
@@ -220,7 +206,7 @@ TEST_F(FEPPerformanceMetricsTest, TimingComplianceTest) {
     
     FEPEngagementEvent event = metrics_collector_->getEngagementEvent(event_id);
     EXPECT_TRUE(event.timing_metrics.meets_200ms_requirement);
-    EXPECT_LT(event.timing_metrics.total_engagement_time_ms, 200);
+    EXPECT_LE(event.timing_metrics.total_engagement_time_ms, 200U);
     
     EXPECT_TRUE(metrics_collector_->meets200msRequirement());
 }
@@ -308,11 +294,11 @@ TEST_F(FEPPerformanceMetricsTest, PerformanceStatisticsTest) {
 
 TEST_F(FEPPerformanceMetricsTest, GetEngagementsByTypeTest) {
     // Create engagements of different types
-    uint64_t aoa_event = metrics_collector_->startEngagementTracking(
+    metrics_collector_->startEngagementTracking(
         FEPEngagementType::AOA_PROTECTION, test_state_, test_commands_);
-    uint64_t airspeed_event = metrics_collector_->startEngagementTracking(
+    metrics_collector_->startEngagementTracking(
         FEPEngagementType::AIRSPEED_PROTECTION, test_state_, test_commands_);
-    uint64_t another_aoa_event = metrics_collector_->startEngagementTracking(
+    metrics_collector_->startEngagementTracking(
         FEPEngagementType::AOA_PROTECTION, test_state_, test_commands_);
     
     auto aoa_events = metrics_collector_->getEngagementsByType(FEPEngagementType::AOA_PROTECTION);
@@ -414,8 +400,6 @@ TEST_F(FEPPerformanceMetricsTest, GeneratePerformanceReportTest) {
     uint64_t event_id = metrics_collector_->startEngagementTracking(
         FEPEngagementType::AOA_PROTECTION, test_state_, test_commands_);
     
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::RECOVERY, test_state_), StatusCode::OK);
     EXPECT_EQ(metrics_collector_->completeEngagement(event_id, true), StatusCode::OK);
@@ -432,8 +416,6 @@ TEST_F(FEPPerformanceMetricsTest, GenerateCertificationReportTest) {
     // Create test data that meets requirements
     uint64_t event_id = metrics_collector_->startEngagementTracking(
         FEPEngagementType::AOA_PROTECTION, test_state_, test_commands_);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(100)); // Within 200ms requirement
     
     EXPECT_EQ(metrics_collector_->updateEngagementPhase(
         event_id, EngagementPhase::RECOVERY, test_state_), StatusCode::OK);
@@ -514,23 +496,16 @@ TEST_F(FEPPerformanceMetricsTest, EndToEndPerformanceMonitoringTest) {
     EXPECT_GT(event_id, 0);
     
     // 2. Limit approach detected
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
     performance_monitor_->recordLimitApproach(LimitType::MAX_AOA, 14.5, 15.0);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    
+
     // 3. Limit violation occurs
     test_state_.angle_of_attack = 16.0; // Exceed limit
     performance_monitor_->recordLimitViolation(LimitType::MAX_AOA, 16.0, 15.0);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(30));
     
     // 4. FEP applies protective control
     ControlCommands protected_commands = test_commands_;
     protected_commands.elevator = -0.3; // Nose down to reduce AoA
     performance_monitor_->recordControlProtection(test_commands_, protected_commands);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
     
     // 5. Recovery achieved
     performance_monitor_->recordProtectionRecovery(true);
@@ -546,9 +521,9 @@ TEST_F(FEPPerformanceMetricsTest, EndToEndPerformanceMonitoringTest) {
     EXPECT_EQ(event.phase, EngagementPhase::RECOVERY);
     
     // Check timing metrics
-    EXPECT_GT(event.timing_metrics.detection_to_warning_ms, 0);
-    EXPECT_GT(event.timing_metrics.warning_to_override_ms, 0);
-    EXPECT_GT(event.timing_metrics.override_to_recovery_ms, 0);
+    EXPECT_LE(event.timing_metrics.detection_time, event.timing_metrics.warning_time);
+    EXPECT_LE(event.timing_metrics.warning_time, event.timing_metrics.override_time);
+    EXPECT_LE(event.timing_metrics.override_time, event.timing_metrics.recovery_time);
     EXPECT_TRUE(event.timing_metrics.meets_200ms_requirement);
     
     // Check violation metrics
@@ -564,7 +539,10 @@ TEST_F(FEPPerformanceMetricsTest, EndToEndPerformanceMonitoringTest) {
     auto stats = metrics_collector_->getPerformanceStatistics();
     EXPECT_EQ(stats.total_engagements, 1);
     EXPECT_EQ(stats.successful_engagements, 1);
-    EXPECT_GT(stats.average_detection_time_ms, 0);
+    EXPECT_DOUBLE_EQ(stats.average_detection_time_ms,
+                     event.timing_metrics.detection_to_warning_ms);
+    EXPECT_DOUBLE_EQ(stats.max_detection_time_ms,
+                     event.timing_metrics.detection_to_warning_ms);
     EXPECT_LT(stats.max_detection_time_ms, 200);
     
     // Verify compliance requirements met

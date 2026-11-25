@@ -36,6 +36,14 @@ StatusCode FaultDetector::initialize() {
     sensor_running_variance_.clear();
     sensor_sample_count_.clear();
     statistics_ = FaultStatistics{};
+    realtime_highest_severity_.store(FaultSeverity::NONE, std::memory_order_relaxed);
+    realtime_fault_cycles_.store(0, std::memory_order_relaxed);
+    realtime_critical_cycles_.store(0, std::memory_order_relaxed);
+    realtime_major_cycles_.store(0, std::memory_order_relaxed);
+    realtime_detection_samples_.store(0, std::memory_order_relaxed);
+    realtime_detection_time_sum_ns_.store(0, std::memory_order_relaxed);
+    realtime_max_detection_time_ns_.store(0, std::memory_order_relaxed);
+    realtime_sensor_history_ = RealtimeSensorHistory{};
     
     // Initialize timing variables
     last_check_time_ = std::chrono::steady_clock::now();
@@ -99,7 +107,14 @@ bool FaultDetector::isFaultActive(int fault_id) const {
 }
 
 FaultSeverity FaultDetector::getHighestSeverity() const {
-    return highest_severity_;
+    const FaultSeverity diagnostic_severity =
+        highest_severity_.load(std::memory_order_relaxed);
+    const FaultSeverity realtime_severity =
+        realtime_highest_severity_.load(std::memory_order_relaxed);
+    return static_cast<int>(diagnostic_severity) >=
+            static_cast<int>(realtime_severity)
+        ? diagnostic_severity
+        : realtime_severity;
 }
 
 void FaultDetector::clearFaults() {
@@ -107,6 +122,7 @@ void FaultDetector::clearFaults() {
     
     faults_.clear();
     highest_severity_ = FaultSeverity::NONE;
+    realtime_highest_severity_.store(FaultSeverity::NONE, std::memory_order_relaxed);
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "All faults cleared");
 }
@@ -473,6 +489,247 @@ bool FaultDetector::detectFaultsComprehensive(const std::vector<SensorData>& sen
     updateStatistics(static_cast<Milliseconds>(detection_time), faults_detected, highest_severity_);
     
     return faults_detected;
+}
+
+bool FaultDetector::detectFaultsComprehensive(const SensorData& sensor_data,
+                                              const ControlCommands& commands,
+                                              Milliseconds cycle_time,
+                                              double cpu_utilization) {
+    const auto start_time = std::chrono::steady_clock::now();
+    bool faults_detected = false;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    sensor_history_.add(sensor_data);
+
+    if (detectSensorFaults(sensor_data)) {
+        faults_detected = true;
+    }
+    if (detectEnvelopeViolations(sensor_data)) {
+        faults_detected = true;
+    }
+    if (detectSensorTrends(sensor_data)) {
+        faults_detected = true;
+    }
+    if (detectControlSurfaceFaults(commands)) {
+        faults_detected = true;
+    }
+    if (detectControlLoopHealth(sensor_data, commands)) {
+        faults_detected = true;
+    }
+    if (detectTimingViolations(cycle_time, cpu_utilization)) {
+        faults_detected = true;
+    }
+
+    const auto end_time = std::chrono::steady_clock::now();
+    const double detection_time = std::chrono::duration<double, std::milli>(
+        end_time - start_time).count();
+    updateStatistics(static_cast<Milliseconds>(detection_time),
+                     faults_detected, highest_severity_);
+    return faults_detected;
+}
+
+FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
+    const SensorData& sensor_data,
+    const ControlCommands& commands,
+    Milliseconds cycle_time,
+    double cpu_utilization) noexcept {
+    const auto start_time = std::chrono::steady_clock::now();
+    RealtimeFaultReport report;
+    const auto raise = [&report](uint8_t bit, FaultSeverity severity) noexcept {
+        report.fault_flags |= uint64_t{1} << bit;
+        if (static_cast<int>(severity) >
+            static_cast<int>(report.highest_severity)) {
+            report.highest_severity = severity;
+        }
+    };
+
+    const AircraftState& state = sensor_data.state;
+    if (!sensor_data.airspeed_valid) {
+        raise(0, FaultSeverity::MAJOR);
+    }
+    if (!sensor_data.altitude_valid) {
+        raise(1, FaultSeverity::MAJOR);
+    }
+    if (!sensor_data.attitude_valid) {
+        raise(2, FaultSeverity::CRITICAL);
+    }
+    if (!sensor_data.aoa_valid) {
+        raise(3, FaultSeverity::MAJOR);
+    }
+    if (!sensor_data.rates_valid) {
+        raise(4, FaultSeverity::MAJOR);
+    }
+
+    if ((sensor_data.airspeed_valid && !std::isfinite(state.airspeed)) ||
+        (sensor_data.altitude_valid && !std::isfinite(state.altitude)) ||
+        (sensor_data.attitude_valid &&
+         (!std::isfinite(state.attitude.pitch) ||
+          !std::isfinite(state.attitude.roll) ||
+          !std::isfinite(state.attitude.yaw))) ||
+        (sensor_data.aoa_valid && !std::isfinite(state.angle_of_attack)) ||
+        (sensor_data.rates_valid &&
+         (!std::isfinite(state.pitch_rate) ||
+          !std::isfinite(state.roll_rate) ||
+          !std::isfinite(state.yaw_rate)))) {
+        raise(5, FaultSeverity::CRITICAL);
+    }
+
+    if (sensor_data.airspeed_valid) {
+        if (state.airspeed < 20.0 || state.airspeed > MAX_AIRSPEED) {
+            raise(6, FaultSeverity::MAJOR);
+        }
+        if (state.airspeed < MIN_AIRSPEED || state.airspeed > MAX_AIRSPEED) {
+            raise(7, FaultSeverity::CRITICAL);
+        }
+    }
+    if (sensor_data.altitude_valid &&
+        (state.altitude < MIN_ALTITUDE || state.altitude > MAX_ALTITUDE)) {
+        raise(8, FaultSeverity::MAJOR);
+    }
+    if (sensor_data.attitude_valid) {
+        const double absolute_pitch = std::abs(state.attitude.pitch);
+        const double absolute_roll = std::abs(state.attitude.roll);
+        if (absolute_pitch > 30.0) {
+            raise(9, FaultSeverity::MAJOR);
+        }
+        if (absolute_pitch > CRITICAL_PITCH_ANGLE) {
+            raise(10, FaultSeverity::CRITICAL);
+        }
+        if (absolute_roll > MAX_ROLL_ANGLE) {
+            raise(11, FaultSeverity::MAJOR);
+        }
+        if (absolute_roll > CRITICAL_ROLL_ANGLE) {
+            raise(12, FaultSeverity::CRITICAL);
+        }
+    }
+    if (sensor_data.aoa_valid) {
+        if (state.angle_of_attack > MAX_AOA) {
+            raise(13, FaultSeverity::MAJOR);
+        }
+        if (state.angle_of_attack > CRITICAL_AOA) {
+            raise(14, FaultSeverity::CRITICAL);
+        }
+    }
+    if (sensor_data.rates_valid) {
+        if (std::abs(state.pitch_rate) > 25.0) {
+            raise(15, FaultSeverity::CAUTION);
+        }
+        if (std::abs(state.roll_rate) > 30.0) {
+            raise(16, FaultSeverity::CAUTION);
+        }
+        if (std::abs(state.yaw_rate) > 15.0) {
+            raise(17, FaultSeverity::CAUTION);
+        }
+    }
+
+    if (!std::isfinite(commands.elevator) ||
+        !std::isfinite(commands.aileron) ||
+        !std::isfinite(commands.rudder) ||
+        !std::isfinite(commands.throttle)) {
+        raise(18, FaultSeverity::CRITICAL);
+    } else {
+        if (std::abs(commands.elevator) > 1.0 ||
+            std::abs(commands.aileron) > 1.0 ||
+            std::abs(commands.rudder) > 1.0 ||
+            commands.throttle < 0.0 || commands.throttle > 1.0) {
+            raise(19, FaultSeverity::MAJOR);
+        }
+        if (std::abs(commands.elevator) > 0.8 ||
+            std::abs(commands.aileron) > 0.8) {
+            raise(20, FaultSeverity::CAUTION);
+        }
+        if (std::abs(commands.elevator) > 0.95 ||
+            std::abs(commands.aileron) > 0.95 ||
+            std::abs(commands.rudder) > 0.95) {
+            raise(21, FaultSeverity::CAUTION);
+        }
+        if (sensor_data.rates_valid &&
+            ((std::abs(state.pitch_rate) > 10.0 &&
+              std::abs(commands.elevator) > 0.5) ||
+             (std::abs(state.roll_rate) > 15.0 &&
+              std::abs(commands.aileron) > 0.5))) {
+            raise(22, FaultSeverity::CAUTION);
+        }
+    }
+
+    if (cycle_time > MAX_CYCLE_TIME) {
+        raise(23, FaultSeverity::WARNING);
+    }
+    if (cpu_utilization > MAX_CPU_UTILIZATION) {
+        raise(24, FaultSeverity::WARNING);
+    }
+    if (cpu_utilization > 85.0) {
+        raise(25, FaultSeverity::WARNING);
+    }
+
+    if (std::isfinite(state.airspeed) && std::isfinite(state.altitude)) {
+        RealtimeSensorHistory& history = realtime_sensor_history_;
+        history.airspeed[history.next] = state.airspeed;
+        history.altitude[history.next] = state.altitude;
+        history.next = (history.next + 1) % RealtimeSensorHistory::CAPACITY;
+        if (history.count < RealtimeSensorHistory::CAPACITY) {
+            ++history.count;
+        }
+
+        if (history.count >= MIN_SAMPLES_FOR_DETECTION) {
+            double airspeed_sum = 0.0;
+            double altitude_sum = 0.0;
+            for (size_t index = 0; index < history.count; ++index) {
+                airspeed_sum += history.airspeed[index];
+                altitude_sum += history.altitude[index];
+            }
+            const double airspeed_mean = airspeed_sum / history.count;
+            const double altitude_mean = altitude_sum / history.count;
+            double airspeed_squared_error = 0.0;
+            double altitude_squared_error = 0.0;
+            for (size_t index = 0; index < history.count; ++index) {
+                const double airspeed_delta = history.airspeed[index] - airspeed_mean;
+                const double altitude_delta = history.altitude[index] - altitude_mean;
+                airspeed_squared_error += airspeed_delta * airspeed_delta;
+                altitude_squared_error += altitude_delta * altitude_delta;
+            }
+            const double airspeed_stddev = std::sqrt(
+                airspeed_squared_error / history.count);
+            const double altitude_stddev = std::sqrt(
+                altitude_squared_error / history.count);
+            if (sensor_data.airspeed_valid && airspeed_stddev > 0.0 &&
+                std::abs(state.airspeed - airspeed_mean) > 3.0 * airspeed_stddev) {
+                raise(26, FaultSeverity::CAUTION);
+            }
+            if (sensor_data.altitude_valid && altitude_stddev > 0.0 &&
+                std::abs(state.altitude - altitude_mean) > 3.0 * altitude_stddev) {
+                raise(27, FaultSeverity::CAUTION);
+            }
+        }
+    }
+
+    report.detection_time_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start_time).count();
+    realtime_highest_severity_.store(
+        report.highest_severity, std::memory_order_relaxed);
+
+    const uint64_t detection_time_ns = static_cast<uint64_t>(
+        std::max(0.0, report.detection_time_ms) * 1000000.0);
+    realtime_detection_samples_.fetch_add(1, std::memory_order_relaxed);
+    realtime_detection_time_sum_ns_.fetch_add(
+        detection_time_ns, std::memory_order_relaxed);
+    uint64_t previous_max_ns = realtime_max_detection_time_ns_.load(
+        std::memory_order_relaxed);
+    while (detection_time_ns > previous_max_ns &&
+           !realtime_max_detection_time_ns_.compare_exchange_weak(
+               previous_max_ns, detection_time_ns,
+               std::memory_order_relaxed, std::memory_order_relaxed)) {
+    }
+
+    if (report.hasFaults()) {
+        realtime_fault_cycles_.fetch_add(1, std::memory_order_relaxed);
+        if (report.highest_severity == FaultSeverity::CRITICAL) {
+            realtime_critical_cycles_.fetch_add(1, std::memory_order_relaxed);
+        } else if (report.highest_severity == FaultSeverity::MAJOR) {
+            realtime_major_cycles_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return report;
 }
 
 bool FaultDetector::detectTimingViolations(Milliseconds cycle_time, double cpu_utilization) {
@@ -909,7 +1166,40 @@ void FaultDetector::updateStatistics(Milliseconds detection_time, bool fault_det
 
 FaultDetector::FaultStatistics FaultDetector::getStatistics() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return statistics_;
+    FaultStatistics result = statistics_;
+    const auto add_saturated = [](uint32_t base, uint64_t increment) noexcept {
+        const uint64_t maximum = std::numeric_limits<uint32_t>::max();
+        const uint64_t total = static_cast<uint64_t>(base) + increment;
+        return static_cast<uint32_t>(std::min(total, maximum));
+    };
+    result.total_faults_detected = add_saturated(
+        result.total_faults_detected,
+        realtime_fault_cycles_.load(std::memory_order_relaxed));
+    result.critical_faults = add_saturated(
+        result.critical_faults,
+        realtime_critical_cycles_.load(std::memory_order_relaxed));
+    result.major_faults = add_saturated(
+        result.major_faults,
+        realtime_major_cycles_.load(std::memory_order_relaxed));
+
+    const uint64_t maximum_detection_time_ns =
+        realtime_max_detection_time_ns_.load(std::memory_order_relaxed);
+    const double maximum_detection_time_ms =
+        static_cast<double>(maximum_detection_time_ns) / 1000000.0;
+    result.max_detection_time = std::max(
+        result.max_detection_time, maximum_detection_time_ms);
+
+    const uint64_t detection_samples =
+        realtime_detection_samples_.load(std::memory_order_relaxed);
+    if (detection_samples > 0) {
+        const uint64_t total_detection_time_ns =
+            realtime_detection_time_sum_ns_.load(std::memory_order_relaxed);
+        result.avg_detection_time = static_cast<double>(total_detection_time_ns) /
+            static_cast<double>(detection_samples) / 1000000.0;
+    }
+    result.meets_200ms_requirement =
+        result.max_detection_time <= FAULT_DETECTION_TIMEOUT;
+    return result;
 }
 
 bool FaultDetector::detectSensorFaultsAdvanced(const std::vector<SensorData>& sensor_data, 

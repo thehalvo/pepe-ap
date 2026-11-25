@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <numeric>
 #include <cmath>
+#include <cstring>
 
 namespace ap {
 
@@ -145,6 +146,7 @@ StatusCode SensorTimingValidation::registerSensor(const std::string& sensor_id,
     stats.monitoring_start_time = std::chrono::steady_clock::now();
 
     sensor_stats_[sensor_id] = stats;
+    refreshControlTimingSnapshotUnlocked();
 
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE,
                 std::string("Registered sensor ") + sensor_id + " (type: " + sensor_type + ") for timing validation");
@@ -199,6 +201,7 @@ StatusCode SensorTimingValidation::recordMeasurement(const SensorTimingMeasureme
 
     // Check for violations
     checkViolations(recorded_measurement.sensor_id, recorded_measurement);
+    refreshControlTimingSnapshotUnlocked();
 
     // Record performance metrics
     AP_RECORD_METRIC(MetricType::THROUGHPUT, recorded_measurement.instantaneous_rate_hz,
@@ -465,15 +468,75 @@ bool SensorTimingValidation::isSensorCompliantUnlocked(const std::string& sensor
 
 // Check if system timing is compliant
 bool SensorTimingValidation::isSystemCompliant() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    return system_compliant_snapshot_.load(std::memory_order_acquire);
+}
 
-    for (const auto& [sensor_id, stats] : sensor_stats_) {
-        if (!isSensorCompliantUnlocked(sensor_id)) {
-            return false;
+uint32_t SensorTimingValidation::getCriticalTimingEventCount() const noexcept {
+    return critical_timing_event_count_snapshot_.load(std::memory_order_acquire);
+}
+
+bool SensorTimingValidation::isNominalUpdateRateSnapshot(const char* sensor_id) const noexcept {
+    if (sensor_id == nullptr) {
+        return false;
+    }
+    if (std::strcmp(sensor_id, "AIR_DATA_PRIMARY") == 0) {
+        return air_data_nominal_snapshot_.load(std::memory_order_acquire);
+    }
+    if (std::strcmp(sensor_id, "INERTIAL_PRIMARY") == 0) {
+        return inertial_nominal_snapshot_.load(std::memory_order_acquire);
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& entry : sensor_stats_) {
+        if (entry.first == sensor_id) {
+            const double nominal_rate = NOMINAL_SENSOR_UPDATE_RATE_HZ;
+            return entry.second.current_rate_hz >= nominal_rate * 0.95 &&
+                   entry.second.current_rate_hz <= nominal_rate * 1.05;
+        }
+    }
+    return false;
+}
+
+void SensorTimingValidation::refreshControlTimingSnapshotUnlocked() noexcept {
+    bool system_compliant = true;
+    bool air_data_found = false;
+    bool inertial_found = false;
+    bool air_data_nominal = false;
+    bool inertial_nominal = false;
+    uint32_t critical_event_count = 0;
+
+    for (const auto& entry : sensor_stats_) {
+        const auto& sensor_id = entry.first;
+        const auto& stats = entry.second;
+        system_compliant = system_compliant &&
+            stats.consecutive_violations == 0 &&
+            stats.compliance_percentage >= 95.0 &&
+            stats.avg_rate_hz >= MIN_SENSOR_UPDATE_RATE_HZ &&
+            stats.max_pipeline_latency_ms <= MAX_PIPELINE_LATENCY_MS &&
+            stats.max_loop_delay_ms <= MAX_LOOP_DELAY_MS;
+        if (stats.consecutive_violations >= MAX_CONSECUTIVE_TIMING_VIOLATIONS) {
+            ++critical_event_count;
+        }
+
+        const bool nominal_rate =
+            stats.current_rate_hz >= NOMINAL_SENSOR_UPDATE_RATE_HZ * 0.95 &&
+            stats.current_rate_hz <= NOMINAL_SENSOR_UPDATE_RATE_HZ * 1.05;
+        if (sensor_id == "AIR_DATA_PRIMARY") {
+            air_data_found = true;
+            air_data_nominal = nominal_rate;
+        } else if (sensor_id == "INERTIAL_PRIMARY") {
+            inertial_found = true;
+            inertial_nominal = nominal_rate;
         }
     }
 
-    return true;
+    system_compliant_snapshot_.store(system_compliant, std::memory_order_release);
+    air_data_nominal_snapshot_.store(air_data_found && air_data_nominal,
+                                    std::memory_order_release);
+    inertial_nominal_snapshot_.store(inertial_found && inertial_nominal,
+                                     std::memory_order_release);
+    critical_timing_event_count_snapshot_.store(
+        critical_event_count, std::memory_order_release);
 }
 
 // Enable/disable real time monitoring

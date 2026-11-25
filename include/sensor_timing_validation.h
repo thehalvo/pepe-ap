@@ -301,6 +301,10 @@ public:
      */
     bool isSystemCompliant() const;
 
+    uint32_t getCriticalTimingEventCount() const noexcept;
+
+    bool isNominalUpdateRateSnapshot(const char* sensor_id) const noexcept;
+
     /**
      * @brief Enable/disable real-time monitoring
      * @param enable true to enable monitoring
@@ -381,11 +385,16 @@ private:
     double calculateStdDev(const std::vector<double>& values, double mean);
 
     bool isSensorCompliantUnlocked(const std::string& sensor_id) const;
+    void refreshControlTimingSnapshotUnlocked() noexcept;
 
     // Data storage
     mutable std::mutex mutex_;
     std::unordered_map<std::string, SensorTimingStatistics> sensor_stats_;
     std::deque<TimingViolationEvent> violation_history_;
+    std::atomic<bool> system_compliant_snapshot_{true};
+    std::atomic<bool> air_data_nominal_snapshot_{false};
+    std::atomic<bool> inertial_nominal_snapshot_{false};
+    std::atomic<uint32_t> critical_timing_event_count_snapshot_{0};
 
     // Configuration
     std::atomic<bool> real_time_monitoring_enabled_;

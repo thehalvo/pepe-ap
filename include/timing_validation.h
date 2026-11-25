@@ -8,6 +8,7 @@
 #include <mutex>
 #include <atomic>
 #include <memory>
+#include "fcc_safety_event_recorder.h"
 #include "certification.h"
 #include "timing_analysis_tools.h"
 #include "performance_measurement_tools.h"
@@ -202,6 +203,9 @@ public:
     static void validateLoopDelay(double loopDelayMs);
     static void recordTimingBreakdown(const FCCTimingBreakdown& breakdown);
     static FCCTimingBreakdown getLatestBreakdown();
+    static bool tryReadMonitoringEvent(FCCSafetyEvent& event) noexcept;
+    static uint64_t getDroppedMonitoringEventCount() noexcept;
+    static uint64_t getDroppedBreakdownCount() noexcept;
     static bool isCycleTimeCompliant();
     static bool isLoopDelayCompliant();
     
@@ -214,8 +218,13 @@ private:
     static std::atomic<bool> continuousMonitoringEnabled_;
     static std::atomic<size_t> cycleTimeViolations_;
     static std::atomic<size_t> loopDelayViolations_;
-    static std::mutex breakdownMutex_;
-    static FCCTimingBreakdown latestBreakdown_;
+    static std::atomic<bool> cycleTimeEventLatched_;
+    static std::atomic<bool> loopDelayEventLatched_;
+    static std::atomic_flag breakdownWriter_;
+    static std::atomic<uint64_t> breakdownSequence_;
+    static std::atomic<uint64_t> breakdownValues_[9];
+    static std::atomic<uint64_t> droppedBreakdownCount_;
+    static FCCSafetyEventRecorder monitoringEvents_;
 };
 
 // =============================================================================

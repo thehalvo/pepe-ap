@@ -233,6 +233,46 @@ bool powerRailVoltageIsValid(autopilot::hal::PowerSupply::PowerRail rail,
     return std::abs(voltage - nominal) <= tolerance;
 }
 
+void copyControlLoopSensorData(const SensorData& source,
+                               SensorData& target) noexcept {
+    target.state = source.state;
+    target.airspeed_valid = source.airspeed_valid;
+    target.altitude_valid = source.altitude_valid;
+    target.attitude_valid = source.attitude_valid;
+    target.aoa_valid = source.aoa_valid;
+    target.sideslip_valid = source.sideslip_valid;
+    target.rates_valid = source.rates_valid;
+    target.gps_valid = source.gps_valid;
+    target.airspeed_knots = source.airspeed_knots;
+    target.altitude_ft = source.altitude_ft;
+    target.attitude = source.attitude;
+    target.gps_latitude_deg = source.gps_latitude_deg;
+    target.gps_longitude_deg = source.gps_longitude_deg;
+    target.aoa_deg = source.aoa_deg;
+    target.weather_radar_valid = false;
+    target.radio_altimeter_valid = false;
+    target.windshear_detection_valid = false;
+    target.temperature_valid = source.temperature_valid;
+    target.timestamp = source.timestamp;
+    target.value = source.value;
+    target.signalQuality = source.signalQuality;
+    target.noiseLevel = source.noiseLevel;
+    target.origin = source.origin;
+    target.fusion_metadata.quality_factor =
+        source.fusion_metadata.quality_factor;
+    target.fusion_metadata.confidence = source.fusion_metadata.confidence;
+    target.fusion_metadata.uncertainty = source.fusion_metadata.uncertainty;
+    target.fusion_metadata.valid = false;
+    target.fusion_metadata.degraded = source.fusion_metadata.degraded;
+    target.fusion_metadata.origin = source.fusion_metadata.origin;
+    target.fusion_metadata.fusion_time = source.fusion_metadata.fusion_time;
+    target.gps_horizontal_accuracy_meters =
+        source.gps_horizontal_accuracy_meters;
+    target.gps_horizontal_accuracy_valid =
+        source.gps_horizontal_accuracy_valid;
+    target.fault_occurrence_time = source.fault_occurrence_time;
+}
+
 } // namespace
 
 static bool usesFMSLateralGuidance(AutopilotMode mode) noexcept {
@@ -546,7 +586,21 @@ StatusCode FlightControlComputer::initialize() {
     last_cycle_time_ = 0.0;
     last_execution_duration_ms_ = 0.0;
     max_observed_jitter_ns_ = 0.0;
-    jitter_requirement_violation_logged_ = false;
+    jitter_requirement_violation_latched_ = false;
+    cycle_time_event_latched_.store(false, std::memory_order_relaxed);
+    cpu_utilization_event_latched_.store(false, std::memory_order_relaxed);
+    input_output_latency_event_latched_.store(false, std::memory_order_relaxed);
+    altitude_accuracy_event_latched_.store(false, std::memory_order_relaxed);
+    heading_accuracy_event_latched_.store(false, std::memory_order_relaxed);
+    watchdog_event_latched_.store(false, std::memory_order_relaxed);
+    sensor_data_event_latched_.store(false, std::memory_order_relaxed);
+    sensor_timing_event_latched_.store(false, std::memory_order_relaxed);
+    health_check_event_latched_.store(false, std::memory_order_relaxed);
+    fault_detection_event_latched_.store(false, std::memory_order_relaxed);
+    fault_detector_timing_event_latched_.store(false, std::memory_order_relaxed);
+    timing_violation_latched_.store(false, std::memory_order_relaxed);
+    jitter_sample_count_.store(0, std::memory_order_relaxed);
+    jitter_threshold_violation_count_.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(reasonableness_mutex_);
         previous_sensor_data_ = SensorData{};
@@ -1187,6 +1241,14 @@ Milliseconds FlightControlComputer::getMaximumExecutionBudgetOverrun() const noe
     return maximum_execution_budget_overrun_ms_.load(std::memory_order_relaxed);
 }
 
+bool FlightControlComputer::tryReadSafetyEvent(FCCSafetyEvent& event) noexcept {
+    return safety_event_recorder_.tryRead(event);
+}
+
+uint64_t FlightControlComputer::getDroppedSafetyEventCount() const noexcept {
+    return safety_event_recorder_.droppedEventCount();
+}
+
 // Main control loop function
 void FlightControlComputer::controlLoop() {
     AP_REQUIREMENT_TRACE("FCC-2.1", "Execute FCC iteration cycle within 20ms timing constraint");
@@ -1202,9 +1264,8 @@ void FlightControlComputer::controlLoop() {
     processor_utilization_meter_.reset();
     cpu_utilization_measurement_valid_ = false;
     
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, 
-                "Starting FCC control loop with cycle time: " + 
-                std::to_string(cycle_time_ms_) + " ms");
+    safety_event_recorder_.tryRecord({
+        FCCSafetyEventCode::CONTROL_LOOP_STARTED, 0, cycle_time_ms_, 0.0});
     
     // Control loop timing variables
     auto cycle_duration = milliseconds(static_cast<long>(cycle_time_ms_));
@@ -1227,8 +1288,10 @@ void FlightControlComputer::controlLoop() {
             rtos_period_ticks == 0) {
             healthy_ = false;
             running_ = false;
-            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
-                            "FCC RTOS task has no representable periodic release");
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::RTOS_RELEASE_UNAVAILABLE, 0,
+                static_cast<double>(rtos_tick_frequency),
+                static_cast<double>(rtos_period_ticks)});
             return;
         }
         next_rtos_release_tick = rtos_time_interface->getTickCount();
@@ -1272,15 +1335,7 @@ void FlightControlComputer::controlLoop() {
             getAutopilotRTOSScheduler().areTasksRunning())) {
         steady_clock::duration execution_time{};
         double execution_time_ms = 0.0;
-        PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();
         {
-        // Track the entire control loop cycle
-        auto execution_tracker = PerformanceMetricsManager::getInstance().trackExecution(
-            "controlLoop", "FlightControlComputer");
-        
-        // Create timing validator for this cycle
-        VALIDATE_FCC_TIMING("FlightControlComputer", "controlLoop");
-        
         // Record timing breakdown
         FCCTimingValidation::FCCTimingBreakdown timing_breakdown{};
         
@@ -1342,8 +1397,10 @@ void FlightControlComputer::controlLoop() {
                 }
             }
 
-            AP_FCC_WARNING(FCCErrors::CYCLE_TIME_BUDGET_EXCEEDED,
-                           "FCC control cycle execution budget expired before cycle completion");
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::CYCLE_BUDGET_EXCEEDED,
+                static_cast<uint32_t>(iteration_count + 1), overrun_ms,
+                cycle_time_ms_});
             checkAndEnterSafeState();
         };
         actual_execution_time_ = start_time;
@@ -1367,8 +1424,10 @@ void FlightControlComputer::controlLoop() {
             afdm_command_status != StatusCode::ERROR_TIMEOUT &&
             afdm_command_status != StatusCode::ERROR_NOT_INITIALIZED &&
             afdm_command_status != StatusCode::NOT_CONFIGURED) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                           "AFDM command interface rejected a command");
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::AFDM_COMMAND_REJECTED,
+                static_cast<uint32_t>(cycle_id),
+                static_cast<double>(static_cast<int>(afdm_command_status)), 0.0});
         }
 
         ControlCommands afdm_autopilot_commands;
@@ -1383,16 +1442,20 @@ void FlightControlComputer::controlLoop() {
         // Process sensor data
         SensorData sensor_data;
         AutopilotMode mode;
+        Feet target_altitude_snapshot = 0.0;
+        Degrees target_heading_snapshot = 0.0;
         bool sensor_input_rejected = false;
         std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface;
         
         auto sensor_start = steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
-            sensor_data = current_sensor_data_;
+            copyControlLoopSensorData(current_sensor_data_, sensor_data);
             mode = current_mode_;
             sensor_input_rejected = sensor_input_rejected_;
             fms_nav_interface = fms_nav_interface_;
+            target_altitude_snapshot = target_altitude_;
+            target_heading_snapshot = target_heading_;
             
             // Record sensor data timestamp for latency tracking
             sensor_data_timestamp = sensor_data.timestamp;
@@ -1412,8 +1475,6 @@ void FlightControlComputer::controlLoop() {
         auto validation_start = steady_clock::now();
         StatusCode sensor_processing_status = StatusCode::OK;
         if (runtime_checkpoint()) {
-            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
-                "processSensorData", "FlightControlComputer");
             sensor_processing_status = processSensorData(sensor_data);
         } else {
             sensor_processing_status = StatusCode::ERROR_TIMEOUT;
@@ -1435,8 +1496,10 @@ void FlightControlComputer::controlLoop() {
 
             if (navigation_status != StatusCode::OK &&
                 fms_nav_interface->getDataStatus() != FCCFMSDataStatus::NO_DATA) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                               "FCC FMS navigation data processing failed");
+                safety_event_recorder_.tryRecord({
+                    FCCSafetyEventCode::FMS_NAVIGATION_FAILURE,
+                    static_cast<uint32_t>(cycle_id),
+                    static_cast<double>(static_cast<int>(navigation_status)), 0.0});
             }
 
             if (usesFMSLateralGuidance(mode)) {
@@ -1492,8 +1555,6 @@ void FlightControlComputer::controlLoop() {
         // Check health status with performance tracking
         auto health_start = steady_clock::now();
         {
-            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
-                "performHealthCheck", "FlightControlComputer");
             if (runtime_checkpoint() && sensor_data_available) {
                 performHealthCheck();
             }
@@ -1501,8 +1562,6 @@ void FlightControlComputer::controlLoop() {
         
         // Perform comprehensive fault detection with cross-channel data
         {
-            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
-                "comprehensiveFaultDetection", "FlightControlComputer");
             if (runtime_checkpoint() && sensor_data_available) {
                 performComprehensiveFaultDetection(sensor_data, last_execution_duration_ms_);
             }
@@ -1515,8 +1574,9 @@ void FlightControlComputer::controlLoop() {
         if (runtime_checkpoint() && memory_protection_controller_ &&
             memory_protection_controller_->isProtectionEnabled()) {
             if (!memory_protection_controller_->validateControlLoopProtection()) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                              "DR-FCC-05: Memory protection validation failed in control loop");
+                safety_event_recorder_.tryRecord({
+                    FCCSafetyEventCode::MEMORY_PROTECTION_FAILURE,
+                    static_cast<uint32_t>(cycle_id), 0.0, 0.0});
                 // Note: The controller handles failsafe triggering internally
             }
         }
@@ -1567,8 +1627,10 @@ void FlightControlComputer::controlLoop() {
                     afd_sps_coordinator->coordinate(protection_state);
                 if (coordination_status != StatusCode::OK) {
                     healthy_ = false;
-                    AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                                 "Autopilot and stall protection coordination failed");
+                    safety_event_recorder_.tryRecord({
+                        FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
+                        static_cast<uint32_t>(cycle_id),
+                        static_cast<double>(static_cast<int>(coordination_status)), 0.0});
                 }
             }
 
@@ -1579,8 +1641,10 @@ void FlightControlComputer::controlLoop() {
 
             if (protection_update_status != StatusCode::OK) {
                 healthy_ = false;
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                             "Protection system state update failed");
+                safety_event_recorder_.tryRecord({
+                    FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE,
+                    static_cast<uint32_t>(cycle_id),
+                    static_cast<double>(static_cast<int>(protection_update_status)), 0.0});
             }
         }
 
@@ -1590,9 +1654,6 @@ void FlightControlComputer::controlLoop() {
         bool safe_state_active = false;
         auto control_start = steady_clock::now();
         {
-            auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
-                "generateControlCommands", "FlightControlComputer");
-
             // FR-FCC-06: Process pilot control inputs and integrate with autopilot commands
             AP_REQUIREMENT_TRACE("FR-FCC-06", "Integrate pilot and autopilot commands in control loop");
 
@@ -1606,8 +1667,9 @@ void FlightControlComputer::controlLoop() {
                 if (safe_cmds.valid && control_surface_mixer_) {
                     commands = control_surface_mixer_->convertSafeStateCommands(safe_cmds);
                     if (!commands.valid) {
-                        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                                     "Safe state commands could not be converted to control units");
+                        safety_event_recorder_.tryRecord({
+                            FCCSafetyEventCode::SAFE_STATE_COMMAND_INVALID,
+                            static_cast<uint32_t>(cycle_id), 0.0, 0.0});
                     }
 
                     // Allow pilot override during safe state per safe state behavior
@@ -1622,8 +1684,9 @@ void FlightControlComputer::controlLoop() {
                             pilot_input_state_.override_active) {
                             // Pilot is actively overriding, use pilot inputs
                             commands = pilot_input_state_.processed_inputs;
-                            AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
-                                        "SR-FCC-05: Pilot override active during safe state");
+                            safety_event_recorder_.tryRecord({
+                                FCCSafetyEventCode::PILOT_OVERRIDE_DURING_SAFE_STATE,
+                                static_cast<uint32_t>(cycle_id), 1.0, 0.0});
                         }
                     }
                 }
@@ -1731,11 +1794,6 @@ void FlightControlComputer::controlLoop() {
             double dt = cycle_time_ms_ / 1000.0;  // Convert to seconds
             surface_deflections = control_surface_mixer_->mix(commands, sensor_data.state, dt);
 
-            AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
-                        "Control surface deflections - Elevator: " +
-                        std::to_string(surface_deflections.elevator_left) + " deg, " +
-                        "Aileron: " + std::to_string(surface_deflections.aileron_left) + " deg, " +
-                        "Rudder: " + std::to_string(surface_deflections.rudder_upper) + " deg");
         }
 
         // Store the generated commands and simulate actuator command time
@@ -1763,8 +1821,10 @@ void FlightControlComputer::controlLoop() {
                     : control_surface_actuator_manager_->sendCommands(surface_deflections);
                 last_physical_failover_count_ = failover_count;
                 if (actuator_status != StatusCode::OK) {
-                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                                 "Failed to send actuator commands");
+                    safety_event_recorder_.tryRecord({
+                        FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE,
+                        static_cast<uint32_t>(cycle_id),
+                        static_cast<double>(static_cast<int>(actuator_status)), 0.0});
                 }
             }
 
@@ -1800,21 +1860,22 @@ void FlightControlComputer::controlLoop() {
         if (watchdog_monitor_ && watchdog_monitor_->isEnabled()) {
             WatchdogResult wd_result = watchdog_monitor_->kick();
             if (wd_result != WatchdogResult::SUCCESS) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                              "Watchdog kick failed (result: " +
-                              std::to_string(static_cast<int>(wd_result)) + ")");
+                safety_event_recorder_.tryRecord({
+                    FCCSafetyEventCode::WATCHDOG_KICK_FAILURE,
+                    static_cast<uint32_t>(cycle_id),
+                    static_cast<double>(static_cast<int>(wd_result)), 0.0});
             }
 
             if (watchdog_monitor_->wasDeadlineMissed()) {
-                AP_FCC_WARNING(FCCErrors::WATCHDOG_DEADLINE_MISSED,
-                              "FCC control loop watchdog deadline missed, potential lockup detected");
-
-                if (certification_manager_) {
-                    WatchdogStatus wd_status = watchdog_monitor_->getStatus();
-                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                                  "Watchdog deadline miss count: " +
-                                  std::to_string(wd_status.missed_deadline_count));
+                if (!watchdog_event_latched_.exchange(true, std::memory_order_relaxed)) {
+                    const WatchdogStatus wd_status = watchdog_monitor_->getStatus();
+                    safety_event_recorder_.tryRecord({
+                        FCCSafetyEventCode::WATCHDOG_DEADLINE_MISSED,
+                        static_cast<uint32_t>(cycle_id),
+                        static_cast<double>(wd_status.missed_deadline_count), 0.0});
                 }
+            } else {
+                watchdog_event_latched_.store(false, std::memory_order_relaxed);
             }
         }
 
@@ -1830,34 +1891,23 @@ void FlightControlComputer::controlLoop() {
             report_cycle_budget_overrun(end_time);
         }
 
-        if (execution_time_ms > cycle_time_ms_) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                           "FCC timing sample exceeded budget: total=" +
-                           std::to_string(execution_time_ms) +
-                           " sensor=" + std::to_string(timing_breakdown.sensorReadTime) +
-                           " validation=" + std::to_string(timing_breakdown.dataValidationTime) +
-                           " health=" + std::to_string(timing_breakdown.healthMonitoringTime) +
-                           " control=" + std::to_string(timing_breakdown.controlLawComputationTime) +
-                           " actuator=" + std::to_string(timing_breakdown.actuatorCommandTime));
+        if (execution_time_ms > cycle_time_ms_ &&
+            !cycle_time_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::CYCLE_TIME_VIOLATION,
+                static_cast<uint32_t>(cycle_id), execution_time_ms,
+                timing_breakdown.sensorReadTime + timing_breakdown.dataValidationTime +
+                    timing_breakdown.healthMonitoringTime +
+                    timing_breakdown.controlLawComputationTime +
+                    timing_breakdown.actuatorCommandTime});
+        } else if (execution_time_ms <= cycle_time_ms_) {
+            cycle_time_event_latched_.store(false, std::memory_order_relaxed);
         }
         
         const auto processor_sample = processor_utilization_meter_.sample();
         if (processor_sample.has_value()) {
             cpu_utilization_ = processor_sample->utilization_percent;
             cpu_utilization_measurement_valid_ = true;
-        }
-
-        // DR-FCC-04, CR-PT-05: Record WCET sample for control loop
-        // Convert execution time to nanoseconds for WCET analysis
-        if (wcet_analysis_enabled_) {
-            double execution_time_ns = std::chrono::duration<double, std::nano>(end_time - start_time).count();
-            recordWCETSample("FCC_ControlLoop", execution_time_ns);
-
-            // Record individual function timing samples (approximated from breakdown)
-            recordWCETSample("processSensorData", timing_breakdown.sensorReadTime * 1000000.0 +
-                                                  timing_breakdown.dataValidationTime * 1000000.0);
-            recordWCETSample("performHealthCheck", timing_breakdown.healthMonitoringTime * 1000000.0);
-            recordWCETSample("generateControlCommands", timing_breakdown.controlLawComputationTime * 1000000.0);
         }
 
         // Calculate end-to-end loop delay (sensor timestamp to actuator command)
@@ -1878,22 +1928,54 @@ void FlightControlComputer::controlLoop() {
         // Record timing breakdown
         FCCTimingValidation::recordTimingBreakdown(timing_breakdown);
         
-        // Validate individual timing components
-        VALIDATE_FCC_CYCLE_TIME(timing_breakdown.totalCycleTime);
-        VALIDATE_FCC_LOOP_DELAY(timing_breakdown.totalLoopDelay);
-        
-        // Record performance metrics
-        if (cpu_utilization_measurement_valid_) {
-            AP_RECORD_CPU_UTILIZATION(cpu_utilization_, "FlightControlComputer");
+        if (cpu_utilization_measurement_valid_ &&
+            cpu_utilization_.load(std::memory_order_relaxed) > CPU_UTILIZATION_THRESHOLD &&
+            !cpu_utilization_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::CPU_UTILIZATION_LIMIT_EXCEEDED,
+                static_cast<uint32_t>(cycle_id),
+                cpu_utilization_.load(std::memory_order_relaxed),
+                CPU_UTILIZATION_THRESHOLD});
+        } else if (!cpu_utilization_measurement_valid_ ||
+                   cpu_utilization_.load(std::memory_order_relaxed) <= CPU_UTILIZATION_THRESHOLD) {
+            cpu_utilization_event_latched_.store(false, std::memory_order_relaxed);
         }
-        
-        // Record input-to-output latency
-        if (sensor_data_timestamp != TimePoint()) {
-            AP_RECORD_LATENCY(current_input_output_latency_, "FlightControlComputer", "inputToOutput");
+        if (sensor_data_timestamp != TimePoint() &&
+            current_input_output_latency_.load(std::memory_order_relaxed) > 40.0 &&
+            !input_output_latency_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::INPUT_OUTPUT_LATENCY_LIMIT_EXCEEDED,
+                static_cast<uint32_t>(cycle_id),
+                current_input_output_latency_.load(std::memory_order_relaxed), 40.0});
+        } else if (sensor_data_timestamp == TimePoint() ||
+                   current_input_output_latency_.load(std::memory_order_relaxed) <= 40.0) {
+            input_output_latency_event_latched_.store(false, std::memory_order_relaxed);
         }
-        
-        // Record tracking accuracy metrics
-        recordAccuracyMetrics();
+
+        recordAccuracyMetrics(sensor_data, mode, target_altitude_snapshot,
+                              target_heading_snapshot);
+        if ((mode == AutopilotMode::ALTITUDE_HOLD || mode == AutopilotMode::APPROACH) &&
+            std::abs(current_altitude_error_.load(std::memory_order_relaxed)) > 50.0 &&
+            !altitude_accuracy_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::ALTITUDE_ACCURACY_LIMIT_EXCEEDED,
+                static_cast<uint32_t>(cycle_id),
+                current_altitude_error_.load(std::memory_order_relaxed), 50.0});
+        } else if ((mode != AutopilotMode::ALTITUDE_HOLD && mode != AutopilotMode::APPROACH) ||
+                   std::abs(current_altitude_error_.load(std::memory_order_relaxed)) <= 50.0) {
+            altitude_accuracy_event_latched_.store(false, std::memory_order_relaxed);
+        }
+        if ((mode == AutopilotMode::HEADING_HOLD || mode == AutopilotMode::APPROACH) &&
+            std::abs(filtered_heading_error_.load(std::memory_order_relaxed)) > 2.0 &&
+            !heading_accuracy_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::HEADING_ACCURACY_LIMIT_EXCEEDED,
+                static_cast<uint32_t>(cycle_id),
+                filtered_heading_error_.load(std::memory_order_relaxed), 2.0});
+        } else if ((mode != AutopilotMode::HEADING_HOLD && mode != AutopilotMode::APPROACH) ||
+                   std::abs(filtered_heading_error_.load(std::memory_order_relaxed)) <= 2.0) {
+            heading_accuracy_event_latched_.store(false, std::memory_order_relaxed);
+        }
         
         // Record certification metrics
         if (certification_manager_) {
@@ -1914,20 +1996,7 @@ void FlightControlComputer::controlLoop() {
             );
         }
         
-        // Validate performance requirements and check compliance
-        validatePerformanceRequirements();
-        checkComplianceThresholds();
-        
-        // Record iteration count
-        monitor.recordMetric(
-            MetricType::ITERATION_COUNT, 
-            ++iteration_count, 
-            MetricUnit::COUNT, 
-            "FlightControlComputer"
-        );
-        
-        // Check if any performance thresholds have been breached
-        monitor.checkThresholds();
+        ++iteration_count;
 
         if (periodic_schedule_initialized) {
             recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
@@ -1936,23 +2005,6 @@ void FlightControlComputer::controlLoop() {
 
         // Check if we're exceeding our timing budget
         const bool timing_budget_exceeded = execution_time > cycle_duration;
-        if (timing_budget_exceeded) {
-            // Log warning about exceeding timing budget
-            AP_FCC_WARNING(FCCErrors::CYCLE_TIME_BUDGET_EXCEEDED,
-                          "FCC control loop exceeded timing budget: " + 
-                          std::to_string(execution_time_ms) + 
-                          " ms (budget: " + std::to_string(cycle_time_ms_) + " ms)");
-            
-            // Record the error
-            monitor.recordMetric(
-                MetricType::ERROR_COUNT, 
-                1.0, 
-                MetricUnit::COUNT, 
-                "FlightControlComputer", 
-                "timingBudgetExceeded"
-            );
-            
-        }
 
         if (!periodic_schedule_initialized) {
             next_execution_time = steady_clock::now() + cycle_duration;
@@ -1995,82 +2047,68 @@ void FlightControlComputer::controlLoop() {
         !getAutopilotRTOSScheduler().areTasksRunning()) {
         running_ = false;
     }
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "FCC control loop stopped");
+    safety_event_recorder_.tryRecord({
+        FCCSafetyEventCode::CONTROL_LOOP_STOPPED, 0, 0.0, 0.0});
 }
 
 // Process sensor data and update internal state
 StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_data) {
     AP_REQUIREMENT_TRACE("FCC-1.2", "Process validated sensor inputs at nominal 50Hz update rate");
 
-    SensorData normalized_sensor_data = normalizeSensorData(sensor_data);
-    
-    if (!isSensorDataStructurallyValid(normalized_sensor_data)) {
-        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
-                     "Invalid sensor data: airspeed=" + std::to_string(sensor_data.airspeed_valid) +
-                     ", altitude=" + std::to_string(sensor_data.altitude_valid) +
-                     ", attitude=" + std::to_string(sensor_data.attitude_valid) +
-                     ", aoa=" + std::to_string(sensor_data.aoa_valid) +
-                     ", rates=" + std::to_string(sensor_data.rates_valid));
-
-        // Record error in performance metrics
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
-                         "FlightControlComputer", "invalidSensorData");
-
+    if (!isSensorDataStructurallyValid(sensor_data)) {
+        if (!sensor_data_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            const uint32_t validity_flags =
+                (sensor_data.airspeed_valid ? 1U : 0U) |
+                (sensor_data.altitude_valid ? 2U : 0U) |
+                (sensor_data.attitude_valid ? 4U : 0U) |
+                (sensor_data.aoa_valid ? 8U : 0U) |
+                (sensor_data.rates_valid ? 16U : 0U);
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::SENSOR_DATA_REJECTED, 0,
+                static_cast<double>(validity_flags), 0.0});
+        }
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
+    sensor_data_event_latched_.store(false, std::memory_order_relaxed);
 
     // VALIDATE SENSOR TIMING COMPLIANCE - Critical for 50Hz requirement
     auto& sensor_timing_validator = SensorTimingValidation::getInstance();
 
     // Check if sensor timing system is compliant
-    if (!sensor_timing_validator.isSystemCompliant()) {
-        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
-                      "Sensor timing validation failed - system not meeting 50Hz requirement");
-
-        // Get system health for detailed diagnostics
-        auto timing_health = sensor_timing_validator.getSystemHealth();
-
-        AP_LOG_WARNING_FMT(Subsystem::FLIGHT_CONTROL,
-                      "Sensor timing issues - Min rate: %.1f Hz (required: %.1f Hz), "
-                      "Max latency: %.1f ms (limit: %.1f ms)",
-                      timing_health.system_min_rate_hz,
-                      SensorTimingValidation::NOMINAL_SENSOR_UPDATE_RATE_HZ,
-                      timing_health.system_max_latency_ms,
-                      SensorTimingValidation::MAX_PIPELINE_LATENCY_MS);
-
-        // Record timing compliance metrics
-        AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 0.0,
-                        MetricUnit::BOOLEAN, "FlightControlComputer", "sensorTimingCompliant");
-
-        // Check critical timing violations
-        if (timing_health.critical_timing_events > 0) {
-            AP_FCC_ERROR(FCCErrors::CRITICAL_TIMING_VIOLATION,
-                        "Critical sensor timing violations detected: " +
-                        std::to_string(timing_health.critical_timing_events) + " events");
-
-            // For critical violations, we may need to enter degraded mode
-            return StatusCode::ERROR_TIMING_VIOLATION;
+    const bool system_timing_compliant = sensor_timing_validator.isSystemCompliant();
+    const uint32_t critical_timing_events =
+        sensor_timing_validator.getCriticalTimingEventCount();
+    if (!system_timing_compliant && critical_timing_events > 0) {
+        if (!sensor_timing_event_latched_.exchange(
+                true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::SENSOR_TIMING_NONCOMPLIANT, 0,
+                static_cast<double>(critical_timing_events), 0.0});
         }
-    } else {
-        // Timing is compliant - record success
-        AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, 1.0,
-                        MetricUnit::BOOLEAN, "FlightControlComputer", "sensorTimingCompliant");
+        return StatusCode::ERROR_TIMING_VIOLATION;
     }
 
     // Validate specific sensor timing (FCC requires all critical sensors at 50Hz)
-    bool airspeed_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("AIR_DATA_PRIMARY");
-    bool altitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("AIR_DATA_PRIMARY");
-    bool attitude_timing_ok = sensor_timing_validator.enforceNominalUpdateRate("INERTIAL_PRIMARY");
-
-    if (!airspeed_timing_ok || !altitude_timing_ok || !attitude_timing_ok) {
-        AP_FCC_WARNING(FCCErrors::SENSOR_UPDATE_RATE_VIOLATION,
-                      "One or more critical sensors not meeting 50Hz update rate");
+    const bool airspeed_timing_ok =
+        sensor_timing_validator.isNominalUpdateRateSnapshot("AIR_DATA_PRIMARY");
+    const bool attitude_timing_ok =
+        sensor_timing_validator.isNominalUpdateRateSnapshot("INERTIAL_PRIMARY");
+    if (!system_timing_compliant || !airspeed_timing_ok || !attitude_timing_ok) {
+        if (!sensor_timing_event_latched_.exchange(
+                true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::SENSOR_TIMING_NONCOMPLIANT, 0,
+                system_timing_compliant ? 1.0 : 0.0,
+                static_cast<double>(critical_timing_events)});
+        }
+    } else {
+        sensor_timing_event_latched_.store(false, std::memory_order_relaxed);
     }
 
     // Update the current state with validated sensor data
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        current_state_ = normalized_sensor_data.state;
+        current_state_ = sensor_data.state;
     }
 
     return StatusCode::OK;
@@ -2135,8 +2173,9 @@ StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& s
     if (fep) {
         const StatusCode fep_status = fep->update(state);
         if (fep_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "Flight envelope protection state update failed");
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, 0,
+                static_cast<double>(static_cast<int>(fep_status)), 1.0});
             result = StatusCode::ERROR_GENERAL;
         }
     }
@@ -2144,8 +2183,9 @@ StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& s
     if (sps) {
         const StatusCode sps_status = sps->update(state);
         if (sps_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "Stall protection state update failed");
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, 0,
+                static_cast<double>(static_cast<int>(sps_status)), 2.0});
             result = StatusCode::ERROR_GENERAL;
         }
     }
@@ -2153,8 +2193,9 @@ StatusCode FlightControlComputer::updateProtectionSystems(const AircraftState& s
     if (result == StatusCode::OK && fep && sps && fep_sps_coordinator) {
         const StatusCode coordination_status = fep_sps_coordinator->synchronize();
         if (coordination_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "FEP and stall protection status coordination failed");
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, 0,
+                static_cast<double>(static_cast<int>(coordination_status)), 0.0});
             result = StatusCode::ERROR_GENERAL;
         }
     }
@@ -2187,8 +2228,8 @@ ControlCommands FlightControlComputer::applyProtectionCommands(
             protection_state_valid);
 
     if (!arbitration.command_valid) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "Protection command arbiter rejected a nonfinite command");
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED, 0, 0.0, 0.0});
     }
 
     return arbitration.commands;
@@ -2205,10 +2246,6 @@ ControlCommands FlightControlComputer::generateControlCommands() {
 void FlightControlComputer::performHealthCheck() {
     AP_REQUIREMENT_TRACE("FCC-3.4", "Monitor internal hardware status and run built-in tests");
     
-    // Start comprehensive health check with performance tracking
-    auto health_check_tracker = PerformanceMetricsManager::getInstance().trackExecution(
-        "performHealthCheck", "FlightControlComputer");
-    
     // 1. Check sensor data validity
     bool sensor_data_valid = validateCurrentSensorData();
     
@@ -2220,100 +2257,44 @@ void FlightControlComputer::performHealthCheck() {
         : BITResult::FAIL;
     
     // 4. Check if timing requirements are met
-    bool timing_compliant = validateTimingRequirements();
+    const bool timing_compliant = validateTimingRequirements();
     
     // 5. Check if jitter requirements are met
-    bool jitter_compliant = validateJitterRequirements();
+    const bool jitter_compliant = validateJitterRequirements();
     
     // 5. Monitor subcomponent health
-    bool subcomponent_health = checkSubcomponentHealth();
+    const bool subcomponent_health = checkSubcomponentHealth();
     
-    bool cpu_healthy = validateCpuUtilization();
+    const bool cpu_healthy = validateCpuUtilization();
     
     // Check redundancy manager health
-    bool redundancy_healthy = redundancy_manager_->isNormal();
-    int active_channels = redundancy_manager_->getActiveChannelCount();
-    
-    // Record health metrics
-    AP_RECORD_METRIC(MetricType::COUNT, active_channels, MetricUnit::COUNT,
-                    "FlightControlComputer", "activeChannels");
-    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, sensor_data_valid ? 1.0 : 0.0, 
-                     MetricUnit::BOOLEAN, "FlightControlComputer", "sensorDataValid");
-    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, (hw_status == HardwareStatus::NORMAL) ? 1.0 : 0.0, 
-                     MetricUnit::BOOLEAN, "FlightControlComputer", "hardwareStatusNormal");
-    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, (bit_result == BITResult::PASS) ? 1.0 : 0.0, 
-                     MetricUnit::BOOLEAN, "FlightControlComputer", "builtInTestsPassed");
-    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, timing_compliant ? 1.0 : 0.0, 
-                     MetricUnit::BOOLEAN, "FlightControlComputer", "timingCompliant");
-    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, subcomponent_health ? 1.0 : 0.0, 
-                     MetricUnit::BOOLEAN, "FlightControlComputer", "subcomponentHealth");
-    
-    // Log health status issues
-    if (!sensor_data_valid) {
-        AP_FCC_WARNING(FCCErrors::INVALID_SENSOR_DATA,
-                      "Sensor data validation failed during health check");
-    }
-    
-    if (hw_status != HardwareStatus::NORMAL) {
-        AP_FCC_WARNING(FCCErrors::HARDWARE_FAILURE,
-                      "Hardware status check failed: " + hardwareStatusToString(hw_status));
-    }
-    
-    if (bit_result != BITResult::PASS) {
-        AP_FCC_WARNING(FCCErrors::BUILT_IN_TEST_FAILURE,
-                      "Built-in tests failed during health check");
-    }
-    
-    if (!timing_compliant) {
-        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
-                      "Timing requirements not met during health check");
-    }
-    
-    if (!subcomponent_health) {
-        AP_FCC_WARNING(FCCErrors::SUBCOMPONENT_FAILURE,
-                      "Subcomponent health check failed");
-    }
-    
-    if (!cpu_healthy) {
-        AP_FCC_WARNING(FCCErrors::CPU_UTILIZATION_THRESHOLD_EXCEEDED,
-                      "CPU utilization exceeded threshold: " + 
-                      std::to_string(cpu_utilization_) + "%");
-    }
-    
-    if (!redundancy_healthy) {
-        AP_FCC_WARNING(FCCErrors::REDUNDANCY_SYSTEM_DEGRADED,
-                      "Redundancy system is not in normal operation state, " +
-                      std::to_string(active_channels) + " active channels");
-    }
-    
+    const bool redundancy_healthy = redundancy_manager_->isNormal();
+    const int active_channels = redundancy_manager_->getActiveChannelCount();
+
     // Overall health status determination
-    healthy_ = sensor_data_valid &&
-               (hw_status == HardwareStatus::NORMAL) &&
-               (bit_result == BITResult::PASS) &&
-               subcomponent_health &&
-               redundancy_healthy;
+    const bool system_healthy = sensor_data_valid &&
+        (hw_status == HardwareStatus::NORMAL) &&
+        (bit_result == BITResult::PASS) && subcomponent_health && redundancy_healthy;
+    healthy_.store(system_healthy, std::memory_order_relaxed);
 
-    if (!healthy_) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "FCC health detail sensor=" + std::to_string(sensor_data_valid) +
-                     " hardware=" + std::to_string(hw_status == HardwareStatus::NORMAL) +
-                     " bit=" + std::to_string(bit_result == BITResult::PASS) +
-                     " timing=" + std::to_string(timing_compliant) +
-                     " subcomponent=" + std::to_string(subcomponent_health) +
-                     " cpu=" + std::to_string(cpu_healthy) +
-                     " redundancy=" + std::to_string(redundancy_healthy) +
-                     " cycle_ms=" + std::to_string(last_cycle_time_.load()) +
-                     " execution_ms=" + std::to_string(last_execution_duration_ms_.load()) +
-                     " latency_ms=" + std::to_string(current_input_output_latency_.load()));
-    }
-
-    // Record overall health status
-    AP_RECORD_METRIC(MetricType::COMPLIANCE_STATUS, healthy_ ? 1.0 : 0.0, 
-                     MetricUnit::BOOLEAN, "FlightControlComputer", "overallHealthy");
-    
-    if (!healthy_) {
-        AP_FCC_CRITICAL(FCCErrors::FCC_HEALTH_CHECK_FAILED,
-                       "FCC health check failed - system marked as unhealthy");
+    if (!system_healthy) {
+        uint32_t failure_flags = 0;
+        failure_flags |= sensor_data_valid ? 0U : (1U << 0U);
+        failure_flags |= hw_status == HardwareStatus::NORMAL ? 0U : (1U << 1U);
+        failure_flags |= bit_result == BITResult::PASS ? 0U : (1U << 2U);
+        failure_flags |= timing_compliant ? 0U : (1U << 3U);
+        failure_flags |= jitter_compliant ? 0U : (1U << 4U);
+        failure_flags |= subcomponent_health ? 0U : (1U << 5U);
+        failure_flags |= cpu_healthy ? 0U : (1U << 6U);
+        failure_flags |= redundancy_healthy ? 0U : (1U << 7U);
+        if (!health_check_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::HEALTH_CHECK_FAILED, 0,
+                static_cast<double>(failure_flags),
+                static_cast<double>(active_channels)});
+        }
+    } else {
+        health_check_event_latched_.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -2321,82 +2302,41 @@ void FlightControlComputer::performHealthCheck() {
 void FlightControlComputer::performComprehensiveFaultDetection(const SensorData& sensor_data, Milliseconds cycle_time_ms) {
     AP_REQUIREMENT_TRACE("FCC-3.2", "Detect input data discrepancies within 100ms and switch to fallback mode");
     AP_REQUIREMENT_TRACE("FCC-3.3", "Ensure healthy channels continue operation without transient disruptions");
-    
-    // Collect sensor data from all channels via redundancy manager
-    std::vector<SensorData> sensor_data_list;
-    std::vector<ControlCommands> commands_list;
-    
-    // For single-channel operation, add the current sensor data
-    sensor_data_list.push_back(sensor_data);
-    
-    // If we have redundancy manager, get data from all channels
-    if (redundancy_manager_) {
-        // In a real implementation, we would get sensor data from all channels
-        // For now, we simulate by adding the same data multiple times
-        // This would be replaced with actual cross-channel data collection
-        for (int i = 0; i < redundancy_manager_->getActiveChannelCount(); ++i) {
-            sensor_data_list.push_back(sensor_data);
-        }
-    }
-    
-    // Get current control commands
+
+    ControlCommands commands_snapshot;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        commands_list.push_back(control_commands_);
-        
-        // Add redundant channel commands if available
-        if (redundancy_manager_) {
-            for (int i = 0; i < redundancy_manager_->getActiveChannelCount(); ++i) {
-                commands_list.push_back(control_commands_);
-            }
-        }
+        commands_snapshot = control_commands_;
     }
-    
-    // Perform comprehensive fault detection
-    bool faults_detected = fault_detector_->detectFaultsComprehensive(
-        sensor_data_list,
-        commands_list,
-        cycle_time_ms,
-        cpu_utilization_
-    );
-    
-    // Update health status based on fault detection results
-    if (faults_detected) {
-        auto highest_severity = fault_detector_->getHighestSeverity();
-        
-        // If we have critical faults, mark system as unhealthy
+
+    const FaultDetector::RealtimeFaultReport fault_report =
+        fault_detector_->evaluateRealtime(
+            sensor_data, commands_snapshot, cycle_time_ms, cpu_utilization_);
+    if (fault_report.hasFaults()) {
+        const FaultSeverity highest_severity = fault_report.highest_severity;
         if (highest_severity == FaultSeverity::CRITICAL) {
-            healthy_ = false;
-            AP_FCC_CRITICAL(FCCErrors::FCC_CRITICAL_FAULT,
-                           "Critical fault detected - FCC marked as unhealthy");
+            healthy_.store(false, std::memory_order_relaxed);
         }
-        // For major faults, log warnings but keep system operational
-        else if (highest_severity == FaultSeverity::MAJOR) {
-            AP_FCC_WARNING(FCCErrors::FCC_MAJOR_FAULT,
-                          "Major fault detected - system continues with degraded performance");
+        if (!fault_detection_event_latched_.exchange(
+                true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::FAULT_DETECTED, 0,
+                static_cast<double>(static_cast<int>(highest_severity)),
+                static_cast<double>(fault_report.fault_flags)});
         }
-        
-        // Update performance metrics with fault information
-        auto fault_stats = fault_detector_->getStatistics();
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, fault_stats.total_faults_detected, 
-                        MetricUnit::COUNT, "FlightControlComputer", "totalFaultsDetected");
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, fault_stats.critical_faults, 
-                        MetricUnit::COUNT, "FlightControlComputer", "criticalFaults");
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, fault_stats.major_faults, 
-                        MetricUnit::COUNT, "FlightControlComputer", "majorFaults");
-        
-        // Log fault detection timing performance
-        AP_RECORD_METRIC(MetricType::LATENCY, fault_stats.max_detection_time, 
-                        MetricUnit::MILLISECONDS, "FlightControlComputer", "maxFaultDetectionTime");
-        AP_RECORD_METRIC(MetricType::LATENCY, fault_stats.avg_detection_time, 
-                        MetricUnit::MILLISECONDS, "FlightControlComputer", "avgFaultDetectionTime");
+    } else {
+        fault_detection_event_latched_.store(false, std::memory_order_relaxed);
     }
-    
-    // Check if fault detection itself is meeting DO-178C timing requirements
-    if (fault_detector_->getStatistics().max_detection_time > 100.0) {
-        AP_FCC_WARNING(FCCErrors::FAULT_DETECTOR_TIMEOUT,
-                      "Fault detection exceeding 100ms requirement: " + 
-                      std::to_string(fault_detector_->getStatistics().max_detection_time) + " ms");
+
+    if (fault_report.detection_time_ms > 100.0) {
+        if (!fault_detector_timing_event_latched_.exchange(
+                true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::FAULT_DETECTOR_TIMING_VIOLATION, 0,
+                fault_report.detection_time_ms, 100.0});
+        }
+    } else {
+        fault_detector_timing_event_latched_.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -2541,43 +2481,33 @@ bool FlightControlComputer::validateCpuUtilization() const {
 }
 
 // Record tracking accuracy metrics
-void FlightControlComputer::recordAccuracyMetrics() {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-
-    const bool sensor_data_available = current_sensor_data_.timestamp != TimePoint() &&
-        current_sensor_data_.airspeed_valid &&
-        current_sensor_data_.altitude_valid &&
-        current_sensor_data_.attitude_valid;
+void FlightControlComputer::recordAccuracyMetrics(
+    const SensorData& sensor_data,
+    AutopilotMode mode,
+    Feet target_altitude,
+    Degrees target_heading) {
+    const bool sensor_data_available = sensor_data.timestamp != TimePoint() &&
+        sensor_data.airspeed_valid && sensor_data.altitude_valid &&
+        sensor_data.attitude_valid;
     if (!sensor_data_available) {
         current_altitude_error_.store(0.0);
         current_heading_error_.store(0.0);
         filtered_heading_error_.store(0.0);
-        AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
-                     "Tracking metrics skipped because no valid sensor sample is available");
         return;
     }
     
     // Calculate altitude tracking error if in altitude hold mode
-    if (current_mode_ == AutopilotMode::ALTITUDE_HOLD || 
-        current_mode_ == AutopilotMode::APPROACH) {
-        Feet altitude_error = current_state_.altitude - target_altitude_;
+    if (mode == AutopilotMode::ALTITUDE_HOLD ||
+        mode == AutopilotMode::APPROACH) {
+        const Feet altitude_error = sensor_data.state.altitude - target_altitude;
         current_altitude_error_.store(altitude_error);
-        
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, std::abs(altitude_error), 
-                         MetricUnit::FEET, "FlightControlComputer", "altitudeTracking");
-        
-        // Record target vs actual for detailed analysis
-        AP_RECORD_METRIC(MetricType::TARGET_VALUE, target_altitude_, 
-                         MetricUnit::FEET, "FlightControlComputer", "targetAltitude");
-        AP_RECORD_METRIC(MetricType::ACTUAL_VALUE, current_state_.altitude, 
-                         MetricUnit::FEET, "FlightControlComputer", "actualAltitude");
     }
     
     // Calculate heading tracking error if in heading hold mode
-    if (current_mode_ == AutopilotMode::HEADING_HOLD || 
-        current_mode_ == AutopilotMode::APPROACH) {
+    if (mode == AutopilotMode::HEADING_HOLD ||
+        mode == AutopilotMode::APPROACH) {
         // Handle heading wraparound (0°/360°)
-        Degrees heading_diff = current_state_.heading - target_heading_;
+        Degrees heading_diff = sensor_data.state.heading - target_heading;
         
         // Normalize to [-180, 180]
         while (heading_diff > 180.0) heading_diff -= 360.0;
@@ -2591,14 +2521,6 @@ void FlightControlComputer::recordAccuracyMetrics() {
             (1.0 - HEADING_ERROR_FILTER_ALPHA) * previous_heading_error;
         filtered_heading_error_.store(filtered_heading_error);
 
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, std::abs(filtered_heading_error), 
-                         MetricUnit::DEGREES, "FlightControlComputer", "headingTracking");
-        
-        // Record target vs actual for detailed analysis
-        AP_RECORD_METRIC(MetricType::TARGET_VALUE, target_heading_, 
-                         MetricUnit::DEGREES, "FlightControlComputer", "targetHeading");
-        AP_RECORD_METRIC(MetricType::ACTUAL_VALUE, current_state_.heading, 
-                         MetricUnit::DEGREES, "FlightControlComputer", "actualHeading");
     }
 }
 
@@ -3357,96 +3279,167 @@ std::string FlightControlComputer::powerStatusToString(PowerStatus status) {
 // Get jitter statistics for the control loop
 JitterStats FlightControlComputer::getJitterStats(JitterType jitter_type) const {
     AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
-    
-    return JitterAnalysis::getInstance().getJitterStats(control_loop_name_, jitter_type);
+
+    constexpr size_t HISTORY_CAPACITY = JITTER_HISTORY_CAPACITY;
+    double raw_samples[HISTORY_CAPACITY]{};
+    const uint64_t total_samples = jitter_sample_count_.load(std::memory_order_acquire);
+    const size_t retained_samples = static_cast<size_t>(
+        std::min<uint64_t>(total_samples, HISTORY_CAPACITY));
+    const uint64_t first_sample = total_samples - retained_samples;
+
+    for (size_t index = 0; index < retained_samples; ++index) {
+        raw_samples[index] = jitter_history_ns_[
+            (first_sample + index) % HISTORY_CAPACITY].load(std::memory_order_relaxed);
+    }
+
+    double samples[HISTORY_CAPACITY]{};
+    size_t sample_count = 0;
+    if (jitter_type == JitterType::ABSOLUTE) {
+        for (size_t index = 0; index < retained_samples; ++index) {
+            samples[sample_count++] = std::abs(raw_samples[index]);
+        }
+    } else if (jitter_type == JitterType::RELATIVE) {
+        for (size_t index = 1; index < retained_samples; ++index) {
+            samples[sample_count++] = std::abs(raw_samples[index] - raw_samples[index - 1]);
+        }
+    } else {
+        double accumulated = 0.0;
+        for (size_t index = 0; index < retained_samples; ++index) {
+            accumulated += raw_samples[index];
+            samples[sample_count++] = std::abs(accumulated);
+        }
+    }
+
+    JitterStats stats{};
+    stats.total_samples = total_samples;
+    if (sample_count == 0) {
+        return stats;
+    }
+
+    std::sort(samples, samples + sample_count);
+    stats.min_jitter_ns = samples[0];
+    stats.max_jitter_ns = samples[sample_count - 1];
+    stats.peak_to_peak_ns = stats.max_jitter_ns - stats.min_jitter_ns;
+    stats.median_jitter_ns = samples[(sample_count - 1) / 2];
+    const size_t p95_index = static_cast<size_t>(std::ceil(sample_count * 0.95)) - 1;
+    const size_t p99_index = static_cast<size_t>(std::ceil(sample_count * 0.99)) - 1;
+    stats.p95_jitter_ns = samples[p95_index];
+    stats.p99_jitter_ns = samples[p99_index];
+
+    double sum = 0.0;
+    double square_sum = 0.0;
+    const double threshold_ns = cycle_time_ms_ * 1000000.0 * 0.05;
+    for (size_t index = 0; index < sample_count; ++index) {
+        sum += samples[index];
+        square_sum += samples[index] * samples[index];
+        if (samples[index] > threshold_ns) {
+            ++stats.threshold_violations;
+        }
+    }
+    stats.avg_jitter_ns = sum / static_cast<double>(sample_count);
+    stats.rms_jitter_ns = std::sqrt(square_sum / static_cast<double>(sample_count));
+    if (jitter_type == JitterType::ABSOLUTE) {
+        stats.threshold_violations = jitter_threshold_violation_count_.load(
+            std::memory_order_relaxed);
+    }
+
+    double squared_deviation_sum = 0.0;
+    for (size_t index = 0; index < sample_count; ++index) {
+        const double deviation = samples[index] - stats.avg_jitter_ns;
+        squared_deviation_sum += deviation * deviation;
+    }
+    stats.std_deviation_ns = std::sqrt(
+        squared_deviation_sum / static_cast<double>(sample_count));
+    const double nominal_period_ns = cycle_time_ms_ * 1000000.0;
+    stats.jitter_ratio = nominal_period_ns > 0.0
+        ? stats.max_jitter_ns / nominal_period_ns
+        : 0.0;
+    return stats;
 }
 
 // Validate jitter is within acceptable limits
 bool FlightControlComputer::validateJitterRequirements() const {
     AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
-    
-    // Get jitter statistics
-    JitterStats stats = getJitterStats(JitterType::ABSOLUTE);
-    
-    // Calculate the 5% threshold in nanoseconds
-    double cycle_time_ns = cycle_time_ms_ * 1000000.0;
-    double jitter_threshold_ns = cycle_time_ns * 0.05; // 5% of cycle time
-    
-    // Check if max jitter is within limits
-    bool within_limits = stats.max_jitter_ns < jitter_threshold_ns;
-    
-    if (!within_limits && !jitter_requirement_violation_logged_.exchange(true)) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Jitter requirement violated: " + std::to_string(stats.max_jitter_ns) +
-                      " ns (limit: " + std::to_string(jitter_threshold_ns) + " ns)");
-    }
-    
-    return within_limits;
+
+    const double jitter_limit_ns = cycle_time_ms_ * 1000000.0 * 0.05;
+    return max_observed_jitter_ns_.load(std::memory_order_relaxed) < jitter_limit_ns;
 }
 
 // Generate jitter report for the control loop
 bool FlightControlComputer::generateJitterReport(const std::string& filename) const {
     AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
-    
-    // Use the JitterAnalysis tool to generate a report
-    bool success = JitterAnalysis::getInstance().exportJitterData(control_loop_name_, filename);
-    
+
+    std::ofstream file(filename);
+    if (!file.is_open()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Failed to open jitter report: " + filename);
+        return false;
+    }
+
+    constexpr size_t HISTORY_CAPACITY = JITTER_HISTORY_CAPACITY;
+    const uint64_t total_samples = jitter_sample_count_.load(std::memory_order_acquire);
+    const size_t retained_samples = static_cast<size_t>(
+        std::min<uint64_t>(total_samples, HISTORY_CAPACITY));
+    const uint64_t first_sample = total_samples - retained_samples;
+    const double threshold_ns = cycle_time_ms_ * 1000000.0 * 0.05;
+
+    file << "Cycle,AbsoluteJitter_ns,RelativeJitter_ns,AccumulatedJitter_ns,ExceedsThreshold\n";
+    double previous_jitter_ns = 0.0;
+    double accumulated_jitter_ns = 0.0;
+    for (size_t index = 0; index < retained_samples; ++index) {
+        const double jitter_ns = jitter_history_ns_[
+            (first_sample + index) % HISTORY_CAPACITY].load(std::memory_order_relaxed);
+        const double relative_jitter_ns = index == 0
+            ? 0.0
+            : std::abs(jitter_ns - previous_jitter_ns);
+        accumulated_jitter_ns += jitter_ns;
+        file << (first_sample + index + 1) << ','
+             << std::abs(jitter_ns) << ','
+             << relative_jitter_ns << ','
+             << accumulated_jitter_ns << ','
+             << (std::abs(jitter_ns) > threshold_ns ? 1 : 0) << '\n';
+        previous_jitter_ns = jitter_ns;
+    }
+
+    file.close();
+    const bool success = !file.fail();
     if (success) {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                     "Generated jitter report: " + filename);
     } else {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "Failed to generate jitter report: " + filename);
+                     "Failed to write jitter report: " + filename);
     }
-    
     return success;
 }
 
 // Record jitter metrics for the control loop
 void FlightControlComputer::recordJitterMetrics(const TimePoint& scheduled_time,
                                                const TimePoint& actual_time) {
-    using namespace std::chrono;
+    const double jitter_ns = std::chrono::duration<double, std::nano>(
+        actual_time - scheduled_time).count();
+    const uint64_t sample_index = jitter_sample_count_.load(std::memory_order_relaxed);
+    jitter_history_ns_[sample_index % JITTER_HISTORY_CAPACITY].store(
+        jitter_ns, std::memory_order_relaxed);
+    jitter_sample_count_.store(sample_index + 1, std::memory_order_release);
 
-    // Record cycle start in jitter analyzer
-    double jitter_ns = JitterAnalysis::getInstance().recordCycleStart(
-        control_loop_name_, scheduled_time, actual_time);
-
-    // Update max observed jitter if necessary
-    double abs_jitter_ns = std::abs(jitter_ns);
-    double current_max = max_observed_jitter_ns_.load();
-    if (abs_jitter_ns > current_max) {
-        max_observed_jitter_ns_.store(abs_jitter_ns);
+    const double absolute_jitter_ns = std::abs(jitter_ns);
+    double previous_maximum = max_observed_jitter_ns_.load(std::memory_order_relaxed);
+    while (absolute_jitter_ns > previous_maximum &&
+           !max_observed_jitter_ns_.compare_exchange_weak(
+               previous_maximum, absolute_jitter_ns,
+               std::memory_order_relaxed, std::memory_order_relaxed)) {
     }
 
-    // Record jitter as a performance metric (convert ns to us)
-    AP_RECORD_METRIC(MetricType::LATENCY, jitter_ns / 1000.0,
-                     MetricUnit::MICROSECONDS, "FlightControlComputer", "controlLoopJitter");
-
-    // Perform jitter impact assessment periodically (every 100 cycles)
-    static int assessment_counter = 0;
-    if (++assessment_counter >= 100) {
-        assessment_counter = 0;
-
-        // Get impact assessment
-        JitterImpactAssessment impact =
-            JitterAnalysis::getInstance().assessJitterImpact(control_loop_name_);
-
-        // Record impact metrics
-        AP_RECORD_METRIC(MetricType::TRACKING_ACCURACY, impact.stability_margin_reduction,
-                         MetricUnit::PERCENTAGE, "FlightControlComputer", "jitterStabilityImpact");
-
-        // Log if impact is significant
-        if (impact.stability_margin_reduction > 5.0) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "Jitter is reducing stability margins by " +
-                          std::to_string(impact.stability_margin_reduction) + "%");
+    const double jitter_limit_ns = cycle_time_ms_ * 1000000.0 * 0.05;
+    if (absolute_jitter_ns > jitter_limit_ns) {
+        jitter_threshold_violation_count_.fetch_add(1, std::memory_order_relaxed);
+        if (!jitter_requirement_violation_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::JITTER_SAMPLE, 0,
+                absolute_jitter_ns, jitter_limit_ns});
         }
     }
-
-    // After executing the control loop cycle, record the execution duration
-    auto end_time = steady_clock::now();
-    double duration_ns = duration_cast<nanoseconds>(end_time - actual_time).count();
-    JitterAnalysis::getInstance().recordExecutionDuration(control_loop_name_, duration_ns);
 }
 
 // Generate sensor timing compliance report for certification

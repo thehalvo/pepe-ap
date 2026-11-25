@@ -56,6 +56,16 @@ struct FaultStatus {
  */
 class FaultDetector {
 public:
+    struct RealtimeFaultReport {
+        uint64_t fault_flags = 0;
+        FaultSeverity highest_severity = FaultSeverity::NONE;
+        Milliseconds detection_time_ms = 0.0;
+
+        bool hasFaults() const noexcept {
+            return fault_flags != 0;
+        }
+    };
+
     FaultDetector();
     ~FaultDetector() = default;
     
@@ -85,6 +95,16 @@ public:
                                  const std::vector<ControlCommands>& commands_list,
                                  Milliseconds cycle_time,
                                  double cpu_utilization);
+
+    bool detectFaultsComprehensive(const SensorData& sensor_data,
+                                   const ControlCommands& commands,
+                                   Milliseconds cycle_time,
+                                   double cpu_utilization);
+
+    RealtimeFaultReport evaluateRealtime(const SensorData& sensor_data,
+                                         const ControlCommands& commands,
+                                         Milliseconds cycle_time,
+                                         double cpu_utilization) noexcept;
     
     /**
      * @brief Get all active faults
@@ -383,6 +403,13 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<int, FaultStatus> faults_;
     std::atomic<FaultSeverity> highest_severity_;
+    std::atomic<FaultSeverity> realtime_highest_severity_{FaultSeverity::NONE};
+    std::atomic<uint64_t> realtime_fault_cycles_{0};
+    std::atomic<uint64_t> realtime_critical_cycles_{0};
+    std::atomic<uint64_t> realtime_major_cycles_{0};
+    std::atomic<uint64_t> realtime_detection_samples_{0};
+    std::atomic<uint64_t> realtime_detection_time_sum_ns_{0};
+    std::atomic<uint64_t> realtime_max_detection_time_ns_{0};
     std::chrono::steady_clock::time_point last_check_time_;
     
     // Sensor data history for trend analysis (circular buffer)
@@ -408,6 +435,14 @@ private:
             return values;
         }
     } sensor_history_;
+
+    struct RealtimeSensorHistory {
+        static constexpr size_t CAPACITY = 20;
+        std::array<double, CAPACITY> airspeed{};
+        std::array<double, CAPACITY> altitude{};
+        size_t next = 0;
+        size_t count = 0;
+    } realtime_sensor_history_;
     
     // Performance and timing thresholds (DO-178C requirements)
     static constexpr Milliseconds MAX_CYCLE_TIME = 20.0;          // 20ms max cycle time

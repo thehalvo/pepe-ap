@@ -160,6 +160,9 @@ public:
     RecoveryTrajectory updateTrajectory(const RecoveryTrajectory& current_trajectory,
                                        const AircraftState& current_state,
                                        double time_elapsed);
+    void updateTrajectoryInPlace(RecoveryTrajectory& trajectory,
+                                 const AircraftState& current_state,
+                                 double time_elapsed) noexcept;
 
     /**
      * @brief Evaluate trajectory feasibility
