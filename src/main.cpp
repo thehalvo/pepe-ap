@@ -42,11 +42,51 @@
 #include <memory>
 #include <thread>
 #include <utility>
+#include <vector>
 #if defined(__APPLE__)
 #include <pthread.h>
 #endif
 
 using namespace ap;
+
+namespace {
+
+bool waitForSensorInputReady(
+    const avionics::ARINC429SensorInputAdapter& adapter,
+    const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>& buses) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(2);
+    do {
+        bool buses_healthy = true;
+        for (const auto& bus : buses) {
+            buses_healthy = buses_healthy && bus && bus->isInitialized() &&
+                            bus->isHealthy();
+        }
+
+        const auto compliance = adapter.getComplianceStatus();
+        const auto mapping = adapter.getCurrentSensorData();
+        const bool critical_data_valid =
+            mapping.sensor_data.airspeed_valid &&
+            mapping.sensor_data.altitude_valid &&
+            mapping.sensor_data.attitude_valid &&
+            mapping.sensor_data.aoa_valid &&
+            mapping.sensor_data.rates_valid &&
+            mapping.airspeed_from_arinc && mapping.altitude_from_arinc &&
+            mapping.attitude_from_arinc && mapping.aoa_from_arinc &&
+            mapping.rates_from_arinc && mapping.heading_from_arinc;
+
+        if (buses_healthy && compliance.ir_fcc_01_compliant &&
+            compliance.redundant_sources_available && critical_data_valid) {
+            return true;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    return false;
+}
+
+}
 
 /**
  * @brief Main entry point for the Autopilot System
@@ -118,6 +158,10 @@ int main(int argc, char** argv) {
                         "Invalid runtime configuration: " + configuration_error);
         return 1;
     }
+    const bool simulation_mode =
+        runtime_config.hardware_mode == RuntimeHardwareMode::SIMULATION;
+    std::cout << "Hardware mode: "
+              << (simulation_mode ? "simulation" : "production") << std::endl;
     const auto& aircraft_config = runtime_config.aircraft;
     
     std::cout << "Aircraft: " << aircraft_config.name << " (ID: " << aircraft_config.aircraft_id << ")" << std::endl;
@@ -146,7 +190,8 @@ int main(int argc, char** argv) {
     // Create sensor interface
     auto sensor_interface = std::make_shared<SensorInterface>();
 
-    if (registerApplicationSensors(*sensor_interface) != StatusCode::OK) {
+    if (simulation_mode &&
+        registerApplicationSensors(*sensor_interface) != StatusCode::OK) {
         std::cerr << "Failed to register application sensors" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to register application sensors");
         return 1;
@@ -181,6 +226,14 @@ int main(int argc, char** argv) {
     // Create stall protection system with warning system
     std::shared_ptr<StallProtectionSystem> sps =
         createSPS(aircraft_config, warning_system.get());
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    if (!standard_sps) {
+        std::cerr << "Failed to create standard stall protection system" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to create standard stall protection system");
+        return 1;
+    }
+    standard_sps->setHardwareRequiredAtStartup(!simulation_mode);
     
     // Create autopilot flight director
     auto afdm = std::make_shared<AutopilotFlightDirector>(aircraft_config);
@@ -203,7 +256,8 @@ int main(int argc, char** argv) {
     auto fcc = std::make_shared<FlightControlComputer>(
         aircraft_config, runtime_config.fcc_update_rate_hz);
     auto fcc_bsp = autopilot::hal::BSPFactory::create_bsp(
-        autopilot::hal::BoardType::SIMULATION_BOARD);
+        simulation_mode ? autopilot::hal::BoardType::SIMULATION_BOARD
+                        : autopilot::hal::BoardType::AVIONICS_FCC);
     if (!fcc_bsp) {
         std::cerr << "Failed to create FCC board support package" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
@@ -213,6 +267,7 @@ int main(int argc, char** argv) {
     auto shared_fcc_bsp =
         std::shared_ptr<autopilot::hal::BoardSupportPackage>(std::move(fcc_bsp));
     fcc->setBoardSupportPackage(shared_fcc_bsp);
+    fcc->setHardwareRequiredAtStartup(!simulation_mode);
     fcc->setWatchdogMonitor(std::shared_ptr<WatchdogMonitor>(
         WatchdogMonitorFactory::createHardwareWatchdog(shared_fcc_bsp)));
 
@@ -427,7 +482,7 @@ int main(int argc, char** argv) {
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Sensor anomaly detection initialized for active path");
 
-    if (!sensor_interface->checkDALARedundancyCompliance()) {
+    if (simulation_mode && !sensor_interface->checkDALARedundancyCompliance()) {
         std::cerr << "Application sensor redundancy check failed" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Application sensor redundancy check failed");
         return 1;
@@ -536,6 +591,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const bool primary_bus_simulated =
+        primary_sensor_bus->usesSimulationBackend();
+    const bool secondary_bus_simulated =
+        secondary_sensor_bus->usesSimulationBackend();
+    if (primary_bus_simulated != simulation_mode ||
+        secondary_bus_simulated != simulation_mode ||
+        !primary_sensor_bus->isHealthy() || !secondary_sensor_bus->isHealthy()) {
+        std::cerr << "ARINC sensor bus hardware mode or health check failed" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "ARINC sensor bus hardware mode or health check failed");
+        return 1;
+    }
+
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Connecting configured primary and secondary sensor buses");
     if (arinc_sensor_adapter->connectARINC429Interface(
@@ -567,7 +635,8 @@ int main(int argc, char** argv) {
     AP_LOG_INFO(Subsystem::GENERAL, "MCP AFDX hardware interface created");
     if (!mcp_afdx_hal_unique ||
         mcp_afdx_hal_unique->initialize() !=
-            autopilot::hal::HALStatusCode::SUCCESS) {
+            autopilot::hal::HALStatusCode::SUCCESS ||
+        mcp_afdx_hal_unique->is_simulated() != simulation_mode) {
         std::cerr << "Failed to initialize MCP network interface" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
                      "Failed to initialize MCP network interface");
@@ -673,7 +742,8 @@ int main(int argc, char** argv) {
         // Continue anyway, not critical
     }
     
-    if (transmitSimulationSensorData() != StatusCode::OK) {
+    if (simulation_mode &&
+        transmitSimulationSensorData() != StatusCode::OK) {
         std::cerr << "Failed to transmit initial sensor data" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to transmit initial sensor data");
         fcc->disconnectARINC653HealthMonitor();
@@ -689,7 +759,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>
+        active_sensor_buses = {primary_sensor_bus, secondary_sensor_bus};
+    if (!waitForSensorInputReady(*arinc_sensor_adapter, active_sensor_buses)) {
+        std::cerr << "Required redundant sensor data is not ready" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Required redundant sensor data is not ready");
+        arinc_sensor_adapter->stopReception();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
 
     if (!initializeRTOS()) {
         std::cerr << "Failed to initialize deterministic RTOS runtime" << std::endl;
@@ -722,8 +802,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::atomic<bool> simulation_source_running{true};
-    std::thread simulation_source_thread([&]() {
+    std::atomic<bool> simulation_source_running{simulation_mode};
+    std::thread simulation_source_thread;
+    if (simulation_mode) {
+        simulation_source_thread = std::thread([&]() {
 #if defined(__APPLE__)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
@@ -741,7 +823,8 @@ int main(int argc, char** argv) {
             next_transmission += source_period;
             std::this_thread::sleep_until(next_transmission);
         }
-    });
+        });
+    }
     
     std::cout << "All components initialized and started successfully." << std::endl;
     std::cout << "Autopilot System is now running..." << std::endl;

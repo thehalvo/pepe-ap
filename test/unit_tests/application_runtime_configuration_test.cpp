@@ -8,9 +8,19 @@
 namespace ap {
 namespace {
 
+ApplicationRuntimeConfiguration simulationConfiguration(
+    const AircraftConfiguration& aircraft) {
+    ApplicationRuntimeConfiguration config(aircraft);
+    config.hardware_mode = RuntimeHardwareMode::SIMULATION;
+    config.primary_sensor_bus = "simulation_sensor_bus_primary";
+    config.secondary_sensor_bus = "simulation_sensor_bus_secondary";
+    config.display_status_bus = "simulation_display_status_bus";
+    return config;
+}
+
 TEST(ApplicationRuntimeConfigurationTest, AcceptsNominalRuntimeSettings) {
     const AircraftConfiguration aircraft;
-    const ApplicationRuntimeConfiguration config(aircraft);
+    const ApplicationRuntimeConfiguration config = simulationConfiguration(aircraft);
     std::string error;
 
     EXPECT_TRUE(config.validate(error)) << error;
@@ -19,7 +29,7 @@ TEST(ApplicationRuntimeConfigurationTest, AcceptsNominalRuntimeSettings) {
 
 TEST(ApplicationRuntimeConfigurationTest, RejectsSharedOrMissingBusPaths) {
     const AircraftConfiguration aircraft;
-    ApplicationRuntimeConfiguration config(aircraft);
+    ApplicationRuntimeConfiguration config = simulationConfiguration(aircraft);
     std::string error;
 
     config.secondary_sensor_bus = config.primary_sensor_bus;
@@ -32,7 +42,7 @@ TEST(ApplicationRuntimeConfigurationTest, RejectsSharedOrMissingBusPaths) {
 
 TEST(ApplicationRuntimeConfigurationTest, RejectsUnpairedAngleOfAttackSource) {
     const AircraftConfiguration aircraft;
-    ApplicationRuntimeConfiguration config(aircraft);
+    ApplicationRuntimeConfiguration config = simulationConfiguration(aircraft);
     std::string error;
 
     config.primary_aoa_sensor_id = "aoa_primary";
@@ -47,7 +57,7 @@ TEST(ApplicationRuntimeConfigurationTest, RejectsUnpairedAngleOfAttackSource) {
 
 TEST(ApplicationRuntimeConfigurationTest, RejectsUnsafeTimingAndMonitoring) {
     const AircraftConfiguration aircraft;
-    ApplicationRuntimeConfiguration config(aircraft);
+    ApplicationRuntimeConfiguration config = simulationConfiguration(aircraft);
     std::string error;
 
     config.fcc_update_rate_hz = std::numeric_limits<double>::quiet_NaN();

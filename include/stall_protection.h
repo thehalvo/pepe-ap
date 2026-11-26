@@ -592,6 +592,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode initialize() override;
+
+    void setHardwareRequiredAtStartup(bool required);
     
     /**
      * @brief Update the stall protection system with current aircraft state
@@ -1729,6 +1731,7 @@ private:
     std::unique_ptr<StickShaker> stick_shaker_controller_;
     bool stick_shaker_initialized_{false};
     bool hardware_interfaces_initialized_;
+    bool hardware_required_at_startup_{false};
 
     bool aoa_degraded_mode_logged_{false};
     int aoa_degraded_sensor_count_{-1};

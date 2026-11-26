@@ -188,6 +188,7 @@ public:
     virtual StatusCode initialize();
     virtual StatusCode shutdown();
     bool isInitialized() const { return initialized_.load(); }
+    bool usesSimulationBackend() const;
     
     // Transmit/Receive operations
     virtual StatusCode transmitWord(const ARINC429Word& word);

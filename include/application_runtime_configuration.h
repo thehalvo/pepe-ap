@@ -8,15 +8,22 @@
 
 namespace ap {
 
+enum class RuntimeHardwareMode {
+    PRODUCTION,
+    SIMULATION,
+    INVALID
+};
+
 struct ApplicationRuntimeConfiguration {
     AircraftConfiguration aircraft;
 
+    RuntimeHardwareMode hardware_mode = RuntimeHardwareMode::PRODUCTION;
     double fcc_update_rate_hz = 50.0;
-    std::string primary_sensor_bus = "application_sensor_bus_primary";
-    std::string secondary_sensor_bus = "application_sensor_bus_secondary";
+    std::string primary_sensor_bus;
+    std::string secondary_sensor_bus;
     std::string primary_aoa_sensor_id;
     std::string secondary_aoa_sensor_id;
-    std::string display_status_bus = "application_display_status_bus";
+    std::string display_status_bus;
     std::string afdx_device;
 
     std::chrono::milliseconds display_status_interval{100};

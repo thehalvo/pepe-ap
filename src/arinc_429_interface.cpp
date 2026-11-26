@@ -73,6 +73,7 @@ public:
     virtual StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) = 0;
     virtual StatusCode runBuiltInTest() = 0;
     virtual bool isHealthy() const = 0;
+    virtual bool isSimulationBackend() const = 0;
 };
 
 class MockARINC429Hardware : public ARINC429Hardware {
@@ -133,6 +134,10 @@ public:
 
     bool isHealthy() const override {
         return initialized_;
+    }
+
+    bool isSimulationBackend() const override {
+        return true;
     }
 };
 
@@ -324,6 +329,10 @@ public:
         auto status = hal_driver_->get_transceiver_status();
         return !status.parity_error && !status.framing_error && !status.overflow_error;
     }
+
+    bool isSimulationBackend() const override {
+        return false;
+    }
 };
 
 ARINC429Interface::ARINC429Interface(const Config& config)
@@ -347,6 +356,10 @@ ARINC429Interface::ARINC429Interface(const Config& config)
 
 ARINC429Interface::~ARINC429Interface() {
     shutdown();
+}
+
+bool ARINC429Interface::usesSimulationBackend() const {
+    return hardware_ == nullptr || hardware_->isSimulationBackend();
 }
 
 StatusCode ARINC429Interface::initialize() {

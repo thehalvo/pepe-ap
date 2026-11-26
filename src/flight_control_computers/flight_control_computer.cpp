@@ -478,6 +478,20 @@ StatusCode FlightControlComputer::initialize() {
                     "Failed to initialize control surface actuator manager");
         return status;
     }
+
+    bool physical_actuators_required = false;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        physical_actuators_required = hardware_required_at_startup_;
+    }
+    if (physical_actuators_required &&
+        !control_surface_actuator_manager_->hasIndependentPhysicalPaths()) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "Required redundant physical control surface paths are not verified");
+        control_surface_actuator_manager_->emergencyShutdown();
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
     control_surface_actuator_manager_initialized_.store(
         true, std::memory_order_release);
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface actuator manager initialized");
@@ -2639,10 +2653,12 @@ bool FlightControlComputer::validateCurrentSensorData() {
 StatusCode FlightControlComputer::initializeHardwareInterfaces() {
     std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
+    bool hardware_required = false;
     {
         std::lock_guard<std::mutex> lock(hardware_mutex_);
         bsp = board_support_package_;
         platform_hal = platform_hal_;
+        hardware_required = hardware_required_at_startup_;
         power_supply_.reset();
         temperature_monitor_.reset();
         hardware_sensor_connectors_.clear();
@@ -2685,6 +2701,11 @@ StatusCode FlightControlComputer::initializeHardwareInterfaces() {
     }
 
     if (!bsp) {
+        if (hardware_required) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC hardware is required but no board support package is configured");
+            return mark_failure();
+        }
         return StatusCode::OK;
     }
 
@@ -2787,12 +2808,14 @@ HardwareStatus FlightControlComputer::checkHardwareStatus() {
     std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
     std::shared_ptr<autopilot::hal::TemperatureMonitor> temperature_monitor;
     bool interfaces_initialized = false;
+    bool hardware_required = false;
     FCCHardwareHealth snapshot;
     {
         std::lock_guard<std::mutex> lock(hardware_mutex_);
         bsp = board_support_package_;
         temperature_monitor = temperature_monitor_;
         interfaces_initialized = hardware_interfaces_initialized_;
+        hardware_required = hardware_required_at_startup_;
         snapshot = hardware_health_;
     }
 
@@ -2828,6 +2851,8 @@ HardwareStatus FlightControlComputer::checkHardwareStatus() {
     snapshot.communication_measurement_valid = bsp && interfaces_initialized;
 
     const bool memory_failure = bsp && !memory_valid;
+    const bool required_hardware_missing =
+        hardware_required && (!bsp || !interfaces_initialized);
     const bool memory_high = memory_valid && memory_usage > 85.0;
     const bool temperature_failure = bsp && !temperature_valid;
     const bool overheating = temperature_valid &&
@@ -2837,7 +2862,7 @@ HardwareStatus FlightControlComputer::checkHardwareStatus() {
     const bool communication_failure = bsp && !communication_healthy;
 
     HardwareStatus status = HardwareStatus::NORMAL;
-    if (memory_failure || temperature_failure) {
+    if (required_hardware_missing || memory_failure || temperature_failure) {
         status = HardwareStatus::CRITICAL_FAILURE;
     } else if (overheating) {
         status = HardwareStatus::OVERHEATING;
@@ -4748,12 +4773,28 @@ void FlightControlComputer::setBoardSupportPackage(
     }
 
     std::lock_guard<std::mutex> lock(hardware_mutex_);
+    if (hardware_required_at_startup_ && !bsp) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC cannot remove required board support package");
+        return;
+    }
     board_support_package_ = std::move(bsp);
     power_supply_.reset();
     temperature_monitor_.reset();
     hardware_sensor_connectors_.clear();
     hardware_health_ = FCCHardwareHealth{};
     hardware_interfaces_initialized_ = false;
+}
+
+void FlightControlComputer::setHardwareRequiredAtStartup(bool required) {
+    if (running_.load()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC hardware startup requirement cannot change while running");
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(hardware_mutex_);
+    hardware_required_at_startup_ = required;
 }
 
 std::shared_ptr<autopilot::hal::BoardSupportPackage>

@@ -130,6 +130,23 @@ set_tests_properties(
   PROPERTIES TIMEOUT 60 LABELS "unit"
 )
 
+add_executable(test_startup_hardware_requirements
+  tests/test_startup_hardware_requirements.cpp
+)
+target_link_libraries(test_startup_hardware_requirements
+  PRIVATE
+  autopilot_system
+  fcc
+  GTest::gtest_main
+  pthread
+)
+add_test(NAME StartupHardwareRequirementsTests
+  COMMAND test_startup_hardware_requirements)
+set_tests_properties(
+  StartupHardwareRequirementsTests
+  PROPERTIES TIMEOUT 60 LABELS "unit"
+)
+
 # Certification and ARP4754A compliance
 option(BUILD_CERTIFICATION "Build certification infrastructure" ON)
 option(BUILD_ARP4754A_TOOLS "Build ARP4754A compliance tools" ON)

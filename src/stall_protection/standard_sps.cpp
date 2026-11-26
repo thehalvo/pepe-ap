@@ -429,6 +429,11 @@ StatusCode StandardSPS::initialize() {
     // Initialize hardware interfaces
     StatusCode hw_status = initializeHardwareInterfaces();
     if (hw_status != StatusCode::OK) {
+        if (hardware_required_at_startup_) {
+            AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                            "Required stick shaker and stick pusher hardware did not pass initialization");
+            return hw_status;
+        }
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
                        "Actuator interface initialization failed. Continuing with software simulation for unavailable actuators.");
     }
@@ -2881,7 +2886,9 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
     
     bool pusher_initialized = false;
     try {
-        stick_pusher_hw_ = ActuatorInterfaceFactory::createStickPusher(pusher_config);
+        stick_pusher_hw_ = hardware_required_at_startup_
+            ? ActuatorInterfaceFactory::createStickPusherProduction(pusher_config)
+            : ActuatorInterfaceFactory::createStickPusher(pusher_config);
         if (stick_pusher_hw_) {
             const StatusCode status = stick_pusher_hw_->initialize(pusher_config);
             if (status == StatusCode::OK) {
@@ -2917,8 +2924,13 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
     }
     if (!pusher_initialized) {
         stick_pusher_hw_.reset();
-        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                       "Stick pusher hardware is unavailable. Using software simulation.");
+        if (hardware_required_at_startup_) {
+            AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                            "Required stick pusher hardware is unavailable");
+        } else {
+            AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                           "Stick pusher hardware is unavailable. Using software simulation.");
+        }
     }
     
     // Create stick shaker hardware interface
@@ -2931,7 +2943,9 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
     
     bool shaker_initialized = false;
     try {
-        stick_shaker_hw_ = ActuatorInterfaceFactory::createStickShaker(shaker_config);
+        stick_shaker_hw_ = hardware_required_at_startup_
+            ? ActuatorInterfaceFactory::createStickShakerProduction(shaker_config)
+            : ActuatorInterfaceFactory::createStickShaker(shaker_config);
         if (stick_shaker_hw_ &&
             stick_shaker_hw_->initialize(shaker_config) == StatusCode::OK &&
             stick_shaker_hw_->setVibrationPattern(5.0, 0.8, 2) == StatusCode::OK) {
@@ -2946,15 +2960,24 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
     }
     if (!shaker_initialized) {
         stick_shaker_hw_.reset();
-        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                       "Stick shaker hardware is unavailable. Using software simulation.");
+        if (hardware_required_at_startup_) {
+            AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                            "Required stick shaker hardware is unavailable");
+        } else {
+            AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                           "Stick shaker hardware is unavailable. Using software simulation.");
+        }
     }
 
-    hardware_interfaces_initialized_ = (stick_pusher_hw_ != nullptr || stick_shaker_hw_ != nullptr);
+    hardware_interfaces_initialized_ = pusher_initialized && shaker_initialized;
 
     return pusher_initialized && shaker_initialized
         ? StatusCode::OK
         : StatusCode::ERROR_HARDWARE_FAILURE;
+}
+
+void StandardSPS::setHardwareRequiredAtStartup(bool required) {
+    hardware_required_at_startup_ = required;
 }
 
 void StandardSPS::updateConfigurationData(const AircraftState& state) {

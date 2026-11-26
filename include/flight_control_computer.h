@@ -1056,6 +1056,8 @@ public:
     void setBoardSupportPackage(
         std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp);
 
+    void setHardwareRequiredAtStartup(bool required);
+
     /**
      * @brief Get the board support package used by FCC hardware checks
      * @return Configured board support package, or an empty pointer
@@ -1804,6 +1806,7 @@ private:
     mutable std::mutex hardware_mutex_;
     FCCHardwareHealth hardware_health_;
     bool hardware_interfaces_initialized_{false};
+    bool hardware_required_at_startup_{false};
 
     // SR-SIF-05: Sensor reasonableness bounds checking at FCC input
     std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
