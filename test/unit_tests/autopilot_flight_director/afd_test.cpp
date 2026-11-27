@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <memory>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <thread>
 
@@ -85,6 +86,31 @@ TEST_F(AutopilotFlightDirectorTest, Initialization) {
     // Initial annunciations should be empty
     auto annunciations = flight_director->getModeAnnunciations();
     EXPECT_TRUE(annunciations.empty());
+}
+
+TEST_F(AutopilotFlightDirectorTest, ScheduledInputSnapshotAcceptsValidPilotControls) {
+    const AircraftState state = createValidAircraftState();
+    const ControlCommands pilot_input = createNeutralPilotInputs();
+
+    EXPECT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, pilot_input),
+        StatusCode::OK);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ScheduledInputSnapshotRejectsInvalidPilotControls) {
+    const AircraftState state = createValidAircraftState();
+    ControlCommands pilot_input = createNeutralPilotInputs();
+
+    pilot_input.elevator = 1.01;
+    EXPECT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, pilot_input),
+        StatusCode::ERROR_INVALID_PARAMETER);
+
+    pilot_input = createNeutralPilotInputs();
+    pilot_input.aileron = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, pilot_input),
+        StatusCode::ERROR_INVALID_PARAMETER);
 }
 
 // Test mode engagement

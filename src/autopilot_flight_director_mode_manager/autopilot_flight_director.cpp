@@ -716,6 +716,34 @@ StatusCode AutopilotFlightDirector::registerWithScheduler() {
     return registerSchedulerTasksUnlocked();
 }
 
+StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
+    const AircraftState& state,
+    const ControlCommands& pilot_input) {
+    const double pilot_control_values[] = {
+        pilot_input.elevator,
+        pilot_input.aileron,
+        pilot_input.rudder,
+        pilot_input.throttle
+    };
+    for (const double value : pilot_control_values) {
+        if (!std::isfinite(value)) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+    }
+    if (pilot_input.elevator < -1.0 || pilot_input.elevator > 1.0 ||
+        pilot_input.aileron < -1.0 || pilot_input.aileron > 1.0 ||
+        pilot_input.rudder < -1.0 || pilot_input.rudder > 1.0 ||
+        pilot_input.throttle < 0.0 || pilot_input.throttle > 1.0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    scheduler_aircraft_state_ = state;
+    scheduler_pilot_input_ = pilot_input;
+    scheduler_input_valid_ = true;
+    return StatusCode::OK;
+}
+
 bool AutopilotFlightDirector::areSchedulerTasksRegistered() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return scheduler_tasks_registered_;

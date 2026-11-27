@@ -921,6 +921,10 @@ public:
 
     StatusCode registerWithScheduler();
 
+    StatusCode updateScheduledInputSnapshot(
+        const AircraftState& state,
+        const ControlCommands& pilot_input);
+
     bool areSchedulerTasksRegistered() const;
     
     /**

@@ -37,7 +37,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -50,6 +52,12 @@
 using namespace ap;
 
 namespace {
+
+volatile std::sig_atomic_t shutdown_requested = 0;
+
+void requestShutdown(int) {
+    shutdown_requested = 1;
+}
 
 bool waitForSensorInputReady(
     const avionics::ARINC429SensorInputAdapter& adapter,
@@ -95,6 +103,12 @@ bool waitForSensorInputReady(
  * and shows how they would interact in a real system.
  */
 int main(int argc, char** argv) {
+    if (std::signal(SIGINT, requestShutdown) == SIG_ERR ||
+        std::signal(SIGTERM, requestShutdown) == SIG_ERR) {
+        std::cerr << "Failed to register application shutdown signals" << std::endl;
+        return 1;
+    }
+
     std::cout << "Autopilot System - Starting up..." << std::endl;
     
     // Initialize logger
@@ -790,6 +804,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (afdm->registerWithScheduler() != StatusCode::OK) {
+        std::cerr << "Failed to register flight director tasks with the active scheduler"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::AUTOPILOT_DIRECTOR,
+                        "Failed to register flight director tasks with the active scheduler");
+        fcc->stop();
+        stopRTOS();
+        arinc_sensor_adapter->stopReception();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
+
     if (cockpit_display_status_interface->start() != StatusCode::OK) {
         std::cerr << "Failed to start cockpit display status path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
@@ -802,6 +829,11 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const double application_update_rate_hz = runtime_config.fcc_update_rate_hz;
+    const auto application_update_period =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(1.0 / application_update_rate_hz));
+
     std::atomic<bool> simulation_source_running{simulation_mode};
     std::thread simulation_source_thread;
     if (simulation_mode) {
@@ -810,7 +842,7 @@ int main(int argc, char** argv) {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
         auto next_transmission = std::chrono::steady_clock::now();
-        constexpr auto source_period = std::chrono::milliseconds(20);
+        const auto source_period = application_update_period;
 
         while (simulation_source_running.load()) {
             if (transmitSimulationSensorData() != StatusCode::OK) {
@@ -829,23 +861,30 @@ int main(int argc, char** argv) {
     std::cout << "All components initialized and started successfully." << std::endl;
     std::cout << "Autopilot System is now running..." << std::endl;
     
-    // In a real implementation, this would be an event loop processing
-    // sensor data, control commands, etc. For this example, we'll just
-    // simulate a few updates and then exit.
-    
-    constexpr double application_integration_rate_hz = 3.3;
-    const auto application_integration_period =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(1.0 / application_integration_rate_hz));
+    const auto application_integration_period = application_update_period;
     const double loop_period_seconds =
         std::chrono::duration<double>(application_integration_period).count();
     auto next_integration_time = std::chrono::steady_clock::now();
+    auto next_display_update_time = next_integration_time;
+    auto next_status_report_time = next_integration_time;
+    auto last_display_update_time = next_integration_time;
+    std::uint64_t integration_cycle = 0U;
 
-    for (int i = 0; i < 20; ++i) {
-        std::cout << "\nUpdate cycle " << (i + 1) << ":" << std::endl;
+    while (shutdown_requested == 0) {
+        if (simulation_mode && !simulation_source_running.load()) {
+            AP_LOG_CRITICAL(Subsystem::GENERAL,
+                            "Simulation sensor source stopped unexpectedly");
+            break;
+        }
+
+        const auto cycle_start_time = std::chrono::steady_clock::now();
+        if (cycle_start_time >= next_status_report_time) {
+            std::cout << "\nApplication update cycle " << (integration_cycle + 1U)
+                      << ":" << std::endl;
+        }
         
         // Print aircraft type specific information
-        if (i == 0) {
+        if (integration_cycle == 0U) {
             std::cout << "\nAircraft Configuration Information:" << std::endl;
             std::cout << "  Type: " << aircraft_config.name << std::endl;
             std::cout << "  Cruise Speed: ~" << aircraft_config.envelope_limits.min_speed_knots.soft_limit * 1.5 << " knots" << std::endl;
@@ -877,43 +916,47 @@ int main(int argc, char** argv) {
 
         const AircraftState& fused_state = state_publication->state;
         
-        // Create simulated pilot input
-        ControlCommands pilot_input;
-        pilot_input.elevator = -0.1;  // Slight pull back
-        pilot_input.aileron = 0.0;    // Wings level
-        pilot_input.rudder = 0.0;     // Neutral rudder
-        pilot_input.throttle = 0.7;   // 70% throttle
+        ControlCommands pilot_input{};
+        if (simulation_mode) {
+            pilot_input.elevator = -0.1;
+            pilot_input.throttle = 0.7;
+        }
+        pilot_input.valid = true;
 
-        // Update flight director with pilot inputs
-        afdm->processInputs(fused_state, pilot_input);
+        const StatusCode pilot_input_status = fcc->setPilotInputs(pilot_input);
+        if (pilot_input_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC pilot input update failed");
+        }
 
-        // Process pilot override detection via AFD (FR-AFDM-06)
-        afdm->processAdvancedPilotOverride(pilot_input, fused_state);
-
-        if (fms->getFMSStatus().flight_plan_active &&
-            afdm->updateFMSGuidance(fused_state) != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::GENERAL, "FMS guidance update failed");
+        const StatusCode snapshot_status =
+            afdm->updateScheduledInputSnapshot(fused_state, pilot_input);
+        if (snapshot_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                         "Flight director input snapshot update failed");
         }
 
         warning_system->update(loop_period_seconds);
-        cockpit_display.update(loop_period_seconds);
 
-        // =====================================================================
-        // FR-FCC-06: Pilot Control Input Integration
-        // Coordinate AFD and FCC for proper pilot input handling
-        // =====================================================================
-
-        // Pass pilot inputs to FCC for integration
-        fcc->setPilotInputs(pilot_input);
-
-        // Get autopilot commands from AFD and publish them to FCC
-        ControlCommands autopilot_commands = afdm->generateControlCommands(fused_state, pilot_input);
-        const AutopilotMode active_mode = afdm->getActiveMode();
-        const StatusCode command_status = afdm->publishCommandToFCC(
-            autopilot_commands, active_mode, afdm->getCurrentState());
-        if (command_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::GENERAL,
-                         "AFDM FCC command publication failed");
+        const auto display_update_now = std::chrono::steady_clock::now();
+        if (display_update_now >= next_display_update_time) {
+            if (fms->getFMSStatus().flight_plan_active &&
+                afdm->updateFMSGuidance(fused_state) != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::GENERAL, "FMS guidance update failed");
+            }
+            const double display_update_period_seconds =
+                std::chrono::duration<double>(
+                    display_update_now - last_display_update_time).count();
+            cockpit_display.update(display_update_period_seconds);
+            viz_manager.update(
+                fused_state,
+                fcc->getControlCommands(),
+                fcc.get(),
+                fep.get(),
+                sensor_interface.get());
+            last_display_update_time = display_update_now;
+            next_display_update_time =
+                display_update_now + runtime_config.display_status_interval;
         }
 
         // Pass override state from AFD to FCC for proper command blending
@@ -923,13 +966,8 @@ int main(int argc, char** argv) {
             afdm->isPilotOverrideActive() ? 1.0 : (afdm->isGracefulTransitionInProgress() ? 0.5 : 0.0)
         );
 
-        // Read the protected command snapshot produced by the FCC control cycle
-        ControlCommands commands = fcc->getControlCommands();
-        
-        // Update visualization with current state
-        viz_manager.update(fused_state, commands, fcc.get(), fep.get(), sensor_interface.get());
-        
-        if (i % 5 == 0) {
+        if (std::chrono::steady_clock::now() >= next_status_report_time) {
+            const ControlCommands commands = fcc->getControlCommands();
             std::cout << "Airspeed: " << fused_state.airspeed << " knots" << std::endl;
             std::cout << "Altitude: " << fused_state.altitude << " feet" << std::endl;
             std::cout << "AoA: " << fused_state.angle_of_attack << " degrees" << std::endl;
@@ -978,8 +1016,11 @@ int main(int argc, char** argv) {
             std::cout << "  Aileron: " << commands.aileron << std::endl;
             std::cout << "  Rudder: " << commands.rudder << std::endl;
             std::cout << "  Throttle: " << commands.throttle << std::endl;
+            next_status_report_time = std::chrono::steady_clock::now() +
+                                      std::chrono::seconds(5);
         }
         
+        ++integration_cycle;
         next_integration_time += application_integration_period;
         const auto now = std::chrono::steady_clock::now();
         if (next_integration_time <= now) {
