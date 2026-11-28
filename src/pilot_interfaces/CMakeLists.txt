@@ -10,6 +10,7 @@ add_library(pilot_interfaces STATIC
     navigation_display.cpp
     cockpit_display_coordinator.cpp
     arinc664_display_driver.cpp
+    pilot_control_input_adapter.cpp
     cockpit_display_renderer.cpp
 )
 
@@ -69,6 +70,7 @@ install(FILES
     navigation_display.h
     cockpit_display_coordinator.h
     ${CMAKE_SOURCE_DIR}/include/arinc664_display_driver.h
+    ${CMAKE_SOURCE_DIR}/include/pilot_control_input_adapter.h
     ${CMAKE_SOURCE_DIR}/include/cockpit_display_renderer.h
     DESTINATION include/pilot_interfaces
 )

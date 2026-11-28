@@ -239,6 +239,29 @@ struct PilotInputPayload {
 };
 
 /**
+ * @brief Input types used by the display input protocol
+ */
+enum class PilotInputType : uint8_t {
+    TOUCH = 1,
+    KNOB = 2,
+    CONTROL_AXIS = 3
+};
+
+/**
+ * @brief Control axis identifiers carried in PilotInputPayload
+ *
+ * Control values use an integer scale of 1000 units per normalized command.
+ * Elevator, aileron, and rudder use the range -1000 through 1000. Throttle
+ * uses the range 0 through 1000.
+ */
+enum class PilotControlAxisCode : uint16_t {
+    ELEVATOR = 0x0101,
+    AILERON = 0x0102,
+    RUDDER = 0x0103,
+    THROTTLE = 0x0104
+};
+
+/**
  * @brief Mode selection request payload (from Mode Control Panel)
  */
 struct ModeSelectRequestPayload {

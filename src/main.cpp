@@ -26,6 +26,7 @@
 #include "cockpit_display_status_interface.h"
 #include "pilot_interfaces/cockpit_display_coordinator.h"
 #include "arinc664_display_driver.h"
+#include "pilot_control_input_adapter.h"
 #include "hal/afdx_hal_interface.h"
 #include "warning_system.h"
 #include "visualization.h"
@@ -869,6 +870,7 @@ int main(int argc, char** argv) {
     auto next_status_report_time = next_integration_time;
     auto last_display_update_time = next_integration_time;
     std::uint64_t integration_cycle = 0U;
+    PilotControlInputAdapter pilot_control_input_adapter;
 
     while (shutdown_requested == 0) {
         if (simulation_mode && !simulation_source_running.load()) {
@@ -915,13 +917,21 @@ int main(int argc, char** argv) {
         }
 
         const AircraftState& fused_state = state_publication->state;
-        
-        ControlCommands pilot_input{};
-        if (simulation_mode) {
-            pilot_input.elevator = -0.1;
-            pilot_input.throttle = 0.7;
+
+        for (const ReceivedDisplayMessage& message :
+             cockpit_display_driver->receiveMessages(std::chrono::milliseconds(0))) {
+            const PilotControlInputUpdateStatus input_status =
+                pilot_control_input_adapter.apply(message);
+            if (input_status == PilotControlInputUpdateStatus::INVALID &&
+                message.type == DisplayMessageType::PILOT_INPUT &&
+                message.crc_valid && message.sequence_valid) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                               "Rejected pilot control input outside the protocol range");
+            }
         }
-        pilot_input.valid = true;
+
+        const ControlCommands pilot_input =
+            pilot_control_input_adapter.getControlCommands();
 
         const StatusCode pilot_input_status = fcc->setPilotInputs(pilot_input);
         if (pilot_input_status != StatusCode::OK) {

@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "arinc664_display_driver.h"
+#include "pilot_control_input_adapter.h"
 #include "cockpit_display_renderer.h"
 #include "hal/afdx_hal_interface.h"
 #include <chrono>
@@ -1317,6 +1318,132 @@ TEST_F(ARINC664DisplayDriverTest, DeserializePilotInput) {
 
     auto metrics = driver_->getMetrics();
     EXPECT_GE(metrics.pilot_inputs_received.load(), 1);
+}
+
+TEST_F(ARINC664DisplayDriverTest, PilotControlAxisMessageFeedsControlAdapter) {
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    PilotInputPayload input{};
+    input.input_type = static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+    input.input_code = static_cast<uint16_t>(PilotControlAxisCode::ELEVATOR);
+    input.input_value = -350;
+    input.timestamp_ms = 12345;
+
+    const auto buffer = createTestMessage(
+        DisplayMessageType::PILOT_INPUT, &input, sizeof(input), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+
+    const auto messages = driver_->receiveMessages(std::chrono::milliseconds(10));
+    ASSERT_EQ(messages.size(), 1);
+    ASSERT_TRUE(messages.front().crc_valid);
+    ASSERT_TRUE(messages.front().sequence_valid);
+
+    PilotControlInputAdapter adapter;
+    EXPECT_EQ(adapter.apply(messages.front()),
+              PilotControlInputUpdateStatus::APPLIED);
+    EXPECT_DOUBLE_EQ(adapter.getControlCommands().elevator, -0.35);
+}
+
+TEST(PilotControlInputAdapterTest, AppliesAxisValuesToControlSnapshot) {
+    PilotControlInputAdapter adapter;
+
+    const auto apply_axis = [&adapter](PilotControlAxisCode axis, int32_t value) {
+        ReceivedDisplayMessage message{};
+        message.type = DisplayMessageType::PILOT_INPUT;
+        message.crc_valid = true;
+        message.sequence_valid = true;
+        message.payload.pilot_input.input_type =
+            static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+        message.payload.pilot_input.input_code = static_cast<uint16_t>(axis);
+        message.payload.pilot_input.input_value = value;
+        return adapter.apply(message);
+    };
+
+    EXPECT_FALSE(adapter.hasReceivedInput());
+    EXPECT_EQ(apply_axis(PilotControlAxisCode::ELEVATOR, -250),
+              PilotControlInputUpdateStatus::APPLIED);
+    EXPECT_EQ(apply_axis(PilotControlAxisCode::AILERON, 500),
+              PilotControlInputUpdateStatus::APPLIED);
+    EXPECT_EQ(apply_axis(PilotControlAxisCode::RUDDER, -1000),
+              PilotControlInputUpdateStatus::APPLIED);
+    EXPECT_EQ(apply_axis(PilotControlAxisCode::THROTTLE, 750),
+              PilotControlInputUpdateStatus::APPLIED);
+
+    EXPECT_TRUE(adapter.hasReceivedInput());
+    const ControlCommands commands = adapter.getControlCommands();
+    EXPECT_TRUE(commands.valid);
+    EXPECT_DOUBLE_EQ(commands.elevator, -0.25);
+    EXPECT_DOUBLE_EQ(commands.aileron, 0.5);
+    EXPECT_DOUBLE_EQ(commands.rudder, -1.0);
+    EXPECT_DOUBLE_EQ(commands.throttle, 0.75);
+}
+
+TEST(PilotControlInputAdapterTest, PreservesOtherAxesWhenOneAxisChanges) {
+    PilotControlInputAdapter adapter;
+
+    ReceivedDisplayMessage message{};
+    message.type = DisplayMessageType::PILOT_INPUT;
+    message.crc_valid = true;
+    message.sequence_valid = true;
+    message.payload.pilot_input.input_type =
+        static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+    message.payload.pilot_input.input_code =
+        static_cast<uint16_t>(PilotControlAxisCode::ELEVATOR);
+    message.payload.pilot_input.input_value = 200;
+    ASSERT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::APPLIED);
+
+    message.payload.pilot_input.input_code =
+        static_cast<uint16_t>(PilotControlAxisCode::AILERON);
+    message.payload.pilot_input.input_value = -400;
+    ASSERT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::APPLIED);
+
+    const ControlCommands commands = adapter.getControlCommands();
+    EXPECT_DOUBLE_EQ(commands.elevator, 0.2);
+    EXPECT_DOUBLE_EQ(commands.aileron, -0.4);
+    EXPECT_DOUBLE_EQ(commands.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(commands.throttle, 0.0);
+}
+
+TEST(PilotControlInputAdapterTest, RejectsInvalidAndUntrustedAxisValues) {
+    PilotControlInputAdapter adapter;
+    ReceivedDisplayMessage message{};
+    message.type = DisplayMessageType::PILOT_INPUT;
+    message.crc_valid = true;
+    message.sequence_valid = true;
+    message.payload.pilot_input.input_type =
+        static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+    message.payload.pilot_input.input_code =
+        static_cast<uint16_t>(PilotControlAxisCode::THROTTLE);
+    message.payload.pilot_input.input_value = 1001;
+
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::INVALID);
+    EXPECT_FALSE(adapter.hasReceivedInput());
+
+    message.payload.pilot_input.input_value = 500;
+    message.crc_valid = false;
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::INVALID);
+    message.crc_valid = true;
+    message.sequence_valid = false;
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::INVALID);
+    EXPECT_FALSE(adapter.hasReceivedInput());
+}
+
+TEST(PilotControlInputAdapterTest, IgnoresNonAxisDisplayEvents) {
+    PilotControlInputAdapter adapter;
+    ReceivedDisplayMessage message{};
+    message.type = DisplayMessageType::PILOT_INPUT;
+    message.crc_valid = true;
+    message.sequence_valid = true;
+    message.payload.pilot_input.input_type =
+        static_cast<uint8_t>(PilotInputType::KNOB);
+    message.payload.pilot_input.input_code = 100;
+    message.payload.pilot_input.input_value = 270;
+
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::IGNORED);
+    EXPECT_FALSE(adapter.hasReceivedInput());
+    EXPECT_EQ(adapter.apply(ReceivedDisplayMessage{}),
+              PilotControlInputUpdateStatus::IGNORED);
 }
 
 int main(int argc, char** argv) {
