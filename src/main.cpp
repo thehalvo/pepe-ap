@@ -1,4 +1,6 @@
 #include "flight_control_computer.h"
+#include "fcc_hardware_configuration_provider.h"
+#include "multi_fcc_hardware_architecture.h"
 #include "afdm_fcc_command_interface.h"
 #include "fcc_fms_navigation_interface.h"
 #include "autopilot_flight_director.h"
@@ -32,7 +34,6 @@
 #include "visualization.h"
 #include "error_management.h"
 #include "logger.h"
-#include "hal/board_support_package.h"
 #include "watchdog_monitor.h"
 #include "rtos_integration.h"
 #include <array>
@@ -270,21 +271,74 @@ int main(int argc, char** argv) {
     // Create flight control computer (50Hz nominal update rate)
     auto fcc = std::make_shared<FlightControlComputer>(
         aircraft_config, runtime_config.fcc_update_rate_hz);
-    auto fcc_bsp = autopilot::hal::BSPFactory::create_bsp(
-        simulation_mode ? autopilot::hal::BoardType::SIMULATION_BOARD
-                        : autopilot::hal::BoardType::AVIONICS_FCC);
-    if (!fcc_bsp) {
-        std::cerr << "Failed to create FCC board support package" << std::endl;
-        AP_LOG_ERROR(Subsystem::GENERAL,
-                     "Failed to create FCC board support package");
+    auto fcc_hardware_provider = simulation_mode
+        ? createSimulationFCCHardwareConfigurationProvider()
+        : FCCHardwareConfigurationProviderRegistry::get();
+    if (!fcc_hardware_provider) {
+        std::cerr << "No physical FCC hardware provider is registered" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "No physical FCC hardware provider is registered");
         return 1;
     }
-    auto shared_fcc_bsp =
-        std::shared_ptr<autopilot::hal::BoardSupportPackage>(std::move(fcc_bsp));
-    fcc->setBoardSupportPackage(shared_fcc_bsp);
-    fcc->setHardwareRequiredAtStartup(!simulation_mode);
-    fcc->setWatchdogMonitor(std::shared_ptr<WatchdogMonitor>(
-        WatchdogMonitorFactory::createHardwareWatchdog(shared_fcc_bsp)));
+
+    const std::vector<std::string> fcc_sensor_sources = {
+        runtime_config.primary_sensor_bus,
+        runtime_config.secondary_sensor_bus};
+    std::vector<FCCHardwareConfig> fcc_channel_configs;
+    const StatusCode provider_status = fcc_hardware_provider->createChannels(
+        aircraft_config,
+        runtime_config.fcc_update_rate_hz,
+        fcc_sensor_sources,
+        fcc_channel_configs);
+    if (provider_status != StatusCode::SUCCESS ||
+        fcc_channel_configs.size() != fcc_sensor_sources.size()) {
+        std::cerr << "FCC hardware provider could not create two independent channels"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "FCC hardware provider could not create two independent channels");
+        return 1;
+    }
+    for (auto& channel_config : fcc_channel_configs) {
+        channel_config.externally_scheduled_control = true;
+    }
+
+    auto multi_fcc_architecture = std::make_shared<MultiFCCHardwareArchitecture>(
+        2,
+        simulation_mode ? FCCHardwareExecutionMode::SIMULATION
+                        : FCCHardwareExecutionMode::PHYSICAL);
+    const StatusCode channel_status =
+        multi_fcc_architecture->initialize(fcc_channel_configs);
+    if (channel_status != StatusCode::SUCCESS ||
+        (!simulation_mode &&
+         !multi_fcc_architecture->isPhysicalRedundancyEstablished())) {
+        std::cerr << "Independent FCC channel initialization failed" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Independent FCC channel initialization failed");
+        return 1;
+    }
+
+    if (fcc->setMultiFCCHardwareArchitecture(multi_fcc_architecture) !=
+        StatusCode::SUCCESS) {
+        std::cerr << "Failed to connect the FCC channel architecture" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to connect the FCC channel architecture");
+        return 1;
+    }
+    if (!simulation_mode) {
+        std::vector<FCCPhysicalChannelConfiguration> physical_channels;
+        physical_channels.reserve(fcc_channel_configs.size());
+        for (const auto& channel : fcc_channel_configs) {
+            physical_channels.push_back(channel.physical_resources);
+        }
+        if (fcc->setPhysicalChannelConfigurations(physical_channels) !=
+            StatusCode::SUCCESS) {
+            std::cerr << "Invalid FCC physical channel configuration" << std::endl;
+            AP_LOG_CRITICAL(Subsystem::GENERAL,
+                            "Invalid FCC physical channel configuration");
+            return 1;
+        }
+    }
+    fcc->setHardwareRequiredAtStartup(false);
 
     auto afdm_fcc_command_interface =
         std::make_shared<AFDMFCCCommandInterface>();
@@ -343,7 +397,8 @@ int main(int argc, char** argv) {
         std::move(afd_sps_coordinator)));
 
     auto arinc_sensor_adapter =
-        avionics::ARINC429SensorInputAdapterFactory::createDualRedundant();
+        avionics::ARINC429SensorInputAdapterFactory::createDualRedundant(
+            fcc_sensor_sources);
     avionics::ARINC429Interface::Config primary_sensor_bus_config;
     primary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
     primary_sensor_bus_config.port_name = runtime_config.primary_sensor_bus;
@@ -594,6 +649,13 @@ int main(int argc, char** argv) {
     if (fcc->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize flight control computer" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize flight control computer");
+        return 1;
+    }
+
+    if (multi_fcc_architecture->startAll() != StatusCode::SUCCESS) {
+        std::cerr << "Failed to start independent FCC channels" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to start independent FCC channels");
         return 1;
     }
 

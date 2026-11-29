@@ -45,6 +45,26 @@ struct VotingResult {
     double confidence = 0.0;
 };
 
+class FCCControlProcessorHandle {
+public:
+    virtual ~FCCControlProcessorHandle() = default;
+    virtual StatusCode initialize() = 0;
+    virtual StatusCode performBuiltInTest() = 0;
+    virtual StatusCode start() = 0;
+    virtual StatusCode shutdown() = 0;
+    virtual ControlCommands processSensorData(
+        const SensorData& sensor_data,
+        AutopilotMode mode,
+        const FMSGuidanceTargets& guidance,
+        uint64_t input_sequence) = 0;
+    virtual StatusCode setTargets(
+        Feet altitude, Degrees heading, double vertical_speed) = 0;
+    virtual bool isHealthy() const = 0;
+    virtual bool isPhysicalProcessor() const = 0;
+    virtual std::string getProcessorIdentity() const = 0;
+    virtual double getUtilizationPercent() const = 0;
+};
+
 /**
  * @brief Byzantine fault tolerant voter for multi-channel control commands
  *
@@ -71,6 +91,7 @@ private:
  */
 struct FCCHardwareConfig {
     int instance_id = -1;
+    Hertz update_rate_hz = 50.0;
     std::string processor_type;
     std::string power_supply_id;
     std::string physical_location;
@@ -80,6 +101,9 @@ struct FCCHardwareConfig {
     bool independent_cooling = false;
     std::string network_interface_id;
     std::string io_board_id;
+    std::string sensor_source_id;
+    bool externally_scheduled_control = false;
+    std::shared_ptr<FCCControlProcessorHandle> control_processor;
     FCCPhysicalChannelConfiguration physical_resources;
     uint32_t expected_processor_device_id = 0;
     std::string expected_board_serial_number;
@@ -208,6 +232,11 @@ public:
     ControlCommands processSensorData(const SensorData& sensor_data,
                                       AutopilotMode mode,
                                       uint64_t input_sequence);
+    ControlCommands processSensorData(const SensorData& sensor_data,
+                                      AutopilotMode mode,
+                                      const FMSGuidanceTargets& guidance,
+                                      uint64_t input_sequence);
+    void setTargets(Feet altitude, Degrees heading, double vertical_speed);
 
     bool getLastSensorData(SensorData& sensor_data,
                            uint64_t& input_sequence) const;
@@ -264,6 +293,7 @@ private:
     std::atomic<double> processor_utilization_;
     std::atomic<double> temperature_c_;
     std::atomic<bool> hardware_healthy_;
+    std::atomic<bool> software_fault_latched_{false};
     
     // Hardware monitoring thread
     std::unique_ptr<std::thread> monitor_thread_;
@@ -273,6 +303,10 @@ private:
     bool require_physical_hardware_ = false;
     StatusCode actuator_manager_injection_status_ = StatusCode::OK;
     uint64_t input_sequence_ = 0;
+    SensorData last_sensor_data_;
+    ControlCommands last_commands_;
+    CrossChannelData last_cross_channel_data_;
+    bool has_input_snapshot_ = false;
     
     // Cross-channel communication
     std::shared_ptr<CrossChannelDataLink> cross_channel_link_;
@@ -329,6 +363,13 @@ public:
      * @return Voted control commands
      */
     ControlCommands process(const SensorData& sensor_data, AutopilotMode mode);
+
+    ControlCommands process(const std::vector<SensorData>& channel_sensor_data,
+                            AutopilotMode mode);
+    ControlCommands process(const std::vector<SensorData>& channel_sensor_data,
+                            AutopilotMode mode,
+                            const FMSGuidanceTargets& guidance);
+    void setTargets(Feet altitude, Degrees heading, double vertical_speed);
     
     /**
      * @brief Get a specific FCC hardware instance

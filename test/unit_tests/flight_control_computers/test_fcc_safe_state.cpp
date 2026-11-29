@@ -863,12 +863,12 @@ TEST_F(FCCAutomaticSafeStateRecoveryTest, ChannelFailureDetection) {
 TEST_F(FCCAutomaticSafeStateRecoveryTest, DetectsFailuresByConfiguredChannelIdentity) {
     auto* redundancy_manager = fcc_->getRedundancyManager();
     ASSERT_NE(redundancy_manager, nullptr);
-    ASSERT_EQ(redundancy_manager->getChannelCount(), 3);
+    ASSERT_EQ(redundancy_manager->getChannelCount(), 2);
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
 
-    redundancy_manager->reportChannelFailure(1, "First channel failure");
-    redundancy_manager->reportChannelFailure(2, "Second channel failure");
-    ASSERT_EQ(redundancy_manager->getActiveChannelCount(), 1);
+    redundancy_manager->reportChannelFailure(0, "First channel failure");
+    redundancy_manager->reportChannelFailure(1, "Second channel failure");
+    ASSERT_EQ(redundancy_manager->getActiveChannelCount(), 0);
 
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(250);

@@ -193,6 +193,8 @@ ControlCommands ControlLawManager::validateCommands(const ControlCommands& comma
         }
     }
 
+    validated.valid = true;
+
     return validated;
 }
 

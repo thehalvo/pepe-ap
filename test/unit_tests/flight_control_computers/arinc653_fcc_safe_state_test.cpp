@@ -33,7 +33,7 @@ TEST(ARINC653FCCSafeStateIntegrationTest, PartitionFailuresEnterFCCSafeState) {
     ap::FlightControlComputer fcc(50.0);
     ASSERT_EQ(fcc.initialize(), ap::StatusCode::SUCCESS);
     ASSERT_EQ(
-        fcc.connectARINC653HealthMonitor(health_monitor, {{0, 0}, {1, 1}, {2, 2}}),
+        fcc.connectARINC653HealthMonitor(health_monitor, {{0, 0}, {1, 1}}),
         ap::StatusCode::SUCCESS);
     EXPECT_TRUE(fcc.isARINC653HealthMonitorConnected());
 
@@ -74,7 +74,7 @@ TEST(ARINC653FCCSafeStateIntegrationTest, ModulePowerFailureEntersPowerSafeState
     EXPECT_EQ(
         fcc.getSafeStateEntryCondition(),
         ap::SafeStateEntryCondition::POWER_CRITICAL_FAILURE);
-    EXPECT_EQ(fcc.getSafeStateMonitor()->getFailedChannelCount(), 3);
+    EXPECT_EQ(fcc.getSafeStateMonitor()->getFailedChannelCount(), 2);
 }
 
 TEST(ARINC653HealthMonitorCallbackTest, RetainsAndRemovesIndividualCallbacks) {

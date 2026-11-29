@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "multi_fcc_hardware_architecture.h"
 #include "afdm_fcc_command_interface.h"
 #include "autopilot_flight_director.h"  // For FlightPhaseChangeEvent [FR-FCC-05]
 #include "tcas_resolution_advisory_integration.h"  // For FCCVerticalCommand
@@ -41,6 +42,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -410,6 +412,20 @@ StatusCode FlightControlComputer::initialize() {
     FCCTimingValidation::initialize();
     FCCTimingValidation::enableContinuousMonitoring(true);
     
+    // Initialize the two channel redundancy manager
+    bool physical_hardware_required = false;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        physical_hardware_required = hardware_required_at_startup_;
+    }
+    if (physical_hardware_required &&
+        (!multi_fcc_architecture_ ||
+         !multi_fcc_architecture_->isPhysicalRedundancyEstablished())) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "Physical FCC startup requires verified independent channels");
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    }
+
     // Initialize hardware interfaces before FCC self tests
     StatusCode status = initializeHardwareInterfaces();
     if (status != StatusCode::OK) {
@@ -418,8 +434,8 @@ StatusCode FlightControlComputer::initialize() {
         return status;
     }
 
-    // Initialize the redundancy manager with triplex configuration
-    status = redundancy_manager_->initialize(3);
+    status = redundancy_manager_->initialize(
+        2, physical_channel_configurations_);
     if (status != StatusCode::OK) {
         AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_INITIALIZATION_FAILED, 
                     "Failed to initialize redundancy manager");
@@ -957,11 +973,115 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
 
     std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
 
+    return updateSensorDataInternal(data, nullptr);
+}
+
+StatusCode FlightControlComputer::updateRedundantSensorData(
+    const std::vector<SensorData>& channel_data) {
+    std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    const auto reject_channel_input = [this](StatusCode status) {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        channel_sensor_data_.clear();
+        sensor_input_rejected_ = true;
+        return status;
+    };
+    if (channel_data.size() != 2) {
+        return reject_channel_input(StatusCode::ERROR_INVALID_PARAMETER);
+    }
+
+    std::set<std::string> source_ids;
+    for (const auto& sample : channel_data) {
+        const std::string& source_id = sample.fusion_metadata.source_id;
+        if (source_id.empty() || !source_ids.insert(source_id).second ||
+            sample.origin != SensorDataOrigin::VALIDATED_SENSOR_SELECTION ||
+            sample.fusion_metadata.origin !=
+                SensorDataOrigin::VALIDATED_SENSOR_SELECTION) {
+            return reject_channel_input(StatusCode::ERROR_INVALID_SOURCE);
+        }
+    }
+
+    StatusCode last_status = StatusCode::ERROR_SENSOR_FAILURE;
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& sample : channel_data) {
+        const bool complete = sample.fusion_metadata.valid &&
+            sample.airspeed_valid && sample.altitude_valid &&
+            sample.attitude_valid && sample.aoa_valid && sample.rates_valid &&
+            sample.timestamp != TimePoint() && now >= sample.timestamp &&
+            now - sample.timestamp <= std::chrono::milliseconds(100);
+        if (!complete) {
+            continue;
+        }
+
+        last_status = updateSensorDataInternal(sample, &channel_data);
+        if (last_status == StatusCode::OK) {
+            return last_status;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        channel_sensor_data_.clear();
+        sensor_input_rejected_ = true;
+    }
+    return last_status;
+}
+
+StatusCode FlightControlComputer::setMultiFCCHardwareArchitecture(
+    std::shared_ptr<MultiFCCHardwareArchitecture> architecture) {
+    if (!architecture) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    if (!architecture->meetsRedundancyRequirements() ||
+        architecture->getHealthyInstanceCount() != 2) {
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (running_) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Cannot replace FCC hardware architecture while running");
+        return StatusCode::ALREADY_INITIALIZED;
+    }
+    multi_fcc_architecture_ = std::move(architecture);
+    return StatusCode::OK;
+}
+
+StatusCode FlightControlComputer::setPhysicalChannelConfigurations(
+    const std::vector<FCCPhysicalChannelConfiguration>& configurations) {
+    if (configurations.size() != 2) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC physical configuration must contain two channels");
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::array<bool, 2> channel_ids{};
+    for (const auto& configuration : configurations) {
+        if (configuration.channel_id < 0 || configuration.channel_id >= 2 ||
+            channel_ids[static_cast<size_t>(configuration.channel_id)]) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+        channel_ids[static_cast<size_t>(configuration.channel_id)] = true;
+    }
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (running_) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Cannot change FCC physical configuration while running");
+        return StatusCode::ALREADY_INITIALIZED;
+    }
+    physical_channel_configurations_ = configurations;
+    return StatusCode::OK;
+}
+
+StatusCode FlightControlComputer::updateSensorDataInternal(
+    const SensorData& data,
+    const std::vector<SensorData>* channel_data) {
+
     if (sensorDataIsFusedEstimate(data)) {
         rejected_sensor_samples_++;
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             sensor_input_rejected_ = true;
+            channel_sensor_data_.clear();
         }
 
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
@@ -984,6 +1104,7 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             sensor_input_rejected_ = true;
+            channel_sensor_data_.clear();
         }
 
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
@@ -996,6 +1117,9 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         current_sensor_data_ = normalized_data;
+        channel_sensor_data_ = channel_data
+            ? *channel_data
+            : std::vector<SensorData>{};
         sensor_input_rejected_ = false;
     }
 
@@ -1455,19 +1579,23 @@ void FlightControlComputer::controlLoop() {
         
         // Process sensor data
         SensorData sensor_data;
+        std::vector<SensorData> channel_sensor_data;
         AutopilotMode mode;
         Feet target_altitude_snapshot = 0.0;
         Degrees target_heading_snapshot = 0.0;
         bool sensor_input_rejected = false;
         std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface;
+        std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture;
         
         auto sensor_start = steady_clock::now();
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             copyControlLoopSensorData(current_sensor_data_, sensor_data);
+            channel_sensor_data = channel_sensor_data_;
             mode = current_mode_;
             sensor_input_rejected = sensor_input_rejected_;
             fms_nav_interface = fms_nav_interface_;
+            multi_fcc_architecture = multi_fcc_architecture_;
             target_altitude_snapshot = target_altitude_;
             target_heading_snapshot = target_heading_;
             
@@ -1735,7 +1863,12 @@ void FlightControlComputer::controlLoop() {
                         control_law_->setFMSGuidance(fms_guidance);
                     }
 
-                    if (redundancy_manager_) {
+                    if (multi_fcc_architecture) {
+                        multi_fcc_architecture->setTargets(
+                            active_target_altitude,
+                            active_target_heading,
+                            active_target_vertical_speed);
+                    } else if (redundancy_manager_) {
                         redundancy_manager_->setTargets(
                             active_target_altitude,
                             active_target_heading,
@@ -1744,7 +1877,10 @@ void FlightControlComputer::controlLoop() {
                 }
 
                 ControlCommands autopilot_cmds;
-                if (afdm_command_available) {
+                if (multi_fcc_architecture) {
+                    autopilot_cmds = multi_fcc_architecture->process(
+                        channel_sensor_data, mode, fms_guidance);
+                } else if (afdm_command_available) {
                     autopilot_cmds = afdm_autopilot_commands;
                 } else {
                     autopilot_cmds = redundancy_manager_->process(

@@ -6,6 +6,7 @@
 #include <mutex>
 #include <thread>
 #include <functional>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 #include <string>
@@ -222,7 +223,8 @@ public:
      * @brief Connect to Flight Control Computer for sensor data delivery
      *
      * Sets up the FCC as the destination for ARINC 429 sourced sensor data.
-     * The adapter will call FCC::updateSensorData() at minimum 50 Hz.
+     * The adapter will forward a separately validated sample from each bus to
+     * the FCC at minimum 50 Hz.
      *
      * @param fcc Flight Control Computer instance
      * @return Status code indicating success or failure
@@ -290,6 +292,9 @@ public:
      * @requirement [FR-FCC-02] Provide validated sensor inputs
      */
     SensorDataMapping getCurrentSensorData() const;
+
+    std::optional<ap::SensorData> getValidatedSensorDataForSource(
+        const std::string& interface_name) const;
 
     /**
      * @brief Get compliance status for IR-FCC-01
@@ -460,6 +465,8 @@ public:
      * @requirement [SR-FCC-01] Dual redundant configuration
      */
     static std::unique_ptr<ARINC429SensorInputAdapter> createDualRedundant();
+    static std::unique_ptr<ARINC429SensorInputAdapter> createDualRedundant(
+        const std::vector<std::string>& source_priority);
 
     /**
      * @brief Create adapter with custom configuration

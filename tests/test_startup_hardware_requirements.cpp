@@ -71,12 +71,12 @@ TEST(ARINC429InterfaceTest, PlaceholderPortUsesSimulationBackend) {
     EXPECT_TRUE(bus.isHealthy());
 }
 
-TEST(FlightControlComputerStartupTest, RequiredBoardPackageBlocksInitializationWhenMissing) {
+TEST(FlightControlComputerStartupTest, RequiredPhysicalChannelsBlockInitializationWhenMissing) {
     AircraftConfiguration aircraft;
     FlightControlComputer fcc(aircraft, 50.0);
     fcc.setHardwareRequiredAtStartup(true);
 
-    EXPECT_EQ(fcc.initialize(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(fcc.initialize(), StatusCode::ERROR_INSUFFICIENT_REDUNDANCY);
     EXPECT_EQ(fcc.getHardwareHealth().hardware_status,
               HardwareStatus::CRITICAL_FAILURE);
 }

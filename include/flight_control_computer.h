@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "physical_channel_separation.h"
 #include "cockpit_display_status_interface.h"
 #include "control_laws.h"
 #include "fcc_memory_protection_controller.h"
@@ -38,6 +39,8 @@ class ActiveHealthMonitor;
 }
 
 namespace ap {
+
+class MultiFCCHardwareArchitecture;
 
 static_assert(std::atomic<double>::is_always_lock_free,
               "FCC real time metrics require lock free double atomics");
@@ -312,6 +315,12 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode updateSensorData(const SensorData& data);
+    StatusCode updateRedundantSensorData(
+        const std::vector<SensorData>& channel_data);
+    StatusCode setMultiFCCHardwareArchitecture(
+        std::shared_ptr<MultiFCCHardwareArchitecture> architecture);
+    StatusCode setPhysicalChannelConfigurations(
+        const std::vector<FCCPhysicalChannelConfiguration>& configurations);
 
     StatusCode updateFEPRedundantMonitoring(
         const std::vector<AircraftState>& channel_states);
@@ -1415,6 +1424,9 @@ private:
     bool validateCurrentSensorData();
 
     StatusCode initializeHardwareInterfaces();
+    StatusCode updateSensorDataInternal(
+        const SensorData& data,
+        const std::vector<SensorData>* channel_data);
     
     /**
      * @brief Check hardware status of FCC components
@@ -1517,6 +1529,9 @@ private:
     // Control commands and sensor data
     ControlCommands control_commands_;
     SensorData current_sensor_data_;
+    std::vector<SensorData> channel_sensor_data_;
+    std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture_;
+    std::vector<FCCPhysicalChannelConfiguration> physical_channel_configurations_;
     mutable std::mutex sensor_update_mutex_;
     bool sensor_input_rejected_{false};
 

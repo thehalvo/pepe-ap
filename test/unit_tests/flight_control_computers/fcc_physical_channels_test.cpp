@@ -1,4 +1,5 @@
 #include "dual_redundant_fcc_architecture.h"
+#include "fcc_hardware_configuration_provider.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "test_utils.h"
 #include <gtest/gtest.h>
@@ -20,6 +21,7 @@ FCCHardwareConfig makeHardwareConfig(int instance_id) {
     config.independent_cooling = true;
     config.network_interface_id = "FCC Network " + std::to_string(instance_id);
     config.io_board_id = "FCC IO " + std::to_string(instance_id);
+    config.sensor_source_id = "FCC Sensor " + std::to_string(instance_id);
     return config;
 }
 
@@ -94,6 +96,31 @@ TEST(FCCPhysicalChannelsTest, PhysicalModeRejectsMissingHardwareEvidence) {
     EXPECT_FALSE(architecture.isPhysicalRedundancyEstablished());
 }
 
+TEST(FCCPhysicalChannelsTest, SimulationProviderCreatesTwoDistinctChannels) {
+    auto provider = createSimulationFCCHardwareConfigurationProvider();
+    ASSERT_NE(provider, nullptr);
+
+    const std::vector<std::string> source_ids = {
+        "sensor_bus_primary", "sensor_bus_secondary"};
+    std::vector<FCCHardwareConfig> configs;
+    ASSERT_EQ(provider->createChannels(
+                  AircraftConfiguration{}, 50.0, source_ids, configs),
+              StatusCode::SUCCESS);
+    ASSERT_EQ(configs.size(), 2U);
+    EXPECT_EQ(configs[0].instance_id, 0);
+    EXPECT_EQ(configs[1].instance_id, 1);
+    EXPECT_NE(configs[0].sensor_source_id, configs[1].sensor_source_id);
+    EXPECT_NE(configs[0].actuator_manager, configs[1].actuator_manager);
+    EXPECT_TRUE(configs[0].externally_scheduled_control);
+    EXPECT_TRUE(configs[1].externally_scheduled_control);
+
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+    EXPECT_FALSE(architecture.isPhysicalRedundancyEstablished());
+    architecture.stopAll();
+}
+
 TEST(FCCPhysicalChannelsTest, DualChannelsReceiveOneInputSnapshot) {
     DualRedundantConfig config;
     DualRedundantFCCArchitecture architecture(config);
@@ -150,6 +177,113 @@ TEST(FCCPhysicalChannelsTest, MultiArchitectureProcessesOnSeparateInstances) {
     EXPECT_EQ(instance_zero_sensor.state.altitude, instance_one_sensor.state.altitude);
     EXPECT_TRUE(commands.elevator <= 1.0);
     EXPECT_TRUE(commands.elevator >= -1.0);
+
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, MultiArchitectureRoutesIndependentSensorInputs) {
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    const std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    SensorData primary = makeValidSensorData();
+    primary.state.altitude = 9000.0;
+    primary.fusion_metadata.source_id = configs[0].sensor_source_id;
+    primary.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    primary.fusion_metadata.valid = true;
+    primary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+
+    SensorData secondary = makeValidSensorData();
+    secondary.state.altitude = 11000.0;
+    secondary.state.airspeed = 240.0;
+    secondary.fusion_metadata.source_id = configs[1].sensor_source_id;
+    secondary.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    secondary.fusion_metadata.valid = true;
+    secondary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+
+    architecture.process({primary, secondary}, AutopilotMode::ALTITUDE_HOLD);
+
+    SensorData primary_snapshot;
+    SensorData secondary_snapshot;
+    uint64_t primary_sequence = 0;
+    uint64_t secondary_sequence = 0;
+    ASSERT_TRUE(architecture.getInstance(0)->getLastSensorData(
+        primary_snapshot, primary_sequence));
+    ASSERT_TRUE(architecture.getInstance(1)->getLastSensorData(
+        secondary_snapshot, secondary_sequence));
+    EXPECT_EQ(primary_snapshot.state.altitude, primary.state.altitude);
+    EXPECT_EQ(secondary_snapshot.state.altitude, secondary.state.altitude);
+    EXPECT_EQ(secondary_snapshot.state.airspeed, secondary.state.airspeed);
+    EXPECT_NE(primary_snapshot.state.altitude, secondary_snapshot.state.altitude);
+    EXPECT_EQ(primary_sequence, secondary_sequence);
+
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, MultiArchitectureRejectsRepeatedSensorSource) {
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    const std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    SensorData input = makeValidSensorData();
+    input.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    input.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    input.fusion_metadata.valid = true;
+    input.fusion_metadata.source_id = configs[0].sensor_source_id;
+
+    const ControlCommands commands = architecture.process(
+        std::vector<SensorData>{input, input}, AutopilotMode::ALTITUDE_HOLD);
+
+    EXPECT_FALSE(commands.valid);
+    SensorData snapshot;
+    uint64_t input_sequence = 0;
+    EXPECT_FALSE(architecture.getInstance(0)->getLastSensorData(
+        snapshot, input_sequence));
+    EXPECT_FALSE(architecture.getInstance(1)->getLastSensorData(
+        snapshot, input_sequence));
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, HealthyChannelContinuesWhenPeerInputIsStale) {
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    const std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    SensorData stale_primary = makeValidSensorData();
+    stale_primary.timestamp = std::chrono::steady_clock::now() -
+        std::chrono::milliseconds(200);
+    stale_primary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    stale_primary.fusion_metadata.origin =
+        SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    stale_primary.fusion_metadata.source_id = configs[0].sensor_source_id;
+    stale_primary.fusion_metadata.valid = true;
+
+    SensorData healthy_secondary = makeValidSensorData();
+    healthy_secondary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    healthy_secondary.fusion_metadata.origin =
+        SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    healthy_secondary.fusion_metadata.source_id = configs[1].sensor_source_id;
+    healthy_secondary.fusion_metadata.valid = true;
+
+    const ControlCommands commands = architecture.process(
+        std::vector<SensorData>{stale_primary, healthy_secondary},
+        AutopilotMode::ALTITUDE_HOLD);
+
+    EXPECT_TRUE(commands.valid);
+    EXPECT_EQ(architecture.getHealthyInstanceCount(), 1);
+    SensorData snapshot;
+    uint64_t input_sequence = 0;
+    EXPECT_FALSE(architecture.getInstance(0)->getLastSensorData(
+        snapshot, input_sequence));
+    EXPECT_TRUE(architecture.getInstance(1)->getLastSensorData(
+        snapshot, input_sequence));
 
     architecture.stopAll();
 }

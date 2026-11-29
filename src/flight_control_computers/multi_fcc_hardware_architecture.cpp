@@ -105,6 +105,7 @@ VotingResult ByzantineFaultTolerantVoter::performMajorityVoting(
         result.voted_commands.aileron /= divisor;
         result.voted_commands.rudder /= divisor;
         result.voted_commands.throttle /= divisor;
+        result.voted_commands.valid = true;
         result.consensus_reached = true;
         result.confidence = divisor / static_cast<double>(valid_indices.size());
     }
@@ -145,6 +146,7 @@ VotingResult ByzantineFaultTolerantVoter::performWeightedAverage(
         result.voted_commands.aileron = weighted_sum.aileron / total_confidence;
         result.voted_commands.rudder = weighted_sum.rudder / total_confidence;
         result.voted_commands.throttle = weighted_sum.throttle / total_confidence;
+        result.voted_commands.valid = true;
         result.consensus_reached = true;
         result.confidence = total_confidence / voting_data.size();
     }
@@ -183,6 +185,7 @@ VotingResult ByzantineFaultTolerantVoter::performMedianVoting(
         result.voted_commands.aileron = ailerons[mid];
         result.voted_commands.rudder = rudders[mid];
         result.voted_commands.throttle = throttles[mid];
+        result.voted_commands.valid = true;
         result.consensus_reached = true;
         result.confidence = 1.0;
     }
@@ -278,10 +281,12 @@ FCCHardwareInstance::FCCHardwareInstance(
     : config_(config)
     , fcc_(std::make_shared<FlightControlComputer>(
           config.aircraft_configuration, update_rate))
-    , control_channel_(std::make_unique<FCCChannel>(
-          config.instance_id,
-          config.aircraft_configuration,
-          makePhysicalChannelConfiguration(config)))
+    , control_channel_(require_physical_hardware
+          ? nullptr
+          : std::make_unique<FCCChannel>(
+                config.instance_id,
+                config.aircraft_configuration,
+                makePhysicalChannelConfiguration(config)))
     , hardware_status_(HardwareStatus::NORMAL)
     , power_status_(PowerStatus::NORMAL)
     , processor_utilization_(0.0)
@@ -335,15 +340,18 @@ StatusCode FCCHardwareInstance::initialize() {
 
     if (require_physical_hardware_ &&
         (!config_.board_support_package || !config_.platform_hal ||
-         !config_.actuator_manager ||
+         !config_.actuator_manager || !config_.control_processor ||
          config_.platform_hal->get_platform() ==
              autopilot::hal::HardwarePlatform::SIMULATION)) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
     
-    StatusCode status = control_channel_->initialize();
-    if (status != StatusCode::SUCCESS) {
-        return status;
+    StatusCode status = StatusCode::SUCCESS;
+    if (control_channel_) {
+        status = control_channel_->initialize();
+        if (status != StatusCode::SUCCESS) {
+            return status;
+        }
     }
 
     // Initialize FCC software
@@ -362,6 +370,23 @@ StatusCode FCCHardwareInstance::initialize() {
             board_configuration.serial_number !=
                 config_.expected_board_serial_number ||
             !hasIndependentPhysicalActuators()) {
+            fcc_->stop();
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+
+        status = config_.control_processor->initialize();
+        if (status != StatusCode::SUCCESS &&
+            status != StatusCode::ALREADY_INITIALIZED) {
+            fcc_->stop();
+            return status;
+        }
+        if (config_.control_processor->performBuiltInTest() !=
+                StatusCode::SUCCESS ||
+            !config_.control_processor->isHealthy() ||
+            !config_.control_processor->isPhysicalProcessor() ||
+            config_.control_processor->getProcessorIdentity() !=
+                config_.physical_resources.processor.processor_id) {
+            config_.control_processor->shutdown();
             fcc_->stop();
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
@@ -397,6 +422,16 @@ StatusCode FCCHardwareInstance::start() {
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
+    if (config_.externally_scheduled_control) {
+        if (require_physical_hardware_) {
+            const StatusCode processor_status = config_.control_processor->start();
+            if (processor_status != StatusCode::SUCCESS) {
+                return processor_status;
+            }
+        }
+        started_ = true;
+        return StatusCode::SUCCESS;
+    }
     const StatusCode status = fcc_->start();
     if (status == StatusCode::SUCCESS) {
         started_ = true;
@@ -418,18 +453,30 @@ StatusCode FCCHardwareInstance::stop() {
     }
     
     started_ = false;
+    StatusCode processor_status = StatusCode::SUCCESS;
+    if (require_physical_hardware_ && config_.control_processor) {
+        processor_status = config_.control_processor->shutdown();
+    }
     const StatusCode status = fcc_->stop();
     initialized_ = false;
-    return status == StatusCode::ERROR_NOT_INITIALIZED ? StatusCode::SUCCESS : status;
+    const StatusCode fcc_status =
+        status == StatusCode::ERROR_NOT_INITIALIZED ? StatusCode::SUCCESS : status;
+    return processor_status != StatusCode::SUCCESS ? processor_status : fcc_status;
 }
 
 bool FCCHardwareInstance::isHardwareHealthy() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    const bool processor_healthy = require_physical_hardware_
+        ? config_.control_processor && config_.control_processor->isHealthy()
+        : control_channel_ &&
+              control_channel_->getStatus() != ChannelStatus::FAILED;
+    const bool software_channel_healthy = require_physical_hardware_ ||
+        (control_channel_ &&
+         control_channel_->getStatus() != ChannelStatus::FAILED);
     return hardware_healthy_ && 
            hardware_status_ != HardwareStatus::CRITICAL_FAILURE &&
            power_status_ != PowerStatus::FAILURE &&
-           initialized_ && control_channel_ &&
-           control_channel_->getStatus() != ChannelStatus::FAILED;
+           initialized_ && processor_healthy && software_channel_healthy;
 }
 
 bool FCCHardwareInstance::hasIndependentPhysicalActuators() const {
@@ -480,7 +527,9 @@ BITResult FCCHardwareInstance::executeHardwareBIT() {
         all_pass = false;
     }
 
-    if (!control_channel_ || control_channel_->getStatus() == ChannelStatus::FAILED) {
+    if (!require_physical_hardware_ &&
+        (!control_channel_ ||
+         control_channel_->getStatus() == ChannelStatus::FAILED)) {
         all_pass = false;
     }
     
@@ -539,8 +588,17 @@ ControlCommands FCCHardwareInstance::processSensorData(
 
 ControlCommands FCCHardwareInstance::processSensorData(
     const SensorData& sensor_data, AutopilotMode mode, uint64_t input_sequence) {
+    return processSensorData(
+        sensor_data, mode, FMSGuidanceTargets{}, input_sequence);
+}
+
+ControlCommands FCCHardwareInstance::processSensorData(
+    const SensorData& sensor_data,
+    AutopilotMode mode,
+    const FMSGuidanceTargets& guidance,
+    uint64_t input_sequence) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_ || !control_channel_) {
+    if (!initialized_ || (!control_channel_ && !require_physical_hardware_)) {
         return ControlCommands{};
     }
 
@@ -553,18 +611,77 @@ ControlCommands FCCHardwareInstance::processSensorData(
     }
 
     input_sequence_ = input_sequence;
-    return control_channel_->process(sensor_data, mode, FMSGuidanceTargets{}, input_sequence);
+    if (require_physical_hardware_) {
+        if (!config_.control_processor ||
+            !config_.control_processor->isHealthy()) {
+            reportHardwareFault();
+            return ControlCommands{};
+        }
+
+        ControlCommands commands = config_.control_processor->processSensorData(
+            sensor_data, mode, guidance, input_sequence);
+        if (!commands.valid) {
+            reportHardwareFault();
+            return ControlCommands{};
+        }
+
+        last_sensor_data_ = sensor_data;
+        last_commands_ = commands;
+        has_input_snapshot_ = true;
+        last_cross_channel_data_ = CrossChannelData{};
+        last_cross_channel_data_.commands = commands;
+        last_cross_channel_data_.input_sequence = input_sequence;
+        last_cross_channel_data_.timestamp = std::chrono::steady_clock::now();
+        last_cross_channel_data_.mode_commands.active_mode = mode;
+        last_cross_channel_data_.mode_commands.target_altitude_ft =
+            guidance.vertical_valid ? guidance.target_altitude_ft : 0.0;
+        last_cross_channel_data_.mode_commands.target_heading_deg =
+            guidance.lateral_valid ? guidance.target_heading_deg : 0.0;
+        last_cross_channel_data_.mode_commands.mode_data_valid = true;
+        last_cross_channel_data_.valid = true;
+        return commands;
+    }
+
+    ControlCommands commands =
+        control_channel_->process(sensor_data, mode, guidance, input_sequence);
+    if (commands.valid) {
+        last_sensor_data_ = sensor_data;
+        last_commands_ = commands;
+        has_input_snapshot_ = true;
+    }
+    return commands;
+}
+
+void FCCHardwareInstance::setTargets(
+    Feet altitude, Degrees heading, double vertical_speed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (require_physical_hardware_ && config_.control_processor &&
+        config_.control_processor->setTargets(altitude, heading, vertical_speed) !=
+            StatusCode::SUCCESS) {
+        reportHardwareFault();
+    }
+    if (control_channel_) {
+        control_channel_->setTargets(altitude, heading, vertical_speed);
+    }
 }
 
 bool FCCHardwareInstance::getLastSensorData(
     SensorData& sensor_data, uint64_t& input_sequence) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (require_physical_hardware_ && has_input_snapshot_) {
+        sensor_data = last_sensor_data_;
+        input_sequence = input_sequence_;
+        return true;
+    }
     return control_channel_ &&
            control_channel_->getLastSensorData(sensor_data, input_sequence);
 }
 
 CrossChannelData FCCHardwareInstance::getCrossChannelData() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (require_physical_hardware_ && has_input_snapshot_) {
+        return last_cross_channel_data_;
+    }
     if (!control_channel_) {
         return CrossChannelData{};
     }
@@ -572,6 +689,7 @@ CrossChannelData FCCHardwareInstance::getCrossChannelData() const {
 }
 
 void FCCHardwareInstance::reportHardwareFault() {
+    software_fault_latched_.store(true, std::memory_order_release);
     hardware_status_ = HardwareStatus::CRITICAL_FAILURE;
     hardware_healthy_ = false;
     if (control_channel_) {
@@ -585,10 +703,17 @@ void FCCHardwareInstance::monitorHardwareHealth() {
                                           : FCCHardwareHealth{};
         const bool has_board_support = fcc_ &&
             fcc_->getBoardSupportPackage() != nullptr;
-        const double utilization = fcc_ ? fcc_->getCpuUtilization()
-                                        : std::numeric_limits<double>::quiet_NaN();
+        const double utilization = require_physical_hardware_
+            ? (config_.control_processor
+                   ? config_.control_processor->getUtilizationPercent()
+                   : std::numeric_limits<double>::quiet_NaN())
+            : (fcc_ ? fcc_->getCpuUtilization()
+                    : std::numeric_limits<double>::quiet_NaN());
         const bool processor_healthy = std::isfinite(utilization) &&
-            utilization >= 0.0 && utilization <= 70.0;
+            utilization >= 0.0 && utilization <= 70.0 &&
+            (!require_physical_hardware_ ||
+             (config_.control_processor &&
+              config_.control_processor->isHealthy()));
         const PowerStatus power_status = checkPowerSupply();
         const bool io_healthy = checkIOInterfaces();
 
@@ -601,6 +726,9 @@ void FCCHardwareInstance::monitorHardwareHealth() {
         }
 
         HardwareStatus status = hardware_health.hardware_status;
+        if (software_fault_latched_.load(std::memory_order_acquire)) {
+            status = HardwareStatus::CRITICAL_FAILURE;
+        }
         if (status == HardwareStatus::NORMAL && !processor_healthy) {
             status = HardwareStatus::DEGRADED;
         }
@@ -618,11 +746,13 @@ void FCCHardwareInstance::monitorHardwareHealth() {
             (hardware_health.temperature_measurement_valid &&
              std::isfinite(hardware_health.cpu_temperature_c) &&
              hardware_health.cpu_temperature_c <= config_.operating_temperature_c);
+        const bool channel_healthy = require_physical_hardware_ ||
+            (control_channel_ &&
+             control_channel_->getStatus() != ChannelStatus::FAILED);
         hardware_healthy_ = status != HardwareStatus::CRITICAL_FAILURE &&
                           power_status != PowerStatus::FAILURE &&
                           processor_healthy && io_healthy &&
-                          temperature_healthy && control_channel_ &&
-                          control_channel_->getStatus() != ChannelStatus::FAILED;
+                          temperature_healthy && channel_healthy;
         
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -643,6 +773,16 @@ PowerStatus FCCHardwareInstance::checkPowerSupply() {
 }
 
 bool FCCHardwareInstance::checkProcessor() {
+    if (require_physical_hardware_) {
+        if (!config_.control_processor) {
+            return false;
+        }
+        const double utilization =
+            config_.control_processor->getUtilizationPercent();
+        return config_.control_processor->isHealthy() &&
+               std::isfinite(utilization) && utilization >= 0.0 &&
+               utilization <= 70.0;
+    }
     if (!fcc_) {
         return false;
     }
@@ -652,8 +792,13 @@ bool FCCHardwareInstance::checkProcessor() {
 }
 
 bool FCCHardwareInstance::checkIOInterfaces() {
-    if (!fcc_ || !control_channel_ ||
-        control_channel_->getStatus() == ChannelStatus::FAILED) {
+    if (!fcc_ ||
+        (!require_physical_hardware_ &&
+         (!control_channel_ ||
+          control_channel_->getStatus() == ChannelStatus::FAILED)) ||
+        (require_physical_hardware_ &&
+         (!config_.control_processor ||
+          !config_.control_processor->isHealthy()))) {
         return false;
     }
 
@@ -764,8 +909,11 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     std::set<std::string> location_ids;
     std::set<std::string> network_ids;
     std::set<std::string> io_ids;
+    std::set<std::string> sensor_source_ids;
     std::set<uint32_t> runtime_processor_ids;
     std::set<std::string> runtime_board_serials;
+    std::set<std::string> execution_processor_ids;
+    std::set<const FCCControlProcessorHandle*> execution_processor_handles;
     std::set<const ControlSurfaceActuatorManager*> actuator_manager_ids;
     std::vector<std::vector<ActuatorHardwareIdentity>> actuator_identities_by_fcc;
     const bool require_physical_hardware =
@@ -775,15 +923,21 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     for (const auto& config : configs) {
         if (config.instance_id < 0 || config.instance_id >= num_instances_ ||
             !instance_ids.insert(config.instance_id).second ||
+            !std::isfinite(config.update_rate_hz) ||
+            config.update_rate_hz < 50.0 || config.update_rate_hz > 1000.0 ||
             config.processor_type.empty() || config.power_supply_id.empty() ||
             config.physical_location.empty() || config.network_interface_id.empty() ||
-            config.io_board_id.empty() || config.max_power_watts <= 0.0 ||
+            config.io_board_id.empty() || config.sensor_source_id.empty() ||
+            config.max_power_watts <= 0.0 ||
             config.operating_temperature_c <= 25.0 ||
             !config.independent_power_supply || !config.independent_cooling) {
             return StatusCode::ERROR_INVALID_PARAMETER;
         }
 
         if (!network_ids.insert(config.network_interface_id).second) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+        if (!sensor_source_ids.insert(config.sensor_source_id).second) {
             return StatusCode::ERROR_INVALID_PARAMETER;
         }
 
@@ -796,8 +950,17 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
                 physical_config.io_board.board_id != config.io_board_id ||
                 config.expected_processor_device_id == 0 ||
                 config.expected_board_serial_number.empty() ||
+                !config.externally_scheduled_control ||
                 !config.board_support_package || !config.platform_hal ||
                 !config.actuator_manager ||
+                !config.control_processor ||
+                !config.control_processor->isPhysicalProcessor() ||
+                config.control_processor->getProcessorIdentity() !=
+                    physical_config.processor.processor_id ||
+                !execution_processor_handles.insert(
+                    config.control_processor.get()).second ||
+                !execution_processor_ids.insert(
+                    config.control_processor->getProcessorIdentity()).second ||
                 !actuator_manager_ids.insert(config.actuator_manager.get()).second ||
                 config.platform_hal->get_platform() ==
                     autopilot::hal::HardwarePlatform::SIMULATION ||
@@ -821,7 +984,7 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
         }
 
         auto instance = std::make_shared<FCCHardwareInstance>(
-            config, 50.0, require_physical_hardware);
+            config, config.update_rate_hz, require_physical_hardware);
         
         StatusCode status = instance->initialize();
         if (status != StatusCode::SUCCESS) {
@@ -889,6 +1052,11 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
         fcc_instances_.push_back(instance);
     }
     
+    std::sort(fcc_instances_.begin(), fcc_instances_.end(),
+              [](const auto& first, const auto& second) {
+                  return first->getInstanceId() < second->getInstanceId();
+              });
+
     // Validate hardware diversity
     if (require_physical_hardware && !validateHardwareDiversity()) {
         return StatusCode::ERROR_INVALID_PARAMETER;
@@ -957,19 +1125,135 @@ StatusCode MultiFCCHardwareArchitecture::stopAll() {
 
 ControlCommands MultiFCCHardwareArchitecture::process(
     const SensorData& sensor_data, AutopilotMode mode) {
-    
+
+    if (execution_mode_ == FCCHardwareExecutionMode::PHYSICAL) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        system_healthy_ = false;
+        healthy_instance_count_ = 0;
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Physical FCC channels reject a shared sensor sample");
+        return ControlCommands{};
+    }
+
+    std::vector<SensorData> channel_sensor_data(
+        static_cast<size_t>(num_instances_), sensor_data);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (fcc_instances_.size() != channel_sensor_data.size()) {
+            system_healthy_ = false;
+            healthy_instance_count_ = 0;
+            return ControlCommands{};
+        }
+        for (const auto& instance : fcc_instances_) {
+            const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
+            channel_sensor_data[channel_id].origin =
+                SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+            channel_sensor_data[channel_id].state.origin =
+                SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+            channel_sensor_data[channel_id].fusion_metadata.origin =
+                SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+            channel_sensor_data[channel_id].fusion_metadata.source_id =
+                instance->getConfig().sensor_source_id;
+            channel_sensor_data[channel_id].fusion_metadata.valid = true;
+        }
+    }
+    return process(channel_sensor_data, mode);
+}
+
+ControlCommands MultiFCCHardwareArchitecture::process(
+    const std::vector<SensorData>& channel_sensor_data,
+    AutopilotMode mode) {
+    return process(channel_sensor_data, mode, FMSGuidanceTargets{});
+}
+
+ControlCommands MultiFCCHardwareArchitecture::process(
+    const std::vector<SensorData>& channel_sensor_data,
+    AutopilotMode mode,
+    const FMSGuidanceTargets& guidance) {
+
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (channel_sensor_data.size() != static_cast<size_t>(num_instances_) ||
+        fcc_instances_.size() != static_cast<size_t>(num_instances_)) {
+        system_healthy_ = false;
+        healthy_instance_count_ = 0;
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC channel input count does not match configured hardware count");
+        return ControlCommands{};
+    }
+
+    std::set<std::string> source_ids;
+    for (size_t index = 0; index < channel_sensor_data.size(); ++index) {
+        const SensorData& input = channel_sensor_data[index];
+        const std::string& source_id = input.fusion_metadata.source_id;
+        if (source_id.empty() || !source_ids.insert(source_id).second) {
+            system_healthy_ = false;
+            healthy_instance_count_ = 0;
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC channel inputs do not come from independent sensor sources");
+            return ControlCommands{};
+        }
+    }
     
     // Collect commands from all healthy instances
     std::vector<ControlCommands> commands;
     std::vector<int> healthy_ids;
     std::vector<std::shared_ptr<FCCHardwareInstance>> healthy_instances;
     const uint64_t input_sequence = ++input_sequence_;
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto maximum_input_age = std::chrono::milliseconds(100);
     
-    for (auto& instance : fcc_instances_) {
+    for (const auto& instance : fcc_instances_) {
+        const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
         if (instance->isHardwareHealthy()) {
-            commands.push_back(instance->processSensorData(
-                sensor_data, mode, input_sequence));
+            const SensorData& channel_input = channel_sensor_data[channel_id];
+            const std::string& expected_source_id =
+                instance->getConfig().sensor_source_id;
+            const bool timestamp_valid =
+                channel_input.timestamp != TimePoint{} &&
+                now >= channel_input.timestamp &&
+                now - channel_input.timestamp <= maximum_input_age;
+            const AircraftState& state = channel_input.state;
+            const bool state_valid =
+                std::isfinite(state.airspeed) && state.airspeed >= 20.0 &&
+                state.airspeed <= 600.0 &&
+                std::isfinite(state.altitude) && state.altitude >= -1000.0 &&
+                state.altitude <= 50000.0 &&
+                std::isfinite(state.angle_of_attack) &&
+                std::isfinite(state.attitude.pitch) &&
+                std::abs(state.attitude.pitch) <= 90.0 &&
+                std::isfinite(state.attitude.roll) &&
+                std::abs(state.attitude.roll) <= 180.0 &&
+                std::isfinite(state.attitude.yaw) &&
+                std::abs(state.attitude.yaw) <= 360.0 &&
+                std::isfinite(state.pitch_rate) &&
+                std::abs(state.pitch_rate) <= 100.0 &&
+                std::isfinite(state.roll_rate) &&
+                std::abs(state.roll_rate) <= 100.0 &&
+                std::isfinite(state.yaw_rate) &&
+                std::abs(state.yaw_rate) <= 100.0;
+            const bool channel_input_valid =
+                channel_input.fusion_metadata.source_id == expected_source_id &&
+                channel_input.fusion_metadata.valid &&
+                channel_input.fusion_metadata.origin ==
+                    SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
+                channel_input.origin ==
+                    SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
+                timestamp_valid &&
+                state_valid &&
+                channel_input.airspeed_valid && channel_input.altitude_valid &&
+                channel_input.attitude_valid && channel_input.aoa_valid &&
+                channel_input.rates_valid;
+            if (!channel_input_valid) {
+                continue;
+            }
+
+            ControlCommands channel_commands = instance->processSensorData(
+                channel_input, mode, guidance, input_sequence);
+            if (!channel_commands.valid) {
+                continue;
+            }
+            commands.push_back(channel_commands);
             healthy_ids.push_back(instance->getInstanceId());
             healthy_instances.push_back(instance);
         }
@@ -990,6 +1274,7 @@ ControlCommands MultiFCCHardwareArchitecture::process(
     // Perform voting
     if (commands.empty()) {
         system_healthy_ = false;
+        healthy_instance_count_ = 0;
         return ControlCommands(); // Return safe defaults
     }
 
@@ -997,6 +1282,14 @@ ControlCommands MultiFCCHardwareArchitecture::process(
                       exchange_status == StatusCode::SUCCESS &&
                       synchronization_status == StatusCode::SUCCESS;
     return performVoting(commands, healthy_ids);
+}
+
+void MultiFCCHardwareArchitecture::setTargets(
+    Feet altitude, Degrees heading, double vertical_speed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& instance : fcc_instances_) {
+        instance->setTargets(altitude, heading, vertical_speed);
+    }
 }
 
 std::shared_ptr<FCCHardwareInstance> MultiFCCHardwareArchitecture::getInstance(
@@ -1218,8 +1511,12 @@ ControlCommands MultiFCCHardwareArchitecture::performVoting(
     
     const VotingAlgorithm algorithm = commands.size() >= 3
         ? VotingAlgorithm::MEDIAN_SELECT
-        : VotingAlgorithm::WEIGHTED_AVERAGE;
+        : VotingAlgorithm::MAJORITY_VOTE;
     auto result = voter_->vote(voting_data, algorithm);
+    if (!result.consensus_reached) {
+        system_healthy_ = false;
+        return ControlCommands{};
+    }
     return result.voted_commands;
 }
 

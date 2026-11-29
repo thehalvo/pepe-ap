@@ -289,6 +289,69 @@ ARINC429SensorInputAdapter::getCurrentSensorData() const {
     return fuseSensorMappingsLocked();
 }
 
+std::optional<ap::SensorData>
+ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
+    const std::string& interface_name) const {
+    if (interface_name.empty()) {
+        return std::nullopt;
+    }
+
+    std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+    const auto source = source_sensor_data_.find(interface_name);
+    if (source == source_sensor_data_.end()) {
+        return std::nullopt;
+    }
+
+    const SensorDataMapping& mapping = source->second;
+    const auto now = std::chrono::steady_clock::now();
+    const auto is_fresh = [now, this](std::chrono::steady_clock::time_point timestamp) {
+        return timestamp != std::chrono::steady_clock::time_point{} &&
+               now >= timestamp && now - timestamp <= config_.stale_data_timeout;
+    };
+    const bool required_fields_valid =
+        mapping.airspeed_from_arinc && mapping.sensor_data.airspeed_valid &&
+        is_fresh(mapping.airspeed_timestamp) &&
+        mapping.altitude_from_arinc && mapping.sensor_data.altitude_valid &&
+        is_fresh(mapping.altitude_timestamp) &&
+        mapping.attitude_from_arinc && mapping.sensor_data.attitude_valid &&
+        mapping.pitch_from_arinc && is_fresh(mapping.pitch_timestamp) &&
+        mapping.roll_from_arinc && is_fresh(mapping.roll_timestamp) &&
+        mapping.heading_from_arinc && is_fresh(mapping.heading_timestamp) &&
+        mapping.aoa_from_arinc && mapping.sensor_data.aoa_valid &&
+        is_fresh(mapping.aoa_timestamp) &&
+        mapping.rates_from_arinc && mapping.sensor_data.rates_valid &&
+        mapping.pitch_rate_from_arinc && is_fresh(mapping.pitch_rate_timestamp) &&
+        mapping.roll_rate_from_arinc && is_fresh(mapping.roll_rate_timestamp) &&
+        mapping.yaw_rate_from_arinc && is_fresh(mapping.yaw_rate_timestamp);
+    if (!required_fields_valid) {
+        return std::nullopt;
+    }
+
+    ap::SensorData sensor_data = mapping.sensor_data;
+    sensor_data.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    sensor_data.state.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    sensor_data.fusion_metadata.origin =
+        ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    sensor_data.fusion_metadata.source_id = interface_name;
+    sensor_data.fusion_metadata.contributing_sources = {interface_name};
+    sensor_data.fusion_metadata.valid = true;
+    sensor_data.fusion_metadata.quality_factor =
+        ap::clampSensorQuality(sensor_data.signalQuality);
+    sensor_data.fusion_metadata.confidence =
+        sensor_data.fusion_metadata.quality_factor;
+    sensor_data.timestamp = std::min({
+        mapping.airspeed_timestamp,
+        mapping.altitude_timestamp,
+        mapping.pitch_timestamp,
+        mapping.roll_timestamp,
+        mapping.heading_timestamp,
+        mapping.aoa_timestamp,
+        mapping.pitch_rate_timestamp,
+        mapping.roll_rate_timestamp,
+        mapping.yaw_rate_timestamp});
+    return sensor_data;
+}
+
 ARINC429SensorInputAdapter::ComplianceStatus
 ARINC429SensorInputAdapter::getComplianceStatus() const {
     ComplianceStatus status;
@@ -2069,9 +2132,28 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     }
 
     SensorDataMapping fused_mapping;
-    SensorDataMapping authoritative_mapping;
     std::vector<ap::SensorInterface::RedundantSourceSample> source_samples;
     std::vector<std::string> expected_fep_source_names;
+    const auto sort_source_names = [this](std::vector<std::string>& names) {
+        const auto priority = [this](const std::string& source_name) {
+            const auto found = std::find(
+                config_.authoritative_source_priority.begin(),
+                config_.authoritative_source_priority.end(), source_name);
+            return found == config_.authoritative_source_priority.end()
+                ? config_.authoritative_source_priority.size()
+                : static_cast<size_t>(std::distance(
+                      config_.authoritative_source_priority.begin(), found));
+        };
+        std::stable_sort(names.begin(), names.end(),
+                         [&priority](const std::string& first,
+                                     const std::string& second) {
+            const size_t first_priority = priority(first);
+            const size_t second_priority = priority(second);
+            return first_priority == second_priority
+                ? first < second
+                : first_priority < second_priority;
+        });
+    };
     if (sensor_interface) {
         for (const auto& registration :
              sensor_interface->getRegisteredSensorSources()) {
@@ -2086,8 +2168,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
                 expected_fep_source_names.push_back(registration.interface_name);
             }
         }
-        std::sort(expected_fep_source_names.begin(),
-                  expected_fep_source_names.end());
+        sort_source_names(expected_fep_source_names);
     }
 
     std::vector<ap::AircraftState> fep_channel_states;
@@ -2095,8 +2176,6 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
         fused_mapping = fuseSensorMappingsLocked();
-        authoritative_mapping = selectAuthoritativeSensorMappingLocked(
-            fused_mapping.sensor_data.fusion_metadata.rejected_sources);
         source_samples.reserve(source_sensor_data_.size());
         for (const auto& entry : source_sensor_data_) {
             ap::SensorInterface::RedundantSourceSample sample;
@@ -2110,8 +2189,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
             for (const auto& entry : source_sensor_data_) {
                 expected_fep_source_names.push_back(entry.first);
             }
-            std::sort(expected_fep_source_names.begin(),
-                      expected_fep_source_names.end());
+            sort_source_names(expected_fep_source_names);
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -2168,7 +2246,6 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         }
     }
     ap::SensorData sensor_data = fused_mapping.sensor_data;
-    ap::SensorData authoritative_sensor_data = authoritative_mapping.sensor_data;
 
     if (sensor_interface) {
         const ap::StatusCode sensor_status =
@@ -2216,15 +2293,50 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     record_sensor_timing("INERTIAL_SECONDARY");
 
     if (fcc) {
-        if (!authoritative_sensor_data.airspeed_valid ||
-            !authoritative_sensor_data.altitude_valid ||
-            !authoritative_sensor_data.attitude_valid ||
-            !authoritative_mapping.heading_from_arinc ||
-            !authoritative_sensor_data.aoa_valid ||
-            !authoritative_sensor_data.rates_valid) {
+        if (expected_fep_source_names.empty() ||
+            (config_.require_redundant_sources &&
+             expected_fep_source_names.size() < 2)) {
             return;
         }
-        ap::StatusCode result = fcc->updateSensorData(authoritative_sensor_data);
+
+        if (expected_fep_source_names.size() < 2) {
+            auto validated_sample = getValidatedSensorDataForSource(
+                expected_fep_source_names.front());
+            if (!validated_sample) {
+                return;
+            }
+
+            const ap::StatusCode result = fcc->updateSensorData(*validated_sample);
+            if (result == ap::StatusCode::OK) {
+                total_fcc_updates_.fetch_add(1);
+                last_fcc_update_ = std::chrono::steady_clock::now();
+            } else {
+                missed_updates_.fetch_add(1);
+            }
+            return;
+        }
+
+        std::vector<ap::SensorData> channel_sensor_data;
+        channel_sensor_data.reserve(2);
+        for (size_t channel = 0; channel < 2; ++channel) {
+            const std::string& source_id = expected_fep_source_names[channel];
+            auto validated_sample = getValidatedSensorDataForSource(source_id);
+            if (validated_sample) {
+                channel_sensor_data.push_back(std::move(*validated_sample));
+                continue;
+            }
+
+            ap::SensorData invalid_sample;
+            invalid_sample.origin =
+                ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+            invalid_sample.fusion_metadata.origin =
+                ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+            invalid_sample.fusion_metadata.source_id = source_id;
+            channel_sensor_data.push_back(std::move(invalid_sample));
+        }
+
+        ap::StatusCode result =
+            fcc->updateRedundantSensorData(channel_sensor_data);
         if (result == ap::StatusCode::OK) {
             total_fcc_updates_.fetch_add(1);
             last_fcc_update_ = std::chrono::steady_clock::now();
@@ -2338,6 +2450,12 @@ ARINC429SensorInputAdapterFactory::createSingleChannel() {
 
 std::unique_ptr<ARINC429SensorInputAdapter>
 ARINC429SensorInputAdapterFactory::createDualRedundant() {
+    return createDualRedundant({});
+}
+
+std::unique_ptr<ARINC429SensorInputAdapter>
+ARINC429SensorInputAdapterFactory::createDualRedundant(
+    const std::vector<std::string>& source_priority) {
     ARINC429SensorInputAdapter::Config config;
     config.minimum_update_rate_hz = 50.0;
     config.enable_rate_monitoring = true;
@@ -2345,6 +2463,7 @@ ARINC429SensorInputAdapterFactory::createDualRedundant() {
     config.enable_redundancy_voting = true;
     config.require_redundant_sources = true;
     config.stale_data_timeout = std::chrono::milliseconds{50};
+    config.authoritative_source_priority = source_priority;
     return std::make_unique<ARINC429SensorInputAdapter>(config);
 }
 

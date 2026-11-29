@@ -18,6 +18,7 @@ add_library(fcc STATIC
     fcc_control_law_bit.cpp
     actuator_deep_bit.cpp
     multi_fcc_hardware_architecture.cpp
+    fcc_hardware_configuration_provider.cpp
     cross_channel_data_link.cpp
     physical_channel_separation.cpp
     fcc_fms_navigation_interface.cpp

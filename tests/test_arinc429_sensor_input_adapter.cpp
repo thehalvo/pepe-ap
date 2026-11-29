@@ -342,6 +342,10 @@ TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
 
     const auto latest_mapping = priority_adapter.getCurrentSensorData();
     const auto compliance = priority_adapter.getComplianceStatus();
+    const auto primary_input =
+        priority_adapter.getValidatedSensorDataForSource("fcc_primary");
+    const auto secondary_input =
+        priority_adapter.getValidatedSensorDataForSource("fcc_secondary");
     EXPECT_TRUE(fcc_received_source_data)
         << "FCC did not accept the validated source selection; words="
         << compliance.total_words_received
@@ -350,6 +354,12 @@ TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
         << " attitude=" << latest_mapping.attitude_from_arinc
         << " aoa=" << latest_mapping.aoa_from_arinc
         << " rates=" << latest_mapping.rates_from_arinc;
+    ASSERT_TRUE(primary_input.has_value());
+    ASSERT_TRUE(secondary_input.has_value());
+    EXPECT_EQ(primary_input->fusion_metadata.source_id, "fcc_primary");
+    EXPECT_EQ(secondary_input->fusion_metadata.source_id, "fcc_secondary");
+    EXPECT_NEAR(primary_input->state.airspeed, 215.0, 0.5);
+    EXPECT_NEAR(secondary_input->state.airspeed, 217.0, 0.5);
     EXPECT_EQ(fcc_->getSensorReasonablenessStatistics()["rejected_sensor_samples"], 0.0);
     const auto reasonableness_results = fcc_->getLastReasonablenessResults();
     const auto selected_airspeed = reasonableness_results.find("airspeed");
