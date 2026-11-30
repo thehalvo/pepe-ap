@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-09-28T14:53:03.051569+00:00",
+  "generated_at": "2026-11-29T21:23:15.709249+00:00",
   "backend": "llvm",
   "tool": "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/llvm-cov",
   "measured": true,

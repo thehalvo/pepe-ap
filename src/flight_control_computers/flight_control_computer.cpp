@@ -1877,11 +1877,11 @@ void FlightControlComputer::controlLoop() {
                 }
 
                 ControlCommands autopilot_cmds;
-                if (multi_fcc_architecture) {
+                if (afdm_command_available) {
+                    autopilot_cmds = afdm_autopilot_commands;
+                } else if (multi_fcc_architecture) {
                     autopilot_cmds = multi_fcc_architecture->process(
                         channel_sensor_data, mode, fms_guidance);
-                } else if (afdm_command_available) {
-                    autopilot_cmds = afdm_autopilot_commands;
                 } else {
                     autopilot_cmds = redundancy_manager_->process(
                         sensor_data,
@@ -4363,8 +4363,16 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     const StatusCode receive_status = command_interface->receiveLatestForFCC(
         message, std::chrono::milliseconds(0));
     if (receive_status != StatusCode::OK) {
-        if (receive_status != StatusCode::ERROR_TIMEOUT &&
-            receive_status != StatusCode::ERROR_NOT_INITIALIZED) {
+        if (receive_status == StatusCode::ERROR_TIMEOUT) {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            if (afdm_command_interface_ == command_interface) {
+                // An empty queue means there is no new mode update. Keep the last
+                // accepted mode and targets so the control loop can keep computing.
+                pilot_input_metrics_["afdm_command_interface_queue_timeouts"] += 1.0;
+            }
+            return receive_status;
+        }
+        if (receive_status != StatusCode::ERROR_NOT_INITIALIZED) {
             std::lock_guard<std::mutex> lock(data_mutex_);
             pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
             pilot_input_metrics_["last_afdm_command_interface_status"] =
