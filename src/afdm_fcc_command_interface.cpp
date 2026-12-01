@@ -1,5 +1,6 @@
 #include "afdm_fcc_command_interface.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -116,7 +117,9 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (config_.queue_capacity == 0U || config_.queue_capacity > 64U ||
-        config_.max_command_age.count() <= 0 || config_.max_future_skew.count() < 0) {
+        config_.max_command_age.count() <= 0 ||
+        config_.max_receive_silence.count() <= 0 ||
+        config_.max_future_skew.count() < 0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -129,6 +132,7 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     next_sequence_number_ = 1U;
     last_published_sequence_ = 0U;
     last_received_sequence_ = 0U;
+    last_received_at_ = TimePoint{};
     statistics_ = Statistics{};
     initialized_ = true;
     statistics_.active = true;
@@ -145,6 +149,7 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
         initialized_ = false;
         queue_head_ = 0U;
         queue_size_ = 0U;
+        last_received_at_ = TimePoint{};
         statistics_.active = false;
         statistics_.queue_depth = 0U;
     }
@@ -362,6 +367,19 @@ AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::getStatistics() con
     result.queue_depth = queue_size_;
     result.last_published_sequence = last_published_sequence_;
     result.last_received_sequence = last_received_sequence_;
+    result.has_received_message = statistics_.received_messages != 0U;
+    result.max_receive_silence_ms = static_cast<uint64_t>(
+        config_.max_receive_silence.count());
+    if (initialized_ && result.has_received_message &&
+        last_received_at_ != TimePoint{}) {
+        const auto silence_duration = std::chrono::duration_cast<
+            std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - last_received_at_);
+        result.receive_silence_duration_ms = static_cast<uint64_t>(
+            std::max<int64_t>(0, silence_duration.count()));
+        result.receive_stream_silent = silence_duration >=
+            config_.max_receive_silence;
+    }
     return result;
 }
 
@@ -620,6 +638,7 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
     message = candidate;
     ++statistics_.received_messages;
     statistics_.last_received_sequence = last_received_sequence_;
+    last_received_at_ = std::chrono::steady_clock::now();
     return StatusCode::OK;
 }
 

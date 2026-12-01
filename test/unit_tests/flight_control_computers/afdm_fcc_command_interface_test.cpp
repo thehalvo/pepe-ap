@@ -169,6 +169,42 @@ TEST_F(AFDMFCCCommandInterfaceTest, RejectsStaleCommand) {
     EXPECT_EQ(stale_interface.shutdown(), StatusCode::OK);
 }
 
+TEST_F(AFDMFCCCommandInterfaceTest, DetectsStoppedReceiveStreamIndependentlyOfMessageAge) {
+    AFDMFCCCommandInterface::Config config;
+    config.max_command_age = std::chrono::milliseconds(1000);
+    config.max_receive_silence = std::chrono::milliseconds(20);
+    AFDMFCCCommandInterface monitored_interface(config);
+    ASSERT_EQ(monitored_interface.initialize(), StatusCode::OK);
+
+    auto statistics = monitored_interface.getStatistics();
+    EXPECT_FALSE(statistics.has_received_message);
+    EXPECT_FALSE(statistics.receive_stream_silent);
+    EXPECT_EQ(statistics.receive_silence_duration_ms, 0U);
+    EXPECT_EQ(statistics.max_receive_silence_ms, 20U);
+
+    ASSERT_EQ(monitored_interface.publish(
+                  createCommands(), AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    AFDMFCCCommandMessage message;
+    ASSERT_EQ(monitored_interface.receive(message), StatusCode::OK);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    statistics = monitored_interface.getStatistics();
+    EXPECT_TRUE(statistics.has_received_message);
+    EXPECT_TRUE(statistics.receive_stream_silent);
+    EXPECT_GE(statistics.receive_silence_duration_ms, 20U);
+
+    ASSERT_EQ(monitored_interface.publish(
+                  createCommands(), AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    ASSERT_EQ(monitored_interface.receive(message), StatusCode::OK);
+    statistics = monitored_interface.getStatistics();
+    EXPECT_FALSE(statistics.receive_stream_silent);
+    EXPECT_LT(statistics.receive_silence_duration_ms, 20U);
+
+    EXPECT_EQ(monitored_interface.shutdown(), StatusCode::OK);
+}
+
 TEST_F(AFDMFCCCommandInterfaceTest, RejectsChecksumAndSequenceErrors) {
     const AFDMFCCCommandContext context;
     AFDMFCCCommandMessage invalid_checksum =
@@ -312,6 +348,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDurin
 
     AFDMFCCCommandInterface::Config interface_config;
     interface_config.max_command_age = std::chrono::milliseconds(150);
+    interface_config.max_receive_silence = std::chrono::milliseconds(100);
     auto interface = std::make_shared<AFDMFCCCommandInterface>(interface_config);
     ASSERT_EQ(interface->initialize(), StatusCode::OK);
     AutopilotFlightDirector afd(AircraftConfiguration{});
@@ -410,6 +447,14 @@ TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDurin
     EXPECT_NEAR(fcc.getAltitudeTrackingError(), 5.0, 1.0);
     EXPECT_GT(fcc.getPilotInputIntegrationMetrics()
                   ["afdm_command_interface_queue_timeouts"], 0.0);
+    const auto afdm_metrics = fcc.getPilotInputIntegrationMetrics();
+    EXPECT_DOUBLE_EQ(
+        afdm_metrics.at("afdm_command_interface_stream_silent"), 1.0);
+    EXPECT_GE(
+        afdm_metrics.at("afdm_command_interface_stream_silence_duration_ms"),
+        100.0);
+    EXPECT_DOUBLE_EQ(
+        afdm_metrics.at("afdm_command_interface_stream_silence_events"), 1.0);
 
     const DisplayStatusData display_status = fcc.getCurrentDisplayStatus();
     EXPECT_DOUBLE_EQ(display_status.target_altitude, state.target_altitude);

@@ -4335,6 +4335,8 @@ void FlightControlComputer::setAFDMCommandInterface(
     active_vertical_mode_ = AutopilotMode::NONE;
     armed_lateral_mode_ = AutopilotMode::NONE;
     armed_vertical_mode_ = AutopilotMode::NONE;
+    pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
+    pilot_input_metrics_["afdm_command_interface_stream_silence_duration_ms"] = 0.0;
 }
 
 std::shared_ptr<AFDMFCCCommandInterface>
@@ -4364,11 +4366,27 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         message, std::chrono::milliseconds(0));
     if (receive_status != StatusCode::OK) {
         if (receive_status == StatusCode::ERROR_TIMEOUT) {
+            const AFDMFCCCommandInterface::Statistics interface_statistics =
+                command_interface->getStatistics();
             std::lock_guard<std::mutex> lock(data_mutex_);
             if (afdm_command_interface_ == command_interface) {
                 // An empty queue means there is no new mode update. Keep the last
                 // accepted mode and targets so the control loop can keep computing.
                 pilot_input_metrics_["afdm_command_interface_queue_timeouts"] += 1.0;
+                const bool was_silent = pilot_input_metrics_[
+                    "afdm_command_interface_stream_silent"] != 0.0;
+                const bool stream_silent =
+                    interface_statistics.receive_stream_silent;
+                pilot_input_metrics_["afdm_command_interface_stream_silent"] =
+                    stream_silent ? 1.0 : 0.0;
+                pilot_input_metrics_[
+                    "afdm_command_interface_stream_silence_duration_ms"] =
+                    static_cast<double>(
+                        interface_statistics.receive_silence_duration_ms);
+                if (stream_silent && !was_silent) {
+                    pilot_input_metrics_[
+                        "afdm_command_interface_stream_silence_events"] += 1.0;
+                }
             }
             return receive_status;
         }
@@ -4393,6 +4411,9 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         autopilot_commands_ = message.control_commands;
         current_mode_ = active_mode;
         control_commands_ = message.control_commands;
+        pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
+        pilot_input_metrics_[
+            "afdm_command_interface_stream_silence_duration_ms"] = 0.0;
         const bool mode_status_valid =
             (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
         afdm_mode_status_valid_ = mode_status_valid;

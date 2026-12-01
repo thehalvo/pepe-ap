@@ -77,6 +77,7 @@ public:
         std::size_t queue_capacity = 8U;
         std::chrono::milliseconds max_command_age{1000};
         std::chrono::milliseconds max_future_skew{50};
+        std::chrono::milliseconds max_receive_silence{500};
     };
 
     struct Statistics {
@@ -94,6 +95,10 @@ public:
         uint64_t invalid_messages = 0U;
         uint64_t last_published_sequence = 0U;
         uint64_t last_received_sequence = 0U;
+        bool has_received_message = false;
+        bool receive_stream_silent = false;
+        uint64_t receive_silence_duration_ms = 0U;
+        uint64_t max_receive_silence_ms = 0U;
     };
 
     AFDMFCCCommandInterface();
@@ -182,6 +187,7 @@ private:
     uint64_t next_sequence_number_ = 1U;
     uint64_t last_published_sequence_ = 0U;
     uint64_t last_received_sequence_ = 0U;
+    TimePoint last_received_at_{};
     const AutopilotFlightDirector* mode_authority_owner_ = nullptr;
     Statistics statistics_;
 };
