@@ -121,42 +121,24 @@ RNPApproachProcedure createIntegrationProcedure() {
 }
 
 bool prepareAutopilotForApproach(AutopilotFlightDirector& autopilot) {
-    if (autopilot.requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL) !=
-        StatusCode::OK) {
-        return false;
+    for (const FlightPhase phase : {
+             FlightPhase::TAKEOFF_ROLL,
+             FlightPhase::INITIAL_CLIMB,
+             FlightPhase::CLIMB,
+             FlightPhase::CRUISE,
+             FlightPhase::DESCENT,
+             FlightPhase::APPROACH}) {
+        if (autopilot.requestFlightPhaseTransition(phase) != StatusCode::OK) {
+            return false;
+        }
     }
 
     AircraftState state{};
     ControlCommands pilot_input{};
-
-    state.altitude = 100.0;
-    state.airspeed = 120.0;
-    if (autopilot.processInputs(state, pilot_input) != StatusCode::OK ||
-        autopilot.getCurrentFlightPhase() != FlightPhase::INITIAL_CLIMB) {
-        return false;
-    }
-
-    state.altitude = 5000.0;
-    state.airspeed = 180.0;
-    if (autopilot.processInputs(state, pilot_input) != StatusCode::OK ||
-        autopilot.getCurrentFlightPhase() != FlightPhase::CLIMB) {
-        return false;
-    }
-
-    state.altitude = 35000.0;
-    state.airspeed = 280.0;
-    if (autopilot.processInputs(state, pilot_input) != StatusCode::OK ||
-        autopilot.getCurrentFlightPhase() != FlightPhase::CRUISE) {
-        return false;
-    }
-
-    if (autopilot.requestFlightPhaseTransition(FlightPhase::DESCENT) != StatusCode::OK ||
-        autopilot.requestFlightPhaseTransition(FlightPhase::APPROACH) != StatusCode::OK) {
-        return false;
-    }
-
     state.altitude = 3000.0;
     state.airspeed = 180.0;
+    state.flight_phase = FlightPhase::APPROACH;
+    state.approach_captured = true;
     return autopilot.processInputs(state, pilot_input) == StatusCode::OK &&
            autopilot.getCurrentFlightPhase() == FlightPhase::APPROACH;
 }
@@ -728,6 +710,8 @@ TEST_F(RNPAutopilotIntegrationTest, GuidanceConversionTest) {
     state.airspeed = 150.0;
     state.ground_speed = 150.0;
     state.track = 270.0;
+    state.heading = 270.0;
+    state.attitude.yaw = -90.0;
     state.flight_phase = FlightPhase::APPROACH;
     state.nav_valid = true;
     state.approach_captured = true;

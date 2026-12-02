@@ -2111,6 +2111,9 @@ private:
     StatusCode checkModeReversionUnlocked(
         const AircraftState& state,
         const std::map<SystemFailureType, FailureSeverity>& active_failures);
+    StatusCode validateSensorStateUnlocked(const AircraftState& state);
+    bool isCriticalSensorStateValidForModeLogicUnlocked() const;
+    StatusCode processFlightPhaseStateMachineUnlocked(const AircraftState& state);
     std::map<SystemFailureType, FailureSeverity>
     collectAutomaticReversionFailures(const AircraftState& state) const;
     void prepareReversionTarget(AutopilotMode target_mode,
@@ -2438,7 +2441,8 @@ private:
     void unregisterSchedulerTasks();
     bool getSchedulerInputSnapshot(
         AircraftState& state,
-        ControlCommands& pilot_input) const;
+        ControlCommands& pilot_input,
+        bool* sensor_state_validated = nullptr) const;
     void runScheduledModeManager();
     void runScheduledFlightDirector();
     void runScheduledPilotInputProcessing();
@@ -2499,6 +2503,7 @@ private:
     AircraftState scheduler_aircraft_state_{};
     ControlCommands scheduler_pilot_input_{};
     bool scheduler_input_valid_{false};
+    bool scheduler_sensor_state_validated_{false};
     bool scheduler_tasks_registered_{false};
     
     // Mode engagement timing enforcement

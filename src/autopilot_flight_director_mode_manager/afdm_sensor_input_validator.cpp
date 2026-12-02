@@ -287,6 +287,29 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
             "Airspeed inconsistent with altitude per standard atmosphere");
     }
 
+    const bool all_aoa_channels_invalid =
+        !state.sensor_status.aoa_primary_valid &&
+        !state.sensor_status.aoa_secondary_valid &&
+        !state.sensor_status.aoa_tertiary_valid &&
+        !state.sensor_status.aoa_computed_valid;
+    const bool all_airspeed_channels_invalid =
+        !state.sensor_status.airspeed_primary_valid &&
+        !state.sensor_status.airspeed_secondary_valid &&
+        !state.sensor_status.airspeed_standby_valid;
+    const bool critical_sensor_status_invalid =
+        state.sensor_validity_flags == 0U ||
+        state.sensor_status.all_aoa_invalid ||
+        !state.sensor_status.any_aoa_valid ||
+        !state.sensor_status.any_airspeed_valid ||
+        all_aoa_channels_invalid ||
+        all_airspeed_channels_invalid;
+    if (critical_sensor_status_invalid) {
+        result.critical_valid = false;
+        result.failures.push_back(ValidationFailureType::SENSOR_STATUS_INVALID);
+        result.failure_descriptions.push_back(
+            "Critical sensor status indicates unavailable flight data");
+    }
+
     // Attitude vs angular rate consistency
     if (!state_history_.empty() && last_result_.all_valid) {
         result.attitude_rate_consistent = validateAttitudeRateConsistency(
@@ -355,7 +378,8 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
                            result.altitude_validation.valid &&
                            result.attitude_pitch_validation.valid &&
                            result.attitude_roll_validation.valid &&
-                           result.angle_of_attack_validation.valid;
+                           result.angle_of_attack_validation.valid &&
+                           !critical_sensor_status_invalid;
 
     // Calculate overall confidence based on individual parameter confidences
     double total_confidence = 0.0;
@@ -483,7 +507,8 @@ std::string AFDMSensorInputValidator::generateComplianceReport() const {
     report << "  Rate failures: " << statistics_.rate_failures << "\n";
     report << "  Consistency failures: " << statistics_.consistency_failures << "\n";
     report << "  Frozen data: " << statistics_.frozen_failures << "\n";
-    report << "  Physics violations: " << statistics_.physics_failures << "\n\n";
+    report << "  Physics violations: " << statistics_.physics_failures << "\n";
+    report << "  Sensor status failures: " << statistics_.sensor_status_failures << "\n\n";
 
     report << "Timing Metrics:\n";
     report << "  Average validation time: " << statistics_.average_validation_time_ms << " ms\n";
@@ -818,6 +843,9 @@ void AFDMSensorInputValidator::updateStatistics(const ValidationResult& result) 
                 case ValidationFailureType::PHYSICS_VIOLATION:
                     statistics_.physics_failures++;
                     break;
+                case ValidationFailureType::SENSOR_STATUS_INVALID:
+                    statistics_.sensor_status_failures++;
+                    break;
                 default:
                     break;
             }
@@ -861,6 +889,8 @@ std::string AFDMSensorInputValidator::failureTypeToString(ValidationFailureType 
             return "STALE_DATA";
         case ValidationFailureType::PHYSICS_VIOLATION:
             return "PHYSICS_VIOLATION";
+        case ValidationFailureType::SENSOR_STATUS_INVALID:
+            return "SENSOR_STATUS_INVALID";
         default:
             return "UNKNOWN";
     }

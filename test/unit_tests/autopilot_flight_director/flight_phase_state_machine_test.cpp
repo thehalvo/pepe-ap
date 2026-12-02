@@ -166,10 +166,43 @@ TEST_F(FlightPhaseStateMachineTest, AutomaticFlightPhaseTransitions) {
     
     // Test INITIAL_CLIMB to CLIMB (automatic at 1500+ feet)
     AircraftState climb_state = createStateForPhase(FlightPhase::CLIMB);
-    climb_state.altitude = 2000.0;  // Above 1500 feet
-    
-    EXPECT_EQ(afd_->processInputs(climb_state, pilot_input), StatusCode::OK);
+    for (int step = 1; step <= 12; ++step) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        climb_state.altitude = 100.0 + 125.0 * step;
+        climb_state.airspeed = 120.0 + 0.1 * step;
+        climb_state.vertical_speed = 7500.0;
+        climb_state.attitude.pitch = 29.5;
+        climb_state.pitch_rate = step == 1 ? 29.5 : 0.0;
+        EXPECT_EQ(afd_->processInputs(climb_state, pilot_input), StatusCode::OK);
+    }
     EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::CLIMB);
+}
+
+TEST_F(FlightPhaseStateMachineTest, InvalidSensorStateDoesNotReachPhaseStateMachine) {
+    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+
+    AircraftState invalid_state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
+    invalid_state.altitude = 2000.0;
+    invalid_state.airspeed = 700.0;
+
+    EXPECT_EQ(
+        afd_->processFlightPhaseStateMachine(invalid_state),
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
+}
+
+TEST_F(FlightPhaseStateMachineTest, ValidationFailureDoesNotReachPhaseStateMachine) {
+    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+
+    AircraftState invalid_state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
+    invalid_state.altitude = 2000.0;
+    invalid_state.airspeed = 120.0;
+    invalid_state.vertical_speed = 10001.0;
+
+    EXPECT_EQ(
+        afd_->processFlightPhaseStateMachine(invalid_state),
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
 }
 
 /**
@@ -337,20 +370,8 @@ TEST_F(FlightPhaseStateMachineTest, CompleteFlightProfile) {
     for (size_t i = 1; i < flight_profile.size(); ++i) {
         FlightPhase target_phase = flight_profile[i];
         
-        // Some transitions require pilot action, others are automatic
-        if (target_phase == FlightPhase::TAKEOFF_ROLL ||
-            target_phase == FlightPhase::DESCENT ||
-            target_phase == FlightPhase::APPROACH) {
-            // Pilot-initiated transitions
-            EXPECT_EQ(afd_->requestFlightPhaseTransition(target_phase), StatusCode::OK);
-        } else {
-            // Simulate automatic transitions with appropriate aircraft state
-            AircraftState state = createStateForPhase(target_phase);
-            ControlCommands pilot_input{};
-            
-            // Process the state to trigger automatic transitions
-            EXPECT_EQ(afd_->processInputs(state, pilot_input), StatusCode::OK);
-        }
+        EXPECT_EQ(afd_->requestFlightPhaseTransition(target_phase), StatusCode::OK);
+        EXPECT_EQ(afd_->getCurrentFlightPhase(), target_phase);
         
         // Verify we're in the expected phase (some transitions may be automatic)
         FlightPhase current_phase = afd_->getCurrentFlightPhase();

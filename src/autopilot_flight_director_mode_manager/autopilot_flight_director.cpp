@@ -680,6 +680,8 @@ StatusCode AutopilotFlightDirector::initialize() {
     flight_phase_context_authoritative_ = false;
     pilot_override_source_mode_ = AutopilotMode::NONE;
     sensor_validation_failure_logged_ = false;
+    scheduler_input_valid_ = false;
+    scheduler_sensor_state_validated_ = false;
 
     if (use_formal_state_machine_) {
         const StatusCode formal_state_machine_result =
@@ -741,6 +743,7 @@ StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
     scheduler_aircraft_state_ = state;
     scheduler_pilot_input_ = pilot_input;
     scheduler_input_valid_ = true;
+    scheduler_sensor_state_validated_ = false;
     return StatusCode::OK;
 }
 
@@ -878,7 +881,8 @@ void AutopilotFlightDirector::unregisterSchedulerTasks() {
 
 bool AutopilotFlightDirector::getSchedulerInputSnapshot(
     AircraftState& state,
-    ControlCommands& pilot_input) const {
+    ControlCommands& pilot_input,
+    bool* sensor_state_validated) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!scheduler_input_valid_) {
         return false;
@@ -886,6 +890,9 @@ bool AutopilotFlightDirector::getSchedulerInputSnapshot(
 
     state = scheduler_aircraft_state_;
     pilot_input = scheduler_pilot_input_;
+    if (sensor_state_validated != nullptr) {
+        *sensor_state_validated = scheduler_sensor_state_validated_;
+    }
     return true;
 }
 
@@ -902,7 +909,9 @@ void AutopilotFlightDirector::runScheduledModeManager() {
 void AutopilotFlightDirector::runScheduledFlightDirector() {
     AircraftState state;
     ControlCommands pilot_input;
-    if (!getSchedulerInputSnapshot(state, pilot_input) ||
+    bool sensor_state_validated = false;
+    if (!getSchedulerInputSnapshot(state, pilot_input, &sensor_state_validated) ||
+        !sensor_state_validated ||
         !isFCCCommandInterfaceConnected()) {
         return;
     }
@@ -939,14 +948,16 @@ void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
 void AutopilotFlightDirector::runScheduledModeTransition() {
     AircraftState state;
     ControlCommands pilot_input;
-    if (!getSchedulerInputSnapshot(state, pilot_input)) {
+    bool sensor_state_validated = false;
+    if (!getSchedulerInputSnapshot(state, pilot_input, &sensor_state_validated) ||
+        !sensor_state_validated) {
         return;
     }
 
     StatusCode result;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        result = processFlightPhaseStateMachine(state);
+        result = processFlightPhaseStateMachineUnlocked(state);
     }
 
     if (result != StatusCode::OK) {
@@ -980,7 +991,6 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         const bool had_sensor_state = flight_phase_state_received_;
 
     // Record processing start time for pilot override detection
-    auto processing_start_time = std::chrono::steady_clock::now();
     timingValidator.recordPhase("input_processing_start");
 
     // =========================================================================
@@ -989,60 +999,59 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // inputs before using them for mode logic and flight director guidance.
     // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
     // =========================================================================
-    if (sensor_input_validator_) {
-        auto validation_start = std::chrono::steady_clock::now();
-
-        // Validate the AircraftState from sensor fusion subsystem
-        last_sensor_validation_ = sensor_input_validator_->validateAircraftState(state);
-
-        auto validation_time = std::chrono::steady_clock::now() - validation_start;
-        double validationTimeMs = std::chrono::duration<double, std::milli>(validation_time).count();
-        timingValidator.recordMetric("sensor_validation_time_ms", validationTimeMs);
-
-        // Check timing compliance per SR-FCC-03 (100ms detection requirement)
-        if (!last_sensor_validation_.timing_compliant) {
-            AP_LOG_WARNING(
-                Subsystem::AUTOPILOT_DIRECTOR,
-                "Sensor validation timing violation while mode processing continues. " +
-                    std::to_string(validationTimeMs) +
-                    " ms exceeds the validation time limit");
-        }
-
-        // Handle validation failures per SR-FCC-04
-        if (!last_sensor_validation_.all_valid) {
-            logSensorValidationFailure(last_sensor_validation_, active_mode_);
-
-            if (active_mode_ != AutopilotMode::NONE) {
-                timing_metrics_["sensor_validation_failures"] += 1.0;
-            }
-        } else {
-            sensor_validation_failure_logged_ = false;
-        }
-
-        // Update timing metrics for certification evidence
-        timing_metrics_["sensor_validation_time_ms"] = validationTimeMs;
-        timing_metrics_["sensor_data_confidence"] = last_sensor_validation_.overall_confidence;
+    const auto validation_start = std::chrono::steady_clock::now();
+    const StatusCode sensor_validation_result = validateSensorStateUnlocked(state);
+    const auto validation_time = std::chrono::steady_clock::now() - validation_start;
+    const double validationTimeMs =
+        std::chrono::duration<double, std::milli>(validation_time).count();
+    const bool sensor_state_valid =
+        sensor_validation_result == StatusCode::OK &&
+        isCriticalSensorStateValidForModeLogicUnlocked();
+    if (!sensor_state_valid) {
+        scheduler_sensor_state_validated_ = false;
     }
-    if (!had_sensor_state) {
+    timingValidator.recordMetric("sensor_validation_time_ms", validationTimeMs);
+
+    if (!last_sensor_validation_.timing_compliant) {
+        AP_LOG_WARNING(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "Sensor validation timing violation. " +
+                std::to_string(validationTimeMs) +
+                " ms exceeds the validation time limit");
+    }
+
+    if (!sensor_state_valid && active_mode_ != AutopilotMode::NONE) {
+        timing_metrics_["sensor_validation_failures"] += 1.0;
+    }
+
+    timing_metrics_["sensor_validation_time_ms"] = validationTimeMs;
+    timing_metrics_["sensor_data_confidence"] = last_sensor_validation_.overall_confidence;
+    if (sensor_state_valid && !had_sensor_state) {
         updateStoredHandoverAttitudeUnlocked(state);
     }
     timingValidator.recordPhase("sensor_input_validation_complete");
 
-    // Process flight phase state machine first - this determines valid modes for current flight phase
-    StatusCode phase_result = processFlightPhaseStateMachine(state);
-    if (phase_result != StatusCode::OK) {
-        return phase_result;
+    StatusCode timing_result = StatusCode::OK;
+    if (sensor_state_valid) {
+        // Process flight phase only after sensor validation accepts this state.
+        const StatusCode phase_result = processFlightPhaseStateMachineUnlocked(state);
+        if (phase_result != StatusCode::OK) {
+            return phase_result;
+        }
+        flight_phase_state_received_ = true;
+        previous_aircraft_state_ = state;
+        timingValidator.recordPhase("flight_phase_processing_complete");
+
+        // Process timing enforcement after accepting the current aircraft state.
+        timing_result = processTimingEnforcementUnlocked();
+        timingValidator.recordPhase("timing_enforcement_complete");
+    } else {
+        timing_metrics_["flight_phase_state_rejections"] += 1.0;
+        timingValidator.recordPhase("flight_phase_processing_rejected");
     }
-    flight_phase_state_received_ = true;
-    previous_aircraft_state_ = state;
-    timingValidator.recordPhase("flight_phase_processing_complete");
-    
-    // Process timing enforcement - this ensures compliance with DO-178C timing requirements
-    StatusCode timing_result = processTimingEnforcementUnlocked();
-    timingValidator.recordPhase("timing_enforcement_complete");
     
     // Process annunciation timing with mode-specific requirements
-    if (annunciation_manager_) {
+    if (sensor_state_valid && annunciation_manager_) {
         auto annunciation_start = std::chrono::steady_clock::now();
         StatusCode annunciation_result = annunciation_manager_->processAnnunciationTiming();
         auto annunciation_time = std::chrono::steady_clock::now() - annunciation_start;
@@ -1090,11 +1099,18 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
 
     if (mode_reversion_manager_initialized_) {
         const auto active_failures = collectAutomaticReversionFailures(state);
+        const AircraftState& reversion_state =
+            sensor_state_valid ? state : previous_aircraft_state_;
         const StatusCode reversion_result =
-            checkModeReversionUnlocked(state, active_failures);
+            checkModeReversionUnlocked(reversion_state, active_failures);
         if (reversion_result != StatusCode::OK) {
             return reversion_result;
         }
+    }
+
+    if (!sensor_state_valid) {
+        scheduler_sensor_state_validated_ = false;
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     // Update handover validation if in progress
@@ -1157,6 +1173,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     scheduler_aircraft_state_ = state;
     scheduler_pilot_input_ = pilot_input;
     scheduler_input_valid_ = true;
+    scheduler_sensor_state_validated_ = true;
     
     if (timing_result == StatusCode::ERROR_TIMEOUT) {
         return timing_result;
@@ -1194,10 +1211,11 @@ AutopilotFlightDirector::collectAutomaticReversionFailures(
 
     const bool envelope_condition =
         state.envelope_protection_active ||
-        (active_mode_ == AutopilotMode::CLIMB &&
-         state.attitude.pitch > 25.0) ||
-        (active_mode_ == AutopilotMode::DESCENT &&
-         state.airspeed > state.vmo - 10.0);
+        (last_sensor_validation_.critical_valid &&
+         ((active_mode_ == AutopilotMode::CLIMB &&
+           state.attitude.pitch > 25.0) ||
+          (active_mode_ == AutopilotMode::DESCENT &&
+           state.airspeed > state.vmo - 10.0)));
     if (envelope_condition) {
         active_failures[SystemFailureType::ENVELOPE_VIOLATION] =
             FailureSeverity::MAJOR;
@@ -1366,7 +1384,7 @@ void AutopilotFlightDirector::logSensorValidationFailure(
     }
 
     std::ostringstream message;
-    message << "Sensor input validation failed while mode processing continues"
+    message << "Sensor input validation failed"
             << ". Active mode " << static_cast<unsigned int>(active_mode)
             << ". Critical data valid "
             << (result.critical_valid ? "yes" : "no")
@@ -3094,7 +3112,20 @@ FlightPhase AutopilotFlightDirector::getCurrentFlightPhase() const {
 }
 
 StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const AircraftState& state) {
-    // Note: No mutex lock here as this is called from methods that already have the lock
+    std::lock_guard<std::mutex> lock(mutex_);
+    const StatusCode validation_result = validateSensorStateUnlocked(state);
+    if (validation_result != StatusCode::OK ||
+        !isCriticalSensorStateValidForModeLogicUnlocked()) {
+        timing_metrics_["flight_phase_state_rejections"] += 1.0;
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    return processFlightPhaseStateMachineUnlocked(state);
+}
+
+StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
+    const AircraftState& state) {
+    // The caller holds mutex_ and has accepted the sensor state.
 
     // DR-AFDM-01: Use formal state machine when enabled
     // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
@@ -5859,23 +5890,40 @@ AutopilotFlightDirector::validateSensorInputs(const AircraftState& state) {
     // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
     std::lock_guard<std::mutex> lock(mutex_);
 
+    validateSensorStateUnlocked(state);
+    return last_sensor_validation_;
+}
+
+StatusCode AutopilotFlightDirector::validateSensorStateUnlocked(
+    const AircraftState& state) {
     if (!sensor_input_validator_) {
-        AFDMSensorInputValidator::ValidationResult result;
-        result.all_valid = false;
-        result.critical_valid = false;
-        result.failure_descriptions.push_back("Sensor input validator not initialized");
-        last_sensor_validation_ = result;
+        last_sensor_validation_ = AFDMSensorInputValidator::ValidationResult{};
+        last_sensor_validation_.all_valid = false;
+        last_sensor_validation_.critical_valid = false;
+        last_sensor_validation_.failures.push_back(
+            AFDMSensorInputValidator::ValidationFailureType::NONE);
+        last_sensor_validation_.failure_descriptions.push_back(
+            "Sensor input validator not initialized");
         logSensorValidationFailure(last_sensor_validation_, active_mode_);
-        return last_sensor_validation_;
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
     last_sensor_validation_ = sensor_input_validator_->validateAircraftState(state);
-    if (!last_sensor_validation_.all_valid) {
+    if (!last_sensor_validation_.all_valid ||
+        !last_sensor_validation_.critical_valid) {
         logSensorValidationFailure(last_sensor_validation_, active_mode_);
     } else {
         sensor_validation_failure_logged_ = false;
     }
-    return last_sensor_validation_;
+
+    return last_sensor_validation_.all_valid &&
+                   isCriticalSensorStateValidForModeLogicUnlocked()
+        ? StatusCode::OK
+        : StatusCode::ERROR_INVALID_STATE;
+}
+
+bool AutopilotFlightDirector::isCriticalSensorStateValidForModeLogicUnlocked() const {
+    return last_sensor_validation_.critical_valid;
 }
 
 bool AutopilotFlightDirector::areSensorInputsValid() const {

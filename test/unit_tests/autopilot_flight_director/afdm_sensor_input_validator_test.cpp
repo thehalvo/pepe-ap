@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 #include "afdm_sensor_input_validator.h"
 #include "ap_types.h"
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include <atomic>
@@ -102,6 +103,23 @@ TEST_F(AFDMSensorInputValidatorTest, IsStateValidForAutopilotNominal) {
     AircraftState state = createNominalState();
 
     EXPECT_TRUE(validator_->isStateValidForAutopilot(state));
+}
+
+TEST_F(AFDMSensorInputValidatorTest, MissingCriticalSensorStatusIsRejected) {
+    AircraftState state = createNominalState();
+    state.sensor_validity_flags = 0U;
+
+    const auto result = validator_->validateAircraftState(state);
+
+    EXPECT_FALSE(result.all_valid);
+    EXPECT_FALSE(result.critical_valid);
+    EXPECT_NE(
+        std::find(
+            result.failures.begin(),
+            result.failures.end(),
+            AFDMSensorInputValidator::ValidationFailureType::SENSOR_STATUS_INVALID),
+        result.failures.end());
+    EXPECT_EQ(validator_->getStatistics().sensor_status_failures, 1U);
 }
 
 // =============================================================================

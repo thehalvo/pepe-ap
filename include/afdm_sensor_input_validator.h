@@ -66,7 +66,8 @@ public:
         DATA_FROZEN,                 // Value not changing when expected
         DATA_DISCONTINUITY,          // Unexpected jump in value
         STALE_DATA,                  // Timestamp indicates data is too old
-        PHYSICS_VIOLATION            // Aerodynamic or physics relationship violated
+        PHYSICS_VIOLATION,           // Aerodynamic or physics relationship violated
+        SENSOR_STATUS_INVALID        // Critical sensor sources are unavailable
     };
 
     /**
@@ -174,6 +175,7 @@ public:
         uint64_t consistency_failures{0};
         uint64_t frozen_failures{0};
         uint64_t physics_failures{0};
+        uint64_t sensor_status_failures{0};
 
         // Timing metrics
         double average_validation_time_ms{0.0};

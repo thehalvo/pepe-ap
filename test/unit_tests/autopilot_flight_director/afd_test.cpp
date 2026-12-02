@@ -136,6 +136,35 @@ TEST_F(AutopilotFlightDirectorTest, DirectEngagementUsesNominalStateBeforeSensor
     EXPECT_EQ(metrics.at("mode_engagement_state_fabricated"), 1.0);
 }
 
+TEST_F(AutopilotFlightDirectorTest, InterlockReceivesConstructedStateBeforeSensorSample) {
+    AircraftState observed_state;
+    bool state_observed = false;
+
+    ModePrecondition state_observer{};
+    state_observer.type = PreconditionType::SENSOR_VALIDITY;
+    state_observer.required = true;
+    state_observer.description = "Observe constructed engagement state";
+    state_observer.custom_validator = [&](const AircraftState& state) {
+        observed_state = state;
+        state_observed = true;
+        return true;
+    };
+
+    ASSERT_NE(flight_director->getModeEngagementInterlock(), nullptr);
+    ASSERT_EQ(
+        flight_director->getModeEngagementInterlock()->addModePrecondition(
+            AutopilotMode::ALTITUDE_HOLD, state_observer),
+        StatusCode::OK);
+
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_TRUE(state_observed);
+    EXPECT_DOUBLE_EQ(observed_state.airspeed, 200.0);
+    EXPECT_DOUBLE_EQ(observed_state.altitude, 5000.0);
+    EXPECT_TRUE(observed_state.nav_valid);
+    EXPECT_EQ(observed_state.sensor_validity_flags, 0xFFFFU);
+    EXPECT_EQ(observed_state.flight_phase, FlightPhase::CRUISE);
+}
+
 TEST_F(AutopilotFlightDirectorTest, DeferredEngagementUsesNominalStateBeforeSensorSample) {
     EXPECT_EQ(flight_director->requestModeEngagement(AutopilotMode::HEADING_HOLD),
               StatusCode::OK);
@@ -236,13 +265,30 @@ TEST_F(AutopilotFlightDirectorTest, AutomaticModeTransitions) {
     // Process inputs with aircraft below target altitude
     AircraftState state = createValidAircraftState();
     state.altitude = 9500.0;  // Below the target altitude
+    state.airspeed = 80.0;
+    state.attitude.pitch = 20.0;
+    state.vertical_speed = 9000.0;
     EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     
     // Mode should still be CLIMB since we haven't reached target
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::CLIMB);
     
-    // Now simulate reaching target altitude
-    state.altitude = 10100.0;  // Above the target altitude
+    // Approach the target using valid one second sensor updates.
+    for (int step = 1; step <= 3; ++step) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        state.altitude = 9500.0 + 150.0 * step;
+        state.airspeed -= 0.1;
+        state.vertical_speed = 9000.0;
+        state.attitude.pitch = 20.0;
+        state.pitch_rate = 0.0;
+        EXPECT_EQ(
+            flight_director->processInputs(state, createNeutralPilotInputs()),
+            StatusCode::OK);
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    state.airspeed -= 0.1;
+    state.vertical_speed = 0.0;
+    state.pitch_rate = 0.0;
     EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     
     // Mode should have automatically transitioned to ALTITUDE_HOLD
@@ -253,16 +299,23 @@ TEST_F(AutopilotFlightDirectorTest, AutomaticModeTransitions) {
     EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 9000.0), StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
     
-    // Process inputs with aircraft above target altitude
-    state.altitude = 9500.0;  // Above the target altitude
+    // Confirm descent remains active before approaching its target.
     EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     
     // Mode should still be DESCENT
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::DESCENT);
     
-    // Now simulate reaching target altitude
-    state.altitude = 8900.0;  // Below the target altitude
-    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    // Descend with valid one second sensor updates.
+    for (int step = 1; step <= 7; ++step) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        state.altitude = 9950.0 - 150.0 * step;
+        state.airspeed -= 0.1;
+        state.vertical_speed = -9000.0;
+        state.pitch_rate = 0.0;
+        EXPECT_EQ(
+            flight_director->processInputs(state, createNeutralPilotInputs()),
+            StatusCode::OK);
+    }
     
     // Mode should have automatically transitioned to ALTITUDE_HOLD
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
@@ -444,9 +497,16 @@ TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
     state.radar_altitude = 500.0;
     state.flight_phase = FlightPhase::APPROACH;
     state.approach_captured = true;
+
+    ASSERT_EQ(
+        flight_director->processInputs(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+
     state.sensor_validity_flags = 0U;
 
-    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(
+        flight_director->processInputs(state, createNeutralPilotInputs()),
+        StatusCode::ERROR_INVALID_STATE);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
 
     const auto history = flight_director->getModeReversionHistory();
@@ -499,7 +559,9 @@ TEST_F(AutopilotFlightDirectorTest, FailedHandoverValidationRejectsTransition) {
         flight_director->engageMode(AutopilotMode::HEADING_HOLD),
         StatusCode::OK);
 
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
     state.attitude.pitch += 6.0;
+    state.pitch_rate = 24.0;
     const StatusCode result =
         flight_director->processInputs(state, createNeutralPilotInputs());
 
@@ -577,18 +639,21 @@ TEST_F(AutopilotFlightDirectorTest, FailedPendingHandoverValidationRejectsTransi
     EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
 }
 
-TEST_F(AutopilotFlightDirectorTest, SensorFailureIsLoggedAndModeProcessingContinues) {
-    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+TEST_F(AutopilotFlightDirectorTest, SensorFailureIsRejectedBeforePhaseProcessing) {
+    ASSERT_EQ(
+        flight_director->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+        StatusCode::OK);
 
     Logger::getInstance().initialize(LogLevel::DEBUG, LogLevel::DEBUG);
 
     AircraftState state = createValidAircraftState();
+    state.altitude = 10000.0;
     state.airspeed = 700.0;
 
     ASSERT_EQ(
         flight_director->processInputs(state, createNeutralPilotInputs()),
-        StatusCode::OK);
-    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(flight_director->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
 
     const auto logs = Logger::getInstance().getRecentLogs();
     const auto failure_log = std::find_if(
@@ -607,6 +672,7 @@ TEST_F(AutopilotFlightDirectorTest, EnvelopeReversionRunsDuringInputProcessing) 
 
     AircraftState state = createValidAircraftState();
     state.attitude.pitch = 28.0;
+    state.airspeed = 80.0;
     state.vertical_speed = 1000.0;
 
     EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);

@@ -421,7 +421,6 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
     
     // Transition to approach phase
     EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT));
-    aircraft_state_.airspeed = 180.0;
     EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
     EXPECT_EQ(StatusCode::OK, autopilot_->processInputs(aircraft_state_, ControlCommands{}));
     EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
