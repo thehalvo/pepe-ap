@@ -18,6 +18,7 @@
  */
 
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "autopilot_flight_director.h"
 #include "pilot_override_manager.h"
 #include "aircraft_configuration.h"
@@ -39,6 +40,7 @@ protected:
     void SetUp() override {
         // Create FCC with 50Hz update rate (nominal)
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
+        ASSERT_TRUE(connectSimulationMemoryProtection(*fcc_));
         ASSERT_NE(fcc_, nullptr);
 
         // Initialize FCC

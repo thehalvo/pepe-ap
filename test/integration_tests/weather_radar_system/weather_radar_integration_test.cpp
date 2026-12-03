@@ -9,6 +9,7 @@
 #include "sensor_interface.h"
 #include "mock_aircraft_simulation.h"
 #include "mock_hardware_interfaces.h"
+#include "../../fcc_memory_protection_test_support.h"
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -34,6 +35,7 @@ protected:
         
         // Create flight control computer
         flight_control_computer_ = std::make_shared<FlightControlComputer>(50.0);
+        ASSERT_TRUE(connectSimulationMemoryProtection(*flight_control_computer_));
         
         // Create flight envelope protection
         flight_envelope_protection_ = std::make_shared<FlightEnvelopeProtection>();

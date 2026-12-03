@@ -25,6 +25,7 @@ add_library(hal STATIC
     stick_shaker_motor_hal.cpp
     stick_pusher_motor_hal.cpp
     # Platform implementations
+    platform/platform_hal_registry.cpp
     platform/simulation_hal.cpp
     platform/cortex_m7_arinc429.cpp
     platform/powerpc_arinc429.cpp

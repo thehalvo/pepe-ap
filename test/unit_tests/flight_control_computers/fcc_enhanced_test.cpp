@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "redundancy_manager.h"
 #include "bit_scheduler.h"
 #include "timing_validation.h"
@@ -24,6 +25,7 @@ protected:
         
         // Create FCC with 50Hz update rate
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
+        ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc_));
         fcc_->initialize();
         
         // Set up test aircraft configuration

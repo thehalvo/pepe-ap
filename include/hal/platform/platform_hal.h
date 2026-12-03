@@ -65,6 +65,12 @@ public:
     
 };
 
+class PlatformHALProviderRegistry {
+public:
+    static bool install(std::shared_ptr<PlatformHAL> platform_hal);
+    static std::shared_ptr<PlatformHAL> get();
+};
+
 class CortexM7HAL : public PlatformHAL {
 public:
     CortexM7HAL();

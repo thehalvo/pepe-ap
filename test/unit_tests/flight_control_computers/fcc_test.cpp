@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "control_laws.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
@@ -16,6 +17,7 @@ protected:
         // Create a flight control computer with 100Hz update rate for faster tests
         fcc = std::make_unique<FlightControlComputer>(100.0);
         ASSERT_TRUE(fcc != nullptr);
+        ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
         
         // Initialize the FCC
         StatusCode status = fcc->initialize();
@@ -269,6 +271,7 @@ TEST_F(FlightControlComputerTest, ComprehensiveFaultDetection_ControlLoop) {
 TEST_F(FlightControlComputerTest, ComprehensiveFaultDetection_TimingViolations) {
     // Start the FCC with a lower update rate to potentially cause timing issues
     auto slow_fcc = std::make_unique<FlightControlComputer>(10.0); // 10Hz instead of 100Hz
+    ASSERT_TRUE(connectSimulationMemoryProtection(*slow_fcc));
     ASSERT_EQ(slow_fcc->initialize(), StatusCode::OK);
     EXPECT_EQ(slow_fcc->start(), StatusCode::OK);
     

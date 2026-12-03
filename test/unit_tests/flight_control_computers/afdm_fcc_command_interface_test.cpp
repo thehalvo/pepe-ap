@@ -3,6 +3,7 @@
 #include "cockpit_display_status_interface.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "multi_fcc_hardware_architecture.h"
 
 #include <gtest/gtest.h>
@@ -285,6 +286,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
     ASSERT_EQ(afd.setFCCCommandInterface(interface), StatusCode::OK);
 
     FlightControlComputer fcc(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     fcc.setAFDMCommandInterface(interface);
     EXPECT_EQ(fcc.getModeAuthorityOwner(), FCCModeAuthorityOwner::AFDM);
@@ -361,6 +363,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDurin
         channel_data.push_back(createValidatedSensorData(source_id));
     }
     ASSERT_EQ(fcc.updateRedundantSensorData(channel_data), StatusCode::OK);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
     ASSERT_EQ(fcc.start(), StatusCode::OK);
 
     const ControlCommands direct_commands = createCommands();

@@ -4,6 +4,7 @@
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "aircraft_configuration.h"
+#include "../fcc_memory_protection_test_support.h"
 #include <memory>
 #include <chrono>
 #include <thread>
@@ -21,6 +22,7 @@ protected:
         
         // Create FCC with 50Hz update rate
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
+        ASSERT_TRUE(test::connectSimulationMemoryProtection(*fcc_));
         
         // Create and configure FEP
         fep_ = createFEP(config_);

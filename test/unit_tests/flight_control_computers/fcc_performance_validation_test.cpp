@@ -4,6 +4,7 @@
 #include "performance_metrics.h"
 #include "timing_validation.h"
 #include "test_helpers.h"
+#include "../../fcc_memory_protection_test_support.h"
 #include <thread>
 #include <chrono>
 #include <vector>
@@ -38,6 +39,7 @@ protected:
         
         // Create FCC with 50Hz update rate (20ms cycle time)
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
+        ASSERT_TRUE(test::connectSimulationMemoryProtection(*fcc_));
         fcc_->initialize();
         turbulence_generator_.seed(0x5EEDU);
         

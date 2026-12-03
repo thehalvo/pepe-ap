@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "watchdog_monitor.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
@@ -41,6 +42,7 @@ protected:
         // Create FCC with 100Hz for faster tests
         fcc_ = std::make_unique<FlightControlComputer>(100.0);
         ASSERT_TRUE(fcc_ != nullptr);
+        ASSERT_TRUE(connectSimulationMemoryProtection(*fcc_));
 
         StatusCode status = fcc_->initialize();
         ASSERT_EQ(status, StatusCode::OK);
@@ -314,6 +316,7 @@ TEST_F(FCCWatchdogIntegrationTest, FCCStartsWithWatchdogEnabled) {
 
 TEST(ActiveFCCStartupTest, StartsWithoutInjectedWatchdog) {
     FlightControlComputer fcc(100.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
 
     const WatchdogStatus before_start = fcc.getWatchdogStatus();
@@ -329,18 +332,17 @@ TEST(ActiveFCCStartupTest, StartsWithoutInjectedWatchdog) {
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
 }
 
-TEST(ActiveFCCStartupTest, DoesNotRequireMemoryProtection) {
+TEST(ActiveFCCStartupTest, FailsWithoutMemoryProtection) {
     FlightControlComputer fcc(100.0);
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     EXPECT_EQ(fcc.getMemoryProtectionController(), nullptr);
 
-    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
     EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
     EXPECT_TRUE(fcc.isHealthy());
-    EXPECT_EQ(fcc.stop(), StatusCode::OK);
 }
 
-TEST(ActiveFCCStartupTest, ContinuesWhenMemoryProtectionIsNotInitialized) {
+TEST(ActiveFCCStartupTest, FailsWhenMemoryProtectionIsNotInitialized) {
     FlightControlComputer fcc(100.0);
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
 
@@ -348,10 +350,9 @@ TEST(ActiveFCCStartupTest, ContinuesWhenMemoryProtectionIsNotInitialized) {
     fcc.setMemoryProtectionController(controller);
 
     ASSERT_FALSE(controller->isInitialized());
-    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
     EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
     EXPECT_TRUE(fcc.isHealthy());
-    EXPECT_EQ(fcc.stop(), StatusCode::OK);
 }
 
 /**
@@ -404,6 +405,7 @@ TEST_F(FCCWatchdogIntegrationTest, FCCWatchdogStatusRetrieval) {
 TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithoutWatchdog) {
     // Create FCC without watchdog
     auto fcc_no_wd = std::make_unique<FlightControlComputer>(100.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc_no_wd));
     fcc_no_wd->initialize();
 
     // Start should succeed

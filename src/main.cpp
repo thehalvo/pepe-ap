@@ -30,6 +30,7 @@
 #include "arinc664_display_driver.h"
 #include "pilot_control_input_adapter.h"
 #include "hal/afdx_hal_interface.h"
+#include "hal/platform/platform_hal.h"
 #include "warning_system.h"
 #include "visualization.h"
 #include "error_management.h"
@@ -271,6 +272,32 @@ int main(int argc, char** argv) {
     // Create flight control computer (50Hz nominal update rate)
     auto fcc = std::make_shared<FlightControlComputer>(
         aircraft_config, runtime_config.fcc_update_rate_hz);
+    std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal =
+        simulation_mode
+            ? std::make_shared<autopilot::hal::platform::SimulationHAL>()
+            : autopilot::hal::platform::PlatformHALProviderRegistry::get();
+    if (!platform_hal) {
+        std::cerr << "No platform HAL is registered for FCC memory protection"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "No platform HAL is registered for FCC memory protection");
+        return 1;
+    }
+
+    auto fcc_memory_protection =
+        std::make_shared<FCCMemoryProtectionController>();
+    fcc->setPlatformHAL(platform_hal);
+    fcc->setMemoryProtectionController(fcc_memory_protection);
+    const auto memory_protection_status = fcc->getMemoryProtectionStatus();
+    if (!fcc_memory_protection->isInitialized() ||
+        !memory_protection_status.all_regions_configured ||
+        memory_protection_status.active_region_count != 9) {
+        std::cerr << "FCC memory protection initialization failed" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "FCC memory protection initialization failed");
+        return 1;
+    }
+
     auto fcc_hardware_provider = simulation_mode
         ? createSimulationFCCHardwareConfigurationProvider()
         : FCCHardwareConfigurationProviderRegistry::get();

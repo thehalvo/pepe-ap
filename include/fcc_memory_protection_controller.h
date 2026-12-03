@@ -398,6 +398,7 @@ private:
      * @brief Initialization flag
      */
     std::atomic<bool> initialized_;
+    std::atomic<bool> default_regions_configured_{false};
 
     /**
      * @brief Total violation counter

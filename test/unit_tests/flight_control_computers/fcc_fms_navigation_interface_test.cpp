@@ -12,6 +12,7 @@
 
 #include "fcc_fms_navigation_interface.h"
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "fms_interface.h"
 #include "arinc_429_interface.h"
 #include <gtest/gtest.h>
@@ -465,6 +466,7 @@ TEST_F(FCCFMSNavigationInterfaceTest, ProcessNavigationDataWithoutInit) {
 TEST_F(FCCFMSNavigationInterfaceTest, FCCIntegration) {
     // Create FCC
     FlightControlComputer fcc(50.0);  // 50 Hz
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
     fcc.initialize();
 
     // Create and configure FMS navigation interface
@@ -523,6 +525,7 @@ TEST_F(FCCFMSNavigationInterfaceTest, ActiveLoopConsumesFMSGuidance) {
     ASSERT_EQ(fms_nav->connectFMSInterface(fms), StatusCode::OK);
 
     FlightControlComputer fcc(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     fcc.setFMSNavigationInterface(fms_nav);
     fcc.setTargets(10000.0, 60.0, 0.0);

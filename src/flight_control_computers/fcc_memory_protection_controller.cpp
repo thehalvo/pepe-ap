@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <algorithm>
 #include <ctime>
+#include <limits>
 
 namespace ap {
 
@@ -44,11 +45,21 @@ StatusCode FCCMemoryProtectionController::initialize(
 
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (protection_enabled_) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: Cannot replace an active memory protection unit");
+        return StatusCode::ERROR_GENERAL;
+    }
+
     mpu_ = mpu;
+    initialized_ = false;
+    default_regions_configured_ = false;
+    regions_.clear();
 
     // Initialize the MPU hardware
     auto result = mpu_->initialize();
-    if (result != autopilot::hal::HALResult::SUCCESS) {
+    if (result != autopilot::hal::HALResult::SUCCESS &&
+        result != autopilot::hal::HALResult::ERROR_ALREADY_INITIALIZED) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "DR-FCC-05: MPU initialization failed with result: " +
                      std::to_string(static_cast<int>(result)));
@@ -58,15 +69,22 @@ StatusCode FCCMemoryProtectionController::initialize(
     // Clear any existing regions
     result = mpu_->reset();
     if (result != autopilot::hal::HALResult::SUCCESS) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                       "DR-FCC-05: MPU reset returned non-success");
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: MPU reset failed with result: " +
+                     std::to_string(static_cast<int>(result)));
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     // Register violation handler
-    mpu_->set_violation_handler(
+    result = mpu_->set_violation_handler(
         [this](const autopilot::hal::MemoryProtectionUnit::ViolationInfo& info) {
             this->handleViolation(info);
         });
+    if (result != autopilot::hal::HALResult::SUCCESS) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: Failed to register MPU violation handler");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
 
     initialized_ = true;
     last_validation_time_ = std::chrono::steady_clock::now();
@@ -86,20 +104,48 @@ StatusCode FCCMemoryProtectionController::enable() {
         return StatusCode::NOT_INITIALIZED;
     }
 
+    if (!default_regions_configured_) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: Cannot enable protection without the default FCC regions");
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (!mpu_ || regions_.size() != 9) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: FCC memory region configuration is incomplete");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
     if (protection_enabled_) {
-        return StatusCode::OK;
+        const bool regions_remain_enabled = std::all_of(
+            regions_.begin(), regions_.end(), [this](const FCCMemoryRegionConfig& region) {
+                return mpu_->is_region_enabled(region.region_number);
+            });
+        return mpu_->is_mpu_enabled() && regions_remain_enabled
+            ? StatusCode::OK
+            : StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     std::vector<uint32_t> enabled_regions;
 
     const auto rollback = [this, &enabled_regions]() {
         for (const uint32_t region_number : enabled_regions) {
-            mpu_->disable_region(region_number);
+            const auto region_result = mpu_->disable_region(region_number);
+            if (region_result != autopilot::hal::HALResult::SUCCESS) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             "DR-FCC-05: MPU region rollback failed");
+            }
         }
-        mpu_->disable_mpu();
-        protection_enabled_ = false;
+        const auto disable_result = mpu_->disable_mpu();
+        const bool mpu_remains_enabled = mpu_->is_mpu_enabled();
+        if (disable_result != autopilot::hal::HALResult::SUCCESS ||
+            mpu_remains_enabled) {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "DR-FCC-05: MPU rollback could not disable protection hardware");
+        }
+        protection_enabled_ = mpu_remains_enabled;
         last_validation_passed_ = false;
     };
 
@@ -121,7 +167,15 @@ StatusCode FCCMemoryProtectionController::enable() {
             rollback();
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
+
         enabled_regions.push_back(region.region_number);
+
+        if (!mpu_->is_region_enabled(region.region_number)) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "DR-FCC-05: MPU did not enable region: " + region.name);
+            rollback();
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
     }
 
     // Enable the MPU
@@ -129,6 +183,13 @@ StatusCode FCCMemoryProtectionController::enable() {
     if (result != autopilot::hal::HALResult::SUCCESS) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "DR-FCC-05: Failed to enable MPU");
+        rollback();
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    if (!mpu_->is_mpu_enabled()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: MPU remained disabled after enable request");
         rollback();
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
@@ -154,9 +215,13 @@ StatusCode FCCMemoryProtectionController::disable() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     auto result = mpu_->disable_mpu();
-    if (result != autopilot::hal::HALResult::SUCCESS) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                       "DR-FCC-05: MPU disable returned non-success");
+    const bool mpu_remains_enabled = mpu_->is_mpu_enabled();
+    if (result != autopilot::hal::HALResult::SUCCESS || mpu_remains_enabled) {
+        protection_enabled_ = mpu_remains_enabled;
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: MPU disable failed verification with result: " +
+                     std::to_string(static_cast<int>(result)));
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
     protection_enabled_ = false;
@@ -180,16 +245,26 @@ StatusCode FCCMemoryProtectionController::configureRegion(
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Validate region parameters
-    if (config.size == 0) {
+    if (config.size == 0 ||
+        config.size > std::numeric_limits<uintptr_t>::max() - config.base_address ||
+        !mpu_ || config.region_number >= mpu_->get_number_of_regions()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "DR-FCC-05: Invalid region size for: " + config.name);
+                     "DR-FCC-05: Invalid memory region configuration for: " +
+                     config.name);
         return StatusCode::INVALID_PARAMETER;
     }
 
     // Check for overlapping regions
+    const uintptr_t new_end = config.base_address + config.size;
     for (const auto& existing : regions_) {
-        uintptr_t new_end = config.base_address + config.size;
         uintptr_t existing_end = existing.base_address + existing.size;
+
+        if (config.region_number == existing.region_number) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "DR-FCC-05: Region number is already configured: " +
+                         std::to_string(config.region_number));
+            return StatusCode::INVALID_PARAMETER;
+        }
 
         if (config.base_address < existing_end && new_end > existing.base_address) {
             AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
@@ -234,6 +309,25 @@ StatusCode FCCMemoryProtectionController::configureDefaultRegions() {
 
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
+    }
+
+    if (default_regions_configured_) {
+        return StatusCode::OK;
+    }
+
+    if (!mpu_ || mpu_->get_number_of_regions() < 9) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: MPU does not provide enough regions for the FCC map");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!regions_.empty()) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "DR-FCC-05: Default FCC regions cannot replace a partial map");
+            return StatusCode::ERROR_GENERAL;
+        }
     }
 
     // Standard FCC memory layout (platform-specific addresses)
@@ -333,6 +427,8 @@ StatusCode FCCMemoryProtectionController::configureDefaultRegions() {
     status = configureRegion(peripheral_region);
     if (status != StatusCode::OK) return status;
 
+    default_regions_configured_ = true;
+
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "DR-FCC-05: Configured " + std::to_string(regions_.size()) +
                 " default FCC memory regions");
@@ -345,7 +441,7 @@ bool FCCMemoryProtectionController::isAddressValid(
     autopilot::hal::MemoryProtectionUnit::AccessPermission permission) const {
 
     if (!mpu_ || !protection_enabled_) {
-        return true;  // No protection, allow all access
+        return false;
     }
 
     return mpu_->is_address_valid(address, permission);
@@ -381,7 +477,7 @@ FCCMemoryProtectionStatus FCCMemoryProtectionController::getStatus() const {
 
     FCCMemoryProtectionStatus status;
     status.mpu_enabled = protection_enabled_.load();
-    status.all_regions_configured = !regions_.empty();
+    status.all_regions_configured = default_regions_configured_.load();
     status.active_region_count = static_cast<uint32_t>(regions_.size());
     status.total_violations = violation_count_.load();
     status.critical_violations = critical_violation_count_.load();

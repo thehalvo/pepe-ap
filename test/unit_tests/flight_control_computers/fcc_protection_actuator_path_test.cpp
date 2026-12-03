@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "flight_envelope_protection.h"
 #include "redundancy_manager.h"
 #include "stall_protection.h"
@@ -194,6 +195,7 @@ SensorData createValidProtectionSensorData() {
 TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     AircraftConfiguration config;
     auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
     auto fep = std::make_shared<RecordingFEP>(config);
     auto sps = std::make_shared<RecordingSPS>(config);
     auto actuator = std::make_shared<RecordingActuator>();
@@ -338,6 +340,7 @@ TEST(FCCProtectionActuatorPathTest, RejectsNonfiniteProtectionCommands) {
 
 TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {
     auto fcc = std::make_unique<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
     SafeStateBehavior behavior;
     behavior.commands.elevator_deg = 5.0;
     behavior.commands.aileron_deg = 4.0;

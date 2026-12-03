@@ -1685,7 +1685,7 @@ private:
      */
     void updateCockpitDisplayStatus();
 
-    void initializeMemoryProtectionIfAvailable();
+    StatusCode initializeMemoryProtectionIfAvailable();
 
     /**
      * @brief Start tracking a mode transition [DR-AFDM-02]
@@ -1797,6 +1797,7 @@ private:
     std::shared_ptr<std::atomic<bool>> watchdog_timeout_latched_{
         std::make_shared<std::atomic<bool>>(false)};
     std::atomic<bool> watchdog_failure_handled_{false};
+    std::atomic<bool> memory_protection_failure_handled_{false};
     std::weak_ptr<SoftwareWatchdogMonitor> watchdog_callback_owner_;
 
     // FMS navigation interface for direct FMS-FCC communication [IR-FCC-06]

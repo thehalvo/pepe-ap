@@ -89,6 +89,10 @@ protected:
             .WillByDefault(Return(HALResult::SUCCESS));
         ON_CALL(*mock_mpu_, get_number_of_regions())
             .WillByDefault(Return(16));
+        ON_CALL(*mock_mpu_, is_region_enabled(_))
+            .WillByDefault(Return(true));
+        ON_CALL(*mock_mpu_, is_mpu_enabled())
+            .WillByDefault(Return(true));
         ON_CALL(*mock_mpu_, set_violation_handler(_))
             .WillByDefault(DoAll(
                 Invoke([this](MemoryProtectionUnit::ViolationHandler handler) {
@@ -269,6 +273,9 @@ TEST_F(FCCMemoryProtectionTest, DisableMemoryProtection) {
         .WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, disable_mpu())
         .WillOnce(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, is_mpu_enabled())
+        .WillOnce(Return(true))
+        .WillOnce(Return(false));
 
     controller_->initialize(mock_mpu_);
     controller_->configureDefaultRegions();
@@ -538,7 +545,8 @@ TEST_F(FCCMemoryProtectionTest, RuntimeValidationDetectsMPUDisabled) {
     EXPECT_CALL(*mock_mpu_, enable_mpu())
         .WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, is_mpu_enabled())
-        .WillOnce(Return(false));  // Simulate unexpected disable
+        .WillOnce(Return(true))
+        .WillRepeatedly(Return(false));
     EXPECT_CALL(*mock_mpu_, is_region_enabled(_))
         .WillRepeatedly(Return(true));
 
@@ -591,6 +599,70 @@ TEST_F(FCCMemoryProtectionTest, FCCMemoryProtectionStatusReporting) {
 
     // Still not enabled (not initialized)
     EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+}
+
+TEST_F(FCCMemoryProtectionTest, FCCStartupFailsWithoutMemoryProtectionController) {
+    FlightControlComputer fcc;
+
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
+}
+
+TEST_F(FCCMemoryProtectionTest, FCCStartupFailsWhenMpuEnableFails) {
+    auto controller = std::make_shared<FCCMemoryProtectionController>();
+    ASSERT_EQ(controller->initialize(mock_mpu_), StatusCode::OK);
+    ASSERT_EQ(controller->configureDefaultRegions(), StatusCode::OK);
+    EXPECT_CALL(*mock_mpu_, configure_region(_))
+        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, enable_region(_))
+        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, disable_region(_))
+        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, enable_mpu())
+        .WillOnce(Return(HALResult::ERROR_HARDWARE_FAULT));
+    EXPECT_CALL(*mock_mpu_, disable_mpu())
+        .WillOnce(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, is_mpu_enabled())
+        .WillOnce(Return(false));
+
+    FlightControlComputer fcc;
+    fcc.setMemoryProtectionController(controller);
+
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(controller->isProtectionEnabled());
+}
+
+TEST_F(FCCMemoryProtectionTest, FCCStartupEnablesConnectedMemoryProtection) {
+    auto platform_hal = std::make_shared<platform::SimulationHAL>();
+    auto controller = std::make_shared<FCCMemoryProtectionController>();
+    FlightControlComputer fcc;
+
+    fcc.setPlatformHAL(platform_hal);
+    fcc.setMemoryProtectionController(controller);
+
+    ASSERT_TRUE(controller->isInitialized());
+    ASSERT_TRUE(controller->getStatus().all_regions_configured);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    EXPECT_TRUE(fcc.isMemoryProtectionEnabled());
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+}
+
+TEST_F(FCCMemoryProtectionTest, EnableRejectsAnActiveMpuWithDisabledRegion) {
+    EXPECT_CALL(*mock_mpu_, configure_region(_))
+        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, enable_region(_))
+        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, enable_mpu())
+        .WillOnce(Return(HALResult::SUCCESS));
+
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    ASSERT_EQ(controller_->configureDefaultRegions(), StatusCode::OK);
+    ASSERT_EQ(controller_->enable(), StatusCode::OK);
+
+    ON_CALL(*mock_mpu_, is_region_enabled(_))
+        .WillByDefault(Return(false));
+    EXPECT_EQ(controller_->enable(), StatusCode::ERROR_HARDWARE_FAILURE);
 }
 
 TEST_F(FCCMemoryProtectionTest, InitializesWhenPlatformIsInjectedFirst) {

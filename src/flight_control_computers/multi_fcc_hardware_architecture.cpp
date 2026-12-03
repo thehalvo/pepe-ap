@@ -1,8 +1,10 @@
 #include "multi_fcc_hardware_architecture.h"
+#include "fcc_memory_protection_controller.h"
 #include "physical_channel_separation.h"
 #include "timing_certification_evidence.h"
 #include "sensor_redundancy.h"
 #include "control_surface_actuator_manager.h"
+#include "hal/platform/platform_hal.h"
 #include "logger.h"
 #include <iostream>
 #include <sstream>
@@ -316,6 +318,8 @@ FCCHardwareInstance::FCCHardwareInstance(
     }
     if (config_.platform_hal) {
         fcc_->setPlatformHAL(config_.platform_hal);
+        fcc_->setMemoryProtectionController(
+            std::make_shared<FCCMemoryProtectionController>());
     }
     if (config_.actuator_manager) {
         actuator_manager_injection_status_ =
@@ -983,8 +987,16 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
             }
         }
 
+        FCCHardwareConfig instance_config = config;
+        if (execution_mode_ == FCCHardwareExecutionMode::SIMULATION &&
+            !instance_config.platform_hal) {
+            instance_config.platform_hal =
+                std::make_shared<autopilot::hal::platform::SimulationHAL>();
+        }
+
         auto instance = std::make_shared<FCCHardwareInstance>(
-            config, config.update_rate_hz, require_physical_hardware);
+            instance_config, instance_config.update_rate_hz,
+            require_physical_hardware);
         
         StatusCode status = instance->initialize();
         if (status != StatusCode::SUCCESS) {

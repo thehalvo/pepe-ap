@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "fcc_safe_state.h"
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "redundancy_manager.h"
 #include <chrono>
 #include <thread>
@@ -694,6 +695,7 @@ class FCCAutomaticSafeStateRecoveryTest : public ::testing::Test {
 protected:
     void SetUp() override {
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
+        ASSERT_TRUE(connectSimulationMemoryProtection(*fcc_));
         fcc_->initialize();
     }
 

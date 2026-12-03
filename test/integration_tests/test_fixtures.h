@@ -5,6 +5,7 @@
 #include "aircraft_configuration.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
+#include "../fcc_memory_protection_test_support.h"
 #include "sensor_interface.h"
 #include "data_fusion.h"
 #include "flight_envelope_protection.h"
@@ -126,6 +127,7 @@ protected:
         // Create FCC with faster update rate for testing
         fcc = std::make_unique<FlightControlComputer>(100.0);
         ASSERT_TRUE(fcc != nullptr);
+        ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
 
         // Create Flight Director with configuration
         flight_director = std::make_unique<AutopilotFlightDirector>(config_);

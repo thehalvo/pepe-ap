@@ -16,6 +16,7 @@
 #include <sstream>
 
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "wcet_analysis_tools.h"
 #include "certification.h"
 
@@ -29,6 +30,7 @@ class FCCWCETAnalysisTest : public ::testing::Test {
 protected:
     void SetUp() override {
         fcc_ = std::make_unique<FlightControlComputer>(50.0);  // 50 Hz
+        ASSERT_TRUE(connectSimulationMemoryProtection(*fcc_));
         ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
     }
 
