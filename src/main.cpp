@@ -37,6 +37,7 @@
 #include "logger.h"
 #include "watchdog_monitor.h"
 #include "rtos_integration.h"
+#include "autopilot_rtos_scheduler.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -875,6 +876,30 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    constexpr auto maximum_fusion_pipeline_age = std::chrono::milliseconds(50);
+    const SensorData initial_fusion_input = sensor_interface->getSensorData();
+    const auto initial_fusion_time = std::chrono::steady_clock::now();
+    const bool initial_fusion_input_fresh =
+        initial_fusion_input.timestamp != TimePoint() &&
+        initial_fusion_time >= initial_fusion_input.timestamp &&
+        initial_fusion_time - initial_fusion_input.timestamp <
+            maximum_fusion_pipeline_age;
+    const StatusCode initial_fusion_status = initial_fusion_input_fresh
+        ? data_fusion->update(initial_fusion_input)
+        : StatusCode::ERROR_TIMING_VIOLATION;
+    if (initial_fusion_status != StatusCode::OK ||
+        !data_fusion->isLatestPublishedStateFresh(
+            maximum_fusion_pipeline_age)) {
+        std::cerr << "Failed to publish an initial fresh fused aircraft state"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to publish an initial fresh fused aircraft state");
+        arinc_sensor_adapter->stopReception();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
+
     if (!initializeRTOS()) {
         std::cerr << "Failed to initialize deterministic RTOS runtime" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
@@ -885,9 +910,70 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    auto& rtos_scheduler = getAutopilotRTOSScheduler();
+    TimePoint last_fused_sensor_timestamp = initial_fusion_input.timestamp;
+    StatusCode previous_fusion_status = StatusCode::OK;
+    const TaskRegistrationStatus fusion_task_registration =
+        rtos_scheduler.registerTaskFunction("data_fusion", [&]() {
+            const SensorData sensor_data = sensor_interface->getSensorData();
+            if (sensor_data.timestamp <= last_fused_sensor_timestamp) {
+                return;
+            }
+
+            last_fused_sensor_timestamp = sensor_data.timestamp;
+            const auto fusion_start_time = std::chrono::steady_clock::now();
+            const bool input_is_fresh =
+                sensor_data.timestamp != TimePoint() &&
+                fusion_start_time >= sensor_data.timestamp &&
+                fusion_start_time - sensor_data.timestamp <
+                    maximum_fusion_pipeline_age;
+            const StatusCode fusion_status = input_is_fresh
+                ? data_fusion->update(sensor_data)
+                : StatusCode::ERROR_TIMING_VIOLATION;
+
+            if (fusion_status != previous_fusion_status) {
+                if (fusion_status != StatusCode::OK) {
+                    AP_LOG_ERROR(Subsystem::GENERAL,
+                                 "Scheduled aircraft state fusion failed with status " +
+                                     std::to_string(static_cast<int>(fusion_status)));
+                }
+                previous_fusion_status = fusion_status;
+            }
+
+            if (fusion_status == StatusCode::OK) {
+                const auto fusion_completion_time =
+                    std::chrono::steady_clock::now();
+                if (fusion_completion_time < sensor_data.timestamp ||
+                    fusion_completion_time - sensor_data.timestamp >=
+                        maximum_fusion_pipeline_age) {
+                    AP_LOG_CRITICAL(Subsystem::GENERAL,
+                                    "Scheduled fused state exceeded the 50 ms sensor pipeline limit");
+                }
+            }
+        });
+    if (fusion_task_registration != TaskRegistrationStatus::SUCCESS) {
+        std::cerr << "Failed to register the data fusion task with the RTOS scheduler"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::RTOS,
+                        "Failed to register the data fusion task with the RTOS scheduler");
+        arinc_sensor_adapter->stopReception();
+        stopRTOS();
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return 1;
+    }
+
+    const auto unregister_data_fusion_task = [&]() {
+        if (!rtos_scheduler.unregisterTaskFunction("data_fusion")) {
+            AP_LOG_WARNING(Subsystem::RTOS,
+                           "Data fusion task callback was not registered during shutdown");
+        }
+    };
+
     if (fcc->startWithRTOS() != StatusCode::OK) {
         std::cerr << "Failed to start flight control computer" << std::endl;
         arinc_sensor_adapter->stopReception();
+        unregister_data_fusion_task();
         stopRTOS();
         fcc->disconnectARINC653HealthMonitor();
         arinc653_health_monitor.stop();
@@ -899,6 +985,7 @@ int main(int argc, char** argv) {
                   << std::endl;
         AP_LOG_CRITICAL(Subsystem::AUTOPILOT_DIRECTOR,
                         "Failed to register flight director tasks with the active scheduler");
+        unregister_data_fusion_task();
         fcc->stop();
         stopRTOS();
         arinc_sensor_adapter->stopReception();
@@ -911,6 +998,7 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to start cockpit display status path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
                      "Failed to start cockpit display status path");
+        unregister_data_fusion_task();
         fcc->stop();
         stopRTOS();
         arinc_sensor_adapter->stopReception();
@@ -987,18 +1075,10 @@ int main(int argc, char** argv) {
             std::cout << "  Max Bank Angle: " << aircraft_config.envelope_limits.max_bank_angle_deg.soft_limit << " degrees" << std::endl;
         }
         
-        SensorData sensor_data = sensor_interface->getSensorData();
-        
-        const StatusCode fusion_status = data_fusion->update(sensor_data);
-        if (fusion_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::GENERAL,
-                         "Authoritative aircraft state update failed");
-        }
-
         const auto state_publication = data_fusion->getLatestPublishedState();
         if (!state_publication ||
             !data_fusion->isLatestPublishedStateFresh(
-                std::chrono::milliseconds(100))) {
+                maximum_fusion_pipeline_age)) {
             AP_LOG_CRITICAL(Subsystem::GENERAL,
                             "No fresh authoritative aircraft state is available");
             afdm->disengageAutopilot();
@@ -1133,6 +1213,7 @@ int main(int argc, char** argv) {
         simulation_source_thread.join();
     }
 
+    unregister_data_fusion_task();
     arinc_sensor_adapter->stopReception();
 
     // Stop the FCC

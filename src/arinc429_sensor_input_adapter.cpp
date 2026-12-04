@@ -352,6 +352,73 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
     return sensor_data;
 }
 
+std::vector<ap::SensorData>
+ARINC429SensorInputAdapter::selectFCCSensorInputs(
+    const std::vector<std::string>& source_candidates) const {
+    std::vector<std::string> distinct_candidates;
+    distinct_candidates.reserve(source_candidates.size());
+    for (const auto& source_id : source_candidates) {
+        if (!source_id.empty() &&
+            std::find(distinct_candidates.begin(), distinct_candidates.end(), source_id) ==
+                distinct_candidates.end()) {
+            distinct_candidates.push_back(source_id);
+        }
+    }
+
+    if (distinct_candidates.empty()) {
+        return {};
+    }
+
+    std::vector<ap::SensorData> selected_samples;
+    selected_samples.reserve(2);
+    for (const auto& source_id : distinct_candidates) {
+        auto sample = getValidatedSensorDataForSource(source_id);
+        if (!sample) {
+            continue;
+        }
+
+        selected_samples.push_back(std::move(*sample));
+        if (selected_samples.size() == 2) {
+            return selected_samples;
+        }
+    }
+
+    const auto make_invalid_sample = [](const std::string& source_id) {
+        ap::SensorData sample;
+        sample.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+        sample.state.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+        sample.fusion_metadata.origin =
+            ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+        sample.fusion_metadata.source_id = source_id;
+        return sample;
+    };
+
+    if (distinct_candidates.size() == 1) {
+        return selected_samples;
+    }
+
+    if (selected_samples.empty()) {
+        selected_samples.push_back(
+            make_invalid_sample(distinct_candidates[0]));
+        selected_samples.push_back(
+            make_invalid_sample(distinct_candidates[1]));
+        return selected_samples;
+    }
+
+    const std::string& selected_source =
+        selected_samples.front().fusion_metadata.source_id;
+    const auto fallback_source = std::find_if(
+        distinct_candidates.begin(), distinct_candidates.end(),
+        [&selected_source](const std::string& source_id) {
+            return source_id != selected_source;
+        });
+    if (fallback_source != distinct_candidates.end()) {
+        selected_samples.push_back(make_invalid_sample(*fallback_source));
+    }
+
+    return selected_samples;
+}
+
 ARINC429SensorInputAdapter::ComplianceStatus
 ARINC429SensorInputAdapter::getComplianceStatus() const {
     ComplianceStatus status;
@@ -2134,6 +2201,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     SensorDataMapping fused_mapping;
     std::vector<ap::SensorInterface::RedundantSourceSample> source_samples;
     std::vector<std::string> expected_fep_source_names;
+    std::vector<std::string> fcc_source_names;
     const auto sort_source_names = [this](std::vector<std::string>& names) {
         const auto priority = [this](const std::string& source_name) {
             const auto found = std::find(
@@ -2178,18 +2246,16 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         fused_mapping = fuseSensorMappingsLocked();
         source_samples.reserve(source_sensor_data_.size());
         for (const auto& entry : source_sensor_data_) {
+            fcc_source_names.push_back(entry.first);
             ap::SensorInterface::RedundantSourceSample sample;
             sample.interface_name = entry.first;
             sample.sensor_data = entry.second.sensor_data;
             source_samples.push_back(std::move(sample));
         }
+        sort_source_names(fcc_source_names);
 
         if (expected_fep_source_names.empty()) {
-            expected_fep_source_names.reserve(source_sensor_data_.size());
-            for (const auto& entry : source_sensor_data_) {
-                expected_fep_source_names.push_back(entry.first);
-            }
-            sort_source_names(expected_fep_source_names);
+            expected_fep_source_names = fcc_source_names;
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -2253,19 +2319,9 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
                 ? sensor_interface->updateFromRedundantSources(
                       source_samples, sensor_data)
                 : sensor_interface->update(sensor_data);
-        if (sensor_status != ap::StatusCode::OK) {
-            return;
+        if (sensor_status == ap::StatusCode::OK) {
+            sensor_data = sensor_interface->getSensorData();
         }
-        sensor_data = sensor_interface->getSensorData();
-    }
-
-    if (!sensor_data.airspeed_valid &&
-        !sensor_data.altitude_valid &&
-        !sensor_data.attitude_valid &&
-        !sensor_data.aoa_valid &&
-        !sensor_data.rates_valid &&
-        !sensor_data.gps_valid) {
-        return;
     }
 
     if (fcc && fep_source_activity) {
@@ -2293,53 +2349,31 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     record_sensor_timing("INERTIAL_SECONDARY");
 
     if (fcc) {
-        if (expected_fep_source_names.empty() ||
-            (config_.require_redundant_sources &&
-             expected_fep_source_names.size() < 2)) {
-            return;
-        }
+        const bool enough_sources_for_redundancy =
+            !config_.require_redundant_sources || fcc_source_names.size() >= 2;
+        const std::vector<ap::SensorData> selected_samples =
+            enough_sources_for_redundancy
+                ? selectFCCSensorInputs(fcc_source_names)
+                : std::vector<ap::SensorData>{};
 
-        if (expected_fep_source_names.size() < 2) {
-            auto validated_sample = getValidatedSensorDataForSource(
-                expected_fep_source_names.front());
-            if (!validated_sample) {
-                return;
-            }
-
-            const ap::StatusCode result = fcc->updateSensorData(*validated_sample);
+        if (selected_samples.size() == 1) {
+            const ap::StatusCode result =
+                fcc->updateSensorData(selected_samples.front());
             if (result == ap::StatusCode::OK) {
                 total_fcc_updates_.fetch_add(1);
                 last_fcc_update_ = std::chrono::steady_clock::now();
             } else {
                 missed_updates_.fetch_add(1);
             }
-            return;
-        }
-
-        std::vector<ap::SensorData> channel_sensor_data;
-        channel_sensor_data.reserve(2);
-        for (size_t channel = 0; channel < 2; ++channel) {
-            const std::string& source_id = expected_fep_source_names[channel];
-            auto validated_sample = getValidatedSensorDataForSource(source_id);
-            if (validated_sample) {
-                channel_sensor_data.push_back(std::move(*validated_sample));
-                continue;
+        } else if (selected_samples.size() == 2) {
+            const ap::StatusCode result =
+                fcc->updateRedundantSensorData(selected_samples);
+            if (result == ap::StatusCode::OK) {
+                total_fcc_updates_.fetch_add(1);
+                last_fcc_update_ = std::chrono::steady_clock::now();
+            } else {
+                missed_updates_.fetch_add(1);
             }
-
-            ap::SensorData invalid_sample;
-            invalid_sample.origin =
-                ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-            invalid_sample.fusion_metadata.origin =
-                ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-            invalid_sample.fusion_metadata.source_id = source_id;
-            channel_sensor_data.push_back(std::move(invalid_sample));
-        }
-
-        ap::StatusCode result =
-            fcc->updateRedundantSensorData(channel_sensor_data);
-        if (result == ap::StatusCode::OK) {
-            total_fcc_updates_.fetch_add(1);
-            last_fcc_update_ = std::chrono::steady_clock::now();
         }
     }
 

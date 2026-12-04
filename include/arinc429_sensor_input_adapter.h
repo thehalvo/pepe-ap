@@ -223,8 +223,8 @@ public:
      * @brief Connect to Flight Control Computer for sensor data delivery
      *
      * Sets up the FCC as the destination for ARINC 429 sourced sensor data.
-     * The adapter will forward a separately validated sample from each bus to
-     * the FCC at minimum 50 Hz.
+     * The adapter selects fresh validated source samples independently of the
+     * voted mapping provided to the sensor interface.
      *
      * @param fcc Flight Control Computer instance
      * @return Status code indicating success or failure
@@ -435,6 +435,8 @@ private:
     SensorDataMapping fuseSensorMappingsLocked() const;
     SensorDataMapping selectAuthoritativeSensorMappingLocked(
         const std::vector<std::string>& rejected_sources) const;
+    std::vector<ap::SensorData> selectFCCSensorInputs(
+        const std::vector<std::string>& source_candidates) const;
     bool hasRedundantSourcesLocked(size_t& active_source_count) const;
 
     static bool isAirDataLabel(uint8_t label);
