@@ -170,6 +170,7 @@ public:
         std::chrono::steady_clock::time_point ground_speed_timestamp;
         std::chrono::steady_clock::time_point latitude_timestamp;
         std::chrono::steady_clock::time_point longitude_timestamp;
+        std::chrono::steady_clock::time_point gps_horizontal_accuracy_timestamp;
         std::chrono::steady_clock::time_point mach_timestamp;
     };
 

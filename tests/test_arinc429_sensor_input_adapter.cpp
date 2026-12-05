@@ -574,6 +574,55 @@ TEST_F(ARINC429SensorInputAdapterTest, StopsSendingStaleSensorFieldsToFCC) {
     fcc->stop();
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, VotedFusionRejectsStaleMeasurementsAfterUnrelatedUpdates) {
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = std::chrono::milliseconds(100);
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config arinc_config;
+    arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto arinc_interface = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(arinc_config));
+    ASSERT_NE(arinc_interface, nullptr);
+    ASSERT_EQ(arinc_interface->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("fusion_freshness_source", arinc_interface),
+              StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    ASSERT_EQ(arinc_interface->transmitAirspeed(215.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitAngleOfAttack(8.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitAltitude(12000.0), StatusCode::OK);
+
+    bool initial_measurements_received = false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        const auto initial_mapping = adapter.getCurrentSensorData();
+        if (initial_mapping.sensor_data.airspeed_valid &&
+            initial_mapping.sensor_data.aoa_valid &&
+            initial_mapping.sensor_data.altitude_valid) {
+            initial_measurements_received = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(initial_measurements_received);
+
+    std::this_thread::sleep_for(adapter_config.stale_data_timeout +
+                                std::chrono::milliseconds(20));
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        ASSERT_EQ(arinc_interface->transmitAltitude(12000.0), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const auto fused_mapping = adapter.getCurrentSensorData();
+    EXPECT_FALSE(fused_mapping.sensor_data.airspeed_valid);
+    EXPECT_FALSE(fused_mapping.sensor_data.aoa_valid);
+    EXPECT_TRUE(fused_mapping.sensor_data.altitude_valid);
+
+    adapter.stopReception();
+    arinc_interface->shutdown();
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, AvionicsBusKeepsFusedDataOutOfFCC) {
     avionics::AvionicsBusManager::Config bus_config;
     bus_config.integrate_with_sensors = false;

@@ -1090,6 +1090,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
                 valid_accuracy;
             current_sensor_data_.sensor_data.gps_horizontal_accuracy_meters =
                 valid_accuracy ? horizontal_protection_level_m : 0.0;
+            current_sensor_data_.gps_horizontal_accuracy_timestamp = now;
             break;
         }
 
@@ -1458,6 +1459,11 @@ ARINC429SensorInputAdapter::SensorDataMapping
 ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     const auto now = std::chrono::steady_clock::now();
     const auto zero_time = std::chrono::steady_clock::time_point{};
+    const auto is_fresh_sample = [now, zero_time, this](
+                                     std::chrono::steady_clock::time_point timestamp) {
+        return timestamp != zero_time && now >= timestamp &&
+               now - timestamp <= config_.stale_data_timeout;
+    };
     std::vector<const SensorDataMapping*> active_sources;
     active_sources.reserve(source_sensor_data_.size());
     std::unordered_map<const SensorDataMapping*, std::string> source_names;
@@ -1479,8 +1485,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
                               source.longitude_from_arinc ||
                               source.sensor_data.gps_horizontal_accuracy_valid ||
                               source.mach_from_arinc;
-        const bool is_fresh = source.mapping_timestamp != zero_time &&
-                              now - source.mapping_timestamp <= config_.stale_data_timeout;
+        const bool is_fresh = is_fresh_sample(source.mapping_timestamp);
         if (has_data && is_fresh) {
             active_sources.push_back(&source);
             source_names.emplace(&source, entry.first);
@@ -1523,7 +1528,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     const auto make_measurement = [&](const SensorDataMapping* source,
                                       const char* field_name,
                                       double value,
-                                      bool valid) {
+                                      bool valid,
+                                      std::chrono::steady_clock::time_point timestamp) {
         ap::SensorMeasurement measurement;
         measurement.sensor_id = source_names.at(source) + "." + field_name;
         measurement.value = value;
@@ -1532,9 +1538,10 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
                     source->sensor_data.noiseLevel >= 0.0
                 ? source->sensor_data.noiseLevel
                 : 0.0;
-        measurement.timestamp = source->mapping_timestamp;
+        measurement.timestamp = timestamp;
         measurement.quality_factor = sensor_quality(source->sensor_data);
-        measurement.is_valid = valid && std::isfinite(value);
+        measurement.is_valid = valid && is_fresh_sample(timestamp) &&
+                               std::isfinite(value);
         if (!measurement.is_valid) {
             measurement.health = ap::SensorHealth::FAILED;
         } else if (measurement.quality_factor >= 0.8) {
@@ -1689,6 +1696,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     const auto fuse_scalar = [&](const auto& has_source,
                                  const auto& is_valid,
                                  const auto& get_value,
+                                 const auto& get_timestamp,
                                  const char* field_name,
                                  double tolerance) {
         std::vector<ap::SensorMeasurement> measurements;
@@ -1699,7 +1707,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
             }
             const double value = get_value(*source);
             measurements.push_back(make_measurement(
-                source, field_name, value, is_valid(*source)));
+                source, field_name, value, is_valid(*source),
+                get_timestamp(*source)));
         }
         return finalize_fusion(measurements, tolerance);
     };
@@ -1707,6 +1716,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     const auto fuse_heading = [&](const auto& has_source,
                                   const auto& is_valid,
                                   const auto& get_value,
+                                  const auto& get_timestamp,
                                   double tolerance) {
         std::vector<ap::SensorMeasurement> measurements;
         measurements.reserve(active_sources.size());
@@ -1723,7 +1733,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
                 normalized += 360.0;
             }
             measurements.push_back(make_measurement(
-                source, "heading", normalized, is_valid(*source)));
+                source, "heading", normalized, is_valid(*source),
+                get_timestamp(*source)));
         }
         if (measurements.empty()) {
             return FusionValue{};
@@ -1806,6 +1817,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.airspeed;
         },
+        [](const SensorDataMapping& source) {
+            return source.airspeed_timestamp;
+        },
         "airspeed",
         3.0);
     apply_quality(airspeed);
@@ -1825,6 +1839,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         },
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.altitude;
+        },
+        [](const SensorDataMapping& source) {
+            return source.altitude_timestamp;
         },
         "altitude",
         100.0);
@@ -1846,6 +1863,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.attitude.pitch;
         },
+        [](const SensorDataMapping& source) {
+            return source.pitch_timestamp;
+        },
         "pitch",
         0.5);
     apply_quality(pitch);
@@ -1865,6 +1885,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.attitude.roll;
         },
+        [](const SensorDataMapping& source) {
+            return source.roll_timestamp;
+        },
         "roll",
         0.5);
     apply_quality(roll);
@@ -1883,6 +1906,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         },
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.attitude.yaw;
+        },
+        [](const SensorDataMapping& source) {
+            return source.heading_timestamp;
         },
         1.0);
     apply_quality(heading);
@@ -1906,6 +1932,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.angle_of_attack;
         },
+        [](const SensorDataMapping& source) {
+            return source.aoa_timestamp;
+        },
         "angle_of_attack",
         1.0);
     apply_quality(aoa);
@@ -1926,6 +1955,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.vertical_speed;
         },
+        [](const SensorDataMapping& source) {
+            return source.vertical_speed_timestamp;
+        },
         "vertical_speed",
         100.0);
     apply_quality(vertical_speed);
@@ -1944,6 +1976,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.pitch_rate;
         },
+        [](const SensorDataMapping& source) {
+            return source.pitch_rate_timestamp;
+        },
         "pitch_rate",
         5.0);
     const FusionValue roll_rate = fuse_scalar(
@@ -1956,6 +1991,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.roll_rate;
         },
+        [](const SensorDataMapping& source) {
+            return source.roll_rate_timestamp;
+        },
         "roll_rate",
         5.0);
     const FusionValue yaw_rate = fuse_scalar(
@@ -1967,6 +2005,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         },
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.yaw_rate;
+        },
+        [](const SensorDataMapping& source) {
+            return source.yaw_rate_timestamp;
         },
         "yaw_rate",
         5.0);
@@ -1991,6 +2032,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.ground_speed;
         },
+        [](const SensorDataMapping& source) {
+            return source.ground_speed_timestamp;
+        },
         "ground_speed",
         5.0);
     apply_quality(ground_speed);
@@ -2009,6 +2053,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.position.latitude;
         },
+        [](const SensorDataMapping& source) {
+            return source.latitude_timestamp;
+        },
         "latitude",
         0.001);
     const FusionValue longitude = fuse_scalar(
@@ -2020,6 +2067,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         },
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.position.longitude;
+        },
+        [](const SensorDataMapping& source) {
+            return source.longitude_timestamp;
         },
         "longitude",
         0.001);
@@ -2037,6 +2087,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         for (const SensorDataMapping* source : active_sources) {
             if (!source->latitude_from_arinc ||
                 !source->longitude_from_arinc ||
+                !is_fresh_sample(source->latitude_timestamp) ||
+                !is_fresh_sample(source->longitude_timestamp) ||
+                !is_fresh_sample(source->gps_horizontal_accuracy_timestamp) ||
                 !source->sensor_data.gps_valid ||
                 !source->sensor_data.gps_horizontal_accuracy_valid ||
                 !std::isfinite(
@@ -2066,6 +2119,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         },
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.mach_number;
+        },
+        [](const SensorDataMapping& source) {
+            return source.mach_timestamp;
         },
         "mach",
         0.02);
@@ -2109,6 +2165,11 @@ bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
     size_t& active_source_count) const {
     const auto now = std::chrono::steady_clock::now();
     const auto zero_time = std::chrono::steady_clock::time_point{};
+    const auto is_fresh_sample = [now, zero_time, this](
+                                     std::chrono::steady_clock::time_point timestamp) {
+        return timestamp != zero_time && now >= timestamp &&
+               now - timestamp <= config_.stale_data_timeout;
+    };
     std::vector<const SensorDataMapping*> active_sources;
     active_sources.reserve(source_sensor_data_.size());
 
@@ -2121,10 +2182,7 @@ bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
                               source.rates_from_arinc ||
                               source.latitude_from_arinc ||
                               source.longitude_from_arinc;
-        const bool fresh = source.mapping_timestamp != zero_time &&
-                           now >= source.mapping_timestamp &&
-                           now - source.mapping_timestamp <=
-                               config_.stale_data_timeout;
+        const bool fresh = is_fresh_sample(source.mapping_timestamp);
         if (has_data && fresh) {
             active_sources.push_back(&source);
         }
@@ -2141,38 +2199,48 @@ bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
     };
 
     const size_t airspeed_sources = count_sources(
-        [](const SensorDataMapping* source) {
+        [&is_fresh_sample](const SensorDataMapping* source) {
             return source->airspeed_from_arinc &&
-                   source->sensor_data.airspeed_valid;
+                   source->sensor_data.airspeed_valid &&
+                   is_fresh_sample(source->airspeed_timestamp);
         });
     const size_t altitude_sources = count_sources(
-        [](const SensorDataMapping* source) {
+        [&is_fresh_sample](const SensorDataMapping* source) {
             return source->altitude_from_arinc &&
-                   source->sensor_data.altitude_valid;
+                   source->sensor_data.altitude_valid &&
+                   is_fresh_sample(source->altitude_timestamp);
         });
     const size_t pitch_sources = count_sources(
-        [](const SensorDataMapping* source) {
-            return source->pitch_from_arinc;
+        [&is_fresh_sample](const SensorDataMapping* source) {
+            return source->pitch_from_arinc &&
+                   is_fresh_sample(source->pitch_timestamp);
         });
     const size_t roll_sources = count_sources(
-        [](const SensorDataMapping* source) {
-            return source->roll_from_arinc;
+        [&is_fresh_sample](const SensorDataMapping* source) {
+            return source->roll_from_arinc &&
+                   is_fresh_sample(source->roll_timestamp);
         });
     const size_t aoa_sources = count_sources(
-        [](const SensorDataMapping* source) {
-            return source->aoa_from_arinc && source->sensor_data.aoa_valid;
+        [&is_fresh_sample](const SensorDataMapping* source) {
+            return source->aoa_from_arinc && source->sensor_data.aoa_valid &&
+                   is_fresh_sample(source->aoa_timestamp);
         });
     const size_t rates_sources = count_sources(
-        [](const SensorDataMapping* source) {
-            return source->rates_from_arinc && source->sensor_data.rates_valid;
+        [&is_fresh_sample](const SensorDataMapping* source) {
+            return source->rates_from_arinc && source->sensor_data.rates_valid &&
+                   is_fresh_sample(source->pitch_rate_timestamp) &&
+                   is_fresh_sample(source->roll_rate_timestamp) &&
+                   is_fresh_sample(source->yaw_rate_timestamp);
         });
     const size_t latitude_sources = count_sources(
-        [](const SensorDataMapping* source) {
-            return source->latitude_from_arinc;
+        [&is_fresh_sample](const SensorDataMapping* source) {
+            return source->latitude_from_arinc &&
+                   is_fresh_sample(source->latitude_timestamp);
         });
     const size_t longitude_sources = count_sources(
-        [](const SensorDataMapping* source) {
-            return source->longitude_from_arinc;
+        [&is_fresh_sample](const SensorDataMapping* source) {
+            return source->longitude_from_arinc &&
+                   is_fresh_sample(source->longitude_timestamp);
         });
 
     return airspeed_sources >= 2 && altitude_sources >= 2 &&
