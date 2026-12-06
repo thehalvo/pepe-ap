@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "data_fusion.h"
+#include "sensor_coordinate_transform.h"
 #include <chrono>
 #include <thread>
 
@@ -117,6 +118,73 @@ TEST_F(EnhancedKalmanFilterTest, ValidSensorDataUpdateTest) {
     EXPECT_EQ(1, metrics.total_updates);
     EXPECT_GT(metrics.last_update_latency_ms, 0.0);
     EXPECT_LT(metrics.last_update_latency_ms, 50.0); // Should meet timing requirement
+}
+
+TEST_F(EnhancedKalmanFilterTest, FusesGpsPositionWithInertialVelocity) {
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->initialize());
+
+    const auto make_navigation_data = [](double latitude_deg,
+                                         double north_velocity_ms) {
+        SensorData data;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.rates_valid = true;
+        data.gps_valid = true;
+        data.inertial_velocity_valid = true;
+        data.state.airspeed = 200.0;
+        data.state.altitude = 10000.0;
+        data.state.attitude.pitch = 1.0;
+        data.state.attitude.roll = 0.5;
+        data.state.attitude.yaw = 90.0;
+        data.state.heading = 90.0;
+        data.state.angle_of_attack = 2.0;
+        data.state.pitch_rate = 0.0;
+        data.state.roll_rate = 0.0;
+        data.state.yaw_rate = 0.0;
+        data.state.nx = 0.0;
+        data.state.ny = 0.0;
+        data.state.nz = 1.0;
+        data.state.position.latitude = latitude_deg;
+        data.state.position.longitude = -90.0;
+        data.state.position.altitude = data.state.altitude;
+        data.state.position_ecef_valid = true;
+        data.state.velocity_x = north_velocity_ms;
+        data.state.velocity_y = 4.0;
+        data.state.velocity_z = 1.0;
+        sensor_coordinates::Vector3 ecef_position;
+        const bool mapped = sensor_coordinates::geodeticToEcef(
+            latitude_deg, -90.0,
+            data.state.altitude * sensor_coordinates::METERS_PER_FOOT,
+            ecef_position);
+        if (mapped) {
+            data.state.position_x = ecef_position.x;
+            data.state.position_y = ecef_position.y;
+            data.state.position_z = ecef_position.z;
+        }
+        return data;
+    };
+
+    SensorData first = make_navigation_data(45.0, 100.0);
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(first));
+    const AircraftState initial_state = kalman_filter_->getFilteredState();
+    ASSERT_TRUE(initial_state.position_ecef_valid);
+    EXPECT_NEAR(initial_state.position.latitude, 45.0, 1.0e-6);
+    EXPECT_NEAR(initial_state.position.longitude, -90.0, 1.0e-6);
+    EXPECT_NEAR(initial_state.altitude, 10000.0, 0.1);
+    EXPECT_NEAR(initial_state.velocity_x, 100.0, 1.0e-6);
+    EXPECT_NEAR(initial_state.velocity_y, 4.0, 1.0e-6);
+
+    SensorData next = make_navigation_data(45.0001, 110.0);
+    next.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(next));
+    const AircraftState fused_state = kalman_filter_->getFilteredState();
+    EXPECT_GT(fused_state.position.latitude, initial_state.position.latitude);
+    EXPECT_LT(fused_state.position.latitude, next.state.position.latitude);
+    EXPECT_NEAR(fused_state.altitude, 10000.0, 0.1);
+    EXPECT_GT(fused_state.velocity_x, initial_state.velocity_x);
+    EXPECT_LT(fused_state.velocity_x, next.state.velocity_x);
 }
 
 // Test filter behavior with invalid sensor data

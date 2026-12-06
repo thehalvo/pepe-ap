@@ -83,7 +83,7 @@ inline bool sensorDataHasValidFields(const SensorData& data) {
            data.aoa_valid || data.sideslip_valid || data.rates_valid ||
            data.gps_valid || data.weather_radar_valid ||
            data.radio_altimeter_valid || data.windshear_detection_valid ||
-           data.temperature_valid;
+           data.temperature_valid || data.inertial_velocity_valid;
 }
 
 inline void mergeSensorFusionMetadata(SensorFusionMetadata& target,

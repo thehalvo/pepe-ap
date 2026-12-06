@@ -437,6 +437,54 @@ TEST(DataFusionManagerDefaultConfigurationTest, CreatesRedundantKalmanFilters) {
     EXPECT_TRUE(metrics.filters_consistent);
 }
 
+TEST(DataFusionManagerDefaultConfigurationTest, FeedsIndependentSourceStreams) {
+    DataFusionManager manager;
+    auto primary_filter = std::make_unique<MockDataFusionFilter>();
+    auto secondary_filter = std::make_unique<MockDataFusionFilter>();
+    MockDataFusionFilter* primary_filter_ptr = primary_filter.get();
+    MockDataFusionFilter* secondary_filter_ptr = secondary_filter.get();
+    ASSERT_EQ(manager.addFilter(std::move(primary_filter)), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::move(secondary_filter)), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    const auto make_source_data = [](const std::string& source_id,
+                                     double position_x,
+                                     double north_velocity) {
+        SensorData data;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.rates_valid = true;
+        data.state.airspeed = 220.0;
+        data.state.altitude = 12000.0;
+        data.state.attitude.pitch = 1.5;
+        data.state.attitude.roll = 0.5;
+        data.state.attitude.yaw = 30.0;
+        data.state.position_x = position_x;
+        data.state.velocity_x = north_velocity;
+        data.fusion_metadata.source_id = source_id;
+        data.fusion_metadata.contributing_sources = {source_id};
+        data.fusion_metadata.valid = true;
+        data.fusion_metadata.quality_factor = 1.0;
+        data.fusion_metadata.confidence = 1.0;
+        return data;
+    };
+
+    std::vector<DataFusionManager::SensorChannelInput> inputs;
+    inputs.push_back({"SENSOR_PRIMARY", make_source_data("SENSOR_PRIMARY", 10.0, 120.0), true});
+    inputs.push_back({"SENSOR_SECONDARY", make_source_data("SENSOR_SECONDARY", 20.0, 125.0), true});
+
+    ASSERT_EQ(manager.updateWithIndependentSources(inputs), StatusCode::OK);
+    EXPECT_EQ(primary_filter_ptr->getLastInput().fusion_metadata.source_id,
+              "SENSOR_PRIMARY");
+    EXPECT_EQ(secondary_filter_ptr->getLastInput().fusion_metadata.source_id,
+              "SENSOR_SECONDARY");
+    EXPECT_DOUBLE_EQ(primary_filter_ptr->getLastInput().state.position_x, 10.0);
+    EXPECT_DOUBLE_EQ(secondary_filter_ptr->getLastInput().state.position_x, 20.0);
+    EXPECT_DOUBLE_EQ(primary_filter_ptr->getLastInput().state.velocity_x, 120.0);
+    EXPECT_DOUBLE_EQ(secondary_filter_ptr->getLastInput().state.velocity_x, 125.0);
+}
+
 TEST(AircraftStatePublisherTest, PublishesValidatedStateWithSequenceAndFreshness) {
     AircraftStatePublisher publisher;
     AircraftState state;

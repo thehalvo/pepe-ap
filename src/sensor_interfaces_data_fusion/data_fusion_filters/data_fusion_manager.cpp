@@ -1,5 +1,6 @@
 #include "data_fusion.h"
 #include "sensor_fusion_metadata.h"
+#include "sensor_coordinate_transform.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -223,6 +224,111 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     return StatusCode::OK;
 }
 
+StatusCode DataFusionManager::updateWithIndependentSources(
+    const std::vector<SensorChannelInput>& source_inputs) {
+    const auto update_start = std::chrono::steady_clock::now();
+
+    std::vector<double> configured_weights;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        configured_weights = filter_weights_;
+    }
+
+    std::vector<AircraftState> states;
+    std::vector<double> weights;
+    std::vector<SensorData> accepted_inputs;
+    std::vector<std::string> seen_source_ids;
+    states.reserve(filters_.size());
+    weights.reserve(filters_.size());
+    accepted_inputs.reserve(filters_.size());
+    seen_source_ids.reserve(source_inputs.size());
+    StatusCode first_filter_error = StatusCode::ERROR_GENERAL;
+
+    for (std::size_t filter_index = 0;
+         filter_index < filters_.size();
+         ++filter_index) {
+        SensorData filter_input;
+        bool input_available = false;
+        if (filter_index < source_inputs.size()) {
+            const SensorChannelInput& channel = source_inputs[filter_index];
+            const bool source_is_unique = !channel.source_id.empty() &&
+                std::find(seen_source_ids.begin(), seen_source_ids.end(),
+                          channel.source_id) == seen_source_ids.end();
+            if (source_is_unique) {
+                seen_source_ids.push_back(channel.source_id);
+            }
+            input_available = channel.valid && source_is_unique;
+            if (input_available) {
+                filter_input = channel.sensor_data;
+                if (filter_input.fusion_metadata.source_id.empty()) {
+                    filter_input.fusion_metadata.source_id = channel.source_id;
+                }
+                prepareSensorFusionMetadata(filter_input, channel.source_id);
+                if (hasGPSAccuracyViolation(filter_input)) {
+                    rejectGPSInput(filter_input);
+                }
+            }
+        }
+
+        const StatusCode result = filters_[filter_index]->update(filter_input);
+        if (input_available && result == StatusCode::OK &&
+            filters_[filter_index]->isValid()) {
+            const AircraftState state =
+                filters_[filter_index]->getFilteredState();
+            const double configured_weight = filter_index < configured_weights.size()
+                ? configured_weights[filter_index]
+                : 1.0;
+            const double filter_weight =
+                filters_[filter_index]->getFusionWeight();
+            const double weight = configured_weight * filter_weight *
+                                  stateQuality(state);
+            if (std::isfinite(weight) && weight > 0.0) {
+                states.push_back(state);
+                weights.push_back(weight);
+                accepted_inputs.push_back(filter_input);
+            }
+        } else if (result != StatusCode::OK &&
+                   first_filter_error == StatusCode::ERROR_GENERAL) {
+            first_filter_error = result;
+        }
+    }
+
+    if (states.empty()) {
+        return first_filter_error;
+    }
+
+    AircraftState combined_state = combineStates(states, weights);
+    combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    SensorFusionMetadata fused_metadata;
+    for (const SensorData& input : accepted_inputs) {
+        SensorData normalized_input = input;
+        prepareSensorFusionMetadata(normalized_input);
+        mergeSensorFusionMetadata(fused_metadata,
+                                  normalized_input.fusion_metadata);
+    }
+    if (fused_metadata.valid) {
+        fused_metadata.fusion_time = combined_state.timestamp;
+    }
+    applyStateQuality(fused_metadata, combined_state);
+    fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+
+    performCrossValidation(states);
+    validateAccuracyRequirements(combined_state, states);
+
+    const auto update_end = std::chrono::steady_clock::now();
+    const double latency = std::chrono::duration<double, std::milli>(
+        update_end - update_start).count();
+    if (latency > 50.0) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+
+    const StatusCode publish_status =
+        state_publisher_.publish(combined_state, fused_metadata);
+    return publish_status == StatusCode::OK
+        ? StatusCode::OK
+        : publish_status;
+}
+
 StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data) {
     auto update_start = std::chrono::steady_clock::now();
     SensorData rejected_sensor_data;
@@ -383,6 +489,7 @@ bool DataFusionManager::hasGPSAccuracyViolation(const SensorData& sensor_data) {
 
 void DataFusionManager::rejectGPSInput(SensorData& sensor_data) {
     sensor_data.gps_valid = false;
+    sensor_data.state.position_ecef_valid = false;
     sensor_data.signalQuality = std::min(
         clampSensorQuality(sensor_data.signalQuality), 0.75);
     sensor_data.state.sensor_degradation = std::max(
@@ -622,6 +729,19 @@ AircraftState DataFusionManager::combineStates(
         [](const AircraftState& state) { return state.velocity_y; }, 5.0);
     combined.velocity_z = fuse_linear(
         [](const AircraftState& state) { return state.velocity_z; }, 5.0);
+    combined.position_ecef_valid = std::all_of(
+        states.begin(), states.begin() + estimate_count,
+        [](const AircraftState& state) { return state.position_ecef_valid; });
+    if (combined.position_ecef_valid) {
+        sensor_coordinates::GeodeticPosition geodetic_position;
+        if (sensor_coordinates::ecefToGeodetic(
+                {combined.position_x, combined.position_y,
+                 combined.position_z}, geodetic_position)) {
+            combined.position.latitude = geodetic_position.latitude_deg;
+            combined.position.longitude = geodetic_position.longitude_deg;
+        }
+    }
+    combined.position.altitude = combined.altitude;
     combined.radar_altitude = fuse_linear(
         [](const AircraftState& state) { return state.radar_altitude; }, 25.0);
     combined.vertical_speed = fuse_linear(

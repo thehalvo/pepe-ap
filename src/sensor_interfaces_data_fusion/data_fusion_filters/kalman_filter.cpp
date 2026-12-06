@@ -1,5 +1,6 @@
 #include "data_fusion.h"
 #include "certification.h"  // For DO-178C requirement traceability
+#include "sensor_coordinate_transform.h"
 #include <cmath>
 #include <iostream>
 #include <algorithm>
@@ -111,6 +112,8 @@ KalmanFilter::KalmanFilter()
     last_wy_ = 0.0;
     last_wz_ = 0.0;
     gps_available_ = false;
+    gps_position_initialized_ = false;
+    velocity_initialized_ = false;
     
     // Initialize matrices
     initializeMatrices();
@@ -127,6 +130,7 @@ StatusCode KalmanFilter::initialize() {
     x_(QUAT_X) = 0.0;
     x_(QUAT_Y) = 0.0;
     x_(QUAT_Z) = 0.0;
+    filtered_state_ = AircraftState{};
     
     // Reset covariance matrix with initial uncertainty
     P_.setIdentity();
@@ -150,6 +154,8 @@ StatusCode KalmanFilter::initialize() {
     last_wy_ = 0.0;
     last_wz_ = 0.0;
     gps_available_ = false;
+    gps_position_initialized_ = false;
+    velocity_initialized_ = false;
     
     initialized_ = true;
     valid_ = false;
@@ -241,13 +247,36 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
         if (sensor_data.gps_valid) {
             x_(POS_X) = sensor_data.state.position_x;
             x_(POS_Y) = sensor_data.state.position_y;
+            x_(POS_Z) = sensor_data.state.position_ecef_valid
+                ? sensor_data.state.position_z
+                : sensor_data.state.altitude;
+            gps_position_initialized_ = true;
+        } else {
             x_(POS_Z) = sensor_data.state.altitude;
+        }
+        if (sensor_data.inertial_velocity_valid &&
+            sensor_data.state.position_ecef_valid) {
+            sensor_coordinates::Vector3 velocity_ecef;
+            const sensor_coordinates::Vector3 velocity_ned{
+                sensor_data.state.velocity_x,
+                sensor_data.state.velocity_y,
+                sensor_data.state.velocity_z};
+            if (sensor_coordinates::nedVelocityToEcef(
+                    sensor_data.state.position.latitude,
+                    sensor_data.state.position.longitude,
+                    velocity_ned, velocity_ecef)) {
+                x_(VEL_X) = velocity_ecef.x;
+                x_(VEL_Y) = velocity_ecef.y;
+                x_(VEL_Z) = velocity_ecef.z;
+                velocity_initialized_ = true;
+            }
+        } else if (sensor_data.inertial_velocity_valid ||
+                   (sensor_data.gps_valid &&
+                    !sensor_data.state.position_ecef_valid)) {
             x_(VEL_X) = sensor_data.state.velocity_x;
             x_(VEL_Y) = sensor_data.state.velocity_y;
             x_(VEL_Z) = sensor_data.state.velocity_z;
-        } else {
-            // Use altitude from barometric sensor
-            x_(POS_Z) = sensor_data.state.altitude;
+            velocity_initialized_ = true;
         }
         
         // Initialize attitude from attitude sensors
@@ -279,6 +308,8 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
         x_(BIAS_AZ) = -sensor_data.state.nz * 9.81;
         
         valid_ = true;
+        filtered_state_.position_ecef_valid =
+            sensor_data.state.position_ecef_valid;
         reconcileStateWithMeasurements(sensor_data);
         
         auto update_end = std::chrono::steady_clock::now();
@@ -289,6 +320,27 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
     }
     
     // Prediction step
+    if (sensor_data.gps_valid && !gps_position_initialized_) {
+        x_(POS_X) = sensor_data.state.position_x;
+        x_(POS_Y) = sensor_data.state.position_y;
+        x_(POS_Z) = sensor_data.state.position_ecef_valid
+            ? sensor_data.state.position_z
+            : sensor_data.state.altitude;
+        P_.block<3, 3>(POS_X, POS_X) = Eigen::Matrix3d::Identity() * 100.0;
+        gps_position_initialized_ = true;
+        filtered_state_.position_ecef_valid =
+            sensor_data.state.position_ecef_valid;
+    }
+    const bool has_velocity_measurement =
+        sensor_data.inertial_velocity_valid ||
+        (sensor_data.gps_valid && !sensor_data.state.position_ecef_valid);
+    if (has_velocity_measurement && !velocity_initialized_) {
+        const Eigen::VectorXd measurement =
+            createMeasurementVector(sensor_data);
+        x_.segment<3>(VEL_X) = measurement.segment<3>(MEAS_VELOCITY_X);
+        P_.block<3, 3>(VEL_X, VEL_X) = Eigen::Matrix3d::Identity();
+        velocity_initialized_ = true;
+    }
     predict(dt);
     
     // Correction step
@@ -320,11 +372,8 @@ void KalmanFilter::predict(double dt) {
     // For quaternion, use proper integration with angular rates
     Eigen::VectorXd x_pred = x_;
     
-    if (gps_available_) {
-        x_pred.segment<3>(POS_X) = x_.segment<3>(POS_X) + x_.segment<3>(VEL_X) * dt;
-    } else {
-        x_pred.segment<3>(POS_X) = x_.segment<3>(POS_X);
-    }
+    x_pred.segment<3>(POS_X) =
+        x_.segment<3>(POS_X) + x_.segment<3>(VEL_X) * dt;
     
     // Velocity remains unchanged (no acceleration model)
     x_pred.segment<3>(VEL_X) = x_.segment<3>(VEL_X);
@@ -383,8 +432,44 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
     // Create observation matrix
     H_ = createObservationMatrix();
 
+    const bool position_measurement_available = sensor_data.gps_valid;
+    const bool velocity_measurement_available =
+        sensor_data.inertial_velocity_valid ||
+        (sensor_data.gps_valid && !sensor_data.state.position_ecef_valid);
+    for (int axis = 0; axis < 3; ++axis) {
+        const int position_measurement = MEAS_POSITION_X + axis;
+        const int velocity_measurement = MEAS_VELOCITY_X + axis;
+        H_.row(position_measurement).setZero();
+        H_.row(velocity_measurement).setZero();
+        R_(position_measurement, position_measurement) = 1.0e12;
+        R_(velocity_measurement, velocity_measurement) = 1.0e12;
+        if (position_measurement_available) {
+            H_(position_measurement, POS_X + axis) = 1.0;
+            const double horizontal_sigma =
+                sensor_data.gps_horizontal_accuracy_valid &&
+                        std::isfinite(sensor_data.gps_horizontal_accuracy_meters)
+                    ? std::max(1.0,
+                               sensor_data.gps_horizontal_accuracy_meters)
+                    : 10.0;
+            const double vertical_sigma = std::max(10.0, horizontal_sigma);
+            const double sigma = axis == 2 ? vertical_sigma : horizontal_sigma;
+            R_(position_measurement, position_measurement) = sigma * sigma;
+        }
+        if (velocity_measurement_available) {
+            H_(velocity_measurement, VEL_X + axis) = 1.0;
+            R_(velocity_measurement, velocity_measurement) = 1.0;
+        }
+    }
+    if (filtered_state_.position_ecef_valid) {
+        H_.row(MEAS_ALTITUDE).setZero();
+        R_(MEAS_ALTITUDE, MEAS_ALTITUDE) = 1.0e12;
+        H_.row(MEAS_AOA).setZero();
+        H_.row(MEAS_SIDESLIP).setZero();
+    }
+
     // Apply AoA sideslip aerodynamic coupling per DR-SIF-01
-    if (dynamic_config_.enable_aoa_sideslip_coupling) {
+    if (dynamic_config_.enable_aoa_sideslip_coupling &&
+        !filtered_state_.position_ecef_valid) {
         applyAoaSideslipCoupling(H_, sensor_data);
         updateCouplingMetrics(sensor_data);
     }
@@ -646,6 +731,47 @@ Eigen::VectorXd KalmanFilter::createMeasurementVector(const SensorData& sensor_d
     z(10) = sensor_data.state.nx * 9.81;  // Convert g to m/s²
     z(11) = sensor_data.state.ny * 9.81;
     z(12) = sensor_data.state.nz * 9.81;
+
+    z(MEAS_POSITION_X) = sensor_data.state.position_x;
+    z(MEAS_POSITION_Y) = sensor_data.state.position_y;
+    z(MEAS_POSITION_Z) = sensor_data.state.position_ecef_valid
+        ? sensor_data.state.position_z
+        : sensor_data.state.altitude;
+
+    if (sensor_data.inertial_velocity_valid &&
+        filtered_state_.position_ecef_valid) {
+        const double latitude = sensor_data.state.position_ecef_valid &&
+                                        std::isfinite(sensor_data.state.position.latitude) &&
+                                        std::abs(sensor_data.state.position.latitude) <= 90.0
+                                    ? sensor_data.state.position.latitude
+                                    : filtered_state_.position.latitude;
+        const double longitude = sensor_data.state.position_ecef_valid &&
+                                         std::isfinite(sensor_data.state.position.longitude) &&
+                                         std::abs(sensor_data.state.position.longitude) <= 180.0
+                                     ? sensor_data.state.position.longitude
+                                     : filtered_state_.position.longitude;
+        sensor_coordinates::Vector3 velocity_ecef;
+        const sensor_coordinates::Vector3 velocity_ned{
+            sensor_data.state.velocity_x,
+            sensor_data.state.velocity_y,
+            sensor_data.state.velocity_z};
+        if (sensor_coordinates::nedVelocityToEcef(
+                latitude,
+                longitude,
+                velocity_ned, velocity_ecef)) {
+            z(MEAS_VELOCITY_X) = velocity_ecef.x;
+            z(MEAS_VELOCITY_Y) = velocity_ecef.y;
+            z(MEAS_VELOCITY_Z) = velocity_ecef.z;
+        } else {
+            z(MEAS_VELOCITY_X) = 0.0;
+            z(MEAS_VELOCITY_Y) = 0.0;
+            z(MEAS_VELOCITY_Z) = 0.0;
+        }
+    } else {
+        z(MEAS_VELOCITY_X) = sensor_data.state.velocity_x;
+        z(MEAS_VELOCITY_Y) = sensor_data.state.velocity_y;
+        z(MEAS_VELOCITY_Z) = sensor_data.state.velocity_z;
+    }
     
     return z;
 }
@@ -683,10 +809,32 @@ void KalmanFilter::updateStateFromVector() {
     // Position and velocity
     filtered_state_.position_x = x_(POS_X);
     filtered_state_.position_y = x_(POS_Y);
-    filtered_state_.altitude = x_(POS_Z);
-    filtered_state_.velocity_x = x_(VEL_X);
-    filtered_state_.velocity_y = x_(VEL_Y);
-    filtered_state_.velocity_z = x_(VEL_Z);
+    filtered_state_.position_z = x_(POS_Z);
+    if (filtered_state_.position_ecef_valid) {
+        sensor_coordinates::GeodeticPosition position;
+        if (sensor_coordinates::ecefToGeodetic(
+                {x_(POS_X), x_(POS_Y), x_(POS_Z)}, position)) {
+            filtered_state_.position.latitude = position.latitude_deg;
+            filtered_state_.position.longitude = position.longitude_deg;
+            filtered_state_.altitude =
+                position.altitude_m / sensor_coordinates::METERS_PER_FOOT;
+            filtered_state_.position.altitude = filtered_state_.altitude;
+        }
+        sensor_coordinates::Vector3 velocity_ned;
+        if (sensor_coordinates::ecefVelocityToNed(
+                filtered_state_.position.latitude,
+                filtered_state_.position.longitude,
+                {x_(VEL_X), x_(VEL_Y), x_(VEL_Z)}, velocity_ned)) {
+            filtered_state_.velocity_x = velocity_ned.x;
+            filtered_state_.velocity_y = velocity_ned.y;
+            filtered_state_.velocity_z = velocity_ned.z;
+        }
+    } else {
+        filtered_state_.altitude = x_(POS_Z);
+        filtered_state_.velocity_x = x_(VEL_X);
+        filtered_state_.velocity_y = x_(VEL_Y);
+        filtered_state_.velocity_z = x_(VEL_Z);
+    }
     
     // Calculate airspeed from velocity vector
     filtered_state_.airspeed = sqrt(x_(VEL_X)*x_(VEL_X) + x_(VEL_Y)*x_(VEL_Y) + x_(VEL_Z)*x_(VEL_Z)) /
@@ -709,15 +857,20 @@ void KalmanFilter::updateStateFromVector() {
 
 void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data) {
     gps_available_ = sensor_data.gps_valid;
+    if (sensor_data.state.position_ecef_valid) {
+        filtered_state_.position_ecef_valid = true;
+    }
 
-    if (sensor_data.gps_valid) {
+    if (sensor_data.gps_valid && !sensor_data.state.position_ecef_valid &&
+        !filtered_state_.position_ecef_valid) {
         x_(POS_X) = sensor_data.state.position_x;
         x_(POS_Y) = sensor_data.state.position_y;
         x_(POS_Z) = sensor_data.state.altitude;
         x_(VEL_X) = sensor_data.state.velocity_x;
         x_(VEL_Y) = sensor_data.state.velocity_y;
         x_(VEL_Z) = sensor_data.state.velocity_z;
-    } else if (sensor_data.altitude_valid) {
+    } else if (sensor_data.altitude_valid &&
+               !filtered_state_.position_ecef_valid) {
         x_(POS_Z) = sensor_data.state.altitude;
     }
 
@@ -753,7 +906,9 @@ void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data)
     updateStateFromVector();
 
     filtered_state_.timestamp = sensor_data.timestamp;
-    filtered_state_.position_z = sensor_data.state.position_z;
+    if (!filtered_state_.position_ecef_valid) {
+        filtered_state_.position_z = sensor_data.state.position_z;
+    }
 
     if (sensor_data.attitude_valid) {
         filtered_state_.attitude = sensor_data.state.attitude;
@@ -776,13 +931,18 @@ void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data)
     if (sensor_data.sideslip_valid) {
         filtered_state_.sideslip_angle = sensor_data.state.sideslip_angle;
     }
-    if (sensor_data.gps_valid) {
+    if (sensor_data.gps_valid && !filtered_state_.position_ecef_valid) {
         filtered_state_.position_x = sensor_data.state.position_x;
         filtered_state_.position_y = sensor_data.state.position_y;
         filtered_state_.position_z = sensor_data.state.position_z;
         filtered_state_.velocity_x = sensor_data.state.velocity_x;
         filtered_state_.velocity_y = sensor_data.state.velocity_y;
         filtered_state_.velocity_z = sensor_data.state.velocity_z;
+        filtered_state_.position = sensor_data.state.position;
+    }
+    if (sensor_data.altitude_valid &&
+        !filtered_state_.position_ecef_valid) {
+        filtered_state_.position.altitude = sensor_data.state.altitude;
     }
 
     filtered_state_.nx = sensor_data.state.nx;

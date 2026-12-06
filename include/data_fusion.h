@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 #include <Eigen/Dense>
 
@@ -75,7 +76,7 @@ public:
 class KalmanFilter : public DataFusionFilter {
 public:
     static constexpr int STATE_SIZE = 16;
-    static constexpr int MEASUREMENT_SIZE = 13;
+    static constexpr int MEASUREMENT_SIZE = 19;
     static constexpr double MAX_UPDATE_INTERVAL = 0.1; // 100ms max between updates
     static constexpr double MIN_UPDATE_INTERVAL = 0.001; // 1ms min between updates
     static constexpr double FAULT_DETECTION_THRESHOLD = 3.0; // 3-sigma fault detection
@@ -97,7 +98,7 @@ public:
     
     /**
      * @brief Set measurement noise covariance matrix
-     * @param R Measurement noise covariance matrix (13x13)
+     * @param R Measurement noise covariance matrix (19x19)
      */
     void setMeasurementNoiseMatrix(const Eigen::MatrixXd& R);
     
@@ -244,6 +245,8 @@ private:
     // Last measured angular rates for prediction step
     double last_wx_, last_wy_, last_wz_;
     bool gps_available_;
+    bool gps_position_initialized_;
+    bool velocity_initialized_;
     
     // Private methods
     void initializeMatrices();
@@ -290,7 +293,10 @@ private:
         MEAS_P = 3, MEAS_Q = 4, MEAS_R = 5,
         MEAS_AIRSPEED = 6, MEAS_ALTITUDE = 7,
         MEAS_AOA = 8, MEAS_SIDESLIP = 9,
-        MEAS_AX = 10, MEAS_AY = 11, MEAS_AZ = 12
+        MEAS_AX = 10, MEAS_AY = 11, MEAS_AZ = 12,
+        MEAS_POSITION_X = 13, MEAS_POSITION_Y = 14,
+        MEAS_POSITION_Z = 15, MEAS_VELOCITY_X = 16,
+        MEAS_VELOCITY_Y = 17, MEAS_VELOCITY_Z = 18
     };
     
     // State vector indices
@@ -391,6 +397,12 @@ class DataFusionManager {
 public:
     static constexpr std::size_t DEFAULT_FILTER_COUNT = 2;
 
+    struct SensorChannelInput {
+        std::string source_id;
+        SensorData sensor_data;
+        bool valid{false};
+    };
+
     DataFusionManager();
     ~DataFusionManager();
     
@@ -406,6 +418,9 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode update(const SensorData& sensor_data);
+
+    StatusCode updateWithIndependentSources(
+        const std::vector<SensorChannelInput>& source_inputs);
     
     /**
      * @brief Update the data fusion with synchronized sensor data

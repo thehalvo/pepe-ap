@@ -292,6 +292,93 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
     arinc_interface->shutdown();
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, MapsGpsPositionAndInertialVelocity) {
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config arinc_config;
+    arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto arinc_interface = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(arinc_config));
+    ASSERT_NE(arinc_interface, nullptr);
+    ASSERT_EQ(arinc_interface->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("navigation_source", arinc_interface),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    ASSERT_EQ(arinc_interface->transmitAirspeed(215.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitAltitude(12000.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitAngleOfAttack(4.0), StatusCode::OK);
+    for (const ARINC429Label label : {ARINC429Label::PITCH_RATE,
+                                      ARINC429Label::ROLL_RATE,
+                                      ARINC429Label::YAW_RATE}) {
+        ASSERT_EQ(arinc_interface->transmitLabel(
+                      label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
+                  StatusCode::OK);
+    }
+    ASSERT_EQ(arinc_interface->transmitLabel(
+                  ARINC429Label::PRESENT_POSITION_LATITUDE,
+                  ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F)),
+              StatusCode::OK);
+    ASSERT_EQ(arinc_interface->transmitLabel(
+                  ARINC429Label::PRESENT_POSITION_LONGITUDE,
+                  ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F)),
+              StatusCode::OK);
+
+    const auto transmit_velocity = [&arinc_interface](uint8_t label,
+                                                       uint32_t encoded_value) {
+        ap::ARINC429INSWord word;
+        word.setLabel(label);
+        word.setData(encoded_value);
+        word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+        word.calculateParity();
+        return arinc_interface->transmitWord(word);
+    };
+    ASSERT_EQ(transmit_velocity(
+                  ap::arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY,
+                  ARINC429Interface::encodeFloatToARINC429(100.0F, 8.0F)),
+              StatusCode::OK);
+    ASSERT_EQ(transmit_velocity(
+                  ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY,
+                  ARINC429Interface::encodeFloatToARINC429(-20.0F, 8.0F)),
+              StatusCode::OK);
+    ap::ARINC429INSWord vertical_velocity_word;
+    vertical_velocity_word.setLabel(
+        ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY);
+    vertical_velocity_word.setVerticalSpeedFpm(600.0);
+    vertical_velocity_word.setSSM(
+        static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    vertical_velocity_word.calculateParity();
+    ASSERT_EQ(arinc_interface->transmitWord(vertical_velocity_word), StatusCode::OK);
+
+    std::optional<SensorData> source_data;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        source_data = adapter_->getValidatedSensorDataForSource("navigation_source");
+        if (source_data && source_data->gps_valid &&
+            source_data->inertial_velocity_valid) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    ASSERT_TRUE(source_data.has_value());
+    ASSERT_TRUE(source_data->gps_valid);
+    ASSERT_TRUE(source_data->state.position_ecef_valid);
+    ASSERT_TRUE(source_data->inertial_velocity_valid);
+    EXPECT_NEAR(source_data->state.position.latitude, 40.0, 0.001);
+    EXPECT_NEAR(source_data->state.position.longitude, -74.0, 0.001);
+    EXPECT_TRUE(std::isfinite(source_data->state.position_x));
+    EXPECT_TRUE(std::isfinite(source_data->state.position_y));
+    EXPECT_TRUE(std::isfinite(source_data->state.position_z));
+    EXPECT_NEAR(source_data->state.velocity_x, 100.0 * 0.514444444444444, 0.01);
+    EXPECT_NEAR(source_data->state.velocity_y, -20.0 * 0.514444444444444, 0.01);
+    EXPECT_NEAR(source_data->state.velocity_z, -3.048, 0.001);
+    EXPECT_NEAR(source_data->state.vertical_speed, 600.0, 0.001);
+
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    ASSERT_EQ(arinc_interface->shutdown(), StatusCode::OK);
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
     ARINC429SensorInputAdapter::Config adapter_config;
     adapter_config.authoritative_source_priority = {"fcc_primary", "fcc_secondary"};

@@ -5,8 +5,10 @@
 #include "sensor_timing_validation.h"
 #include "sensor_voting_algorithms.h"
 #include "sensor_fusion_metadata.h"
+#include "sensor_coordinate_transform.h"
 #include "logger.h"
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <sstream>
 #include <iomanip>
@@ -24,6 +26,67 @@ using ap::SensorData;
 using ap::FlightControlComputer;
 
 namespace avionics {
+
+namespace {
+
+constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
+constexpr double METERS_PER_SECOND_PER_FOOT_PER_MINUTE = 0.3048 / 60.0;
+
+void updateEcefPosition(ap::SensorData& sensor_data) {
+    auto& state = sensor_data.state;
+    sensor_data.gps_valid = std::isfinite(state.position.latitude) &&
+        std::isfinite(state.position.longitude) &&
+        std::abs(state.position.latitude) <= 90.0 &&
+        std::abs(state.position.longitude) <= 180.0;
+    state.position_ecef_valid = false;
+    if (!sensor_data.gps_valid) {
+        return;
+    }
+
+    const double altitude_m = std::isfinite(state.altitude)
+        ? state.altitude * ap::sensor_coordinates::METERS_PER_FOOT
+        : 0.0;
+    ap::sensor_coordinates::Vector3 ecef;
+    if (!ap::sensor_coordinates::geodeticToEcef(
+            state.position.latitude, state.position.longitude,
+            altitude_m, ecef)) {
+        sensor_data.gps_valid = false;
+        return;
+    }
+
+    state.position_x = ecef.x;
+    state.position_y = ecef.y;
+    state.position_z = ecef.z;
+    state.position_ecef_valid = true;
+}
+
+void updateInertialVelocityValidity(
+    ap::SensorData& sensor_data,
+    bool north_valid,
+    bool east_valid,
+    bool down_valid,
+    std::chrono::steady_clock::time_point north_timestamp,
+    std::chrono::steady_clock::time_point east_timestamp,
+    std::chrono::steady_clock::time_point down_timestamp,
+    std::chrono::steady_clock::time_point now,
+    std::chrono::milliseconds maximum_age) {
+    const auto is_fresh = [now, maximum_age](
+                              std::chrono::steady_clock::time_point timestamp) {
+        return timestamp != std::chrono::steady_clock::time_point{} &&
+               now >= timestamp && now - timestamp <= maximum_age;
+    };
+    sensor_data.inertial_velocity_valid = north_valid && east_valid && down_valid &&
+        is_fresh(north_timestamp) && is_fresh(east_timestamp) &&
+        is_fresh(down_timestamp) &&
+        std::isfinite(sensor_data.state.velocity_x) &&
+        std::isfinite(sensor_data.state.velocity_y) &&
+        std::isfinite(sensor_data.state.velocity_z) &&
+        std::abs(sensor_data.state.velocity_x) <= 1000.0 &&
+        std::abs(sensor_data.state.velocity_y) <= 1000.0 &&
+        std::abs(sensor_data.state.velocity_z) <= 1000.0;
+}
+
+}
 
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter()
     : config_()
@@ -86,6 +149,15 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         label_statistics_[ap::arinc429_gps_labels::GPS_HPL] =
             LabelStatistics(static_cast<ARINC429Label>(
                 ap::arinc429_gps_labels::GPS_HPL));
+        label_statistics_[ap::arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY] =
+            LabelStatistics(static_cast<ARINC429Label>(
+                ap::arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY));
+        label_statistics_[ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY] =
+            LabelStatistics(static_cast<ARINC429Label>(
+                ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY));
+        label_statistics_[ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY] =
+            LabelStatistics(static_cast<ARINC429Label>(
+                ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY));
     }
 
     {
@@ -328,6 +400,26 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
     }
 
     ap::SensorData sensor_data = mapping.sensor_data;
+    const bool gps_position_fresh = mapping.latitude_from_arinc &&
+        mapping.longitude_from_arinc &&
+        is_fresh(mapping.latitude_timestamp) &&
+        is_fresh(mapping.longitude_timestamp);
+    sensor_data.gps_valid = sensor_data.gps_valid && gps_position_fresh;
+    if (sensor_data.gps_valid) {
+        updateEcefPosition(sensor_data);
+    } else {
+        sensor_data.state.position_ecef_valid = false;
+    }
+    updateInertialVelocityValidity(
+        sensor_data,
+        mapping.north_velocity_from_arinc,
+        mapping.east_velocity_from_arinc,
+        mapping.down_velocity_from_arinc,
+        mapping.north_velocity_timestamp,
+        mapping.east_velocity_timestamp,
+        mapping.down_velocity_timestamp,
+        now,
+        config_.stale_data_timeout);
     sensor_data.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
     sensor_data.state.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
     sensor_data.fusion_metadata.origin =
@@ -349,6 +441,19 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
         mapping.pitch_rate_timestamp,
         mapping.roll_rate_timestamp,
         mapping.yaw_rate_timestamp});
+    if (sensor_data.gps_valid) {
+        sensor_data.timestamp = std::min({
+            sensor_data.timestamp,
+            mapping.latitude_timestamp,
+            mapping.longitude_timestamp});
+    }
+    if (sensor_data.inertial_velocity_valid) {
+        sensor_data.timestamp = std::min({
+            sensor_data.timestamp,
+            mapping.north_velocity_timestamp,
+            mapping.east_velocity_timestamp,
+            mapping.down_velocity_timestamp});
+    }
     return sensor_data;
 }
 
@@ -859,6 +964,20 @@ StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
         return gps_hpl_status;
     }
 
+    constexpr std::array<uint8_t, 3> velocity_labels = {
+        ap::arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY,
+        ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY,
+        ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY};
+    for (const uint8_t label : velocity_labels) {
+        const StatusCode status = interface->registerLabelHandler(
+            static_cast<ARINC429Label>(label),
+            ARINC429LabelHandler(handler_func,
+                                 std::chrono::milliseconds{20}, true));
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    }
+
     return StatusCode::OK;
 }
 
@@ -883,6 +1002,12 @@ void ARINC429SensorInputAdapter::unregisterLabelHandlers(
 
     interface->unregisterLabelHandler(static_cast<ARINC429Label>(
         ap::arinc429_gps_labels::GPS_HPL));
+    interface->unregisterLabelHandler(static_cast<ARINC429Label>(
+        ap::arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY));
+    interface->unregisterLabelHandler(static_cast<ARINC429Label>(
+        ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY));
+    interface->unregisterLabelHandler(static_cast<ARINC429Label>(
+        ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY));
 }
 
 void ARINC429SensorInputAdapter::updateLabelStatistics(
@@ -1066,11 +1191,44 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
                 current_sensor_data_.longitude_from_arinc = true;
                 current_sensor_data_.longitude_timestamp = now;
             }
-            const double latitude = current_sensor_data_.sensor_data.state.position.latitude;
-            const double current_longitude = current_sensor_data_.sensor_data.state.position.longitude;
-            current_sensor_data_.sensor_data.gps_valid =
-                std::isfinite(latitude) && std::isfinite(current_longitude) &&
-                std::abs(latitude) <= 90.0 && std::abs(current_longitude) <= 180.0;
+            break;
+        }
+
+        case ap::arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY: {
+            const double velocity_kts = ARINC429Interface::decodeARINC429ToFloat(
+                word.getData(),
+                static_cast<float>(1.0 /
+                    ap::ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS));
+            current_sensor_data_.sensor_data.state.velocity_x =
+                velocity_kts * METERS_PER_SECOND_PER_KNOT;
+            current_sensor_data_.north_velocity_from_arinc = true;
+            current_sensor_data_.north_velocity_timestamp = now;
+            break;
+        }
+
+        case ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY: {
+            const double velocity_kts = ARINC429Interface::decodeARINC429ToFloat(
+                word.getData(),
+                static_cast<float>(1.0 /
+                    ap::ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS));
+            current_sensor_data_.sensor_data.state.velocity_y =
+                velocity_kts * METERS_PER_SECOND_PER_KNOT;
+            current_sensor_data_.east_velocity_from_arinc = true;
+            current_sensor_data_.east_velocity_timestamp = now;
+            break;
+        }
+
+        case ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY: {
+            const double vertical_speed_fpm =
+                ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
+            current_sensor_data_.sensor_data.state.velocity_z =
+                -vertical_speed_fpm * METERS_PER_SECOND_PER_FOOT_PER_MINUTE;
+            current_sensor_data_.sensor_data.state.vertical_speed =
+                vertical_speed_fpm;
+            current_sensor_data_.vertical_speed_from_arinc = true;
+            current_sensor_data_.vertical_speed_timestamp = now;
+            current_sensor_data_.down_velocity_from_arinc = true;
+            current_sensor_data_.down_velocity_timestamp = now;
             break;
         }
 
@@ -1116,14 +1274,20 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         current_sensor_data_.yaw_rate_from_arinc;
     current_sensor_data_.sensor_data.rates_valid =
         current_sensor_data_.rates_from_arinc;
-    if (current_sensor_data_.latitude_from_arinc ||
+    if (current_sensor_data_.latitude_from_arinc &&
         current_sensor_data_.longitude_from_arinc) {
-        const double latitude = current_sensor_data_.sensor_data.state.position.latitude;
-        const double longitude = current_sensor_data_.sensor_data.state.position.longitude;
-        current_sensor_data_.sensor_data.gps_valid =
-            std::isfinite(latitude) && std::isfinite(longitude) &&
-            std::abs(latitude) <= 90.0 && std::abs(longitude) <= 180.0;
+        updateEcefPosition(current_sensor_data_.sensor_data);
     }
+    updateInertialVelocityValidity(
+        current_sensor_data_.sensor_data,
+        current_sensor_data_.north_velocity_from_arinc,
+        current_sensor_data_.east_velocity_from_arinc,
+        current_sensor_data_.down_velocity_from_arinc,
+        current_sensor_data_.north_velocity_timestamp,
+        current_sensor_data_.east_velocity_timestamp,
+        current_sensor_data_.down_velocity_timestamp,
+        now,
+        config_.stale_data_timeout);
     current_sensor_data_.mapping_timestamp = now;
     current_sensor_data_.sensor_data.timestamp = now;
     current_sensor_data_.sensor_data.state.timestamp = now;
@@ -1370,6 +1534,43 @@ ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
     selected.roll_rate_from_arinc = data.rates_valid;
     selected.yaw_rate_from_arinc = data.rates_valid;
 
+    const auto select_velocity_component = [&](bool SensorDataMapping::*available,
+                                               double ap::AircraftState::*value,
+                                               std::chrono::steady_clock::time_point
+                                                   SensorDataMapping::*timestamp) {
+        for (const auto& source : sources) {
+            const SensorDataMapping& candidate = *source.second;
+            const auto sample_time = candidate.*timestamp;
+            const double component = candidate.sensor_data.state.*value;
+            if (!(candidate.*available) || !is_fresh_sample(sample_time) ||
+                !std::isfinite(component) || std::abs(component) > 1000.0 ||
+                ap::clampSensorQuality(candidate.sensor_data.signalQuality) <= 0.0) {
+                continue;
+            }
+            data.state.*value = component;
+            record_source(source, sample_time);
+            return true;
+        }
+        return false;
+    };
+    const bool north_velocity_valid = select_velocity_component(
+        &SensorDataMapping::north_velocity_from_arinc,
+        &ap::AircraftState::velocity_x,
+        &SensorDataMapping::north_velocity_timestamp);
+    const bool east_velocity_valid = select_velocity_component(
+        &SensorDataMapping::east_velocity_from_arinc,
+        &ap::AircraftState::velocity_y,
+        &SensorDataMapping::east_velocity_timestamp);
+    const bool down_velocity_valid = select_velocity_component(
+        &SensorDataMapping::down_velocity_from_arinc,
+        &ap::AircraftState::velocity_z,
+        &SensorDataMapping::down_velocity_timestamp);
+    data.inertial_velocity_valid = north_velocity_valid && east_velocity_valid &&
+                                   down_velocity_valid;
+    selected.north_velocity_from_arinc = north_velocity_valid;
+    selected.east_velocity_from_arinc = east_velocity_valid;
+    selected.down_velocity_from_arinc = down_velocity_valid;
+
     selected.vertical_speed_from_arinc = choose_value(
         [](const SensorDataMapping& source) {
             return source.vertical_speed_from_arinc;
@@ -1429,6 +1630,9 @@ ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
             return source.longitude_timestamp;
         });
     data.gps_valid = selected.latitude_from_arinc && selected.longitude_from_arinc;
+    if (data.gps_valid) {
+        updateEcefPosition(data);
+    }
     selected.mach_from_arinc = choose_value(
         [](const SensorDataMapping& source) {
             return source.mach_from_arinc;
@@ -1483,6 +1687,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
                               source.ground_speed_from_arinc ||
                               source.latitude_from_arinc ||
                               source.longitude_from_arinc ||
+                              source.north_velocity_from_arinc ||
+                              source.east_velocity_from_arinc ||
+                              source.down_velocity_from_arinc ||
                               source.sensor_data.gps_horizontal_accuracy_valid ||
                               source.mach_from_arinc;
         const bool is_fresh = is_fresh_sample(source.mapping_timestamp);
@@ -2043,6 +2250,61 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         fused.ground_speed_from_arinc = true;
     }
 
+    const FusionValue north_velocity = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.north_velocity_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.north_velocity_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.velocity_x;
+        },
+        [](const SensorDataMapping& source) {
+            return source.north_velocity_timestamp;
+        },
+        "north_velocity",
+        1.0);
+    const FusionValue east_velocity = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.east_velocity_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.east_velocity_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.velocity_y;
+        },
+        [](const SensorDataMapping& source) {
+            return source.east_velocity_timestamp;
+        },
+        "east_velocity",
+        1.0);
+    const FusionValue down_velocity = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.down_velocity_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.down_velocity_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.velocity_z;
+        },
+        [](const SensorDataMapping& source) {
+            return source.down_velocity_timestamp;
+        },
+        "down_velocity",
+        1.0);
+    apply_quality(north_velocity);
+    apply_quality(east_velocity);
+    apply_quality(down_velocity);
+    if (north_velocity.valid && east_velocity.valid && down_velocity.valid) {
+        fused.sensor_data.state.velocity_x = north_velocity.value;
+        fused.sensor_data.state.velocity_y = east_velocity.value;
+        fused.sensor_data.state.velocity_z = down_velocity.value;
+        fused.sensor_data.inertial_velocity_valid = true;
+    }
+
     const FusionValue latitude = fuse_scalar(
         [](const SensorDataMapping& source) {
             return source.latitude_from_arinc;
@@ -2081,6 +2343,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         fused.sensor_data.gps_latitude_deg = latitude.value;
         fused.sensor_data.gps_longitude_deg = longitude.value;
         fused.sensor_data.gps_valid = true;
+        updateEcefPosition(fused.sensor_data);
 
         double horizontal_accuracy_m = 0.0;
         bool horizontal_accuracy_available = false;
@@ -2181,7 +2444,10 @@ bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
                               source.aoa_from_arinc ||
                               source.rates_from_arinc ||
                               source.latitude_from_arinc ||
-                              source.longitude_from_arinc;
+                              source.longitude_from_arinc ||
+                              source.north_velocity_from_arinc ||
+                              source.east_velocity_from_arinc ||
+                              source.down_velocity_from_arinc;
         const bool fresh = is_fresh_sample(source.mapping_timestamp);
         if (has_data && fresh) {
             active_sources.push_back(&source);

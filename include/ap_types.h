@@ -360,12 +360,13 @@ struct AircraftState {
     Degrees sideslip_angle = 0.0;       // Sideslip angle in degrees
     
     // Enhanced state for advanced fault detection and Kalman filtering
-    double position_x = 0.0;            // Position in body x-axis (meters)
-    double position_y = 0.0;            // Position in body y-axis (meters)
-    double position_z = 0.0;            // Position in body z-axis (meters) 
-    double velocity_x = 0.0;            // Velocity in body x-axis (m/s)
-    double velocity_y = 0.0;            // Velocity in body y-axis (m/s)
-    double velocity_z = 0.0;            // Velocity in body z-axis (m/s)
+    double position_x = 0.0;            // Earth centered Earth fixed X position in meters
+    double position_y = 0.0;            // Earth centered Earth fixed Y position in meters
+    double position_z = 0.0;            // Earth centered Earth fixed Z position in meters
+    bool position_ecef_valid = false;
+    double velocity_x = 0.0;            // North velocity in meters per second
+    double velocity_y = 0.0;            // East velocity in meters per second
+    double velocity_z = 0.0;            // Down velocity in meters per second
     
     // Additional fields for autoland system
     Feet radar_altitude = 0.0;          // Radar altitude in feet AGL
@@ -589,6 +590,7 @@ struct SensorData {
     bool sideslip_valid = false;
     bool rates_valid = false;
     bool gps_valid = false;
+    bool inertial_velocity_valid = false;
 
     // Direct accessor fields for sensor accuracy validation (DR-SIF-01)
     Knots airspeed_knots = 0.0;          // Airspeed in knots

@@ -877,15 +877,48 @@ int main(int argc, char** argv) {
     }
 
     constexpr auto maximum_fusion_pipeline_age = std::chrono::milliseconds(50);
-    const SensorData initial_fusion_input = sensor_interface->getSensorData();
+    const std::array<std::string, 2> fusion_source_ids = {
+        runtime_config.primary_sensor_bus,
+        runtime_config.secondary_sensor_bus};
+    const auto collect_independent_fusion_inputs = [&]() {
+        std::vector<DataFusionManager::SensorChannelInput> source_inputs;
+        source_inputs.reserve(fusion_source_ids.size());
+        const auto now = std::chrono::steady_clock::now();
+        for (const std::string& source_id : fusion_source_ids) {
+            DataFusionManager::SensorChannelInput channel;
+            channel.source_id = source_id;
+            channel.sensor_data.fusion_metadata.source_id = source_id;
+            const auto source_data =
+                arinc_sensor_adapter->getValidatedSensorDataForSource(source_id);
+            if (source_data) {
+                channel.sensor_data = *source_data;
+                channel.valid = source_data->timestamp != TimePoint() &&
+                    now >= source_data->timestamp &&
+                    now - source_data->timestamp < maximum_fusion_pipeline_age;
+            }
+            source_inputs.push_back(std::move(channel));
+        }
+        return source_inputs;
+    };
+    const std::vector<DataFusionManager::SensorChannelInput>
+        initial_fusion_inputs = collect_independent_fusion_inputs();
     const auto initial_fusion_time = std::chrono::steady_clock::now();
-    const bool initial_fusion_input_fresh =
-        initial_fusion_input.timestamp != TimePoint() &&
-        initial_fusion_time >= initial_fusion_input.timestamp &&
-        initial_fusion_time - initial_fusion_input.timestamp <
+    bool initial_fusion_inputs_fresh = initial_fusion_inputs.size() == 2;
+    TimePoint initial_fusion_timestamp{};
+    for (const auto& channel : initial_fusion_inputs) {
+        initial_fusion_inputs_fresh = initial_fusion_inputs_fresh && channel.valid;
+        if (channel.valid) {
+            initial_fusion_timestamp = std::max(
+                initial_fusion_timestamp, channel.sensor_data.timestamp);
+        }
+    }
+    initial_fusion_inputs_fresh = initial_fusion_inputs_fresh &&
+        initial_fusion_timestamp != TimePoint() &&
+        initial_fusion_time >= initial_fusion_timestamp &&
+        initial_fusion_time - initial_fusion_timestamp <
             maximum_fusion_pipeline_age;
-    const StatusCode initial_fusion_status = initial_fusion_input_fresh
-        ? data_fusion->update(initial_fusion_input)
+    const StatusCode initial_fusion_status = initial_fusion_inputs_fresh
+        ? data_fusion->updateWithIndependentSources(initial_fusion_inputs)
         : StatusCode::ERROR_TIMING_VIOLATION;
     if (initial_fusion_status != StatusCode::OK ||
         !data_fusion->isLatestPublishedStateFresh(
@@ -911,24 +944,31 @@ int main(int argc, char** argv) {
     }
 
     auto& rtos_scheduler = getAutopilotRTOSScheduler();
-    TimePoint last_fused_sensor_timestamp = initial_fusion_input.timestamp;
+    TimePoint last_fused_sensor_timestamp = initial_fusion_timestamp;
     StatusCode previous_fusion_status = StatusCode::OK;
     const TaskRegistrationStatus fusion_task_registration =
         rtos_scheduler.registerTaskFunction("data_fusion", [&]() {
-            const SensorData sensor_data = sensor_interface->getSensorData();
-            if (sensor_data.timestamp <= last_fused_sensor_timestamp) {
+            const auto source_inputs = collect_independent_fusion_inputs();
+            TimePoint newest_source_timestamp{};
+            for (const auto& channel : source_inputs) {
+                if (channel.valid) {
+                    newest_source_timestamp = std::max(
+                        newest_source_timestamp, channel.sensor_data.timestamp);
+                }
+            }
+            if (newest_source_timestamp <= last_fused_sensor_timestamp) {
                 return;
             }
 
-            last_fused_sensor_timestamp = sensor_data.timestamp;
+            last_fused_sensor_timestamp = newest_source_timestamp;
             const auto fusion_start_time = std::chrono::steady_clock::now();
             const bool input_is_fresh =
-                sensor_data.timestamp != TimePoint() &&
-                fusion_start_time >= sensor_data.timestamp &&
-                fusion_start_time - sensor_data.timestamp <
+                newest_source_timestamp != TimePoint() &&
+                fusion_start_time >= newest_source_timestamp &&
+                fusion_start_time - newest_source_timestamp <
                     maximum_fusion_pipeline_age;
             const StatusCode fusion_status = input_is_fresh
-                ? data_fusion->update(sensor_data)
+                ? data_fusion->updateWithIndependentSources(source_inputs)
                 : StatusCode::ERROR_TIMING_VIOLATION;
 
             if (fusion_status != previous_fusion_status) {
@@ -943,8 +983,8 @@ int main(int argc, char** argv) {
             if (fusion_status == StatusCode::OK) {
                 const auto fusion_completion_time =
                     std::chrono::steady_clock::now();
-                if (fusion_completion_time < sensor_data.timestamp ||
-                    fusion_completion_time - sensor_data.timestamp >=
+                if (fusion_completion_time < newest_source_timestamp ||
+                    fusion_completion_time - newest_source_timestamp >=
                         maximum_fusion_pipeline_age) {
                     AP_LOG_CRITICAL(Subsystem::GENERAL,
                                     "Scheduled fused state exceeded the 50 ms sensor pipeline limit");

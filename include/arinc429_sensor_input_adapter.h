@@ -155,6 +155,9 @@ public:
         bool ground_speed_from_arinc{false};
         bool latitude_from_arinc{false};
         bool longitude_from_arinc{false};
+        bool north_velocity_from_arinc{false};
+        bool east_velocity_from_arinc{false};
+        bool down_velocity_from_arinc{false};
         bool mach_from_arinc{false};
         std::chrono::steady_clock::time_point mapping_timestamp;
         std::chrono::steady_clock::time_point airspeed_timestamp;
@@ -170,6 +173,9 @@ public:
         std::chrono::steady_clock::time_point ground_speed_timestamp;
         std::chrono::steady_clock::time_point latitude_timestamp;
         std::chrono::steady_clock::time_point longitude_timestamp;
+        std::chrono::steady_clock::time_point north_velocity_timestamp;
+        std::chrono::steady_clock::time_point east_velocity_timestamp;
+        std::chrono::steady_clock::time_point down_velocity_timestamp;
         std::chrono::steady_clock::time_point gps_horizontal_accuracy_timestamp;
         std::chrono::steady_clock::time_point mach_timestamp;
     };
