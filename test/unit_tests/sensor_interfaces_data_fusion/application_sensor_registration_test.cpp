@@ -59,6 +59,71 @@ TEST(ApplicationSensorRegistrationTest, RegistersRedundantSources) {
     EXPECT_TRUE(sensor_data.rates_valid);
 }
 
+TEST(ApplicationSensorRegistrationTest, ConnectsHealthReportsToMaintenance) {
+    SensorInterface sensor_interface;
+    ASSERT_EQ(registerApplicationSensors(sensor_interface), StatusCode::SUCCESS);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::SUCCESS);
+
+    SensorInterface::CrossSensorValidationConfig validation_config;
+    validation_config.enableCrossSensorReasonableness = false;
+    validation_config.enableCorrelationAnalysis = false;
+    validation_config.enableAnomalyDetection = false;
+    validation_config.enableHealthPrediction = true;
+    validation_config.healthAssessmentFrequency = 1;
+    ASSERT_EQ(sensor_interface.initializeCrossSensorValidation(validation_config),
+              StatusCode::SUCCESS);
+
+    auto maintenance_interface =
+        std::make_shared<StandardMaintenanceComputerInterface>();
+    auto health_maintenance_interface =
+        std::make_shared<autopilot::SensorHealthMaintenanceInterface>();
+    autopilot::SensorHealthMaintenanceConfig health_config;
+    health_config.health_update_interval = std::chrono::milliseconds(0);
+
+    ASSERT_EQ(initializeApplicationSensorHealthReporting(
+                  sensor_interface,
+                  maintenance_interface,
+                  health_maintenance_interface,
+                  MaintenanceComputerConfig{},
+                  health_config),
+              StatusCode::SUCCESS);
+    ASSERT_TRUE(health_maintenance_interface->isHealthy());
+
+    const auto validation_result = sensor_interface.performCrossSensorValidation(
+        FlightPhase::CRUISE);
+    ASSERT_EQ(validation_result.healthReports.size(), 4U);
+    ASSERT_EQ(health_maintenance_interface->getAllSensorHealthSummaries().size(),
+              4U);
+    EXPECT_EQ(health_maintenance_interface->getMetrics().health_updates_sent, 4U);
+
+    ASSERT_EQ(health_maintenance_interface->updatePeriodicHealthStatus(),
+              StatusCode::SUCCESS);
+    EXPECT_EQ(health_maintenance_interface->getMetrics().health_updates_sent, 8U);
+    EXPECT_TRUE(maintenance_interface->isHealthy());
+
+    sensor_interface.setSensorHealthReportCallback({});
+    EXPECT_EQ(health_maintenance_interface->shutdown(), StatusCode::SUCCESS);
+    EXPECT_EQ(maintenance_interface->shutdown(), StatusCode::SUCCESS);
+}
+
+TEST(ApplicationSensorRegistrationTest, RequiresHealthPredictionForMaintenanceSetup) {
+    SensorInterface sensor_interface;
+    auto maintenance_interface =
+        std::make_shared<StandardMaintenanceComputerInterface>();
+    auto health_maintenance_interface =
+        std::make_shared<autopilot::SensorHealthMaintenanceInterface>();
+
+    EXPECT_EQ(initializeApplicationSensorHealthReporting(
+                  sensor_interface,
+                  maintenance_interface,
+                  health_maintenance_interface,
+                  MaintenanceComputerConfig{},
+                  autopilot::SensorHealthMaintenanceConfig{}),
+              StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_FALSE(maintenance_interface->isHealthy());
+    EXPECT_FALSE(health_maintenance_interface->isHealthy());
+}
+
 TEST(ApplicationSensorRegistrationTest, DoesNotInferAoARedundancyFromBusPaths) {
     SensorInterface sensor_interface;
 

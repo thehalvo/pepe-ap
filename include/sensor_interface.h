@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <deque>
 #include <optional>
+#include <functional>
 
 namespace ap {
 
@@ -331,6 +332,9 @@ public:
  */
 class SensorInterface {
 public:
+    using SensorHealthReportCallback = std::function<StatusCode(
+        const std::string&,
+        const autopilot::SensorHealthPredictionSystem::HealthReport&)>;
     enum class SensorSourceKind {
         DIRECT,
         BUS
@@ -841,6 +845,12 @@ public:
     StatusCode initializeCrossSensorValidation();
     StatusCode initializeCrossSensorValidation(const CrossSensorValidationConfig& config);
 
+    StatusCode setSensorHealthReportCallback(
+        SensorHealthReportCallback callback);
+
+    std::shared_ptr<autopilot::SensorHealthPredictionSystem>
+    getSensorHealthPredictionSystem() const;
+
     /**
      * @brief Perform comprehensive cross-sensor validation
      * @param flightPhase Current flight phase for context-aware validation
@@ -1031,7 +1041,8 @@ private:
     std::unique_ptr<autopilot::CrossSensorReasonablenessValidator> cross_sensor_validator_;
     std::unique_ptr<autopilot::MultiSensorCorrelationFramework> correlation_framework_;
     std::unique_ptr<autopilot::SensorAnomalyDetectionEngine> anomaly_engine_;
-    std::unique_ptr<autopilot::SensorHealthPredictionSystem> health_prediction_system_;
+    std::shared_ptr<autopilot::SensorHealthPredictionSystem> health_prediction_system_;
+    SensorHealthReportCallback sensor_health_report_callback_;
 
     // Cross-sensor validation state
     CrossSensorValidationConfig cross_sensor_config_;

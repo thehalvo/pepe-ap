@@ -35,6 +35,83 @@ StatusCode registerApplicationSensors(SensorInterface& sensor_interface) {
     return StatusCode::OK;
 }
 
+StatusCode initializeApplicationSensorHealthReporting(
+    SensorInterface& sensor_interface,
+    const std::shared_ptr<MaintenanceComputerInterface>& maintenance_interface,
+    const std::shared_ptr<autopilot::SensorHealthMaintenanceInterface>&
+        health_maintenance_interface,
+    const MaintenanceComputerConfig& maintenance_config,
+    const autopilot::SensorHealthMaintenanceConfig& health_config) {
+    if (!maintenance_interface || !health_maintenance_interface) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    const auto health_system = sensor_interface.getSensorHealthPredictionSystem();
+    if (!health_system) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    const StatusCode maintenance_status =
+        maintenance_interface->initialize(maintenance_config);
+    if (maintenance_status != StatusCode::SUCCESS) {
+        return maintenance_status;
+    }
+
+    const StatusCode health_status =
+        health_maintenance_interface->initialize(health_config);
+    if (health_status != StatusCode::SUCCESS) {
+        maintenance_interface->shutdown();
+        return health_status;
+    }
+
+    const auto shutdown_reporting_path = [&]() {
+        health_maintenance_interface->shutdown();
+        maintenance_interface->shutdown();
+    };
+
+    const StatusCode health_system_status =
+        health_maintenance_interface->setSensorHealthSystem(health_system);
+    if (health_system_status != StatusCode::SUCCESS) {
+        shutdown_reporting_path();
+        return health_system_status;
+    }
+
+    const StatusCode maintenance_connection_status =
+        health_maintenance_interface->setMaintenanceInterface(
+            maintenance_interface);
+    if (maintenance_connection_status != StatusCode::SUCCESS) {
+        shutdown_reporting_path();
+        return maintenance_connection_status;
+    }
+
+    const StatusCode bit_status =
+        health_maintenance_interface->performBuiltInTest();
+    if (bit_status != StatusCode::SUCCESS) {
+        shutdown_reporting_path();
+        return bit_status;
+    }
+
+    const std::weak_ptr<autopilot::SensorHealthMaintenanceInterface>
+        weak_health_maintenance = health_maintenance_interface;
+    const StatusCode callback_status =
+        sensor_interface.setSensorHealthReportCallback(
+            [weak_health_maintenance](
+                const std::string& sensor_name,
+                const autopilot::SensorHealthPredictionSystem::HealthReport& report) {
+                const auto health_maintenance = weak_health_maintenance.lock();
+                if (!health_maintenance) {
+                    return StatusCode::NOT_INITIALIZED;
+                }
+                return health_maintenance->processHealthReport(sensor_name, report);
+            });
+    if (callback_status != StatusCode::SUCCESS) {
+        shutdown_reporting_path();
+        return callback_status;
+    }
+
+    return StatusCode::SUCCESS;
+}
+
 StatusCode registerApplicationBusSensors(
     SensorInterface& sensor_interface,
     const std::string& primary_bus_name,

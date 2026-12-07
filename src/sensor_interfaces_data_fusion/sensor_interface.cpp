@@ -3721,7 +3721,7 @@ StatusCode SensorInterface::initializeCrossSensorValidation(const CrossSensorVal
         }
 
         if (config.enableHealthPrediction) {
-            health_prediction_system_ = std::make_unique<autopilot::SensorHealthPredictionSystem>();
+            health_prediction_system_ = std::make_shared<autopilot::SensorHealthPredictionSystem>();
         }
 
         std::cout << "Cross-sensor validation initialized with features: "
@@ -3737,9 +3737,28 @@ StatusCode SensorInterface::initializeCrossSensorValidation(const CrossSensorVal
     }
 }
 
+StatusCode SensorInterface::setSensorHealthReportCallback(
+    SensorHealthReportCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (callback && !health_prediction_system_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    sensor_health_report_callback_ = std::move(callback);
+    return StatusCode::SUCCESS;
+}
+
+std::shared_ptr<autopilot::SensorHealthPredictionSystem>
+SensorInterface::getSensorHealthPredictionSystem() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return health_prediction_system_;
+}
+
 SensorInterface::ComprehensiveCrossSensorValidationResult
 SensorInterface::performCrossSensorValidation(autopilot::FlightPhase flightPhase) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    const SensorHealthReportCallback health_report_callback =
+        sensor_health_report_callback_;
 
     ComprehensiveCrossSensorValidationResult result;
     result.timestamp = std::chrono::steady_clock::now();
@@ -3833,6 +3852,33 @@ SensorInterface::performCrossSensorValidation(autopilot::FlightPhase flightPhase
     crossValidationHistory_.push_back(result);
     while (crossValidationHistory_.size() > MAX_CROSS_VALIDATION_HISTORY) {
         crossValidationHistory_.pop_front();
+    }
+
+    lock.unlock();
+
+    if (health_report_callback) {
+        for (const auto& [sensor_name, health_report] : result.healthReports) {
+            try {
+                const StatusCode status =
+                    health_report_callback(sensor_name, health_report);
+                if (status != StatusCode::SUCCESS) {
+                    AP_LOG_WARNING_FMT(
+                        Subsystem::SENSOR_INTERFACE,
+                        "Sensor health report for %s was not delivered: %d",
+                        sensor_name.c_str(), static_cast<int>(status));
+                }
+            } catch (const std::exception& error) {
+                AP_LOG_ERROR_FMT(
+                    Subsystem::SENSOR_INTERFACE,
+                    "Sensor health report callback failed for %s: %s",
+                    sensor_name.c_str(), error.what());
+            } catch (...) {
+                AP_LOG_ERROR_FMT(
+                    Subsystem::SENSOR_INTERFACE,
+                    "Sensor health report callback failed for %s",
+                    sensor_name.c_str());
+            }
+        }
     }
 
     return result;

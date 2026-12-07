@@ -31,7 +31,7 @@ struct ApplicationRuntimeConfiguration {
     bool sensor_anomaly_detection = true;
     bool sensor_cross_reasonableness = false;
     bool sensor_correlation_analysis = false;
-    bool sensor_health_prediction = false;
+    bool sensor_health_prediction = true;
     bool automatic_partition_recovery = false;
     bool navigation_weather_visible = false;
 

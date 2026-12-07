@@ -338,6 +338,7 @@ ap::StatusCode SensorHealthMaintenanceInterface::updatePeriodicHealthStatus() {
                 }
             }
 
+            ap::StatusCode result = ap::StatusCode::SUCCESS;
             for (const auto& summary : summaries) {
                 ap::SystemHealthSnapshot snapshot;
                 snapshot.timestamp = ap::TimePoint::clock::now();
@@ -348,10 +349,25 @@ ap::StatusCode SensorHealthMaintenanceInterface::updatePeriodicHealthStatus() {
                 snapshot.vital_parameters["failure_prob_24h"] = summary.failure_probability_24h;
                 snapshot.active_faults = summary.active_anomalies;
 
-                maintenance_interface_->updateSystemHealth(snapshot);
+                const auto start_time = std::chrono::steady_clock::now();
+                const ap::StatusCode update_status =
+                    maintenance_interface_->updateSystemHealth(snapshot);
+                const auto end_time = std::chrono::steady_clock::now();
+                const double latency_ms =
+                    std::chrono::duration<double, std::milli>(end_time - start_time)
+                        .count();
+                updateMetrics(update_status == ap::StatusCode::SUCCESS, latency_ms);
+
+                if (update_status == ap::StatusCode::SUCCESS) {
+                    std::lock_guard<std::mutex> lock(metrics_mutex_);
+                    metrics_.health_updates_sent++;
+                } else if (result == ap::StatusCode::SUCCESS) {
+                    result = update_status;
+                }
             }
 
             last_health_update_ = now;
+            return result;
         }
     }
 

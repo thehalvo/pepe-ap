@@ -9,6 +9,8 @@
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc_429_interface.h"
 #include "sensor_interface.h"
+#include "sensor_health_maintenance_interface.h"
+#include "maintenance_computer_interface.h"
 #include "data_fusion.h"
 #include "cross_system_coordination_framework.h"
 #include "fcc_fep_coordinator.h"
@@ -580,6 +582,27 @@ int main(int argc, char** argv) {
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Sensor anomaly detection initialized for active path");
 
+    std::shared_ptr<MaintenanceComputerInterface> maintenance_interface(
+        createMaintenanceComputerInterface());
+    std::shared_ptr<autopilot::SensorHealthMaintenanceInterface>
+        sensor_health_maintenance_interface(
+            autopilot::createSensorHealthMaintenanceInterface());
+    const StatusCode sensor_health_reporting_status =
+        initializeApplicationSensorHealthReporting(
+            *sensor_interface,
+            maintenance_interface,
+            sensor_health_maintenance_interface,
+            MaintenanceComputerConfig{},
+            autopilot::SensorHealthMaintenanceConfig{});
+    if (sensor_health_reporting_status != StatusCode::SUCCESS) {
+        std::cerr << "Failed to initialize sensor health reporting" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to initialize sensor health reporting");
+        return 1;
+    }
+    AP_LOG_INFO(Subsystem::GENERAL,
+                "Sensor health reporting connected to maintenance data system");
+
     if (simulation_mode && !sensor_interface->checkDALARedundancyCompliance()) {
         std::cerr << "Application sensor redundancy check failed" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Application sensor redundancy check failed");
@@ -1085,6 +1108,10 @@ int main(int argc, char** argv) {
     auto next_integration_time = std::chrono::steady_clock::now();
     auto next_display_update_time = next_integration_time;
     auto next_status_report_time = next_integration_time;
+    const auto sensor_health_update_interval =
+        sensor_health_maintenance_interface->getConfig().health_update_interval;
+    auto next_sensor_health_update_time =
+        next_integration_time + sensor_health_update_interval;
     auto last_display_update_time = next_integration_time;
     std::uint64_t integration_cycle = 0U;
     PilotControlInputAdapter pilot_control_input_adapter;
@@ -1097,6 +1124,19 @@ int main(int argc, char** argv) {
         }
 
         const auto cycle_start_time = std::chrono::steady_clock::now();
+        if (cycle_start_time >= next_sensor_health_update_time) {
+            const StatusCode health_update_status =
+                sensor_health_maintenance_interface->updatePeriodicHealthStatus();
+            if (health_update_status != StatusCode::SUCCESS) {
+                AP_LOG_WARNING_FMT(
+                    Subsystem::GENERAL,
+                    "Sensor health status update to maintenance failed: %d",
+                    static_cast<int>(health_update_status));
+            }
+            next_sensor_health_update_time =
+                cycle_start_time + sensor_health_update_interval;
+        }
+
         if (cycle_start_time >= next_status_report_time) {
             std::cout << "\nApplication update cycle " << (integration_cycle + 1U)
                       << ":" << std::endl;
@@ -1276,6 +1316,16 @@ int main(int argc, char** argv) {
     afdm_fcc_command_interface->shutdown();
     fcc->disconnectARINC653HealthMonitor();
     arinc653_health_monitor.stop();
+
+    sensor_interface->setSensorHealthReportCallback({});
+    if (sensor_health_maintenance_interface->shutdown() != StatusCode::SUCCESS) {
+        AP_LOG_WARNING(Subsystem::GENERAL,
+                       "Sensor health maintenance interface did not shut down cleanly");
+    }
+    if (maintenance_interface->shutdown() != StatusCode::SUCCESS) {
+        AP_LOG_WARNING(Subsystem::GENERAL,
+                       "Maintenance computer interface did not shut down cleanly");
+    }
     
     // Deactivate all warnings
     std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();

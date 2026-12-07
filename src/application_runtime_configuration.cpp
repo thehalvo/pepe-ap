@@ -175,6 +175,10 @@ bool ApplicationRuntimeConfiguration::validate(std::string& error) const {
         error = "Sensor anomaly detection is required";
         return false;
     }
+    if (!sensor_health_prediction) {
+        error = "Sensor health reporting and prediction are required at startup";
+        return false;
+    }
     error.clear();
     return true;
 }

@@ -76,5 +76,16 @@ TEST(ApplicationRuntimeConfigurationTest, RejectsUnsafeTimingAndMonitoring) {
     EXPECT_FALSE(config.validate(error));
 }
 
+TEST(ApplicationRuntimeConfigurationTest, RequiresSensorHealthReporting) {
+    const AircraftConfiguration aircraft;
+    ApplicationRuntimeConfiguration config = simulationConfiguration(aircraft);
+    std::string error;
+
+    config.sensor_health_prediction = false;
+    EXPECT_FALSE(config.validate(error));
+    EXPECT_EQ(error,
+              "Sensor health reporting and prediction are required at startup");
+}
+
 }
 }
