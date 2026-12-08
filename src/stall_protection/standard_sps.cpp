@@ -562,7 +562,9 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         if (fusion_status == StatusCode::OK) {
             fused_sensor_data = sensor_fusion_provider->getFusedData();
             fused_aoa_valid = fused_sensor_data.aoa_source != SPSSensorSource::UNKNOWN &&
-                              std::isfinite(fused_sensor_data.aoa_deg);
+                              std::isfinite(fused_sensor_data.aoa_deg) &&
+                              fused_sensor_data.aoa_deg >= -20.0 &&
+                              fused_sensor_data.aoa_deg <= 40.0;
             if (fused_aoa_valid) {
                 validated_state.angle_of_attack = fused_sensor_data.aoa_deg;
             }
@@ -626,10 +628,6 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     // This provides standalone stall warning capability based on pitch rate trends
     updatePitchRateTrendMonitor(state);
 
-    // DR-SP-04: Update airspeed backup stall warning state
-    // This must be called before AOA-based detection to track airspeed trends
-    updateAirspeedBackupWarning(state);
-
     // SR-SP-05: Perform AoA sensor voting and cross-check for redundant sensing
     // This must be called before any AoA based stall detection to ensure we use
     // the voted/validated AoA value from triplex sensor inputs
@@ -666,6 +664,26 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         aoa_degraded_sensor_count_ = 0;
     }
 
+    const bool legacy_voted_aoa_usable =
+        aoa_voting_result_.voting_valid &&
+        aoa_voting_result_.confidence >= 0.7 &&
+        std::isfinite(aoa_voting_result_.voted_aoa_deg) &&
+        aoa_voting_result_.voted_aoa_deg >= -20.0 &&
+        aoa_voting_result_.voted_aoa_deg <= 40.0;
+    const bool aggregate_aoa_fallback_allowed =
+        aoa_voting_result_.sensors_in_agreement &&
+        state.sensor_status.any_aoa_valid &&
+        std::isfinite(state.angle_of_attack) &&
+        state.angle_of_attack >= -20.0 &&
+        state.angle_of_attack <= 40.0;
+    const bool aoa_value_unavailable =
+        areAllAoASensorsInvalid(state) ||
+        (!fused_aoa_valid &&
+         !legacy_voted_aoa_usable &&
+         !aggregate_aoa_fallback_allowed);
+
+    updateAirspeedBackupWarning(state, aoa_value_unavailable);
+
     // Check for deep stall condition if T-tail aircraft
     if (is_t_tail_aircraft_) {
         deep_stall_detected_ = detectDeepStall(state);
@@ -682,15 +700,14 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     StallProtectionState previous_state = state_;
 
     // DR-SP-04: Check if all AOA sensors are invalid - use airspeed backup
-    const bool aoa_sensors_invalid = areAllAoASensorsInvalid(state);
     const bool backup_airspeed_usable = hasUsableBackupAirspeed(state);
-    if (aoa_sensors_invalid) {
-        AP_REQUIREMENT_TRACE("DR-SP-04", "Using airspeed backup for stall warning - AOA sensors invalid");
+    if (aoa_value_unavailable) {
+        AP_REQUIREMENT_TRACE("DR-SP-04", "Using airspeed backup when no trustworthy AoA source is available");
     }
 
-    if (aoa_sensors_invalid && !backup_airspeed_usable) {
+    if (aoa_value_unavailable && !backup_airspeed_usable) {
         state_ = previous_state;
-    } else if (aoa_sensors_invalid) {
+    } else if (aoa_value_unavailable) {
         // Use airspeed backup warning logic instead of AOA-based detection
         bool airspeed_warning = evaluateAirspeedBackupWarning(state);
 
@@ -739,7 +756,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         if (fused_aoa_valid) {
             const double stall_aoa = calculateStallAoA(state);
             aoa_margin_ = stall_aoa - fused_sensor_data.aoa_deg;
-        } else if (aoa_voting_result_.voting_valid && aoa_voting_result_.confidence >= 0.7) {
+        } else if (legacy_voted_aoa_usable) {
             // Calculate stall AoA and use voted AoA for margin
             double stall_aoa = calculateStallAoA(state);
             aoa_margin_ = stall_aoa - aoa_voting_result_.voted_aoa_deg;
@@ -751,9 +768,10 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
                           << std::abs(aoa_voting_result_.voted_aoa_deg - state.angle_of_attack)
                           << " deg)" << std::endl;
             }
-        } else {
-            // Fallback to single sensor value if voting not valid
+        } else if (aggregate_aoa_fallback_allowed) {
             aoa_margin_ = calculateAoAMargin(state);
+        } else {
+            aoa_margin_ = filtered_aoa_margin_;
         }
 
         // Integrate pitch rate effect into AoA margin calculation
@@ -3103,15 +3121,13 @@ bool StandardSPS::hasUsableBackupAirspeed(const AircraftState& state) const {
            state.airspeed >= MIN_AIRSPEED_FOR_BACKUP_KTS;
 }
 
-void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state) {
-    AP_REQUIREMENT_TRACE("DR-SP-04", "Update airspeed backup stall warning state");
+void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state,
+                                              bool aoa_value_unavailable) {
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Update airspeed backup state when AoA is unavailable");
 
     auto current_time = std::chrono::steady_clock::now();
 
-    // Check if we should be in airspeed backup mode
-    bool aoa_sensors_failed = areAllAoASensorsInvalid(state);
-
-    if (aoa_sensors_failed && !airspeed_backup_state_.active) {
+    if (aoa_value_unavailable && !airspeed_backup_state_.active) {
         // Entering airspeed backup mode
         airspeed_backup_state_.active = true;
         airspeed_backup_state_.backup_mode_start_time = current_time;
@@ -3120,23 +3136,23 @@ void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state) {
         airspeed_backup_state_.airspeed_history.clear();
         airspeed_backup_state_.airspeed_time_history.clear();
 
-        std::cout << "DR-SP-04: AIRSPEED BACKUP STALL WARNING MODE ACTIVATED - All AOA sensors invalid"
+        std::cout << "DR-SP-04: AIRSPEED BACKUP STALL WARNING MODE ACTIVATED. No usable AoA source"
                   << std::endl;
 
         // Activate caution/warning via warning system
         if (warning_system_ && warnings_initialized_) {
             std::unordered_map<std::string, std::string> context;
-            context["reason"] = "All AOA sensors invalid";
+            context["reason"] = "No usable AoA source";
             context["backup_mode"] = "airspeed_degradation";
             warning_system_->activateWarning("AOA_SENSORS_FAILED", context);
         }
-    } else if (!aoa_sensors_failed && airspeed_backup_state_.active) {
+    } else if (!aoa_value_unavailable && airspeed_backup_state_.active) {
         // Exiting airspeed backup mode - AOA sensors recovered
         double time_in_backup = std::chrono::duration<double>(
             current_time - airspeed_backup_state_.backup_mode_start_time).count();
 
         std::cout << "DR-SP-04: Airspeed backup mode deactivated after "
-                  << time_in_backup << " seconds - AOA sensors recovered" << std::endl;
+                  << time_in_backup << " seconds. AoA source recovered" << std::endl;
 
         airspeed_backup_state_.active = false;
         airspeed_backup_state_.warning_triggered = false;

@@ -206,6 +206,14 @@ target_link_libraries(sps_sensor_fusion_interface_test PRIVATE
 # Register the test
 add_test(NAME sps_sensor_fusion_interface_test COMMAND sps_sensor_fusion_interface_test)
 
+add_executable(stall_aoa_fallback_test stall_aoa_fallback_test.cpp)
+target_link_libraries(stall_aoa_fallback_test PRIVATE
+    gtest
+    gtest_main
+    sps_lib
+)
+add_test(NAME stall_aoa_fallback_test COMMAND stall_aoa_fallback_test)
+
 # CR-PT-05: SPS WCET Instrumentation unit tests
 add_executable(sps_wcet_instrumentation_test sps_wcet_instrumentation_test.cpp)
 target_link_libraries(sps_wcet_instrumentation_test PRIVATE

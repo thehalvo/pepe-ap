@@ -1915,7 +1915,8 @@ private:
      * @brief Update airspeed backup warning state
      * @param state Current aircraft state
      */
-    void updateAirspeedBackupWarning(const AircraftState& state);
+    void updateAirspeedBackupWarning(const AircraftState& state,
+                                     bool aoa_value_unavailable);
 
     /**
      * @brief Calculate airspeed rate of change
