@@ -21,6 +21,7 @@
 #include "flight_envelope_protection.h"
 #include "flight_data_recorder_interface.h"
 #include "stall_protection.h"
+#include "sps_failure_annunciation.h"
 #include "sps_autopilot_interface.h"
 #include "advanced_fault_handling/arinc653_health_monitor.h"
 #include "aircraft_configuration.h"
@@ -251,6 +252,15 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to create standard stall protection system" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
                         "Failed to create standard stall protection system");
+        return 1;
+    }
+    auto sps_failure_annunciation =
+        std::make_shared<SPSFailureAnnunciationController>(warning_system.get());
+    if (standard_sps->setFailureAnnunciationController(
+            sps_failure_annunciation) != StatusCode::OK) {
+        std::cerr << "Failed to initialize SPS failure annunciation" << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to initialize SPS failure annunciation");
         return 1;
     }
     standard_sps->setHardwareRequiredAtStartup(!simulation_mode);

@@ -13,8 +13,10 @@
 #include "actuator_interface.h"
 #include "stick_pusher_force_calibration.h"
 #include "stall_protection/control_demand_units.h"
+#include "sps_failure_annunciation.h"
 #include "warning_system.h"
 #include "stick_shaker.h"
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <map>
@@ -148,6 +150,10 @@ struct StickShakerStatus {
     bool active;                                   // Whether the shaker is active
     double intensity;                              // Intensity of the shaking (0.0 to 1.0)
     std::chrono::steady_clock::time_point start_time; // Time the shaker was activated
+    StatusCode last_activation_status = StatusCode::NOT_ACTIVE;
+    bool activation_failed = false;
+    bool hardware_faulted = false;
+    uint32_t hardware_fault_code = 0;
 };
 
 /**
@@ -158,6 +164,10 @@ struct StickPusherStatus {
     double force_command_normalized = 0.0;                // Normalized actuator force command (0.0 to 1.0)
     PusherForceNewtons commanded_force_newtons{};         // Calibrated physical pusher force demand in newtons
     std::chrono::steady_clock::time_point start_time{};   // Time the pusher was activated
+    StatusCode last_activation_status = StatusCode::NOT_ACTIVE;
+    bool activation_failed = false;
+    bool hardware_faulted = false;
+    uint32_t hardware_fault_code = 0;
 };
 
 /**
@@ -594,6 +604,8 @@ public:
     StatusCode initialize() override;
 
     void setHardwareRequiredAtStartup(bool required);
+    StatusCode setFailureAnnunciationController(
+        std::shared_ptr<SPSFailureAnnunciationController> controller);
     
     /**
      * @brief Update the stall protection system with current aircraft state
@@ -1267,13 +1279,13 @@ protected:
      * @brief Update the stick shaker status
      * @param state Current aircraft state
      */
-    void updateStickShaker(const AircraftState& state);
+    StatusCode updateStickShaker(const AircraftState& state);
     
     /**
      * @brief Update the stick pusher status
      * @param state Current aircraft state
      */
-    void updateStickPusher(const AircraftState& state);
+    StatusCode updateStickPusher(const AircraftState& state);
     
     /**
      * @brief Validate stick shaker activation margin requirement (5-knot minimum)
@@ -1609,6 +1621,14 @@ protected:
     mutable std::mutex mutex_;
     
 private:
+    StatusCode activateStickShaker(const AircraftState& state,
+                                   double intensity,
+                                   double stall_speed);
+    void handleShakerHardwareStatus(const ActuatorStatus& status);
+    void handlePusherHardwareStatus(const ActuatorStatus& status);
+    void reportSPSFailure(SPSFailureMode mode, const std::string& detail);
+    void clearSPSFailure(SPSFailureMode mode);
+
     /**
      * @brief Calculate the AoA margin that starts the minimum duration warning
      * @return AoA margin required for the configured warning lead time
@@ -1732,6 +1752,15 @@ private:
     bool stick_shaker_initialized_{false};
     bool hardware_interfaces_initialized_;
     bool hardware_required_at_startup_{false};
+    std::shared_ptr<SPSFailureAnnunciationController> failure_annunciation_controller_;
+    std::atomic<int> shaker_hardware_health_{static_cast<int>(ActuatorHealth::UNKNOWN)};
+    std::atomic<int> pusher_hardware_health_{static_cast<int>(ActuatorHealth::UNKNOWN)};
+    std::atomic<uint32_t> shaker_hardware_fault_code_{0};
+    std::atomic<uint32_t> pusher_hardware_fault_code_{0};
+    std::atomic<bool> shaker_hardware_fault_latched_{false};
+    std::atomic<bool> pusher_hardware_fault_latched_{false};
+    std::atomic<int> shaker_monitor_failure_mode_{static_cast<int>(SPSFailureMode::NONE)};
+    std::atomic<int> pusher_monitor_failure_mode_{static_cast<int>(SPSFailureMode::NONE)};
 
     bool aoa_degraded_mode_logged_{false};
     int aoa_degraded_sensor_count_{-1};
