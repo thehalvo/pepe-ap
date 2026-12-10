@@ -1750,6 +1750,7 @@ private:
     std::unique_ptr<class StickShakerInterface> stick_shaker_hw_;
     std::unique_ptr<StickShaker> stick_shaker_controller_;
     bool stick_shaker_initialized_{false};
+    bool pilot_override_detected_{false};
     bool hardware_interfaces_initialized_;
     bool hardware_required_at_startup_{false};
     std::shared_ptr<SPSFailureAnnunciationController> failure_annunciation_controller_;

@@ -58,6 +58,7 @@ public:
           enabled_(false),
           pusher_active_(false),
           release_in_progress_(false),
+          pilot_override_active_(false),
           self_test_passed_(false),
           current_force_(0.0),
           commanded_force_(0.0),
@@ -201,6 +202,7 @@ public:
         const auto command_start = std::chrono::steady_clock::now();
         bool engage = command.engage;
         double force = engage ? clampForce(command.force, max_force_limit_) : 0.0;
+        double output_force = force;
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -215,6 +217,7 @@ public:
                 release_in_progress_ = false;
                 target_force_ = force;
                 commanded_force_ = std::min(commanded_force_, target_force_);
+                output_force = pilot_override_active_ ? 0.0 : force;
             } else {
                 target_force_ = 0.0;
                 release_in_progress_ = true;
@@ -233,7 +236,8 @@ public:
         autopilot::hal::HALResult command_status =
             autopilot::hal::HALResult::SUCCESS;
         if (engage || motor_hal_->isActuatorEnabled()) {
-            command_status = motor_hal_->setForceCommand(static_cast<float>(force));
+            command_status = motor_hal_->setForceCommand(
+                static_cast<float>(output_force));
         }
         const auto command_end = std::chrono::steady_clock::now();
         {
@@ -413,6 +417,7 @@ public:
         max_force = std::max(initial_force, max_force);
         ramp_rate = std::max(0.1, std::min(2.0, ramp_rate));
 
+        double initial_output_force = initial_force;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!enabled_) {
@@ -426,7 +431,8 @@ public:
             activation_profile_.max_force = max_force;
             activation_profile_.ramp_rate = ramp_rate;
             activation_profile_.activation_time = std::chrono::steady_clock::now();
-            commanded_force_ = initial_force;
+            initial_output_force = pilot_override_active_ ? 0.0 : initial_force;
+            commanded_force_ = initial_output_force;
             target_force_ = max_force;
             pusher_active_ = true;
             release_in_progress_ = false;
@@ -442,7 +448,7 @@ public:
         }
 
         const autopilot::hal::HALResult command_status =
-            motor_hal_->setForceCommand(static_cast<float>(initial_force));
+            motor_hal_->setForceCommand(static_cast<float>(initial_output_force));
         if (command_status != autopilot::hal::HALResult::SUCCESS) {
             handleHardwareFault(0x1005U, "Initial force command failed.");
             return mapHALResult(command_status);
@@ -577,7 +583,9 @@ private:
         bool disable_after_command = false;
         double target = 0.0;
         double rate = deactivation_profile_.release_rate;
-        if (pusher_active_ && !release_in_progress_) {
+        if (pilot_override_active_) {
+            commanded_force_ = 0.0;
+        } else if (pusher_active_ && !release_in_progress_) {
             target = target_force_;
             rate = activation_profile_.ramp_rate;
         }
@@ -826,6 +834,10 @@ private:
     }
 
     void handleOverrideChange(bool override_active) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pilot_override_active_ = override_active;
+        }
         if (override_active) {
             AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
                            "Pilot override detected on stick pusher");
@@ -839,6 +851,7 @@ private:
     bool enabled_;
     bool pusher_active_;
     bool release_in_progress_;
+    bool pilot_override_active_;
     bool self_test_passed_;
 
     double current_force_;

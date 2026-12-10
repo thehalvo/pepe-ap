@@ -1,10 +1,63 @@
 #include <gtest/gtest.h>
 #include "../../include/actuator_interface.h"
 #include "../../include/hal/stick_pusher_motor_hal.h"
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <thread>
+#include <utility>
 
 namespace autopilot {
 namespace hal {
 namespace test {
+
+class ControlledPilotOverrideMotorHAL final : public StickPusherMotorHALImpl {
+public:
+    ControlledPilotOverrideMotorHAL() {
+        setSimulationMode(true);
+    }
+
+    HALResult readFeedback(StickPusherFeedback& feedback) override {
+        const HALResult result = StickPusherMotorHALImpl::readFeedback(feedback);
+        if (result != HALResult::SUCCESS) {
+            return result;
+        }
+
+        const bool override_active =
+            override_requested_.load() && feedback.actuator_enabled;
+        feedback.pilot_force_valid = true;
+        feedback.pilot_force_normalized = override_active ? -0.8F : 0.0F;
+
+        StickPusherOverrideCallback callback;
+        {
+            std::lock_guard<std::mutex> lock(callback_mutex_);
+            if (override_active != last_override_active_) {
+                last_override_active_ = override_active;
+                callback = override_callback_;
+            }
+        }
+        if (callback) {
+            callback(override_active);
+        }
+
+        return HALResult::SUCCESS;
+    }
+
+    void setOverrideCallback(StickPusherOverrideCallback callback) override {
+        std::lock_guard<std::mutex> lock(callback_mutex_);
+        override_callback_ = std::move(callback);
+    }
+
+    void requestPilotOverride(bool active) {
+        override_requested_.store(active);
+    }
+
+private:
+    std::atomic<bool> override_requested_{false};
+    std::mutex callback_mutex_;
+    StickPusherOverrideCallback override_callback_;
+    bool last_override_active_{false};
+};
 
 class StickPusherMotorHALTest : public ::testing::Test {
 protected:
@@ -127,6 +180,40 @@ TEST_F(StickPusherMotorHALTest, ProductionFactoryRejectsWrongActuatorType) {
     auto production = ap::ActuatorInterfaceFactory::createStickPusherProduction(config);
     ASSERT_NE(production, nullptr);
     EXPECT_EQ(production->initialize(config), ap::StatusCode::INVALID_ARGUMENT);
+}
+
+TEST_F(StickPusherMotorHALTest, ProductionPusherAppliesPilotOverrideToForceCommand) {
+    ap::ActuatorConfig config;
+    config.type = ap::ActuatorType::STICK_PUSHER;
+    config.max_force = 0.8;
+    config.max_rate = 2.0;
+
+    auto injected_hal = std::make_unique<ControlledPilotOverrideMotorHAL>();
+    auto* controlled_hal = injected_hal.get();
+    auto pusher = ap::ActuatorInterfaceFactory::createStickPusherProduction(
+        config, std::move(injected_hal));
+    ASSERT_NE(pusher, nullptr);
+    ASSERT_EQ(pusher->initialize(config), ap::StatusCode::SUCCESS);
+    ASSERT_EQ(pusher->setEnabled(true), ap::StatusCode::SUCCESS);
+    ASSERT_EQ(pusher->activatePusher(0.4, 2.0, 0.8), ap::StatusCode::SUCCESS);
+
+    controlled_hal->requestPilotOverride(true);
+    const auto override_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < override_deadline &&
+           controlled_hal->getForceCommand() > 0.01F) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_LE(controlled_hal->getForceCommand(), 0.01F);
+
+    controlled_hal->requestPilotOverride(false);
+    const auto recovery_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < recovery_deadline &&
+           controlled_hal->getForceCommand() <= 0.05F) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_GT(controlled_hal->getForceCommand(), 0.05F);
 }
 
 } // namespace test

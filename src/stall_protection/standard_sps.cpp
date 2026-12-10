@@ -1959,19 +1959,18 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
                 }
             }
             
-            // Check for pilot override
-            // FR-SP-06 & DR-SP-02: Handle pilot override with autopilot coordination
-            if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
-                const double pilot_force = std::abs(stick_pusher_hw_->getPilotForce());
-                if (stick_pusher_hw_->isPilotOverriding(
-                        PILOT_OVERRIDE_FORCE_THRESHOLD)) {
-                    std::cout << "Pilot override detected on stick pusher, force: "
-                              << pilot_force << std::endl;
-                    handlePilotOverride(pilot_force);
-                }
-            }
-
         }
+
+        const bool pilot_override_active =
+            stick_pusher_hw_ && hardware_interfaces_initialized_ &&
+            stick_pusher_hw_->isPilotOverriding(PILOT_OVERRIDE_FORCE_THRESHOLD);
+        if (pilot_override_active && !pilot_override_detected_) {
+            const double pilot_force = std::abs(stick_pusher_hw_->getPilotForce());
+            std::cout << "Pilot override detected on stick pusher, force: "
+                      << pilot_force << std::endl;
+            handlePilotOverride(pilot_force);
+        }
+        pilot_override_detected_ = pilot_override_active;
 
         if (!was_active) {
             stick_pusher_.last_activation_status = activation_status;
@@ -2013,6 +2012,8 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
                 aircraft_config_.stall_params.max_stick_pusher_force_newtons,
             aircraft_config_.stall_params.max_stick_pusher_force_newtons);
     } else {
+        pilot_override_detected_ = false;
+
         // Complete AoA reduction tracking before deactivating pusher
         if (stick_pusher_.active && aoa_reduction_tracker_) {
             AoAReductionEvent event = aoa_reduction_tracker_->completeTracking();
@@ -3124,6 +3125,7 @@ void StandardSPS::setThrustAsymmetryFactor(double factor) {
 StatusCode StandardSPS::initializeHardwareInterfaces() {
     AP_REQUIREMENT_TRACE("STALL-5.1", "Initialize physical stick pusher interface for hardware control");
 
+    pilot_override_detected_ = false;
     stick_pusher_hw_.reset();
     stick_shaker_hw_.reset();
     shaker_hardware_health_.store(static_cast<int>(ActuatorHealth::UNKNOWN));
