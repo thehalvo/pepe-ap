@@ -22,44 +22,44 @@ class StallProtectionSystem;
  * @brief SPS FDR parameter identifiers
  *
  * Unique parameter IDs for stall protection telemetry recording.
- * IDs 100-199 are reserved for SPS parameters per ARINC 767.
+ * IDs 300 to 331 are reserved for SPS parameters per ARINC 767.
  *
  * @requirement [DR-SP-03] Log all stall warning and stick pusher activations
  * @requirement [IR-SP-06] Provide stall protection status to the FEP system
  */
 namespace SPSFDRParameters {
-    constexpr uint16_t SPS_STATE = 100;
-    constexpr uint16_t AOA_MARGIN = 101;
-    constexpr uint16_t CURRENT_AOA = 102;
-    constexpr uint16_t STALL_AOA = 103;
-    constexpr uint16_t STICK_SHAKER_ACTIVE = 104;
-    constexpr uint16_t STICK_SHAKER_INTENSITY = 105;
-    constexpr uint16_t STICK_PUSHER_ACTIVE = 106;
-    constexpr uint16_t STICK_PUSHER_FORCE = 107;
-    constexpr uint16_t PREDICTED_STALL = 108;
-    constexpr uint16_t TIME_TO_STALL = 109;
-    constexpr uint16_t PREDICTION_CONFIDENCE = 110;
-    constexpr uint16_t AOA_RATE = 111;
-    constexpr uint16_t PITCH_RATE = 112;
-    constexpr uint16_t AIRSPEED = 113;
-    constexpr uint16_t STALL_SPEED = 114;
-    constexpr uint16_t SPEED_MARGIN = 115;
-    constexpr uint16_t FLAP_POSITION = 116;
-    constexpr uint16_t LANDING_GEAR_DOWN = 117;
-    constexpr uint16_t ICE_CONTAMINATION = 118;
-    constexpr uint16_t AUTOPILOT_OVERRIDE_ACTIVE = 119;
-    constexpr uint16_t SPS_OVERRIDE_AUTHORITY = 120;
-    constexpr uint16_t AOA_SENSOR_VOTING_VALID = 121;
-    constexpr uint16_t AOA_SENSOR_COUNT = 122;
-    constexpr uint16_t AOA_SENSOR_DISAGREEMENT = 123;
-    constexpr uint16_t NUISANCE_PREVENTION_ACTIVE = 124;
-    constexpr uint16_t PROTECTION_PRIORITY = 125;
-    constexpr uint16_t WARNING_DURATION = 126;
-    constexpr uint16_t PUSHER_ACTIVATION_LATENCY = 127;
-    constexpr uint16_t AOA_REDUCTION_RATE = 128;
-    constexpr uint16_t RESPONSE_TIME_MS = 129;
-    constexpr uint16_t CERTIFICATION_COMPLIANT = 130;
-    constexpr uint16_t STICK_PUSHER_FORCE_NEWTONS = 131;
+    constexpr uint16_t SPS_STATE = 300;
+    constexpr uint16_t AOA_MARGIN = 301;
+    constexpr uint16_t CURRENT_AOA = 302;
+    constexpr uint16_t STALL_AOA = 303;
+    constexpr uint16_t STICK_SHAKER_ACTIVE = 304;
+    constexpr uint16_t STICK_SHAKER_INTENSITY = 305;
+    constexpr uint16_t STICK_PUSHER_ACTIVE = 306;
+    constexpr uint16_t STICK_PUSHER_FORCE = 307;
+    constexpr uint16_t PREDICTED_STALL = 308;
+    constexpr uint16_t TIME_TO_STALL = 309;
+    constexpr uint16_t PREDICTION_CONFIDENCE = 310;
+    constexpr uint16_t AOA_RATE = 311;
+    constexpr uint16_t PITCH_RATE = 312;
+    constexpr uint16_t AIRSPEED = 313;
+    constexpr uint16_t STALL_SPEED = 314;
+    constexpr uint16_t SPEED_MARGIN = 315;
+    constexpr uint16_t FLAP_POSITION = 316;
+    constexpr uint16_t LANDING_GEAR_DOWN = 317;
+    constexpr uint16_t ICE_CONTAMINATION = 318;
+    constexpr uint16_t AUTOPILOT_OVERRIDE_ACTIVE = 319;
+    constexpr uint16_t SPS_OVERRIDE_AUTHORITY = 320;
+    constexpr uint16_t AOA_SENSOR_VOTING_VALID = 321;
+    constexpr uint16_t AOA_SENSOR_COUNT = 322;
+    constexpr uint16_t AOA_SENSOR_DISAGREEMENT = 323;
+    constexpr uint16_t NUISANCE_PREVENTION_ACTIVE = 324;
+    constexpr uint16_t PROTECTION_PRIORITY = 325;
+    constexpr uint16_t WARNING_DURATION = 326;
+    constexpr uint16_t PUSHER_ACTIVATION_LATENCY = 327;
+    constexpr uint16_t AOA_REDUCTION_RATE = 328;
+    constexpr uint16_t RESPONSE_TIME_MS = 329;
+    constexpr uint16_t CERTIFICATION_COMPLIANT = 330;
+    constexpr uint16_t STICK_PUSHER_FORCE_NEWTONS = 331;
 }
 
 /**

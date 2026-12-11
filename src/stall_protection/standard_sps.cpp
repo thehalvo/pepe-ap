@@ -607,7 +607,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
 
     const AircraftState& state = validated_state;
     
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     if (shaker_hardware_fault_latched_.load() &&
         shaker_hardware_health_.load() == static_cast<int>(ActuatorHealth::HEALTHY)) {
@@ -1075,19 +1075,26 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     // This provides probabilistic predictions with credible intervals
     updateBayesianModel(state);
 
+    // Capture the values needed by the recorder before releasing the SPS lock.
+    const StallProtectionState recorded_state = state_;
+    const double recorded_aoa_margin = filtered_aoa_margin_;
+    SPSFlightDataRecorderIntegration* recorder = fdr_integration_.get();
+    lock.unlock();
+
     // DR-SP-03: Record stall protection telemetry to FDR
-    if (fdr_integration_ && fdr_integration_->isEnabled()) {
-        fdr_integration_->recordTelemetry(this, state);
+    if (recorder && recorder->isEnabled()) {
+        recorder->recordTelemetry(this, state);
 
         // Record state transitions
-        if (state_ != previous_state) {
-            fdr_integration_->recordStateTransition(previous_state, state_, filtered_aoa_margin_);
+        if (recorded_state != previous_state) {
+            recorder->recordStateTransition(previous_state, recorded_state,
+                                            recorded_aoa_margin);
         }
 
         // Record timing compliance for certification
-        if (state_ == StallProtectionState::STALL_PROTECTION ||
-            state_ == StallProtectionState::STALL_WARNING) {
-            fdr_integration_->recordTimingCompliance(
+        if (recorded_state == StallProtectionState::STALL_PROTECTION ||
+            recorded_state == StallProtectionState::STALL_WARNING) {
+            recorder->recordTimingCompliance(
                 "PR-SP-03",
                 pusherTimeMs,
                 1000.0,

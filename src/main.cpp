@@ -263,6 +263,16 @@ int main(int argc, char** argv) {
                         "Failed to initialize SPS failure annunciation");
         return 1;
     }
+    const StatusCode sps_recorder_status =
+        standard_sps->initializeFDRIntegration(flight_data_recorder.get());
+    if (sps_recorder_status != StatusCode::SUCCESS ||
+        !standard_sps->isFDRRecordingActive()) {
+        std::cerr << "Failed to connect SPS event logging to the Flight Data Recorder"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to connect SPS event logging to the Flight Data Recorder");
+        return 1;
+    }
     standard_sps->setHardwareRequiredAtStartup(!simulation_mode);
     
     // Create autopilot flight director

@@ -9,6 +9,16 @@ target_link_libraries(sps_test PRIVATE
 # Register the test
 add_test(NAME sps_test COMMAND sps_test)
 
+add_executable(sps_flight_data_recorder_integration_test
+    sps_flight_data_recorder_test.cpp)
+target_link_libraries(sps_flight_data_recorder_integration_test PRIVATE
+    gtest
+    gtest_main
+    autopilot_system
+)
+add_test(NAME sps_flight_data_recorder_integration_test
+    COMMAND sps_flight_data_recorder_integration_test)
+
 add_executable(stick_pusher_hardware_availability_test
     stick_pusher_hardware_availability_test.cpp)
 target_link_libraries(stick_pusher_hardware_availability_test PRIVATE
