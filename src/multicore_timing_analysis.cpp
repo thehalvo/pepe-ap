@@ -1,4 +1,5 @@
 #include "multicore_timing_analysis.h"
+#include <iterator>
 #include <algorithm>
 #include <numeric>
 #include <cmath>

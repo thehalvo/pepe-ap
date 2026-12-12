@@ -53,12 +53,9 @@ target_compile_options(hal
     $<$<CXX_COMPILER_ID:Clang>:-fno-rtti>
 )
 
-if(AP_COVERAGE_MCDC_ENABLED)
-    target_compile_options(hal
-        PRIVATE
-        $<$<CXX_COMPILER_ID:Clang>:-frtti>
-    )
-endif()
+# Sensor adapters use checked casts for air data and inertial devices.
+set_property(SOURCE sensor_hal_interface.cpp APPEND PROPERTY COMPILE_OPTIONS
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-frtti>)
 
 # Add subdirectories for platform-specific implementations
 # add_subdirectory(platform)

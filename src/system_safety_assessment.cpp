@@ -1,5 +1,6 @@
 #include "system_safety_assessment.h"
 #include "logger.h"
+#include <cmath>
 #include <algorithm>
 #include <iostream>
 #include <fstream>

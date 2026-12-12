@@ -7,6 +7,7 @@
 #include "rtos_integration.h"
 #include "mode_wcet_bounds.h"
 #include "logger.h"
+#include <stack>
 #include <algorithm>
 #include <numeric>
 #include <cmath>

@@ -5,6 +5,7 @@
 #include "control_laws.h"
 #include "aircraft_configuration.h"
 #include "certification.h"
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>

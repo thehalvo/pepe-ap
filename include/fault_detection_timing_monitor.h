@@ -2,6 +2,7 @@
 #define FAULT_DETECTION_TIMING_MONITOR_H
 
 #include "ap_types.h"
+#include <unordered_map>
 #include <chrono>
 #include <atomic>
 #include <mutex>

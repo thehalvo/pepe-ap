@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "wind_estimation.h"
+#include <cmath>
 #include <chrono>
 #include <mutex>
 #include <string>

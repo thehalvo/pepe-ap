@@ -1,4 +1,5 @@
 #include "arinc653_partition_manager.h"
+#include <queue>
 #include <algorithm>
 #include <stdexcept>
 #include <cstring>

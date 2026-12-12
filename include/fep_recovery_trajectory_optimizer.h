@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include <atomic>
 #include <vector>
 #include <memory>
 #include <functional>

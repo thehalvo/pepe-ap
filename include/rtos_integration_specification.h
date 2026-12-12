@@ -1,6 +1,7 @@
 #ifndef AP_RTOS_INTEGRATION_SPECIFICATION_H
 #define AP_RTOS_INTEGRATION_SPECIFICATION_H
 
+#include <vector>
 #include <cstdint>
 #include <functional>
 #include <string>

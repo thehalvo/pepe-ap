@@ -1,4 +1,5 @@
 #include "audio_hardware_interface.h"
+#include <cmath>
 #include <sstream>
 #include <iomanip>
 #include <iostream>

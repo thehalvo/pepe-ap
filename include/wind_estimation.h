@@ -2,6 +2,7 @@
 #define WIND_ESTIMATION_H
 
 #include "ap_types.h"
+#include <mutex>
 #include <memory>
 #include <vector>
 #include <chrono>

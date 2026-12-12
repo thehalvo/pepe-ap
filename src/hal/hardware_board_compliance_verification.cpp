@@ -1,6 +1,7 @@
 #include "hal/hardware_board_compliance_verification.h"
 #include "logger.h"
 #include "certification.h"
+#include <filesystem>
 #include <algorithm>
 #include <fstream>
 #include <sstream>

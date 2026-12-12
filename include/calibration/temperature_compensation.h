@@ -29,6 +29,7 @@
  */
 
 #include "ap_types.h"
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>

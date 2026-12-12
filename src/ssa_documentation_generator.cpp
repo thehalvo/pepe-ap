@@ -1,5 +1,6 @@
 #include "ssa_documentation_generator.h"
 #include "logger.h"
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <iomanip>

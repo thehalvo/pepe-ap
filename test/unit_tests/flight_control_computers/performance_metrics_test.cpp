@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <thread>
 #include <chrono>
+#include <cstdint>
 #include <vector>
 #include <memory>
 
@@ -25,9 +26,9 @@ protected:
         auto start_time = std::chrono::steady_clock::now();
         while (std::chrono::steady_clock::now() - start_time < duration) {
             // Busy wait to simulate CPU load
-            volatile int x = 0;
-            for (int i = 0; i < 1000000; i++) {
-                x += i;
+            volatile std::uint64_t sum = 0;
+            for (std::uint64_t i = 0; i < 1'000'000; ++i) {
+                sum = sum + i;
             }
         }
     }

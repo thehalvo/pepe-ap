@@ -23,6 +23,7 @@
 #ifndef AUTOMATED_CERTIFICATION_REPORT_BUILDER_H
 #define AUTOMATED_CERTIFICATION_REPORT_BUILDER_H
 
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <memory>

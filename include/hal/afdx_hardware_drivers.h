@@ -9,6 +9,7 @@
 #include "hal_types.h"
 #include "hal_base.h"
 #include "afdx_hal_interface.h"
+#include <queue>
 #include <cstdint>
 #include <atomic>
 #include <chrono>
