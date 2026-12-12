@@ -79,7 +79,7 @@ public:
 class MockARINC429Hardware : public ARINC429Hardware {
 private:
     std::queue<ARINC429Word> mock_rx_buffer_;
-    std::mutex mock_mutex_;
+    mutable std::mutex mock_mutex_;
     std::condition_variable mock_cv_;
     bool initialized_{false};
 
@@ -95,6 +95,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mock_mutex_);
             initialized_ = false;
+            while (!mock_rx_buffer_.empty()) mock_rx_buffer_.pop();
         }
         mock_cv_.notify_all();
         return StatusCode::SUCCESS;
@@ -129,10 +130,12 @@ public:
     }
 
     StatusCode runBuiltInTest() override {
+        std::lock_guard<std::mutex> lock(mock_mutex_);
         return initialized_ ? StatusCode::SUCCESS : StatusCode::NOT_INITIALIZED;
     }
 
     bool isHealthy() const override {
+        std::lock_guard<std::mutex> lock(mock_mutex_);
         return initialized_;
     }
 
@@ -363,55 +366,78 @@ bool ARINC429Interface::usesSimulationBackend() const {
 }
 
 StatusCode ARINC429Interface::initialize() {
-    if (initialized_.load()) {
-        return StatusCode::ALREADY_INITIALIZED;
+    bool started = false;
+    {
+        // Workers acquire a queue lock before checking whether startup succeeded.
+        std::scoped_lock queues(rx_mutex_, tx_mutex_);
+        if (stopping_) return StatusCode::ERROR_INVALID_STATE;
+        if (initialized_) return StatusCode::ALREADY_INITIALIZED;
+        if (config_.rx_buffer_size == 0 || config_.tx_buffer_size == 0) {
+            return StatusCode::INVALID_PARAMETER;
+        }
+
+        const StatusCode status = hardware_->initialize(config_);
+        if (status != StatusCode::SUCCESS) return status;
+
+        try {
+            rx_thread_ = std::thread(&ARINC429Interface::receiveThreadFunction, this);
+            tx_thread_ = std::thread(&ARINC429Interface::transmitThreadFunction, this);
+            monitor_thread_ = std::thread(&ARINC429Interface::monitorThreadFunction, this);
+            initialized_ = true;
+            started = true;
+        } catch (const std::exception&) {
+            stopping_ = true;
+        }
     }
-    
-    StatusCode status = hardware_->initialize(config_);
-    if (status != StatusCode::SUCCESS) {
-        return status;
-    }
-    
-    shutdown_requested_.store(false);
-    
-    try {
-        rx_thread_ = std::thread(&ARINC429Interface::receiveThreadFunction, this);
-        tx_thread_ = std::thread(&ARINC429Interface::transmitThreadFunction, this);
-        monitor_thread_ = std::thread(&ARINC429Interface::monitorThreadFunction, this);
-    } catch (const std::exception& e) {
-        hardware_->shutdown();
+    if (!started) {
+        finishShutdown();
         return StatusCode::ERROR_GENERAL;
     }
-    
-    initialized_.store(true);
+
     logComplianceEvent("ARINC 429 interface initialized - DO-178C DAL B compliance active");
     
     return StatusCode::SUCCESS;
 }
 
 StatusCode ARINC429Interface::shutdown() {
-    if (!initialized_.load()) {
-        return StatusCode::NOT_INITIALIZED;
+    {
+        // Change the shared wait predicate while holding both queue locks.
+        std::scoped_lock queues(rx_mutex_, tx_mutex_);
+        if (!initialized_) return StatusCode::NOT_INITIALIZED;
+        const auto caller = std::this_thread::get_id();
+        if (caller == rx_thread_.get_id() || caller == tx_thread_.get_id() ||
+            caller == monitor_thread_.get_id()) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        stopping_ = true;
+        initialized_ = false;
+        ++receive_session_;
     }
-    
-    shutdown_requested_.store(true);
-    
+    return finishShutdown();
+}
+
+StatusCode ARINC429Interface::finishShutdown() {
     rx_cv_.notify_all();
     tx_cv_.notify_all();
-    
+    monitor_cv_.notify_all();
+
     if (rx_thread_.joinable()) rx_thread_.join();
     if (tx_thread_.joinable()) tx_thread_.join();
     if (monitor_thread_.joinable()) monitor_thread_.join();
-    
-    hardware_->shutdown();
-    initialized_.store(false);
-    
+
+    const auto status = hardware_->shutdown();
+    {
+        std::scoped_lock queues(rx_mutex_, tx_mutex_);
+        while (!rx_buffer_.empty()) rx_buffer_.pop();
+        while (!tx_buffer_.empty()) tx_buffer_.pop();
+        stopping_ = false;
+    }
     logComplianceEvent("ARINC 429 interface shutdown");
-    
-    return StatusCode::SUCCESS;
+    return status;
 }
 
 StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
+    std::unique_lock<std::mutex> lock(tx_mutex_);
     if (!initialized_.load()) {
         return StatusCode::NOT_INITIALIZED;
     }
@@ -421,7 +447,6 @@ StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
         return StatusCode::INVALID_PARAMETER;
     }
     
-    std::unique_lock<std::mutex> lock(tx_mutex_);
     if (tx_buffer_.size() >= config_.tx_buffer_size) {
         return StatusCode::ERROR_GENERAL;
     }
@@ -434,22 +459,20 @@ StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
 }
 
 StatusCode ARINC429Interface::receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(rx_mutex_);
     if (!initialized_.load()) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    std::unique_lock<std::mutex> lock(rx_mutex_);
-    
-    if (rx_buffer_.empty()) {
-        if (rx_cv_.wait_for(lock, timeout, [this] { return !rx_buffer_.empty() || shutdown_requested_.load(); })) {
-            if (shutdown_requested_.load()) {
-                return StatusCode::SUCCESS;
-            }
-        } else {
-            updatePerformanceMetrics(false);
-            return StatusCode::ERROR_TIMEOUT;
-        }
+
+    // A reader from the previous session must not consume a word after restart.
+    const uint64_t session = receive_session_;
+    if (!rx_cv_.wait_for(lock, timeout, [this, session] {
+            return !rx_buffer_.empty() || receive_session_ != session;
+        })) {
+        updatePerformanceMetrics(false);
+        return StatusCode::ERROR_TIMEOUT;
     }
+    if (receive_session_ != session) return StatusCode::NOT_INITIALIZED;
     
     word = rx_buffer_.front();
     rx_buffer_.pop();
@@ -646,46 +669,47 @@ StatusCode ARINC429Interface::generateComplianceReport() const {
 }
 
 void ARINC429Interface::receiveThreadFunction() {
-    while (!shutdown_requested_.load()) {
+    std::unique_lock<std::mutex> lock(rx_mutex_);
+    while (initialized_) {
+        lock.unlock();
         ARINC429Word word;
         StatusCode status = hardware_->receiveWord(word, config_.rx_timeout);
-        
+
         if (status == StatusCode::SUCCESS) {
             processReceivedWord(word);
-        } else if (status == StatusCode::ERROR_TIMEOUT) {
-            continue;
-        } else {
+        } else if (status != StatusCode::ERROR_TIMEOUT) {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
+        lock.lock();
     }
 }
 
 void ARINC429Interface::transmitThreadFunction() {
-    while (!shutdown_requested_.load()) {
-        std::unique_lock<std::mutex> lock(tx_mutex_);
-        
-        if (tx_buffer_.empty()) {
-            tx_cv_.wait(lock, [this] { return !tx_buffer_.empty() || shutdown_requested_.load(); });
-            if (shutdown_requested_.load()) break;
-        }
-        
+    std::unique_lock<std::mutex> lock(tx_mutex_);
+    while (initialized_) {
+        tx_cv_.wait(lock, [this] { return !tx_buffer_.empty() || !initialized_; });
+        if (!initialized_) break;
+
         ARINC429Word word = tx_buffer_.front();
         tx_buffer_.pop();
         lock.unlock();
-        
+
         StatusCode status = hardware_->transmitWord(word);
         updatePerformanceMetrics(status == StatusCode::SUCCESS);
+        lock.lock();
     }
 }
 
 void ARINC429Interface::monitorThreadFunction() {
-    while (!shutdown_requested_.load()) {
-        std::this_thread::sleep_for(config_.fault_detection_timeout);
-        
+    std::unique_lock<std::mutex> lock(rx_mutex_);
+    while (!monitor_cv_.wait_for(lock, config_.fault_detection_timeout,
+                                 [this] { return !initialized_; })) {
+        lock.unlock();
         if (config_.enable_performance_monitoring) {
             detectFaults();
             checkDataStaleness();
         }
+        lock.lock();
     }
 }
 
@@ -696,6 +720,7 @@ void ARINC429Interface::processReceivedWord(const ARINC429Word& word) {
     }
     
     std::unique_lock<std::mutex> rx_lock(rx_mutex_);
+    if (!initialized_) return;
     if (rx_buffer_.size() >= config_.rx_buffer_size) {
         rx_buffer_.pop();
     }

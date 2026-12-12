@@ -239,7 +239,8 @@ public:
 private:
     Config config_;
     std::atomic<bool> initialized_{false};
-    std::atomic<bool> shutdown_requested_{false};
+    bool stopping_{false};
+    uint64_t receive_session_{0};
     
     // Hardware interface (platform-specific)
     std::unique_ptr<class ARINC429Hardware> hardware_;
@@ -255,6 +256,7 @@ private:
     mutable std::mutex handler_mutex_;
     std::condition_variable rx_cv_;
     std::condition_variable tx_cv_;
+    std::condition_variable monitor_cv_;
     
     // Buffers
     std::queue<ARINC429Word> rx_buffer_;
@@ -274,6 +276,7 @@ private:
     void receiveThreadFunction();
     void transmitThreadFunction();
     void monitorThreadFunction();
+    StatusCode finishShutdown();
     
     // Internal methods
     void processReceivedWord(const ARINC429Word& word);

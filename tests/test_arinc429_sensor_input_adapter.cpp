@@ -11,12 +11,91 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <future>
+#include <optional>
 
 using namespace avionics;
 using namespace testing;
 using ap::StatusCode;
 using ap::SensorData;
 using ap::FlightControlComputer;
+
+TEST(ARINC429InterfaceLifecycleTest, RejectsEmptyQueueCapacities) {
+    RecordProperty("requirements", "IR-FCC-01");
+    ARINC429Interface::Config config;
+    config.rx_buffer_size = 0;
+    ARINC429Interface missing_rx(config);
+    EXPECT_EQ(missing_rx.initialize(), StatusCode::INVALID_PARAMETER);
+    EXPECT_FALSE(missing_rx.isInitialized());
+
+    config.rx_buffer_size = 1;
+    config.tx_buffer_size = 0;
+    ARINC429Interface missing_tx(config);
+    EXPECT_EQ(missing_tx.initialize(), StatusCode::INVALID_PARAMETER);
+    EXPECT_FALSE(missing_tx.isInitialized());
+}
+
+TEST(ARINC429InterfaceLifecycleTest, ShutdownCancelsWaitingReaderAndIdleTransmitter) {
+    RecordProperty("requirements", "IR-FCC-01");
+    using namespace std::chrono_literals;
+    ARINC429Interface interface(ARINC429Interface::Config{});
+    ASSERT_EQ(interface.initialize(), StatusCode::SUCCESS);
+    std::promise<void> entered;
+    ARINC429Word pending(0x12345678);
+    auto reader = std::async(std::launch::async, [&] {
+        entered.set_value();
+        return interface.receiveWord(pending, 5s);
+    });
+    ASSERT_EQ(entered.get_future().wait_for(1s), std::future_status::ready);
+    EXPECT_EQ(reader.wait_for(20ms), std::future_status::timeout);
+    ASSERT_EQ(interface.shutdown(), StatusCode::SUCCESS);
+    EXPECT_FALSE(interface.isInitialized());
+    EXPECT_EQ(interface.transmitLabel(ARINC429Label::ANGLE_OF_ATTACK, 123),
+              StatusCode::NOT_INITIALIZED);
+
+    ASSERT_EQ(interface.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(interface.transmitLabel(ARINC429Label::ANGLE_OF_ATTACK, 456),
+              StatusCode::SUCCESS);
+    ASSERT_EQ(reader.wait_for(1s), std::future_status::ready);
+    EXPECT_EQ(reader.get(), StatusCode::NOT_INITIALIZED);
+    EXPECT_EQ(pending.raw_word, 0x12345678U);
+    ARINC429Word received;
+    ASSERT_EQ(interface.receiveWord(received, 1s), StatusCode::SUCCESS);
+    EXPECT_EQ(received.getData(), 456U);
+    EXPECT_EQ(interface.shutdown(), StatusCode::SUCCESS);
+}
+
+TEST(ARINC429InterfaceLifecycleTest, CallbackCannotJoinItselfAndRestartDiscardsQueuedWords) {
+    RecordProperty("requirements", "IR-FCC-01");
+    using namespace std::chrono_literals;
+    std::promise<StatusCode> callback_result;
+    ARINC429Interface interface(ARINC429Interface::Config{});
+    ASSERT_EQ(interface.initialize(), StatusCode::SUCCESS);
+    constexpr auto label = ARINC429Label::ANGLE_OF_ATTACK;
+    ASSERT_EQ(interface.registerLabelHandler(label, ARINC429LabelHandler{
+        [&](const ARINC429Word& word) {
+            if (word.getData() == 123U) {
+                callback_result.set_value(interface.shutdown());
+            }
+        }}), StatusCode::SUCCESS);
+    ASSERT_EQ(interface.transmitLabel(label, 123), StatusCode::SUCCESS);
+    auto callback = callback_result.get_future();
+    ASSERT_EQ(callback.wait_for(1s), std::future_status::ready);
+    EXPECT_EQ(callback.get(), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_TRUE(interface.isInitialized());
+
+    // Leave the first word unread and shut down with more transmissions pending.
+    for (uint32_t value = 124; value < 140; ++value) {
+        ASSERT_EQ(interface.transmitLabel(label, value), StatusCode::SUCCESS);
+    }
+    ASSERT_EQ(interface.shutdown(), StatusCode::SUCCESS);
+    ASSERT_EQ(interface.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(interface.transmitLabel(label, 456), StatusCode::SUCCESS);
+    ARINC429Word received;
+    ASSERT_EQ(interface.receiveWord(received, 1s), StatusCode::SUCCESS);
+    EXPECT_EQ(received.getData(), 456U);
+    EXPECT_EQ(interface.shutdown(), StatusCode::SUCCESS);
+}
 
 class MockARINC429Interface : public ARINC429Interface {
 public:
@@ -45,6 +124,49 @@ protected:
             adapter_->stopReception();
         }
         adapter_->shutdown();
+    }
+
+    static void deliverValidatedPair(
+        ARINC429SensorInputAdapter& adapter,
+        const std::shared_ptr<ARINC429Interface>& primary,
+        const std::shared_ptr<ARINC429Interface>& secondary) {
+        const auto transmit = [](const auto& interface, double airspeed) {
+            EXPECT_EQ(interface->transmitAirspeed(airspeed), StatusCode::OK);
+            EXPECT_EQ(interface->transmitAltitude(12000.0), StatusCode::OK);
+            EXPECT_EQ(interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+            EXPECT_EQ(interface->transmitAngleOfAttack(5.0), StatusCode::OK);
+            for (const auto label : {ARINC429Label::PITCH_RATE,
+                                     ARINC429Label::ROLL_RATE,
+                                     ARINC429Label::YAW_RATE}) {
+                EXPECT_EQ(interface->transmitLabel(
+                              label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
+                          StatusCode::OK);
+            }
+        };
+
+        // The independent receivers can finish in either order. Establish the
+        // preferred input before comparing it with the second complete source.
+        bool primary_ready = false;
+        std::optional<uint64_t> updates_with_both_sources;
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            transmit(primary, 215.0);
+            if (primary_ready) {
+                transmit(secondary, 217.0);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            primary_ready = adapter.getValidatedSensorDataForSource("fcc_primary").has_value();
+            if (!primary_ready || !adapter.getValidatedSensorDataForSource("fcc_secondary")) {
+                updates_with_both_sources.reset();
+                continue;
+            }
+            const auto updates = adapter.getComplianceStatus().total_fcc_updates;
+            if (updates_with_both_sources && updates > *updates_with_both_sources) {
+                return;
+            }
+            updates_with_both_sources = updates;
+        }
+        FAIL() << "Expected delivery after both bus inputs became valid. Primary ready "
+               << primary_ready << ", FCC updates " << adapter.getComplianceStatus().total_fcc_updates;
     }
 
     std::unique_ptr<ARINC429SensorInputAdapter> adapter_;
@@ -403,30 +525,9 @@ TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
               StatusCode::OK);
     ASSERT_EQ(priority_adapter.startReception(), StatusCode::OK);
 
-    const auto transmit_full_sample = [](const auto& interface, double airspeed) {
-        EXPECT_EQ(interface->transmitAirspeed(airspeed), StatusCode::OK);
-        EXPECT_EQ(interface->transmitAltitude(12000.0), StatusCode::OK);
-        EXPECT_EQ(interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
-        EXPECT_EQ(interface->transmitAngleOfAttack(5.0), StatusCode::OK);
-        for (const auto label : {ARINC429Label::PITCH_RATE,
-                                 ARINC429Label::ROLL_RATE,
-                                 ARINC429Label::YAW_RATE}) {
-            EXPECT_EQ(interface->transmitLabel(
-                          label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
-                      StatusCode::OK);
-        }
-    };
-
-    bool fcc_received_source_data = false;
-    for (int attempt = 0; attempt < 50; ++attempt) {
-        transmit_full_sample(primary_interface, 215.0);
-        transmit_full_sample(secondary_interface, 217.0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        if (priority_adapter.getComplianceStatus().total_fcc_updates > 0) {
-            fcc_received_source_data = true;
-            break;
-        }
-    }
+    RecordProperty("requirements", "FR-FCC-02 IR-FCC-01");
+    ASSERT_NO_FATAL_FAILURE(deliverValidatedPair(
+        priority_adapter, primary_interface, secondary_interface));
 
     const auto latest_mapping = priority_adapter.getCurrentSensorData();
     const auto compliance = priority_adapter.getComplianceStatus();
@@ -434,7 +535,7 @@ TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
         priority_adapter.getValidatedSensorDataForSource("fcc_primary");
     const auto secondary_input =
         priority_adapter.getValidatedSensorDataForSource("fcc_secondary");
-    EXPECT_TRUE(fcc_received_source_data)
+    EXPECT_GT(compliance.total_fcc_updates, 0U)
         << "FCC did not accept the validated source selection; words="
         << compliance.total_words_received
         << " airspeed=" << latest_mapping.airspeed_from_arinc
@@ -453,6 +554,7 @@ TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
     const auto reasonableness_results = fcc_->getLastReasonablenessResults();
     const auto selected_airspeed = reasonableness_results.find("airspeed");
     ASSERT_NE(selected_airspeed, reasonableness_results.end());
+    EXPECT_TRUE(selected_airspeed->second.overall_reasonable);
     EXPECT_NEAR(selected_airspeed->second.actual_value, 215.0, 0.5);
 
     EXPECT_GT(std::abs(selected_airspeed->second.actual_value -
@@ -565,31 +667,15 @@ TEST_F(ARINC429SensorInputAdapterTest, FCCInputContinuesWhenSensorInterfaceRejec
                   "fcc_secondary", secondary_interface), StatusCode::OK);
     ASSERT_EQ(priority_adapter.startReception(), StatusCode::OK);
 
-    const auto transmit_sample = [](const auto& interface, double airspeed) {
-        EXPECT_EQ(interface->transmitAirspeed(airspeed), StatusCode::OK);
-        EXPECT_EQ(interface->transmitAltitude(12000.0), StatusCode::OK);
-        EXPECT_EQ(interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
-        EXPECT_EQ(interface->transmitAngleOfAttack(5.0), StatusCode::OK);
-        for (const auto label : {ARINC429Label::PITCH_RATE,
-                                 ARINC429Label::ROLL_RATE,
-                                 ARINC429Label::YAW_RATE}) {
-            EXPECT_EQ(interface->transmitLabel(
-                          label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
-                      StatusCode::OK);
-        }
-    };
-
-    for (int attempt = 0; attempt < 40 &&
-         priority_adapter.getComplianceStatus().total_fcc_updates == 0; ++attempt) {
-        transmit_sample(primary_interface, 215.0);
-        transmit_sample(secondary_interface, 217.0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    RecordProperty("requirements", "FR-FCC-02 FR-SIF-07");
+    ASSERT_NO_FATAL_FAILURE(deliverValidatedPair(
+        priority_adapter, primary_interface, secondary_interface));
 
     EXPECT_GT(priority_adapter.getComplianceStatus().total_fcc_updates, 0U);
     const auto reasonableness_results = fcc->getLastReasonablenessResults();
     const auto selected_airspeed = reasonableness_results.find("airspeed");
     ASSERT_NE(selected_airspeed, reasonableness_results.end());
+    EXPECT_TRUE(selected_airspeed->second.overall_reasonable);
     EXPECT_NEAR(selected_airspeed->second.actual_value, 215.0, 0.5);
 
     priority_adapter.stopReception();

@@ -258,6 +258,12 @@ public:
     PerformanceMetrics getPerformanceMetrics() const override;
 
 private:
+    friend class ExternalWarningAcknowledgmentTest;
+
+    std::shared_ptr<avionics::ARINC429Interface> activeBus() const;
+    StatusCode updateDiscreteWordLocked(const MasterCautionDiscrete& discrete);
+    void acknowledgeWarningLocked(MasterWarningEvent& warning);
+
     /**
      * @brief Transmit warning status via ARINC 429
      * @param event Warning event to transmit
@@ -273,11 +279,9 @@ private:
     
     /**
      * @brief Process acknowledgment from crew
-     * @param label ARINC label containing acknowledgment
      * @param word ARINC word data
      */
-    void processAcknowledgment(avionics::ARINC429Label label, 
-                              const avionics::ARINC429Word& word);
+    void processAcknowledgment(const avionics::ARINC429Word& word);
     
     /**
      * @brief Monitor interface performance
@@ -292,7 +296,7 @@ private:
     bool validateTiming(const MasterWarningEvent& event) const;
     
     ExternalWarningConfig config_;
-    std::unique_ptr<avionics::ARINC429Interface> arinc429_;
+    std::shared_ptr<avionics::ARINC429Interface> arinc429_;
     
     // Warning storage
     mutable std::mutex warnings_mutex_;

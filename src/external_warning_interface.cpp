@@ -6,6 +6,9 @@
 namespace ap {
 
 namespace {
+constexpr auto acknowledgment_label = static_cast<avionics::ARINC429Label>(279);
+constexpr auto acknowledgment_byte = static_cast<uint8_t>(acknowledgment_label);
+
 std::string toString(StatusCode code) {
     switch (code) {
         case StatusCode::SUCCESS: return "SUCCESS";
@@ -32,12 +35,24 @@ StandardExternalWarningInterface::~StandardExternalWarningInterface() {
     }
 }
 
+std::shared_ptr<avionics::ARINC429Interface> StandardExternalWarningInterface::activeBus() const {
+    std::lock_guard<std::mutex> lock(warnings_mutex_);
+    return initialized_ ? arinc429_ : nullptr;
+}
+
 StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningConfig& config) {
     std::lock_guard<std::mutex> lock(warnings_mutex_);
     
     if (initialized_) {
         Logger::warning("External warning interface already initialized");
         return StatusCode::ALREADY_INITIALIZED;
+    }
+    if (arinc429_) return StatusCode::ERROR_INVALID_STATE;
+    // The bus routes labels by their low byte. An output must never acknowledge itself.
+    if (static_cast<uint8_t>(config.master_caution_label) == acknowledgment_byte ||
+        static_cast<uint8_t>(config.master_warning_label) == acknowledgment_byte ||
+        static_cast<uint8_t>(config.system_status_label) == acknowledgment_byte) {
+        return StatusCode::INVALID_PARAMETER;
     }
     
     config_ = config;
@@ -50,13 +65,13 @@ StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningCon
     arinc_config.enable_performance_monitoring = config.enable_performance_monitoring;
     arinc_config.fault_detection_timeout = std::chrono::milliseconds(200);
     
-    arinc429_ = avionics::createARINC429Interface(arinc_config);
-    if (!arinc429_) {
+    auto bus = avionics::createARINC429Interface(arinc_config);
+    if (!bus) {
         Logger::error("Failed to create ARINC 429 interface");
         return StatusCode::NOT_INITIALIZED;
     }
     
-    StatusCode status = arinc429_->initialize();
+    StatusCode status = bus->initialize();
     if (status != StatusCode::SUCCESS) {
         Logger::error("Failed to initialize ARINC 429 interface: " + toString(status));
         return status;
@@ -65,25 +80,25 @@ StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningCon
     // Register handlers for crew acknowledgment messages
     avionics::ARINC429LabelHandler ack_handler(
         [this](const avionics::ARINC429Word& word) {
-            processAcknowledgment(static_cast<avionics::ARINC429Label>(279), word);
+            processAcknowledgment(word);
         },
         std::chrono::milliseconds(100),
         true // Critical for crew acknowledgment
     );
     
-    status = arinc429_->registerLabelHandler(
-        static_cast<avionics::ARINC429Label>(279), // ACK label
-        ack_handler
-    );
+    status = bus->registerLabelHandler(acknowledgment_label, ack_handler);
     
     if (status != StatusCode::SUCCESS) {
         Logger::error("Failed to register acknowledgment handler: " + toString(status));
         return status;
     }
     
-    // Initialize performance metrics
-    metrics_ = {};
-    metrics_.timing_compliant = true;
+    arinc429_ = std::move(bus);
+    {
+        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        metrics_ = {};
+        metrics_.timing_compliant = true;
+    }
     
     // Clear discrete state
     current_discrete_ = {};
@@ -96,29 +111,25 @@ StatusCode StandardExternalWarningInterface::initialize(const ExternalWarningCon
 }
 
 StatusCode StandardExternalWarningInterface::shutdown() {
-    std::lock_guard<std::mutex> lock(warnings_mutex_);
-    
-    if (!initialized_) {
-        return StatusCode::NOT_INITIALIZED;
-    }
-    
-    // Clear all active warnings
-    active_warnings_.clear();
-    
-    // Clear discrete state
-    current_discrete_ = {};
-    updateDiscreteWord(current_discrete_);
-    
-    // Shutdown ARINC interface
-    if (arinc429_) {
-        arinc429_->shutdown();
-        arinc429_.reset();
-    }
-    
+    std::unique_lock<std::mutex> lock(warnings_mutex_);
+    if (!initialized_) return StatusCode::NOT_INITIALIZED;
+
+    const auto cleared = updateDiscreteWordLocked(MasterCautionDiscrete{});
     initialized_ = false;
-    
+    // The receive worker may be waiting to finish an acknowledgment.
+    lock.unlock();
+    const auto status = arinc429_->shutdown();
+    lock.lock();
+    if (arinc429_->isInitialized()) {
+        initialized_ = true;
+        return status;
+    }
+    arinc429_.reset();
+    active_warnings_.clear();
+    lock.unlock();
+
     Logger::info("External warning interface shut down");
-    return StatusCode::SUCCESS;
+    return status == StatusCode::SUCCESS ? cleared : status;
 }
 
 StatusCode StandardExternalWarningInterface::registerWarning(
@@ -126,11 +137,10 @@ StatusCode StandardExternalWarningInterface::registerWarning(
     MasterCautionPriority priority,
     const std::string& message) {
     
+    std::lock_guard<std::mutex> lock(warnings_mutex_);
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    std::lock_guard<std::mutex> lock(warnings_mutex_);
     
     MasterWarningEvent event;
     event.event_id = warning_id;
@@ -149,11 +159,10 @@ StatusCode StandardExternalWarningInterface::activateWarning(
     const std::string& warning_id,
     const std::unordered_map<std::string, std::string>& context) {
     
+    std::unique_lock<std::mutex> lock(warnings_mutex_);
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    std::unique_lock<std::mutex> lock(warnings_mutex_);
     
     auto reg_it = registered_warnings_.find(warning_id);
     if (reg_it == registered_warnings_.end()) {
@@ -237,11 +246,10 @@ StatusCode StandardExternalWarningInterface::activateWarning(
 }
 
 StatusCode StandardExternalWarningInterface::deactivateWarning(const std::string& warning_id) {
+    std::unique_lock<std::mutex> lock(warnings_mutex_);
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    std::unique_lock<std::mutex> lock(warnings_mutex_);
     
     auto it = active_warnings_.find(warning_id);
     if (it == active_warnings_.end()) {
@@ -313,11 +321,10 @@ StatusCode StandardExternalWarningInterface::deactivateWarning(const std::string
 }
 
 StatusCode StandardExternalWarningInterface::acknowledgeWarning(const std::string& warning_id) {
+    std::lock_guard<std::mutex> lock(warnings_mutex_);
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
-    std::lock_guard<std::mutex> lock(warnings_mutex_);
     
     auto it = active_warnings_.find(warning_id);
     if (it == active_warnings_.end()) {
@@ -325,11 +332,15 @@ StatusCode StandardExternalWarningInterface::acknowledgeWarning(const std::strin
         return StatusCode::ERROR_INVALID_STATE;
     }
     
-    // Calculate response time
-    auto now = std::chrono::steady_clock::now();
-    it->second.response_time = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - it->second.timestamp);
-    it->second.acknowledged = true;
+    acknowledgeWarningLocked(it->second);
+    return StatusCode::SUCCESS;
+}
+
+void StandardExternalWarningInterface::acknowledgeWarningLocked(MasterWarningEvent& warning) {
+    if (!warning.active || warning.acknowledged) return;
+    warning.response_time = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - warning.timestamp);
+    warning.acknowledged = true;
     
     // Update metrics
     {
@@ -338,15 +349,13 @@ StatusCode StandardExternalWarningInterface::acknowledgeWarning(const std::strin
     }
     
     // Check timing compliance
-    if (it->second.response_time > config_.max_acknowledgment_time) {
+    if (warning.response_time > config_.max_acknowledgment_time) {
         Logger::warning("Warning acknowledgment exceeded maximum time: " + 
-                   std::to_string(it->second.response_time.count()) + "ms");
+                   std::to_string(warning.response_time.count()) + "ms");
     }
-    
-    Logger::info("Acknowledged external warning: " + warning_id + 
-             " (response time: " + std::to_string(it->second.response_time.count()) + "ms)");
-    
-    return StatusCode::SUCCESS;
+
+    Logger::info("Acknowledged external warning: " + warning.event_id +
+             " (response time: " + std::to_string(warning.response_time.count()) + "ms)");
 }
 
 std::vector<MasterWarningEvent> StandardExternalWarningInterface::getActiveWarnings() const {
@@ -374,6 +383,12 @@ std::vector<MasterWarningEvent> StandardExternalWarningInterface::getActiveWarni
 }
 
 StatusCode StandardExternalWarningInterface::updateDiscreteWord(const MasterCautionDiscrete& discrete) {
+    std::lock_guard<std::mutex> lock(warnings_mutex_);
+    return updateDiscreteWordLocked(discrete);
+}
+
+StatusCode StandardExternalWarningInterface::updateDiscreteWordLocked(
+    const MasterCautionDiscrete& discrete) {
     if (!initialized_ || !arinc429_) {
         return StatusCode::NOT_INITIALIZED;
     }
@@ -416,31 +431,16 @@ StatusCode StandardExternalWarningInterface::updateDiscreteWord(const MasterCaut
 }
 
 StatusCode StandardExternalWarningInterface::processCASCommands() {
-    // Process any pending commands from Crew Alerting System
-    // This would typically involve reading from ARINC 429 bus
-    // and processing crew inputs (acknowledgments, inhibits, etc.)
-    
-    if (!initialized_ || !arinc429_) {
-        return StatusCode::NOT_INITIALIZED;
-    }
-    
-    // Check for any pending acknowledgments or commands
+    const auto bus = activeBus();
+    if (!bus) return StatusCode::NOT_INITIALIZED;
+
+    // The registered handler processes each acknowledgment. Drain only its queued copy.
     avionics::ARINC429Word word;
-    StatusCode status = arinc429_->receiveWord(word, std::chrono::milliseconds(10));
-    
-    while (status == StatusCode::SUCCESS) {
-        // Process based on label
-        avionics::ARINC429Label label = static_cast<avionics::ARINC429Label>(word.getLabel());
-        
-        if (label == static_cast<avionics::ARINC429Label>(279)) { // ACK label
-            processAcknowledgment(label, word);
-        }
-        
-        // Try to receive next word
-        status = arinc429_->receiveWord(word, std::chrono::milliseconds(10));
-    }
-    
-    return StatusCode::SUCCESS;
+    StatusCode status;
+    do {
+        status = bus->receiveWord(word, std::chrono::milliseconds(10));
+    } while (status == StatusCode::SUCCESS);
+    return status == StatusCode::ERROR_TIMEOUT ? StatusCode::SUCCESS : status;
 }
 
 int StandardExternalWarningInterface::registerStateChangeCallback(
@@ -458,7 +458,8 @@ bool StandardExternalWarningInterface::unregisterStateChangeCallback(int callbac
 }
 
 StatusCode StandardExternalWarningInterface::performBuiltInTest() {
-    if (!initialized_) {
+    const auto bus = activeBus();
+    if (!bus) {
         return StatusCode::NOT_INITIALIZED;
     }
     
@@ -466,13 +467,13 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
     test_mode_ = true;
     
     // Test ARINC 429 interface
-    if (!arinc429_->isHealthy()) {
+    if (!bus->isHealthy()) {
         Logger::error("ARINC 429 interface health check failed");
         test_mode_ = false;
         return StatusCode::SELF_TEST_FAILED;
     }
     
-    StatusCode status = arinc429_->runBuiltInTest();
+    StatusCode status = bus->runBuiltInTest();
     if (status != StatusCode::SUCCESS) {
         Logger::error("ARINC 429 built-in test failed: " + toString(status));
         test_mode_ = false;
@@ -538,12 +539,8 @@ StatusCode StandardExternalWarningInterface::performBuiltInTest() {
 }
 
 bool StandardExternalWarningInterface::isHealthy() const {
-    if (!initialized_) {
-        return false;
-    }
-    
-    // Check ARINC interface health
-    if (!arinc429_ || !arinc429_->isHealthy()) {
+    const auto bus = activeBus();
+    if (!bus || !bus->isHealthy()) {
         return false;
     }
     
@@ -665,11 +662,10 @@ StatusCode StandardExternalWarningInterface::updateMasterLights() {
     }
     
     // Update discrete word with current state
-    return updateDiscreteWord(current_discrete_);
+    return updateDiscreteWordLocked(current_discrete_);
 }
 
 void StandardExternalWarningInterface::processAcknowledgment(
-    avionics::ARINC429Label label, 
     const avionics::ARINC429Word& word) {
     
     // Extract acknowledgment data
@@ -678,15 +674,12 @@ void StandardExternalWarningInterface::processAcknowledgment(
     bool ack_all = (data >> 8) & 0x1;
     
     std::lock_guard<std::mutex> lock(warnings_mutex_);
-    
+    if (!initialized_) return;
+
     if (ack_all) {
-        // Acknowledge all active warnings
-        for (auto& [id, warning] : active_warnings_) {
-            if (warning.active && !warning.acknowledged) {
-                acknowledgeWarning(id);
-            }
+        for (auto& entry : active_warnings_) {
+            acknowledgeWarningLocked(entry.second);
         }
-        Logger::info("Acknowledged all active warnings via crew input");
     } else {
         // Find warning by hash
         for (auto& [id, warning] : active_warnings_) {
@@ -696,8 +689,7 @@ void StandardExternalWarningInterface::processAcknowledgment(
             }
             
             if (warning_hash == id_hash && warning.active) {
-                acknowledgeWarning(id);
-                Logger::info("Acknowledged warning via crew input: " + id);
+                acknowledgeWarningLocked(warning);
                 break;
             }
         }
@@ -705,6 +697,8 @@ void StandardExternalWarningInterface::processAcknowledgment(
 }
 
 void StandardExternalWarningInterface::monitorPerformance() {
+    std::lock_guard<std::mutex> lock(warnings_mutex_);
+    if (!initialized_) return;
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
         now - last_performance_check_);

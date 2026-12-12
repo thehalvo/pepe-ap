@@ -5,11 +5,124 @@
 #include "aircraft_configuration.h"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <future>
+#include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <chrono>
 
 using namespace ap;
+
+namespace ap {
+
+class ExternalWarningAcknowledgmentTest : public ::testing::Test {
+protected:
+    StandardExternalWarningInterface warnings;
+    static constexpr auto ack_label = static_cast<avionics::ARINC429Label>(279);
+    static constexpr auto marker = avionics::ARINC429Label::ANGLE_OF_ATTACK;
+
+    auto bus() const { return warnings.activeBus(); }
+
+    bool warningLockAvailable() const {
+        std::unique_lock<std::mutex> lock(warnings.warnings_mutex_, std::try_to_lock);
+        return lock.owns_lock();
+    }
+
+    void deliver(std::initializer_list<uint32_t> commands) {
+        const auto channel = bus();
+        ASSERT_NE(channel, nullptr);
+        // The marker follows the commands on the same receive worker.
+        auto complete = std::make_shared<std::promise<void>>();
+        auto delivered = complete->get_future();
+        ASSERT_EQ(channel->registerLabelHandler(marker, avionics::ARINC429LabelHandler{
+            [complete](const auto&) { complete->set_value(); }}), StatusCode::SUCCESS);
+        for (auto data : commands) {
+            ASSERT_EQ(channel->transmitLabel(ack_label, data), StatusCode::SUCCESS);
+        }
+        ASSERT_EQ(channel->transmitLabel(marker, 1), StatusCode::SUCCESS);
+        ASSERT_EQ(delivered.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+        ASSERT_EQ(channel->unregisterLabelHandler(marker), StatusCode::SUCCESS);
+    }
+};
+
+TEST_F(ExternalWarningAcknowledgmentTest, CountsEachActivationOnceAcrossBothDeliveryPaths) {
+    RecordProperty("requirements", "FR-FEP-07 IR-FEP-03");
+    ASSERT_EQ(warnings.initialize({}), StatusCode::SUCCESS);
+    for (const auto* id : {"A", "B"}) {
+        ASSERT_EQ(warnings.registerWarning(id, MasterCautionPriority::CAUTION, id),
+                  StatusCode::SUCCESS);
+        ASSERT_EQ(warnings.activateWarning(id), StatusCode::SUCCESS);
+    }
+
+    // For a single character identifier its wire hash equals the character.
+    deliver({'A', 'A'});
+    ASSERT_EQ(warnings.getPerformanceMetrics().warnings_acknowledged, 1U);
+    const auto active = warnings.getActiveWarnings();
+    ASSERT_EQ(active.size(), 2U);
+    for (const auto& event : active) {
+        EXPECT_EQ(event.acknowledged, event.event_id == "A");
+    }
+    EXPECT_EQ(warnings.acknowledgeWarning("A"), StatusCode::SUCCESS);
+    EXPECT_EQ(warnings.processCASCommands(), StatusCode::SUCCESS);
+    EXPECT_EQ(warnings.getPerformanceMetrics().warnings_acknowledged, 1U);
+
+    deliver({0x100U, 0x100U});
+    EXPECT_EQ(warnings.processCASCommands(), StatusCode::SUCCESS);
+    EXPECT_EQ(warnings.getPerformanceMetrics().warnings_acknowledged, 2U);
+    for (const auto& event : warnings.getActiveWarnings()) {
+        EXPECT_TRUE(event.acknowledged);
+    }
+    ASSERT_EQ(warnings.deactivateWarning("A"), StatusCode::SUCCESS);
+    ASSERT_EQ(warnings.activateWarning("A"), StatusCode::SUCCESS);
+    deliver({'A'});
+    EXPECT_EQ(warnings.getPerformanceMetrics().warnings_acknowledged, 3U);
+}
+
+TEST_F(ExternalWarningAcknowledgmentTest, ShutdownReleasesWarningLockBeforeJoiningReceiver) {
+    RecordProperty("requirements", "FR-FEP-07 IR-FEP-03");
+    using namespace std::chrono_literals;
+    ASSERT_EQ(warnings.initialize({}), StatusCode::SUCCESS);
+    auto channel = bus();
+    ASSERT_NE(channel, nullptr);
+    auto entered = std::make_shared<std::promise<void>>();
+    auto released = std::make_shared<std::promise<bool>>();
+    auto ready = entered->get_future();
+    auto unlocked = released->get_future();
+    ASSERT_EQ(channel->registerLabelHandler(marker, avionics::ARINC429LabelHandler{
+        [this, device = channel.get(), entered, released](const auto&) {
+            entered->set_value();
+            const auto deadline = std::chrono::steady_clock::now() + 1s;
+            while (device->isInitialized() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(1ms);
+            }
+            released->set_value(!device->isInitialized() && warningLockAvailable());
+        }}), StatusCode::SUCCESS);
+    ASSERT_EQ(channel->transmitLabel(marker, 1), StatusCode::SUCCESS);
+    ASSERT_EQ(ready.wait_for(1s), std::future_status::ready);
+    EXPECT_EQ(warnings.shutdown(), StatusCode::SUCCESS);
+    ASSERT_EQ(unlocked.wait_for(1s), std::future_status::ready);
+    EXPECT_TRUE(unlocked.get());
+    EXPECT_EQ(warnings.processCASCommands(), StatusCode::NOT_INITIALIZED);
+    ASSERT_EQ(warnings.initialize({}), StatusCode::SUCCESS);
+    EXPECT_NE(bus(), channel);
+}
+
+TEST_F(ExternalWarningAcknowledgmentTest, OutgoingLabelsCannotAliasAcknowledgments) {
+    RecordProperty("requirements", "FR-FEP-07 IR-FEP-03");
+    ExternalWarningConfig config;
+    config.master_warning_label = ack_label;
+    EXPECT_EQ(warnings.initialize(config), StatusCode::INVALID_PARAMETER);
+    config = {};
+    config.master_caution_label = static_cast<avionics::ARINC429Label>(23);
+    EXPECT_EQ(warnings.initialize(config), StatusCode::INVALID_PARAMETER);
+    config = {};
+    config.system_status_label = ack_label;
+    EXPECT_EQ(warnings.initialize(config), StatusCode::INVALID_PARAMETER);
+    EXPECT_EQ(bus(), nullptr);
+}
+
+} // namespace ap
 
 /**
  * @brief Unit tests for FEP Warning Coordinator
