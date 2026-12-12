@@ -487,6 +487,7 @@ StatusCode StandardFEP::initialize() {
     recovery_monitor_active_ = false;
     recovery_trajectory_active_ = false;
     recovery_timeout_occurred_ = false;
+    recovery_deadline_action_active_ = false;
     recovery_timeout_count_ = 0;
     current_recovery_trajectory_ = RecoveryTrajectory{};
     
@@ -1131,6 +1132,10 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         }
     }
 
+    if (recovery_deadline_action_active_) {
+        applyRecoveryDeadlineAction(protected_commands, &applied_protection_limits);
+    }
+
     // Apply deterministic envelope safeguards after recovery command generation.
     applyAirspeedProtections(protected_commands, current_state_, &applied_protection_limits);
     applyAoAProtections(protected_commands, current_state_, &applied_protection_limits);
@@ -1258,6 +1263,7 @@ StandardFEP::RecoveryWarningAction StandardFEP::updateRecoveryMonitoring(bool ne
         if (enabled_ && limits_active) {
             recovery_monitor_active_ = true;
             recovery_timeout_occurred_ = false;
+            recovery_deadline_action_active_ = false;
             recovery_start_time_ = now;
             recovery_sample_time_ = current_state_.timestamp;
         }
@@ -1277,6 +1283,7 @@ StandardFEP::RecoveryWarningAction StandardFEP::updateRecoveryMonitoring(bool ne
         (elapsed > MAX_RECOVERY_TIME_SEC ||
          (!recovered && elapsed >= MAX_RECOVERY_TIME_SEC))) {
         recovery_timeout_occurred_ = true;
+        recovery_deadline_action_active_ = true;
         ++recovery_timeout_count_;
 
         std::ostringstream message;
@@ -1286,12 +1293,15 @@ StandardFEP::RecoveryWarningAction StandardFEP::updateRecoveryMonitoring(bool ne
                 << " degrees, pitch=" << current_state_.attitude.pitch
                 << " degrees, bank=" << current_state_.attitude.roll << " degrees";
         AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, message.str());
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Switching to deadline recovery commands");
         action = RecoveryWarningAction::ACTIVATE;
     }
 
     if (recovered) {
         recovery_monitor_active_ = false;
         recovery_trajectory_active_ = false;
+        recovery_deadline_action_active_ = false;
         current_recovery_trajectory_ = RecoveryTrajectory{};
         if (recovery_timeout_occurred_) {
             action = action == RecoveryWarningAction::ACTIVATE
@@ -1323,6 +1333,132 @@ void StandardFEP::dispatchRecoveryWarning() {
         if (status != StatusCode::OK) {
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Failed to update recovery deadline display warning");
         }
+    }
+}
+
+void StandardFEP::applyRecoveryDeadlineAction(
+    ControlCommands& commands,
+    std::vector<LimitType>* applied_limits) {
+    const bool sensors_available = !degraded_mode_controller_ ||
+        degraded_mode_controller_->getFusedSensorValues().protection_feasible;
+    const bool state_valid = sensors_available &&
+        current_state_.timestamp != TimePoint{} &&
+        std::isfinite(current_state_.attitude.pitch) &&
+        std::isfinite(current_state_.attitude.roll) &&
+        std::isfinite(current_state_.pitch_rate) &&
+        std::isfinite(current_state_.roll_rate) &&
+        std::all_of(limits_.begin(), limits_.end(),
+            [](const EnvelopeLimit& limit) {
+                return std::isfinite(limit.current_value) &&
+                       std::isfinite(limit.soft_limit) &&
+                       std::isfinite(limit.hard_limit);
+            });
+    if (!recovery_deadline_action_active_ || !state_valid) {
+        return;
+    }
+
+    const auto find_limit = [this](LimitType type) -> const EnvelopeLimit* {
+        const auto it = std::find_if(limits_.begin(), limits_.end(),
+            [type](const EnvelopeLimit& limit) { return limit.type == type; });
+        return it == limits_.end() ? nullptr : &*it;
+    };
+    const auto correction_ratio = [](const EnvelopeLimit* limit,
+                                     bool lower_limit) -> double {
+        if (!limit || (!limit->approaching && !limit->exceeding)) {
+            return 0.0;
+        }
+        const double span = lower_limit
+            ? limit->soft_limit - limit->hard_limit
+            : limit->hard_limit - limit->soft_limit;
+        if (!std::isfinite(span) || span <= 1.0e-9) {
+            return limit->exceeding ? 1.0 : 0.0;
+        }
+        const double distance = lower_limit
+            ? limit->soft_limit - limit->current_value
+            : limit->current_value - limit->soft_limit;
+        return std::clamp(distance / span, 0.0, 1.0);
+    };
+
+    const ControlCommands before_action = commands;
+    const EnvelopeLimit* bank_limit = find_limit(LimitType::MAX_BANK_ANGLE);
+    const double bank_ratio = correction_ratio(bank_limit, false);
+    if (bank_ratio > 0.0 && std::isfinite(current_state_.attitude.roll)) {
+        commands.aileron = -std::copysign(
+            FEP_MAX_BANK_CORRECTION_COMMAND * bank_ratio,
+            current_state_.attitude.roll);
+        appendAppliedLimit(applied_limits, LimitType::MAX_BANK_ANGLE,
+                           before_action, commands);
+    } else if (std::abs(current_state_.roll_rate) >= 5.0) {
+        const double configured_rate =
+            aircraft_config_.control_law_params.max_roll_rate_deg_s;
+        const double rate_span = std::max(1.0, configured_rate - 5.0);
+        const double rate_ratio = std::clamp(
+            (std::abs(current_state_.roll_rate) - 5.0) / rate_span,
+            0.1, 1.0);
+        commands.aileron = -std::copysign(
+            FEP_MAX_BANK_CORRECTION_COMMAND * rate_ratio,
+            current_state_.roll_rate);
+    }
+
+    int elevator_priority = 0;
+    double elevator_magnitude = 0.0;
+    double elevator_command = commands.elevator;
+    LimitType elevator_limit_type = LimitType::MAX_AOA;
+    const auto offer_elevator_correction = [&](LimitType type,
+                                               bool lower_limit,
+                                               double direction,
+                                               int priority,
+                                               bool sensor_valid) {
+        if (!sensor_valid) {
+            return;
+        }
+        const double ratio = correction_ratio(find_limit(type), lower_limit);
+        const double magnitude = FEP_MAX_PITCH_CORRECTION_COMMAND * ratio;
+        if (magnitude > 0.0 &&
+            (priority > elevator_priority ||
+             (priority == elevator_priority && magnitude > elevator_magnitude))) {
+            elevator_priority = priority;
+            elevator_magnitude = magnitude;
+            elevator_command = direction * magnitude;
+            elevator_limit_type = type;
+        }
+    };
+
+    const bool airspeed_valid = current_state_.sensor_status.any_airspeed_valid &&
+                                std::isfinite(current_state_.airspeed);
+    const bool aoa_valid = current_state_.sensor_status.any_aoa_valid &&
+                           !current_state_.sensor_status.all_aoa_invalid &&
+                           std::isfinite(current_state_.angle_of_attack);
+    const bool load_valid = std::isfinite(current_state_.nz);
+    offer_elevator_correction(LimitType::MAX_AOA, false, 1.0, 7, aoa_valid);
+    offer_elevator_correction(LimitType::MIN_SPEED, true, 1.0, 6, airspeed_valid);
+    offer_elevator_correction(LimitType::MAX_PITCH_UP, false, 1.0, 5, true);
+    offer_elevator_correction(LimitType::MAX_PITCH_DOWN, true, -1.0, 5, true);
+    offer_elevator_correction(LimitType::MAX_LOAD_FACTOR, false, 1.0, 4, load_valid);
+    offer_elevator_correction(LimitType::MIN_LOAD_FACTOR, true, -1.0, 4, load_valid);
+    offer_elevator_correction(LimitType::MAX_SPEED, false, -1.0, 3, airspeed_valid);
+    offer_elevator_correction(LimitType::MIN_AOA, true, -1.0, 2, aoa_valid);
+
+    if (elevator_priority == 0 && std::abs(current_state_.pitch_rate) >= 2.0) {
+        const double configured_rate =
+            aircraft_config_.control_law_params.max_pitch_rate_deg_s;
+        const double rate_span = std::max(1.0, configured_rate - 2.0);
+        const double rate_ratio = std::clamp(
+            (std::abs(current_state_.pitch_rate) - 2.0) / rate_span,
+            0.1, 1.0);
+        elevator_command = std::copysign(
+            FEP_MAX_PITCH_CORRECTION_COMMAND * rate_ratio,
+            current_state_.pitch_rate);
+        elevator_priority = 1;
+    }
+
+    if (elevator_priority > 0) {
+        commands.elevator = elevator_command;
+        appendAppliedLimit(applied_limits, elevator_limit_type,
+                           before_action, commands);
+    }
+    if (controlCommandsDiffer(before_action, commands)) {
+        commands.valid = true;
     }
 }
 
@@ -2663,6 +2799,11 @@ RecoveryTrajectory StandardFEP::getOptimalRecoveryTrajectory() const {
 bool StandardFEP::isRecoveryTrajectoryActive() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return recovery_trajectory_active_;
+}
+
+bool StandardFEP::isRecoveryDeadlineActionActive() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return recovery_deadline_action_active_;
 }
 
 bool StandardFEP::wasRecoveryTimeoutTriggered() const {

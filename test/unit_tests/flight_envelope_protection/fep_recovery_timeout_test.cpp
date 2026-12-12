@@ -51,11 +51,16 @@ protected:
     }
 
     ControlCommands step(const AircraftState& state) {
-        EXPECT_EQ(fep_->update(state), StatusCode::OK);
         ControlCommands commands;
         commands.aileron = 0.8;
         commands.throttle = 0.5;
         commands.valid = true;
+        return stepWithCommands(state, commands);
+    }
+
+    ControlCommands stepWithCommands(const AircraftState& state,
+                                     const ControlCommands& commands) {
+        EXPECT_EQ(fep_->update(state), StatusCode::OK);
         return fep_->protectCommands(commands);
     }
 
@@ -93,6 +98,49 @@ TEST_F(FEPRecoveryTimeoutTest, DeadlineStartsAtDetectionAndWarningsRemainActive)
     EXPECT_EQ(fep_->getRecoveryTimeoutCount(), 1u);
     EXPECT_TRUE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
     EXPECT_NEAR(fep_->getRecoveryElapsedTime(), 7.0, 1.0e-9);
+}
+
+TEST_F(FEPRecoveryTimeoutTest, DeadlineActionOverridesWorseningInputUntilRecovery) {
+    AircraftState state = normalState();
+    state.attitude.roll = 50.0;
+    ControlCommands pilot_commands;
+    pilot_commands.aileron = 0.8;
+    pilot_commands.valid = true;
+
+    stepWithCommands(state, pilot_commands);
+    EXPECT_FALSE(fep_->isRecoveryDeadlineActionActive());
+
+    now_ += std::chrono::seconds(5);
+    state.timestamp = now_;
+    const ControlCommands recovery_commands = stepWithCommands(state, pilot_commands);
+    EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
+    EXPECT_TRUE(fep_->isRecoveryDeadlineActionActive());
+    EXPECT_LT(recovery_commands.aileron, 0.0);
+    EXPECT_TRUE(recovery_commands.valid);
+
+    now_ += std::chrono::milliseconds(20);
+    step(normalState());
+    EXPECT_FALSE(fep_->isRecoveryDeadlineActionActive());
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
+    EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
+}
+
+TEST_F(FEPRecoveryTimeoutTest, DeadlineActionDampsUnstableRatesAfterEnvelopeClears) {
+    step(unsafeState());
+
+    now_ += std::chrono::seconds(5);
+    AircraftState unstable = normalState();
+    unstable.roll_rate = 8.0;
+    const ControlCommands recovery_commands = step(unstable);
+    EXPECT_TRUE(fep_->wasRecoveryTimeoutTriggered());
+    EXPECT_TRUE(fep_->isRecoveryDeadlineActionActive());
+    EXPECT_LT(recovery_commands.aileron, 0.0);
+    EXPECT_TRUE(recovery_commands.valid);
+
+    now_ += std::chrono::milliseconds(20);
+    step(normalState());
+    EXPECT_FALSE(fep_->isRecoveryDeadlineActionActive());
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_RECOVERY_TIMEOUT"));
 }
 
 TEST_F(FEPRecoveryTimeoutTest, ValidRecoveryClearsWarningButRetainsMissedDeadline) {

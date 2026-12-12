@@ -465,6 +465,12 @@ public:
     bool isRecoveryTrajectoryActive() const;
 
     /**
+     * @brief Check whether the deadline recovery action is active
+     * @return True while deadline recovery response remains active
+     */
+    bool isRecoveryDeadlineActionActive() const;
+
+    /**
      * @brief Check whether the current or most recent recovery missed its deadline
      *
      * @return True if recovery timeout occurred
@@ -889,6 +895,10 @@ private:
     enum class RecoveryWarningAction { NONE, ACTIVATE, CLEAR };
     RecoveryWarningAction updateRecoveryMonitoring(bool new_state_observed);
     void dispatchRecoveryWarning();
+
+    void applyRecoveryDeadlineAction(
+        ControlCommands& commands,
+        std::vector<LimitType>* applied_limits);
     WarningSystem* warning_system_;  // Warning system for coordinated alerts
     std::unique_ptr<FlightEnvelopeCalculator> envelope_calculator_;  // Dynamic envelope calculator
     std::unique_ptr<FEPBankAngleCoordinator> bank_angle_coordinator_;  // Bank angle protection coordinator
@@ -952,6 +962,7 @@ private:
 
     // PR-FEP-06: Recovery runtime timeout enforcement
     bool recovery_timeout_occurred_;
+    bool recovery_deadline_action_active_{false};
     std::atomic<size_t> recovery_timeout_count_{0};
 
     // Dynamic margin adjustment state
