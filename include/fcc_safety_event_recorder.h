@@ -38,6 +38,21 @@ enum class FCCSafetyEventCode : uint16_t {
     HEADING_ACCURACY_LIMIT_EXCEEDED
 };
 
+// A health failure records this mask in value and the active channel count in auxiliary_value.
+struct FCCHealthFailure {
+    static constexpr uint32_t SENSOR = 1U << 0U;
+    static constexpr uint32_t HARDWARE = 1U << 1U;
+    static constexpr uint32_t BIT = 1U << 2U;
+    static constexpr uint32_t TIMING = 1U << 3U;
+    static constexpr uint32_t JITTER = 1U << 4U;
+    static constexpr uint32_t SUBCOMPONENT = 1U << 5U;
+    static constexpr uint32_t CPU = 1U << 6U;
+    static constexpr uint32_t REDUNDANCY = 1U << 7U;
+    static constexpr uint32_t CONTROL_LAW_MISSING = 1U << 8U;
+    static constexpr uint32_t REDUNDANCY_MANAGER_UNHEALTHY = 1U << 9U;
+    static constexpr uint32_t FAULT_DETECTOR_MISSING = 1U << 10U;
+};
+
 struct FCCSafetyEvent {
     FCCSafetyEventCode code = FCCSafetyEventCode::CONTROL_LOOP_STARTED;
     uint32_t cycle_id = 0;

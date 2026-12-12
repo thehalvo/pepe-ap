@@ -1,4 +1,11 @@
 #include "hil_test_framework.h"
+#include "afdm_fcc_command_interface.h"
+#include "fms_interface.h"
+#include "navigation_database.h"
+#include "redundancy_manager.h"
+#include <algorithm>
+#include <array>
+#include <numeric>
 #include "mock_hardware_interfaces.h"
 #include "mock_sensors_factory.h"
 #include <iostream>
@@ -398,152 +405,217 @@ HILTestScenario HILTestFramework::createModeTransitionScenario() {
     scenario.config.test_name = "mode_transition_test";
     scenario.config.max_test_duration_sec = 30.0;
     
+    using Clock = std::chrono::steady_clock;
+    struct Selection {
+        int second;
+        AutopilotMode mode;
+        const char* name;
+        bool pilot_override = false;
+    };
+    static constexpr std::array<Selection, 6> selections{{
+        {5, AutopilotMode::ALTITUDE_HOLD, "Altitude hold"},
+        {10, AutopilotMode::HEADING_HOLD, "Heading hold"},
+        {15, AutopilotMode::VNAV, "VNAV"},
+        {19, AutopilotMode::NONE, "VNAV disengagement"},
+        {20, AutopilotMode::FLIGHT_LEVEL_CHANGE, "Flight level change"},
+        {25, AutopilotMode::NONE, "Pilot override", true}
+    }};
+    static constexpr double vnav_altitude_ft = 21000.0;
+
     struct ModeTransitionState {
-        std::vector<std::chrono::high_resolution_clock::time_point> transition_times;
-        std::vector<AutopilotMode> mode_sequence;
-        std::vector<double> transition_durations_ms;
-        std::vector<bool> transition_completed;
-        double pilot_override_time_ms = 0.0;
-        bool pilot_override_completed = false;
-        std::thread worker;
+        Clock::time_point start;
+        Clock::time_point requested;
+        size_t next = 0;
+        uint64_t received_before_request = 0;
+        uint64_t last_vote = 0;
+        bool pending = false;
+        std::vector<double> durations_ms;
+        double override_time_ms = 0.0;
+        std::string error;
+
+        void fail(const std::string& message) {
+            error = message;
+            std::cerr << "HIL mode transition failed. " << message << std::endl;
+        }
     };
     auto state = std::make_shared<ModeTransitionState>();
-    
+
     scenario.setup_function = [this, state]() {
-        // Configure for normal flight
-        if (!air_data_sensors_.empty()) {
-            auto mock_air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[0]);
-            if (mock_air) {
-                MockHardwareFactory::configureForNormalFlight(mock_air, 
-                    std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[0]),
-                    nullptr);
+        if (!afd_ || !fcc_ || !afdm_fcc_command_interface_ || !fcc_->getRedundancyManager() ||
+            fcc_->getRedundancyManager()->getChannelCount() < 2) {
+            state->fail("The director and redundant FCC must be connected");
+            return;
+        }
+        for (size_t i = 0; i < std::min(air_data_sensors_.size(), inertial_sensors_.size()); ++i) {
+            auto air = std::dynamic_pointer_cast<MockAirDataSensor>(air_data_sensors_[i]);
+            auto inertial = std::dynamic_pointer_cast<MockInertialSensor>(inertial_sensors_[i]);
+            if (air && inertial) {
+                MockHardwareFactory::configureForNormalFlight(air, inertial, nullptr);
             }
         }
-        
-        // Schedule mode transitions
-        state->worker = std::thread([this, state]() {
-            if (!afd_) return;
 
-            // Use valid cruise phase transitions
-            std::vector<AutopilotMode> modes = {
-                AutopilotMode::ALTITUDE_HOLD,
-                AutopilotMode::HEADING_HOLD,
-                AutopilotMode::VNAV,
-                AutopilotMode::FLIGHT_LEVEL_CHANGE
-            };
+        const auto config = fcc_->getAircraftConfiguration();
+        auto fms = std::make_shared<FMSInterface>(config);
+        auto database = std::make_shared<NavigationDatabaseManager>(config);
+        FlightPlan plan{};
+        plan.flight_plan_id = "HIL01";
+        plan.departure_airport = "KJFK";
+        plan.arrival_airport = "KBOS";
+        Waypoint first{};
+        first.identifier = "EAST1";
+        first.type = WaypointType::INTERSECTION;
+        first.leg_type = LegType::DIRECT_TO_FIX;
+        first.position = Position(40.0, -73.5, vnav_altitude_ft, true);
+        first.target_altitude = vnav_altitude_ft;
+        first.altitude_constraint = true;
+        Waypoint second = first;
+        second.identifier = "EAST2";
+        second.leg_type = LegType::TRACK_TO_FIX;
+        second.position = Position(40.0, -73.0, 22000.0, true);
+        second.target_altitude = 22000.0;
+        plan.waypoints = {first, second};
+        plan.active_waypoint_index = 0;
+        if (fms->initialize() != StatusCode::OK ||
+            database->initialize() != StatusCode::OK ||
+            afd_->initializeFMSIntegration(fms, database) != StatusCode::OK ||
+            fms->loadFlightPlan(plan) != StatusCode::OK) {
+            state->fail("Unable to initialize the flight plan for VNAV");
+            return;
+        }
 
-            for (auto mode : modes) {
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-
-                auto transition_start = std::chrono::high_resolution_clock::now();
-                const bool request_succeeded = afd_->engageMode(mode) == StatusCode::SUCCESS;
-                state->transition_times.push_back(transition_start);
-                state->mode_sequence.push_back(mode);
-
-                if (data_logger_) {
-                    data_logger_->logEvent("MODE_TRANSITION",
-                        "Requested mode change to " + std::to_string(static_cast<int>(mode)));
-                }
-
-                // Wait for transition to complete (up to 1 second)
-                auto timeout = transition_start + std::chrono::seconds(1);
-                bool transition_completed = false;
-                double transition_time_ms = 1000.0;
-                while (std::chrono::high_resolution_clock::now() < timeout) {
-                    if (request_succeeded && afd_->getActiveMode() == mode) {
-                        auto transition_end = std::chrono::high_resolution_clock::now();
-                        auto transition_time = std::chrono::duration<double>(transition_end - transition_start);
-                        transition_time_ms = transition_time.count() * 1000.0;
-                        transition_completed = true;
-
-                        if (data_logger_) {
-                            data_logger_->logEvent("MODE_COMPLETED", "Mode transition completed in " +
-                                std::to_string(transition_time_ms) + "ms");
-                        }
+        // Schedule inputs on the control thread so every observation follows a full FCC cycle.
+        state->durations_ms.reserve(4);
+        state->start = Clock::now();
+        prepare_autopilot_input_ = [this, state, fms](AircraftState& aircraft) {
+            if (!state->error.empty()) return;
+            const auto now = Clock::now();
+            const auto elapsed = now - state->start;
+            const auto received = afdm_fcc_command_interface_->getStatistics().received_messages;
+            if (state->next > 0) {
+                const auto& selected = selections[state->next - 1];
+                const auto director = afd_->getCurrentState();
+                const auto age = now - state->requested;
+                const double age_ms = std::chrono::duration<double, std::milli>(age).count();
+                const auto limit_ms = selected.pilot_override
+                    ? config_.max_pilot_override_response_ms : config_.max_mode_transition_time_ms;
+                bool confirmed = director.current_mode == selected.mode &&
+                    director.engaged == (selected.mode != AutopilotMode::NONE) &&
+                    fcc_->getMode() == selected.mode && received > state->received_before_request;
+                auto& manager = *fcc_->getRedundancyManager();
+                const int channel_count = manager.getChannelCount();
+                uint64_t vote_sequence = 0;
+                for (int channel = 0; channel < channel_count; ++channel) {
+                    CrossChannelData vote;
+                    if (!manager.getChannelCrossChannelData(channel, vote) ||
+                        !vote.commands.valid || !vote.mode_commands.mode_data_valid ||
+                        vote.input_sequence <= state->last_vote ||
+                        (channel > 0 && vote.input_sequence != vote_sequence) ||
+                        vote.mode_commands.active_mode != selected.mode ||
+                        (selected.mode == AutopilotMode::VNAV &&
+                         vote.mode_commands.target_altitude_ft != vnav_altitude_ft)) {
+                        confirmed = false;
                         break;
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    vote_sequence = vote.input_sequence;
                 }
-                state->transition_durations_ms.push_back(transition_time_ms);
-                state->transition_completed.push_back(transition_completed);
+                if (confirmed) state->last_vote = vote_sequence;
+                if ((state->pending && age_ms > limit_ms) || (!state->pending && !confirmed)) {
+                    state->fail(std::string(selected.name) + " unconfirmed at " +
+                        std::to_string(age_ms) + " ms. Director mode " +
+                        std::to_string(static_cast<int>(director.current_mode)) + " FCC mode " +
+                        std::to_string(static_cast<int>(fcc_->getMode())));
+                    return;
+                }
+                if (director.mode_transition_in_progress &&
+                    age >= TimingConstraints::HANDOVER_TIMEOUT) {
+                    state->fail(std::string(selected.name) + " handover exceeded its deadline");
+                    return;
+                }
+                if (state->pending && confirmed) {
+                    state->pending = false;
+                    if (selected.pilot_override) {
+                        state->override_time_ms = age_ms;
+                    } else if (selected.mode != AutopilotMode::NONE) {
+                        state->durations_ms.push_back(age_ms);
+                    }
+                    if (data_logger_) {
+                        data_logger_->logEvent("MODE_CONFIRMED", std::string(selected.name) +
+                            " confirmed by director and FCC in " + std::to_string(age_ms) + " ms");
+                    }
+                }
             }
 
-            // Test pilot override at end
-            std::this_thread::sleep_for(std::chrono::seconds(2));
-            auto override_start = std::chrono::high_resolution_clock::now();
+            // The cruise fixture supplies an eastbound position with no wind.
+            aircraft.ground_speed = aircraft.airspeed;
+            aircraft.track = aircraft.heading;
+            aircraft.position.latitude = 40.0;
+            aircraft.position.longitude = -74.0 + std::chrono::duration<double>(elapsed).count() *
+                aircraft.ground_speed / (3600.0 * 60.0 * std::cos(40.0 * M_PI / 180.0));
+            aircraft.position.altitude = aircraft.altitude;
+            aircraft.nav_valid = current_air_data_.valid && current_inertial_data_.valid &&
+                std::isfinite(aircraft.position.longitude) && std::isfinite(aircraft.altitude);
+            aircraft.flight_phase = FlightPhase::CRUISE;
 
-            const bool override_succeeded = afd_->processPilotOverride(true) == StatusCode::SUCCESS;
-            auto override_end = std::chrono::high_resolution_clock::now();
-            auto override_time = std::chrono::duration<double>(override_end - override_start);
-            state->pilot_override_time_ms = override_time.count() * 1000.0;
-            state->pilot_override_completed = override_succeeded &&
-                afd_->getActiveMode() == AutopilotMode::NONE;
-                
-            if (data_logger_) {
-                data_logger_->logEvent("PILOT_OVERRIDE", "Pilot override detected in " +
-                    std::to_string(state->pilot_override_time_ms) + "ms");
+            if (!state->pending && state->next < selections.size() &&
+                elapsed >= std::chrono::seconds(selections[state->next].second)) {
+                const auto& request = selections[state->next];
+                if (request.mode == AutopilotMode::ALTITUDE_HOLD &&
+                    (afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, aircraft.altitude) != StatusCode::OK ||
+                     afd_->setModeTarget(AutopilotMode::HEADING_HOLD, aircraft.heading) != StatusCode::OK)) {
+                    state->fail("Cruise altitude or heading selection failed");
+                    return;
+                }
+                if (request.mode == AutopilotMode::VNAV &&
+                    (afd_->updateFMSGuidance(aircraft) != StatusCode::OK ||
+                     afd_->getFMSStatus() != FMSDataValidity::VALID ||
+                     !fms->computeVerticalGuidance(aircraft).guidance_valid)) {
+                    state->fail("Vertical guidance unavailable before VNAV selection");
+                    return;
+                }
+                if (request.mode == AutopilotMode::FLIGHT_LEVEL_CHANGE &&
+                    afd_->setModeTarget(request.mode, aircraft.airspeed) != StatusCode::OK) {
+                    state->fail("Flight level change speed selection failed");
+                    return;
+                }
+
+                state->requested = Clock::now();
+                state->received_before_request = received;
+                const auto result = request.pilot_override ? afd_->processPilotOverride(true) :
+                    request.mode == AutopilotMode::NONE ? afd_->disengageAll() :
+                    afd_->engageMode(request.mode);
+                if (result != StatusCode::OK) {
+                    state->fail(std::string(request.name) + " request rejected with status " +
+                        std::to_string(static_cast<int>(result)));
+                    return;
+                }
+                state->pending = true;
+                ++state->next;
+                if (data_logger_) data_logger_->logEvent("MODE_TRANSITION", request.name);
             }
-        });
-        
-        if (data_logger_) {
-            data_logger_->logEvent("SCENARIO_START", "Mode Transition Test - Multiple mode changes");
-        }
+
+            if (afd_->getActiveMode() == AutopilotMode::VNAV &&
+                (afd_->updateFMSGuidance(aircraft) != StatusCode::OK ||
+                 afd_->getFMSStatus() != FMSDataValidity::VALID)) {
+                state->fail("VNAV lost flight plan guidance");
+            }
+        };
     };
-    
-    scenario.completion_criteria = []() {
-        // Test completes after fixed duration
-        return false; // Will timeout after max_test_duration_sec
-    };
-    
+
     scenario.validation_function = [state](HILTestResults& results) {
-        if (state->worker.joinable()) {
-            state->worker.join();
-        }
-        if (state->transition_times.size() != state->mode_sequence.size()) {
+        if (!state->error.empty() || state->next != selections.size() || state->pending ||
+            state->durations_ms.size() != 4) {
             results.test_passed = false;
-            results.error_messages.push_back("Mode transition timing data incomplete");
+            results.error_messages.push_back(state->error.empty() ?
+                "Mode sequence or pilot override incomplete" : state->error);
+            return;
         }
-
-        if (state->transition_durations_ms.size() != state->mode_sequence.size() ||
-            state->transition_completed.size() != state->mode_sequence.size()) {
-            results.test_passed = false;
-            results.error_messages.push_back("Mode transition completion data incomplete");
-        } else if (!state->transition_durations_ms.empty()) {
-            results.max_mode_transition_time_ms = *std::max_element(
-                state->transition_durations_ms.begin(), state->transition_durations_ms.end());
-            results.avg_mode_transition_time_ms = std::accumulate(
-                state->transition_durations_ms.begin(), state->transition_durations_ms.end(), 0.0) /
-                state->transition_durations_ms.size();
-
-            for (size_t index = 0; index < state->transition_durations_ms.size(); ++index) {
-                if (!state->transition_completed[index]) {
-                    results.test_passed = false;
-                    results.error_messages.push_back("Mode transition did not complete");
-                }
-                if (state->transition_durations_ms[index] > 1000.0) {
-                    results.test_passed = false;
-                    results.error_messages.push_back("Mode transition exceeded 1000ms");
-                }
-            }
-        }
-        
-        // Validate that mode transitions occurred
-        if (state->mode_sequence.empty()) {
-            results.test_passed = false;
-            results.error_messages.push_back("No mode transitions were executed");
-        }
-        
-        results.pilot_override_response_time_ms = state->pilot_override_time_ms;
-        if (!state->pilot_override_completed) {
-            results.test_passed = false;
-            results.error_messages.push_back("Pilot override did not disengage autopilot");
-        }
-        if (state->pilot_override_time_ms > 100.0) {
-            results.test_passed = false;
-            results.error_messages.push_back("Pilot override exceeded 100ms");
-        }
+        results.max_mode_transition_time_ms = *std::max_element(
+            state->durations_ms.begin(), state->durations_ms.end());
+        results.avg_mode_transition_time_ms = std::accumulate(
+            state->durations_ms.begin(), state->durations_ms.end(), 0.0) / state->durations_ms.size();
+        results.pilot_override_response_time_ms = state->override_time_ms;
     };
-    
+
     return scenario;
 }
 

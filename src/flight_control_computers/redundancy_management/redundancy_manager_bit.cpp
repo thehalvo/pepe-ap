@@ -150,23 +150,4 @@ bool RedundancyManager::runBuiltInTest() {
     return all_tests_passed;
 }
 
-// Check if the redundancy manager is healthy
-bool RedundancyManager::isHealthy() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Check if we have the minimum required channels
-    int active_count = 0;
-    for (const auto& channel : channels_) {
-        if (channel && channel->getStatus() == ChannelStatus::ACTIVE) {
-            active_count++;
-        }
-    }
-    
-    // For triplex system, need at least 2 active channels
-    // For duplex system, need at least 1 active channel
-    int min_required = (num_channels_ >= 3) ? 2 : 1;
-    
-    return active_count >= min_required && normal_operation_;
-}
-
 } // namespace ap

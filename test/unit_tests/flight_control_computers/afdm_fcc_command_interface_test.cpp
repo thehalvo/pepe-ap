@@ -233,6 +233,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, RejectsChecksumAndSequenceErrors) {
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, AFDMPublishesThroughConnectedInterface) {
+    RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
     auto interface = std::make_shared<AFDMFCCCommandInterface>();
     ASSERT_EQ(interface->initialize(), StatusCode::OK);
 
@@ -273,12 +274,19 @@ TEST_F(AFDMFCCCommandInterfaceTest, AFDMPublishesThroughConnectedInterface) {
     EXPECT_DOUBLE_EQ(message.target_altitude_ft, 10000.0);
     EXPECT_DOUBLE_EQ(message.target_heading_deg, 45.0);
     EXPECT_TRUE((message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U);
-    EXPECT_DOUBLE_EQ(message.control_commands.aileron, -0.15);
+    EXPECT_DOUBLE_EQ(message.control_commands.elevator, 0.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.throttle, 0.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.pitch_rate_command, 1.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.roll_rate_command, -2.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.yaw_rate_command, 0.5);
 
     ASSERT_EQ(interface->shutdown(), StatusCode::OK);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
+    RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
     auto interface = std::make_shared<AFDMFCCCommandInterface>();
     ASSERT_EQ(interface->initialize(), StatusCode::OK);
 
@@ -309,8 +317,14 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
               StatusCode::OK);
     ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
     EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
-    EXPECT_DOUBLE_EQ(fcc.getControlCommands().elevator, commands.elevator);
-    EXPECT_DOUBLE_EQ(fcc.getControlCommands().aileron, commands.aileron);
+    EXPECT_EQ(fcc.setControlCommands(commands), StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_FALSE(fcc.getControlCommands().valid);
+    EXPECT_FALSE(fcc.getAutopilotCommands().valid);
+    EXPECT_DOUBLE_EQ(fcc.getControlCommands().elevator, 0.0);
+    EXPECT_DOUBLE_EQ(fcc.getControlCommands().aileron, 0.0);
+    EXPECT_DOUBLE_EQ(fcc.getControlCommands().rudder, 0.0);
+    EXPECT_DOUBLE_EQ(fcc.getControlCommands().throttle, 0.0);
+    EXPECT_FALSE(fcc.integrateControlInputs(AircraftState{}).valid);
     EXPECT_TRUE(fcc.isAFDMCommandInterfaceConnected());
 
     EXPECT_EQ(fcc.setMode(AutopilotMode::NONE),
@@ -324,7 +338,333 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
     ASSERT_EQ(interface->shutdown(), StatusCode::OK);
 }
 
-TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDuringDirectorSilence) {
+TEST_F(AFDMFCCCommandInterfaceTest, SimulationUsesSelectedTargetsWithoutPublishingActuatorCommands) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05 IR-FCC-03 SR-FCC-02");
+    auto interface = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(interface->initialize(), StatusCode::OK);
+    AutopilotFlightDirector afd(AircraftConfiguration{});
+    ASSERT_EQ(afd.setFCCCommandInterface(interface), StatusCode::OK);
+    FlightControlComputer fcc(50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(interface);
+    ASSERT_EQ(fcc.updateSensorData(createValidatedSensorData("simulation")), StatusCode::OK);
+
+    AutopilotState state;
+    state.target_heading = 270.0;
+    state.target_altitude = 11500.0;
+    state.target_vertical_speed = 700.0;
+    state.target_airspeed = 220.0;
+    auto process = [&](AutopilotMode mode) {
+        EXPECT_EQ(afd.publishCommandToFCC(ControlCommands{}, mode, state), StatusCode::OK);
+        EXPECT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+        const auto voted = fcc.evaluateSimulationCommands();
+        EXPECT_TRUE(voted.valid);
+        EXPECT_FALSE(fcc.getControlCommands().valid);
+        EXPECT_FALSE(fcc.getAutopilotCommands().valid);
+        CrossChannelData primary;
+        CrossChannelData secondary;
+        EXPECT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(0, primary));
+        EXPECT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(1, secondary));
+        EXPECT_EQ(primary.input_sequence, secondary.input_sequence);
+        EXPECT_EQ(primary.mode_commands.active_mode, mode);
+        EXPECT_DOUBLE_EQ(primary.commands.aileron, voted.aileron);
+        EXPECT_DOUBLE_EQ(secondary.commands.elevator, voted.elevator);
+        return primary.mode_commands;
+    };
+
+    const auto initial = process(AutopilotMode::HEADING_HOLD);
+    EXPECT_DOUBLE_EQ(initial.target_heading_deg, 270.0);
+    EXPECT_DOUBLE_EQ(initial.target_altitude_ft, 11500.0);
+    EXPECT_DOUBLE_EQ(initial.target_vertical_speed_fpm, 700.0);
+    EXPECT_DOUBLE_EQ(initial.target_airspeed_kts, 220.0);
+
+    state = AutopilotState{};
+    const auto north = process(AutopilotMode::HEADING_HOLD);
+    EXPECT_DOUBLE_EQ(north.target_heading_deg, 0.0);
+    EXPECT_DOUBLE_EQ(north.target_altitude_ft, 11500.0);
+    EXPECT_DOUBLE_EQ(north.target_vertical_speed_fpm, 700.0);
+    const auto level = process(AutopilotMode::VERTICAL_SPEED);
+    EXPECT_DOUBLE_EQ(level.target_vertical_speed_fpm, 0.0);
+    EXPECT_DOUBLE_EQ(level.target_altitude_ft, 11500.0);
+    state.altitude_target_available = false;
+    EXPECT_DOUBLE_EQ(process(AutopilotMode::ALTITUDE_HOLD).target_altitude_ft, 11500.0);
+    state.altitude_target_available = true;
+    EXPECT_DOUBLE_EQ(process(AutopilotMode::ALTITUDE_HOLD).target_altitude_ft, 0.0);
+
+    state.target_heading = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(afd.publishCommandToFCC(createCommands(), AutopilotMode::HEADING_HOLD, state),
+              StatusCode::ERROR_DATA_INVALID);
+    state.target_heading = std::numeric_limits<double>::max();
+    EXPECT_EQ(afd.publishCommandToFCC(createCommands(), AutopilotMode::HEADING_HOLD, state),
+              StatusCode::ERROR_DATA_INVALID);
+    EXPECT_EQ(fcc.processAFDMCommandInterface(), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+
+    auto rejected = createValidatedSensorData("simulation");
+    rejected.rates_valid = false;
+    EXPECT_EQ(fcc.updateSensorData(rejected), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(fcc.evaluateSimulationCommands().valid);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, StandaloneVerticalSelectionPreservesHeadingAndHonorsOwnership) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05");
+    FlightControlComputer fcc(50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc.updateSensorData(createValidatedSensorData("simulation")), StatusCode::OK);
+    fcc.setTargets(10000.0, 75.0, 0.0);
+    ASSERT_EQ(fcc.setVerticalTargets(AutopilotMode::VNAV, 11500.0, 500.0), StatusCode::OK);
+    EXPECT_EQ(fcc.setVerticalTargets(AutopilotMode::HEADING_HOLD, 9000.0, 0.0),
+              StatusCode::ERROR_INVALID_MODE);
+    EXPECT_EQ(fcc.setVerticalTargets(AutopilotMode::VNAV, 9000.0,
+                                    std::numeric_limits<double>::infinity()),
+              StatusCode::ERROR_DATA_INVALID);
+    ASSERT_TRUE(fcc.evaluateSimulationCommands().valid);
+    for (int id = 0; id < 2; ++id) {
+        CrossChannelData data;
+        ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(id, data));
+        EXPECT_EQ(data.mode_commands.active_mode, AutopilotMode::VNAV);
+        EXPECT_DOUBLE_EQ(data.mode_commands.target_altitude_ft, 11500.0);
+        EXPECT_DOUBLE_EQ(data.mode_commands.target_vertical_speed_fpm, 500.0);
+        EXPECT_DOUBLE_EQ(data.mode_commands.target_heading_deg, 75.0);
+    }
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(link);
+    EXPECT_EQ(fcc.setVerticalTargets(AutopilotMode::VNAV, 9000.0, 0.0),
+              StatusCode::ERROR_ACCESS_DENIED);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, TransferringAuthorityDiscardsQueuedGuidanceAndPreviousSelections) {
+    RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    AutopilotFlightDirector first(AircraftConfiguration{});
+    AutopilotFlightDirector second(AircraftConfiguration{});
+    ASSERT_EQ(first.setFCCCommandInterface(link), StatusCode::OK);
+    FlightControlComputer fcc(50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(link);
+
+    AutopilotState previous;
+    previous.target_heading = 270.0;
+    previous.target_altitude = 12500.0;
+    previous.target_vertical_speed = 700.0;
+    previous.target_airspeed = 220.0;
+    auto commands = createCommands();
+    commands.pitch = 4.0;
+    ASSERT_EQ(first.publishCommandToFCC(commands, AutopilotMode::ALTITUDE_HOLD, previous),
+              StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(first.publishCommandToFCC(commands, AutopilotMode::CLIMB, previous),
+              StatusCode::OK);
+    ASSERT_EQ(first.setFCCCommandInterface(nullptr), StatusCode::OK);
+    ASSERT_EQ(second.setFCCCommandInterface(link), StatusCode::OK);
+    EXPECT_EQ(link->getStatistics().discarded_messages, 1U);
+    EXPECT_EQ(first.publishCommandToFCC(commands, AutopilotMode::ALTITUDE_HOLD, previous),
+              StatusCode::NOT_CONFIGURED);
+    EXPECT_EQ(fcc.processAFDMCommandInterface(), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 0.0);
+
+    // Explicit north must survive until the first usable sensor sample arrives.
+    ASSERT_EQ(second.publishCommandToFCC({}, AutopilotMode::HEADING_HOLD, AutopilotState{}),
+              StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_FALSE(fcc.evaluateSimulationCommands().valid);
+    ASSERT_EQ(fcc.updateSensorData(createValidatedSensorData("transfer")), StatusCode::OK);
+    ASSERT_TRUE(fcc.evaluateSimulationCommands().valid);
+    CrossChannelData data;
+    ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(0, data));
+    EXPECT_DOUBLE_EQ(data.mode_commands.target_heading_deg, 0.0);
+    EXPECT_DOUBLE_EQ(data.mode_commands.target_altitude_ft, 10000.0);
+    EXPECT_DOUBLE_EQ(data.mode_commands.target_vertical_speed_fpm, 0.0);
+    EXPECT_DOUBLE_EQ(data.mode_commands.target_airspeed_kts, 250.0);
+
+    // A transfer can also occur between reads with no intervening empty queue.
+    ASSERT_EQ(second.setFCCCommandInterface(nullptr), StatusCode::OK);
+    ASSERT_EQ(first.setFCCCommandInterface(link), StatusCode::OK);
+    ASSERT_EQ(first.publishCommandToFCC({}, AutopilotMode::VERTICAL_SPEED, AutopilotState{}),
+              StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_TRUE(fcc.evaluateSimulationCommands().valid);
+    ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(1, data));
+    EXPECT_DOUBLE_EQ(data.mode_commands.target_heading_deg, 90.0);
+    EXPECT_DOUBLE_EQ(data.mode_commands.target_vertical_speed_fpm, 0.0);
+
+    // A new director may claim the same link between the receive and the vote.
+    ASSERT_EQ(first.publishCommandToFCC(commands, AutopilotMode::ALTITUDE_HOLD, previous),
+              StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), commands.pitch);
+    ASSERT_EQ(first.setFCCCommandInterface(nullptr), StatusCode::OK);
+    ASSERT_EQ(second.setFCCCommandInterface(link), StatusCode::OK);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 0.0);
+    ASSERT_TRUE(fcc.evaluateSimulationCommands().valid);
+    for (int channel : {0, 1}) {
+        ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(channel, data));
+        EXPECT_EQ(data.mode_commands.active_mode, AutopilotMode::NONE);
+        EXPECT_DOUBLE_EQ(data.mode_commands.target_altitude_ft, 10000.0);
+        EXPECT_DOUBLE_EQ(data.mode_commands.target_heading_deg, 90.0);
+    }
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, OnlyExplicitEmergencySteeringCanSelectADescentBank) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05 IR-FCC-03");
+    AFDMFCCCommandInterface::Config link_config;
+    link_config.max_command_age = std::chrono::milliseconds(100);
+    auto link = std::make_shared<AFDMFCCCommandInterface>(link_config);
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    AircraftConfiguration config;
+    config.max_bank_angle = 22.0;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    EXPECT_EQ(director.setEmergencyDescentBankTarget(20.0), StatusCode::ERROR_INVALID_MODE);
+    ASSERT_EQ(director.engageMode(AutopilotMode::DESCENT), StatusCode::OK);
+    FlightControlComputer fcc(50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(link);
+    auto sample = createValidatedSensorData("descent");
+    sample.state.attitude.roll = sample.attitude.roll = 0.0;
+    ASSERT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+
+    auto state = director.getCurrentState();
+    auto publish = [&](const ControlCommands& commands) {
+        EXPECT_EQ(director.publishCommandToFCC(commands, AutopilotMode::DESCENT, state),
+                  StatusCode::OK);
+        AFDMFCCCommandMessage message;
+        EXPECT_EQ(link->peek(message), StatusCode::OK);
+        EXPECT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+        EXPECT_DOUBLE_EQ(message.control_commands.aileron, 0.0);
+        return message.control_commands.bank_angle_command;
+    };
+    auto unselected = createCommands();
+    unselected.bank_angle_command = unselected.roll = -35.0;
+    EXPECT_DOUBLE_EQ(publish(unselected), 0.0);
+    ASSERT_EQ(director.setEmergencyDescentBankTarget(45.0), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(publish(unselected), 22.0);
+    EXPECT_EQ(director.publishCommandToFCC({}, AutopilotMode::ALTITUDE_HOLD, AutopilotState{}),
+              StatusCode::ERROR_INVALID_MODE);
+    EXPECT_DOUBLE_EQ(publish({}), 22.0);
+    std::this_thread::sleep_for(link_config.max_command_age + std::chrono::milliseconds(5));
+    const auto expired = fcc.evaluateSimulationCommands();
+    ASSERT_TRUE(expired.valid);
+    EXPECT_DOUBLE_EQ(expired.aileron, 0.0);
+
+    ASSERT_EQ(director.setEmergencyDescentBankTarget(-35.0), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(publish({}), -22.0);
+    const auto deadline = std::chrono::steady_clock::now() + link_config.max_command_age;
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        publish({});
+    }
+    EXPECT_DOUBLE_EQ(publish({}), 0.0);
+
+    ASSERT_EQ(director.setEmergencyDescentBankTarget(15.0), StatusCode::OK);
+    state.lateral_mode = AutopilotMode::HEADING_HOLD;
+    EXPECT_DOUBLE_EQ(publish({}), 0.0);
+    state.lateral_mode = AutopilotMode::NONE;
+    EXPECT_DOUBLE_EQ(publish({}), 0.0);
+    ASSERT_EQ(director.setEmergencyDescentBankTarget(15.0), StatusCode::OK);
+    ASSERT_EQ(director.setEmergencyDescentBankTarget(0.0), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(publish({}), 0.0);
+    ASSERT_EQ(director.setEmergencyDescentBankTarget(15.0), StatusCode::OK);
+    ASSERT_EQ(director.disengageAutopilot(), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::DESCENT), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(publish({}), 0.0);
+    ASSERT_EQ(director.setEmergencyDescentBankTarget(15.0), StatusCode::OK);
+    ASSERT_EQ(link->shutdown(), StatusCode::OK);
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(publish({}), 0.0);
+
+    const double invalid = std::numeric_limits<double>::quiet_NaN();
+    config.envelope_limits.max_bank_angle_deg.soft_limit = invalid;
+    EXPECT_DOUBLE_EQ(emergencyDescentBankLimit(config), 0.0);
+    config.envelope_limits.max_bank_angle_deg.soft_limit = 20.0;
+    config.envelope_limits.max_bank_angle_deg.hard_limit = invalid;
+    EXPECT_DOUBLE_EQ(emergencyDescentBankLimit(config), 0.0);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, SoftwareChannelsVoteBeforePilotBlendingOnEveryGuidanceUpdate) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05 FR-FCC-06 IR-FCC-03 IR-FCC-05 SR-FCC-02");
+    auto interface = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(interface->initialize(), StatusCode::OK);
+    AutopilotFlightDirector afd(AircraftConfiguration{});
+    ASSERT_EQ(afd.setFCCCommandInterface(interface), StatusCode::OK);
+    FlightControlComputer fcc(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(interface);
+
+    AutopilotState state;
+    state.engaged = true;
+    state.current_mode = AutopilotMode::ALTITUDE_HOLD;
+    state.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    state.lateral_mode = AutopilotMode::HEADING_HOLD;
+    state.target_altitude = 10100.0;
+    state.target_heading = 110.0;
+    state.current_flight_phase = FlightPhase::CRUISE;
+    ControlCommands pilot;
+    pilot.elevator = -0.2;
+    pilot.aileron = 0.1;
+    pilot.rudder = 0.1;
+    pilot.throttle = 0.6;
+    ASSERT_EQ(fcc.setPilotInputs(pilot), StatusCode::OK);
+    ASSERT_EQ(fcc.setPilotOverrideState(false, true, 0.25), StatusCode::OK);
+    auto sensor = createValidatedSensorData("software");
+    sensor.state.roll_rate = 1.0;
+    ASSERT_EQ(fcc.updateSensorData(sensor), StatusCode::OK);
+    auto direct = createCommands();
+    direct.pitch = 3.5;
+    ASSERT_EQ(afd.publishCommandToFCC(direct, state.current_mode, state), StatusCode::OK);
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto stats = interface->getStatistics();
+        if (stats.received_messages >= 8U) {
+            break;
+        }
+        if (stats.queue_depth == 0U) {
+            direct.elevator = -direct.elevator;
+            ASSERT_EQ(afd.publishCommandToFCC(direct, state.current_mode, state), StatusCode::OK);
+        }
+        sensor.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fcc.updateSensorData(sensor), StatusCode::OK);
+        ASSERT_EQ(fcc.setPilotInputs(pilot), StatusCode::OK);
+        EXPECT_NE(fcc.getControlCommands().throttle, direct.throttle);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(fcc.stop(), StatusCode::OK);
+    ASSERT_GE(interface->getStatistics().received_messages, 8U);
+
+    CrossChannelData primary;
+    CrossChannelData secondary;
+    ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(0, primary));
+    ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(1, secondary));
+    EXPECT_GE(primary.input_sequence, 8U);
+    EXPECT_EQ(primary.input_sequence, secondary.input_sequence);
+    const auto voted = fcc.getAutopilotCommands();
+    ASSERT_TRUE(voted.valid);
+    EXPECT_LT(voted.elevator, 0.0);
+    EXPECT_GT(voted.aileron, 0.0);
+    EXPECT_LT(voted.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(voted.elevator, (primary.commands.elevator + secondary.commands.elevator) / 2.0);
+    EXPECT_DOUBLE_EQ(voted.aileron, (primary.commands.aileron + secondary.commands.aileron) / 2.0);
+    EXPECT_DOUBLE_EQ(voted.rudder, (primary.commands.rudder + secondary.commands.rudder) / 2.0);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 3.5);
+    const auto output = fcc.getControlCommands();
+    ASSERT_TRUE(output.valid);
+    EXPECT_DOUBLE_EQ(output.elevator, 0.75 * voted.elevator + 0.25 * pilot.elevator);
+    EXPECT_DOUBLE_EQ(output.aileron, 0.75 * voted.aileron + 0.25 * pilot.aileron);
+    EXPECT_DOUBLE_EQ(output.rudder, 0.75 * voted.rudder + 0.25 * pilot.rudder);
+    EXPECT_DOUBLE_EQ(output.throttle, 0.75 * voted.throttle + 0.25 * pilot.throttle);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, HardwareChannelsVoteDuringTrafficAndDirectorSilence) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05 IR-FCC-03 IR-FCC-05 SR-FCC-02");
     auto provider = createSimulationFCCHardwareConfigurationProvider();
     ASSERT_NE(provider, nullptr);
 
@@ -357,14 +697,15 @@ TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDurin
     ASSERT_EQ(afd.setFCCCommandInterface(interface), StatusCode::OK);
     fcc.setAFDMCommandInterface(interface);
 
-    std::vector<SensorData> channel_data;
-    channel_data.reserve(source_ids.size());
-    for (const auto& source_id : source_ids) {
-        channel_data.push_back(createValidatedSensorData(source_id));
-    }
+    const auto sampleForChannel = [&source_ids](size_t index) {
+        auto sample = createValidatedSensorData(source_ids[index]);
+        // Distinct yaw responses distinguish a vote from copying either peer.
+        sample.state.roll_rate = index == 0 ? 0.0 : 0.2;
+        return sample;
+    };
+    std::vector<SensorData> channel_data = {sampleForChannel(0), sampleForChannel(1)};
     ASSERT_EQ(fcc.updateRedundantSensorData(channel_data), StatusCode::OK);
     ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
-    ASSERT_EQ(fcc.start(), StatusCode::OK);
 
     const ControlCommands direct_commands = createCommands();
     AutopilotState state;
@@ -377,48 +718,42 @@ TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDurin
                   direct_commands, AutopilotMode::ALTITUDE_HOLD, state),
               StatusCode::OK);
 
-    const auto matches_direct_command = [&]() {
-        const ControlCommands output = fcc.getControlCommands();
-        return std::abs(output.elevator - direct_commands.elevator) < 1e-9 &&
-            std::abs(output.aileron - direct_commands.aileron) < 1e-9 &&
-            std::abs(output.rudder - direct_commands.rudder) < 1e-9 &&
-            std::abs(output.throttle - direct_commands.throttle) < 1e-9;
-    };
-
-    bool direct_command_observed = false;
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
     const auto receive_deadline = std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(500);
+        std::chrono::seconds(1);
     while (std::chrono::steady_clock::now() < receive_deadline) {
         for (size_t index = 0; index < channel_data.size(); ++index) {
-            channel_data[index] = createValidatedSensorData(source_ids[index]);
+            channel_data[index] = sampleForChannel(index);
         }
-        fcc.updateRedundantSensorData(channel_data);
-        if (matches_direct_command()) {
-            direct_command_observed = true;
+        ASSERT_EQ(fcc.updateRedundantSensorData(channel_data), StatusCode::OK);
+        const auto stats = interface->getStatistics();
+        const auto output = fcc.getControlCommands();
+        EXPECT_NE(output.elevator, direct_commands.elevator);
+        EXPECT_NE(output.aileron, direct_commands.aileron);
+        EXPECT_NE(output.rudder, direct_commands.rudder);
+        EXPECT_NE(output.throttle, direct_commands.throttle);
+        if (stats.received_messages >= 8U) {
             break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    EXPECT_TRUE(direct_command_observed);
-
-    bool redundant_output_resumed = false;
-    const auto resume_deadline = std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(500);
-    while (direct_command_observed &&
-           std::chrono::steady_clock::now() < resume_deadline) {
-        for (size_t index = 0; index < channel_data.size(); ++index) {
-            channel_data[index] = createValidatedSensorData(source_ids[index]);
+        if (stats.queue_depth == 0U) {
+            ASSERT_EQ(afd.publishCommandToFCC(
+                direct_commands, AutopilotMode::ALTITUDE_HOLD, state), StatusCode::OK);
         }
-        fcc.updateRedundantSensorData(channel_data);
-        if (!matches_direct_command()) {
-            redundant_output_resumed = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    EXPECT_TRUE(redundant_output_resumed);
+    ASSERT_GE(interface->getStatistics().received_messages, 8U);
+    for (int channel = 0; channel < 2; ++channel) {
+        const auto snapshot = architecture->getInstance(channel)->getCrossChannelData();
+        ASSERT_TRUE(snapshot.valid);
+        EXPECT_GE(snapshot.input_sequence, 7U);
+        EXPECT_TRUE(snapshot.commands.valid);
+        EXPECT_EQ(snapshot.mode_commands.active_mode, AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_DOUBLE_EQ(snapshot.mode_commands.target_altitude_ft, state.target_altitude);
+    }
 
     const ControlCommands first_computed_output = fcc.getControlCommands();
+    ASSERT_TRUE(first_computed_output.valid);
+    EXPECT_NE(first_computed_output.aileron, 0.0);
     bool control_output_updated_during_silence = false;
     const auto silence_start = std::chrono::steady_clock::now();
     int sensor_sample_index = 0;
@@ -428,7 +763,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDurin
             ? 10000.0 + 0.5 * static_cast<double>(sensor_sample_index - 1)
             : 10000.0;
         for (size_t index = 0; index < channel_data.size(); ++index) {
-            SensorData sample = createValidatedSensorData(source_ids[index]);
+            SensorData sample = sampleForChannel(index);
             sample.state.altitude = altitude;
             sample.altitude_ft = altitude;
             channel_data[index] = sample;
@@ -464,12 +799,23 @@ TEST_F(AFDMFCCCommandInterfaceTest, FreshCommandPrecedesOnceAndModePersistsDurin
     EXPECT_DOUBLE_EQ(display_status.target_heading, state.target_heading);
 
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    const auto primary = architecture->getInstance(0)->getCrossChannelData();
+    const auto secondary = architecture->getInstance(1)->getCrossChannelData();
+    EXPECT_EQ(primary.input_sequence, secondary.input_sequence);
+    EXPECT_GT(primary.input_sequence, 8U);
+    const auto voted = fcc.getAutopilotCommands();
+    ASSERT_TRUE(voted.valid);
+    EXPECT_NE(primary.commands.rudder, secondary.commands.rudder);
+    EXPECT_DOUBLE_EQ(voted.elevator, (primary.commands.elevator + secondary.commands.elevator) / 2.0);
+    EXPECT_DOUBLE_EQ(voted.aileron, (primary.commands.aileron + secondary.commands.aileron) / 2.0);
+    EXPECT_DOUBLE_EQ(voted.rudder, (primary.commands.rudder + secondary.commands.rudder) / 2.0);
     architecture->stopAll();
     EXPECT_EQ(interface->shutdown(), StatusCode::OK);
     EXPECT_EQ(display_status_interface->shutdown(), StatusCode::OK);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, RejectsUnownedCommandsAndDuplicateModeOwner) {
+    RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
     auto interface = std::make_shared<AFDMFCCCommandInterface>();
     ASSERT_EQ(interface->initialize(), StatusCode::OK);
 

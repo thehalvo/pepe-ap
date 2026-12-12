@@ -106,6 +106,22 @@ protected:
         return cmds;
     }
 
+    ControlCommands getVotedReference() {
+        fcc_->setTargets(10100.0, 45.0, 0.0);
+        EXPECT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+        EXPECT_EQ(fcc_->start(), StatusCode::OK);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!fcc_->getAutopilotCommands().valid && std::chrono::steady_clock::now() < deadline) {
+            EXPECT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_EQ(fcc_->stop(), StatusCode::OK);
+        const auto voted = fcc_->getAutopilotCommands();
+        EXPECT_TRUE(voted.valid);
+        EXPECT_NE(voted.elevator, 0.0);
+        return voted;
+    }
+
     std::unique_ptr<FlightControlComputer> fcc_;
     AircraftConfiguration aircraft_config_;
 };
@@ -145,30 +161,50 @@ TEST_F(FCCPilotInputIntegrationTest, SetAutopilotCommands_BasicFunctionality) {
     EXPECT_EQ(fcc_->getMode(), AutopilotMode::ALTITUDE_HOLD);
 }
 
-TEST_F(FCCPilotInputIntegrationTest, DirectAFDMCommandIsPublishedImmediately) {
-    const ControlCommands afdm_commands = createAutopilotCommands(0.25, -0.15, 0.05, 0.7);
+TEST_F(FCCPilotInputIntegrationTest, DirectAFDMGuidanceNeverPublishesSurfaces) {
+    RecordProperty("requirements", "FR-FCC-05");
+    auto afdm_commands = createAutopilotCommands(0.25, -0.15, 0.05, 0.7);
+    afdm_commands.valid = true;
 
     ASSERT_EQ(fcc_->setAutopilotCommands(afdm_commands, AutopilotMode::HEADING_HOLD),
               StatusCode::OK);
 
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::HEADING_HOLD);
+    EXPECT_FALSE(fcc_->getAutopilotCommands().valid);
+    EXPECT_FALSE(fcc_->integrateControlInputs(AircraftState{}).valid);
     const ControlCommands output = fcc_->getControlCommands();
-    EXPECT_DOUBLE_EQ(output.elevator, afdm_commands.elevator);
-    EXPECT_DOUBLE_EQ(output.aileron, afdm_commands.aileron);
-    EXPECT_DOUBLE_EQ(output.rudder, afdm_commands.rudder);
-    EXPECT_DOUBLE_EQ(output.throttle, afdm_commands.throttle);
+    EXPECT_FALSE(output.valid);
+    EXPECT_DOUBLE_EQ(output.elevator, 0.0);
+    EXPECT_DOUBLE_EQ(output.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(output.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(output.throttle, 0.0);
 }
 
-TEST_F(FCCPilotInputIntegrationTest, FCCGeneratedCommandReplacesDirectAFDMCommand) {
+TEST_F(FCCPilotInputIntegrationTest, FCCVoteCannotBeReplacedByDirectCommands) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05");
     ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
 
     const ControlCommands afdm_commands = createAutopilotCommands(0.75, 0.4, 0.2, 0.8);
     ASSERT_EQ(fcc_->setAutopilotCommands(afdm_commands, AutopilotMode::NONE),
               StatusCode::OK);
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
+    EXPECT_EQ(fcc_->setControlCommands(afdm_commands), StatusCode::ERROR_ACCESS_DENIED);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!fcc_->getControlCommands().valid && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_EQ(fcc_->stop(), StatusCode::OK);
+    const auto voted = fcc_->getAutopilotCommands();
+    ASSERT_TRUE(voted.valid);
+    ASSERT_EQ(fcc_->setAutopilotCommands(afdm_commands, AutopilotMode::HEADING_HOLD),
+              StatusCode::OK);
     const ControlCommands output = fcc_->getControlCommands();
+    EXPECT_TRUE(output.valid);
+    EXPECT_DOUBLE_EQ(output.elevator, voted.elevator);
+    EXPECT_DOUBLE_EQ(output.aileron, voted.aileron);
+    EXPECT_DOUBLE_EQ(output.rudder, voted.rudder);
+    EXPECT_DOUBLE_EQ(output.throttle, voted.throttle);
     EXPECT_NE(output.elevator, afdm_commands.elevator);
     EXPECT_NE(output.aileron, afdm_commands.aileron);
     EXPECT_NE(output.rudder, afdm_commands.rudder);
@@ -258,6 +294,7 @@ TEST_F(FCCPilotInputIntegrationTest, PilotInputRateLimiting_IsApplied) {
  * @requirement FR-FCC-06
  */
 TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_AutopilotOnly) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06");
     // Set up sensor data
     SensorData sensor_data = createValidSensorData();
     fcc_->updateSensorData(sensor_data);
@@ -268,7 +305,8 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_AutopilotOnly) {
 
     // Set autopilot commands
     ControlCommands ap_commands = createAutopilotCommands(0.1, 0.05, 0.0, 0.7);
-    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_EQ(fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto voted = getVotedReference();
 
     // Set integration mode to autopilot only
     fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::AUTOPILOT_ONLY);
@@ -276,6 +314,8 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_AutopilotOnly) {
 
     // Integrate commands
     ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+    ASSERT_TRUE(result.valid);
+    EXPECT_DOUBLE_EQ(fcc_->getControlCommands().elevator, voted.elevator);
 
     // Verify autopilot commands are used exclusively
     IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
@@ -283,9 +323,9 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_AutopilotOnly) {
     EXPECT_NEAR(output.pilot_contribution, 0.0, 1e-6);
 
     // Result should match autopilot commands
-    EXPECT_NEAR(result.elevator, ap_commands.elevator, 1e-6);
-    EXPECT_NEAR(result.aileron, ap_commands.aileron, 1e-6);
-    EXPECT_NEAR(result.rudder, ap_commands.rudder, 1e-6);
+    EXPECT_NEAR(result.elevator, voted.elevator, 1e-6);
+    EXPECT_NEAR(result.aileron, voted.aileron, 1e-6);
+    EXPECT_NEAR(result.rudder, voted.rudder, 1e-6);
 }
 
 /**
@@ -328,6 +368,7 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_PilotOnly) {
  * @requirement FR-FCC-06, FR-AFDM-05
  */
 TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_Blended) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06");
     // Set up sensor data
     SensorData sensor_data = createValidSensorData();
     fcc_->updateSensorData(sensor_data);
@@ -338,7 +379,8 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_Blended) {
 
     // Set autopilot commands
     ControlCommands ap_commands = createAutopilotCommands(0.2, -0.1, 0.0, 0.6);
-    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_EQ(fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto voted = getVotedReference();
 
     // Set blended mode with 50% transition
     fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::BLENDED);
@@ -346,6 +388,8 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_Blended) {
 
     // Integrate commands
     ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+    ASSERT_TRUE(result.valid);
+    EXPECT_DOUBLE_EQ(fcc_->getControlCommands().elevator, voted.elevator);
 
     // Verify blending weights
     IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
@@ -353,8 +397,8 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_Blended) {
     EXPECT_NEAR(output.autopilot_contribution, 0.5, 1e-6);
 
     // Result should be 50/50 blend
-    double expected_elevator = 0.5 * pilot_inputs.elevator + 0.5 * ap_commands.elevator;
-    double expected_aileron = 0.5 * pilot_inputs.aileron + 0.5 * ap_commands.aileron;
+    double expected_elevator = 0.5 * pilot_inputs.elevator + 0.5 * voted.elevator;
+    double expected_aileron = 0.5 * pilot_inputs.aileron + 0.5 * voted.aileron;
 
     EXPECT_NEAR(result.elevator, expected_elevator, 1e-6);
     EXPECT_NEAR(result.aileron, expected_aileron, 1e-6);
@@ -636,6 +680,7 @@ TEST_F(FCCPilotInputIntegrationTest, ComplianceReport_Generated) {
  * @requirement FR-FCC-06
  */
 TEST_F(FCCPilotInputIntegrationTest, CWSMode_AdditiveBlending) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06");
     SensorData sensor_data = createValidSensorData();
     fcc_->updateSensorData(sensor_data);
 
@@ -643,12 +688,15 @@ TEST_F(FCCPilotInputIntegrationTest, CWSMode_AdditiveBlending) {
     fcc_->setPilotInputs(pilot_inputs);
 
     ControlCommands ap_commands = createAutopilotCommands(0.2, 0.1, 0.0, 0.7);
-    fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_EQ(fcc_->setAutopilotCommands(ap_commands, AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto voted = getVotedReference();
 
     fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::AUTOPILOT_WITH_CWS);
     fcc_->setPilotOverrideState(false, false, 0.0);
 
     ControlCommands result = fcc_->integrateControlInputs(sensor_data.state);
+    ASSERT_TRUE(result.valid);
+    EXPECT_DOUBLE_EQ(fcc_->getControlCommands().elevator, voted.elevator);
 
     // In CWS mode, pilot inputs are additive (with weight factor)
     // Autopilot contribution should be full
@@ -657,7 +705,7 @@ TEST_F(FCCPilotInputIntegrationTest, CWSMode_AdditiveBlending) {
 
     // Result should include both AP commands and weighted pilot inputs
     // Elevator should be ap.elevator + pilot.elevator * 0.5
-    double expected_elevator = ap_commands.elevator + pilot_inputs.elevator * 0.5;
+    double expected_elevator = voted.elevator + pilot_inputs.elevator * 0.5;
     EXPECT_NEAR(result.elevator, expected_elevator, 1e-6);
 }
 

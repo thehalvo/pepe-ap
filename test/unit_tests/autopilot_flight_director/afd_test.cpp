@@ -2,16 +2,72 @@
 #include "aircraft_configuration.h"
 #include "ap_types.h"
 #include "logger.h"
+#include "smooth_control_law_handover_validator.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <memory>
 #include <chrono>
+#include <future>
 #include <limits>
 #include <map>
 #include <thread>
 
 namespace ap {
 namespace test {
+
+TEST(DirectorPartitionTiming, IdleHandlersAcceptALaterModeRequest) {
+    RecordProperty("requirements", "FR-AFDM-01 SR-AFDM-02 DR-AFDM-04");
+    LogicalPartitionManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    constexpr auto id = LogicalPartitionManager::FLIGHT_CRITICAL_CONTROL;
+    constexpr auto privilege = PartitionPrivilege::CRITICAL_CONTROL;
+    ASSERT_EQ(manager.executeInPartition(id, privilege, [] { return StatusCode::OK; }), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10250));
+    EXPECT_TRUE(manager.monitorPartitionHealth(id).is_responsive);
+    EXPECT_TRUE(manager.monitorPartitionHealth(LogicalPartitionManager::MODE_MANAGEMENT).is_responsive);
+    EXPECT_EQ(manager.executeInPartition(id, privilege, [&] {
+        auto* current = manager.getCurrentPartitionContext();
+        EXPECT_NE(current, nullptr);
+        EXPECT_EQ(manager.executeInPartition(id, privilege, [] { return StatusCode::OK; }),
+                  StatusCode::ERROR_TOO_FREQUENT);
+        return StatusCode::OK;
+    }), StatusCode::OK);
+    EXPECT_EQ(manager.getCurrentPartitionContext(), nullptr);
+}
+
+TEST(DirectorPartitionTiming, OverdueRequestIsIsolatedDuringExecution) {
+    RecordProperty("requirements", "SR-AFDM-02 DR-AFDM-04");
+    LogicalPartitionManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    constexpr auto id = LogicalPartitionManager::FLIGHT_CRITICAL_CONTROL;
+    constexpr auto privilege = PartitionPrivilege::CRITICAL_CONTROL;
+    std::promise<void> started;
+    std::promise<void> release;
+    auto begin = started.get_future();
+    auto done = release.get_future();
+    auto request = std::async(std::launch::async, [&] {
+        return manager.executeInPartition(id, privilege, [&] {
+            started.set_value();
+            done.wait_for(std::chrono::seconds(2));
+            return StatusCode::OK;
+        });
+    });
+    ASSERT_EQ(begin.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (manager.monitorPartitionHealth(id).is_responsive &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto health = manager.monitorPartitionHealth(id);
+    EXPECT_FALSE(health.is_responsive);
+    EXPECT_FALSE(health.active_violations.empty());
+    EXPECT_EQ(request.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(request.get(), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(manager.executeInPartition(id, privilege, [] { return StatusCode::OK; }),
+              StatusCode::ERROR_INVALID_STATE);
+    EXPECT_TRUE(manager.monitorPartitionHealth(LogicalPartitionManager::MODE_MANAGEMENT).is_responsive);
+}
 
 class AutopilotFlightDirectorTest : public ::testing::Test {
 protected:
@@ -543,6 +599,117 @@ TEST_F(AutopilotFlightDirectorTest, HandoverUsesStoredAttitudeWhenInputAttitudeI
         after_invalid_input.current_attitude.yaw,
         before_invalid_input.current_attitude.yaw);
     EXPECT_LE(after_invalid_input.max_yaw_deviation, 5.0);
+}
+
+TEST_F(AutopilotFlightDirectorTest, StableHandoverClosesOnceAndKeepsHeadingHold) {
+    RecordProperty("requirements", "FR-AFDM-03 FR-AFDM-05 PR-AFDM-02 VR-AFDM-02 FR-FCC-05");
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_TRUE(flight_director->getCurrentState().mode_transition_in_progress);
+
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i <= 155; ++i) {
+        std::this_thread::sleep_until(start + std::chrono::milliseconds(i * 20));
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+        flight_director->generateControlCommands(state, pilot);
+        ASSERT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+    }
+
+    const auto handover = flight_director->getHandoverState();
+    EXPECT_FALSE(handover.handover_in_progress);
+    EXPECT_TRUE(handover.validation_passed);
+    EXPECT_GE(handover.handover_duration.count(), 2000);
+    EXPECT_LE(handover.handover_duration.count(), 3000);
+    EXPECT_FALSE(flight_director->getCurrentState().mode_transition_in_progress);
+    const auto metrics = flight_director->getHandoverValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.successful_handovers, 1U);
+}
+
+TEST_F(AutopilotFlightDirectorTest, UnfinishedHandoverStillTimesOut) {
+    RecordProperty("requirements", "FR-AFDM-08 VR-AFDM-01 VR-AFDM-02");
+    HandoverValidationConfig limits;
+    limits.max_handover_duration = std::chrono::milliseconds(30);
+    ASSERT_EQ(flight_director->configureHandoverValidation(limits), StatusCode::OK);
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    state.timestamp = std::chrono::steady_clock::now();
+    EXPECT_EQ(flight_director->processInputs(state, pilot), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+}
+
+TEST_F(AutopilotFlightDirectorTest, HandoverRestoresPriorModeOnBlendRateViolation) {
+    RecordProperty("requirements", "FR-AFDM-05 FR-AFDM-08 PR-AFDM-02 VR-AFDM-02");
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    flight_director->generateControlCommands(state, pilot);
+
+    // This rate exceeds the blend limit while staying within the attitude monitor limit.
+    std::this_thread::sleep_for(TimingConstraints::FLIGHT_DIRECTOR_PERIOD);
+    state.timestamp = std::chrono::steady_clock::now();
+    state.attitude.pitch += 0.6;
+    state.pitch_rate = 6.0;
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    flight_director->generateControlCommands(state, pilot);
+    std::this_thread::sleep_for(TimingConstraints::PILOT_INPUT_PERIOD);
+    state.timestamp = std::chrono::steady_clock::now();
+    state.pitch_rate = 0.0;
+    EXPECT_EQ(flight_director->processInputs(state, pilot), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
+    EXPECT_EQ(flight_director->getHandoverValidationMetrics().successful_handovers, 0U);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ApproachHandoverIncludesFinalFeedbackBeforeTimeout) {
+    RecordProperty("requirements", "FR-FCC-04 FR-AFDM-05 PR-AFDM-02 VR-AFDM-02");
+    auto state = createValidAircraftState();
+    state.altitude = state.radio_altitude = state.radar_altitude = 2500.0;
+    state.airspeed = state.ground_speed = 140.0;
+    state.flight_phase = FlightPhase::APPROACH;
+    state.gear_down = true;
+    state.flap_position_deg = 20.0;
+    state.vertical_speed = -500.0;
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i <= 62; ++i) {
+        std::this_thread::sleep_until(start + i * TimingConstraints::PILOT_INPUT_PERIOD);
+        state.timestamp = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration<double>(state.timestamp - start).count();
+        state.altitude = state.radio_altitude = state.radar_altitude =
+            2500.0 + state.vertical_speed * elapsed / 60.0;
+        state.airspeed = state.ground_speed = 140.0 - elapsed;
+        if (i == 2) {
+            state.attitude.pitch += 0.12;
+        }
+        ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+        if (i % 2 == 0) {
+            flight_director->generateControlCommands(state, pilot);
+        }
+        ASSERT_EQ(flight_director->getActiveMode(), AutopilotMode::APPROACH);
+    }
+    const auto result = flight_director->getHandoverState();
+    EXPECT_TRUE(result.validation_passed);
+    EXPECT_FALSE(result.handover_in_progress);
+    EXPECT_LE(result.handover_duration, TimingConstraints::HANDOVER_TIMEOUT);
+    EXPECT_NEAR(result.max_pitch_deviation, 0.12, 1e-6);
+    EXPECT_FALSE(flight_director->getCurrentState().mode_transition_in_progress);
 }
 
 TEST_F(AutopilotFlightDirectorTest, FailedHandoverValidationRejectsTransition) {

@@ -343,9 +343,6 @@ private:
     double health_percentage_ = 100.0;
     Milliseconds last_cycle_time_ = 0.0;
     
-    // Last valid commands (used as fallback)
-    ControlCommands last_commands_;
-
     SensorData last_sensor_data_;
     uint64_t last_input_sequence_ = 0;
     bool has_sensor_snapshot_ = false;

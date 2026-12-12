@@ -1,5 +1,6 @@
 #include "fcc_certification_manager.h"
 #include "logger.h"
+#include "fcc_report_metadata.h"
 #include <filesystem>
 #include <sstream>
 #include <iomanip>
@@ -41,13 +42,6 @@ StatusCode FCCCertificationManager::initialize() {
         return StatusCode::ERROR_GENERAL;
     }
     
-    // Start CPU monitoring
-    if (cpu_utilization_monitor_->startMonitoring() != StatusCode::OK) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-            "Failed to start CPU utilization monitoring");
-        return StatusCode::ERROR_GENERAL;
-    }
-    
     // Initialize fault detection tracker
     if (fault_detection_tracker_->initialize() != StatusCode::OK) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -64,7 +58,8 @@ StatusCode FCCCertificationManager::initialize() {
 
     // Initialize performance requirements monitor
     if (performance_monitor_->initialize(tracking_accuracy_validator_,
-                                         cpu_utilization_monitor_) != StatusCode::OK) {
+                                         cpu_utilization_monitor_,
+                                         loop_delay_validator_) != StatusCode::OK) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
             "Failed to initialize performance requirements monitor");
         return StatusCode::ERROR_GENERAL;
@@ -93,7 +88,12 @@ bool FCCCertificationManager::generateCertificationReports(const std::string& ou
     }
     
     // Create output directory if it doesn't exist
-    std::filesystem::create_directories(output_dir);
+    std::error_code directory_error;
+    std::filesystem::create_directories(output_dir, directory_error);
+    if (directory_error) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, directory_error.message());
+        return false;
+    }
     
     bool all_success = true;
     
@@ -150,6 +150,7 @@ bool FCCCertificationManager::generateCertificationReports(const std::string& ou
     if (summary.is_open()) {
         summary << getCertificationReadinessSummary();
         summary.close();
+        if (!summary) all_success = false;
     } else {
         all_success = false;
     }
@@ -169,6 +170,9 @@ std::map<std::string, bool> FCCCertificationManager::getOverallComplianceStatus(
         return overall_status;
     }
     
+    overall_status["FCC observation integrity"] = loop_delay_validator_->getMeasurementCount() > 0 &&
+        performance_monitor_->getLostObservationCount() == 0U;
+
     // Get tracking accuracy compliance
     auto accuracy_status = tracking_accuracy_validator_->getComplianceStatus();
     overall_status.insert(accuracy_status.begin(), accuracy_status.end());
@@ -216,9 +220,19 @@ std::string FCCCertificationManager::getCertificationReadinessSummary() const {
     summary << "FCC DO-178C CERTIFICATION READINESS SUMMARY\n";
     summary << "=============================================================\n\n";
     
-    summary << "Generated: " << getCurrentTimestamp() << "\n\n";
+    summary << "Generated: " << fcc_report::generatedAt() << "\n\n";
     
-    // Get overall compliance status
+    summary << "Lost FCC observations " << performance_monitor_->getLostObservationCount() << "\n";
+
+    if (!initialized_ || (loop_delay_validator_->getMeasurementCount() == 0 &&
+        tracking_accuracy_validator_->getSampleCount() == 0 &&
+        cpu_utilization_monitor_->getSampleCount() == 0 &&
+        fault_detection_tracker_->getEventCount() == 0 &&
+        mcdc_reporter_->getOverallStatistics().total_decisions == 0)) {
+        summary << "No observations available. No requirements have been verified.\n";
+        return summary.str();
+    }
+
     auto compliance = getOverallComplianceStatus();
     
     // Count compliant vs non-compliant
@@ -306,14 +320,9 @@ std::string FCCCertificationManager::getCertificationReadinessSummary() const {
                 << (status ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
     }
     
-    summary << "\nCERTIFICATION READINESS: ";
-    if (overall_compliance_rate == 100.0) {
-        summary << "READY FOR CERTIFICATION\n";
-    } else {
-        summary << "NOT READY - " << std::setprecision(1) 
-                << (100.0 - overall_compliance_rate) << "% NON-COMPLIANT\n";
-    }
-    
+    summary << "\nThese counters describe observed samples only.\n";
+    summary << "Certification requires separate review and approval.\n";
+
     summary << "\n=============================================================\n";
     summary << "End of Summary\n";
     summary << "=============================================================\n";

@@ -16,6 +16,7 @@
 #include <sstream>
 
 #include "flight_control_computer.h"
+#include "fcc_certification_manager.h"
 #include "fcc_memory_protection_test_support.h"
 #include "wcet_analysis_tools.h"
 #include "certification.h"
@@ -385,6 +386,143 @@ TEST_F(FCCWCETAnalysisTest, CompliancePercentageCalculation) {
     // With no samples, compliance evidence is unavailable
     EXPECT_DOUBLE_EQ(stats["compliance_percent"], 0.0);
     EXPECT_DOUBLE_EQ(stats["measurement_available"], 0.0);
+}
+
+TEST_F(FCCWCETAnalysisTest, MeasuresCompletedCyclesAndResetsBetweenRuns) {
+    RecordProperty("requirements", "PR-FCC-01 DR-FCC-04 VR-FCC-03 CR-PT-05");
+    ASSERT_EQ(fcc_->enableWCETAnalysis(), StatusCode::OK);
+    // A one nanosecond analysis limit exercises reporting without delaying control.
+    fcc_->registerWCETRequirement("FCC_ControlLoop", 1.0, DAL::A);
+    SensorData input{};
+    input.airspeed_valid = input.altitude_valid = input.attitude_valid = true;
+    input.aoa_valid = input.rates_valid = true;
+    input.state.altitude = input.altitude_ft = 10000.0;
+    input.state.airspeed = input.airspeed_knots = 230.0;
+    input.state.angle_of_attack = input.aoa_deg = 3.0;
+    input.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->updateSensorData(input), StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (fcc_->getWCETStatistics().at("total_samples") < 3.0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    fcc_->stop();
+    auto monitors = fcc_->getCertificationManager();
+    ASSERT_TRUE(monitors);
+    ASSERT_TRUE(monitors->getPerformanceMonitor());
+    ASSERT_TRUE(monitors->getLoopDelayValidator());
+    ASSERT_TRUE(monitors->getTrackingAccuracyValidator());
+    ASSERT_TRUE(monitors->getCpuUtilizationMonitor());
+    ASSERT_EQ(monitors->getPerformanceMonitor()->stopContinuousMonitoring(), StatusCode::OK);
+    const auto delays = monitors->getLoopDelayValidator();
+    EXPECT_EQ(delays->getMeasurementCount(), 1U);
+    const auto observation = delays->getWorstCaseDelay();
+    EXPECT_EQ(observation.sensor_input_time, input.timestamp);
+    EXPECT_GT(observation.actuator_output_time, input.timestamp);
+    EXPECT_EQ(observation.total_delay, fcc_->getInputToOutputLatency());
+    EXPECT_EQ(monitors->getPerformanceMonitor()->getLostObservationCount(), 0U);
+    const auto stats = fcc_->getWCETStatistics();
+    EXPECT_GE(stats.at("total_samples"), 3.0);
+    EXPECT_EQ(stats.at("measurement_available"), 1.0);
+    EXPECT_GT(stats.at("max_measured_cycle_time_ns"), 1.0);
+    EXPECT_GE(stats.at("max_measured_cycle_time_ms") + 1e-9,
+              fcc_->getLastExecutionDuration());
+    EXPECT_EQ(stats.at("total_violations"), stats.at("total_samples"));
+    EXPECT_EQ(stats.at("compliance_percent"), 0.0);
+    EXPECT_EQ(fcc_->getWCETViolations().at("FCC_ControlLoop"), stats.at("total_violations"));
+    ASSERT_EQ(fcc_->enableWCETAnalysis(), StatusCode::OK);
+    EXPECT_EQ(fcc_->getWCETStatistics().at("measurement_available"), 0.0);
+    EXPECT_TRUE(fcc_->getWCETViolations().empty());
+}
+
+TEST(FCCCycleMeasurements, EmptyEvidenceDoesNotSatisfyRequirements) {
+    RecordProperty("requirements", "CR-SW-03 CR-PT-03 CR-PT-04");
+    FCCCertificationManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    const auto status = manager.getOverallComplianceStatus();
+    ASSERT_FALSE(status.empty());
+    for (const auto& [requirement, met] : status) {
+        EXPECT_FALSE(met) << requirement;
+    }
+    EXPECT_NE(manager.getCertificationReadinessSummary().find("No observations available"),
+              std::string::npos);
+}
+
+TEST(FCCCycleMeasurements, MissingDeliveryDoesNotProduceLatencyOrTrackingEvidence) {
+    RecordProperty("requirements", "FR-FCC-03 PR-FCC-02 PR-FCC-03 PR-FCC-04 PR-FCC-05");
+    FCCCertificationManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    const auto monitor = manager.getPerformanceMonitor();
+    FCCCycleObservation cycle{};
+    cycle.cycle_id = 1;
+    cycle.sensor_input = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+    cycle.cycle_end = cycle.sensor_input + std::chrono::milliseconds(20);
+    cycle.cpu_percent = 29.0;
+    cycle.mode = AutopilotMode::HEADING_HOLD;
+    cycle.phase = FlightPhase::CRUISE;
+    cycle.conditions = EnvironmentalCondition::MODERATE_TURBULENCE;
+    cycle.heading_hold = true;
+    cycle.heading = 359.0;
+    cycle.target_heading = 1.0;
+    cycle.target_altitude = 15000.0;
+    cycle.altitude = 12000.0;
+    ASSERT_TRUE(monitor->recordCycle(cycle));
+    ++cycle.cycle_id;
+    cycle.cpu_percent = 70.0;
+    cycle.actuator_sent = cycle.sensor_input + std::chrono::milliseconds(40);
+    cycle.cycle_end = cycle.actuator_sent;
+    ASSERT_TRUE(monitor->recordCycle(cycle));
+    ++cycle.cycle_id;
+    cycle.cpu_percent = 71.0;
+    cycle.heading_hold = false;
+    cycle.altitude_hold = true;
+    cycle.mode = AutopilotMode::ALTITUDE_HOLD;
+    cycle.heading = 90.0;
+    cycle.altitude = 14950.0;
+    cycle.sensor_input += std::chrono::milliseconds(50);
+    cycle.actuator_sent = cycle.sensor_input + std::chrono::milliseconds(41);
+    cycle.cycle_end = cycle.actuator_sent;
+    ASSERT_TRUE(monitor->recordCycle(cycle));
+    ASSERT_EQ(monitor->stopContinuousMonitoring(), StatusCode::OK);
+    EXPECT_EQ(monitor->getLostObservationCount(), 0U);
+    const auto delay = manager.getLoopDelayValidator()->getStatistics();
+    EXPECT_EQ(delay.total_measurements, 2U);
+    EXPECT_DOUBLE_EQ(delay.min_delay, 40.0);
+    EXPECT_DOUBLE_EQ(delay.max_delay, 41.0);
+    EXPECT_EQ(delay.violations, 1U);
+    const auto accuracy = manager.getTrackingAccuracyValidator()->getMetrics();
+    EXPECT_EQ(accuracy.altitude_samples, 1U);
+    EXPECT_EQ(accuracy.heading_samples, 1U);
+    EXPECT_DOUBLE_EQ(accuracy.altitude_max_error, 50.0);
+    EXPECT_DOUBLE_EQ(accuracy.heading_max_error, 2.0);
+    EXPECT_DOUBLE_EQ(accuracy.combined_compliance_rate, 1.0);
+    const auto cpu = manager.getCpuUtilizationMonitor()->getStatistics();
+    EXPECT_EQ(cpu.total_samples, 3U);
+    EXPECT_EQ(cpu.violations, 1U);
+    EXPECT_DOUBLE_EQ(cpu.max_utilization, 71.0);
+    EXPECT_TRUE(manager.getOverallComplianceStatus().at("FCC observation integrity"));
+    EXPECT_FALSE(monitor->recordCycle(cycle));
+    EXPECT_EQ(monitor->getLostObservationCount(), 1U);
+    EXPECT_FALSE(manager.getOverallComplianceStatus().at("FCC observation integrity"));
+}
+
+TEST(FCCCycleMeasurements, CoverageCountsOnlyIndependentOutcomes) {
+    RecordProperty("requirements", "DR-FCC-02 VR-FCC-02 CR-SW-01");
+    FCCMCDCCoverageReporter reporter;
+    ASSERT_EQ(reporter.initialize(), StatusCode::OK);
+    EXPECT_FALSE(reporter.validateMCDCRequirements(100.0));
+    MCDCCoveragePoint point{};
+    point.conditions = {"sensor_valid", "channel_valid"};
+    point.num_conditions = point.conditions.size();
+    ASSERT_EQ(reporter.registerDecision("accept", point), StatusCode::OK);
+    ASSERT_NE(reporter.recordTestExecution("accept", {true, true}, true), 0U);
+    ASSERT_NE(reporter.recordTestExecution("accept", {true, false}, false), 0U);
+    EXPECT_DOUBLE_EQ(reporter.getOverallStatistics().overall_coverage_percentage, 50.0);
+    EXPECT_EQ(reporter.getUncoveredDecisions(), std::vector<std::string>{"accept"});
+    ASSERT_NE(reporter.recordTestExecution("accept", {false, true}, false), 0U);
+    EXPECT_TRUE(reporter.validateMCDCRequirements(100.0));
+    EXPECT_TRUE(reporter.getUncoveredDecisions().empty());
 }
 
 } // namespace test

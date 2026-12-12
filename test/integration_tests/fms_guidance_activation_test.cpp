@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "afdm_fcc_command_interface.h"
 #include "autopilot_flight_director.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
@@ -99,6 +100,39 @@ TEST_F(FMSGuidanceActivationTest, LoadedPlanDrivesCoupledFlightDirector) {
     EXPECT_TRUE(commands.valid);
     EXPECT_TRUE(fms_->isNavigationModeActive(FMSNavigationMode::LNAV_VNAV));
     EXPECT_EQ(autopilot_->getFMSStatus(), FMSDataValidity::VALID);
+}
+
+TEST_F(FMSGuidanceActivationTest, VNAVPublishesValidatedTargetsWithoutReplacingLateralGuidance) {
+    RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(autopilot_->setFCCCommandInterface(link), StatusCode::OK);
+    VerticalGuidanceCommand guidance{};
+    guidance.active_mode = FMSNavigationMode::LNAV_VNAV;
+    guidance.target_altitude = 11500.0;
+    guidance.target_vertical_speed = 500.0;
+    guidance.guidance_valid = true;
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_EQ(autopilot_->setVNAVGuidance(guidance, now), StatusCode::ERROR_INVALID_MODE);
+
+    ASSERT_EQ(fms_->loadFlightPlan(createFlightPlan()), StatusCode::OK);
+    ASSERT_EQ(autopilot_->engageMode(AutopilotMode::LNAV_VNAV), StatusCode::OK);
+    ASSERT_EQ(autopilot_->updateFMSGuidance(createAircraftState()), StatusCode::OK);
+    const auto heading = autopilot_->getCurrentState().target_heading;
+    ASSERT_GT(heading, 1.0);
+    ASSERT_EQ(autopilot_->setVNAVGuidance(guidance, now), StatusCode::OK);
+    auto invalid = guidance;
+    invalid.target_altitude = 12500.0;
+    invalid.target_vertical_speed = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(autopilot_->setVNAVGuidance(invalid, now), StatusCode::ERROR_DATA_INVALID);
+
+    ASSERT_EQ(autopilot_->publishCommandToFCC({}, AutopilotMode::LNAV_VNAV), StatusCode::OK);
+    AFDMFCCCommandMessage message;
+    ASSERT_EQ(link->peek(message), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(message.target_heading_deg, heading);
+    EXPECT_DOUBLE_EQ(message.target_altitude_ft, guidance.target_altitude);
+    EXPECT_DOUBLE_EQ(message.target_vertical_speed_fpm, guidance.target_vertical_speed);
+    EXPECT_DOUBLE_EQ(message.control_commands.elevator, 0.0);
 }
 
 TEST_F(FMSGuidanceActivationTest, GuidanceFailureRevertsToSafeBasicMode) {

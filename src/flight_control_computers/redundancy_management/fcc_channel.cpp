@@ -2,6 +2,7 @@
 #include "control_laws.h"
 #include "logger.h"
 #include "subsystem_errors.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -32,26 +33,23 @@ FCCChannel::FCCChannel(int channel_id,
 }
 
 StatusCode FCCChannel::initialize() {
+    std::lock_guard<std::mutex> lock(mutex_);
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                "Initializing FCC Channel " + std::to_string(channel_id_));
     
     try {
-        control_law_manager_ = std::make_unique<ControlLawManager>(aircraft_config_);
-        
-        // Reset all control laws
+        // Keep selected targets when restoring a channel, but discard its old controller state.
+        if (!control_law_manager_) {
+            control_law_manager_ = std::make_unique<ControlLawManager>(aircraft_config_);
+        }
         control_law_manager_->resetAll();
-        
-        // Set channel to active state
-        setStatus(ChannelStatus::ACTIVE);
         
         // Initialize channel health metrics
         health_percentage_ = 100.0;
         last_cycle_time_ = 0.0;
-        last_commands_ = ControlCommands{};
         last_sensor_data_ = SensorData{};
         last_input_sequence_ = 0;
         has_sensor_snapshot_ = false;
-        has_target_altitude_ = false;
         has_target_airspeed_ = false;
         pitch_integrator_accum_ = 0.0;
         roll_integrator_accum_ = 0.0;
@@ -59,6 +57,8 @@ StatusCode FCCChannel::initialize() {
         active_mode_ = AutopilotMode::NONE;
         previous_mode_ = AutopilotMode::NONE;
         cross_channel_data_ = CrossChannelData{};
+        cross_channel_data_.valid = false;
+        setStatusUnlocked(ChannelStatus::ACTIVE);
 
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                    "FCC Channel " + std::to_string(channel_id_) + " initialized successfully");
@@ -68,7 +68,7 @@ StatusCode FCCChannel::initialize() {
         AP_FCC_ERROR(FCCErrors::CHANNEL_INITIALIZATION_FAILED,
                     "Failed to initialize FCC Channel " + std::to_string(channel_id_) + 
                     ": " + e.what());
-        setStatus(ChannelStatus::FAILED);
+        setStatusUnlocked(ChannelStatus::FAILED);
         return StatusCode::ERROR_GENERAL;
     }
 }
@@ -101,6 +101,10 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
                                      const FMSGuidanceTargets& guidance,
                                      uint64_t input_sequence) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // A failed computation must never cast the previous cycle's vote.
+    cross_channel_data_ = CrossChannelData{};
+    cross_channel_data_.input_sequence = input_sequence;
+    cross_channel_data_.valid = false;
     
     // Check channel status
     if (status_ != ChannelStatus::ACTIVE && status_ != ChannelStatus::DEGRADED) {
@@ -123,12 +127,19 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
         AP_FCC_WARNING(FCCErrors::CHANNEL_SENSOR_VALIDATION_FAILED,
                       "Sensor validation failed on channel " + 
                       std::to_string(channel_id_));
-        return last_commands_;
+        return ControlCommands{};
     }
 
     // Execute control laws
     try {
         control_law_manager_->setFMSGuidance(guidance);
+        Degrees bank = 0.0;
+        if (mode == AutopilotMode::DESCENT && guidance.lateral_mode == AutopilotMode::NONE &&
+            !guidance.lateral_valid && std::isfinite(guidance.emergency_descent_bank_deg)) {
+            const double maximum = emergencyDescentBankLimit(aircraft_config_);
+            bank = std::clamp(guidance.emergency_descent_bank_deg, -maximum, maximum);
+        }
+        control_law_manager_->getRollControlLaw().setTargetBankAngle(bank);
         previous_mode_ = active_mode_;
         active_mode_ = mode;
         if (guidance.vertical_valid) {
@@ -139,10 +150,15 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
         if (guidance.lateral_valid) {
             target_heading_ = guidance.target_heading_deg;
         }
+        if (std::isfinite(guidance.target_airspeed_kts) && guidance.target_airspeed_kts > 0.0) {
+            target_airspeed_ = guidance.target_airspeed_kts;
+            has_target_airspeed_ = true;
+        }
 
         ControlLawFlightPhase phase = control_law_manager_->determineFlightPhase(channel_sensor_data.state, mode);
         double dt = 0.02;
-        ControlCommands commands = control_law_manager_->executeAll(channel_sensor_data.state, mode, phase, dt);
+        ControlCommands commands = control_law_manager_->executeAll(
+            channel_sensor_data.state, mode, phase, dt, guidance);
         
         // Validate commands
         if (!validateCommands(commands)) {
@@ -150,11 +166,8 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
                           "Command validation failed on channel " + 
                           std::to_string(channel_id_));
             degradeHealthUnlocked(10.0);
-            return last_commands_;
+            return ControlCommands{};
         }
-        
-        // Update last commands
-        last_commands_ = commands;
         
         // Calculate execution time
         auto end_time = std::chrono::steady_clock::now();
@@ -174,7 +187,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
                     "Exception during channel " + std::to_string(channel_id_) + 
                     " processing: " + e.what());
         degradeHealthUnlocked(20.0);
-        return last_commands_;
+        return ControlCommands{};
     }
 }
 
@@ -213,6 +226,11 @@ void FCCChannel::setStatusUnlocked(ChannelStatus status) {
                    " status changed: " + channelStatusToString(status_ ) + 
                    " -> " + channelStatusToString(status));
         status_ = status;
+        if (status_ == ChannelStatus::FAILED || status_ == ChannelStatus::STANDBY) {
+            cross_channel_data_ = CrossChannelData{};
+            cross_channel_data_.valid = false;
+            has_sensor_snapshot_ = false;
+        }
     }
 }
 
@@ -298,6 +316,9 @@ bool FCCChannel::validateSensorData(const SensorData& sensor_data) {
 }
 
 bool FCCChannel::validateCommands(const ControlCommands& commands) {
+    if (!commands.valid) {
+        return false;
+    }
     // Check control surface deflection limits
     if (std::abs(commands.elevator) > 1.0 || 
         std::abs(commands.aileron) > 1.0 || 
@@ -405,6 +426,7 @@ void FCCChannel::updateCrossChannelData(const SensorData& sensor_data,
     
     // Update timestamp
     cross_channel_data_.timestamp = end_time;
+    cross_channel_data_.valid = true;
     
     AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
                 "Channel " + std::to_string(channel_id_) + 

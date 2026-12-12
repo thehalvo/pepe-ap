@@ -5,6 +5,11 @@
 #include "certification.h"
 #include "fcc_tracking_accuracy_validator.h"
 #include "fcc_cpu_utilization_monitor.h"
+#include "fcc_loop_delay_validator.h"
+#include <array>
+#include <condition_variable>
+#include <functional>
+#include <optional>
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -13,6 +18,25 @@
 #include <vector>
 
 namespace ap {
+
+struct FCCCycleObservation {
+    uint64_t cycle_id{};
+    TimePoint sensor_input{};
+    TimePoint actuator_sent{};
+    TimePoint cycle_end{};
+    Milliseconds execution_ms{};
+    std::optional<double> cpu_percent;
+    AutopilotMode mode{AutopilotMode::NONE};
+    FlightPhase phase{};
+    EnvironmentalCondition conditions{EnvironmentalCondition::UNKNOWN};
+    bool protection_active{};
+    bool altitude_hold{};
+    bool heading_hold{};
+    Feet target_altitude{};
+    Feet altitude{};
+    Degrees target_heading{};
+    Degrees heading{};
+};
 
 /**
  * @brief Real-time performance alert
@@ -101,8 +125,14 @@ public:
      */
     StatusCode initialize(
         std::shared_ptr<FCCTrackingAccuracyValidator> tracking_validator,
-        std::shared_ptr<FCCCpuUtilizationMonitor> cpu_monitor
+        std::shared_ptr<FCCCpuUtilizationMonitor> cpu_monitor,
+        std::shared_ptr<FCCLoopDelayValidator> delay_validator = nullptr
     );
+
+    bool recordCycle(const FCCCycleObservation& observation) noexcept;
+    uint64_t getLostObservationCount() const noexcept {
+        return lost_observations_.load(std::memory_order_relaxed);
+    }
 
     /**
      * @brief Start continuous performance monitoring
@@ -221,6 +251,22 @@ private:
     // Component references
     std::shared_ptr<FCCTrackingAccuracyValidator> tracking_validator_;
     std::shared_ptr<FCCCpuUtilizationMonitor> cpu_monitor_;
+    std::shared_ptr<FCCLoopDelayValidator> delay_validator_;
+
+    // One FCC writer and one reporting thread. No allocation or waits on the writer.
+    static constexpr size_t CAPACITY = 128;
+    std::array<FCCCycleObservation, CAPACITY> observations_{};
+    std::atomic<size_t> read_index_{0};
+    std::atomic<size_t> write_index_{0};
+    std::atomic<uint64_t> lost_observations_{0};
+    std::atomic_flag recording_ = ATOMIC_FLAG_INIT;
+    std::atomic<FlightPhase> phase_{};
+    std::mutex lifecycle_mutex_;
+    mutable std::mutex trend_mutex_;
+    std::mutex wait_mutex_;
+    std::condition_variable stop_requested_;
+    void consumeObservations();
+    void recordObservation(const FCCCycleObservation& observation);
 
     // Monitoring state
     std::atomic<bool> initialized_;
@@ -323,9 +369,6 @@ private:
      * @param requirement_id Requirement identifier
      * @return Vector of artifact filenames
      */
-    std::vector<std::string> generateCertificationArtifacts(
-        const std::string& requirement_id
-    );
 };
 
 } // namespace ap

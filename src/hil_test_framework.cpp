@@ -447,6 +447,7 @@ HILTestResults HILTestFramework::runTest(
     if (execution_thread_.joinable()) {
         execution_thread_.join();
     }
+    prepare_autopilot_input_ = {};
 
     {
         std::lock_guard<std::mutex> lock(fault_mutex_);
@@ -644,11 +645,6 @@ void HILTestFramework::executeSystemCycle() {
         validateTiming();
     }
     
-    // Validate performance requirements
-    if (config_.validate_performance_requirements) {
-        validatePerformance();
-    }
-    
     // Inject random faults if enabled
     if (config_.enable_fault_injection) {
         injectRandomFaults();
@@ -825,6 +821,7 @@ void HILTestFramework::updateSensorData() {
         sensed_state.load_factor_g = sensed_state.nz;
         sensed_state.mach_number = next_air_data.mach;
         sensed_state.vertical_speed = next_air_data.vertical_speed;
+        sensed_state.timestamp = std::chrono::steady_clock::now();
         current_aircraft_state_ = sensed_state;
     }
 
@@ -955,8 +952,9 @@ void HILTestFramework::monitorSensorFaults() {
 void HILTestFramework::processAutopilotLogic() {
     if (!afd_) return;
 
-    const double execution_time_ms = measureExecutionTime([this]() {
-        AircraftState state;
+    AircraftState state;
+    AutopilotState afd_state;
+    const double execution_time_ms = measureExecutionTime([this, &state, &afd_state]() {
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             state = current_aircraft_state_;
@@ -976,11 +974,14 @@ void HILTestFramework::processAutopilotLogic() {
         state.roll_rate = static_cast<DegreesPerSecond>(current_inertial_data_.roll_rate_dps);
         state.yaw_rate = static_cast<DegreesPerSecond>(current_inertial_data_.yaw_rate_dps);
 
+        if (prepare_autopilot_input_) {
+            prepare_autopilot_input_(state);
+        }
         afd_->processInputs(state, ControlCommands{});
         const ControlCommands afd_commands =
             afd_->generateControlCommands(state, ControlCommands{});
-        const AutopilotMode active_mode = afd_->getActiveMode();
-        const AutopilotState afd_state = afd_->getCurrentState();
+        afd_state = afd_->getCurrentState();
+        const AutopilotMode active_mode = afd_state.current_mode;
 
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1008,6 +1009,11 @@ void HILTestFramework::processAutopilotLogic() {
         }
     });
 
+    if (config_.validate_performance_requirements && data_logger_) {
+        for (const auto& message : HILTestUtils::holdAccuracyViolations(afd_state, state)) {
+            data_logger_->logEvent("PERFORMANCE_VIOLATION", message);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         afd_execution_time_history_.push_back(execution_time_ms);
@@ -1020,21 +1026,21 @@ void HILTestFramework::processFlightControlComputer() {
     // Measure FCC execution time
     double execution_time_ms = measureExecutionTime([this]() {
         SensorData sensor_data;
-        sensor_data.airspeed_knots = static_cast<Knots>(current_air_data_.indicated_airspeed);
-        sensor_data.altitude_ft = static_cast<Feet>(current_air_data_.pressure_altitude);
-        sensor_data.aoa_deg = static_cast<Degrees>(current_air_data_.angle_of_attack);
-        sensor_data.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
-        sensor_data.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
-        sensor_data.state.heading = static_cast<Degrees>(current_inertial_data_.heading_deg);
-        sensor_data.state.pitch_rate = static_cast<DegreesPerSecond>(current_inertial_data_.pitch_rate_dps);
-        sensor_data.state.roll_rate = static_cast<DegreesPerSecond>(current_inertial_data_.roll_rate_dps);
-        sensor_data.state.yaw_rate = static_cast<DegreesPerSecond>(current_inertial_data_.yaw_rate_dps);
-        sensor_data.airspeed_valid = true;
-        sensor_data.altitude_valid = true;
-        sensor_data.attitude_valid = true;
-        sensor_data.aoa_valid = true;
-        sensor_data.rates_valid = true;
-        fcc_->updateSensorData(sensor_data);
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            sensor_data.state = current_aircraft_state_;
+            sensor_data.airspeed_valid = current_air_data_.valid;
+            sensor_data.altitude_valid = current_air_data_.valid;
+            sensor_data.aoa_valid = current_air_data_.valid;
+            sensor_data.attitude_valid = current_inertial_data_.valid;
+            sensor_data.rates_valid = current_inertial_data_.valid;
+        }
+        sensor_data.timestamp = sensor_data.state.timestamp;
+        sensor_data.airspeed_knots = sensor_data.state.airspeed;
+        sensor_data.altitude_ft = sensor_data.state.altitude;
+        sensor_data.aoa_deg = sensor_data.state.angle_of_attack;
+        sensor_data.attitude = sensor_data.state.attitude;
+        const StatusCode sensor_status = fcc_->updateSensorData(sensor_data);
         const StatusCode command_status = fcc_->processAFDMCommandInterface();
         if (command_status != StatusCode::OK &&
             command_status != StatusCode::ERROR_TIMEOUT &&
@@ -1045,7 +1051,8 @@ void HILTestFramework::processFlightControlComputer() {
                 "AFDM_FCC_COMMAND_ERROR",
                 "FCC command reception failed");
         }
-        current_control_commands_ = fcc_->getControlCommands();
+        current_control_commands_ = sensor_status == StatusCode::OK
+            ? fcc_->evaluateSimulationCommands() : ControlCommands{};
     });
 
     {
@@ -1402,22 +1409,25 @@ void HILTestFramework::validateTiming() {
     }
 }
 
-void HILTestFramework::validatePerformance() {
-    // Validate autopilot performance against requirements
-    if (current_autopilot_commands_.autopilot_engaged) {
-        double altitude_error = std::abs(static_cast<double>(current_autopilot_commands_.selected_altitude) - current_air_data_.pressure_altitude);
-        if (altitude_error > 50.0 && data_logger_) {
-            data_logger_->logEvent("PERFORMANCE_VIOLATION",
-                "Altitude error exceeded limit: " + std::to_string(altitude_error) + " ft");
-        }
+std::vector<std::string> HILTestUtils::holdAccuracyViolations(
+    const AutopilotState& director, const AircraftState& aircraft) {
+    std::vector<std::string> violations;
+    if (!director.engaged || director.mode_transition_in_progress) return violations;
 
-        double heading_error = std::abs(static_cast<double>(current_autopilot_commands_.selected_heading) - current_inertial_data_.heading_deg);
-        if (heading_error > 180.0) heading_error = 360.0 - heading_error;
-        if (heading_error > 2.0 && data_logger_) {
-            data_logger_->logEvent("PERFORMANCE_VIOLATION",
-                "Heading error exceeded limit: " + std::to_string(heading_error) + " deg");
+    if (director.vertical_mode == AutopilotMode::ALTITUDE_HOLD &&
+        aircraft.flight_phase == FlightPhase::CRUISE && director.altitude_target_available) {
+        const auto error = std::abs(director.selected_altitude - aircraft.altitude);
+        if (!std::isfinite(error) || error > 50.0) {
+            violations.push_back("Altitude hold error of " + std::to_string(error) + " ft");
         }
     }
+    if (director.lateral_mode == AutopilotMode::HEADING_HOLD && director.heading_target_available) {
+        const auto error = std::abs(std::remainder(director.selected_heading - aircraft.heading, 360.0));
+        if (!std::isfinite(error) || error > 2.0) {
+            violations.push_back("Heading hold error of " + std::to_string(error) + " deg");
+        }
+    }
+    return violations;
 }
 
 void HILTestFramework::injectRandomFaults() {

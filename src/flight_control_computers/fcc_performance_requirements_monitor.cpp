@@ -1,5 +1,6 @@
 #include "fcc_performance_requirements_monitor.h"
 #include "logger.h"
+#include "fcc_report_metadata.h"
 #include "subsystem_errors.h"
 #include <fstream>
 #include <iomanip>
@@ -24,7 +25,7 @@ FCCPerformanceRequirementsMonitor::FCCPerformanceRequirementsMonitor()
 
     // Initialize current status
     current_status_ = {};
-    current_status_.all_requirements_met = true;
+    current_status_.all_requirements_met = false;
     current_status_.last_update = std::chrono::steady_clock::now();
 }
 
@@ -34,18 +35,24 @@ FCCPerformanceRequirementsMonitor::~FCCPerformanceRequirementsMonitor() {
 
 StatusCode FCCPerformanceRequirementsMonitor::initialize(
     std::shared_ptr<FCCTrackingAccuracyValidator> tracking_validator,
-    std::shared_ptr<FCCCpuUtilizationMonitor> cpu_monitor) {
+    std::shared_ptr<FCCCpuUtilizationMonitor> cpu_monitor,
+    std::shared_ptr<FCCLoopDelayValidator> delay_validator) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (continuous_monitoring_active_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
 
     AP_REQUIREMENT_TRACE("FCC-1.2", "Initialize continuous performance requirements monitoring");
 
     if (!tracking_validator || !cpu_monitor) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
             "Invalid component pointers provided to performance monitor");
-        return StatusCode::ERROR_INVALID_ARGUMENT;
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     tracking_validator_ = tracking_validator;
     cpu_monitor_ = cpu_monitor;
+    delay_validator_ = std::move(delay_validator);
 
     // Enable continuous validation on components
     tracking_validator_->setContinuousValidation(true);
@@ -60,76 +67,154 @@ StatusCode FCCPerformanceRequirementsMonitor::initialize(
 }
 
 StatusCode FCCPerformanceRequirementsMonitor::startContinuousMonitoring() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-
     if (continuous_monitoring_active_) {
-        return StatusCode::OK;  // Already running
+        return StatusCode::OK;
     }
-
     shutdown_requested_ = false;
-    monitor_thread_ = std::make_unique<std::thread>(
-        &FCCPerformanceRequirementsMonitor::continuousMonitoringThread, this);
-
+    try {
+        monitor_thread_ = std::make_unique<std::thread>(
+            &FCCPerformanceRequirementsMonitor::continuousMonitoringThread, this);
+    } catch (const std::exception& error) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     std::string("Cannot start FCC monitoring. ") + error.what());
+        return StatusCode::ERROR_GENERAL;
+    }
     continuous_monitoring_active_ = true;
-
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-        "Started continuous performance requirements monitoring");
-
     return StatusCode::OK;
 }
 
 StatusCode FCCPerformanceRequirementsMonitor::stopContinuousMonitoring() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (!continuous_monitoring_active_) {
         return StatusCode::OK;
     }
-
-    shutdown_requested_ = true;
-
-    if (monitor_thread_ && monitor_thread_->joinable()) {
-        monitor_thread_->join();
+    if (monitor_thread_->get_id() == std::this_thread::get_id()) {
+        return StatusCode::ERROR_INVALID_STATE;
     }
-
     continuous_monitoring_active_ = false;
-
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-        "Stopped continuous performance requirements monitoring");
-
+    while (recording_.test_and_set(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    {
+        std::lock_guard<std::mutex> lock(wait_mutex_);
+        shutdown_requested_ = true;
+    }
+    recording_.clear(std::memory_order_release);
+    stop_requested_.notify_one();
+    monitor_thread_->join();
+    monitor_thread_.reset();
     return StatusCode::OK;
 }
 
-void FCCPerformanceRequirementsMonitor::continuousMonitoringThread() {
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-        "Continuous monitoring thread started");
-
-    while (!shutdown_requested_) {
-        auto cycle_start = std::chrono::steady_clock::now();
-
-        // Perform monitoring checks
-        checkAltitudeHoldAccuracy();
-        checkHeadingHoldAccuracy();
-        checkCpuUtilizationHeadroom();
-
-        // Update trends
-        updatePerformanceTrends();
-
-        // Clear expired alerts
-        clearExpiredAlerts();
-
-        // Update status timestamp
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            current_status_.last_update = std::chrono::steady_clock::now();
-        }
-
-        // Sleep until next monitoring cycle (1 second intervals)
-        std::this_thread::sleep_until(
-            cycle_start + std::chrono::milliseconds(1000));
+bool FCCPerformanceRequirementsMonitor::recordCycle(const FCCCycleObservation& observation) noexcept {
+    if (recording_.test_and_set(std::memory_order_acquire)) {
+        lost_observations_.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
+    const auto write = write_index_.load(std::memory_order_relaxed);
+    const auto next = (write + 1) % CAPACITY;
+    const bool available = continuous_monitoring_active_ &&
+        next != read_index_.load(std::memory_order_acquire);
+    if (available) {
+        observations_[write] = observation;
+        write_index_.store(next, std::memory_order_release);
+    } else {
+        lost_observations_.fetch_add(1, std::memory_order_relaxed);
+    }
+    recording_.clear(std::memory_order_release);
+    return available;
+}
 
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-        "Continuous monitoring thread stopped");
+void FCCPerformanceRequirementsMonitor::consumeObservations() {
+    auto read = read_index_.load(std::memory_order_relaxed);
+    const auto end = write_index_.load(std::memory_order_acquire);
+    while (read != end) {
+        const auto observation = observations_[read];
+        read = (read + 1) % CAPACITY;
+        read_index_.store(read, std::memory_order_release);
+        try {
+            recordObservation(observation);
+        } catch (const std::exception& error) {
+            lost_observations_.fetch_add(1, std::memory_order_relaxed);
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         std::string("Cannot store FCC observation. ") + error.what());
+        }
+    }
+}
+
+void FCCPerformanceRequirementsMonitor::recordObservation(const FCCCycleObservation& value) {
+    phase_ = value.phase;
+    bool success = true;
+    if (value.cpu_percent) {
+        CpuUtilizationSample cpu{};
+        cpu.timestamp = value.cycle_end;
+        cpu.utilization_percent = *value.cpu_percent;
+        cpu.flight_phase = value.phase;
+        cpu.autopilot_mode = value.mode;
+        cpu.protection_active = value.protection_active;
+        cpu.cycle_time = value.execution_ms;
+        success = cpu_monitor_->recordMeasurement(cpu) == StatusCode::OK;
+    }
+    if (value.sensor_input != TimePoint{} && value.actuator_sent != TimePoint{}) {
+        if (!delay_validator_ || value.actuator_sent < value.sensor_input ||
+            delay_validator_->startMeasurement(value.cycle_id, value.sensor_input) != StatusCode::OK ||
+            delay_validator_->recordTimestamp(value.cycle_id, DelayMeasurementPoint::ACTUATOR_COMMAND_SENT,
+                                              value.actuator_sent) != StatusCode::OK ||
+            delay_validator_->completeMeasurement(value.cycle_id, value.phase, value.mode,
+                                                  value.protection_active) != StatusCode::OK) {
+            success = false;
+        }
+        if (value.altitude_hold || value.heading_hold) {
+            const bool nominal = value.conditions == EnvironmentalCondition::CALM ||
+                value.conditions == EnvironmentalCondition::LIGHT_TURBULENCE ||
+                value.conditions == EnvironmentalCondition::MODERATE_TURBULENCE;
+            if (nominal) {
+                const auto level = value.conditions == EnvironmentalCondition::CALM ? 0.0 :
+                    (value.conditions == EnvironmentalCondition::LIGHT_TURBULENCE ? 0.25 :
+                        FCCTrackingAccuracyValidator::MODERATE_TURBULENCE_THRESHOLD);
+                const auto status = tracking_validator_->recordSample(
+                    value.target_altitude, value.altitude, value.target_heading, value.heading,
+                    value.phase, level, WindConditions{}, value.altitude_hold, value.heading_hold,
+                    value.sensor_input);
+                success = success && status == StatusCode::OK;
+            }
+        }
+    }
+    if (!success) {
+        lost_observations_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void FCCPerformanceRequirementsMonitor::continuousMonitoringThread() {
+    using Clock = std::chrono::steady_clock;
+    auto next_check = Clock::now() + std::chrono::seconds(1);
+    while (!shutdown_requested_) {
+        consumeObservations();
+        const auto now = Clock::now();
+        if (now >= next_check) {
+            try {
+                checkAltitudeHoldAccuracy();
+                checkHeadingHoldAccuracy();
+                checkCpuUtilizationHeadroom();
+                clearExpiredAlerts();
+                std::lock_guard<std::mutex> lock(status_mutex_);
+                current_status_.last_update = now;
+            } catch (const std::exception& error) {
+                lost_observations_.fetch_add(1, std::memory_order_relaxed);
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             std::string("FCC performance check failed. ") + error.what());
+            }
+            next_check = now + std::chrono::seconds(1);
+        }
+        std::unique_lock<std::mutex> lock(wait_mutex_);
+        stop_requested_.wait_for(lock, std::chrono::milliseconds(50),
+            [this] { return shutdown_requested_.load(); });
+    }
+    consumeObservations();
 }
 
 void FCCPerformanceRequirementsMonitor::checkAltitudeHoldAccuracy() {
@@ -145,34 +230,39 @@ void FCCPerformanceRequirementsMonitor::checkAltitudeHoldAccuracy() {
         auto age = std::chrono::duration_cast<std::chrono::seconds>(
             now - sample.timestamp).count();
 
-        if (age <= CONTINUOUS_MONITOR_WINDOW_SEC && !sample.altitude_within_spec) {
+        if (age >= 0 && age <= std::chrono::seconds(CONTINUOUS_MONITOR_WINDOW_SEC).count() &&
+            sample.altitude_hold && !sample.altitude_within_spec) {
             recent_violations++;
         }
     }
 
     // Update altitude trend data
-    altitude_trend_data_.values.push_back({now, metrics.altitude_mean_error});
+    double trend;
+    {
+        std::lock_guard<std::mutex> lock(trend_mutex_);
+        altitude_trend_data_.values.push_back({now, metrics.altitude_mean_error});
 
-    // Keep only recent trend data
-    while (!altitude_trend_data_.values.empty()) {
-        auto age = std::chrono::duration_cast<std::chrono::seconds>(
-            now - altitude_trend_data_.values.front().first).count();
+        // Keep only recent trend data
+        while (!altitude_trend_data_.values.empty()) {
+            auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                now - altitude_trend_data_.values.front().first).count();
 
-        if (age > TREND_ANALYSIS_WINDOW_SEC) {
-            altitude_trend_data_.values.pop_front();
-        } else {
-            break;
+            if (age > std::chrono::seconds(TREND_ANALYSIS_WINDOW_SEC).count()) {
+                altitude_trend_data_.values.pop_front();
+            } else {
+                break;
+            }
         }
-    }
 
-    // Calculate trend
-    double trend = altitude_trend_data_.calculate_trend();
+        // Calculate trend
+        trend = altitude_trend_data_.calculate_trend();
+    }
 
     // Update status
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
         current_status_.altitude_accuracy_compliant =
-            metrics.altitude_compliance_rate >= 0.95;
+            metrics.altitude_samples > 0 && metrics.altitude_compliance_rate == 1.0;
         current_status_.altitude_accuracy_current = metrics.altitude_mean_error;
         current_status_.altitude_accuracy_trend = trend;
         current_status_.altitude_violations_last_minute = recent_violations;
@@ -222,34 +312,39 @@ void FCCPerformanceRequirementsMonitor::checkHeadingHoldAccuracy() {
         auto age = std::chrono::duration_cast<std::chrono::seconds>(
             now - sample.timestamp).count();
 
-        if (age <= CONTINUOUS_MONITOR_WINDOW_SEC && !sample.heading_within_spec) {
+        if (age >= 0 && age <= std::chrono::seconds(CONTINUOUS_MONITOR_WINDOW_SEC).count() &&
+            sample.heading_hold && !sample.heading_within_spec) {
             recent_violations++;
         }
     }
 
     // Update heading trend data
-    heading_trend_data_.values.push_back({now, metrics.heading_mean_error});
+    double trend;
+    {
+        std::lock_guard<std::mutex> lock(trend_mutex_);
+        heading_trend_data_.values.push_back({now, metrics.heading_mean_error});
 
-    // Keep only recent trend data
-    while (!heading_trend_data_.values.empty()) {
-        auto age = std::chrono::duration_cast<std::chrono::seconds>(
-            now - heading_trend_data_.values.front().first).count();
+        // Keep only recent trend data
+        while (!heading_trend_data_.values.empty()) {
+            auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                now - heading_trend_data_.values.front().first).count();
 
-        if (age > TREND_ANALYSIS_WINDOW_SEC) {
-            heading_trend_data_.values.pop_front();
-        } else {
-            break;
+            if (age > std::chrono::seconds(TREND_ANALYSIS_WINDOW_SEC).count()) {
+                heading_trend_data_.values.pop_front();
+            } else {
+                break;
+            }
         }
-    }
 
-    // Calculate trend
-    double trend = heading_trend_data_.calculate_trend();
+        // Calculate trend
+        trend = heading_trend_data_.calculate_trend();
+    }
 
     // Update status
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
         current_status_.heading_accuracy_compliant =
-            metrics.heading_compliance_rate >= 0.95;
+            metrics.heading_samples > 0 && metrics.heading_compliance_rate == 1.0;
         current_status_.heading_accuracy_current = metrics.heading_mean_error;
         current_status_.heading_accuracy_trend = trend;
         current_status_.heading_violations_last_minute = recent_violations;
@@ -276,39 +371,42 @@ void FCCPerformanceRequirementsMonitor::checkHeadingHoldAccuracy() {
 void FCCPerformanceRequirementsMonitor::checkCpuUtilizationHeadroom() {
     auto cpu_stats = cpu_monitor_->getStatistics();
     auto current_utilization = cpu_monitor_->getCurrentUtilization();
-    auto worst_case = cpu_monitor_->getWorstCaseUtilization();
     auto now = std::chrono::steady_clock::now();
 
     // Calculate headroom
-    double headroom = 100.0 - cpu_stats.max_utilization;
-    bool sufficient_headroom = headroom >= MIN_CPU_HEADROOM_REQ;
+    const auto peak = cpu_monitor_->getPeakSince(
+        now - std::chrono::seconds(CONTINUOUS_MONITOR_WINDOW_SEC));
+    const double headroom = cpu_stats.total_samples ? 100.0 - cpu_stats.max_utilization : 0.0;
+    bool sufficient_headroom = cpu_stats.total_samples > 0 && headroom >= MIN_CPU_HEADROOM_REQ;
 
     // Update CPU trend data
-    cpu_trend_data_.values.push_back({now, current_utilization});
+    {
+        std::lock_guard<std::mutex> lock(trend_mutex_);
+        cpu_trend_data_.values.push_back({now, current_utilization});
 
-    // Keep only recent trend data
-    while (!cpu_trend_data_.values.empty()) {
-        auto age = std::chrono::duration_cast<std::chrono::seconds>(
-            now - cpu_trend_data_.values.front().first).count();
+        // Keep only recent trend data
+        while (!cpu_trend_data_.values.empty()) {
+            auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                now - cpu_trend_data_.values.front().first).count();
 
-        if (age > TREND_ANALYSIS_WINDOW_SEC) {
-            cpu_trend_data_.values.pop_front();
-        } else {
-            break;
+            if (age > std::chrono::seconds(TREND_ANALYSIS_WINDOW_SEC).count()) {
+                cpu_trend_data_.values.pop_front();
+            } else {
+                break;
+            }
         }
     }
-
     // Update status
     {
         std::lock_guard<std::mutex> lock(status_mutex_);
         current_status_.cpu_headroom_compliant = sufficient_headroom;
         current_status_.cpu_utilization_current = current_utilization;
-        current_status_.cpu_utilization_peak_last_minute = cpu_stats.p99_utilization;
+        current_status_.cpu_utilization_peak_last_minute = peak;
         current_status_.cpu_headroom_percent = headroom;
     }
 
     // Check for insufficient headroom
-    if (!sufficient_headroom) {
+    if (cpu_stats.total_samples > 0 && !sufficient_headroom) {
         auto alert = createAlert(
             "FCC-1.2-CPU-HEADROOM",
             "INSUFFICIENT_CPU_HEADROOM",
@@ -355,17 +453,12 @@ PerformanceAlert FCCPerformanceRequirementsMonitor::createAlert(
     alert.required_value = required;
     alert.is_critical = critical;
 
-    // Get current flight phase from status
-    {
-        std::lock_guard<std::mutex> lock(status_mutex_);
-        // Note: In production, flight phase would be provided by the FCC
-        alert.flight_phase = FlightPhase::CRUISE;
-    }
-
+    alert.flight_phase = phase_.load();
     return alert;
 }
 
 void FCCPerformanceRequirementsMonitor::triggerAlert(const PerformanceAlert& alert) {
+    std::function<void(const PerformanceAlert&)> callback;
     {
         std::lock_guard<std::mutex> lock(alerts_mutex_);
 
@@ -382,8 +475,12 @@ void FCCPerformanceRequirementsMonitor::triggerAlert(const PerformanceAlert& ale
         } else {
             // Add new alert
             active_alerts_.push_back(alert);
-            current_status_.active_alerts = active_alerts_.size();
         }
+        callback = alert_callback_;
+        requirement_violations_[alert.requirement_id]++;
+        last_violation_time_[alert.requirement_id] = alert.timestamp;
+        std::lock_guard<std::mutex> status_lock(status_mutex_);
+        current_status_.active_alerts = active_alerts_.size();
     }
 
     // Log alert
@@ -392,13 +489,9 @@ void FCCPerformanceRequirementsMonitor::triggerAlert(const PerformanceAlert& ale
         ": " + alert.description);
 
     // Call alert callback if enabled
-    if (alert_notifications_enabled_ && alert_callback_) {
-        alert_callback_(alert);
+    if (alert_notifications_enabled_ && callback) {
+        callback(alert);
     }
-
-    // Update violation tracking
-    requirement_violations_[alert.requirement_id]++;
-    last_violation_time_[alert.requirement_id] = alert.timestamp;
 }
 
 void FCCPerformanceRequirementsMonitor::clearExpiredAlerts() {
@@ -417,19 +510,17 @@ void FCCPerformanceRequirementsMonitor::clearExpiredAlerts() {
         active_alerts_.end()
     );
 
+    std::lock_guard<std::mutex> status_lock(status_mutex_);
     current_status_.active_alerts = active_alerts_.size();
 }
 
 PerformanceRequirementsStatus FCCPerformanceRequirementsMonitor::getStatus() const {
     std::lock_guard<std::mutex> lock(status_mutex_);
 
-    // Update overall compliance status
-    current_status_.all_requirements_met =
-        current_status_.altitude_accuracy_compliant &&
-        current_status_.heading_accuracy_compliant &&
-        current_status_.cpu_headroom_compliant;
-
-    return current_status_;
+    auto status = current_status_;
+    status.all_requirements_met = status.altitude_accuracy_compliant &&
+        status.heading_accuracy_compliant && status.cpu_headroom_compliant && getLostObservationCount() == 0;
+    return status;
 }
 
 bool FCCPerformanceRequirementsMonitor::isAltitudeAccuracyCompliant() const {
@@ -487,7 +578,7 @@ bool FCCPerformanceRequirementsMonitor::generateCertificationEvidence(
         report << "DO-178C DAL A/B Compliance Evidence\n";
         report << "=============================================================\n\n";
 
-        report << "Report Generated: " << getCurrentTimestamp() << "\n\n";
+        report << "Report Generated: " << fcc_report::generatedAt() << "\n\n";
 
         report << "COMPLIANCE STATUS SUMMARY\n";
         report << "========================\n";
@@ -507,17 +598,19 @@ bool FCCPerformanceRequirementsMonitor::generateCertificationEvidence(
 
         report << "\nVIOLATION HISTORY\n";
         report << "=================\n";
+        std::lock_guard<std::mutex> lock(alerts_mutex_);
         for (const auto& [req_id, count] : requirement_violations_) {
             report << req_id << ": " << count << " violations";
 
             auto it = last_violation_time_.find(req_id);
             if (it != last_violation_time_.end()) {
-                report << " (last: " << formatTimestamp(it->second) << ")";
+                report << " (last: " << fcc_report::sampleTime(it->second) << ")";
             }
             report << "\n";
         }
 
         report.close();
+        if (!report) success = false;
     } else {
         success = false;
     }
@@ -542,13 +635,16 @@ bool FCCPerformanceRequirementsMonitor::generateTrackingAccuracyReport(
 
     auto status = getStatus();
     auto tracking_metrics = tracking_validator_->getMetrics();
+    if (tracking_metrics.total_samples == 0) {
+        return fcc_report::writeUnavailable(report, "Hold accuracy monitoring");
+    }
 
     report << "=============================================================\n";
     report << "FCC TRACKING ACCURACY CERTIFICATION REPORT\n";
     report << "Continuous Operation Monitoring Evidence\n";
     report << "=============================================================\n\n";
 
-    report << "Report Generated: " << getCurrentTimestamp() << "\n";
+    report << "Report Generated: " << fcc_report::generatedAt() << "\n";
     report << "Monitoring Duration: " <<
         std::chrono::duration_cast<std::chrono::hours>(
             tracking_metrics.analysis_duration).count() << " hours\n\n";
@@ -600,29 +696,17 @@ bool FCCPerformanceRequirementsMonitor::generateTrackingAccuracyReport(
 
     report << "CERTIFICATION EVIDENCE\n";
     report << "=====================\n";
-    report << "Test Environment: HIL Simulation + Flight Test\n";
-    report << "Monitoring Method: Continuous Real-time Validation\n";
-    report << "Data Collection: Automated with 1-second sampling\n";
-    report << "Analysis Method: Statistical with trend detection\n";
-    report << "DO-178C Compliance: DAL A requirements met\n";
-    report << "Traceability: FCC-1.2 Performance Requirements\n\n";
-
-    report << "FORMAL RECOMMENDATION\n";
-    report << "====================\n";
-    if (status.altitude_accuracy_compliant && status.heading_accuracy_compliant) {
-        report << "The FCC tracking accuracy performance MEETS all DO-178C requirements.\n";
-        report << "Continuous monitoring confirms sustained compliance during operation.\n";
-        report << "System is RECOMMENDED for certification approval.\n";
-    } else {
-        report << "The FCC tracking accuracy performance DOES NOT MEET all requirements.\n";
-        report << "Corrective action required before certification approval.\n";
-    }
+    report << "Measured altitude hold samples " << tracking_metrics.altitude_samples << "\n";
+    report << "Measured heading hold samples " << tracking_metrics.heading_samples << "\n";
+    report << "Lost observations " << getLostObservationCount() << "\n";
+    report << "Results cover only the samples in this report.\n";
 
     report << "\n=============================================================\n";
     report << "End of Report\n";
     report << "=============================================================\n";
 
     report.close();
+    if (!report) return false;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "Tracking accuracy certification report generated: " + filename);
@@ -642,6 +726,9 @@ bool FCCPerformanceRequirementsMonitor::generateCpuHeadroomReport(
 
     auto status = getStatus();
     auto cpu_stats = cpu_monitor_->getStatistics();
+    if (cpu_stats.total_samples == 0) {
+        return fcc_report::writeUnavailable(report, "CPU headroom monitoring");
+    }
     auto worst_case = cpu_monitor_->getWorstCaseUtilization();
     auto thread_utils = cpu_monitor_->getThreadUtilization();
 
@@ -650,7 +737,7 @@ bool FCCPerformanceRequirementsMonitor::generateCpuHeadroomReport(
     report << "Fault Detection & Health Monitoring Capability Validation\n";
     report << "=============================================================\n\n";
 
-    report << "Report Generated: " << getCurrentTimestamp() << "\n";
+    report << "Report Generated: " << fcc_report::generatedAt() << "\n";
     report << "Analysis Duration: " <<
         std::chrono::duration_cast<std::chrono::hours>(
             cpu_stats.analysis_period).count() << " hours\n\n";
@@ -677,12 +764,12 @@ bool FCCPerformanceRequirementsMonitor::generateCpuHeadroomReport(
 
     report << "WORST-CASE SCENARIO\n";
     report << "===================\n";
-    report << "Timestamp: " << formatTimestamp(worst_case.timestamp) << "\n";
+    report << "Timestamp: " << fcc_report::sampleTime(worst_case.timestamp) << "\n";
     report << "Utilization: " << worst_case.utilization_percent << "%\n";
-    report << "Flight Phase: " << toString(worst_case.flight_phase) << "\n";
-    report << "Autopilot Mode: " << toString(worst_case.autopilot_mode) << "\n";
+    report << "Flight Phase: " << static_cast<unsigned>(worst_case.flight_phase) << "\n";
+    report << "Autopilot Mode: " << static_cast<unsigned>(worst_case.autopilot_mode) << "\n";
     report << "Protection Active: " << (worst_case.protection_active ? "YES" : "NO") << "\n";
-    report << "Cycle Time: " << worst_case.cycle_time.count() << " ms\n\n";
+    report << "Cycle Time: " << worst_case.cycle_time << " ms\n\n";
 
     report << "THREAD UTILIZATION BREAKDOWN\n";
     report << "============================\n";
@@ -693,49 +780,16 @@ bool FCCPerformanceRequirementsMonitor::generateCpuHeadroomReport(
         report << "  Critical: " << (thread.is_critical ? "YES" : "NO") << "\n";
     }
 
-    report << "\nHEADROOM ALLOCATION\n";
-    report << "===================\n";
-    double allocated_headroom = status.cpu_headroom_percent;
-    report << "Total Available Headroom: " << allocated_headroom << "%\n";
-    report << "Allocated for Fault Detection: " << (allocated_headroom * 0.5) << "%\n";
-    report << "Allocated for Health Monitoring: " << (allocated_headroom * 0.3) << "%\n";
-    report << "Reserved for Transients: " << (allocated_headroom * 0.2) << "%\n\n";
-
-    report << "CERTIFICATION EVIDENCE\n";
-    report << "=====================\n";
-    report << "Validation Method: Continuous real-time monitoring\n";
-    report << "Measurement Accuracy: ±0.1%\n";
-    report << "Sampling Frequency: 1 Hz\n";
-    report << "Test Coverage: All flight phases and modes\n";
-    report << "DO-178C Compliance: DAL A requirements met\n";
-    report << "Traceability: FCC-1.2 Performance Requirements\n\n";
-
-    report << "FAULT DETECTION CAPABILITY\n";
-    report << "==========================\n";
-    report << "Available CPU for Fault Detection: " <<
-        (allocated_headroom * 0.5) << "%\n";
-    report << "Estimated Fault Detection Time: < 100 ms\n";
-    report << "Concurrent Fault Handling Capacity: 3-5 faults\n";
-    report << "Health Monitoring Overhead: < " <<
-        (allocated_headroom * 0.3) << "%\n\n";
-
-    report << "FORMAL RECOMMENDATION\n";
-    report << "====================\n";
-    if (status.cpu_headroom_compliant) {
-        report << "The FCC CPU utilization MEETS the 70% requirement.\n";
-        report << "Sufficient headroom exists for fault detection and health monitoring.\n";
-        report << "System is RECOMMENDED for certification approval.\n";
-    } else {
-        report << "The FCC CPU utilization EXCEEDS the 70% requirement.\n";
-        report << "Insufficient headroom for reliable fault detection.\n";
-        report << "Optimization required before certification approval.\n";
-    }
+    report << "Observed processor samples " << cpu_stats.total_samples << "\n";
+    report << "Lost observations " << getLostObservationCount() << "\n";
+    report << "Timing and fault recovery require independent verification.\n";
 
     report << "\n=============================================================\n";
     report << "End of Report\n";
     report << "=============================================================\n";
 
     report.close();
+    if (!report) return false;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "CPU headroom certification report generated: " + filename);
@@ -772,6 +826,7 @@ std::string FCCPerformanceRequirementsMonitor::getComplianceSummary() const {
 std::map<std::string, double> FCCPerformanceRequirementsMonitor::getPerformanceTrends() const {
     std::map<std::string, double> trends;
 
+    std::lock_guard<std::mutex> lock(trend_mutex_);
     trends["altitude_accuracy"] = altitude_trend_data_.calculate_trend();
     trends["heading_accuracy"] = heading_trend_data_.calculate_trend();
     trends["cpu_utilization"] = cpu_trend_data_.calculate_trend();
@@ -790,7 +845,8 @@ void FCCPerformanceRequirementsMonitor::setAlertNotifications(bool enabled) {
 
 void FCCPerformanceRequirementsMonitor::setAlertCallback(
     std::function<void(const PerformanceAlert&)> callback) {
-    alert_callback_ = callback;
+    std::lock_guard<std::mutex> lock(alerts_mutex_);
+    alert_callback_ = std::move(callback);
 }
 
 StatusCode FCCPerformanceRequirementsMonitor::performRealtimeCheck(
@@ -801,21 +857,26 @@ StatusCode FCCPerformanceRequirementsMonitor::performRealtimeCheck(
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    // Perform immediate checks
-    checkAltitudeHoldAccuracy();
-    checkHeadingHoldAccuracy();
+    phase_ = flight_phase;
+    if (autopilot_mode == AutopilotMode::ALTITUDE_HOLD && flight_phase == FlightPhase::CRUISE) {
+        checkAltitudeHoldAccuracy();
+    }
+    if (autopilot_mode == AutopilotMode::HEADING_HOLD) {
+        checkHeadingHoldAccuracy();
+    }
     checkCpuUtilizationHeadroom();
 
     // Update last check time
-    last_check_time_ = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    current_status_.last_update = std::chrono::steady_clock::now();
 
     return StatusCode::OK;
 }
 
-CertificationEvidencePackage FCCPerformanceRequirementsMonitor::createEvidencePackage(
+FCCCertificationEvidencePackage FCCPerformanceRequirementsMonitor::createEvidencePackage(
     const std::string& requirement_id) {
 
-    CertificationEvidencePackage package;
+    FCCCertificationEvidencePackage package;
     package.requirement_id = requirement_id;
     package.generation_time = std::chrono::steady_clock::now();
 
@@ -825,37 +886,22 @@ CertificationEvidencePackage FCCPerformanceRequirementsMonitor::createEvidencePa
         package.performance_metrics["mean_error"] = metrics.altitude_mean_error;
         package.performance_metrics["compliance_rate"] = metrics.altitude_compliance_rate;
         package.performance_metrics["max_error"] = metrics.altitude_max_error;
-        package.test_results.push_back("Continuous monitoring: ACTIVE");
-        package.test_results.push_back("Real-time validation: ENABLED");
+        package.performance_metrics["samples"] = tracking_validator_->getSampleCount();
     } else if (requirement_id == "FCC-1.2-CPU-HEADROOM") {
         package.description = "CPU utilization headroom validation";
         auto stats = cpu_monitor_->getStatistics();
         package.performance_metrics["max_utilization"] = stats.max_utilization;
         package.performance_metrics["p99_utilization"] = stats.p99_utilization;
         package.performance_metrics["headroom"] = 100.0 - stats.max_utilization;
-        package.test_results.push_back("Headroom validation: COMPLETE");
-        package.test_results.push_back("Fault detection capacity: VERIFIED");
+        package.performance_metrics["samples"] = cpu_monitor_->getSampleCount();
     }
 
-    package.compliance_artifacts = generateCertificationArtifacts(requirement_id);
-    package.approval_status = "Pending DER Review";
+    package.approval_status = "Unreviewed";
 
+    std::lock_guard<std::mutex> lock(status_mutex_);
     evidence_packages_[requirement_id] = package;
 
     return package;
-}
-
-std::vector<std::string> FCCPerformanceRequirementsMonitor::generateCertificationArtifacts(
-    const std::string& requirement_id) {
-
-    std::vector<std::string> artifacts;
-
-    artifacts.push_back("DO-178C_Compliance_Report_" + requirement_id + ".pdf");
-    artifacts.push_back("Test_Evidence_" + requirement_id + ".csv");
-    artifacts.push_back("Performance_Metrics_" + requirement_id + ".json");
-    artifacts.push_back("Certification_Summary_" + requirement_id + ".txt");
-
-    return artifacts;
 }
 
 void FCCPerformanceRequirementsMonitor::updatePerformanceTrends() {

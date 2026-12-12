@@ -17,6 +17,58 @@
 namespace ap {
 namespace test {
 
+TEST(HILHoldAccuracyTest, MonitorsAltitudeOnlyInSteadyCruiseHold) {
+    RecordProperty("requirements", "PR-FCC-03");
+    AutopilotState director{};
+    director.engaged = true;
+    director.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    director.selected_altitude = 20000.0;
+    AircraftState aircraft{};
+    aircraft.flight_phase = FlightPhase::CRUISE;
+    aircraft.altitude = 19950.0;
+    const auto violations = [&]() { return HILTestUtils::holdAccuracyViolations(director, aircraft); };
+    EXPECT_TRUE(violations().empty());
+    aircraft.altitude = 19949.0;
+    EXPECT_EQ(violations().size(), 1U);
+    director.mode_transition_in_progress = true;
+    EXPECT_TRUE(violations().empty());
+    director.mode_transition_in_progress = false;
+    aircraft.flight_phase = FlightPhase::CLIMB;
+    EXPECT_TRUE(violations().empty());
+    aircraft.flight_phase = FlightPhase::CRUISE;
+    director.vertical_mode = AutopilotMode::VNAV;
+    director.selected_altitude = 21000.0;
+    EXPECT_TRUE(violations().empty());
+    director.vertical_mode = AutopilotMode::FLIGHT_LEVEL_CHANGE;
+    EXPECT_TRUE(violations().empty());
+}
+
+TEST(HILHoldAccuracyTest, ChecksBothHeldAxesAndWrapsAtNorth) {
+    RecordProperty("requirements", "PR-FCC-03 PR-FCC-04");
+    AutopilotState director{};
+    director.engaged = true;
+    director.lateral_mode = AutopilotMode::HEADING_HOLD;
+    director.selected_heading = 0.0;
+    AircraftState aircraft{};
+    aircraft.flight_phase = FlightPhase::CRUISE;
+    aircraft.heading = 358.0;
+    aircraft.altitude = 20000.0;
+    const auto violations = [&]() { return HILTestUtils::holdAccuracyViolations(director, aircraft); };
+    EXPECT_TRUE(violations().empty());
+    aircraft.heading = 357.9;
+    EXPECT_EQ(violations().size(), 1U);
+    director.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    director.selected_altitude = 20100.0;
+    EXPECT_EQ(violations().size(), 2U);
+    director.heading_target_available = false;
+    EXPECT_EQ(violations().size(), 1U);
+    director.altitude_target_available = false;
+    EXPECT_TRUE(violations().empty());
+    director.altitude_target_available = true;
+    director.engaged = false;
+    EXPECT_TRUE(violations().empty());
+}
+
 /**
  * @brief Comprehensive HIL test suite that validates all DO-178C requirements
  * 

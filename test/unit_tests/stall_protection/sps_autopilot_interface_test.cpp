@@ -80,6 +80,7 @@ TEST_F(SPSAutopilotInterfaceTest, UsesConfiguredAFDMAndFCCInterfaces) {
 }
 
 TEST_F(SPSAutopilotInterfaceTest, DisconnectPublishesNeutralFCCCommand) {
+    RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
     ASSERT_EQ(afdm_->requestModeChange(AutopilotMode::ALTITUDE_HOLD),
               StatusCode::OK);
 
@@ -106,6 +107,11 @@ TEST_F(SPSAutopilotInterfaceTest, DisconnectPublishesNeutralFCCCommand) {
     EXPECT_EQ(message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED,
               0U);
     EXPECT_EQ(afdm_->getCurrentMode(), AutopilotMode::NONE);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::NONE);
+    EXPECT_DOUBLE_EQ(adapter_->getAutopilotPitchCommand(), 0.0);
+    EXPECT_FALSE(fcc_->getControlCommands().valid);
+    EXPECT_FALSE(fcc_->getAutopilotCommands().valid);
 }
 
 TEST_F(SPSAutopilotInterfaceTest, DetectsCommandInterfaceMismatch) {

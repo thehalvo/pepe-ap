@@ -23,7 +23,7 @@ struct TerrainData {
     double terrain_clearance_ft;
 };
 
-struct SystemHealth {
+struct EmergencyDescentHealth {
     double overall_health;
     std::map<std::string, double> subsystem_health;
     std::vector<std::string> active_failures;
@@ -435,7 +435,7 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode updateMonitoring(const AircraftState& aircraft_state,
-                               const SystemHealth& system_health);
+                               const EmergencyDescentHealth& system_health);
 
     /**
      * @brief Check if emergency descent is recommended
@@ -488,7 +488,7 @@ private:
     // Trend analysis data
     std::vector<CabinPressureMonitoring> pressure_history_;
     std::vector<PilotMonitoring> pilot_history_;
-    std::vector<SystemHealth> system_health_history_;
+    std::vector<EmergencyDescentHealth> system_health_history_;
 };
 
 } // namespace ap

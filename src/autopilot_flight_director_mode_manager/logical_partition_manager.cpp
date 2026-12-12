@@ -176,7 +176,7 @@ StatusCode LogicalPartitionManager::createPartitionUnlocked(
     }
     
     context.resource_limits = resource_limits;
-    context.execution_thread_id = std::this_thread::get_id();
+    context.execution_thread_id = {};
     context.start_time = std::chrono::steady_clock::now();
     context.last_execution_time = context.start_time;
     context.total_execution_cycles = 0;
@@ -368,8 +368,9 @@ PartitionHealthStatus LogicalPartitionManager::monitorPartitionHealth(uint32_t p
     health.cpu_time_compliant = (context.total_cpu_time_us <= context.resource_limits.max_cpu_time_us);
     health.io_rate_compliant = true;  // Simplified for this implementation
     
-    // Calculate response time (simplified)
-    auto response_time = std::chrono::steady_clock::now() - context.last_execution_time;
+    const auto response_time = context.execution_thread_id == std::thread::id{}
+        ? context.last_execution_duration
+        : health.last_health_check - context.last_execution_time;
     health.last_response_time = std::chrono::duration_cast<std::chrono::milliseconds>(response_time);
     
     // Calculate CPU utilization percentage
@@ -401,19 +402,21 @@ bool LogicalPartitionManager::enforceResourceLimits(uint32_t partition_id) {
         return false;
     }
     
-    PartitionContext& context = it->second;
-    
-    // Check CPU time limit
-    if (context.total_cpu_time_us > context.resource_limits.max_cpu_time_us) {
+    return enforceResourceLimitsUnlocked(it->second);
+}
+
+bool LogicalPartitionManager::enforceResourceLimitsUnlocked(PartitionContext& context) {
+    const auto consumed = context.total_cpu_time_us;
+    context.total_cpu_time_us = 0;
+    if (consumed > context.resource_limits.max_cpu_time_us) {
+        if (!context.is_healthy) {
+            return false;
+        }
         context.resource_violation = true;
         context.violation_reason = "CPU time budget exceeded";
-        handleResourceViolation(partition_id, "CPU_TIME_VIOLATION");
+        handleResourceViolation(context.partition_id, "CPU_TIME_VIOLATION");
         return false;
     }
-    
-    // Reset CPU time budget for next cycle (simplified)
-    context.total_cpu_time_us = 0;
-    
     return true;
 }
 
@@ -567,41 +570,43 @@ bool LogicalPartitionManager::verifyMessageIntegrity(const InterPartitionMessage
     return calculated_checksum == message.checksum;
 }
 
+void LogicalPartitionManager::checkExecutionDeadlineUnlocked(
+    PartitionContext& context, std::chrono::steady_clock::time_point now) {
+    if (!context.is_healthy || context.execution_thread_id == std::thread::id{} ||
+        now - context.last_execution_time <= context.resource_limits.max_execution_time) {
+        return;
+    }
+    context.is_healthy = false;
+    context.resource_violation = true;
+    context.violation_reason = "Partition execution deadline exceeded";
+    handleResourceViolation(context.partition_id, "RESPONSIVENESS_VIOLATION");
+}
+
 void LogicalPartitionManager::resourceMonitoringLoop() {
+    using Clock = std::chrono::steady_clock;
+    auto next_budget_check = Clock::now() + std::chrono::milliseconds(100);
+    std::unique_lock<std::mutex> lock(partition_mutex_);
     while (monitoring_active_) {
-        std::vector<uint32_t> partition_ids;
-        {
-            std::lock_guard<std::mutex> lock(partition_mutex_);
-            partition_ids.reserve(partitions_.size());
-            for (const auto& pair : partitions_) {
-                partition_ids.push_back(pair.first);
+        const auto now = Clock::now();
+        const bool check_budgets = now >= next_budget_check;
+        if (check_budgets) {
+            next_budget_check = now + std::chrono::milliseconds(100);
+        }
+        auto next_check = next_budget_check;
+        for (auto& [id, context] : partitions_) {
+            if (check_budgets) {
+                enforceResourceLimitsUnlocked(context);
+            }
+            // Idle mode and override handlers have no outstanding request to time.
+            if (context.is_healthy && context.execution_thread_id != std::thread::id{}) {
+                checkExecutionDeadlineUnlocked(context, now);
+                if (context.is_healthy) {
+                    next_check = std::min(next_check,
+                        context.last_execution_time + context.resource_limits.max_execution_time);
+                }
             }
         }
-
-        for (uint32_t partition_id : partition_ids) {
-            if (!enforceResourceLimits(partition_id)) {
-                std::cerr << "Resource limit violation detected for partition "
-                          << partition_id << std::endl;
-            }
-
-            std::lock_guard<std::mutex> lock(partition_mutex_);
-            auto partition = partitions_.find(partition_id);
-            if (partition == partitions_.end() || !partition->second.is_healthy) {
-                continue;
-            }
-
-            auto now = std::chrono::steady_clock::now();
-            auto time_since_last_execution = now - partition->second.last_execution_time;
-            if (time_since_last_execution > std::chrono::seconds(10)) {
-                partition->second.is_healthy = false;
-                partition->second.violation_reason = "Partition unresponsive";
-                handleResourceViolation(partition_id, "RESPONSIVENESS_VIOLATION");
-            }
-        }
-        
-        // Wait before next monitoring cycle
-        std::unique_lock<std::mutex> cv_lock(partition_mutex_);
-        monitoring_cv_.wait_for(cv_lock, std::chrono::milliseconds(100));
+        monitoring_cv_.wait_until(lock, next_check);
     }
 }
 

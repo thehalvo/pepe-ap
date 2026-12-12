@@ -1,5 +1,6 @@
 #include "fcc_tracking_accuracy_validator.h"
 #include "logger.h"
+#include "fcc_report_metadata.h"
 #include "subsystem_errors.h"
 #include <fstream>
 #include <iomanip>
@@ -19,8 +20,6 @@ FCCTrackingAccuracyValidator::FCCTrackingAccuracyValidator()
     // Initialize requirement tracking
     requirement_violations_["FCC-1.2-ALT"] = 0;  // Altitude accuracy
     requirement_violations_["FCC-1.2-HDG"] = 0;  // Heading accuracy
-    requirement_compliance_rates_["FCC-1.2-ALT"] = 0.0;
-    requirement_compliance_rates_["FCC-1.2-HDG"] = 0.0;
 }
 
 StatusCode FCCTrackingAccuracyValidator::initialize() {
@@ -47,10 +46,19 @@ StatusCode FCCTrackingAccuracyValidator::recordSample(
     Degrees actual_heading,
     FlightPhase flight_phase,
     double turbulence_level,
-    const WindConditions& wind_conditions) {
+    const WindConditions& wind_conditions,
+    bool altitude_hold, bool heading_hold, TimePoint timestamp) {
+    if ((!altitude_hold && !heading_hold) || timestamp == TimePoint{} ||
+        !std::isfinite(turbulence_level) || turbulence_level < 0.0 || turbulence_level > 1.0 ||
+        !std::isfinite(target_altitude) || !std::isfinite(actual_altitude) ||
+        !std::isfinite(target_heading) || !std::isfinite(actual_heading)) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
     
-    TrackingAccuracySample sample;
-    sample.timestamp = std::chrono::steady_clock::now();
+    TrackingAccuracySample sample{};
+    sample.timestamp = timestamp;
+    sample.altitude_hold = altitude_hold;
+    sample.heading_hold = heading_hold;
     sample.altitude_target = target_altitude;
     sample.altitude_actual = actual_altitude;
     sample.altitude_error = std::abs(actual_altitude - target_altitude);
@@ -58,60 +66,40 @@ StatusCode FCCTrackingAccuracyValidator::recordSample(
     sample.heading_actual = actual_heading;
     
     // Calculate heading error with wraparound
-    double heading_diff = actual_heading - target_heading;
-    if (heading_diff > 180.0) heading_diff -= 360.0;
-    if (heading_diff < -180.0) heading_diff += 360.0;
-    sample.heading_error = std::abs(heading_diff);
-    
-    sample.altitude_within_spec = (sample.altitude_error <= ALTITUDE_ACCURACY_REQUIREMENT);
-    sample.heading_within_spec = (sample.heading_error <= HEADING_ACCURACY_REQUIREMENT);
+    sample.heading_error = std::abs(std::remainder(actual_heading - target_heading, 360.0));
+    sample.altitude_within_spec = !altitude_hold || sample.altitude_error <= ALTITUDE_ACCURACY_REQUIREMENT;
+    sample.heading_within_spec = !heading_hold || sample.heading_error <= HEADING_ACCURACY_REQUIREMENT;
     sample.flight_phase = flight_phase;
     sample.turbulence_level = turbulence_level;
     sample.wind_conditions = wind_conditions;
     
-    // Update violation counters
-    if (!sample.altitude_within_spec) {
-        altitude_violations_++;
-        if (flight_phase == FlightPhase::CRUISE && turbulence_level <= MODERATE_TURBULENCE_THRESHOLD) {
-            requirement_violations_["FCC-1.2-ALT"]++;
-            logComplianceViolation("FCC-1.2-ALT", 
-                "Altitude error " + std::to_string(sample.altitude_error) + 
-                "ft exceeds ±50ft requirement in steady cruise");
-        }
+    const bool cruise = flight_phase == FlightPhase::CRUISE &&
+        turbulence_level <= MODERATE_TURBULENCE_THRESHOLD;
+    const bool altitude_violation = cruise && !sample.altitude_within_spec;
+    const bool heading_violation = !sample.heading_within_spec;
+    if (continuous_validation_ && altitude_violation) {
+        logComplianceViolation("FCC-1.2-ALT", "Altitude error " +
+            std::to_string(sample.altitude_error) + " ft exceeds cruise hold tolerance");
     }
-    
-    if (!sample.heading_within_spec) {
-        heading_violations_++;
-        if (flight_phase == FlightPhase::CRUISE && turbulence_level <= MODERATE_TURBULENCE_THRESHOLD) {
-            requirement_violations_["FCC-1.2-HDG"]++;
-            logComplianceViolation("FCC-1.2-HDG", 
-                "Heading error " + std::to_string(sample.heading_error) + 
-                "° exceeds ±2° requirement in steady cruise");
-        }
+    if (continuous_validation_ && heading_violation) {
+        logComplianceViolation("FCC-1.2-HDG", "Heading error " +
+            std::to_string(sample.heading_error) + " degrees exceeds hold tolerance");
     }
-    
-    // Store sample
-    {
-        std::lock_guard<std::mutex> lock(samples_mutex_);
-        samples_.push_back(sample);
-        
-        // Maintain rolling window
-        if (samples_.size() > max_samples_) {
-            samples_.pop_front();
-        }
-        
-        // Invalidate cached metrics
-        metrics_valid_ = false;
+    std::lock_guard<std::mutex> lock(samples_mutex_);
+    if (altitude_violation) {
+        ++altitude_violations_;
+        ++requirement_violations_["FCC-1.2-ALT"];
     }
-    
-    // Perform continuous validation if enabled
-    if (continuous_validation_) {
-        validateAltitudeAccuracy();
-        validateHeadingAccuracy();
+    if (heading_violation) {
+        ++heading_violations_;
+        ++requirement_violations_["FCC-1.2-HDG"];
     }
-    
-    last_validation_time_ = std::chrono::steady_clock::now();
-    
+    samples_.push_back(sample);
+    if (samples_.size() > max_samples_) {
+        samples_.pop_front();
+    }
+    metrics_valid_ = false;
+    last_validation_time_ = timestamp;
     return StatusCode::OK;
 }
 
@@ -147,6 +135,7 @@ void FCCTrackingAccuracyValidator::calculateMetrics() const {
     size_t altitude_compliant = 0;
     
     for (const auto& sample : steady_cruise_samples) {
+        if (!sample.altitude_hold) continue;
         altitude_errors.push_back(sample.altitude_error);
         if (sample.altitude_within_spec) {
             altitude_compliant++;
@@ -176,7 +165,8 @@ void FCCTrackingAccuracyValidator::calculateMetrics() const {
     std::vector<double> heading_errors;
     size_t heading_compliant = 0;
     
-    for (const auto& sample : steady_cruise_samples) {
+    for (const auto& sample : all_samples) {
+        if (!sample.heading_hold) continue;
         heading_errors.push_back(sample.heading_error);
         if (sample.heading_within_spec) {
             heading_compliant++;
@@ -215,6 +205,8 @@ void FCCTrackingAccuracyValidator::calculateMetrics() const {
             static_cast<double>(combined_compliant) / steady_cruise_samples.size();
     }
     
+    metrics.altitude_samples = altitude_errors.size();
+    metrics.heading_samples = heading_errors.size();
     metrics.total_samples = all_samples.size();
     metrics.steady_cruise_samples = steady_cruise_samples.size();
     
@@ -222,10 +214,6 @@ void FCCTrackingAccuracyValidator::calculateMetrics() const {
         auto duration = all_samples.back().timestamp - all_samples.front().timestamp;
         metrics.analysis_duration = duration;
     }
-    
-    // Update compliance rates for requirements
-    requirement_compliance_rates_["FCC-1.2-ALT"] = metrics.altitude_compliance_rate;
-    requirement_compliance_rates_["FCC-1.2-HDG"] = metrics.heading_compliance_rate;
     
     cached_metrics_ = metrics;
     metrics_valid_ = true;
@@ -262,15 +250,15 @@ double FCCTrackingAccuracyValidator::calculateRmsError(const std::vector<double>
 bool FCCTrackingAccuracyValidator::validateAltitudeAccuracy() const {
     auto metrics = getMetrics();
     
-    if (metrics.steady_cruise_samples < MIN_SAMPLES_FOR_VALIDATION) {
+    if (metrics.altitude_samples < MIN_SAMPLES_FOR_VALIDATION) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
             "Insufficient samples for altitude accuracy validation: " + 
-            std::to_string(metrics.steady_cruise_samples) + " < " + 
+            std::to_string(metrics.altitude_samples) + " < " +
             std::to_string(MIN_SAMPLES_FOR_VALIDATION));
         return false;
     }
     
-    bool compliant = metrics.altitude_compliance_rate >= MIN_COMPLIANCE_RATE;
+    bool compliant = metrics.altitude_compliance_rate == 1.0 && altitude_violations_ == 0;
     
     if (!compliant) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -289,15 +277,15 @@ bool FCCTrackingAccuracyValidator::validateAltitudeAccuracy() const {
 bool FCCTrackingAccuracyValidator::validateHeadingAccuracy() const {
     auto metrics = getMetrics();
     
-    if (metrics.steady_cruise_samples < MIN_SAMPLES_FOR_VALIDATION) {
+    if (metrics.heading_samples < MIN_SAMPLES_FOR_VALIDATION) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
             "Insufficient samples for heading accuracy validation: " + 
-            std::to_string(metrics.steady_cruise_samples) + " < " + 
+            std::to_string(metrics.heading_samples) + " < " +
             std::to_string(MIN_SAMPLES_FOR_VALIDATION));
         return false;
     }
     
-    bool compliant = metrics.heading_compliance_rate >= MIN_COMPLIANCE_RATE;
+    bool compliant = metrics.heading_compliance_rate == 1.0 && heading_violations_ == 0;
     
     if (!compliant) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -326,6 +314,9 @@ bool FCCTrackingAccuracyValidator::generateCertificationReport(const std::string
     }
     
     auto metrics = getMetrics();
+    if (metrics.total_samples == 0) {
+        return fcc_report::writeUnavailable(report, "Tracking accuracy");
+    }
     auto evidence = generateCertificationEvidence();
     
     report << "=============================================================\n";
@@ -333,7 +324,7 @@ bool FCCTrackingAccuracyValidator::generateCertificationReport(const std::string
     report << "DO-178C DAL A Compliance Evidence\n";
     report << "=============================================================\n\n";
     
-    report << "Report Generated: " << getCurrentTimestamp() << "\n";
+    report << "Report Generated: " << fcc_report::generatedAt() << "\n";
     report << "Analysis Duration: " << 
         std::chrono::duration_cast<std::chrono::hours>(metrics.analysis_duration).count() 
         << " hours\n";
@@ -375,14 +366,11 @@ bool FCCTrackingAccuracyValidator::generateCertificationReport(const std::string
     
     report << "CERTIFICATION EVIDENCE\n";
     report << "======================\n";
-    report << "Test Environment: " << evidence.test_environment << "\n";
-    report << "Test Configuration: " << evidence.test_configuration << "\n";
-    report << "Traceability: " << evidence.requirement_traceability << "\n";
-    report << "Coverage Level: " << evidence.coverage_level << "\n";
-    report << "Review Status: " << evidence.review_status << "\n\n";
+    fcc_report::writeMetadata(report, evidence);
     
     report << "VIOLATIONS LOG\n";
     report << "==============\n";
+    std::lock_guard<std::mutex> samples_lock(samples_mutex_);
     for (const auto& [req_id, count] : requirement_violations_) {
         report << req_id << ": " << count << " violations\n";
     }
@@ -392,6 +380,7 @@ bool FCCTrackingAccuracyValidator::generateCertificationReport(const std::string
     report << "=============================================================\n";
     
     report.close();
+    if (!report) return false;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "Certification report generated: " + filename);
@@ -402,12 +391,9 @@ bool FCCTrackingAccuracyValidator::generateCertificationReport(const std::string
 std::map<std::string, bool> FCCTrackingAccuracyValidator::getComplianceStatus() const {
     std::map<std::string, bool> status;
     
-    auto metrics = getMetrics();
-    
-    status["FCC-1.2-ALT"] = (metrics.altitude_compliance_rate >= MIN_COMPLIANCE_RATE);
-    status["FCC-1.2-HDG"] = (metrics.heading_compliance_rate >= MIN_COMPLIANCE_RATE);
-    status["FCC-1.2-COMBINED"] = (metrics.combined_compliance_rate >= MIN_COMPLIANCE_RATE);
-    
+    status["FCC-1.2-ALT"] = validateAltitudeAccuracy();
+    status["FCC-1.2-HDG"] = validateHeadingAccuracy();
+    status["FCC-1.2-COMBINED"] = status["FCC-1.2-ALT"] && status["FCC-1.2-HDG"];
     return status;
 }
 
@@ -418,7 +404,6 @@ void FCCTrackingAccuracyValidator::clearSamples() {
     altitude_violations_ = 0;
     heading_violations_ = 0;
     requirement_violations_.clear();
-    requirement_compliance_rates_.clear();
 }
 
 size_t FCCTrackingAccuracyValidator::getSampleCount() const {
@@ -451,23 +436,13 @@ void FCCTrackingAccuracyValidator::setContinuousValidation(bool enabled) {
 }
 
 TimePoint FCCTrackingAccuracyValidator::getLastValidationTime() const {
+    std::lock_guard<std::mutex> lock(samples_mutex_);
     return last_validation_time_;
 }
 
-CertificationEvidence FCCTrackingAccuracyValidator::generateCertificationEvidence() const {
-    CertificationEvidence evidence;
-    
-    evidence.dal_level = DesignAssuranceLevel::DAL_A;
-    evidence.requirement_id = "FCC-1.2";
-    evidence.description = "FCC Tracking Accuracy Validation";
-    evidence.test_environment = "HIL Simulation + Flight Test";
-    evidence.test_configuration = "Steady Cruise, Moderate Turbulence";
-    evidence.requirement_traceability = "DO-178C Section 6.3.4";
-    evidence.coverage_level = "MC/DC";
-    evidence.review_status = "Pending DER Review";
-    evidence.timestamp = getCurrentTimestamp();
-    
-    return evidence;
+certification::CertificationEvidence FCCTrackingAccuracyValidator::generateCertificationEvidence() const {
+    return fcc_report::metadata("PR-FCC-03 PR-FCC-04",
+        "FCC Tracking Accuracy Validation");
 }
 
 void FCCTrackingAccuracyValidator::logComplianceViolation(

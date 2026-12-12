@@ -1,6 +1,8 @@
 #include "fcc_loop_delay_validator.h"
 #include "logger.h"
+#include "fcc_report_metadata.h"
 #include "subsystem_errors.h"
+#include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <algorithm>
@@ -16,7 +18,6 @@ FCCLoopDelayValidator::FCCLoopDelayValidator()
     
     // Initialize requirement tracking
     requirement_violations_["FCC-1.2-LATENCY"] = 0;
-    requirement_compliance_rates_["FCC-1.2-LATENCY"] = 0.0;
     
     // Initialize worst case measurement
     worst_case_measurement_.total_delay = 0.0;
@@ -34,6 +35,7 @@ StatusCode FCCLoopDelayValidator::initialize() {
     total_violations_ = 0;
     stats_valid_ = false;
     worst_case_delay_ = 0.0;
+    worst_case_measurement_ = {};
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "FCC Loop Delay Validator initialized with " +
@@ -42,19 +44,22 @@ StatusCode FCCLoopDelayValidator::initialize() {
     return StatusCode::OK;
 }
 
-StatusCode FCCLoopDelayValidator::startMeasurement(uint64_t cycle_id) {
+StatusCode FCCLoopDelayValidator::startMeasurement(uint64_t cycle_id, TimePoint sensor_input) {
+    if (sensor_input == TimePoint{}) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
     std::lock_guard<std::mutex> lock(active_mutex_);
     
     // Check if measurement already exists
     if (active_measurements_.find(cycle_id) != active_measurements_.end()) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
             "Measurement for cycle " + std::to_string(cycle_id) + " already exists");
-        return StatusCode::ERROR_DUPLICATE;
+        return StatusCode::ERROR_ALREADY_EXISTS;
     }
     
-    LoopDelayMeasurement measurement;
+    LoopDelayMeasurement measurement{};
     measurement.cycle_id = cycle_id;
-    measurement.sensor_input_time = std::chrono::steady_clock::now();
+    measurement.sensor_input_time = sensor_input;
     measurement.timestamps[DelayMeasurementPoint::SENSOR_INPUT_RECEIVED] = measurement.sensor_input_time;
     measurement.meets_requirement = true;
     
@@ -77,6 +82,9 @@ StatusCode FCCLoopDelayValidator::recordTimestamp(
         return StatusCode::ERROR_NOT_FOUND;
     }
     
+    if (point == DelayMeasurementPoint::SENSOR_INPUT_RECEIVED) {
+        it->second.sensor_input_time = timestamp;
+    }
     it->second.timestamps[point] = timestamp;
     
     return StatusCode::OK;
@@ -88,7 +96,7 @@ StatusCode FCCLoopDelayValidator::completeMeasurement(
     AutopilotMode autopilot_mode,
     bool protection_active) {
     
-    LoopDelayMeasurement measurement;
+    LoopDelayMeasurement measurement{};
     
     // Extract measurement from active map
     {
@@ -101,12 +109,18 @@ StatusCode FCCLoopDelayValidator::completeMeasurement(
             return StatusCode::ERROR_NOT_FOUND;
         }
         
-        measurement = it->second;
+        measurement = std::move(it->second);
         active_measurements_.erase(it);
     }
     
     // Complete the measurement
-    measurement.actuator_output_time = std::chrono::steady_clock::now();
+    const auto sent = measurement.timestamps.find(DelayMeasurementPoint::ACTUATOR_COMMAND_SENT);
+    measurement.actuator_output_time = sent == measurement.timestamps.end()
+        ? std::chrono::steady_clock::now() : sent->second;
+    if (measurement.sensor_input_time == TimePoint{} ||
+        measurement.actuator_output_time < measurement.sensor_input_time) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
     measurement.timestamps[DelayMeasurementPoint::ACTUATOR_COMMAND_SENT] = measurement.actuator_output_time;
     measurement.flight_phase = flight_phase;
     measurement.autopilot_mode = autopilot_mode;
@@ -122,38 +136,23 @@ StatusCode FCCLoopDelayValidator::completeMeasurement(
     // Calculate stage delays
     calculateStageDelays(measurement);
     
-    // Handle violations
-    if (!measurement.meets_requirement) {
-        total_violations_++;
-        requirement_violations_["FCC-1.2-LATENCY"]++;
+    if (!measurement.meets_requirement && continuous_validation_) {
         logComplianceViolation("FCC-1.2-LATENCY", measurement);
-        
-        // Update worst case if needed
-        if (measurement.total_delay > worst_case_delay_) {
-            worst_case_delay_ = measurement.total_delay;
-            worst_case_measurement_ = measurement;
-        }
     }
-    
-    // Store completed measurement
-    {
-        std::lock_guard<std::mutex> completed_lock(completed_mutex_);
-        completed_measurements_.push_back(measurement);
-        
-        // Maintain rolling window
-        if (completed_measurements_.size() > ROLLING_WINDOW_SIZE) {
-            completed_measurements_.pop_front();
-        }
-        
-        // Invalidate cached statistics
-        stats_valid_ = false;
+    std::lock_guard<std::mutex> lock(completed_mutex_);
+    if (!measurement.meets_requirement) {
+        ++total_violations_;
+        ++requirement_violations_["FCC-1.2-LATENCY"];
     }
-    
-    // Perform continuous validation if enabled
-    if (continuous_validation_) {
-        validateLoopDelay();
+    if (completed_measurements_.empty() || measurement.total_delay > worst_case_delay_) {
+        worst_case_delay_ = measurement.total_delay;
+        worst_case_measurement_ = measurement;
     }
-    
+    completed_measurements_.push_back(std::move(measurement));
+    if (completed_measurements_.size() > ROLLING_WINDOW_SIZE) {
+        completed_measurements_.pop_front();
+    }
+    stats_valid_ = false;
     return StatusCode::OK;
 }
 
@@ -276,9 +275,6 @@ void FCCLoopDelayValidator::calculateStatistics() const {
         stats.analysis_period = duration;
     }
     
-    // Update compliance rate for requirement
-    requirement_compliance_rates_["FCC-1.2-LATENCY"] = stats.compliance_rate;
-    
     cached_stats_ = stats;
     stats_valid_ = true;
     last_stats_update_ = std::chrono::steady_clock::now();
@@ -295,7 +291,7 @@ bool FCCLoopDelayValidator::validateLoopDelay() const {
         return false;
     }
     
-    bool compliant = stats.compliance_rate >= MIN_COMPLIANCE_RATE;
+    bool compliant = stats.max_delay <= MAX_LOOP_DELAY_REQUIREMENT && total_violations_ == 0;
     
     if (!compliant) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -336,14 +332,18 @@ bool FCCLoopDelayValidator::generateCertificationReport(const std::string& filen
     }
     
     auto stats = getStatistics();
+    if (stats.total_measurements == 0) {
+        return fcc_report::writeUnavailable(report, "Loop delay");
+    }
     auto evidence = generateCertificationEvidence();
     
+    const auto worst = getWorstCaseDelay();
     report << "=============================================================\n";
     report << "FCC LOOP DELAY CERTIFICATION REPORT\n";
     report << "DO-178C DAL A Compliance Evidence\n";
     report << "=============================================================\n\n";
     
-    report << "Report Generated: " << getCurrentTimestamp() << "\n";
+    report << "Report Generated: " << fcc_report::generatedAt() << "\n";
     report << "Analysis Period: " <<
         std::chrono::duration_cast<std::chrono::hours>(stats.analysis_period).count()
         << " hours\n";
@@ -379,18 +379,14 @@ bool FCCLoopDelayValidator::generateCertificationReport(const std::string& filen
     
     report << "\nWORST CASE ANALYSIS\n";
     report << "===================\n";
-    report << "Worst Case Delay: " << worst_case_measurement_.total_delay << " ms\n";
-    report << "Cycle ID: " << worst_case_measurement_.cycle_id << "\n";
-    report << "Flight Phase: " << static_cast<int>(worst_case_measurement_.flight_phase) << "\n";
-    report << "Protection Active: " << (worst_case_measurement_.protection_active ? "Yes" : "No") << "\n";
+    report << "Worst Case Delay: " << worst.total_delay << " ms\n";
+    report << "Cycle ID: " << worst.cycle_id << "\n";
+    report << "Flight Phase: " << static_cast<int>(worst.flight_phase) << "\n";
+    report << "Protection Active: " << (worst.protection_active ? "Yes" : "No") << "\n";
     
     report << "\nCERTIFICATION EVIDENCE\n";
     report << "======================\n";
-    report << "Test Environment: " << evidence.test_environment << "\n";
-    report << "Test Configuration: " << evidence.test_configuration << "\n";
-    report << "Traceability: " << evidence.requirement_traceability << "\n";
-    report << "Coverage Level: " << evidence.coverage_level << "\n";
-    report << "Review Status: " << evidence.review_status << "\n\n";
+    fcc_report::writeMetadata(report, evidence);
     
     report << "RECENT VIOLATIONS\n";
     report << "=================\n";
@@ -405,6 +401,7 @@ bool FCCLoopDelayValidator::generateCertificationReport(const std::string& filen
     report << "=============================================================\n";
     
     report.close();
+    if (!report) return false;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "Certification report generated: " + filename);
@@ -416,8 +413,9 @@ std::map<std::string, bool> FCCLoopDelayValidator::getComplianceStatus() const {
     std::map<std::string, bool> status;
     
     auto stats = getStatistics();
-    status["FCC-1.2-LATENCY"] = (stats.compliance_rate >= MIN_COMPLIANCE_RATE);
-    status["FCC-1.2-LATENCY-P99"] = (stats.p99_delay <= MAX_LOOP_DELAY_REQUIREMENT);
+    status["FCC-1.2-LATENCY"] = stats.total_measurements >= MIN_SAMPLES_FOR_VALIDATION && total_violations_ == 0;
+    status["FCC-1.2-LATENCY-P99"] = stats.total_measurements >= MIN_SAMPLES_FOR_VALIDATION &&
+        stats.p99_delay <= MAX_LOOP_DELAY_REQUIREMENT;
     
     return status;
 }
@@ -431,8 +429,8 @@ void FCCLoopDelayValidator::clearMeasurements() {
     stats_valid_ = false;
     total_violations_ = 0;
     worst_case_delay_ = 0.0;
+    worst_case_measurement_ = {};
     requirement_violations_.clear();
-    requirement_compliance_rates_.clear();
 }
 
 size_t FCCLoopDelayValidator::getMeasurementCount() const {
@@ -450,6 +448,7 @@ void FCCLoopDelayValidator::setContinuousValidation(bool enabled) {
 }
 
 LoopDelayMeasurement FCCLoopDelayValidator::getWorstCaseDelay() const {
+    std::lock_guard<std::mutex> lock(completed_mutex_);
     return worst_case_measurement_;
 }
 
@@ -475,20 +474,9 @@ void FCCLoopDelayValidator::logComplianceViolation(
     AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL, stage_info);
 }
 
-CertificationEvidence FCCLoopDelayValidator::generateCertificationEvidence() const {
-    CertificationEvidence evidence;
-    
-    evidence.dal_level = DesignAssuranceLevel::DAL_A;
-    evidence.requirement_id = "FCC-1.2-LATENCY";
-    evidence.description = "FCC Loop Delay Validation (40ms requirement)";
-    evidence.test_environment = "HIL Simulation + Flight Test";
-    evidence.test_configuration = "All flight phases, nominal and fault conditions";
-    evidence.requirement_traceability = "DO-178C Section 6.3.4";
-    evidence.coverage_level = "MC/DC";
-    evidence.review_status = "Pending DER Review";
-    evidence.timestamp = getCurrentTimestamp();
-    
-    return evidence;
+certification::CertificationEvidence FCCLoopDelayValidator::generateCertificationEvidence() const {
+    return fcc_report::metadata("PR-FCC-02",
+        "FCC Loop Delay Validation (40ms requirement)");
 }
 
 } // namespace ap

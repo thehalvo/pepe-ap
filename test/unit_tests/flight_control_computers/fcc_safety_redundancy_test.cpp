@@ -45,26 +45,33 @@ protected:
         redundancy_manager_.reset();
     }
 
+    static SensorData validSensorData() {
+        SensorData sensor_data;
+        sensor_data.state.airspeed = 250.0;
+        sensor_data.state.altitude = 35000.0;
+        sensor_data.state.attitude.pitch = 2.5;
+        sensor_data.state.attitude.roll = 0.0;
+        sensor_data.state.attitude.yaw = 90.0;
+        sensor_data.state.angle_of_attack = 4.0;
+        sensor_data.airspeed_valid = true;
+        sensor_data.altitude_valid = true;
+        sensor_data.attitude_valid = true;
+        sensor_data.aoa_valid = true;
+        sensor_data.rates_valid = true;
+        return sensor_data;
+    }
+
     std::unique_ptr<RedundancyManager> redundancy_manager_;
 };
 
 // Test 1: Cross-check logic between redundant channels
 TEST_F(FCCSafetyRedundancyTest, CrossCheckLogicValidation) {
+    RecordProperty("requirements", "FR-FCC-01 IR-FCC-05 SR-FCC-02");
     // Create test sensor data
-    SensorData sensor_data;
-    sensor_data.state.airspeed = 250.0;
-    sensor_data.state.altitude = 35000.0;
-    sensor_data.state.attitude.pitch = 2.5;
-    sensor_data.state.attitude.roll = 0.0;
-    sensor_data.state.attitude.yaw = 90.0;
-    sensor_data.state.angle_of_attack = 4.0;
-    sensor_data.airspeed_valid = true;
-    sensor_data.altitude_valid = true;
-    sensor_data.attitude_valid = true;
-    sensor_data.aoa_valid = true;
+    const auto sensor_data = validSensorData();
 
     // Process data through all channels
-    ControlCommands commands1 = redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD).valid);
     
     // All channels should agree initially
     EXPECT_TRUE(redundancy_manager_->isNormal());
@@ -90,21 +97,11 @@ TEST_F(FCCSafetyRedundancyTest, FaultDetectionTimingRequirement) {
     const FaultDetectionTimingMonitor& timing_monitor = redundancy_manager_->getTimingMonitor();
 
     // Create test sensor data
-    SensorData sensor_data;
-    sensor_data.state.airspeed = 250.0;
-    sensor_data.state.altitude = 35000.0;
-    sensor_data.state.attitude.pitch = 2.5;
-    sensor_data.state.attitude.roll = 0.0;
-    sensor_data.state.attitude.yaw = 90.0;
-    sensor_data.state.angle_of_attack = 4.0;
-    sensor_data.airspeed_valid = true;
-    sensor_data.altitude_valid = true;
-    sensor_data.attitude_valid = true;
-    sensor_data.aoa_valid = true;
+    const auto sensor_data = validSensorData();
 
     // Process multiple times to gather timing data
     for (int i = 0; i < 10; i++) {
-        redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+        ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD).valid);
     }
     
     // Get timing metrics
@@ -165,19 +162,9 @@ TEST_F(FCCSafetyRedundancyTest, ChannelFailoverTransientAnalysis) {
  */
 TEST_F(FCCSafetyRedundancyTest, ForcedChannelFailoverValidation) {
     // Process some data first to establish channel states
-    SensorData sensor_data;
-    sensor_data.state.airspeed = 250.0;
-    sensor_data.state.altitude = 35000.0;
-    sensor_data.state.attitude.pitch = 2.5;
-    sensor_data.state.attitude.roll = 0.0;
-    sensor_data.state.attitude.yaw = 90.0;
-    sensor_data.state.angle_of_attack = 4.0;
-    sensor_data.airspeed_valid = true;
-    sensor_data.altitude_valid = true;
-    sensor_data.attitude_valid = true;
-    sensor_data.aoa_valid = true;
-    
-    redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+    const auto sensor_data = validSensorData();
+
+    ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD).valid);
     
     // Force a failover from channel 0 to channel 1
     auto start_time = std::chrono::steady_clock::now();
@@ -215,20 +202,10 @@ TEST_F(FCCSafetyRedundancyTest, ForcedChannelFailoverValidation) {
  *              from healthy channels without significant transient disruptions
  */
 TEST_F(FCCSafetyRedundancyTest, RapidFailoverStressTest) {
-    SensorData sensor_data;
-    sensor_data.state.airspeed = 250.0;
-    sensor_data.state.altitude = 35000.0;
-    sensor_data.state.attitude.pitch = 2.5;
-    sensor_data.state.attitude.roll = 0.0;
-    sensor_data.state.attitude.yaw = 90.0;
-    sensor_data.state.angle_of_attack = 4.0;
-    sensor_data.airspeed_valid = true;
-    sensor_data.altitude_valid = true;
-    sensor_data.attitude_valid = true;
-    sensor_data.aoa_valid = true;
+    const auto sensor_data = validSensorData();
     
     // Process initial data
-    redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD).valid);
     
     // Perform multiple rapid failovers
     bool all_successful = true;
@@ -259,23 +236,14 @@ TEST_F(FCCSafetyRedundancyTest, EnhancedCrossChannelComparison) {
     // This test verifies the enhanced cross-channel comparison logic
     // that compares not just control outputs but also intermediate values
     
-    SensorData sensor_data;
-    sensor_data.state.airspeed = 250.0;
-    sensor_data.state.altitude = 35000.0;
-    sensor_data.state.attitude.pitch = 2.5;
+    auto sensor_data = validSensorData();
     sensor_data.state.attitude.roll = 1.0;
-    sensor_data.state.attitude.yaw = 90.0;
-    sensor_data.state.angle_of_attack = 4.0;
-    sensor_data.state.vertical_speed = -500.0; // Descending
-    sensor_data.airspeed_valid = true;
-    sensor_data.altitude_valid = true;
-    sensor_data.attitude_valid = true;
-    sensor_data.aoa_valid = true;
+    sensor_data.state.vertical_speed = -500.0;
     
     // Process with different modes to generate different intermediate values
-    redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
-    redundancy_manager_->process(sensor_data, AutopilotMode::HEADING_HOLD);
-    redundancy_manager_->process(sensor_data, AutopilotMode::APPROACH);
+    ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD).valid);
+    ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::HEADING_HOLD).valid);
+    ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::APPROACH).valid);
     
     // System should remain healthy with consistent sensor data
     EXPECT_TRUE(redundancy_manager_->isHealthy());
@@ -295,20 +263,10 @@ TEST_F(FCCSafetyRedundancyTest, TimingReportGeneration) {
     const FaultDetectionTimingMonitor& timing_monitor = redundancy_manager_->getTimingMonitor();
     
     // Process some data to generate timing measurements
-    SensorData sensor_data;
-    sensor_data.state.airspeed = 250.0;
-    sensor_data.state.altitude = 35000.0;
-    sensor_data.state.attitude.pitch = 2.5;
-    sensor_data.state.attitude.roll = 0.0;
-    sensor_data.state.attitude.yaw = 90.0;
-    sensor_data.state.angle_of_attack = 4.0;
-    sensor_data.airspeed_valid = true;
-    sensor_data.altitude_valid = true;
-    sensor_data.attitude_valid = true;
-    sensor_data.aoa_valid = true;
+    const auto sensor_data = validSensorData();
 
     for (int i = 0; i < 20; i++) {
-        redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+        ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD).valid);
     }
     
     // Generate timing report
@@ -327,19 +285,9 @@ TEST_F(FCCSafetyRedundancyTest, TransientReportGeneration) {
     const ChannelFailoverTransientAnalyzer& transient_analyzer = redundancy_manager_->getTransientAnalyzer();
     
     // Generate some failover events
-    SensorData sensor_data;
-    sensor_data.state.airspeed = 250.0;
-    sensor_data.state.altitude = 35000.0;
-    sensor_data.state.attitude.pitch = 2.5;
-    sensor_data.state.attitude.roll = 0.0;
-    sensor_data.state.attitude.yaw = 90.0;
-    sensor_data.state.angle_of_attack = 4.0;
-    sensor_data.airspeed_valid = true;
-    sensor_data.altitude_valid = true;
-    sensor_data.attitude_valid = true;
-    sensor_data.aoa_valid = true;
+    const auto sensor_data = validSensorData();
 
-    redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_TRUE(redundancy_manager_->process(sensor_data, AutopilotMode::ALTITUDE_HOLD).valid);
     redundancy_manager_->forceChannelFailover(0, 1);
     redundancy_manager_->forceChannelFailover(1, 2);
     

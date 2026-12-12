@@ -4,6 +4,13 @@ find_package(Eigen3 REQUIRED NO_MODULE)
 # Create the Flight Control Computer (FCC) library
 add_library(fcc STATIC
     flight_control_computer.cpp
+    fcc_certification_manager.cpp
+    fcc_tracking_accuracy_validator.cpp
+    fcc_loop_delay_validator.cpp
+    fcc_cpu_utilization_monitor.cpp
+    fcc_fault_detection_timing_tracker.cpp
+    fcc_mcdc_coverage_reporter.cpp
+    fcc_performance_requirements_monitor.cpp
     protection_command_arbiter.cpp
     ../fep_stall_protection_coordinator.cpp
     processor_utilization_meter.cpp

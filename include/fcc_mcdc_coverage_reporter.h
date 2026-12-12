@@ -20,6 +20,7 @@
 #include "ap_types.h"
 #include "certification.h"
 #include "automated_certification_report_builder.h"
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <vector>
@@ -231,13 +232,14 @@ private:
     // Statistics cache
     mutable std::mutex stats_mutex_;
     mutable MCDCCoverageStatistics cached_stats_;
-    mutable bool stats_valid_ = false;
+    mutable std::atomic<bool> stats_valid_{false};
     mutable TimePoint last_stats_update_;
 
     /**
      * @brief Calculate statistics
      */
     void calculateStatistics() const;
+    MCDCCoverageResult analyzeDecisionUnlocked(const std::string& decision_id) const;
 
     /**
      * @brief Generate MC/DC test requirements for a decision

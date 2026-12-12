@@ -339,6 +339,7 @@ std::atomic<bool> FCCTimingValidation::loopDelayEventLatched_{false};
 std::atomic_flag FCCTimingValidation::breakdownWriter_ = ATOMIC_FLAG_INIT;
 std::atomic<uint64_t> FCCTimingValidation::breakdownSequence_{0};
 std::atomic<uint64_t> FCCTimingValidation::breakdownValues_[9]{};
+std::atomic<TimePoint::duration::rep> FCCTimingValidation::sensorInputTicks_{0};
 std::atomic<uint64_t> FCCTimingValidation::droppedBreakdownCount_{0};
 FCCSafetyEventRecorder FCCTimingValidation::monitoringEvents_{};
 
@@ -420,6 +421,8 @@ void FCCTimingValidation::validateLoopDelay(double loopDelayMs) {
 void FCCTimingValidation::recordTimingBreakdown(const FCCTimingBreakdown& breakdown) {
     if (!breakdownWriter_.test_and_set(std::memory_order_acquire)) {
         breakdownSequence_.fetch_add(1, std::memory_order_acq_rel);
+        // Publish the sample time and its measurements under the same sequence.
+        std::atomic_thread_fence(std::memory_order_release);
         breakdownValues_[0].store(encodeTimingValue(breakdown.sensorReadTime), std::memory_order_relaxed);
         breakdownValues_[1].store(encodeTimingValue(breakdown.dataValidationTime), std::memory_order_relaxed);
         breakdownValues_[2].store(encodeTimingValue(breakdown.controlLawComputationTime), std::memory_order_relaxed);
@@ -427,11 +430,15 @@ void FCCTimingValidation::recordTimingBreakdown(const FCCTimingBreakdown& breakd
         breakdownValues_[4].store(encodeTimingValue(breakdown.healthMonitoringTime), std::memory_order_relaxed);
         breakdownValues_[5].store(encodeTimingValue(breakdown.crossChannelCheckTime), std::memory_order_relaxed);
         breakdownValues_[6].store(encodeTimingValue(breakdown.totalCycleTime), std::memory_order_relaxed);
-        breakdownValues_[7].store(encodeTimingValue(breakdown.totalLoopDelay), std::memory_order_relaxed);
+        breakdownValues_[7].store(encodeTimingValue(
+            breakdown.loopDelayMeasured ? breakdown.totalLoopDelay : 0.0), std::memory_order_relaxed);
         const uint64_t compliance_flags =
             (breakdown.cycleTimeCompliant ? 1ULL : 0ULL) |
-            (breakdown.loopDelayCompliant ? 2ULL : 0ULL);
+            (breakdown.loopDelayMeasured && breakdown.loopDelayCompliant ? 2ULL : 0ULL) |
+            (breakdown.loopDelayMeasured ? 4ULL : 0ULL);
         breakdownValues_[8].store(compliance_flags, std::memory_order_relaxed);
+        sensorInputTicks_.store(breakdown.loopDelayMeasured
+            ? breakdown.sensorInputTime.time_since_epoch().count() : 0, std::memory_order_relaxed);
         breakdownSequence_.fetch_add(1, std::memory_order_release);
         breakdownWriter_.clear(std::memory_order_release);
     } else {
@@ -439,7 +446,9 @@ void FCCTimingValidation::recordTimingBreakdown(const FCCTimingBreakdown& breakd
     }
 
     validateCycleTime(breakdown.totalCycleTime);
-    validateLoopDelay(breakdown.totalLoopDelay);
+    if (breakdown.loopDelayMeasured) {
+        validateLoopDelay(breakdown.totalLoopDelay);
+    }
 
 }
 
@@ -455,7 +464,9 @@ FCCTimingValidation::FCCTimingBreakdown FCCTimingValidation::getLatestBreakdown(
         for (size_t index = 0; index < 9; ++index) {
             values[index] = breakdownValues_[index].load(std::memory_order_relaxed);
         }
+        const auto input_ticks = sensorInputTicks_.load(std::memory_order_relaxed);
 
+        std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t sequence_after = breakdownSequence_.load(std::memory_order_acquire);
         if (sequence_before != sequence_after) {
             continue;
@@ -471,6 +482,8 @@ FCCTimingValidation::FCCTimingBreakdown FCCTimingValidation::getLatestBreakdown(
         breakdown.totalLoopDelay = decodeTimingValue(values[7]);
         breakdown.cycleTimeCompliant = (values[8] & 1ULL) != 0ULL;
         breakdown.loopDelayCompliant = (values[8] & 2ULL) != 0ULL;
+        breakdown.loopDelayMeasured = (values[8] & 4ULL) != 0ULL;
+        breakdown.sensorInputTime = TimePoint{TimePoint::duration{input_ticks}};
         return breakdown;
     }
 }

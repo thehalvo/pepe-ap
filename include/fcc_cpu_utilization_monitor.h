@@ -124,6 +124,7 @@ public:
         bool protection_active,
         Milliseconds cycle_time
     );
+    StatusCode recordMeasurement(CpuUtilizationSample sample);
 
     /**
      * @brief Get CPU utilization statistics
@@ -173,6 +174,7 @@ public:
      * @return Current utilization percentage
      */
     double getCurrentUtilization() const;
+    double getPeakSince(TimePoint start) const;
 
     /**
      * @brief Get per-thread utilization breakdown
@@ -207,7 +209,7 @@ private:
     // Statistics cache
     mutable std::mutex stats_mutex_;
     mutable CpuUtilizationStatistics cached_stats_;
-    mutable bool stats_valid_ = false;
+    mutable std::atomic<bool> stats_valid_{false};
     mutable TimePoint last_stats_update_;
 
     // Monitoring state
@@ -224,12 +226,11 @@ private:
     ProcessorUtilizationMeter processor_utilization_meter_;
 
     // Worst case tracking
-    CpuUtilizationSample worst_case_sample_;
+    CpuUtilizationSample worst_case_sample_{};
     std::atomic<double> worst_case_utilization_;
 
     // Certification tracking
     std::map<std::string, size_t> requirement_violations_;
-    std::map<std::string, double> requirement_compliance_rates_;
 
     // CPU affinity
     uint32_t cpu_affinity_mask_ = 0xFFFFFFFF;  // All cores by default

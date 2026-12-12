@@ -14,6 +14,7 @@
 #include "mode_status_integrity_validator.h"
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -162,6 +163,7 @@ struct PartitionContext {
     std::thread::id execution_thread_id;
     std::chrono::steady_clock::time_point start_time;
     std::chrono::steady_clock::time_point last_execution_time;
+    std::chrono::steady_clock::duration last_execution_duration{};
     uint64_t total_execution_cycles;
     uint64_t total_cpu_time_us;
     bool is_healthy;
@@ -256,6 +258,10 @@ struct AutopilotState {
     bool at_active = false;
     bool mode_transition_in_progress = false;
     FlightPhase current_flight_phase = FlightPhase::TAXI;
+    // An unavailable reference must remain distinct from a selected zero.
+    bool altitude_target_available = true;
+    bool heading_target_available = true;
+    bool vertical_speed_target_available = true;
 };
 
 enum class ModeTargetSource : uint8_t {
@@ -400,6 +406,9 @@ struct ModeCommandIntegrityValidation {
  * @brief Timing configuration constants for mode manager
  */
 struct TimingConstraints {
+    static constexpr auto FLIGHT_DIRECTOR_PERIOD = std::chrono::milliseconds(100);
+    static constexpr auto PILOT_INPUT_PERIOD = std::chrono::milliseconds(50);
+    static constexpr auto HANDOVER_TIMEOUT = std::chrono::milliseconds(3000);
     static constexpr auto MODE_ENGAGEMENT_TIMEOUT = std::chrono::milliseconds(1000);    // 1 second max for mode engagement
     static constexpr auto PILOT_OVERRIDE_TIMEOUT = std::chrono::milliseconds(100);      // 100ms max for pilot override recognition
     static constexpr auto ANNUNCIATION_TIMEOUT = std::chrono::milliseconds(500);       // 0.5 seconds max for annunciation updates
@@ -763,6 +772,9 @@ private:
      * @brief Resource monitoring thread function
      */
     void resourceMonitoringLoop();
+    bool enforceResourceLimitsUnlocked(PartitionContext& context);
+    void checkExecutionDeadlineUnlocked(PartitionContext& context,
+                                        std::chrono::steady_clock::time_point now);
 
     /**
      * @brief Handle partition resource violation
@@ -816,7 +828,7 @@ template<typename Func>
 StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
                                                        PartitionPrivilege required_privilege,
                                                        Func&& function) {
-    std::lock_guard<std::mutex> lock(partition_mutex_);
+    std::unique_lock<std::mutex> lock(partition_mutex_);
 
     auto it = partitions_.find(partition_id);
     if (it == partitions_.end()) {
@@ -832,45 +844,56 @@ StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
     if (context.current_privilege > required_privilege) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
-
-    PartitionContext* previous_context = current_partition_context_;
-    current_partition_context_ = &context;
+    if (context.execution_thread_id != std::thread::id{}) {
+        return StatusCode::ERROR_TOO_FREQUENT;
+    }
 
     auto start_time = std::chrono::steady_clock::now();
     context.execution_thread_id = std::this_thread::get_id();
     context.last_execution_time = start_time;
     context.total_execution_cycles++;
 
-    StatusCode result = StatusCode::OK;
-
+    // Keep an isolated view for the callback so the monitor can inspect live work.
+    PartitionContext invocation = context;
+    PartitionContext* previous_context = current_partition_context_;
+    current_partition_context_ = &invocation;
+    lock.unlock();
+    monitoring_cv_.notify_one();
+    StatusCode result;
+    std::exception_ptr exception;
     try {
         result = function();
-
-        auto end_time = std::chrono::steady_clock::now();
-        auto execution_time = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
-        context.total_cpu_time_us += execution_time.count();
-
-        if (execution_time > context.resource_limits.max_execution_time) {
-            context.resource_violation = true;
-            context.violation_reason = "Execution time exceeded: " + std::to_string(execution_time.count()) + "us";
-            handleResourceViolation(partition_id, "EXECUTION_TIME_VIOLATION");
-        }
-
-        if (context.total_cpu_time_us > context.resource_limits.max_cpu_time_us) {
-            context.resource_violation = true;
-            context.violation_reason = "CPU time budget exceeded";
-            handleResourceViolation(partition_id, "CPU_TIME_VIOLATION");
-        }
-
-    } catch (const std::exception& e) {
+    } catch (...) {
+        exception = std::current_exception();
         result = StatusCode::ERROR_GENERAL;
-        context.resource_violation = true;
-        context.violation_reason = "Exception during execution: " + std::string(e.what());
-        handleResourceViolation(partition_id, "EXCEPTION_VIOLATION");
     }
-
+    const auto end_time = std::chrono::steady_clock::now();
     current_partition_context_ = previous_context;
-
+    lock.lock();
+    context.last_execution_duration = end_time - start_time;
+    context.total_cpu_time_us += std::chrono::duration_cast<std::chrono::microseconds>(
+        context.last_execution_duration).count();
+    checkExecutionDeadlineUnlocked(context, end_time);
+    context.execution_thread_id = {};
+    if (!context.is_healthy) {
+        return context.last_execution_duration > context.resource_limits.max_execution_time
+            ? StatusCode::ERROR_TIMING_VIOLATION : StatusCode::ERROR_INVALID_STATE;
+    }
+    if (exception) {
+        context.resource_violation = true;
+        try {
+            std::rethrow_exception(exception);
+        } catch (const std::exception& error) {
+            context.violation_reason = "Exception during execution: " + std::string(error.what());
+        } catch (...) {
+            context.violation_reason = "Unknown exception during execution";
+        }
+        handleResourceViolation(partition_id, "EXCEPTION_VIOLATION");
+    } else if (context.total_cpu_time_us > context.resource_limits.max_cpu_time_us) {
+        context.resource_violation = true;
+        context.violation_reason = "CPU time budget exceeded";
+        handleResourceViolation(partition_id, "CPU_TIME_VIOLATION");
+    }
     return result;
 }
 
@@ -1603,6 +1626,10 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode updateFMSGuidance(const AircraftState& state);
+    StatusCode setVNAVGuidance(const VerticalGuidanceCommand& guidance, TimePoint timestamp);
+
+    // Select the initial emergency turn. A zero selection ends steering.
+    StatusCode setEmergencyDescentBankTarget(Degrees bank);
     
     /**
      * @brief Get FMS integration status
@@ -2391,6 +2418,7 @@ private:
         ModeTargetSource source,
         TimePoint timestamp) const;
 
+    void setActiveModeUnlocked(AutopilotMode mode);
     double getModeTargetUnlocked(
         AutopilotMode mode,
         double fallback = 0.0) const;

@@ -307,6 +307,7 @@ private:
     ap::test::AirData current_air_data_;
     ap::test::InertialData current_inertial_data_;
     ControlCommands current_control_commands_;
+    std::function<void(AircraftState&)> prepare_autopilot_input_;
     avionics::AutopilotCommands current_autopilot_commands_;
     ProtectionStatus current_fep_status_;
     ProtectionStatus current_sps_status_;
@@ -371,7 +372,6 @@ private:
     void processFlightEnvelopeProtection();
     void processStallProtection();
     void validateTiming();
-    void validatePerformance();
     void injectRandomFaults();
     void monitorCPUUtilization();
     void logCycleData(double timestamp);
@@ -427,6 +427,8 @@ public:
     static AtmosphericConditions createWindyConditions();
     
     // Test data validation
+    static std::vector<std::string> holdAccuracyViolations(
+        const AutopilotState& director, const AircraftState& aircraft);
     static bool validateTestResults(const HILTestResults& results, const HILTestConfig& config);
     static void generateTestReport(const HILTestResults& results, const std::string& output_file);
     static void generateCertificationReport(const std::vector<HILTestResults>& results, const std::string& output_file);

@@ -637,10 +637,11 @@ ControlCommands FCCHardwareInstance::processSensorData(
         last_cross_channel_data_.input_sequence = input_sequence;
         last_cross_channel_data_.timestamp = std::chrono::steady_clock::now();
         last_cross_channel_data_.mode_commands.active_mode = mode;
-        last_cross_channel_data_.mode_commands.target_altitude_ft =
-            guidance.vertical_valid ? guidance.target_altitude_ft : 0.0;
-        last_cross_channel_data_.mode_commands.target_heading_deg =
-            guidance.lateral_valid ? guidance.target_heading_deg : 0.0;
+        last_cross_channel_data_.mode_commands.target_altitude_ft = guidance.target_altitude_ft;
+        last_cross_channel_data_.mode_commands.target_heading_deg = guidance.target_heading_deg;
+        last_cross_channel_data_.mode_commands.target_vertical_speed_fpm =
+            guidance.target_vertical_speed_fpm;
+        last_cross_channel_data_.mode_commands.target_airspeed_kts = guidance.target_airspeed_kts;
         last_cross_channel_data_.mode_commands.mode_data_valid = true;
         last_cross_channel_data_.valid = true;
         return commands;

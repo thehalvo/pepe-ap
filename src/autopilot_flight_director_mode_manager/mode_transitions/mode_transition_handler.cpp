@@ -85,6 +85,9 @@ StatusCode ModeTransitionHandler::updateTransition(const Attitude& current_attit
     
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration<double>(now - transition_state_.start_time).count();
+    if (dt == 0.0) {
+        dt = std::chrono::duration<double>(now - previous_update_time_).count();
+    }
     
     // Get transition limits for this mode pair
     auto limits = getTransitionLimitsUnlocked(
@@ -582,7 +585,11 @@ void ModeTransitionHandler::initializeDefaultLimits() {
     approach_limits.max_bank_change_deg = 3.0;
     approach_limits.max_pitch_rate_deg_per_sec = 2.0;
     approach_limits.max_bank_rate_deg_per_sec = 3.0;
-    approach_limits.transition_time_sec = 3.0;
+    // Reserve time to emit the final guidance and validate its next attitude sample.
+    constexpr auto approach_blend_time = TimingConstraints::HANDOVER_TIMEOUT -
+        TimingConstraints::FLIGHT_DIRECTOR_PERIOD - TimingConstraints::PILOT_INPUT_PERIOD;
+    static_assert(approach_blend_time.count() > 0);
+    approach_limits.transition_time_sec = std::chrono::duration<double>(approach_blend_time).count();
     approach_limits.smooth_transition_required = true;
     
     // Go-around transitions (relaxed limits for emergency)

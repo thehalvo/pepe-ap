@@ -1,5 +1,6 @@
 #include "fcc_mcdc_coverage_reporter.h"
 #include "logger.h"
+#include "fcc_report_metadata.h"
 #include "subsystem_errors.h"
 #include <fstream>
 #include <iomanip>
@@ -33,10 +34,14 @@ StatusCode FCCMCDCCoverageReporter::registerDecision(
     
     std::lock_guard<std::mutex> lock(data_mutex_);
     
+    if (decision_id.empty() || coverage_point.num_conditions == 0 ||
+        coverage_point.num_conditions != coverage_point.conditions.size()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
     if (registered_decisions_.find(decision_id) != registered_decisions_.end()) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
             "Decision " + decision_id + " already registered");
-        return StatusCode::ERROR_DUPLICATE;
+        return StatusCode::ERROR_ALREADY_EXISTS;
     }
     
     registered_decisions_[decision_id] = coverage_point;
@@ -73,7 +78,7 @@ uint64_t FCCMCDCCoverageReporter::recordTestExecution(
     }
     
     // Create test case
-    MCDCTestCase test_case;
+    MCDCTestCase test_case{};
     test_case.test_id = next_test_id_++;
     test_case.decision_id = decision_id;
     test_case.condition_values = condition_values;
@@ -94,7 +99,12 @@ MCDCCoverageResult FCCMCDCCoverageReporter::analyzeDecisionCoverage(
     
     std::lock_guard<std::mutex> lock(data_mutex_);
     
-    MCDCCoverageResult result;
+    return analyzeDecisionUnlocked(decision_id);
+}
+
+MCDCCoverageResult FCCMCDCCoverageReporter::analyzeDecisionUnlocked(
+    const std::string& decision_id) const {
+    MCDCCoverageResult result{};
     result.decision_id = decision_id;
     
     // Check if decision exists
@@ -193,7 +203,7 @@ void FCCMCDCCoverageReporter::calculateStatistics() const {
     
     // Analyze each decision
     for (const auto& [decision_id, coverage_point] : registered_decisions_) {
-        auto result = analyzeDecisionCoverage(decision_id);
+        auto result = analyzeDecisionUnlocked(decision_id);
         
         if (result.fully_covered) {
             stats.covered_decisions++;
@@ -279,7 +289,7 @@ bool FCCMCDCCoverageReporter::generateCoverageReport(const std::string& filename
     report << "DO-178C DAL A Compliance\n";
     report << "=============================================================\n\n";
     
-    report << "Report Generated: " << getCurrentTimestamp() << "\n";
+    report << "Report Generated: " << fcc_report::generatedAt() << "\n";
     report << "Coverage Type: Modified Condition/Decision Coverage (MC/DC)\n\n";
     
     report << "OVERALL COVERAGE SUMMARY\n";
@@ -311,7 +321,9 @@ bool FCCMCDCCoverageReporter::generateCoverageReport(const std::string& filename
     report << "\nUNCOVERED DECISIONS\n";
     report << "===================\n";
     auto uncovered = getUncoveredDecisions();
-    if (uncovered.empty()) {
+    if (stats.total_decisions == 0) {
+        report << "No registered decisions\n";
+    } else if (uncovered.empty()) {
         report << "All decisions have complete MC/DC coverage\n";
     } else {
         for (const auto& decision_id : uncovered) {
@@ -340,12 +352,7 @@ bool FCCMCDCCoverageReporter::generateCoverageReport(const std::string& filename
     
     report << "CERTIFICATION EVIDENCE\n";
     report << "======================\n";
-    report << "DAL Level: " << static_cast<int>(evidence.dal_level) << "\n";
-    report << "Requirement ID: " << evidence.requirement_id << "\n";
-    report << "Test Environment: " << evidence.test_environment << "\n";
-    report << "Coverage Tool: " << evidence.test_configuration << "\n";
-    report << "Traceability: " << evidence.requirement_traceability << "\n";
-    report << "Review Status: " << evidence.review_status << "\n";
+    fcc_report::writeMetadata(report, evidence);
     
     report << "\n=============================================================\n";
     report << "End of Report\n";
@@ -394,8 +401,9 @@ bool FCCMCDCCoverageReporter::generateTestCaseMatrix(
     for (const auto& test : result.executed_tests) {
         matrix << std::setw(4) << test.test_id << " | ";
         
-        for (bool val : test.condition_values) {
-            matrix << std::setw(cond.length()) << (val ? "T" : "F") << " | ";
+        for (size_t i = 0; i < test.condition_values.size(); ++i) {
+            const auto width = result.coverage_point.conditions.at(i).size();
+            matrix << std::setw(static_cast<int>(width)) << (test.condition_values[i] ? "T" : "F") << " | ";
         }
         
         matrix << std::setw(8) << (test.decision_outcome ? "T" : "F") << " | ";
@@ -439,7 +447,7 @@ std::vector<std::string> FCCMCDCCoverageReporter::getUncoveredDecisions() const 
     std::vector<std::string> uncovered;
     
     for (const auto& [decision_id, coverage_point] : registered_decisions_) {
-        auto result = analyzeDecisionCoverage(decision_id);
+        auto result = analyzeDecisionUnlocked(decision_id);
         if (!result.fully_covered) {
             uncovered.push_back(decision_id);
         }
@@ -457,24 +465,19 @@ std::vector<std::string> FCCMCDCCoverageReporter::getMissingTestCases(
 
 bool FCCMCDCCoverageReporter::validateMCDCRequirements(double min_coverage) const {
     auto stats = getOverallStatistics();
-    return stats.overall_coverage_percentage >= min_coverage;
+    return stats.total_decisions > 0 && min_coverage > 0.0 && min_coverage <= 100.0 &&
+        stats.overall_coverage_percentage >= min_coverage;
 }
 
 StatusCode FCCMCDCCoverageReporter::importCoverageData(const std::string& coverage_file) {
-    // This would parse coverage data from instrumentation tools
-    // Format would depend on the specific coverage tool used
-    
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-        "Importing coverage data from: " + coverage_file);
-    
-    // Simplified implementation - would need actual parser
-    return StatusCode::OK;
+    std::ifstream input(coverage_file);
+    return input ? StatusCode::ERROR_NOT_SUPPORTED : StatusCode::ERROR_NOT_FOUND;
 }
 
 StatusCode FCCMCDCCoverageReporter::exportCoverageData(const std::string& export_file) const {
     std::ofstream file(export_file);
     if (!file.is_open()) {
-        return StatusCode::ERROR_FILE_NOT_FOUND;
+        return StatusCode::ERROR_NOT_FOUND;
     }
     
     std::lock_guard<std::mutex> lock(data_mutex_);
@@ -520,20 +523,9 @@ void FCCMCDCCoverageReporter::clearCoverageData() {
     stats_valid_ = false;
 }
 
-CertificationEvidence FCCMCDCCoverageReporter::getCertificationEvidence() const {
-    CertificationEvidence evidence;
-    
-    evidence.dal_level = DesignAssuranceLevel::DAL_A;
-    evidence.requirement_id = "DO-178C-6.4.4.2";
-    evidence.description = "Modified Condition/Decision Coverage (MC/DC)";
-    evidence.test_environment = "Instrumented Build + Test Suite";
-    evidence.test_configuration = "Coverage Analysis Tool v2.0";
-    evidence.requirement_traceability = "DO-178C Table A-7 Objective 5";
-    evidence.coverage_level = "MC/DC";
-    evidence.review_status = "Pending DER Review";
-    evidence.timestamp = getCurrentTimestamp();
-    
-    return evidence;
+certification::CertificationEvidence FCCMCDCCoverageReporter::getCertificationEvidence() const {
+    return fcc_report::metadata("DR-FCC-02",
+        "Modified Condition/Decision Coverage (MC/DC)");
 }
 
 std::vector<std::vector<bool>> FCCMCDCCoverageReporter::generateMCDCTestRequirements(

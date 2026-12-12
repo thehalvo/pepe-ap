@@ -29,6 +29,8 @@ struct TrackingAccuracySample {
     FlightPhase flight_phase;
     double turbulence_level;    // 0.0 = none, 1.0 = severe
     WindConditions wind_conditions;
+    bool altitude_hold = true;
+    bool heading_hold = true;
 };
 
 /**
@@ -53,6 +55,8 @@ struct TrackingAccuracyMetrics {
     double combined_compliance_rate;  // Both altitude and heading within spec
     size_t total_samples;
     size_t steady_cruise_samples;
+    size_t altitude_samples;
+    size_t heading_samples;
     Duration analysis_duration;
 };
 
@@ -101,7 +105,10 @@ public:
         Degrees actual_heading,
         FlightPhase flight_phase,
         double turbulence_level,
-        const WindConditions& wind_conditions
+        const WindConditions& wind_conditions,
+        bool altitude_hold = true,
+        bool heading_hold = true,
+        TimePoint timestamp = std::chrono::steady_clock::now()
     );
 
     /**
@@ -180,7 +187,7 @@ private:
     // Metrics cache
     mutable std::mutex metrics_mutex_;
     mutable TrackingAccuracyMetrics cached_metrics_;
-    mutable bool metrics_valid_ = false;
+    mutable std::atomic<bool> metrics_valid_{false};
     mutable TimePoint last_metrics_update_;
 
     // Validation state
@@ -192,7 +199,6 @@ private:
 
     // Certification tracking
     std::map<std::string, size_t> requirement_violations_;
-    std::map<std::string, double> requirement_compliance_rates_;
 
     /**
      * @brief Calculate metrics from samples

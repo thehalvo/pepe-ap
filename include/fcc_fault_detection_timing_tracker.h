@@ -227,7 +227,7 @@ private:
     // Statistics cache
     mutable std::mutex stats_mutex_;
     mutable FaultDetectionStatistics cached_stats_;
-    mutable bool stats_valid_ = false;
+    mutable std::atomic<bool> stats_valid_{false};
     mutable TimePoint last_stats_update_;
 
     // Validation state
@@ -236,12 +236,11 @@ private:
     TimePoint validation_start_time_;
 
     // Worst case tracking
-    FaultDetectionEvent worst_case_event_;
+    FaultDetectionEvent worst_case_event_{};
     std::atomic<Milliseconds> worst_case_detection_time_;
 
     // Certification tracking
     std::map<std::string, size_t> requirement_violations_;
-    std::map<std::string, double> requirement_compliance_rates_;
 
     // Event ID generator
     std::atomic<uint64_t> next_event_id_;

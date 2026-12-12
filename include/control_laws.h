@@ -4,7 +4,9 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "floating_point_precision.h"
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <memory>
 
 namespace ap {
@@ -17,6 +19,15 @@ namespace ap {
  * types meet the required precision at compile time.
  */
 AP_ASSERT_PRECISION_COMPLIANT(double);
+
+inline Degrees emergencyDescentBankLimit(const AircraftConfiguration& config) noexcept {
+    const auto& limits = config.envelope_limits.max_bank_angle_deg;
+    if (!std::isfinite(config.max_bank_angle) || !std::isfinite(limits.soft_limit) ||
+        !std::isfinite(limits.hard_limit)) {
+        return 0.0;
+    }
+    return std::max(0.0, std::min({config.max_bank_angle, limits.soft_limit, limits.hard_limit}));
+}
 
 // Forward declarations
 class FlightEnvelopeProtection;
@@ -86,6 +97,12 @@ struct FMSGuidanceTargets {
     double vertical_deviation_ft = 0.0;
     Degrees flight_path_angle_deg = 0.0;
     Degrees pitch_steering_command_deg = 0.0;
+
+    // Selected references remain available when FMS steering is inactive.
+    Knots target_airspeed_kts = 0.0;
+    AutopilotMode vertical_mode = AutopilotMode::NONE;
+    AutopilotMode lateral_mode = AutopilotMode::NONE;
+    Degrees emergency_descent_bank_deg = 0.0;
 };
 
 /**
@@ -667,8 +684,9 @@ public:
      * @param dt Time delta since last execution
      * @return Combined control commands
      */
-    ControlCommands executeAll(const AircraftState& state, AutopilotMode mode, 
-                              ControlLawFlightPhase phase, double dt);
+    ControlCommands executeAll(const AircraftState& state, AutopilotMode mode,
+                               ControlLawFlightPhase phase, double dt,
+                               const FMSGuidanceTargets& guidance = {});
     
     /**
      * @brief Reset all control laws

@@ -58,7 +58,7 @@ double AFDMFCCSPSAutopilotInterface::getAutopilotPitchCommand() const {
         return 0.0;
     }
 
-    const double pitch_command = fcc->getAutopilotCommands().pitch;
+    const double pitch_command = fcc->getAutopilotPitchGuidance();
     return std::isfinite(pitch_command) ? pitch_command : 0.0;
 }
 

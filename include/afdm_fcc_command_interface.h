@@ -159,8 +159,10 @@ private:
         const ControlCommands& commands,
         AutopilotMode active_mode,
         const AFDMFCCCommandContext& context);
-    StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message,
-                                   std::chrono::milliseconds timeout);
+    StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message, uint64_t& authority);
+    uint64_t currentAuthority() const;
+    StatusCode selectEmergencyBank(const AutopilotFlightDirector* owner, Degrees bank);
+    bool permitsEmergencyBank(uint64_t authority, uint64_t sequence, Degrees bank) const;
     StatusCode publishInternal(const AutopilotFlightDirector* owner,
                                const ControlCommands& commands,
                                AutopilotMode active_mode,
@@ -168,7 +170,7 @@ private:
     StatusCode receiveOne(AFDMFCCCommandMessage& message,
                           std::chrono::milliseconds timeout,
                           bool use_latest,
-                          bool require_mode_authority);
+                          uint64_t* authority = nullptr);
     StatusCode validateMessage(const AFDMFCCCommandMessage& message,
                                uint64_t now_us,
                                bool enforce_age) const;
@@ -189,6 +191,10 @@ private:
     uint64_t last_received_sequence_ = 0U;
     TimePoint last_received_at_{};
     const AutopilotFlightDirector* mode_authority_owner_ = nullptr;
+    uint64_t authority_generation_ = 0U;
+    Degrees emergency_bank_ = 0.0;
+    TimePoint emergency_bank_selected_at_{};
+    uint64_t first_emergency_bank_sequence_ = 0U;
     Statistics statistics_;
 };
 

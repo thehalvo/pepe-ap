@@ -2,7 +2,11 @@
 #include "fcc_memory_protection_test_support.h"
 #include "control_laws.h"
 #include "ap_types.h"
+#include "logger.h"
+#include "redundancy_manager.h"
 #include <gtest/gtest.h>
+#include <atomic>
+#include <string>
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -508,6 +512,84 @@ TEST_F(FlightControlComputerTest, InputOutputLatencyValidation) {
     
     // Stop the FCC
     EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+TEST_F(FlightControlComputerTest, CpuSamplingDoesNotLogFromTheControlCycle) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-05");
+    ASSERT_EQ(fcc->updateSensorData(createValidSensorData()), StatusCode::OK);
+    std::atomic<unsigned int> callbacks{0};
+    auto& logger = Logger::getInstance();
+    const int handler = logger.addLogHandler([&callbacks](const LogMessage& message) {
+        if (message.function == "validateCpuUtilization" ||
+            (message.function == "isHealthy" &&
+             message.message.find("CPU utilization") != std::string::npos)) {
+            ++callbacks;
+        }
+    }, LogLevel::WARNING);
+    ASSERT_GE(handler, 0);
+    EXPECT_FALSE(fcc->validateCpuUtilization());
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_EQ(fcc->start(), StatusCode::OK);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (!fcc->validateCpuUtilization() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(fcc->validateCpuUtilization());
+    EXPECT_FALSE(fcc->isInSafeState());
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+    EXPECT_TRUE(logger.removeLogHandler(handler));
+    EXPECT_EQ(callbacks.load(), 0U);
+    EXPECT_EQ(fcc->getExecutionBudgetOverrunCount(), 0U)
+        << "Maximum excess cycle time in ms " << fcc->getMaximumExecutionBudgetOverrun();
+}
+
+TEST_F(FlightControlComputerTest, PersistentChannelLossRecordsHealthWithoutSynchronousCallbacks) {
+    RecordProperty("requirements", "SR-FCC-06 SR-FCC-09 PR-FCC-01 DR-FCC-04");
+    auto* channels = fcc->getRedundancyManager();
+    ASSERT_NE(channels, nullptr);
+    ASSERT_GE(channels->getChannelCount(), 2);
+    ASSERT_EQ(fcc->updateSensorData(createValidSensorData()), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    std::atomic<unsigned int> callbacks{0};
+    auto& logger = Logger::getInstance();
+    const int handler = logger.addLogHandler([&callbacks](const LogMessage& message) {
+        if (message.function == "checkSubcomponentHealth" ||
+            message.function == "performHealthCheck") {
+            ++callbacks;
+        }
+    }, LogLevel::WARNING);
+    ASSERT_GE(handler, 0);
+    for (int channel = 0; channel < channels->getChannelCount(); ++channel) {
+        channels->reportChannelFailure(channel, "Health event test");
+    }
+
+    for (int sample = 0; sample < 20; ++sample) {
+        auto data = createValidSensorData();
+        data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+        EXPECT_EQ(fcc->updateSensorData(data), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    EXPECT_FALSE(fcc->isHealthy());
+    EXPECT_TRUE(fcc->isInSafeState());
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+    EXPECT_TRUE(logger.removeLogHandler(handler));
+    EXPECT_EQ(callbacks.load(), 0U);
+    EXPECT_EQ(fcc->getDroppedSafetyEventCount(), 0U);
+
+    FCCSafetyEvent event;
+    uint32_t previous_failures = 0;
+    while (fcc->tryReadSafetyEvent(event)) {
+        if (event.code != FCCSafetyEventCode::HEALTH_CHECK_FAILED ||
+            event.auxiliary_value != 0.0) continue;
+        const auto failures = static_cast<uint32_t>(event.value);
+        EXPECT_GT(event.cycle_id, 0U);
+        EXPECT_NE(failures & FCCHealthFailure::REDUNDANCY_MANAGER_UNHEALTHY, 0U);
+        EXPECT_NE(failures & FCCHealthFailure::SUBCOMPONENT, 0U);
+        EXPECT_NE(failures, previous_failures);
+        previous_failures = failures;
+    }
+    EXPECT_NE(previous_failures, 0U);
 }
 
 // Test CPU utilization monitoring with 70% threshold enforcement

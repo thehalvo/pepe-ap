@@ -8,6 +8,7 @@
 #include "test_helpers.h"
 #include <thread>
 #include <chrono>
+#include <cmath>
 
 using namespace ap;
 using namespace testing;
@@ -26,7 +27,7 @@ protected:
         // Create FCC with 50Hz update rate
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
         ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc_));
-        fcc_->initialize();
+        ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
         
         // Set up test aircraft configuration
         AircraftConfiguration config;
@@ -65,6 +66,27 @@ protected:
         }
     }
     
+    void deliverSample(FCCTimingValidation::FCCTimingBreakdown& result) {
+        test_sensor_data_.timestamp = steady_clock::now();
+        ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
+        // Wait for this sample. A later cycle without new data has no new latency.
+        const auto deadline = test_sensor_data_.timestamp + milliseconds(100);
+        do {
+            result = FCCTimingValidation::getLatestBreakdown();
+            if (result.sensorInputTime == test_sensor_data_.timestamp) {
+                ASSERT_TRUE(result.loopDelayMeasured);
+                EXPECT_GT(result.totalLoopDelay, 0.0);
+                EXPECT_LE(result.totalLoopDelay, 40.0);
+                EXPECT_TRUE(result.loopDelayCompliant);
+                EXPECT_DOUBLE_EQ(result.totalLoopDelay, fcc_->getInputToOutputLatency());
+                return;
+            }
+            std::this_thread::sleep_for(milliseconds(1));
+        } while (steady_clock::now() < deadline);
+        FAIL() << "No actuator delivery recorded for the submitted sample. Overruns "
+               << fcc_->getExecutionBudgetOverrunCount();
+    }
+
     std::unique_ptr<FlightControlComputer> fcc_;
     SensorData test_sensor_data_;
 };
@@ -229,26 +251,15 @@ TEST_F(FCCEnhancedTest, FCCStartsContinuousBITScheduler) {
 
 // Test 4: End-to-End Loop Delay Validation
 TEST_F(FCCEnhancedTest, LoopDelayValidation) {
-    // Start FCC
+    RecordProperty("requirements", "PR-FCC-02 VR-FCC-03");
+    EXPECT_FALSE(fcc_->validateLatencyRequirement());
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
-    
-    // Update sensor data with timestamp
-    test_sensor_data_.timestamp = steady_clock::now();
-    ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
-    
-    // Let control loop process
-    std::this_thread::sleep_for(milliseconds(100));
-    
-    // Check loop delay
-    Milliseconds loop_delay = fcc_->getInputToOutputLatency();
-    EXPECT_LE(loop_delay, 40.0);  // Must be <= 40ms
+    EXPECT_FALSE(fcc_->validateLatencyRequirement());
+
+    FCCTimingValidation::FCCTimingBreakdown timing_breakdown{};
+    ASSERT_NO_FATAL_FAILURE(deliverSample(timing_breakdown));
     EXPECT_TRUE(fcc_->validateLatencyRequirement());
-    
-    // Get timing breakdown
-    auto timing_breakdown = FCCTimingValidation::getLatestBreakdown();
-    EXPECT_TRUE(timing_breakdown.loopDelayCompliant);
-    EXPECT_LE(timing_breakdown.totalLoopDelay, 40.0);
-    
+
     // Verify individual component timings
     EXPECT_LE(timing_breakdown.sensorReadTime, 5.0);
     EXPECT_LE(timing_breakdown.dataValidationTime, 2.0);
@@ -343,22 +354,17 @@ TEST_F(FCCEnhancedTest, TimingValidationIntegration) {
     // Start FCC
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     
-    // Run for several cycles
-    std::this_thread::sleep_for(milliseconds(200));
-    
-    // Check timing compliance
-    EXPECT_TRUE(FCCTimingValidation::isCycleTimeCompliant());
-    EXPECT_TRUE(FCCTimingValidation::isLoopDelayCompliant());
-    
-    // Verify no violations
-    EXPECT_EQ(FCCTimingValidation::getViolationCount(), 0);
-    
-    // Get latest timing breakdown
-    auto breakdown = FCCTimingValidation::getLatestBreakdown();
-    EXPECT_TRUE(breakdown.cycleTimeCompliant);
-    EXPECT_TRUE(breakdown.loopDelayCompliant);
-    EXPECT_LE(breakdown.totalCycleTime, 20.0);
-    EXPECT_LE(breakdown.totalLoopDelay, 40.0);
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 VR-FCC-03");
+    for (int cycle = 0; cycle < 10; ++cycle) {
+        FCCTimingValidation::FCCTimingBreakdown breakdown{};
+        ASSERT_NO_FATAL_FAILURE(deliverSample(breakdown));
+        EXPECT_TRUE(FCCTimingValidation::isCycleTimeCompliant());
+        EXPECT_TRUE(FCCTimingValidation::isLoopDelayCompliant());
+        EXPECT_TRUE(breakdown.cycleTimeCompliant);
+        EXPECT_LE(breakdown.totalCycleTime, 20.0);
+    }
+    EXPECT_EQ(FCCTimingValidation::getViolationCount(), 0U);
+    FCCTimingValidation::enableContinuousMonitoring(false);
 }
 
 // Test 9: Redundancy Manager BIT
@@ -396,22 +402,20 @@ TEST_F(FCCEnhancedTest, FullSystemIntegration) {
     
     // Set flight mode and targets
     fcc_->setTargets(10000.0, 90.0, 0.0);
-    fcc_->setMode(AutopilotMode::ALTITUDE_HOLD);
-    
-    // Simulate flight for 1 second
-    auto start_time = steady_clock::now();
-    while (duration_cast<milliseconds>(steady_clock::now() - start_time).count() < 1000) {
-        // Update sensor data
-        test_sensor_data_.timestamp = steady_clock::now();
-        test_sensor_data_.state.altitude = 10000.0 + (rand() % 40 - 20);  // ±20 ft variation
-        test_sensor_data_.state.heading = 90.0 + (rand() % 20 - 10) / 10.0;  // ±1° variation
-        
-        fcc_->updateSensorData(test_sensor_data_);
-        
-        // Small delay between updates
-        std::this_thread::sleep_for(milliseconds(50));
-    }
-    
+    ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 FR-FCC-03");
+    const auto start_time = steady_clock::now();
+    do {
+        const double seconds_elapsed = duration<double>(steady_clock::now() - start_time).count();
+        test_sensor_data_.state.altitude = 10000.0 + 20.0 * std::sin(seconds_elapsed);
+        test_sensor_data_.state.heading = 90.0 + std::sin(seconds_elapsed);
+        test_sensor_data_.state.attitude.yaw = test_sensor_data_.state.heading;
+        FCCTimingValidation::FCCTimingBreakdown timing{};
+        ASSERT_NO_FATAL_FAILURE(deliverSample(timing));
+        EXPECT_TRUE(timing.cycleTimeCompliant);
+        EXPECT_LE(timing.totalCycleTime, 20.0);
+    } while (steady_clock::now() - start_time < seconds(1));
+
     // Verify all requirements are met
     EXPECT_TRUE(fcc_->isHealthy());
     EXPECT_TRUE(fcc_->validateAltitudeAccuracy());
@@ -421,11 +425,8 @@ TEST_F(FCCEnhancedTest, FullSystemIntegration) {
     EXPECT_LE(fcc_->getLastExecutionDuration(), 20.0);
     EXPECT_TRUE(BITScheduler::getInstance().getBITStatus());
     
-    // Check timing statistics
-    auto timing_breakdown = FCCTimingValidation::getLatestBreakdown();
-    EXPECT_TRUE(timing_breakdown.cycleTimeCompliant);
-    EXPECT_TRUE(timing_breakdown.loopDelayCompliant);
-    
+    EXPECT_EQ(fcc_->getExecutionBudgetOverrunCount(), 0U);
+
     // Stop systems
     fcc_->stop();
     BITScheduler::getInstance().stop();

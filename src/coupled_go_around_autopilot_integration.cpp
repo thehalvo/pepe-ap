@@ -95,9 +95,6 @@ StatusCode CoupledGoAroundAutopilotIntegration::update(
             current_blend_factor_
         );
         
-        // Send blended commands to FCC
-        fcc_->setControlCommands(current_blended_commands_);
-        
         // Coordinate FADEC commands
         coordinateFADECCommands();
     }

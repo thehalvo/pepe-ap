@@ -1,5 +1,6 @@
 #include "autopilot_flight_director.h"
 #include "afdm_fcc_command_interface.h"
+#include "control_laws.h"
 #include "afd_arinc653_partition_adapter.h"
 #include "timing_validation.h"
 #include "mode_transition_handler.h"
@@ -600,7 +601,7 @@ StatusCode AutopilotFlightDirector::initialize() {
     }
 
     // Reset to initial state
-    active_mode_ = AutopilotMode::NONE;
+    setActiveModeUnlocked(AutopilotMode::NONE);
     fms_lateral_guidance_.reset();
     fms_vertical_guidance_.reset();
     fms_lateral_guidance_timestamp_ = TimePoint{};
@@ -799,7 +800,7 @@ StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
             kFlightDirectorTask,
             RTOSPriority::AUTOPILOT_MODES,
             RTOSTimingCategory::MODE_MANAGEMENT,
-            100U,
+            TimingConstraints::FLIGHT_DIRECTOR_PERIOD.count(),
             2U,
             4096U,
             [this]() { runScheduledFlightDirector(); }
@@ -808,7 +809,7 @@ StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
             kPilotInputProcessingTask,
             RTOSPriority::AUTOPILOT_MODES,
             RTOSTimingCategory::MODE_MANAGEMENT,
-            50U,
+            TimingConstraints::PILOT_INPUT_PERIOD.count(),
             2U,
             2048U,
             [this]() { runScheduledPilotInputProcessing(); }
@@ -917,10 +918,9 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
     }
 
     const ControlCommands commands = generateControlCommands(state, pilot_input);
+    const AutopilotState guidance_state = getCurrentState();
     const StatusCode result = publishCommandToFCC(
-        commands,
-        getActiveMode(),
-        getCurrentState());
+        commands, guidance_state.current_mode, guidance_state);
     if (result != StatusCode::OK && result != StatusCode::NOT_CONFIGURED) {
         AP_LOG_WARNING(
             Subsystem::AUTOPILOT_DIRECTOR,
@@ -1115,7 +1115,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     
     // Update handover validation if in progress
     if (handover_state_.handover_in_progress) {
-        StatusCode handover_update_result = updateHandoverValidation(state);
+        const StatusCode handover_update_result = updateHandoverValidation(state);
         if (handover_update_result != StatusCode::OK) {
             std::cerr << "WARNING: Handover validation failed during processing" << std::endl;
             const StatusCode handover_completion_result =
@@ -1124,6 +1124,29 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
                 return handover_completion_result;
             }
             return handover_update_result;
+        }
+        if (active_mode_ == handover_state_.to_mode &&
+            isHandoverAttitudeUsableUnlocked(state.attitude) && mode_transition_handler_) {
+            const auto transition = mode_transition_handler_->getTransitionState();
+            const bool blend_required = mode_transition_handler_->requiresSmoothTransition(
+                handover_state_.from_mode, handover_state_.to_mode);
+            const bool matching_blend = blend_required &&
+                transition.from_mode == handover_state_.from_mode &&
+                transition.to_mode == handover_state_.to_mode;
+            if (matching_blend && transition.limits_exceeded) {
+                handover_state_.validation_passed = false;
+                if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+                    handover_validator_->abortHandover("Transition attitude or rate limit exceeded");
+                }
+                return completeHandoverValidationUnlocked();
+            }
+            if (!blend_required ||
+                (matching_blend && !transition.in_transition && transition.progress >= 1.0)) {
+                const auto completion = completeHandoverValidationUnlocked();
+                if (completion != StatusCode::OK) {
+                    return completion;
+                }
+            }
         }
     }
     timingValidator.recordPhase("handover_validation_update_complete");
@@ -1291,7 +1314,7 @@ StatusCode AutopilotFlightDirector::executeModeReversionTransition(
             handover_state_.handover_in_progress = false;
         }
 
-        active_mode_ = AutopilotMode::NONE;
+        setActiveModeUnlocked(AutopilotMode::NONE);
         mode_transition_has_occurred_ = true;
         last_mode_change_time_ = std::chrono::steady_clock::now();
 
@@ -1938,7 +1961,7 @@ StatusCode AutopilotFlightDirector::disengageAll() {
     }
 
     // Set active mode to NONE
-    active_mode_ = AutopilotMode::NONE;
+    setActiveModeUnlocked(AutopilotMode::NONE);
     if (previous_mode != AutopilotMode::NONE) {
         mode_transition_has_occurred_ = true;
         last_mode_change_time_ = std::chrono::steady_clock::now();
@@ -2162,7 +2185,7 @@ StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
         if (fms_status != StatusCode::OK) {
             return fms_status;
         }
-        active_mode_ = AutopilotMode::NONE;
+        setActiveModeUnlocked(AutopilotMode::NONE);
         
         // Update mode annunciations
         for (auto& pair : mode_annunciations_) {
@@ -2179,6 +2202,54 @@ StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
     }
     
     return StatusCode::OK;
+}
+
+void AutopilotFlightDirector::setActiveModeUnlocked(AutopilotMode mode) {
+    if (active_mode_ == AutopilotMode::DESCENT && mode != active_mode_ && fcc_command_interface_) {
+        fcc_command_interface_->selectEmergencyBank(this, 0.0);
+    }
+    active_mode_ = mode;
+}
+
+StatusCode AutopilotFlightDirector::setEmergencyDescentBankTarget(Degrees bank) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!fcc_command_interface_) {
+        return StatusCode::NOT_CONFIGURED;
+    }
+    if (bank == 0.0) {
+        return fcc_command_interface_->selectEmergencyBank(this, 0.0);
+    }
+    if (active_mode_ != AutopilotMode::DESCENT) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    const double maximum_bank = emergencyDescentBankLimit(aircraft_config_);
+    if (!std::isfinite(bank) || maximum_bank <= 0.0) {
+        fcc_command_interface_->selectEmergencyBank(this, 0.0);
+        return StatusCode::ERROR_DATA_INVALID;
+    }
+    return fcc_command_interface_->selectEmergencyBank(
+        this, std::clamp(bank, -maximum_bank, maximum_bank));
+}
+
+StatusCode AutopilotFlightDirector::setVNAVGuidance(
+    const VerticalGuidanceCommand& guidance, TimePoint timestamp) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!isFMSVerticalMode(active_mode_)) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (!guidance.guidance_valid ||
+        !isModeTargetRecordUsableUnlocked(
+            AutopilotMode::VERTICAL_SPEED, guidance.target_vertical_speed,
+            ModeTargetSource::FMS, timestamp)) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
+    const StatusCode result = setModeTargetUnlocked(
+        active_mode_, guidance.target_altitude, ModeTargetSource::FMS, timestamp);
+    if (result == StatusCode::OK) {
+        fms_vertical_guidance_ = guidance;
+        fms_vertical_guidance_timestamp_ = timestamp;
+    }
+    return result;
 }
 
 StatusCode AutopilotFlightDirector::setModeTarget(AutopilotMode mode, double target_value) {
@@ -2868,14 +2939,14 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
             const StatusCode restore_result = configureFMSMode(previous_mode);
             if (restore_result != StatusCode::OK) {
                 configureFMSMode(AutopilotMode::NONE);
-                active_mode_ = AutopilotMode::NONE;
+                setActiveModeUnlocked(AutopilotMode::NONE);
             }
             return handover_result;
         }
     }
     
     // Update the active mode
-    active_mode_ = to_mode;
+    setActiveModeUnlocked(to_mode);
     
     // If the mode was armed, clear the armed state
     if (to_mode != AutopilotMode::NONE) {
@@ -3761,7 +3832,7 @@ void AutopilotFlightDirector::updateModeAvailabilityForPhase(FlightPhase phase) 
     if (!isModeValidForPhase(active_mode_, phase)) {
         // Current mode is not valid for this phase, disengage
         AutopilotMode previous_mode = active_mode_;
-        active_mode_ = AutopilotMode::NONE;
+        setActiveModeUnlocked(AutopilotMode::NONE);
         
         // Update mode annunciations
         for (auto& pair : mode_annunciations_) {
@@ -3927,7 +3998,7 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
             current_attitude.pitch = state.attitude.pitch;
             current_attitude.roll = state.attitude.roll;
             current_attitude.yaw = state.attitude.yaw;
-            mode_transition_handler_->updateTransition(current_attitude, 0.02); // 20ms update rate
+            mode_transition_handler_->updateTransition(current_attitude);
             
             // Validate transition
             auto validation = mode_transition_handler_->validateTransition(current_attitude);
@@ -4056,24 +4127,36 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         return StatusCode::NOT_CONFIGURED;
     }
 
+    if (state.current_mode != AutopilotMode::NONE && state.current_mode != active_mode) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (!std::isfinite(state.target_altitude) || !std::isfinite(state.selected_altitude) ||
+        !std::isfinite(state.target_heading) || !std::isfinite(state.selected_heading) ||
+        !std::isfinite(state.target_vertical_speed) ||
+        !std::isfinite(state.selected_vertical_speed) ||
+        !std::isfinite(state.target_airspeed) || !std::isfinite(state.target_speed) ||
+        !std::isfinite(state.selected_speed)) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
     const auto selectTarget = [](double target, double selected) {
-        if (std::isfinite(target) && target != 0.0) {
-            return target;
-        }
-        return std::isfinite(selected) ? selected : 0.0;
+        return target != 0.0 ? target : selected;
     };
-
-    const AutopilotMode reported_mode =
-        state.current_mode != AutopilotMode::NONE ? state.current_mode : active_mode;
-    const AutopilotModeAxes reported_axes = getAutopilotModeAxes(reported_mode);
+    const AutopilotModeAxes reported_axes = getAutopilotModeAxes(active_mode);
 
     AFDMFCCCommandContext context;
-    context.target_altitude_ft = selectTarget(
-        state.target_altitude, state.selected_altitude);
-    context.target_heading_deg = selectTarget(
-        state.target_heading, state.selected_heading);
-    context.target_vertical_speed_fpm = selectTarget(
-        state.target_vertical_speed, state.selected_vertical_speed);
+    if (state.altitude_target_available) {
+        context.target_altitude_ft = selectTarget(state.target_altitude, state.selected_altitude);
+    }
+    if (state.heading_target_available) {
+        context.target_heading_deg = selectTarget(state.target_heading, state.selected_heading);
+        if (context.target_heading_deg < 0.0 || context.target_heading_deg >= 360.0) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+    }
+    if (state.vertical_speed_target_available) {
+        context.target_vertical_speed_fpm = selectTarget(
+            state.target_vertical_speed, state.selected_vertical_speed);
+    }
     context.target_airspeed_kts = selectTarget(
         state.target_airspeed != 0.0 ? state.target_airspeed : state.target_speed,
         state.selected_speed);
@@ -4082,16 +4165,35 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     context.active_vertical_mode = state.vertical_mode;
     context.active_lateral_mode = state.lateral_mode;
     if (context.active_vertical_mode == AutopilotMode::NONE && reported_axes.vertical) {
-        context.active_vertical_mode = reported_mode;
+        context.active_vertical_mode = active_mode;
     }
     if (context.active_lateral_mode == AutopilotMode::NONE && reported_axes.lateral) {
-        context.active_lateral_mode = reported_mode;
+        context.active_lateral_mode = active_mode;
     }
     context.armed_vertical_mode = state.armed_vertical_mode;
     context.armed_lateral_mode = state.armed_lateral_mode;
     context.current_flight_phase = state.current_flight_phase;
     context.autothrottle_engaged = state.at_active;
     context.mode_transition_in_progress = state.mode_transition_in_progress;
+
+    // Zero is a valid selected heading, altitude or vertical speed.
+    if (state.heading_target_available &&
+        (context.active_lateral_mode == AutopilotMode::HEADING_HOLD ||
+         isFMSLateralMode(context.active_lateral_mode))) {
+        context.flags |= AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID;
+    }
+    if (state.altitude_target_available &&
+        (context.active_vertical_mode == AutopilotMode::ALTITUDE_HOLD ||
+         isFMSVerticalMode(context.active_vertical_mode))) {
+        context.flags |= AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID;
+    }
+    if (state.vertical_speed_target_available &&
+        (context.active_vertical_mode == AutopilotMode::VERTICAL_SPEED ||
+         context.active_vertical_mode == AutopilotMode::CLIMB ||
+         context.active_vertical_mode == AutopilotMode::DESCENT ||
+         isFMSVerticalMode(context.active_vertical_mode))) {
+        context.flags |= AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID;
+    }
 
     ModeStatusMessage mode_status_message;
     const StatusCode mode_status_result = validateModeStatusIntegrity(
@@ -4105,15 +4207,32 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         context.autothrottle_engaged,
         context.mode_transition_in_progress,
         mode_status_message);
-    context.mode_status_valid = mode_status_result == StatusCode::OK;
-
-    const StatusCode publish_result = command_interface->publishFromModeAuthority(
-        this, commands, active_mode, context);
-    if (publish_result != StatusCode::OK) {
-        return publish_result;
+    if (mode_status_result != StatusCode::OK) {
+        return mode_status_result;
     }
+    context.mode_status_valid = true;
 
-    return mode_status_result;
+    // Preserve the wire format while transmitting only director guidance.
+    ControlCommands guidance;
+    guidance.pitch = commands.pitch;
+    guidance.roll = commands.roll;
+    guidance.yaw = commands.yaw;
+    guidance.pitch_rate_command = commands.pitch_rate_command;
+    guidance.roll_rate_command = commands.roll_rate_command;
+    guidance.yaw_rate_command = commands.yaw_rate_command;
+    guidance.speed_change_command = commands.speed_change_command;
+    guidance.pitch_angle_command = commands.pitch_angle_command;
+    guidance.bank_angle_command = commands.bank_angle_command;
+    guidance.valid = commands.valid;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fcc_command_interface_ != command_interface) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (active_mode_ != AutopilotMode::NONE && active_mode_ != active_mode) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    return command_interface->publishFromModeAuthority(
+        this, guidance, active_mode, context);
 }
 
 StatusCode AutopilotFlightDirector::configureOverrideHandling(
@@ -4765,7 +4884,7 @@ StatusCode AutopilotFlightDirector::initializeHandoverValidator() {
     validation_config.max_attitude_deviation_deg = 5.0;
     validation_config.deviation_rate_limit_deg_per_s = 10.0;
     validation_config.sampling_interval = std::chrono::milliseconds(10);
-    validation_config.max_handover_duration = std::chrono::milliseconds(3000);
+    validation_config.max_handover_duration = TimingConstraints::HANDOVER_TIMEOUT;
     validation_config.enable_real_time_alerts = true;
     validation_config.enable_predictive_monitoring = true;
     validation_config.log_detailed_telemetry = true;
@@ -4962,7 +5081,7 @@ StatusCode AutopilotFlightDirector::rejectHandoverTransitionUnlocked(
         restored_mode = AutopilotMode::NONE;
     }
 
-    active_mode_ = restored_mode;
+    setActiveModeUnlocked(restored_mode);
     handover_state_.current_attitude = handover_state_.baseline_attitude;
     if (rejected_mode != AutopilotMode::NONE) {
         updateModeAnnunciation(
@@ -5022,7 +5141,8 @@ StatusCode AutopilotFlightDirector::completeHandoverValidationUnlocked() {
     
     // Check final validation status
     const double MAX_ALLOWED_DEVIATION = 5.0;
-    bool validation_passed = validator_result == StatusCode::OK &&
+    bool validation_passed = handover_state_.validation_passed &&
+                             validator_result == StatusCode::OK &&
                              (handover_state_.max_pitch_deviation <= MAX_ALLOWED_DEVIATION &&
                              handover_state_.max_roll_deviation <= MAX_ALLOWED_DEVIATION &&
                              handover_state_.max_yaw_deviation <= MAX_ALLOWED_DEVIATION);
@@ -6233,8 +6353,10 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         pending_mode_request_.is_pending || handover_state_.handover_in_progress ||
         (mode_transition_handler_ && mode_transition_handler_->isTransitionActive());
 
-    const auto targetFor = [this](AutopilotMode mode, double fallback = 0.0) {
-        return getModeTargetUnlocked(mode, fallback);
+    const double unavailable = std::numeric_limits<double>::quiet_NaN();
+    const auto selectedTarget = [](double value, bool& available) {
+        available = std::isfinite(value);
+        return available ? value : 0.0;
     };
 
     state.altitude = previous_aircraft_state_.altitude;
@@ -6242,13 +6364,22 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     state.vertical_speed = previous_aircraft_state_.vertical_speed;
     state.airspeed = previous_aircraft_state_.airspeed;
     state.speed = previous_aircraft_state_.airspeed;
-    state.selected_altitude = targetFor(AutopilotMode::ALTITUDE_HOLD);
-    state.selected_heading = targetFor(AutopilotMode::HEADING_HOLD);
-    state.selected_vertical_speed = targetFor(AutopilotMode::VERTICAL_SPEED);
-    state.selected_speed = targetFor(
+    state.selected_altitude = selectedTarget(
+        getModeTargetUnlocked(AutopilotMode::ALTITUDE_HOLD, unavailable),
+        state.altitude_target_available);
+    state.selected_heading = selectedTarget(
+        getModeTargetUnlocked(AutopilotMode::HEADING_HOLD, unavailable),
+        state.heading_target_available);
+    const auto vertical_speed_mode =
+        active_mode_ == AutopilotMode::CLIMB || active_mode_ == AutopilotMode::DESCENT
+            ? active_mode_ : AutopilotMode::VERTICAL_SPEED;
+    state.selected_vertical_speed = selectedTarget(
+        getVerticalGuidanceTargetUnlocked(vertical_speed_mode, unavailable),
+        state.vertical_speed_target_available);
+    state.selected_speed = getModeTargetUnlocked(
         AutopilotMode::SPEED,
-        targetFor(AutopilotMode::FLIGHT_LEVEL_CHANGE,
-                 targetFor(AutopilotMode::IAS_MACH_HOLD)));
+        getModeTargetUnlocked(AutopilotMode::FLIGHT_LEVEL_CHANGE,
+                              getModeTargetUnlocked(AutopilotMode::IAS_MACH_HOLD)));
     state.target_altitude = state.selected_altitude;
     state.target_heading = state.selected_heading;
     state.target_vertical_speed = state.selected_vertical_speed;
@@ -6264,6 +6395,7 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
             fms_lateral_guidance_timestamp_)) {
         state.selected_heading = fms_lateral_guidance_->target_heading;
         state.target_heading = state.selected_heading;
+        state.heading_target_available = true;
     }
 
     if (isFMSVerticalMode(active_mode_) && fms_vertical_guidance_ &&
@@ -6283,6 +6415,8 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         state.selected_vertical_speed =
             fms_vertical_guidance_->target_vertical_speed;
         state.target_vertical_speed = state.selected_vertical_speed;
+        state.altitude_target_available = true;
+        state.vertical_speed_target_available = true;
     }
 
     if (active_mode_ == AutopilotMode::APPROACH) {
@@ -6291,6 +6425,7 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         if (std::isfinite(approach_heading)) {
             state.selected_heading = approach_heading;
             state.target_heading = approach_heading;
+            state.heading_target_available = true;
         }
 
         const double approach_speed =
@@ -6313,14 +6448,6 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         armed_modes_, active_mode_, true);
     state.armed_vertical_mode = selectArmedMode(
         armed_modes_, active_mode_, false);
-
-    if (active_mode_ == AutopilotMode::CLIMB) {
-        state.target_vertical_speed = getVerticalGuidanceTargetUnlocked(
-            AutopilotMode::CLIMB);
-    } else if (active_mode_ == AutopilotMode::DESCENT) {
-        state.target_vertical_speed = getVerticalGuidanceTargetUnlocked(
-            AutopilotMode::DESCENT);
-    }
 
     return state;
 }

@@ -133,7 +133,11 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     last_published_sequence_ = 0U;
     last_received_sequence_ = 0U;
     last_received_at_ = TimePoint{};
+    emergency_bank_ = 0.0;
     statistics_ = Statistics{};
+    if (mode_authority_owner_) {
+        ++authority_generation_;
+    }
     initialized_ = true;
     statistics_.active = true;
     return StatusCode::OK;
@@ -147,6 +151,9 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
         }
 
         initialized_ = false;
+        emergency_bank_ = 0.0;
+        emergency_bank_selected_at_ = TimePoint{};
+        first_emergency_bank_sequence_ = 0U;
         queue_head_ = 0U;
         queue_size_ = 0U;
         last_received_at_ = TimePoint{};
@@ -181,6 +188,8 @@ StatusCode AFDMFCCCommandInterface::claimModeAuthority(
 
     if (mode_authority_owner_ == nullptr) {
         discardQueuedMessages();
+        ++authority_generation_;
+        last_received_at_ = TimePoint{};
         mode_authority_owner_ = owner;
     }
     return StatusCode::OK;
@@ -198,8 +207,35 @@ StatusCode AFDMFCCCommandInterface::releaseModeAuthority(
     }
 
     discardQueuedMessages();
+    emergency_bank_ = 0.0;
     mode_authority_owner_ = nullptr;
     return StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::selectEmergencyBank(
+    const AutopilotFlightDirector* owner, Degrees bank) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    if (!owner || mode_authority_owner_ != owner) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (bank != emergency_bank_ || now - emergency_bank_selected_at_ >= config_.max_command_age) {
+        first_emergency_bank_sequence_ = next_sequence_number_;
+    }
+    emergency_bank_ = bank;
+    emergency_bank_selected_at_ = now;
+    return StatusCode::OK;
+}
+
+bool AFDMFCCCommandInterface::permitsEmergencyBank(
+    uint64_t authority, uint64_t sequence, Degrees bank) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return initialized_ && mode_authority_owner_ && authority_generation_ == authority &&
+           sequence >= first_emergency_bank_sequence_ && emergency_bank_ == bank &&
+           std::chrono::steady_clock::now() - emergency_bank_selected_at_ < config_.max_command_age;
 }
 
 StatusCode AFDMFCCCommandInterface::publish(
@@ -242,8 +278,21 @@ StatusCode AFDMFCCCommandInterface::publishInternal(
         return StatusCode::ERROR_SEQUENCE_GAP;
     }
 
+    ControlCommands guidance = commands;
+    if (owner) {
+        // A scheduled publication cannot renew the emergency selection.
+        if (active_mode != AutopilotMode::DESCENT ||
+            context.active_lateral_mode != AutopilotMode::NONE ||
+            std::chrono::steady_clock::now() - emergency_bank_selected_at_ >= config_.max_command_age) {
+            emergency_bank_ = 0.0;
+        }
+        if (active_mode == AutopilotMode::DESCENT) {
+            guidance.bank_angle_command = emergency_bank_;
+            guidance.roll = emergency_bank_;
+        }
+    }
     const auto message = createMessage(
-        commands, active_mode, context, next_sequence_number_);
+        guidance, active_mode, context, next_sequence_number_);
     const StatusCode validation_status = validateMessage(
         message, timePointToMicroseconds(std::chrono::steady_clock::now()), true);
     if (validation_status != StatusCode::OK) {
@@ -322,19 +371,24 @@ StatusCode AFDMFCCCommandInterface::publishFrame(
 StatusCode AFDMFCCCommandInterface::receive(
     AFDMFCCCommandMessage& message,
     std::chrono::milliseconds timeout) {
-    return receiveOne(message, timeout, false, false);
+    return receiveOne(message, timeout, false);
 }
 
 StatusCode AFDMFCCCommandInterface::receiveLatest(
     AFDMFCCCommandMessage& message,
     std::chrono::milliseconds timeout) {
-    return receiveOne(message, timeout, true, false);
+    return receiveOne(message, timeout, true);
 }
 
 StatusCode AFDMFCCCommandInterface::receiveLatestForFCC(
     AFDMFCCCommandMessage& message,
-    std::chrono::milliseconds timeout) {
-    return receiveOne(message, timeout, true, true);
+    uint64_t& authority) {
+    return receiveOne(message, std::chrono::milliseconds(0), true, &authority);
+}
+
+uint64_t AFDMFCCCommandInterface::currentAuthority() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return initialized_ && mode_authority_owner_ ? authority_generation_ : 0U;
 }
 
 StatusCode AFDMFCCCommandInterface::peek(AFDMFCCCommandMessage& message) const {
@@ -585,16 +639,20 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
     AFDMFCCCommandMessage& message,
     std::chrono::milliseconds timeout,
     bool use_latest,
-    bool require_mode_authority) {
+    uint64_t* authority) {
     if (timeout.count() < 0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     std::unique_lock<std::mutex> lock(mutex_);
+    // Bind each FCC read to the owner that supplied its queue.
+    if (authority) {
+        *authority = initialized_ && mode_authority_owner_ ? authority_generation_ : 0U;
+    }
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-    if (require_mode_authority && mode_authority_owner_ == nullptr) {
+    if (authority && mode_authority_owner_ == nullptr) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
 

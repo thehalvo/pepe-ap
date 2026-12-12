@@ -24,6 +24,19 @@ constexpr double PILOT_TIMEOUT_DEFAULT = 300.0;        // seconds (5 minutes)
 constexpr double CABIN_ALT_THRESHOLD = 10000.0;        // ft
 constexpr double RAPID_DEPRESS_RATE = 2000.0;          // fpm
 
+namespace {
+
+bool validDescentGuidance(const EmergencyDescentConfig& config) {
+    return std::isfinite(config.target_altitude_ft) &&
+           config.target_altitude_ft >= 0.0 && config.target_altitude_ft <= 45000.0 &&
+           std::isfinite(config.max_descent_rate_fpm) &&
+           config.max_descent_rate_fpm > 0.0 && config.max_descent_rate_fpm <= 10000.0 &&
+           std::isfinite(config.initial_turn_angle_deg) &&
+           std::isfinite(config.max_bank_angle_deg) && config.max_bank_angle_deg >= 0.0;
+}
+
+}
+
 // EmergencyDescentSystem Implementation
 
 EmergencyDescentSystem::EmergencyDescentSystem(const EmergencyDescentConfig& config,
@@ -95,11 +108,7 @@ StatusCode EmergencyDescentSystem::initialize() {
     }
     
     // Validate configuration
-    if (config_.target_altitude_ft< 0 || config_.target_altitude_ft> 45000) {
-        return StatusCode::INVALID_CONFIGURATION;
-    }
-    
-    if (config_.max_descent_rate_fpm <= 0 || config_.max_descent_rate_fpm > 10000) {
+    if (!validDescentGuidance(config_)) {
         return StatusCode::INVALID_CONFIGURATION;
     }
     
@@ -123,7 +132,7 @@ StatusCode EmergencyDescentSystem::initialize() {
 StatusCode EmergencyDescentSystem::update(const AircraftState& aircraft_state,
                                         const CabinPressureMonitoring& cabin_pressure,
                                         const PilotMonitoring& pilot_monitoring) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
@@ -171,17 +180,39 @@ StatusCode EmergencyDescentSystem::update(const AircraftState& aircraft_state,
         if (current_phase_ == EmergencyDescentPhase::TURNING ||
             current_phase_ == EmergencyDescentPhase::DESCENDING) {
             
-            ControlCommands commands = generateDescentCommands(aircraft_state);
-            
-            // Send commands to FCC
-            fcc_->setControlCommands(commands);
+            const auto commands = generateDescentCommands(aircraft_state);
+            const auto link = fcc_->getAFDMCommandInterface();
+            StatusCode command_status;
+            if (!link) {
+                command_status = fcc_->setControlCommands(commands);
+            } else if (link != afd_->getFCCCommandInterface()) {
+                command_status = StatusCode::ERROR_ACCESS_DENIED;
+            } else {
+                const auto state = afd_->getCurrentState();
+                command_status = state.engaged && state.current_mode == AutopilotMode::DESCENT
+                    ? afd_->setEmergencyDescentBankTarget(commands.roll)
+                    : StatusCode::ERROR_INVALID_MODE;
+                if (command_status == StatusCode::OK) {
+                    command_status = afd_->publishCommandToFCC(commands, state.current_mode, state);
+                    if (command_status != StatusCode::OK) {
+                        afd_->setEmergencyDescentBankTarget(0.0);
+                    }
+                }
+            }
+            if (command_status != StatusCode::OK) {
+                if (status_.systems_nominal) {
+                    status_.active_warnings.push_back("EMERGENCY DESCENT COMMAND REJECTED");
+                }
+                status_.systems_nominal = false;
+                return command_status;
+            }
         }
     } else {
         // Monitor for emergency conditions
         EmergencyDescentTrigger trigger = monitorEmergencyConditions(aircraft_state, cabin_pressure, pilot_monitoring);
         
         if (trigger != EmergencyDescentTrigger::NONE && enabled_triggers_[trigger]) {
-            // Trigger emergency descent
+            lock.unlock();
             return triggerEmergencyDescent(trigger);
         }
     }
@@ -232,8 +263,14 @@ StatusCode EmergencyDescentSystem::triggerEmergencyDescent(EmergencyDescentTrigg
         status_.atc_notified = true;
     }
     
-    // Engage autopilot in emergency descent mode
-    afd_->engageMode(AutopilotMode::DESCENT);
+    const auto link = fcc_->getAFDMCommandInterface();
+    const auto engagement = link && link != afd_->getFCCCommandInterface()
+        ? StatusCode::ERROR_ACCESS_DENIED
+        : afd_->engageMode(AutopilotMode::DESCENT);
+    status_.systems_nominal = engagement == StatusCode::OK;
+    if (!status_.systems_nominal) {
+        status_.active_warnings.push_back("EMERGENCY DESCENT COMMAND REJECTED");
+    }
     
     std::string trigger_desc;
     switch (trigger) {
@@ -244,9 +281,10 @@ StatusCode EmergencyDescentSystem::triggerEmergencyDescent(EmergencyDescentTrigg
         case EmergencyDescentTrigger::STRUCTURAL_FAILURE: trigger_desc = "STRUCTURAL DAMAGE"; break;
         default: trigger_desc = "UNKNOWN"; break;
     }
-    status_.active_warnings.push_back("EMERGENCY DESCENT ACTIVE - " + trigger_desc);
-    
-    return StatusCode::SUCCESS;
+    status_.active_warnings.push_back((status_.systems_nominal
+        ? "EMERGENCY DESCENT ACTIVE " : "EMERGENCY DESCENT REQUESTED ") + trigger_desc);
+
+    return engagement;
 }
 
 StatusCode EmergencyDescentSystem::cancelEmergencyDescent(bool pilot_override) {
@@ -268,11 +306,18 @@ StatusCode EmergencyDescentSystem::cancelEmergencyDescent(bool pilot_override) {
     active_trigger_ = EmergencyDescentTrigger::NONE;
     status_.trigger_reason = EmergencyDescentTrigger::NONE;
     
-    // Return control to normal autopilot modes
-    if (pilot_override) {
-        afd_->disengageAutopilot();
-    } else {
-        afd_->engageMode(AutopilotMode::ALTITUDE_HOLD);
+    // Do not engage a mode after the pilot or another director has taken control.
+    const auto link = fcc_->getAFDMCommandInterface();
+    if ((!link || link == afd_->getFCCCommandInterface()) &&
+        afd_->getActiveMode() == AutopilotMode::DESCENT) {
+        if (link) {
+            afd_->setEmergencyDescentBankTarget(0.0);
+        }
+        if (pilot_override) {
+            afd_->disengageAutopilot();
+        } else {
+            afd_->engageMode(AutopilotMode::ALTITUDE_HOLD);
+        }
     }
     
     // Clear warnings
@@ -335,8 +380,11 @@ StatusCode EmergencyDescentSystem::updateConfiguration(const EmergencyDescentCon
     if (descent_active_) {
         return StatusCode::ERROR_ACCESS_DENIED; // Cannot change config during descent
     }
-    
+    if (!validDescentGuidance(config)) {
+        return StatusCode::INVALID_CONFIGURATION;
+    }
     config_ = config;
+    status_.target_altitude_ft = config_.target_altitude_ft;
     return StatusCode::SUCCESS;
 }
 
@@ -481,8 +529,8 @@ ControlCommands EmergencyDescentSystem::generateDescentCommands(const AircraftSt
     switch (current_phase_) {
         case EmergencyDescentPhase::TURNING:
             // Initial turn away from airway
-            commands.roll = config_.initial_turn_angle_deg > 0 ? 
-                                      config_.max_bank_angle_deg : -config_.max_bank_angle_deg;
+            commands.roll = config_.initial_turn_angle_deg == 0.0 ? 0.0 :
+                std::copysign(config_.max_bank_angle_deg, config_.initial_turn_angle_deg);
             commands.pitch = -5.0; // Start descent
             commands.speed_change_command = 0.0;   // Idle thrust
             commands.speed_change_command = 1.0; // Full speedbrakes
@@ -710,7 +758,7 @@ StatusCode EmergencyDescentMonitor::initialize() {
 }
 
 StatusCode EmergencyDescentMonitor::updateMonitoring(const AircraftState& aircraft_state,
-                                                   const SystemHealth& system_health) {
+                                                   const EmergencyDescentHealth& system_health) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (!initialized_) {

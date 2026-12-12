@@ -611,6 +611,8 @@ StatusCode FlightControlComputer::initialize() {
     
     // Reset metrics
     cpu_utilization_ = 0.0;
+    latency_measurement_valid_ = false;
+    current_input_output_latency_ = 0.0;
     cpu_utilization_measurement_valid_ = false;
     processor_utilization_meter_.reset();
     last_cycle_time_ = 0.0;
@@ -625,7 +627,8 @@ StatusCode FlightControlComputer::initialize() {
     watchdog_event_latched_.store(false, std::memory_order_relaxed);
     sensor_data_event_latched_.store(false, std::memory_order_relaxed);
     sensor_timing_event_latched_.store(false, std::memory_order_relaxed);
-    health_check_event_latched_.store(false, std::memory_order_relaxed);
+    recorded_health_failures_ = 0;
+    recorded_active_channels_ = 0;
     fault_detection_event_latched_.store(false, std::memory_order_relaxed);
     fault_detector_timing_event_latched_.store(false, std::memory_order_relaxed);
     timing_violation_latched_.store(false, std::memory_order_relaxed);
@@ -782,8 +785,16 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Memory protection enabled for FCC control loop");
 
-    running_ = true;
-    cpu_utilization_measurement_valid_ = false;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        control_commands_ = ControlCommands{};
+        autopilot_commands_ = ControlCommands{};
+        latency_measurement_valid_ = false;
+        current_input_output_latency_ = 0.0;
+        input_output_latency_event_latched_ = false;
+        cpu_utilization_measurement_valid_ = false;
+        running_ = true;
+    }
     processor_utilization_meter_.reset();
     if (use_rtos_task) {
         rtos_task_managed_ = true;
@@ -939,16 +950,23 @@ WatchdogStatus FlightControlComputer::getWatchdogStatus() const {
 // Set the active autopilot mode
 StatusCode FlightControlComputer::setMode(AutopilotMode mode) {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    return setModeUnlocked(mode);
+}
 
+StatusCode FlightControlComputer::setModeUnlocked(AutopilotMode mode) {
     if (afdm_command_interface_) {
         pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
         return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (!AFDMFCCCommandInterface::isModeValid(static_cast<uint32_t>(mode))) {
+        return StatusCode::ERROR_INVALID_MODE;
     }
 
     // Check if mode is actually changing
     if (mode != current_mode_) {
         AutopilotMode previous_mode = current_mode_;
         current_mode_ = mode;
+        autopilot_pitch_guidance_ = 0.0;
         afdm_mode_status_valid_ = false;
         afdm_autopilot_engaged_ = mode != AutopilotMode::NONE;
         afdm_flight_director_active_ = mode != AutopilotMode::NONE;
@@ -986,6 +1004,10 @@ FCCModeAuthorityOwner FlightControlComputer::getModeAuthorityOwner() const {
 // Get the current autopilot mode
 AutopilotMode FlightControlComputer::getMode() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (afdm_command_interface_ &&
+        afdm_command_interface_->currentAuthority() != afdm_authority_generation_) {
+        return AutopilotMode::NONE;
+    }
     return current_mode_;
 }
 
@@ -1145,6 +1167,7 @@ StatusCode FlightControlComputer::updateSensorDataInternal(
             ? *channel_data
             : std::vector<SensorData>{};
         sensor_input_rejected_ = false;
+        capturePendingTargetsUnlocked();
     }
 
     return StatusCode::OK;
@@ -1331,6 +1354,64 @@ ControlCommands FlightControlComputer::getAutopilotCommands() const {
     return autopilot_commands_;
 }
 
+Degrees FlightControlComputer::getAutopilotPitchGuidance() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (afdm_command_interface_ &&
+        afdm_command_interface_->currentAuthority() != afdm_authority_generation_) {
+        return 0.0;
+    }
+    return autopilot_pitch_guidance_;
+}
+
+FMSGuidanceTargets FlightControlComputer::selectedGuidanceUnlocked() const {
+    FMSGuidanceTargets guidance;
+    guidance.target_altitude_ft = target_altitude_;
+    guidance.target_heading_deg = target_heading_;
+    guidance.target_vertical_speed_fpm = target_vertical_speed_;
+    guidance.target_airspeed_kts = target_airspeed_;
+    guidance.vertical_mode = active_vertical_mode_;
+    guidance.lateral_mode = active_lateral_mode_;
+    if (current_mode_ == AutopilotMode::DESCENT && active_lateral_mode_ == AutopilotMode::NONE &&
+        emergency_descent_bank_ != 0.0 && afdm_command_interface_ &&
+        afdm_command_interface_->permitsEmergencyBank(
+            afdm_authority_generation_, last_afdm_command_sequence_, emergency_descent_bank_)) {
+        guidance.emergency_descent_bank_deg = emergency_descent_bank_;
+    }
+    return guidance;
+}
+
+ControlCommands FlightControlComputer::computeVotedCommands(
+    const SensorData& sensor_data,
+    const std::vector<SensorData>& channel_sensor_data,
+    MultiFCCHardwareArchitecture* architecture,
+    AutopilotMode mode,
+    const FMSGuidanceTargets& guidance) {
+    AP_REQUIREMENT_TRACE("FR-FCC-01", "Run the channel control laws for each accepted input");
+    AP_REQUIREMENT_TRACE("IR-FCC-05", "Obtain a current vote from the configured channels");
+    if (architecture) {
+        architecture->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
+                                 guidance.target_vertical_speed_fpm);
+        return architecture->process(channel_sensor_data, mode, guidance);
+    }
+    redundancy_manager_->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
+                                    guidance.target_vertical_speed_fpm);
+    return redundancy_manager_->process(sensor_data, mode, guidance);
+}
+
+ControlCommands FlightControlComputer::evaluateSimulationCommands() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (running_) {
+        return control_commands_;
+    }
+    synchronizeDirectorAuthorityUnlocked();
+    if (multi_fcc_architecture_ || sensor_input_rejected_ ||
+        current_sensor_data_.timestamp == TimePoint{} || !healthy_ || isInSafeState()) {
+        return ControlCommands{};
+    }
+    return computeVotedCommands(current_sensor_data_, channel_sensor_data_, nullptr,
+                                current_mode_, selectedGuidanceUnlocked());
+}
+
 // Get the FCC health status with integrated BIT results
 bool FlightControlComputer::isHealthy() const {
     bool base_healthy = false;
@@ -1347,12 +1428,12 @@ bool FlightControlComputer::isHealthy() const {
     }
     
     // Check timing requirements
-    if (!validateLatencyRequirement()) {
+    if (latency_measurement_valid_ && !validateLatencyRequirement()) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "FCC timing warning: Loop delay exceeds 40ms requirement");
     }
     
     // Check CPU utilization
-    if (!validateCpuUtilization()) {
+    if (cpu_utilization_measurement_valid_ && !validateCpuUtilization()) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "FCC timing warning: CPU utilization exceeds 70% threshold");
     }
     
@@ -1490,6 +1571,7 @@ void FlightControlComputer::controlLoop() {
     TimePoint sensor_data_timestamp;
     TimePoint last_latency_sensor_timestamp;
     TimePoint previous_cycle_start_time;
+    const auto performance_monitor = certification_manager_->getPerformanceMonitor();
     
     // Main control loop
     while (running_ &&
@@ -1573,12 +1655,7 @@ void FlightControlComputer::controlLoop() {
         }
         previous_cycle_start_time = start_time;
         
-        // Start loop delay measurement for certification
-        uint64_t cycle_id = iteration_count + 1;
-        if (certification_manager_) {
-            certification_manager_->getLoopDelayValidator()->startMeasurement(cycle_id);
-        }
-
+        const uint64_t cycle_id = iteration_count + 1;
         const StatusCode afdm_command_status = runtime_checkpoint()
             ? processAFDMCommandInterface()
             : StatusCode::ERROR_TIMEOUT;
@@ -1592,21 +1669,11 @@ void FlightControlComputer::controlLoop() {
                 static_cast<double>(static_cast<int>(afdm_command_status)), 0.0});
         }
 
-        ControlCommands afdm_autopilot_commands;
-        bool afdm_command_available = false;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            afdm_autopilot_commands = autopilot_commands_;
-            afdm_command_available = afdm_command_available_;
-            afdm_command_available_ = false;
-        }
-        
         // Process sensor data
         SensorData sensor_data;
         std::vector<SensorData> channel_sensor_data;
         AutopilotMode mode;
-        Feet target_altitude_snapshot = 0.0;
-        Degrees target_heading_snapshot = 0.0;
+        FMSGuidanceTargets fms_guidance;
         bool sensor_input_rejected = false;
         std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface;
         std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture;
@@ -1616,12 +1683,12 @@ void FlightControlComputer::controlLoop() {
             std::lock_guard<std::mutex> lock(data_mutex_);
             copyControlLoopSensorData(current_sensor_data_, sensor_data);
             channel_sensor_data = channel_sensor_data_;
+            synchronizeDirectorAuthorityUnlocked();
             mode = current_mode_;
             sensor_input_rejected = sensor_input_rejected_;
             fms_nav_interface = fms_nav_interface_;
             multi_fcc_architecture = multi_fcc_architecture_;
-            target_altitude_snapshot = target_altitude_;
-            target_heading_snapshot = target_heading_;
+            fms_guidance = selectedGuidanceUnlocked();
             
             // Record sensor data timestamp for latency tracking
             sensor_data_timestamp = sensor_data.timestamp;
@@ -1629,11 +1696,6 @@ void FlightControlComputer::controlLoop() {
         auto sensor_end = steady_clock::now();
         const bool sensor_data_available = sensor_data_timestamp != TimePoint();
         
-        // Record loop delay timestamp for sensor input
-        if (certification_manager_) {
-            certification_manager_->getLoopDelayValidator()->recordTimestamp(
-                cycle_id, DelayMeasurementPoint::SENSOR_INPUT_RECEIVED, sensor_start);
-        }
         timing_breakdown.sensorReadTime = 
             duration_cast<duration<double, std::milli>>(sensor_end - sensor_start).count();
         
@@ -1648,8 +1710,6 @@ void FlightControlComputer::controlLoop() {
         auto validation_end = steady_clock::now();
         timing_breakdown.dataValidationTime = 
             duration_cast<duration<double, std::milli>>(validation_end - validation_start).count();
-
-        FMSGuidanceTargets fms_guidance;
 
         if (runtime_checkpoint() && sensor_data_available && fms_nav_interface) {
             const auto navigation_start = steady_clock::now();
@@ -1668,7 +1728,7 @@ void FlightControlComputer::controlLoop() {
                     static_cast<double>(static_cast<int>(navigation_status)), 0.0});
             }
 
-            if (usesFMSLateralGuidance(mode)) {
+            if (usesFMSLateralGuidance(fms_guidance.lateral_mode)) {
                 const auto lateral_guidance = fms_nav_interface->getLateralGuidance();
                 if (lateral_guidance &&
                     fms_nav_interface->validateGuidance(
@@ -1692,7 +1752,7 @@ void FlightControlComputer::controlLoop() {
                 }
             }
 
-            if (usesFMSVerticalGuidance(mode)) {
+            if (usesFMSVerticalGuidance(fms_guidance.vertical_mode)) {
                 const auto vertical_guidance = fms_nav_interface->getVerticalGuidance();
                 if (vertical_guidance &&
                     fms_nav_interface->validateGuidance(
@@ -1722,7 +1782,7 @@ void FlightControlComputer::controlLoop() {
         auto health_start = steady_clock::now();
         {
             if (runtime_checkpoint() && sensor_data_available) {
-                performHealthCheck();
+                performHealthCheck(static_cast<uint32_t>(cycle_id));
             }
         }
         
@@ -1775,10 +1835,6 @@ void FlightControlComputer::controlLoop() {
         if (runtime_checkpoint() && sensor_data_available &&
             sensor_processing_status == StatusCode::OK &&
             !sensor_input_rejected && healthy_) {
-            if (certification_manager_) {
-                certification_manager_->getLoopDelayValidator()->recordTimestamp(
-                    cycle_id, DelayMeasurementPoint::PROTECTION_SYSTEM_START);
-            }
 
             AircraftState protection_state;
             {
@@ -1807,10 +1863,6 @@ void FlightControlComputer::controlLoop() {
                 }
             }
 
-            if (certification_manager_) {
-                certification_manager_->getLoopDelayValidator()->recordTimestamp(
-                    cycle_id, DelayMeasurementPoint::PROTECTION_SYSTEM_END);
-            }
 
             if (protection_update_status != StatusCode::OK) {
                 healthy_ = false;
@@ -1823,6 +1875,7 @@ void FlightControlComputer::controlLoop() {
 
         // Generate control commands if healthy via redundancy manager
         ControlCommands commands;
+        ControlCommands voted_commands;
         bool failover_transient_output = false;
         bool safe_state_active = false;
         auto control_start = steady_clock::now();
@@ -1866,69 +1919,24 @@ void FlightControlComputer::controlLoop() {
             } else if (runtime_checkpoint() && healthy_ && sensor_data_available &&
                        sensor_processing_status == StatusCode::OK &&
                        !sensor_input_rejected) {
-                Feet active_target_altitude;
-                Degrees active_target_heading;
-                double active_target_vertical_speed;
                 {
                     std::lock_guard<std::mutex> lock(data_mutex_);
-                    active_target_altitude = target_altitude_;
-                    active_target_heading = target_heading_;
-                    active_target_vertical_speed = target_vertical_speed_;
-
-                    if (fms_guidance.lateral_valid) {
-                        active_target_heading = fms_guidance.target_heading_deg;
-                    }
-                    if (fms_guidance.vertical_valid) {
-                        active_target_altitude = fms_guidance.target_altitude_ft;
-                        active_target_vertical_speed =
-                            fms_guidance.target_vertical_speed_fpm;
-                    }
-
                     if (control_law_) {
                         control_law_->getPitchControlLaw().setTargetAltitude(
-                            active_target_altitude);
+                            fms_guidance.target_altitude_ft);
                         control_law_->getPitchControlLaw().setTargetVerticalSpeed(
-                            active_target_vertical_speed);
+                            fms_guidance.target_vertical_speed_fpm);
                         control_law_->getRollControlLaw().setTargetHeading(
-                            active_target_heading);
+                            fms_guidance.target_heading_deg);
                         control_law_->setFMSGuidance(fms_guidance);
                     }
-
-                    if (multi_fcc_architecture) {
-                        multi_fcc_architecture->setTargets(
-                            active_target_altitude,
-                            active_target_heading,
-                            active_target_vertical_speed);
-                    } else if (redundancy_manager_) {
-                        redundancy_manager_->setTargets(
-                            active_target_altitude,
-                            active_target_heading,
-                            active_target_vertical_speed);
-                    }
                 }
 
-                ControlCommands autopilot_cmds;
-                if (afdm_command_available) {
-                    autopilot_cmds = afdm_autopilot_commands;
-                } else if (multi_fcc_architecture) {
-                    autopilot_cmds = multi_fcc_architecture->process(
-                        channel_sensor_data, mode, fms_guidance);
-                } else {
-                    autopilot_cmds = redundancy_manager_->process(
-                        sensor_data,
-                        mode,
-                        fms_guidance);
-                }
+                // Guidance can change the references, never the source of the vote.
+                voted_commands = computeVotedCommands(
+                    sensor_data, channel_sensor_data, multi_fcc_architecture.get(),
+                    mode, fms_guidance);
 
-                // Store autopilot commands for integration
-                {
-                    std::lock_guard<std::mutex> lock(data_mutex_);
-                    autopilot_commands_ = autopilot_cmds;
-                }
-
-                // Integrate with pilot inputs if pilot input processing is active
-                // Check if pilot inputs have been received recently
-                bool use_pilot_inputs = false;
                 {
                     std::lock_guard<std::mutex> lock(data_mutex_);
                     auto now = steady_clock::now();
@@ -1938,18 +1946,11 @@ void FlightControlComputer::controlLoop() {
                     const auto input_age_limit_ms = static_cast<long>(std::max(
                         cycle_time_ms_ * 2.0,
                         APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS));
-                    use_pilot_inputs = pilot_input_state_.inputs_valid &&
+                    const bool use_pilot_inputs = pilot_input_state_.inputs_valid &&
                         pilot_input_age < input_age_limit_ms;
-
-                    if (use_pilot_inputs) {
-                        // Integrate pilot inputs with autopilot commands (lock already held)
-                        commands = integrateControlInputsInternal(sensor_data.state);
-                    }
-                }
-
-                if (!use_pilot_inputs) {
-                    // No recent pilot inputs - use autopilot commands directly
-                    commands = autopilot_cmds;
+                    commands = use_pilot_inputs
+                        ? integrateControlInputsInternal(voted_commands)
+                        : voted_commands;
                 }
             } else {
                 // If not healthy, generate safe commands (neutral controls)
@@ -1977,7 +1978,7 @@ void FlightControlComputer::controlLoop() {
 
         }
 
-        // Store the generated commands and simulate actuator command time
+        TimePoint actuator_sent{};
         auto actuator_start = steady_clock::now();
         const auto actuator_commit_time = steady_clock::now();
         const bool actuator_commit_permitted =
@@ -2001,7 +2002,9 @@ void FlightControlComputer::controlLoop() {
                     ? control_surface_actuator_manager_->sendFailoverCommands(surface_deflections)
                     : control_surface_actuator_manager_->sendCommands(surface_deflections);
                 last_physical_failover_count_ = failover_count;
-                if (actuator_status != StatusCode::OK) {
+                if (actuator_status == StatusCode::OK) {
+                    actuator_sent = steady_clock::now();
+                } else {
                     safety_event_recorder_.tryRecord({
                         FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE,
                         static_cast<uint32_t>(cycle_id),
@@ -2010,6 +2013,7 @@ void FlightControlComputer::controlLoop() {
             }
 
             std::lock_guard<std::mutex> lock(data_mutex_);
+            autopilot_commands_ = voted_commands;
             control_commands_ = commands;
         }
         auto actuator_end = steady_clock::now();
@@ -2026,15 +2030,6 @@ void FlightControlComputer::controlLoop() {
             updateCockpitDisplayStatus();
         }
 
-        // Complete loop delay measurement for certification
-        if (certification_manager_) {
-            certification_manager_->getLoopDelayValidator()->recordTimestamp(
-                cycle_id, DelayMeasurementPoint::ACTUATOR_COMMAND_SENT, actuator_end);
-            
-            certification_manager_->getLoopDelayValidator()->completeMeasurement(
-                cycle_id, current_state_.flight_phase, mode, 
-                (fep_ != nullptr && fep_->isEnabled()));
-        }
         timing_breakdown.actuatorCommandTime = 
             duration_cast<duration<double, std::milli>>(actuator_end - actuator_start).count();
         
@@ -2065,8 +2060,6 @@ void FlightControlComputer::controlLoop() {
         execution_time = end_time - start_time;
         execution_time_ms =
             duration<double, std::milli>(execution_time).count();
-        last_execution_duration_ms_ = execution_time_ms;
-        timing_breakdown.totalCycleTime = execution_time_ms;
         if (cycle_budget.expired(end_time) ||
             watchdog_timeout_latched_->load(std::memory_order_acquire)) {
             report_cycle_budget_overrun(end_time);
@@ -2088,26 +2081,23 @@ void FlightControlComputer::controlLoop() {
         const auto processor_sample = processor_utilization_meter_.sample();
         if (processor_sample.has_value()) {
             cpu_utilization_ = processor_sample->utilization_percent;
-            cpu_utilization_measurement_valid_ = true;
         }
+        cpu_utilization_measurement_valid_ = processor_sample.has_value();
 
         // Calculate end-to-end loop delay (sensor timestamp to actuator command)
-        const bool new_sensor_sample = sensor_data_available &&
-            sensor_data_timestamp != last_latency_sensor_timestamp;
+        const bool new_sensor_sample = sensor_data_available && !sensor_input_rejected &&
+            sensor_processing_status == StatusCode::OK && actuator_sent != TimePoint{} &&
+            sensor_data_timestamp > last_latency_sensor_timestamp && sensor_data_timestamp <= actuator_sent;
+        timing_breakdown.loopDelayMeasured = new_sensor_sample;
         if (new_sensor_sample) {
             const double total_delay = duration<double, std::milli>(
-                actuator_end - sensor_data_timestamp).count();
+                actuator_sent - sensor_data_timestamp).count();
             current_input_output_latency_ = static_cast<Milliseconds>(total_delay);
+            latency_measurement_valid_.store(true, std::memory_order_release);
             timing_breakdown.totalLoopDelay = total_delay;
+            timing_breakdown.sensorInputTime = sensor_data_timestamp;
             last_latency_sensor_timestamp = sensor_data_timestamp;
         }
-        
-        // Validate timing requirements
-        timing_breakdown.cycleTimeCompliant = (timing_breakdown.totalCycleTime <= 20.0);
-        timing_breakdown.loopDelayCompliant = (timing_breakdown.totalLoopDelay <= 40.0);
-        
-        // Record timing breakdown
-        FCCTimingValidation::recordTimingBreakdown(timing_breakdown);
         
         if (cpu_utilization_measurement_valid_ &&
             cpu_utilization_.load(std::memory_order_relaxed) > CPU_UTILIZATION_THRESHOLD &&
@@ -2133,8 +2123,8 @@ void FlightControlComputer::controlLoop() {
             input_output_latency_event_latched_.store(false, std::memory_order_relaxed);
         }
 
-        recordAccuracyMetrics(sensor_data, mode, target_altitude_snapshot,
-                              target_heading_snapshot);
+        recordAccuracyMetrics(sensor_data, mode, fms_guidance.target_altitude_ft,
+                              fms_guidance.target_heading_deg);
         if ((mode == AutopilotMode::ALTITUDE_HOLD || mode == AutopilotMode::APPROACH) &&
             std::abs(current_altitude_error_.load(std::memory_order_relaxed)) > 50.0 &&
             !altitude_accuracy_event_latched_.exchange(true, std::memory_order_relaxed)) {
@@ -2158,30 +2148,48 @@ void FlightControlComputer::controlLoop() {
             heading_accuracy_event_latched_.store(false, std::memory_order_relaxed);
         }
         
-        // Record certification metrics
-        if (certification_manager_) {
-            // Record tracking accuracy sample
-            certification_manager_->getTrackingAccuracyValidator()->recordSample(
-                target_altitude_, current_state_.altitude,
-                target_heading_, current_state_.heading,
-                current_state_.flight_phase,
-                0.0,  // Turbulence level (would come from sensor data in real implementation)
-                WindConditions{}
-            );
-            
-            // Record CPU utilization sample
-            certification_manager_->getCpuUtilizationMonitor()->recordSample(
-                current_state_.flight_phase, mode,
-                (fep_ != nullptr && fep_->isEnabled()),
-                last_cycle_time_
-            );
+        FCCCycleObservation observation{};
+        observation.cycle_id = cycle_id;
+        observation.phase = sensor_data.state.flight_phase;
+        observation.mode = mode;
+        observation.conditions = sensor_data.state.environmental_condition;
+        observation.protection_active = fep_ && fep_->isEnabled();
+        if (processor_sample) {
+            observation.cpu_percent = processor_sample->utilization_percent;
         }
-        
+        if (new_sensor_sample) {
+            observation.sensor_input = sensor_data_timestamp;
+            observation.actuator_sent = actuator_sent;
+            observation.altitude_hold = fms_guidance.vertical_mode == AutopilotMode::ALTITUDE_HOLD;
+            observation.heading_hold = fms_guidance.lateral_mode == AutopilotMode::HEADING_HOLD;
+            observation.target_altitude = fms_guidance.target_altitude_ft;
+            observation.target_heading = fms_guidance.target_heading_deg;
+            observation.altitude = sensor_data.state.altitude;
+            observation.heading = sensor_data.state.heading;
+        }
+        observation.cycle_end = steady_clock::now();
+        observation.execution_ms = duration<double, std::milli>(observation.cycle_end - start_time).count();
+        performance_monitor->recordCycle(observation);
+
         ++iteration_count;
 
         if (periodic_schedule_initialized) {
             recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
         }
+
+        // Include monitoring and reporting in the cycle, excluding the scheduled wait.
+        const auto cycle_complete = steady_clock::now();
+        execution_time = cycle_complete - start_time;
+        last_execution_duration_ms_ = duration<double, std::milli>(execution_time).count();
+        if (cycle_budget.expired(cycle_complete)) {
+            report_cycle_budget_overrun(cycle_complete);
+        }
+        timing_breakdown.totalCycleTime = duration<double, std::milli>(execution_time).count();
+        timing_breakdown.cycleTimeCompliant = timing_breakdown.totalCycleTime <= CONTROL_LOOP_MAXIMUM_MS;
+        timing_breakdown.loopDelayCompliant = new_sensor_sample &&
+            timing_breakdown.totalLoopDelay <= FCCLoopDelayValidator::MAX_LOOP_DELAY_REQUIREMENT;
+        FCCTimingValidation::recordTimingBreakdown(timing_breakdown);
+        recordControlCycleDuration(execution_time);
         }
 
         // Check if we're exceeding our timing budget
@@ -2198,10 +2206,6 @@ void FlightControlComputer::controlLoop() {
                 next_execution_time += cycle_duration;
             }
         } else {
-            // Calculate remaining time in this cycle
-            auto sleep_time = cycle_duration - execution_time;
-            
-            // Update next execution time
             next_execution_time += cycle_duration;
         }
 
@@ -2424,58 +2428,42 @@ ControlCommands FlightControlComputer::generateControlCommands() {
 }
 
 // Check for failures and update health status
-void FlightControlComputer::performHealthCheck() {
-    AP_REQUIREMENT_TRACE("FCC-3.4", "Monitor internal hardware status and run built-in tests");
-    
-    // 1. Check sensor data validity
-    bool sensor_data_valid = validateCurrentSensorData();
-    
-    // 2. Monitor internal hardware status
-    HardwareStatus hw_status = checkHardwareStatus();
-    
-    const BITResult bit_result = BITScheduler::getInstance().getBITStatus()
-        ? BITResult::PASS
-        : BITResult::FAIL;
-    
-    // 4. Check if timing requirements are met
-    const bool timing_compliant = validateTimingRequirements();
-    
-    // 5. Check if jitter requirements are met
-    const bool jitter_compliant = validateJitterRequirements();
-    
-    // 5. Monitor subcomponent health
-    const bool subcomponent_health = checkSubcomponentHealth();
-    
-    const bool cpu_healthy = validateCpuUtilization();
-    
-    // Check redundancy manager health
-    const bool redundancy_healthy = redundancy_manager_->isNormal();
-    const int active_channels = redundancy_manager_->getActiveChannelCount();
+void FlightControlComputer::performHealthCheck(uint32_t cycle_id) {
+    AP_REQUIREMENT_TRACE("FCC-3.4", "Monitor internal hardware status and run built in tests");
 
-    // Overall health status determination
-    const bool system_healthy = sensor_data_valid &&
-        (hw_status == HardwareStatus::NORMAL) &&
-        (bit_result == BITResult::PASS) && subcomponent_health && redundancy_healthy;
+    using Failure = FCCHealthFailure;
+    uint32_t failures = 0;
+    if (!validateCurrentSensorData()) failures |= Failure::SENSOR;
+    if (checkHardwareStatus() != HardwareStatus::NORMAL) failures |= Failure::HARDWARE;
+    if (!BITScheduler::getInstance().getBITStatus()) failures |= Failure::BIT;
+    if (!control_law_) failures |= Failure::SUBCOMPONENT | Failure::CONTROL_LAW_MISSING;
+    if (!fault_detector_) failures |= Failure::SUBCOMPONENT | Failure::FAULT_DETECTOR_MISSING;
+    if (!redundancy_manager_ || !redundancy_manager_->isHealthy()) {
+        failures |= Failure::SUBCOMPONENT | Failure::REDUNDANCY_MANAGER_UNHEALTHY;
+    }
+    if (!redundancy_manager_ || !redundancy_manager_->isNormal()) failures |= Failure::REDUNDANCY;
+
+    const bool system_healthy = failures == 0;
     healthy_.store(system_healthy, std::memory_order_relaxed);
 
-    if (!system_healthy) {
-        uint32_t failure_flags = 0;
-        failure_flags |= sensor_data_valid ? 0U : (1U << 0U);
-        failure_flags |= hw_status == HardwareStatus::NORMAL ? 0U : (1U << 1U);
-        failure_flags |= bit_result == BITResult::PASS ? 0U : (1U << 2U);
-        failure_flags |= timing_compliant ? 0U : (1U << 3U);
-        failure_flags |= jitter_compliant ? 0U : (1U << 4U);
-        failure_flags |= subcomponent_health ? 0U : (1U << 5U);
-        failure_flags |= cpu_healthy ? 0U : (1U << 6U);
-        failure_flags |= redundancy_healthy ? 0U : (1U << 7U);
-        if (!health_check_event_latched_.exchange(true, std::memory_order_relaxed)) {
-            safety_event_recorder_.tryRecord({
-                FCCSafetyEventCode::HEALTH_CHECK_FAILED, 0,
-                static_cast<double>(failure_flags),
-                static_cast<double>(active_channels)});
+    // These observations have separate timing and resource monitors.
+    if (!fault_detector_ || !validateTimingRequirements()) failures |= Failure::TIMING;
+    if (!validateJitterRequirements()) failures |= Failure::JITTER;
+    if (!validateCpuUtilization()) failures |= Failure::CPU;
+    if (system_healthy) {
+        recorded_health_failures_ = 0;
+        return;
+    }
+
+    // Keep callbacks off the control thread. Retry a changed event if the queue was full.
+    const int active_channels = redundancy_manager_ ? redundancy_manager_->getActiveChannelCount() : 0;
+    if (failures != recorded_health_failures_ || active_channels != recorded_active_channels_) {
+        if (safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::HEALTH_CHECK_FAILED, cycle_id,
+                static_cast<double>(failures), static_cast<double>(active_channels)})) {
+            recorded_health_failures_ = failures;
+            recorded_active_channels_ = active_channels;
         }
-    } else {
-        health_check_event_latched_.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -2527,6 +2515,8 @@ void FlightControlComputer::setTargets(Feet altitude, Degrees heading, double ve
     target_altitude_ = altitude;
     target_heading_ = heading;
     target_vertical_speed_ = vertical_speed;
+    pending_target_capture_ &= ~(AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID |
+                                 AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID);
     current_heading_error_.store(0.0);
     filtered_heading_error_.store(0.0);
 
@@ -2536,7 +2526,7 @@ void FlightControlComputer::setTargets(Feet altitude, Degrees heading, double ve
         control_law_->getRollControlLaw().setTargetHeading(heading);
     }
 
-    if (redundancy_manager_) {
+    if (!running_ && redundancy_manager_) {
         redundancy_manager_->setTargets(altitude, heading, vertical_speed);
     }
     
@@ -2544,6 +2534,24 @@ void FlightControlComputer::setTargets(Feet altitude, Degrees heading, double ve
                 "Target values set: altitude=" + std::to_string(altitude) + 
                 " ft, heading=" + std::to_string(heading) + 
                 " deg, vertical_speed=" + std::to_string(vertical_speed) + " ft/min");
+}
+
+StatusCode FlightControlComputer::setVerticalTargets(
+    AutopilotMode mode, Feet altitude, double vertical_speed) {
+    if (!getAutopilotModeAxes(mode).vertical) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (!std::isfinite(altitude) || !std::isfinite(vertical_speed)) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    const StatusCode status = setModeUnlocked(mode);
+    if (status == StatusCode::OK) {
+        target_altitude_ = altitude;
+        target_vertical_speed_ = vertical_speed;
+        pending_target_capture_ &= ~AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID;
+    }
+    return status;
 }
 
 // Get altitude tracking accuracy
@@ -2623,42 +2631,26 @@ bool FlightControlComputer::validateHeadingAccuracy() const {
 bool FlightControlComputer::validateLatencyRequirement() const {
     AP_REQUIREMENT_TRACE("FCC-1.2.1", "Validate total loop delay ≤ 40ms");
     
-    Milliseconds latency = current_input_output_latency_.load();
-    bool valid = latency <= LOOP_DELAY_REQUIREMENT;
-    
-    if (!valid) {
-        AP_LOG_WARNING_FMT(Subsystem::FLIGHT_CONTROL,
-                      "Loop delay %.1f ms exceeds %.0f ms requirement",
-                      latency, LOOP_DELAY_REQUIREMENT);
-        
-        // Validate with FCCTimingValidation
-        FCCTimingValidation::validateLoopDelay(latency);
+    // The cycle writer reports each delay once. Reading status must not count it again.
+    if (!latency_measurement_valid_.load(std::memory_order_acquire)) {
+        return false;
     }
-    
-    return valid;
+    const Milliseconds latency = current_input_output_latency_.load();
+    return std::isfinite(latency) && latency >= 0.0 && latency <= LOOP_DELAY_REQUIREMENT;
 }
 
 // Validate CPU utilization meets 70% threshold requirement
 bool FlightControlComputer::validateCpuUtilization() const {
     AP_REQUIREMENT_TRACE("FCC-1.2.3", "Validate CPU utilization ≤ 70%");
 
-    if (running_.load() && !cpu_utilization_measurement_valid_.load()) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                       "CPU utilization measurement is not available");
+    // The first sample establishes a baseline. The cycle recorder reports limit violations.
+    if (!cpu_utilization_measurement_valid_.load()) {
         return false;
     }
-    
-    double utilization = cpu_utilization_.load();
-    bool valid = std::isfinite(utilization) && utilization >= 0.0 &&
-                 utilization <= CPU_UTILIZATION_THRESHOLD;
-    
-    if (!valid) {
-        AP_LOG_WARNING_FMT(Subsystem::FLIGHT_CONTROL,
-                      "CPU utilization %.1f pct exceeds %.0f pct threshold",
-                      utilization, CPU_UTILIZATION_THRESHOLD);
-    }
-    
-    return valid;
+
+    const double utilization = cpu_utilization_.load();
+    return std::isfinite(utilization) && utilization >= 0.0 &&
+           utilization <= CPU_UTILIZATION_THRESHOLD;
 }
 
 // Record tracking accuracy metrics
@@ -2730,17 +2722,16 @@ void FlightControlComputer::validatePerformanceRequirements() {
 // Check compliance thresholds and take corrective action
 void FlightControlComputer::checkComplianceThresholds() {
     // Check if any critical thresholds are exceeded and take action
-    if (!validateCpuUtilization()) {
+    if (cpu_utilization_measurement_valid_ && !validateCpuUtilization()) {
         // If CPU utilization is too high, we may need to reduce update rate
         // or enter a degraded mode
         AP_FCC_WARNING(FCCErrors::PERFORMANCE_DEGRADATION_REQUIRED,
                       "Performance degradation may be required due to high CPU utilization");
     }
     
-    if (!validateLatencyRequirement()) {
-        // If latency is too high, we may have a systemic timing issue
+    if (latency_measurement_valid_ && !validateLatencyRequirement()) {
         AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
-                      "Timing requirement violation detected - system may need recalibration");
+                      "Measured sensor to actuator delay exceeds the permitted limit");
     }
     
     if (!validateJitterRequirements()) {
@@ -3189,7 +3180,6 @@ BITResult FlightControlComputer::executeBuiltInTests() {
 // Validate timing requirements
 bool FlightControlComputer::validateTimingRequirements() {
     // Check if current cycle time meets requirements
-    constexpr Milliseconds CONTROL_LOOP_MAXIMUM_MS = 20.0;
     bool cycle_time_ok = (last_execution_duration_ms_.load() <= CONTROL_LOOP_MAXIMUM_MS);
     
     // Check if input-to-output latency meets requirements
@@ -3200,31 +3190,6 @@ bool FlightControlComputer::validateTimingRequirements() {
     bool fault_detection_ok = (fault_stats.max_detection_time <= 100.0); // 100ms requirement
     
     return cycle_time_ok && latency_ok && fault_detection_ok;
-}
-
-// Check subcomponent health
-bool FlightControlComputer::checkSubcomponentHealth() {
-    bool all_healthy = true;
-
-    // Check control law manager health
-    if (!control_law_) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Control law manager not initialized");
-        all_healthy = false;
-    }
-
-    // Check redundancy manager health
-    if (!redundancy_manager_ || !redundancy_manager_->isHealthy()) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Redundancy manager unhealthy");
-        all_healthy = false;
-    }
-
-    // Check fault detector health
-    if (!fault_detector_) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Fault detector not initialized");
-        all_healthy = false;
-    }
-
-    return all_healthy;
 }
 
 // Helper methods for hardware monitoring
@@ -3930,7 +3895,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
                       sps_->getState() == StallProtectionState::STALL_PROTECTION)) ? 1 : 0;
         status.engagement_status.status.bits.overspeed_warning =
             (fep_ && fep_->getProtectionStatus(LimitType::MAX_SPEED).active) ? 1 : 0;
-        status.engagement_status.status.bits.data_valid = 1;
+        status.engagement_status.status.bits.data_valid = pending_target_capture_ == 0U;
 
         // Active modes
         status.active_lateral_mode = display_lateral_mode;
@@ -4193,9 +4158,12 @@ std::map<std::string, double> FlightControlComputer::getFlightPhaseSyncMetrics()
     return metrics;
 }
 
-// Set control commands (for autopilot integration)
 StatusCode FlightControlComputer::setControlCommands(const ControlCommands& commands) {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (running_ || afdm_command_interface_) {
+        pilot_input_metrics_["unauthorized_command_write_attempts"] += 1.0;
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
     control_commands_ = commands;
     return StatusCode::OK;
 }
@@ -4305,44 +4273,20 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
 
     std::lock_guard<std::mutex> lock(data_mutex_);
 
-    if (afdm_command_interface_) {
-        pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
-        pilot_input_metrics_["unauthorized_command_write_attempts"] += 1.0;
-        return StatusCode::ERROR_ACCESS_DENIED;
+    if (!std::isfinite(autopilot_commands.pitch)) {
+        return StatusCode::ERROR_DATA_INVALID;
     }
-
-    // Store autopilot commands
-    autopilot_commands_ = autopilot_commands;
-    afdm_command_available_ = false;
-    current_mode_ = active_mode;
-    afdm_mode_status_valid_ = false;
-    afdm_autopilot_engaged_ = active_mode != AutopilotMode::NONE;
-    afdm_flight_director_active_ = active_mode != AutopilotMode::NONE;
-    afdm_autothrottle_engaged_ = false;
-    afdm_mode_transition_in_progress_ = false;
-    const AutopilotModeAxes axes = getAutopilotModeAxes(active_mode);
-    active_lateral_mode_ = axes.lateral ? active_mode : AutopilotMode::NONE;
-    active_vertical_mode_ = axes.vertical ? active_mode : AutopilotMode::NONE;
-    armed_lateral_mode_ = AutopilotMode::NONE;
-    armed_vertical_mode_ = AutopilotMode::NONE;
-
-    // Publish the direct AFD command until the next FCC control cycle produces
-    // a voted control law result. The control loop writes its generated result
-    // later in the cycle, which gives the FCC command precedence.
-    control_commands_ = autopilot_commands;
-
-    // Update metrics
+    const StatusCode status = setModeUnlocked(active_mode);
+    if (status != StatusCode::OK) {
+        if (status == StatusCode::ERROR_ACCESS_DENIED) {
+            pilot_input_metrics_["unauthorized_command_write_attempts"] += 1.0;
+        }
+        return status;
+    }
+    autopilot_pitch_guidance_ = active_mode == AutopilotMode::NONE
+        ? 0.0 : autopilot_commands.pitch;
     pilot_input_metrics_["autopilot_command_updates"]++;
     pilot_input_metrics_["direct_afdm_command_updates"]++;
-    pilot_input_metrics_["last_ap_elevator_cmd"] = autopilot_commands.elevator;
-    pilot_input_metrics_["last_ap_aileron_cmd"] = autopilot_commands.aileron;
-    pilot_input_metrics_["last_ap_rudder_cmd"] = autopilot_commands.rudder;
-
-    AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
-                "Autopilot commands received for mode " + std::to_string(static_cast<int>(active_mode)) +
-                " - Elevator: " + std::to_string(autopilot_commands.elevator) +
-                ", Aileron: " + std::to_string(autopilot_commands.aileron));
-
     return StatusCode::OK;
 }
 
@@ -4354,9 +4298,27 @@ void FlightControlComputer::setAFDMCommandInterface(
     }
 
     afdm_command_interface_ = std::move(command_interface);
+    resetDirectorGuidanceUnlocked(
+        afdm_command_interface_ ? afdm_command_interface_->currentAuthority() : 0U);
+}
+
+void FlightControlComputer::resetDirectorGuidanceUnlocked(uint64_t authority) {
+    afdm_authority_generation_ = authority;
+    last_afdm_command_sequence_ = 0U;
+    emergency_descent_bank_ = 0.0;
     current_mode_ = AutopilotMode::NONE;
-    autopilot_commands_ = ControlCommands{};
-    afdm_command_available_ = false;
+    mode_transition_state_.transition_active = false;
+    mode_transition_state_.duration_ms = 0.0;
+    autopilot_pitch_guidance_ = 0.0;
+    target_vertical_speed_ = 0.0;
+    pending_target_capture_ = AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID |
+                              AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID |
+                              AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID;
+    capturePendingTargetsUnlocked();
+    if (!running_) {
+        control_commands_ = ControlCommands{};
+        autopilot_commands_ = ControlCommands{};
+    }
     afdm_mode_status_valid_ = false;
     afdm_autopilot_engaged_ = false;
     afdm_flight_director_active_ = false;
@@ -4368,6 +4330,35 @@ void FlightControlComputer::setAFDMCommandInterface(
     armed_vertical_mode_ = AutopilotMode::NONE;
     pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
     pilot_input_metrics_["afdm_command_interface_stream_silence_duration_ms"] = 0.0;
+}
+
+uint64_t FlightControlComputer::synchronizeDirectorAuthorityUnlocked() {
+    // Ownership can change between receiving a selection and sampling it for a vote.
+    const uint64_t authority = afdm_command_interface_
+        ? afdm_command_interface_->currentAuthority() : 0U;
+    if (authority != afdm_authority_generation_) {
+        resetDirectorGuidanceUnlocked(authority);
+    }
+    return authority;
+}
+
+void FlightControlComputer::capturePendingTargetsUnlocked() {
+    // After a transfer, capture only references the new director did not select.
+    if (pending_target_capture_ == 0U || sensor_input_rejected_ ||
+        current_sensor_data_.timestamp == TimePoint{}) {
+        return;
+    }
+    const auto& state = current_sensor_data_.state;
+    if (pending_target_capture_ & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) {
+        target_altitude_ = state.altitude;
+    }
+    if (pending_target_capture_ & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) {
+        target_heading_ = state.attitude.yaw;
+    }
+    if (pending_target_capture_ & AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID) {
+        target_airspeed_ = state.airspeed;
+    }
+    pending_target_capture_ = 0U;
 }
 
 std::shared_ptr<AFDMFCCCommandInterface>
@@ -4382,47 +4373,40 @@ bool FlightControlComputer::isAFDMCommandInterfaceConnected() const {
 }
 
 StatusCode FlightControlComputer::processAFDMCommandInterface() {
-    std::shared_ptr<AFDMFCCCommandInterface> command_interface;
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        command_interface = afdm_command_interface_;
-    }
-
+    AP_REQUIREMENT_TRACE("FR-FCC-05", "Apply mode and target selections without adopting surface commands");
+    AP_REQUIREMENT_TRACE("IR-FCC-03", "Check ownership of each mode command");
+    // Serialize each nonblocking receive with application of its guidance.
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    const auto& command_interface = afdm_command_interface_;
     if (!command_interface) {
         return StatusCode::NOT_CONFIGURED;
     }
 
     AFDMFCCCommandMessage message;
-    const StatusCode receive_status = command_interface->receiveLatestForFCC(
-        message, std::chrono::milliseconds(0));
-    if (receive_status != StatusCode::OK) {
-        if (receive_status == StatusCode::ERROR_TIMEOUT) {
-            const AFDMFCCCommandInterface::Statistics interface_statistics =
-                command_interface->getStatistics();
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            if (afdm_command_interface_ == command_interface) {
-                // An empty queue means there is no new mode update. Keep the last
-                // accepted mode and targets so the control loop can keep computing.
-                pilot_input_metrics_["afdm_command_interface_queue_timeouts"] += 1.0;
-                const bool was_silent = pilot_input_metrics_[
-                    "afdm_command_interface_stream_silent"] != 0.0;
-                const bool stream_silent =
-                    interface_statistics.receive_stream_silent;
-                pilot_input_metrics_["afdm_command_interface_stream_silent"] =
-                    stream_silent ? 1.0 : 0.0;
-                pilot_input_metrics_[
-                    "afdm_command_interface_stream_silence_duration_ms"] =
-                    static_cast<double>(
-                        interface_statistics.receive_silence_duration_ms);
-                if (stream_silent && !was_silent) {
-                    pilot_input_metrics_[
-                        "afdm_command_interface_stream_silence_events"] += 1.0;
-                }
-            }
-            return receive_status;
+    uint64_t authority = 0U;
+    const StatusCode receive_status = command_interface->receiveLatestForFCC(message, authority);
+    const uint64_t current_authority = synchronizeDirectorAuthorityUnlocked();
+    if (current_authority != authority) {
+        pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (receive_status == StatusCode::ERROR_TIMEOUT) {
+        const auto stats = command_interface->getStatistics();
+        // Silence from the same owner preserves its selected references.
+        pilot_input_metrics_["afdm_command_interface_queue_timeouts"] += 1.0;
+        const bool was_silent = pilot_input_metrics_[
+            "afdm_command_interface_stream_silent"] != 0.0;
+        pilot_input_metrics_["afdm_command_interface_stream_silent"] =
+            stats.receive_stream_silent ? 1.0 : 0.0;
+        pilot_input_metrics_["afdm_command_interface_stream_silence_duration_ms"] =
+            static_cast<double>(stats.receive_silence_duration_ms);
+        if (stats.receive_stream_silent && !was_silent) {
+            pilot_input_metrics_["afdm_command_interface_stream_silence_events"] += 1.0;
         }
+        return receive_status;
+    }
+    if (receive_status != StatusCode::OK) {
         if (receive_status != StatusCode::ERROR_NOT_INITIALIZED) {
-            std::lock_guard<std::mutex> lock(data_mutex_);
             pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
             pilot_input_metrics_["last_afdm_command_interface_status"] =
                 static_cast<double>(static_cast<int>(receive_status));
@@ -4430,72 +4414,67 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         return receive_status;
     }
 
-    const AutopilotMode active_mode =
-        static_cast<AutopilotMode>(message.active_mode);
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        if (afdm_command_interface_ != command_interface ||
-            !command_interface->isModeAuthorityClaimed()) {
-            pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
-            return StatusCode::ERROR_ACCESS_DENIED;
-        }
-        autopilot_commands_ = message.control_commands;
-        current_mode_ = active_mode;
-        control_commands_ = message.control_commands;
-        pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
-        pilot_input_metrics_[
-            "afdm_command_interface_stream_silence_duration_ms"] = 0.0;
-        const bool mode_status_valid =
-            (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
-        afdm_mode_status_valid_ = mode_status_valid;
-        afdm_autopilot_engaged_ =
-            (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
-        afdm_flight_director_active_ =
-            (message.flags & AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE) != 0U;
-        afdm_autothrottle_engaged_ =
-            mode_status_valid && message.autothrottle_engaged;
-        afdm_mode_transition_in_progress_ =
-            mode_status_valid && message.mode_transition_in_progress;
-        if (mode_status_valid) {
-            active_lateral_mode_ = static_cast<AutopilotMode>(
-                message.active_lateral_mode);
-            active_vertical_mode_ = static_cast<AutopilotMode>(
-                message.active_vertical_mode);
-            armed_lateral_mode_ = static_cast<AutopilotMode>(
-                message.armed_lateral_mode);
-            armed_vertical_mode_ = static_cast<AutopilotMode>(
-                message.armed_vertical_mode);
-            afdm_current_flight_phase_ = static_cast<FlightPhase>(
-                message.current_flight_phase);
-        } else {
-            const AutopilotModeAxes axes = getAutopilotModeAxes(active_mode);
-            active_lateral_mode_ = axes.lateral ? active_mode : AutopilotMode::NONE;
-            active_vertical_mode_ = axes.vertical ? active_mode : AutopilotMode::NONE;
-            armed_lateral_mode_ = AutopilotMode::NONE;
-            armed_vertical_mode_ = AutopilotMode::NONE;
-            afdm_current_flight_phase_ = current_state_.flight_phase;
-        }
-        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U &&
-            std::isfinite(message.target_altitude_ft)) {
-            target_altitude_ = message.target_altitude_ft;
-        }
-        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) != 0U &&
-            std::isfinite(message.target_heading_deg)) {
-            target_heading_ = message.target_heading_deg;
-        }
-        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID) != 0U &&
-            std::isfinite(message.target_vertical_speed_fpm)) {
-            target_vertical_speed_ = message.target_vertical_speed_fpm;
-        }
-        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID) != 0U &&
-            std::isfinite(message.target_airspeed_kts)) {
-            target_airspeed_ = message.target_airspeed_kts;
-        }
-        afdm_command_available_ = true;
-        pilot_input_metrics_["afdm_command_interface_receives"] += 1.0;
-        pilot_input_metrics_["last_afdm_command_sequence"] =
-            static_cast<double>(message.sequence_number);
+    const AutopilotMode active_mode = static_cast<AutopilotMode>(message.active_mode);
+    pending_target_capture_ &= ~message.flags;
+    // Only mode and guidance are inputs. Surface authority stays in the FCC.
+    current_mode_ = active_mode;
+    last_afdm_command_sequence_ = message.sequence_number;
+    emergency_descent_bank_ = active_mode == AutopilotMode::DESCENT
+        ? message.control_commands.bank_angle_command : 0.0;
+    autopilot_pitch_guidance_ = active_mode == AutopilotMode::NONE
+        ? 0.0 : message.control_commands.pitch;
+    pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
+    pilot_input_metrics_[
+        "afdm_command_interface_stream_silence_duration_ms"] = 0.0;
+    const bool mode_status_valid =
+        (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
+    afdm_mode_status_valid_ = mode_status_valid;
+    afdm_autopilot_engaged_ =
+        (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
+    afdm_flight_director_active_ =
+        (message.flags & AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE) != 0U;
+    afdm_autothrottle_engaged_ =
+        mode_status_valid && message.autothrottle_engaged;
+    afdm_mode_transition_in_progress_ =
+        mode_status_valid && message.mode_transition_in_progress;
+    if (mode_status_valid) {
+        active_lateral_mode_ = static_cast<AutopilotMode>(
+            message.active_lateral_mode);
+        active_vertical_mode_ = static_cast<AutopilotMode>(
+            message.active_vertical_mode);
+        armed_lateral_mode_ = static_cast<AutopilotMode>(
+            message.armed_lateral_mode);
+        armed_vertical_mode_ = static_cast<AutopilotMode>(
+            message.armed_vertical_mode);
+        afdm_current_flight_phase_ = static_cast<FlightPhase>(
+            message.current_flight_phase);
+    } else {
+        const AutopilotModeAxes axes = getAutopilotModeAxes(active_mode);
+        active_lateral_mode_ = axes.lateral ? active_mode : AutopilotMode::NONE;
+        active_vertical_mode_ = axes.vertical ? active_mode : AutopilotMode::NONE;
+        armed_lateral_mode_ = AutopilotMode::NONE;
+        armed_vertical_mode_ = AutopilotMode::NONE;
+        afdm_current_flight_phase_ = current_state_.flight_phase;
     }
+    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U &&
+        std::isfinite(message.target_altitude_ft)) {
+        target_altitude_ = message.target_altitude_ft;
+    }
+    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) != 0U &&
+        std::isfinite(message.target_heading_deg)) {
+        target_heading_ = message.target_heading_deg;
+    }
+    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID) != 0U &&
+        std::isfinite(message.target_vertical_speed_fpm)) {
+        target_vertical_speed_ = message.target_vertical_speed_fpm;
+    }
+    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID) != 0U &&
+        std::isfinite(message.target_airspeed_kts)) {
+        target_airspeed_ = message.target_airspeed_kts;
+    }
+    pilot_input_metrics_["afdm_command_interface_receives"] += 1.0;
+    pilot_input_metrics_["last_afdm_command_sequence"] =
+        static_cast<double>(message.sequence_number);
 
     return StatusCode::OK;
 }
@@ -4612,13 +4591,13 @@ IntegratedControlOutput FlightControlComputer::getIntegratedControlOutput() cons
 }
 
 // Process pilot inputs and integrate with autopilot commands (public API with locking)
-ControlCommands FlightControlComputer::integrateControlInputs(const AircraftState& state) {
+ControlCommands FlightControlComputer::integrateControlInputs(const AircraftState&) {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return integrateControlInputsInternal(state);
+    return integrateControlInputsInternal(autopilot_commands_);
 }
 
-// Internal pilot input integration (no lock - called from control loop)
-ControlCommands FlightControlComputer::integrateControlInputsInternal(const AircraftState& state) {
+ControlCommands FlightControlComputer::integrateControlInputsInternal(
+    const ControlCommands& voted_commands) {
     AP_REQUIREMENT_TRACE("FR-FCC-06", "Integrate pilot and autopilot commands per control laws");
     AP_REQUIREMENT_TRACE("FR-FCC-07", "Maintain control surface commands within defined limits");
 
@@ -4662,7 +4641,7 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(const Airc
 
     // Perform command blending
     const auto& pilot = pilot_input_state_.processed_inputs;
-    const auto& ap = autopilot_commands_;
+    const auto& ap = voted_commands;
 
     if (pilot_input_state_.integration_mode == PilotInputIntegrationMode::AUTOPILOT_WITH_CWS) {
         // CWS mode: pilot inputs are additive
@@ -4697,6 +4676,11 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(const Airc
         limits_applied = true;
     }
     result.throttle = std::clamp(result.throttle, 0.0, 1.0);
+    result.valid = (autopilot_weight == 0.0 || voted_commands.valid) &&
+                   (pilot_weight == 0.0 || pilot_input_state_.inputs_valid);
+    if (!result.valid) {
+        result = ControlCommands{};
+    }
 
     // Update integrated output structure
     integrated_output_.commands = result;
@@ -4707,9 +4691,6 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(const Airc
     integrated_output_.authority_limited_applied = limits_applied;
     integrated_output_.mode_used = pilot_input_state_.integration_mode;
     integrated_output_.timestamp = integration_start;
-
-    // Update control commands for control loop
-    control_commands_ = result;
 
     // Update metrics
     auto integration_end = std::chrono::steady_clock::now();
@@ -5285,7 +5266,6 @@ StatusCode FlightControlComputer::enableWCETAnalysis(
     total_wcet_samples_ = 0;
     total_wcet_violations_ = 0;
     max_measured_cycle_time_ns_ = 0.0;
-    wcet_violations_.clear();
 
     wcet_analysis_enabled_ = true;
 
@@ -5447,8 +5427,11 @@ std::map<std::string, double> FlightControlComputer::getWCETStatistics() const {
 
 // Get WCET violations count [DR-FCC-04]
 std::map<std::string, uint64_t> FlightControlComputer::getWCETViolations() const {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    return wcet_violations_;
+    const auto violations = total_wcet_violations_.load(std::memory_order_relaxed);
+    if (violations == 0) {
+        return {};
+    }
+    return {{"FCC_ControlLoop", violations}};
 }
 
 // Verify WCET requirements are met [CR-PT-05]
@@ -5709,6 +5692,13 @@ void FlightControlComputer::registerWCETRequirementLocked(
     double max_time_ns,
     DAL dal) {
 
+    if (function_name == "FCC_ControlLoop") {
+        if (!std::isfinite(max_time_ns) || max_time_ns <= 0.0) {
+            return;
+        }
+        max_time_ns = std::min(max_time_ns, MAX_CONTROL_CYCLE_NS);
+        cycle_wcet_limit_ns_.store(max_time_ns, std::memory_order_relaxed);
+    }
     WCETAnalysisTools::WCETRequirement req;
     req.requirement_id = "REQ-FCC-WCET-" + function_name;
     req.function_name = function_name;
@@ -5736,84 +5726,28 @@ WCETAnalysisTools* FlightControlComputer::getWCETAnalysisTools() const {
     return &WCETAnalysisTools::getInstance();
 }
 
-// Record WCET sample for function [DR-FCC-04] (private)
-void FlightControlComputer::recordWCETSample(
-    const std::string& function_name,
-    double execution_time_ns) {
-
-    if (!wcet_analysis_enabled_) {
+void FlightControlComputer::recordControlCycleDuration(std::chrono::steady_clock::duration elapsed) {
+    if (!wcet_analysis_enabled_.load(std::memory_order_acquire)) {
         return;
     }
 
-    // Record with WCET tools
-    auto& wcet_tools = WCETAnalysisTools::getInstance();
-    wcet_tools.recordExecutionTime(function_name, execution_time_ns);
-
-    // Update counters
-    total_wcet_samples_++;
-
-    // Track maximum for control loop
-    if (function_name == "FCC_ControlLoop") {
-        double current_max = max_measured_cycle_time_ns_.load();
-        while (execution_time_ns > current_max &&
-               !max_measured_cycle_time_ns_.compare_exchange_weak(
-                   current_max, execution_time_ns)) {
-            // CAS loop to atomically update max
-        }
+    // Only the control loop writes these counters while the FCC is running.
+    const double ns = std::chrono::duration<double, std::nano>(elapsed).count();
+    if (ns > max_measured_cycle_time_ns_.load(std::memory_order_relaxed)) {
+        max_measured_cycle_time_ns_.store(ns, std::memory_order_relaxed);
     }
-
-    // Check for violation
-    checkWCETViolation(function_name, execution_time_ns);
+    if (ns > cycle_wcet_limit_ns_.load(std::memory_order_relaxed)) {
+        total_wcet_violations_.fetch_add(1, std::memory_order_relaxed);
+    }
+    total_wcet_samples_.fetch_add(1, std::memory_order_release);
+    WCETAnalysisTools::getInstance().recordExecutionTime(CONTROL_CYCLE_NAME, ns);
 }
 
-// Check WCET violation and record if exceeded [DR-FCC-04] (private)
-void FlightControlComputer::checkWCETViolation(
-    const std::string& function_name,
-    double execution_time_ns) {
-
-    if (!wcet_analysis_enabled_) {
-        return;
-    }
-
-    // Look up requirement
-    double max_allowed_ns = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        for (const auto& [id, req] : wcet_requirements_) {
-            if (req.function_name == function_name) {
-                max_allowed_ns = req.max_allowed_time_ns;
-                break;
-            }
-        }
-    }
-
-    // If no requirement found, no violation check needed
-    if (max_allowed_ns <= 0.0) {
-        return;
-    }
-
-    // Check for violation
-    if (execution_time_ns > max_allowed_ns) {
-        total_wcet_violations_++;
-
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            wcet_violations_[function_name]++;
-        }
-
-        AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
-                       "DR-FCC-04: WCET violation for " + function_name +
-                       ": " + std::to_string(execution_time_ns / 1000000.0) +
-                       " ms > " + std::to_string(max_allowed_ns / 1000000.0) + " ms limit");
-    }
-}
-
-// Initialize WCET requirements for FCC functions [CR-PT-05] (private)
 void FlightControlComputer::initializeWCETRequirements() {
     AP_REQUIREMENT_TRACE("CR-PT-05", "Initialize WCET requirements for FCC functions");
 
     // Control loop requirement: 20ms (50 Hz update rate)
-    registerWCETRequirementLocked("FCC_ControlLoop", 20.0 * 1000000.0, DAL::A);
+    registerWCETRequirementLocked("FCC_ControlLoop", MAX_CONTROL_CYCLE_NS, DAL::A);
 
     // Sensor data processing: 5ms allocation
     registerWCETRequirementLocked("processSensorData", 5.0 * 1000000.0, DAL::A);

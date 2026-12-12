@@ -1,5 +1,6 @@
 #include "fcc_fault_detection_timing_tracker.h"
 #include "logger.h"
+#include "fcc_report_metadata.h"
 #include "subsystem_errors.h"
 #include <fstream>
 #include <iomanip>
@@ -18,7 +19,6 @@ FCCFaultDetectionTimingTracker::FCCFaultDetectionTimingTracker()
     
     // Initialize requirement tracking
     requirement_violations_["FCC-3.2"] = 0;  // 100ms detection requirement
-    requirement_compliance_rates_["FCC-3.2"] = 0.0;
     
     // Initialize worst case event
     worst_case_event_.detection_latency = 0.0;
@@ -36,6 +36,7 @@ StatusCode FCCFaultDetectionTimingTracker::initialize() {
     total_violations_ = 0;
     stats_valid_ = false;
     worst_case_detection_time_ = 0.0;
+    worst_case_event_ = {};
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "FCC Fault Detection Timing Tracker initialized with " +
@@ -57,7 +58,7 @@ StatusCode FCCFaultDetectionTimingTracker::recordFaultOccurrence(
     if (active_events_.find(event_id) != active_events_.end()) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
             "Fault event " + std::to_string(event_id) + " already exists");
-        return StatusCode::ERROR_DUPLICATE;
+        return StatusCode::ERROR_ALREADY_EXISTS;
     }
     
     FaultDetectionEvent event;
@@ -142,19 +143,10 @@ StatusCode FCCFaultDetectionTimingTracker::completeFaultDetection(
     // Check requirement
     event.meets_requirement = (event.detection_latency <= MAX_DETECTION_TIME_REQUIREMENT);
     
-    // Handle violations
-    if (!event.meets_requirement) {
-        total_violations_++;
-        requirement_violations_["FCC-3.2"]++;
+    if (!event.meets_requirement && continuous_validation_) {
         logComplianceViolation("FCC-3.2", event);
-        
-        // Update worst case if needed
-        if (event.detection_latency > worst_case_detection_time_) {
-            worst_case_detection_time_ = event.detection_latency;
-            worst_case_event_ = event;
-        }
     }
-    
+
     // Check if this fault type requires fast detection
     if (requiresFastDetection(event.fault_type) && 
         event.detection_latency > MAX_DETECTION_TIME_REQUIREMENT / 2) {
@@ -167,6 +159,14 @@ StatusCode FCCFaultDetectionTimingTracker::completeFaultDetection(
     // Store completed event
     {
         std::lock_guard<std::mutex> completed_lock(completed_mutex_);
+        if (!event.meets_requirement) {
+            ++total_violations_;
+            ++requirement_violations_["FCC-3.2"];
+        }
+        if (completed_events_.empty() || event.detection_latency > worst_case_detection_time_) {
+            worst_case_detection_time_ = event.detection_latency;
+            worst_case_event_ = event;
+        }
         completed_events_.push_back(event);
         
         // Maintain rolling window
@@ -299,9 +299,6 @@ void FCCFaultDetectionTimingTracker::calculateStatistics() const {
         stats.analysis_period = duration;
     }
     
-    // Update compliance rate for requirement
-    requirement_compliance_rates_["FCC-3.2"] = stats.compliance_rate;
-    
     cached_stats_ = stats;
     stats_valid_ = true;
     last_stats_update_ = std::chrono::steady_clock::now();
@@ -318,7 +315,7 @@ bool FCCFaultDetectionTimingTracker::validateDetectionTiming() const {
         return false;
     }
     
-    bool compliant = stats.compliance_rate >= MIN_COMPLIANCE_RATE;
+    bool compliant = total_violations_ == 0;
     
     if (!compliant) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -359,14 +356,18 @@ bool FCCFaultDetectionTimingTracker::generateCertificationReport(const std::stri
     }
     
     auto stats = getStatistics();
+    if (stats.total_events == 0) {
+        return fcc_report::writeUnavailable(report, "Fault detection time");
+    }
     auto evidence = generateCertificationEvidence();
     
+    const auto worst = getWorstCaseDetection();
     report << "=============================================================\n";
     report << "FCC FAULT DETECTION TIMING CERTIFICATION REPORT\n";
     report << "DO-178C DAL A Compliance Evidence\n";
     report << "=============================================================\n\n";
     
-    report << "Report Generated: " << getCurrentTimestamp() << "\n";
+    report << "Report Generated: " << fcc_report::generatedAt() << "\n";
     report << "Analysis Period: " <<
         std::chrono::duration_cast<std::chrono::hours>(stats.analysis_period).count()
         << " hours\n";
@@ -408,19 +409,15 @@ bool FCCFaultDetectionTimingTracker::generateCertificationReport(const std::stri
     
     report << "\nWORST CASE ANALYSIS\n";
     report << "===================\n";
-    report << "Worst Detection Time: " << worst_case_event_.detection_latency << " ms\n";
-    report << "Fault Type: " << faultTypeToString(worst_case_event_.fault_type) << "\n";
-    report << "Component: " << worst_case_event_.affected_component << "\n";
-    report << "Severity: " << worst_case_event_.severity << "\n";
-    report << "Flight Phase: " << static_cast<int>(worst_case_event_.flight_phase) << "\n";
+    report << "Worst Detection Time: " << worst.detection_latency << " ms\n";
+    report << "Fault Type: " << faultTypeToString(worst.fault_type) << "\n";
+    report << "Component: " << worst.affected_component << "\n";
+    report << "Severity: " << worst.severity << "\n";
+    report << "Flight Phase: " << static_cast<int>(worst.flight_phase) << "\n";
     
     report << "\nCERTIFICATION EVIDENCE\n";
     report << "======================\n";
-    report << "Test Environment: " << evidence.test_environment << "\n";
-    report << "Test Configuration: " << evidence.test_configuration << "\n";
-    report << "Traceability: " << evidence.requirement_traceability << "\n";
-    report << "Coverage Level: " << evidence.coverage_level << "\n";
-    report << "Review Status: " << evidence.review_status << "\n\n";
+    fcc_report::writeMetadata(report, evidence);
     
     report << "RECENT VIOLATIONS\n";
     report << "=================\n";
@@ -436,6 +433,7 @@ bool FCCFaultDetectionTimingTracker::generateCertificationReport(const std::stri
     report << "=============================================================\n";
     
     report.close();
+    if (!report) return false;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "Certification report generated: " + filename);
@@ -447,8 +445,9 @@ std::map<std::string, bool> FCCFaultDetectionTimingTracker::getComplianceStatus(
     std::map<std::string, bool> status;
     
     auto stats = getStatistics();
-    status["FCC-3.2"] = (stats.compliance_rate >= MIN_COMPLIANCE_RATE);
-    status["FCC-3.2-P99"] = (stats.p99_detection_time <= MAX_DETECTION_TIME_REQUIREMENT);
+    status["FCC-3.2"] = stats.total_events >= MIN_EVENTS_FOR_VALIDATION && total_violations_ == 0;
+    status["FCC-3.2-P99"] = stats.total_events >= MIN_EVENTS_FOR_VALIDATION &&
+        stats.p99_detection_time <= MAX_DETECTION_TIME_REQUIREMENT;
     
     // Check critical fault types
     for (const auto& [fault_type, compliance] : stats.compliance_by_type) {
@@ -470,8 +469,8 @@ void FCCFaultDetectionTimingTracker::clearEvents() {
     stats_valid_ = false;
     total_violations_ = 0;
     worst_case_detection_time_ = 0.0;
+    worst_case_event_ = {};
     requirement_violations_.clear();
-    requirement_compliance_rates_.clear();
 }
 
 size_t FCCFaultDetectionTimingTracker::getEventCount() const {
@@ -480,6 +479,7 @@ size_t FCCFaultDetectionTimingTracker::getEventCount() const {
 }
 
 FaultDetectionEvent FCCFaultDetectionTimingTracker::getWorstCaseDetection() const {
+    std::lock_guard<std::mutex> lock(completed_mutex_);
     return worst_case_event_;
 }
 
@@ -539,20 +539,9 @@ void FCCFaultDetectionTimingTracker::logComplianceViolation(
         std::to_string(MAX_DETECTION_TIME_REQUIREMENT) + "ms requirement");
 }
 
-CertificationEvidence FCCFaultDetectionTimingTracker::generateCertificationEvidence() const {
-    CertificationEvidence evidence;
-    
-    evidence.dal_level = DesignAssuranceLevel::DAL_A;
-    evidence.requirement_id = "FCC-3.2";
-    evidence.description = "FCC Fault Detection Timing (100ms requirement)";
-    evidence.test_environment = "HIL Simulation + Fault Injection";
-    evidence.test_configuration = "All fault types, nominal and degraded conditions";
-    evidence.requirement_traceability = "DO-178C Section 6.3.4";
-    evidence.coverage_level = "MC/DC";
-    evidence.review_status = "Pending DER Review";
-    evidence.timestamp = getCurrentTimestamp();
-    
-    return evidence;
+certification::CertificationEvidence FCCFaultDetectionTimingTracker::generateCertificationEvidence() const {
+    return fcc_report::metadata("SR-FCC-03",
+        "FCC Fault Detection Timing (100ms requirement)");
 }
 
 std::string FCCFaultDetectionTimingTracker::faultTypeToString(FaultType type) const {

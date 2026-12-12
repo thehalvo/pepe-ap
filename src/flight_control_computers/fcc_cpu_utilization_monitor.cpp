@@ -1,6 +1,9 @@
 #include "fcc_cpu_utilization_monitor.h"
 #include "logger.h"
+#include "fcc_report_metadata.h"
 #include "subsystem_errors.h"
+#include <cmath>
+#include <limits>
 #include <fstream>
 #include <iomanip>
 #include <algorithm>
@@ -24,7 +27,6 @@ FCCCpuUtilizationMonitor::FCCCpuUtilizationMonitor()
     
     // Initialize requirement tracking
     requirement_violations_["FCC-1.3-CPU"] = 0;
-    requirement_compliance_rates_["FCC-1.3-CPU"] = 0.0;
     
     // Initialize worst case sample
     worst_case_sample_.utilization_percent = 0.0;
@@ -45,6 +47,7 @@ StatusCode FCCCpuUtilizationMonitor::initialize() {
     total_violations_ = 0;
     stats_valid_ = false;
     worst_case_utilization_ = 0.0;
+    worst_case_sample_ = {};
     processor_utilization_meter_.reset();
     current_utilization_ = 0.0;
     
@@ -57,7 +60,7 @@ StatusCode FCCCpuUtilizationMonitor::initialize() {
 
 StatusCode FCCCpuUtilizationMonitor::startMonitoring() {
     if (monitoring_active_) {
-        return StatusCode::ERROR_ALREADY_ACTIVE;
+        return StatusCode::ERROR_ALREADY_EXISTS;
     }
     
     monitoring_active_ = true;
@@ -70,7 +73,7 @@ StatusCode FCCCpuUtilizationMonitor::startMonitoring() {
 
 StatusCode FCCCpuUtilizationMonitor::stopMonitoring() {
     if (!monitoring_active_) {
-        return StatusCode::ERROR_NOT_ACTIVE;
+        return StatusCode::ERROR_INVALID_STATE;
     }
     
     monitoring_active_ = false;
@@ -105,68 +108,43 @@ StatusCode FCCCpuUtilizationMonitor::recordSample(
     bool protection_active,
     Milliseconds cycle_time) {
     
-    CpuUtilizationSample sample;
+    CpuUtilizationSample sample{};
     sample.timestamp = std::chrono::steady_clock::now();
     sample.utilization_percent = calculateCpuUtilization();
-    sample.active_cores = getCoreUtilizations(sample.core_utilizations, 8);
-    sample.memory_usage_percent = getMemoryUsage();
-    sample.cpu_temperature_celsius = getCpuTemperature();
-    sample.meets_requirement = (sample.utilization_percent <= MAX_CPU_UTILIZATION_PERCENT);
     sample.flight_phase = flight_phase;
     sample.autopilot_mode = autopilot_mode;
     sample.protection_active = protection_active;
-    sample.active_threads = getThreadInfo().size();
     sample.cycle_time = cycle_time;
-    
-    // Update current values
+    return recordMeasurement(sample);
+}
+
+StatusCode FCCCpuUtilizationMonitor::recordMeasurement(CpuUtilizationSample sample) {
+    if (!std::isfinite(sample.utilization_percent) || sample.utilization_percent < 0.0 ||
+        sample.utilization_percent > 100.0 || !std::isfinite(sample.cycle_time) ||
+        sample.cycle_time < 0.0 || sample.timestamp == TimePoint{}) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
+    sample.meets_requirement = sample.utilization_percent <= MAX_CPU_UTILIZATION_PERCENT;
+    sample.cpu_temperature_celsius = getCpuTemperature();
+    sample.memory_usage_percent = getMemoryUsage();
     current_utilization_ = sample.utilization_percent;
-    current_temperature_ = sample.cpu_temperature_celsius;
-    current_memory_usage_ = sample.memory_usage_percent;
-    
-    // Handle violations
-    if (!sample.meets_requirement) {
-        total_violations_++;
-        requirement_violations_["FCC-1.3-CPU"]++;
+    if (!sample.meets_requirement && continuous_monitoring_) {
         logComplianceViolation("FCC-1.3-CPU", sample);
-        
-        // Update worst case if needed
-        if (sample.utilization_percent > worst_case_utilization_) {
-            worst_case_utilization_ = sample.utilization_percent;
-            worst_case_sample_ = sample;
-        }
     }
-    
-    // Check thermal constraints
-    if (!checkThermalConstraints(sample.cpu_temperature_celsius)) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-            "CPU temperature " + std::to_string(sample.cpu_temperature_celsius) +
-            "°C exceeds thermal limit");
+    std::lock_guard<std::mutex> lock(samples_mutex_);
+    if (!sample.meets_requirement) {
+        ++total_violations_;
+        ++requirement_violations_["FCC-1.3-CPU"];
     }
-    
-    // Apply frequency scaling if needed
-    if (sample.utilization_percent > CRITICAL_CPU_THRESHOLD) {
-        applyCpuFrequencyScaling(sample.utilization_percent);
+    if (samples_.empty() || sample.utilization_percent > worst_case_utilization_) {
+        worst_case_utilization_ = sample.utilization_percent;
+        worst_case_sample_ = sample;
     }
-    
-    // Store sample
-    {
-        std::lock_guard<std::mutex> lock(samples_mutex_);
-        samples_.push_back(sample);
-        
-        // Maintain rolling window
-        if (samples_.size() > ROLLING_WINDOW_SIZE) {
-            samples_.pop_front();
-        }
-        
-        // Invalidate cached statistics
-        stats_valid_ = false;
+    samples_.push_back(sample);
+    if (samples_.size() > ROLLING_WINDOW_SIZE) {
+        samples_.pop_front();
     }
-    
-    // Perform continuous monitoring if enabled
-    if (continuous_monitoring_) {
-        validateCpuUtilization();
-    }
-    
+    stats_valid_ = false;
     return StatusCode::OK;
 }
 
@@ -185,26 +163,11 @@ size_t FCCCpuUtilizationMonitor::getCoreUtilizations(double* core_utils, size_t 
 }
 
 double FCCCpuUtilizationMonitor::getMemoryUsage() {
-#if defined(__unix__) || defined(__APPLE__)
-    // Get memory usage for current process
-    struct rusage usage;
-    if (getrusage(RUSAGE_SELF, &usage) == 0) {
-        // Convert to percentage (simplified - would need total system memory)
-        double memory_mb = usage.ru_maxrss / (1024.0 * 1024.0);
-        double total_memory_mb = 16384.0;  // Assume 16GB for now
-        return (memory_mb / total_memory_mb) * 100.0;
-    }
-#endif
-    return 0.0;
+    return std::numeric_limits<double>::quiet_NaN();
 }
 
 double FCCCpuUtilizationMonitor::getCpuTemperature() {
-    // Platform-specific temperature reading
-    // This would require SMC access on macOS or thermal zone reading on Linux
-    // For now, return a simulated value based on utilization
-    double base_temp = 45.0;
-    double util_factor = current_utilization_ / 100.0;
-    return base_temp + (util_factor * 30.0);  // 45-75°C range
+    return std::numeric_limits<double>::quiet_NaN();
 }
 
 CpuUtilizationStatistics FCCCpuUtilizationMonitor::getStatistics() const {
@@ -239,8 +202,8 @@ void FCCCpuUtilizationMonitor::calculateStatistics() const {
     
     for (const auto& sample : samples_) {
         utilizations.push_back(sample.utilization_percent);
-        memory_usages.push_back(sample.memory_usage_percent);
-        temperatures.push_back(sample.cpu_temperature_celsius);
+        if (std::isfinite(sample.memory_usage_percent)) memory_usages.push_back(sample.memory_usage_percent);
+        if (std::isfinite(sample.cpu_temperature_celsius)) temperatures.push_back(sample.cpu_temperature_celsius);
         
         if (!sample.meets_requirement) {
             violations++;
@@ -287,7 +250,8 @@ void FCCCpuUtilizationMonitor::calculateStatistics() const {
         }
     }
     
-    // Memory and temperature statistics
+    stats.mean_memory_usage = stats.max_memory_usage = std::numeric_limits<double>::quiet_NaN();
+    stats.mean_temperature = stats.max_temperature = std::numeric_limits<double>::quiet_NaN();
     if (!memory_usages.empty()) {
         double mem_sum = std::accumulate(memory_usages.begin(), memory_usages.end(), 0.0);
         stats.mean_memory_usage = mem_sum / memory_usages.size();
@@ -306,9 +270,6 @@ void FCCCpuUtilizationMonitor::calculateStatistics() const {
         stats.analysis_period = duration;
     }
     
-    // Update compliance rate for requirement
-    requirement_compliance_rates_["FCC-1.3-CPU"] = stats.compliance_rate;
-    
     cached_stats_ = stats;
     stats_valid_ = true;
     last_stats_update_ = std::chrono::steady_clock::now();
@@ -325,7 +286,7 @@ bool FCCCpuUtilizationMonitor::validateCpuUtilization() const {
         return false;
     }
     
-    bool compliant = stats.compliance_rate >= MIN_COMPLIANCE_RATE;
+    bool compliant = stats.max_utilization <= MAX_CPU_UTILIZATION_PERCENT && total_violations_ == 0;
     
     if (!compliant) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -366,14 +327,18 @@ bool FCCCpuUtilizationMonitor::generateCertificationReport(const std::string& fi
     }
     
     auto stats = getStatistics();
+    if (stats.total_samples == 0) {
+        return fcc_report::writeUnavailable(report, "CPU utilization");
+    }
     auto evidence = generateCertificationEvidence();
     
+    const auto worst = getWorstCaseUtilization();
     report << "=============================================================\n";
     report << "FCC CPU UTILIZATION CERTIFICATION REPORT\n";
     report << "DO-178C DAL A Compliance Evidence\n";
     report << "=============================================================\n\n";
     
-    report << "Report Generated: " << getCurrentTimestamp() << "\n";
+    report << "Report Generated: " << fcc_report::generatedAt() << "\n";
     report << "Analysis Period: " <<
         std::chrono::duration_cast<std::chrono::hours>(stats.analysis_period).count()
         << " hours\n";
@@ -409,26 +374,24 @@ bool FCCCpuUtilizationMonitor::generateCertificationReport(const std::string& fi
     
     report << "\nRESOURCE UTILIZATION\n";
     report << "====================\n";
-    report << "Mean Memory Usage: " << stats.mean_memory_usage << "%\n";
-    report << "Max Memory Usage: " << stats.max_memory_usage << "%\n";
-    report << "Mean Temperature: " << stats.mean_temperature << "°C\n";
-    report << "Max Temperature: " << stats.max_temperature << "°C\n";
-    
+    if (std::isfinite(stats.max_memory_usage)) {
+        report << "Maximum memory usage " << stats.max_memory_usage << "%\n";
+    }
+    if (std::isfinite(stats.max_temperature)) {
+        report << "Maximum temperature " << stats.max_temperature << " C\n";
+    }
+
     report << "\nWORST CASE ANALYSIS\n";
     report << "===================\n";
-    report << "Worst Case Utilization: " << worst_case_sample_.utilization_percent << "%\n";
-    report << "Flight Phase: " << static_cast<int>(worst_case_sample_.flight_phase) << "\n";
-    report << "Protection Active: " << (worst_case_sample_.protection_active ? "Yes" : "No") << "\n";
-    report << "Active Threads: " << worst_case_sample_.active_threads << "\n";
-    report << "Cycle Time: " << worst_case_sample_.cycle_time << " ms\n";
+    report << "Worst Case Utilization: " << worst.utilization_percent << "%\n";
+    report << "Flight Phase: " << static_cast<int>(worst.flight_phase) << "\n";
+    report << "Protection Active: " << (worst.protection_active ? "Yes" : "No") << "\n";
+    if (worst.active_threads) report << "Active threads " << worst.active_threads << "\n";
+    report << "Cycle Time: " << worst.cycle_time << " ms\n";
     
     report << "\nCERTIFICATION EVIDENCE\n";
     report << "======================\n";
-    report << "Test Environment: " << evidence.test_environment << "\n";
-    report << "Test Configuration: " << evidence.test_configuration << "\n";
-    report << "Traceability: " << evidence.requirement_traceability << "\n";
-    report << "Coverage Level: " << evidence.coverage_level << "\n";
-    report << "Review Status: " << evidence.review_status << "\n\n";
+    fcc_report::writeMetadata(report, evidence);
     
     report << "RECENT VIOLATIONS\n";
     report << "=================\n";
@@ -443,6 +406,7 @@ bool FCCCpuUtilizationMonitor::generateCertificationReport(const std::string& fi
     report << "=============================================================\n";
     
     report.close();
+    if (!report) return false;
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
         "Certification report generated: " + filename);
@@ -454,9 +418,12 @@ std::map<std::string, bool> FCCCpuUtilizationMonitor::getComplianceStatus() cons
     std::map<std::string, bool> status;
     
     auto stats = getStatistics();
-    status["FCC-1.3-CPU"] = (stats.compliance_rate >= MIN_COMPLIANCE_RATE);
-    status["FCC-1.3-CPU-P99"] = (stats.p99_utilization <= MAX_CPU_UTILIZATION_PERCENT);
-    status["FCC-1.3-THERMAL"] = (stats.max_temperature <= MAX_TEMPERATURE_CELSIUS);
+    status["FCC-1.3-CPU"] = stats.total_samples >= MIN_SAMPLES_FOR_VALIDATION && total_violations_ == 0;
+    status["FCC-1.3-CPU-P99"] = stats.total_samples >= MIN_SAMPLES_FOR_VALIDATION &&
+        stats.p99_utilization <= MAX_CPU_UTILIZATION_PERCENT;
+    if (stats.total_samples > 0 && std::isfinite(stats.max_temperature)) {
+        status["FCC-1.3-THERMAL"] = stats.max_temperature <= MAX_TEMPERATURE_CELSIUS;
+    }
     
     return status;
 }
@@ -467,13 +434,24 @@ void FCCCpuUtilizationMonitor::clearSamples() {
     stats_valid_ = false;
     total_violations_ = 0;
     worst_case_utilization_ = 0.0;
+    worst_case_sample_ = {};
     requirement_violations_.clear();
-    requirement_compliance_rates_.clear();
 }
 
 size_t FCCCpuUtilizationMonitor::getSampleCount() const {
     std::lock_guard<std::mutex> lock(samples_mutex_);
     return samples_.size();
+}
+
+double FCCCpuUtilizationMonitor::getPeakSince(TimePoint start) const {
+    std::lock_guard<std::mutex> lock(samples_mutex_);
+    double peak = 0.0;
+    for (const auto& sample : samples_) {
+        if (sample.timestamp >= start) {
+            peak = std::max(peak, sample.utilization_percent);
+        }
+    }
+    return peak;
 }
 
 double FCCCpuUtilizationMonitor::getCurrentUtilization() const {
@@ -494,18 +472,12 @@ void FCCCpuUtilizationMonitor::setContinuousMonitoring(bool enabled) {
 }
 
 CpuUtilizationSample FCCCpuUtilizationMonitor::getWorstCaseUtilization() const {
+    std::lock_guard<std::mutex> lock(samples_mutex_);
     return worst_case_sample_;
 }
 
 StatusCode FCCCpuUtilizationMonitor::setCpuAffinity(uint32_t core_mask) {
-    cpu_affinity_mask_ = core_mask;
-    
-    // Platform-specific CPU affinity setting would go here
-    
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-        "CPU affinity mask set to 0x" + std::to_string(core_mask));
-    
-    return StatusCode::OK;
+    return core_mask == 0U ? StatusCode::ERROR_INVALID_PARAMETER : StatusCode::ERROR_NOT_SUPPORTED;
 }
 
 void FCCCpuUtilizationMonitor::logComplianceViolation(
@@ -518,20 +490,9 @@ void FCCCpuUtilizationMonitor::logComplianceViolation(
         std::to_string(MAX_CPU_UTILIZATION_PERCENT) + "% requirement");
 }
 
-CertificationEvidence FCCCpuUtilizationMonitor::generateCertificationEvidence() const {
-    CertificationEvidence evidence;
-    
-    evidence.dal_level = DesignAssuranceLevel::DAL_A;
-    evidence.requirement_id = "FCC-1.3-CPU";
-    evidence.description = "FCC CPU Utilization Monitoring (70% threshold)";
-    evidence.test_environment = "HIL Simulation + Flight Test";
-    evidence.test_configuration = "Peak demand scenarios, all flight phases";
-    evidence.requirement_traceability = "DO-178C Section 6.3.4";
-    evidence.coverage_level = "MC/DC";
-    evidence.review_status = "Pending DER Review";
-    evidence.timestamp = getCurrentTimestamp();
-    
-    return evidence;
+certification::CertificationEvidence FCCCpuUtilizationMonitor::generateCertificationEvidence() const {
+    return fcc_report::metadata("PR-FCC-05",
+        "FCC CPU Utilization Monitoring (70% threshold)");
 }
 
 bool FCCCpuUtilizationMonitor::checkThermalConstraints(double temperature) const {
@@ -550,16 +511,8 @@ void FCCCpuUtilizationMonitor::applyCpuFrequencyScaling(double utilization) {
 }
 
 std::vector<ThreadUtilization> FCCCpuUtilizationMonitor::getThreadInfo() const {
-    std::vector<ThreadUtilization> threads;
-    
-    // Simplified thread info - would need platform-specific implementation
-    threads.push_back({"FCC_MainLoop", 25.0, 4096, 95, true});
-    threads.push_back({"SensorFusion", 15.0, 2048, 90, true});
-    threads.push_back({"ControlLaw", 20.0, 3072, 95, true});
-    threads.push_back({"FaultDetection", 5.0, 1024, 85, false});
-    threads.push_back({"Telemetry", 3.0, 1024, 70, false});
-    
-    return threads;
+    // The process meter does not expose individual thread counters.
+    return {};
 }
 
 } // namespace ap

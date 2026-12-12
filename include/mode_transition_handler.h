@@ -114,7 +114,7 @@ public:
      * @param dt Time step in seconds
      * @return Status code indicating success or failure
      */
-    StatusCode updateTransition(const Attitude& current_attitude, double dt);
+    StatusCode updateTransition(const Attitude& current_attitude, double dt = 0.0);
     
     /**
      * @brief Complete the current transition

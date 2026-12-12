@@ -87,9 +87,21 @@ StatusCode SpeedInterventionAutopilotIntegration::update(const AircraftState& st
     // Blend commands
     blended_commands_ = blendCommands(speed_commands, ap_commands, current_blend_factor_);
     
-    // Send to FCC if available
+    // The director publishes the selected speed with the other mode targets.
     if (fcc_) {
-        fcc_->setControlCommands(blended_commands_);
+        if (!flight_director_) {
+            return StatusCode::NOT_CONFIGURED;
+        }
+        const auto interface = fcc_->getAFDMCommandInterface();
+        if (interface && interface != flight_director_->getFCCCommandInterface()) {
+            return StatusCode::ERROR_ACCESS_DENIED;
+        }
+        status = flight_director_->setModeTarget(
+            AutopilotMode::SPEED, speed_system_->getStatus().target_speed,
+            ModeTargetSource::SYSTEM, std::chrono::steady_clock::now());
+        if (status != StatusCode::OK) {
+            return status;
+        }
     }
     
     // Update metrics

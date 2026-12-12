@@ -196,6 +196,8 @@ public:
         double totalLoopDelay;
         bool cycleTimeCompliant;
         bool loopDelayCompliant;
+        bool loopDelayMeasured = false;
+        TimePoint sensorInputTime{};
     };
 
     static void initialize();
@@ -223,6 +225,7 @@ private:
     static std::atomic_flag breakdownWriter_;
     static std::atomic<uint64_t> breakdownSequence_;
     static std::atomic<uint64_t> breakdownValues_[9];
+    static std::atomic<TimePoint::duration::rep> sensorInputTicks_;
     static std::atomic<uint64_t> droppedBreakdownCount_;
     static FCCSafetyEventRecorder monitoringEvents_;
 };

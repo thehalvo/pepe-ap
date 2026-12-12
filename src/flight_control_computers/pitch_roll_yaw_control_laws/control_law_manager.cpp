@@ -67,15 +67,20 @@ void ControlLawManager::setFMSGuidance(const FMSGuidanceTargets& guidance) {
 }
 
 ControlCommands ControlLawManager::executeAll(const AircraftState& state, AutopilotMode mode,
-                                               ControlLawFlightPhase phase, double dt) {
+                                               ControlLawFlightPhase phase, double dt,
+                                               const FMSGuidanceTargets& guidance) {
     current_phase_ = phase;
 
     ControlCommands combined_commands;
 
-    ControlCommands pitch_commands = pitch_control_law_->execute(state, mode, phase, dt);
+    const auto vertical_mode = mode != AutopilotMode::NONE &&
+        getAutopilotModeAxes(guidance.vertical_mode).vertical ? guidance.vertical_mode : mode;
+    const auto lateral_mode = mode != AutopilotMode::NONE &&
+        getAutopilotModeAxes(guidance.lateral_mode).lateral ? guidance.lateral_mode : mode;
+    ControlCommands pitch_commands = pitch_control_law_->execute(state, vertical_mode, phase, dt);
     combined_commands.elevator = pitch_commands.elevator;
 
-    ControlCommands roll_commands = roll_control_law_->execute(state, mode, phase, dt);
+    ControlCommands roll_commands = roll_control_law_->execute(state, lateral_mode, phase, dt);
     combined_commands.aileron = roll_commands.aileron;
 
     ControlCommands yaw_commands = yaw_control_law_->execute(state, mode, phase, dt);

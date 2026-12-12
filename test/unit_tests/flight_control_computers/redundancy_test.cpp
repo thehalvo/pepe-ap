@@ -89,6 +89,101 @@ TEST_F(RedundancyManagerTest, ProcessingAllChannelsAgree) {
     EXPECT_TRUE(redundancy_manager_->isNormal());
 }
 
+TEST_F(RedundancyManagerTest, OnlyCurrentSuccessfulComputationsContributeToVotes) {
+    RecordProperty("requirements", "FR-FCC-01 IR-FCC-05 SR-FCC-02");
+    for (int count : {2, 3}) {
+        SCOPED_TRACE(count);
+        RedundancyManager manager;
+        ASSERT_EQ(manager.initialize(count), StatusCode::OK);
+        manager.setTargets(10100.0, 90.0, 0.0);
+        auto input = createSensorData();
+        const auto first = manager.process(input, AutopilotMode::ALTITUDE_HOLD);
+        ASSERT_TRUE(first.valid);
+        EXPECT_NE(first.elevator, 0.0);
+
+        input.rates_valid = false;
+        const auto rejected = manager.process(input, AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_FALSE(rejected.valid);
+        EXPECT_DOUBLE_EQ(rejected.elevator, 0.0);
+        for (int id = 0; id < count; ++id) {
+            CrossChannelData data;
+            EXPECT_FALSE(manager.getChannelCrossChannelData(id, data));
+            EXPECT_FALSE(data.valid);
+            EXPECT_EQ(data.input_sequence, 2U);
+            EXPECT_FALSE(data.commands.valid);
+            EXPECT_DOUBLE_EQ(data.commands.elevator, 0.0);
+        }
+
+        input.rates_valid = true;
+        const auto recovered = manager.process(input, AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_TRUE(recovered.valid);
+        for (int id = 0; id < count; ++id) {
+            CrossChannelData data;
+            ASSERT_TRUE(manager.getChannelCrossChannelData(id, data));
+            EXPECT_EQ(data.input_sequence, 3U);
+            EXPECT_TRUE(data.commands.valid);
+        }
+
+        manager.reportChannelFailure(0, "Failed peer");
+        const auto remaining = manager.process(input, AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_TRUE(remaining.valid);
+        for (int id = 1; id < count; ++id) {
+            CrossChannelData data;
+            ASSERT_TRUE(manager.getChannelCrossChannelData(id, data));
+            EXPECT_EQ(data.input_sequence, 4U);
+            EXPECT_DOUBLE_EQ(data.commands.elevator, remaining.elevator);
+        }
+    }
+}
+
+TEST_F(RedundancyManagerTest, HealthTracksVotingChannelsThroughLossAndRestoration) {
+    RecordProperty("requirements", "FR-FCC-01 SR-FCC-02 VR-FCC-04");
+    for (int count : {2, 3}) {
+        SCOPED_TRACE(count);
+        RedundancyManager manager;
+        EXPECT_FALSE(manager.isHealthy());
+        EXPECT_EQ(manager.getActiveChannel(), -1);
+        EXPECT_EQ(manager.getSystemHealth(), SystemHealth::FAILED);
+        ASSERT_EQ(manager.initialize(count), StatusCode::OK);
+        EXPECT_TRUE(manager.isHealthy());
+        const auto input = createSensorData();
+        manager.setTargets(10100.0, 90.0, 0.0);
+        ASSERT_TRUE(manager.process(input, AutopilotMode::ALTITUDE_HOLD).valid);
+
+        for (int remaining = count - 1; remaining >= 0; --remaining) {
+            manager.reportChannelFailure(remaining, "Test channel loss");
+            EXPECT_EQ(manager.getActiveChannelCount(), remaining);
+            EXPECT_EQ(manager.isHealthy(), remaining >= 2);
+            EXPECT_EQ(manager.isNormal(), remaining >= 2);
+            EXPECT_EQ(manager.getSystemHealth(), remaining >= 2 ? SystemHealth::DEGRADED :
+                remaining == 1 ? SystemHealth::CRITICAL : SystemHealth::FAILED);
+            CrossChannelData removed;
+            EXPECT_FALSE(manager.getChannelCrossChannelData(remaining, removed));
+            EXPECT_FALSE(removed.commands.valid);
+            const auto vote = manager.process(input, AutopilotMode::ALTITUDE_HOLD);
+            EXPECT_EQ(vote.valid, remaining != 0);
+            EXPECT_EQ(manager.isHealthy(), remaining >= 2);
+            EXPECT_EQ(manager.getActiveChannel(), remaining ? 0 : -1);
+        }
+
+        for (int id = 0; id < count; ++id) {
+            manager.restoreChannel(id);
+            EXPECT_EQ(manager.getChannelStatus(id), ChannelStatus::ACTIVE);
+            EXPECT_EQ(manager.getActiveChannelCount(), id + 1);
+            EXPECT_EQ(manager.isHealthy(), id + 1 >= 2);
+            EXPECT_EQ(manager.isNormal(), id + 1 >= 2);
+            CrossChannelData restored;
+            EXPECT_FALSE(manager.getChannelCrossChannelData(id, restored));
+            EXPECT_TRUE(manager.process(input, AutopilotMode::ALTITUDE_HOLD).valid);
+            ASSERT_TRUE(manager.getChannelCrossChannelData(id, restored));
+            EXPECT_TRUE(restored.commands.valid);
+            EXPECT_DOUBLE_EQ(restored.mode_commands.target_altitude_ft, 10100.0);
+        }
+        EXPECT_EQ(manager.getSystemHealth(), SystemHealth::HEALTHY);
+        EXPECT_EQ(manager.getActiveChannel(), 0);
+    }
+}
+
 // Test voting with one channel producing outliers
 TEST_F(RedundancyManagerTest, VotingWithOneOutlier) {
     // This test simulates a system with three channels where one channel produces

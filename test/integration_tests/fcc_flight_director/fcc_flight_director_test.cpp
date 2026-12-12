@@ -307,6 +307,7 @@ TEST_F(FCCFlightDirectorIntegrationTest, FCCLatencyRequirements) {
  * within the specified accuracy (±50 ft).
  */
 TEST_F(FCCFlightDirectorIntegrationTest, AltitudeHoldAccuracy) {
+    RecordProperty("requirements", "FR-FCC-01 PR-FCC-01 PR-FCC-03");
     allowAccuracyScenarioTransitions();
 
     // Set target altitude (different from current)
@@ -329,6 +330,8 @@ TEST_F(FCCFlightDirectorIntegrationTest, AltitudeHoldAccuracy) {
     ControlCommands cmds = fcc->getControlCommands();
     
     // The elevator command should be slightly negative to climb to target
+    EXPECT_TRUE(cmds.valid);
+    EXPECT_FALSE(fcc->isInSafeState());
     EXPECT_LT(cmds.elevator, 0.0) << "Elevator command not nose up when below target altitude";
     
     // Now simulate reaching the target altitude
@@ -342,6 +345,10 @@ TEST_F(FCCFlightDirectorIntegrationTest, AltitudeHoldAccuracy) {
     cmds = fcc->getControlCommands();
     
     // At the target altitude, the elevator command should be close to neutral
+    EXPECT_TRUE(cmds.valid);
+    EXPECT_FALSE(fcc->isInSafeState());
+    EXPECT_EQ(fcc->getExecutionBudgetOverrunCount(), 0U)
+        << "Maximum excess cycle time in ms " << fcc->getMaximumExecutionBudgetOverrun();
     EXPECT_NEAR(cmds.elevator, 0.0, 0.1) << "Elevator command not near neutral at target altitude";
     
     // Requirement 1.2: Altitude hold accuracy should be ±50 ft of target

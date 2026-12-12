@@ -128,10 +128,20 @@ StatusCode VNAVAutopilotIntegration::processIntegration(
         vnav_commands = generateTransitionCommands(last_vnav_commands_, vnav_commands, command_blend_factor_);
     }
     
-    // Send commands to FCC
-    auto fcc_status = fcc_->setControlCommands(vnav_commands);
-    if (fcc_status != StatusCode::OK) {
-        return disengageVNAV(autopilot, "FCC command rejection");
+    // Keep lateral guidance intact and let each FCC channel compute the surfaces.
+    const auto interface = fcc_->getAFDMCommandInterface();
+    if (interface && interface != autopilot.getFCCCommandInterface()) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    StatusCode target_status = autopilot.setVNAVGuidance(vnav_guidance, state.timestamp);
+    if (target_status == StatusCode::OK && !interface) {
+        target_status = fcc_->setVerticalTargets(
+            autopilot.getCurrentMode(), vnav_guidance.target_altitude,
+            vnav_guidance.target_vertical_speed);
+    }
+    if (target_status != StatusCode::OK) {
+        disengageVNAV(autopilot, "VNAV target rejected");
+        return target_status;
     }
     
     last_vnav_commands_ = vnav_commands;
@@ -142,18 +152,6 @@ StatusCode VNAVAutopilotIntegration::processIntegration(
     
     // Check for TOD alerts
     checkTODAlerts(state, autopilot);
-    
-    // Update autopilot targets for display
-    if (autopilot.isModeActive(AutopilotMode::VNAV)) {
-        const StatusCode target_status = autopilot.setModeTarget(
-            AutopilotMode::VNAV,
-            vnav_guidance.target_altitude,
-            ModeTargetSource::FMS,
-            state.timestamp);
-        if (target_status != StatusCode::OK) {
-            return disengageVNAV(autopilot, "VNAV target rejected");
-        }
-    }
     
     return StatusCode::OK;
 }

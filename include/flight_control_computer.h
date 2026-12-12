@@ -331,12 +331,18 @@ public:
      */
     ControlCommands getControlCommands() const;
 
+    // The last FCC vote before pilot integration and protection.
     ControlCommands getAutopilotCommands() const;
+
+    // The director pitch cue used by stall protection.
+    Degrees getAutopilotPitchGuidance() const;
+
+    // Evaluate a stopped simulation without publishing to the live output.
+    ControlCommands evaluateSimulationCommands();
     
     /**
-     * @brief Set control commands (for autopilot integration)
-     * @param commands Control commands to apply
-     * @return Status code indicating success or failure
+     * @brief Supply commands to a standalone, stopped FCC.
+     * @return Access denied while running or connected to a director.
      */
     StatusCode setControlCommands(const ControlCommands& commands);
     
@@ -517,6 +523,7 @@ public:
      * @param vertical_speed Target vertical speed in ft/min (for climb/descent)
      */
     void setTargets(Feet altitude, Degrees heading, double vertical_speed = 0.0);
+    StatusCode setVerticalTargets(AutopilotMode mode, Feet altitude, double vertical_speed);
     
     /**
      * @brief Get altitude tracking accuracy
@@ -902,10 +909,8 @@ public:
     StatusCode setPilotInputs(const ControlCommands& pilot_inputs);
 
     /**
-     * @brief Set autopilot commands from Autopilot Flight Director
-     *
-     * Receives high-level autopilot commands from AFD/Mode Manager for integration
-     * with pilot inputs according to FR-FCC-06 control laws.
+     * @brief Supply mode and pitch guidance to a standalone FCC.
+     * Surface fields are ignored. The FCC computes them each control cycle.
      *
      * @param autopilot_commands Control commands from autopilot
      * @param active_mode Currently active autopilot mode
@@ -1376,6 +1381,17 @@ private:
      */
     void controlLoop();
     StatusCode startImpl(bool use_rtos_task);
+    StatusCode setModeUnlocked(AutopilotMode mode);
+    void resetDirectorGuidanceUnlocked(uint64_t authority);
+    uint64_t synchronizeDirectorAuthorityUnlocked();
+    void capturePendingTargetsUnlocked();
+    FMSGuidanceTargets selectedGuidanceUnlocked() const;
+    ControlCommands computeVotedCommands(
+        const SensorData& sensor_data,
+        const std::vector<SensorData>& channel_sensor_data,
+        MultiFCCHardwareArchitecture* architecture,
+        AutopilotMode mode,
+        const FMSGuidanceTargets& guidance);
     
     /**
      * @brief Process sensor data and update internal state
@@ -1406,7 +1422,7 @@ private:
     /**
      * @brief Check for failures and update health status
      */
-    void performHealthCheck();
+    void performHealthCheck(uint32_t cycle_id);
     
     /**
      * @brief Perform comprehensive fault detection with cross-channel analysis
@@ -1446,12 +1462,6 @@ private:
      */
     bool validateTimingRequirements();
     
-    /**
-     * @brief Check health of all subcomponents
-     * @return true if all subcomponents are healthy
-     */
-    bool checkSubcomponentHealth();
-    
     // Hardware monitoring helper methods
     double getMemoryUsage();
     double getCpuTemperature();
@@ -1472,12 +1482,12 @@ private:
      *
      * Called from control loop when data_mutex_ is already held.
      *
-     * @param state Current aircraft state
+     * @param voted_commands Autopilot contribution from the redundant channels
      * @return Integrated control commands
      *
      * @requirement FR-FCC-06 Pilot control input integration
      */
-    ControlCommands integrateControlInputsInternal(const AircraftState& state);
+    ControlCommands integrateControlInputsInternal(const ControlCommands& voted_commands);
     std::string powerStatusToString(PowerStatus status);
 
     // Control loop parameters
@@ -1522,6 +1532,7 @@ private:
     std::atomic<Degrees> current_heading_error_;
     std::atomic<Degrees> filtered_heading_error_;
     std::atomic<Milliseconds> current_input_output_latency_;
+    std::atomic<bool> latency_measurement_valid_{false};
     
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
@@ -1539,7 +1550,11 @@ private:
     PilotInputState pilot_input_state_;
     ControlCommands autopilot_commands_;
     std::shared_ptr<AFDMFCCCommandInterface> afdm_command_interface_;
-    bool afdm_command_available_{false};
+    uint64_t afdm_authority_generation_{0};
+    uint64_t last_afdm_command_sequence_{0};
+    Degrees emergency_descent_bank_{0.0};
+    uint32_t pending_target_capture_{0};
+    Degrees autopilot_pitch_guidance_{0.0};
     IntegratedControlOutput integrated_output_;
     std::function<void(bool, double)> pilot_override_callback_;
     mutable std::map<std::string, double> pilot_input_metrics_;
@@ -1572,7 +1587,8 @@ private:
     std::atomic<bool> watchdog_event_latched_{false};
     std::atomic<bool> sensor_data_event_latched_{false};
     std::atomic<bool> sensor_timing_event_latched_{false};
-    std::atomic<bool> health_check_event_latched_{false};
+    uint32_t recorded_health_failures_{0};
+    int recorded_active_channels_{0};
     std::atomic<bool> fault_detection_event_latched_{false};
     std::atomic<bool> fault_detector_timing_event_latched_{false};
     std::atomic<int64_t> timing_violation_time_ms_{0};
@@ -1618,37 +1634,16 @@ private:
     std::atomic<bool> wcet_analysis_enabled_{false};
     WCETAnalysisTools::AnalysisOptions wcet_options_;
     std::map<std::string, WCETAnalysisTools::WCETRequirement> wcet_requirements_;
-    mutable std::map<std::string, uint64_t> wcet_violations_;
+    static constexpr Milliseconds CONTROL_LOOP_MAXIMUM_MS = 20.0;
+    static constexpr double MAX_CONTROL_CYCLE_NS = CONTROL_LOOP_MAXIMUM_MS * 1000000.0;
+    inline static const std::string CONTROL_CYCLE_NAME{"FCC_ControlLoop"};
+    std::atomic<double> cycle_wcet_limit_ns_{MAX_CONTROL_CYCLE_NS};
     mutable std::atomic<uint64_t> total_wcet_samples_{0};
     mutable std::atomic<uint64_t> total_wcet_violations_{0};
     mutable std::atomic<double> max_measured_cycle_time_ns_{0.0};
     std::chrono::steady_clock::time_point wcet_analysis_start_time_;
 
-    /**
-     * @brief Record WCET sample for function [DR-FCC-04]
-     *
-     * Called during control loop execution to record execution times
-     * for WCET analysis. Thread safe.
-     *
-     * @param function_name Name of the function being measured
-     * @param execution_time_ns Execution time in nanoseconds
-     *
-     * @requirement DR-FCC-04 WCET sample recording
-     */
-    void recordWCETSample(const std::string& function_name, double execution_time_ns);
-
-    /**
-     * @brief Check WCET violation and record if exceeded [DR-FCC-04]
-     *
-     * Checks if the measured execution time exceeds the registered
-     * WCET requirement and records violation if so.
-     *
-     * @param function_name Name of the function
-     * @param execution_time_ns Measured execution time in nanoseconds
-     *
-     * @requirement DR-FCC-04 WCET violation detection
-     */
-    void checkWCETViolation(const std::string& function_name, double execution_time_ns);
+    void recordControlCycleDuration(std::chrono::steady_clock::duration elapsed);
 
     /**
      * @brief Initialize WCET requirements for FCC functions [CR-PT-05]

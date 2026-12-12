@@ -676,15 +676,11 @@ public:
 
             safe_state_manager_->setControlCommandCallback(
                 [this](const SafeStateControlCommands& commands) {
-                    // Safe state control commands are applied via FCC
-                    if (fcc_ && commands.valid) {
-                        ControlCommands fcc_commands;
-                        fcc_commands.elevator = commands.elevator_deg / 30.0;  // Normalize
-                        fcc_commands.aileron = commands.aileron_deg / 25.0;
-                        fcc_commands.rudder = commands.rudder_deg / 30.0;
-                        fcc_commands.throttle = commands.throttle_pct / 100.0;
-                        fcc_commands.valid = true;
-                        fcc_->setControlCommands(fcc_commands);
+                    // Let the FCC apply its configured safe state through protection.
+                    if (fcc_ && commands.valid && !fcc_->isInSafeState() &&
+                        !fcc_->triggerManualSafeState()) {
+                        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                                        "FCC rejected coordinated safe state activation");
                     }
                 });
 

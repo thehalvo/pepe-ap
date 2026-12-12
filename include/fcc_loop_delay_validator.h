@@ -97,7 +97,8 @@ public:
      * @param cycle_id Unique cycle identifier
      * @return Status code
      */
-    StatusCode startMeasurement(uint64_t cycle_id);
+    StatusCode startMeasurement(uint64_t cycle_id,
+                                TimePoint sensor_input = std::chrono::steady_clock::now());
 
     /**
      * @brief Record a timestamp for a measurement point
@@ -200,7 +201,7 @@ private:
     // Statistics cache
     mutable std::mutex stats_mutex_;
     mutable LoopDelayStatistics cached_stats_;
-    mutable bool stats_valid_ = false;
+    mutable std::atomic<bool> stats_valid_{false};
     mutable TimePoint last_stats_update_;
 
     // Validation state
@@ -209,12 +210,11 @@ private:
     TimePoint validation_start_time_;
 
     // Worst case tracking
-    LoopDelayMeasurement worst_case_measurement_;
+    LoopDelayMeasurement worst_case_measurement_{};
     std::atomic<Milliseconds> worst_case_delay_;
 
     // Certification tracking
     std::map<std::string, size_t> requirement_violations_;
-    std::map<std::string, double> requirement_compliance_rates_;
 
     /**
      * @brief Calculate statistics from measurements

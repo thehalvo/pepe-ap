@@ -99,12 +99,16 @@ TEST_F(TimingValidationTest, FCCBreakdownPublishesFixedSizeMonitoringEvents) {
     breakdown.crossChannelCheckTime = 0.5;
     breakdown.totalCycleTime = 21.0;
     breakdown.totalLoopDelay = 41.0;
+    breakdown.sensorInputTime = std::chrono::steady_clock::now();
+    breakdown.loopDelayMeasured = true;
     breakdown.cycleTimeCompliant = false;
     breakdown.loopDelayCompliant = false;
 
     FCCTimingValidation::recordTimingBreakdown(breakdown);
 
     const auto published = FCCTimingValidation::getLatestBreakdown();
+    EXPECT_TRUE(published.loopDelayMeasured);
+    EXPECT_EQ(published.sensorInputTime, breakdown.sensorInputTime);
     EXPECT_DOUBLE_EQ(published.sensorReadTime, breakdown.sensorReadTime);
     EXPECT_DOUBLE_EQ(published.controlLawComputationTime,
                      breakdown.controlLawComputationTime);
@@ -120,6 +124,21 @@ TEST_F(TimingValidationTest, FCCBreakdownPublishesFixedSizeMonitoringEvents) {
     ASSERT_TRUE(FCCTimingValidation::tryReadMonitoringEvent(queued_event));
     EXPECT_EQ(queued_event.code, FCCSafetyEventCode::LOOP_DELAY_VIOLATION);
     EXPECT_DOUBLE_EQ(queued_event.value, 41.0);
+    EXPECT_FALSE(FCCTimingValidation::tryReadMonitoringEvent(queued_event));
+
+    // An iteration without a new input cannot validate or repeat the last delay.
+    breakdown.totalCycleTime = 10.0;
+    breakdown.cycleTimeCompliant = true;
+    breakdown.loopDelayMeasured = false;
+    breakdown.loopDelayCompliant = true;
+    FCCTimingValidation::recordTimingBreakdown(breakdown);
+    const auto idle = FCCTimingValidation::getLatestBreakdown();
+    EXPECT_TRUE(idle.cycleTimeCompliant);
+    EXPECT_FALSE(idle.loopDelayMeasured);
+    EXPECT_DOUBLE_EQ(idle.totalLoopDelay, 0.0);
+    EXPECT_EQ(idle.sensorInputTime, TimePoint{});
+    EXPECT_FALSE(FCCTimingValidation::isLoopDelayCompliant());
+    EXPECT_EQ(FCCTimingValidation::getViolationCount(), 2U);
     EXPECT_FALSE(FCCTimingValidation::tryReadMonitoringEvent(queued_event));
 
     FCCTimingValidation::enableContinuousMonitoring(false);

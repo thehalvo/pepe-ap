@@ -303,7 +303,7 @@ TEST_F(EmergencyDescentSystemTest, EmergencyDescentMonitor) {
     EXPECT_EQ(monitor.initialize(), StatusCode::SUCCESS);
     
     AircraftState state = createTestAircraftState(35000.0, 250.0);
-    SystemHealth health;
+    EmergencyDescentHealth health;
     health.overall_health = 0.95;
     health.subsystem_health["FCC"] = 1.0;
     health.subsystem_health["AFD"] = 1.0;

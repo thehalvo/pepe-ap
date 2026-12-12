@@ -17,8 +17,8 @@ RedundancyManager::RedundancyManager()
 RedundancyManager::RedundancyManager(const AircraftConfiguration& config)
     : aircraft_config_(config),
       num_channels_(0),
-      normal_operation_(true),
-      active_channel_id_(0),
+      normal_operation_(false),
+      active_channel_id_(-1),
       last_switch_time_(std::chrono::steady_clock::now()),
       rtos_timer_interface_(nullptr),
       common_cause_detector_(CommonCauseDetectorFactory::createForDualRedundantFCC()->getConfig()) {
@@ -170,7 +170,8 @@ StatusCode RedundancyManager::initialize(
         }
     }
 
-    num_channels_ = num_channels;
+    num_channels_ = 0;
+    normal_operation_ = false;
     channels_.clear();
     physical_channel_configs_ = resolved_physical_channels;
     channel_separation_ = std::move(channel_separation);
@@ -205,9 +206,6 @@ StatusCode RedundancyManager::initialize(
     active_channel_id_ = 0;
     failover_state_.active_channel_id = 0;
     failover_state_.backup_channel_id = (num_channels > 1) ? 1 : -1;
-    
-    // Set to normal operation
-    normal_operation_ = true;
     
     // Initialize enhanced monitoring components
     StatusCode validator_status = transient_validator_.initialize();
@@ -309,6 +307,8 @@ StatusCode RedundancyManager::initialize(
             }
         });
 
+    num_channels_ = num_channels;
+    normal_operation_ = true;
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                "Redundancy Manager initialized successfully with " +
                std::to_string(num_channels) + " channels, enhanced transient monitoring, " +
@@ -329,7 +329,7 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
                 "Redundancy Manager processing sensor data across all channels");
     
     // Check if we have channels
-    if (channels_.empty()) {
+    if (num_channels_ < 2 || channels_.size() != static_cast<size_t>(num_channels_)) {
         AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_NOT_INITIALIZED,
                     "No channels available for processing");
         return ControlCommands{};
@@ -357,12 +357,15 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
             // Process the sensor data
             ControlCommands commands = channel->process(
                 sensor_data, mode, guidance, input_sequence);
-            channel_commands.push_back(commands);
-            active_channels.push_back(channel_id);
 
             if (sensor_input_invalid && channel_id == 0) {
                 channel->degradeHealth(10.0);
             }
+            if (!commands.valid) {
+                continue;
+            }
+            channel_commands.push_back(commands);
+            active_channels.push_back(channel_id);
             
             AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
                         "Channel " + std::to_string(channel_id) + " processed data");
@@ -376,8 +379,8 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
     // Check if we have any commands from active channels
     if (channel_commands.empty()) {
         AP_FCC_CRITICAL(FCCErrors::NO_ACTIVE_CHANNELS_REMAINING,
-                       "No active channels remaining, cannot process sensor data");
-        normal_operation_ = false;
+                       "No channel produced a valid command for this cycle");
+        updateNormalOperationStatus();
         return ControlCommands{};
     }
     
@@ -448,8 +451,14 @@ bool RedundancyManager::isNormal() const {
     return normal_operation_;
 }
 
+bool RedundancyManager::isHealthy() const {
+    const auto health = getSystemHealth();
+    return health == SystemHealth::HEALTHY || health == SystemHealth::DEGRADED;
+}
+
 int RedundancyManager::getActiveChannelCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (num_channels_ < 2) return 0;
     
     int count = 0;
     for (const auto& channel : channels_) {
@@ -625,6 +634,7 @@ ControlCommands RedundancyManager::voteOnCommands(
             }
         }
         
+        selected.valid = true;
         return selected;
     }
     
@@ -1022,6 +1032,7 @@ ControlCommands RedundancyManager::performDualRedundantSelection(
         averaged.aileron = aileron_sum / commands.size();
         averaged.rudder = rudder_sum / commands.size();
         averaged.throttle = throttle_sum / commands.size();
+        averaged.valid = true;
         
         return averaged;
     }
@@ -1043,6 +1054,7 @@ ControlCommands RedundancyManager::performDualRedundantSelection(
         averaged.aileron = (commands[0].aileron + commands[1].aileron) / 2.0;
         averaged.rudder = (commands[0].rudder + commands[1].rudder) / 2.0;
         averaged.throttle = (commands[0].throttle + commands[1].throttle) / 2.0;
+        averaged.valid = true;
         
         return averaged;
     }
@@ -1056,6 +1068,7 @@ ControlCommands RedundancyManager::performDualRedundantSelection(
     weighted_avg.aileron = weight_a * commands[0].aileron + weight_b * commands[1].aileron;
     weighted_avg.rudder = weight_a * commands[0].rudder + weight_b * commands[1].rudder;
     weighted_avg.throttle = weight_a * commands[0].throttle + weight_b * commands[1].throttle;
+    weighted_avg.valid = true;
     
     AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
                 "Dual-redundant selection: Channel " + std::to_string(active_channels[0]) + 
@@ -1883,7 +1896,10 @@ bool RedundancyManager::generateTransientCertificationReport(const std::string& 
 
 int RedundancyManager::getActiveChannel() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return active_channel_id_;
+    if (active_channel_id_ < 0 || active_channel_id_ >= num_channels_) return -1;
+    const auto status = channels_[active_channel_id_]->getStatus();
+    return status == ChannelStatus::ACTIVE || status == ChannelStatus::DEGRADED
+        ? active_channel_id_ : -1;
 }
 
 ChannelHealth RedundancyManager::getChannelHealth(int channel_id) const {
@@ -1899,7 +1915,7 @@ ChannelHealth RedundancyManager::getChannelHealth(int channel_id) const {
         case ChannelStatus::ACTIVE:
             return ChannelHealth::HEALTHY;
         case ChannelStatus::STANDBY:
-            return ChannelHealth::HEALTHY;
+            return ChannelHealth::RECOVERING;
         case ChannelStatus::DEGRADED:
             return ChannelHealth::DEGRADED;
         case ChannelStatus::FAILED:
@@ -1911,25 +1927,25 @@ ChannelHealth RedundancyManager::getChannelHealth(int channel_id) const {
 
 SystemHealth RedundancyManager::getSystemHealth() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (num_channels_ < 2 || channels_.size() != static_cast<size_t>(num_channels_)) {
+        return SystemHealth::FAILED;
+    }
 
     int active_count = 0;
     int degraded_count = 0;
-    int failed_count = 0;
 
     for (const auto& channel : channels_) {
-        auto status = channel->getStatus();
-        if (status == ChannelStatus::ACTIVE || status == ChannelStatus::STANDBY) {
+        const auto status = channel->getStatus();
+        if (status == ChannelStatus::ACTIVE) {
             active_count++;
         } else if (status == ChannelStatus::DEGRADED) {
             degraded_count++;
-        } else {
-            failed_count++;
         }
     }
 
-    int operational = active_count + degraded_count;
-
-    if (operational >= num_channels_) {
+    // A single channel can supply a fallback command but cannot make a redundant vote.
+    const int operational = active_count + degraded_count;
+    if (active_count == num_channels_) {
         return SystemHealth::HEALTHY;
     } else if (operational >= 2) {
         return SystemHealth::DEGRADED;
@@ -1949,10 +1965,13 @@ void RedundancyManager::restoreChannel(int channel_id) {
         return;
     }
 
-    channels_[channel_id]->setStatus(ChannelStatus::STANDBY);
-
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-               "Channel " + std::to_string(channel_id) + " restored to STANDBY status");
+    auto& channel = channels_[channel_id];
+    if (channel->getStatus() == ChannelStatus::ACTIVE) return;
+    if (channel->initialize() != StatusCode::OK) {
+        AP_FCC_ERROR(FCCErrors::CHANNEL_INITIALIZATION_FAILED,
+                     "Failed to restore channel " + std::to_string(channel_id));
+    }
+    updateNormalOperationStatus();
 }
 
 void RedundancyManager::reportChannelFailure(int channel_id, const std::string& reason) {
