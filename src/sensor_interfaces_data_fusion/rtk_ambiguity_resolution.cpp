@@ -571,6 +571,17 @@ public:
     bool initialized_ = false;
     ProcessingStats stats_{};
 
+    void recordResolution(LAMBDAResult& result, std::chrono::steady_clock::time_point start) {
+        result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start);
+        const double elapsed_ms = result.processing_time.count() / 1000.0;
+        ++stats_.total_resolutions;
+        stats_.average_processing_time_ms +=
+            (elapsed_ms - stats_.average_processing_time_ms) / stats_.total_resolutions;
+        stats_.success_rate =
+            static_cast<double>(stats_.successful_fixes) / stats_.total_resolutions;
+    }
+
     // LTDL decomposition with integer Gauss transforms
     void ltdl(const Eigen::MatrixXd& Q, Eigen::MatrixXd& L, Eigen::VectorXd& D) {
         int n = Q.rows();
@@ -858,11 +869,10 @@ LAMBDAResult LAMBDAAlgorithm::resolve(
     result.float_covariance = float_covariance;
     result.status = RTKSolutionStatus::FLOAT_SOLUTION;
 
-    pImpl_->stats_.total_resolutions++;
-
     int n = float_ambiguities.size();
     if (n == 0) {
         result.status = RTKSolutionStatus::NO_SOLUTION;
+        pImpl_->recordResolution(result, start_time);
         return result;
     }
 
@@ -870,6 +880,7 @@ LAMBDAResult LAMBDAAlgorithm::resolve(
     Eigen::MatrixXd L, D_mat;
     Eigen::MatrixXi Z;
     if (!decorrelate(float_covariance, L, D_mat, Z)) {
+        pImpl_->recordResolution(result, start_time);
         return result;
     }
 
@@ -881,6 +892,7 @@ LAMBDAResult LAMBDAAlgorithm::resolve(
     auto candidates = searchIntegers(z_float, L, D, pImpl_->config_.max_candidates);
 
     if (candidates.size() < 2) {
+        pImpl_->recordResolution(result, start_time);
         return result;
     }
 
@@ -930,20 +942,7 @@ LAMBDAResult LAMBDAAlgorithm::resolve(
                            result.position_covariance);
     }
 
-    auto end_time = std::chrono::steady_clock::now();
-    result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
-        end_time - start_time);
-
-    // Update statistics
-    double proc_ms = result.processing_time.count() / 1000.0;
-    pImpl_->stats_.average_processing_time_ms =
-        (pImpl_->stats_.average_processing_time_ms *
-         (pImpl_->stats_.total_resolutions - 1) + proc_ms) /
-        pImpl_->stats_.total_resolutions;
-
-    pImpl_->stats_.success_rate = static_cast<double>(pImpl_->stats_.successful_fixes) /
-                                   pImpl_->stats_.total_resolutions;
-
+    pImpl_->recordResolution(result, start_time);
     return result;
 }
 
@@ -1000,6 +999,7 @@ LAMBDAResult LAMBDAAlgorithm::resolvePartial(
     const Eigen::MatrixXd& float_covariance,
     const std::vector<IntegerConstraint>& constraints) {
 
+    const auto start_time = std::chrono::steady_clock::now();
     LAMBDAResult result;
     result.float_ambiguities = float_ambiguities;
     result.float_covariance = float_covariance;
@@ -1027,7 +1027,11 @@ LAMBDAResult LAMBDAAlgorithm::resolvePartial(
     if (free_indices.empty()) {
         // All ambiguities are fixed
         result.fixed_ambiguities = known_values;
-        result.status = RTKSolutionStatus::VALIDATED_FIXED;
+        if (known_values.size() != 0) {
+            result.status = RTKSolutionStatus::VALIDATED_FIXED;
+        }
+        result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start_time);
         return result;
     }
 
@@ -1090,6 +1094,8 @@ LAMBDAResult LAMBDAAlgorithm::resolvePartial(
     result.ratio_test_value = partial_result.ratio_test_value;
     result.success_rate = partial_result.success_rate;
     result.bootstrapping_success_rate = partial_result.bootstrapping_success_rate;
+    result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - start_time);
 
     return result;
 }
@@ -1264,6 +1270,15 @@ public:
 
     // Evidence collection
     std::vector<RTKPositioningEngine::CertificationEvidence> evidence_;
+
+    void recordTiming(LAMBDAResult& result, std::chrono::steady_clock::time_point start) {
+        const auto end = std::chrono::steady_clock::now();
+        result.processing_time = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+        const double elapsed_ms = result.processing_time.count() / 1000.0;
+        evidence_.push_back({"PR-FCC-01", "RTK processing time within cycle limit",
+                             elapsed_ms <= RTKConfig::MAX_PROCESSING_TIME_MS, elapsed_ms,
+                             RTKConfig::MAX_PROCESSING_TIME_MS, end});
+    }
 };
 
 RTKPositioningEngine::RTKPositioningEngine() : pImpl_(std::make_unique<Impl>()) {}
@@ -1319,6 +1334,7 @@ LAMBDAResult RTKPositioningEngine::process(
     uint8_t ref_prn = selectReferenceSatellite(rover_measurements);
     if (ref_prn == 0) {
         pImpl_->previous_measurements_ = rover_measurements;
+        pImpl_->recordTiming(result, start_time);
         return result;
     }
 
@@ -1326,6 +1342,7 @@ LAMBDAResult RTKPositioningEngine::process(
     auto dds = formDoubleDifferences(rover_measurements, base_measurements, ref_prn);
     if (dds.size() < 4) {
         pImpl_->previous_measurements_ = rover_measurements;
+        pImpl_->recordTiming(result, start_time);
         return result;
     }
 
@@ -1387,22 +1404,8 @@ LAMBDAResult RTKPositioningEngine::process(
         pImpl_->current_status_ = RTKSolutionStatus::FLOAT_SOLUTION;
     }
 
-    // Record evidence
-    auto end_time = std::chrono::steady_clock::now();
-    auto proc_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        end_time - start_time).count();
-
-    CertificationEvidence timing_evidence;
-    timing_evidence.requirement_id = "PR-FCC-01";
-    timing_evidence.test_description = "RTK processing time within cycle limit";
-    timing_evidence.measured_value = proc_time_ms;
-    timing_evidence.required_value = RTKConfig::MAX_PROCESSING_TIME_MS;
-    timing_evidence.passed = proc_time_ms <= RTKConfig::MAX_PROCESSING_TIME_MS;
-    timing_evidence.timestamp = end_time;
-    pImpl_->evidence_.push_back(timing_evidence);
-
     pImpl_->previous_measurements_ = rover_measurements;
-
+    pImpl_->recordTiming(result, start_time);
     return result;
 }
 
@@ -1420,6 +1423,7 @@ LAMBDAResult RTKPositioningEngine::processWithFloatSolution(
         return result;
     }
 
+    const auto start_time = std::chrono::steady_clock::now();
     // Form double differences for position computation
     uint8_t ref_prn = selectReferenceSatellite(rover_measurements);
     auto dds = formDoubleDifferences(rover_measurements, base_measurements, ref_prn);
@@ -1445,6 +1449,7 @@ LAMBDAResult RTKPositioningEngine::processWithFloatSolution(
         pImpl_->last_fix_time_ = std::chrono::steady_clock::now();
     }
 
+    pImpl_->recordTiming(result, start_time);
     return result;
 }
 

@@ -129,7 +129,7 @@ struct AmbiguityCandidate {
 
 // LAMBDA algorithm result
 struct LAMBDAResult {
-    RTKSolutionStatus status;
+    RTKSolutionStatus status = RTKSolutionStatus::NO_SOLUTION;
 
     // Float solution
     Eigen::VectorXd float_ambiguities;   // Float ambiguity estimates
@@ -140,22 +140,22 @@ struct LAMBDAResult {
     std::vector<AmbiguityCandidate> candidates;  // Top candidates from search
 
     // Validation metrics
-    double ratio_test_value;             // Ratio of second best to best
-    double success_rate;                 // Estimated success rate
-    double bootstrapping_success_rate;   // Bootstrap success rate estimate
+    double ratio_test_value = 0.0;
+    double success_rate = 0.0;
+    double bootstrapping_success_rate = 0.0;
 
     // Fixed position solution
-    Eigen::Vector3d position_ecef_m;
-    Eigen::Matrix3d position_covariance;
+    Eigen::Vector3d position_ecef_m = Eigen::Vector3d::Zero();
+    Eigen::Matrix3d position_covariance = Eigen::Matrix3d::Zero();
 
     // Quality metrics
-    double pdop;
-    double hdop;
-    double vdop;
-    uint8_t num_satellites_used;
+    double pdop = 0.0;
+    double hdop = 0.0;
+    double vdop = 0.0;
+    uint8_t num_satellites_used = 0;
 
     // Processing time for certification evidence
-    std::chrono::microseconds processing_time;
+    std::chrono::microseconds processing_time{};
 };
 
 // RTK configuration

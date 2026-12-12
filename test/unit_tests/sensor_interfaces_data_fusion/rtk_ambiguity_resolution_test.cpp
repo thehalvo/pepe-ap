@@ -536,7 +536,10 @@ TEST_F(LAMBDAAlgorithmTest, PartialResolutionWithConstraints) {
     c2.fixed_value = 200;
     constraints.push_back(c2);
 
+    const auto start = std::chrono::steady_clock::now();
     auto result = lambda.resolvePartial(float_amb, float_cov, constraints);
+    EXPECT_GE(result.processing_time.count(), 0);
+    EXPECT_LE(result.processing_time, std::chrono::steady_clock::now() - start);
 
     EXPECT_TRUE(result.status == RTKSolutionStatus::PARTIAL_FIXED ||
                 result.status == RTKSolutionStatus::VALIDATED_FIXED);
@@ -544,6 +547,30 @@ TEST_F(LAMBDAAlgorithmTest, PartialResolutionWithConstraints) {
     // Check constrained ambiguities are correct
     EXPECT_EQ(result.fixed_ambiguities(0), 100);
     EXPECT_EQ(result.fixed_ambiguities(1), 200);
+}
+
+TEST_F(LAMBDAAlgorithmTest, TimesEmptyAndFullyConstrainedSolutions) {
+    RecordProperty("requirements", "PR-SIF-04 CR-PT-02");
+    LAMBDAAlgorithm lambda;
+    ASSERT_TRUE(lambda.initialize(config_));
+
+    const auto empty = lambda.resolvePartial({}, {}, {});
+    EXPECT_EQ(empty.status, RTKSolutionStatus::NO_SOLUTION);
+    EXPECT_EQ(empty.success_rate, 0.0);
+    EXPECT_GE(empty.processing_time.count(), 0);
+
+    IntegerConstraint constraint{};
+    constraint.ambiguity_index = 0;
+    constraint.type = ConstraintType::FIXED_INTEGER;
+    constraint.fixed_value = 125;
+    const auto start = std::chrono::steady_clock::now();
+    const auto fixed = lambda.resolvePartial(Eigen::VectorXd::Constant(1, 125.1),
+                                              Eigen::MatrixXd::Identity(1, 1), {constraint});
+    EXPECT_EQ(fixed.status, RTKSolutionStatus::VALIDATED_FIXED);
+    ASSERT_EQ(fixed.fixed_ambiguities.size(), 1);
+    EXPECT_EQ(fixed.fixed_ambiguities(0), 125);
+    EXPECT_GE(fixed.processing_time.count(), 0);
+    EXPECT_LE(fixed.processing_time, std::chrono::steady_clock::now() - start);
 }
 
 //=============================================================================
@@ -671,6 +698,48 @@ TEST_F(RTKPositioningEngineTest, InitializationSuccess) {
     EXPECT_TRUE(engine.initialize(config_));
     EXPECT_TRUE(engine.isHealthy());
     EXPECT_EQ(engine.getStatus(), RTKSolutionStatus::NO_SOLUTION);
+}
+
+TEST_F(RTKPositioningEngineTest, TimingEvidenceMatchesEachProcessedEpoch) {
+    RecordProperty("requirements", "PR-SIF-04 CR-PT-02");
+    RTKPositioningEngine engine;
+    const Eigen::Vector3d base(4000000, 1000000, 4500000);
+    const auto before_init = engine.process({}, {}, base);
+    EXPECT_EQ(before_init.status, RTKSolutionStatus::NO_SOLUTION);
+    EXPECT_EQ(before_init.processing_time.count(), 0);
+    EXPECT_TRUE(engine.generateCertificationEvidence().empty());
+    ASSERT_TRUE(engine.initialize(config_));
+
+    size_t epochs = 0;
+    const auto check_epoch = [&](const auto& process) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto result = process();
+        const auto end = std::chrono::steady_clock::now();
+        EXPECT_GE(result.processing_time.count(), 0);
+        EXPECT_LE(result.processing_time, end - start);
+        const auto evidence = engine.generateCertificationEvidence();
+        ASSERT_EQ(evidence.size(), ++epochs);
+        const auto& timing = evidence.back();
+        EXPECT_EQ(timing.requirement_id, "PR-FCC-01");
+        EXPECT_GE(timing.timestamp, start);
+        EXPECT_LE(timing.timestamp, end);
+        EXPECT_DOUBLE_EQ(timing.measured_value, result.processing_time.count() / 1000.0);
+        EXPECT_EQ(timing.passed, timing.measured_value <= RTKConfig::MAX_PROCESSING_TIME_MS);
+    };
+
+    check_epoch([&] { return engine.process({}, {}, base); });
+    const auto few = createMeasurements(3, base, false);
+    check_epoch([&] { return engine.process(few, few, base); });
+    const auto stations = createMeasurements(8, base, false);
+    const auto rover = createMeasurements(8, base + Eigen::Vector3d(100, 50, 20), false);
+    const Eigen::VectorXd ambiguities = Eigen::VectorXd::Constant(7, 100.01);
+    const Eigen::MatrixXd covariance = Eigen::MatrixXd::Identity(7, 7) * 0.01;
+    check_epoch([&] {
+        return engine.processWithFloatSolution(ambiguities, covariance, rover, stations, base);
+    });
+    for (int i = 0; i < 3; ++i) {
+        check_epoch([&] { return engine.process(rover, stations, base); });
+    }
 }
 
 /**
