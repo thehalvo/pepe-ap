@@ -1,4 +1,5 @@
 #include "coupled_go_around_autopilot_integration.h"
+#include "afdm_fcc_command_interface.h"
 #include "logger.h"
 #include <algorithm>
 #include <cmath>
@@ -8,7 +9,6 @@ namespace ap {
 CoupledGoAroundAutopilotIntegration::CoupledGoAroundAutopilotIntegration()
     : state_(GoAroundIntegrationState::STANDBY)
     , previous_state_(GoAroundIntegrationState::STANDBY)
-    , initial_autopilot_mode_(AutopilotMode::NONE)
     , target_post_go_around_mode_(AutopilotMode::ALTITUDE_HOLD) {
     
     current_blended_commands_ = {};
@@ -33,9 +33,6 @@ StatusCode CoupledGoAroundAutopilotIntegration::initialize(
     fcc_ = fcc;
     fadec_manager_ = fadec_manager;
     
-    // Create mode transition handler
-    transition_handler_ = std::make_shared<ModeTransitionHandler>();
-    
     // Link systems
     go_around_system_->setAutopilotInterface(autopilot_);
     go_around_system_->setFADECInterface(fadec_manager_);
@@ -56,47 +53,72 @@ StatusCode CoupledGoAroundAutopilotIntegration::update(
     
     std::lock_guard<std::mutex> lock(state_mutex_);
     
-    current_state_ = state;
     time_in_state_ = std::chrono::steady_clock::now() - state_start_time_;
     
-    // Update go-around system
-    if (go_around_system_->isActive()) {
-        auto status = go_around_system_->update(state, sensor_data);
+    if (go_around_system_->isActive() || state_ == GoAroundIntegrationState::STANDBY) {
+        // Integrated operation publishes once after validation and blending.
+        const bool direct = state_ == GoAroundIntegrationState::STANDBY ||
+                            state_ == GoAroundIntegrationState::DISENGAGED;
+        const auto status = go_around_system_->updateGuidance(state, sensor_data, direct);
         if (status != StatusCode::SUCCESS) {
+            if (status != StatusCode::ERROR_TOO_FREQUENT) {
+                current_blended_commands_ = {};
+                if (!go_around_system_->isActive()) {
+                    transitionState(GoAroundIntegrationState::DISENGAGED);
+                }
+            }
             return status;
         }
+    }
+    if (state_ != GoAroundIntegrationState::STANDBY && state_ != GoAroundIntegrationState::DISENGAGED &&
+        !go_around_system_->isActive()) {
+        transitionState(autopilot_->getCurrentMode() == target_post_go_around_mode_
+            ? GoAroundIntegrationState::STANDBY : GoAroundIntegrationState::DISENGAGED);
+        return StatusCode::OK;
     }
     
     // State-specific updates
     switch (state_) {
         case GoAroundIntegrationState::ARMING:
-            updateArmingState(state);
+            updateArmingState();
             break;
         case GoAroundIntegrationState::ACTIVE:
-            updateActiveState(state);
+            updateActiveState();
             break;
         case GoAroundIntegrationState::MONITORING:
-            updateMonitoringState(state);
+            updateMonitoringState();
             break;
-        case GoAroundIntegrationState::TRANSITIONING:
-            updateTransitioningState(state);
+        case GoAroundIntegrationState::TRANSITIONING: {
+            const auto result = updateTransitioningState();
+            if (result != StatusCode::OK) {
+                return result;
+            }
             break;
+        }
         default:
             break;
     }
     
-    // Blend control commands if active
-    if (state_ == GoAroundIntegrationState::ACTIVE) {
+    if (state_ != GoAroundIntegrationState::STANDBY &&
+        state_ != GoAroundIntegrationState::DISENGAGED) {
         last_go_around_commands_ = go_around_system_->getControlCommands();
-        last_autopilot_commands_ = ControlCommands{};
+        last_autopilot_commands_ = autopilot_->generateControlCommands(state, {});
+        if (!last_go_around_commands_.valid || !last_autopilot_commands_.valid ||
+            autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND || detectConflictingCommands()) {
+            current_blended_commands_ = {};
+            return StatusCode::ERROR_INVALID_STATE;
+        }
         current_blended_commands_ = blendCommands(
             last_go_around_commands_,
             last_autopilot_commands_,
             current_blend_factor_
         );
         
-        // Coordinate FADEC commands
-        coordinateFADECCommands();
+        if (state_ == GoAroundIntegrationState::ACTIVE &&
+            !fadec_manager_->enableThrustAsymmetryProtection(true)) {
+            handleSystemFailure();
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
     }
     
     // Monitor system health
@@ -105,7 +127,7 @@ StatusCode CoupledGoAroundAutopilotIntegration::update(
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
     
-    return StatusCode::SUCCESS;
+    return current_blended_commands_.valid ? publishGuidance() : StatusCode::SUCCESS;
 }
 
 StatusCode CoupledGoAroundAutopilotIntegration::activateCoupledGoAround(bool pilot_commanded) {
@@ -116,12 +138,9 @@ StatusCode CoupledGoAroundAutopilotIntegration::activateCoupledGoAround(bool pil
     std::lock_guard<std::mutex> lock(state_mutex_);
     
     // Check if ready
-    if (!isReadyForGoAround()) {
+    if (!readyForGoAroundUnlocked()) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    
-    // Store initial mode
-    initial_autopilot_mode_ = autopilot_->getCurrentMode();
     
     // Transition to arming
     transitionState(GoAroundIntegrationState::ARMING);
@@ -134,15 +153,29 @@ StatusCode CoupledGoAroundAutopilotIntegration::activateCoupledGoAround(bool pil
         return status;
     }
     
-    // Coordinate autopilot mode
-    status = coordinateAutopilotMode();
-    if (status != StatusCode::SUCCESS) {
+    if (autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
         go_around_system_->deactivateGoAround();
         transitionState(GoAroundIntegrationState::STANDBY);
-        return status;
+        return StatusCode::ERROR_INVALID_MODE;
     }
     
-    return StatusCode::SUCCESS;
+    current_blended_commands_ = go_around_system_->getControlCommands();
+    return StatusCode::OK;
+}
+
+StatusCode CoupledGoAroundAutopilotIntegration::publishGuidance() const {
+    const auto link = autopilot_->getFCCCommandInterface();
+    if (link != fcc_->getAFDMCommandInterface()) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (!link) {
+        return StatusCode::SUCCESS;
+    }
+    const auto state = autopilot_->getCurrentState();
+    if (!state.engaged || state.current_mode != AutopilotMode::GO_AROUND) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    return autopilot_->publishCommandToFCC(current_blended_commands_, state.current_mode, state);
 }
 
 ControlCommands CoupledGoAroundAutopilotIntegration::getBlendedControlCommands() const {
@@ -156,17 +189,21 @@ GoAroundIntegrationState CoupledGoAroundAutopilotIntegration::getState() const {
 }
 
 bool CoupledGoAroundAutopilotIntegration::isReadyForGoAround() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return readyForGoAroundUnlocked();
+}
+
+bool CoupledGoAroundAutopilotIntegration::readyForGoAroundUnlocked() const {
     if (!initialized_ || !monitorSystemHealth()) {
+        return false;
+    }
+    const auto link = autopilot_->getFCCCommandInterface();
+    if (link != fcc_->getAFDMCommandInterface() || (link && !link->isActive())) {
         return false;
     }
     
     // Check autopilot is in valid mode
-    auto current_mode = autopilot_->getCurrentMode();
-    if (current_mode != AutopilotMode::APPROACH &&
-        current_mode != AutopilotMode::APPROACH_LNAV &&
-        current_mode != AutopilotMode::APPROACH_VNAV &&
-        current_mode != AutopilotMode::AUTOLAND &&
-        current_mode != AutopilotMode::LANDING) {
+    if (!isCoupledApproachMode(autopilot_->getCurrentMode())) {
         return false;
     }
     
@@ -185,6 +222,9 @@ AutopilotMode CoupledGoAroundAutopilotIntegration::getPostGoAroundMode() const {
 
 StatusCode CoupledGoAroundAutopilotIntegration::handlePilotOverride() {
     std::lock_guard<std::mutex> lock(state_mutex_);
+    if (!initialized_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
     
     pilot_override_active_ = true;
     
@@ -201,6 +241,7 @@ StatusCode CoupledGoAroundAutopilotIntegration::handlePilotOverride() {
 }
 
 bool CoupledGoAroundAutopilotIntegration::validateIntegration() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
     if (!initialized_) {
         return false;
     }
@@ -233,6 +274,11 @@ void CoupledGoAroundAutopilotIntegration::transitionState(GoAroundIntegrationSta
     previous_state_ = state_;
     state_ = new_state;
     state_start_time_ = std::chrono::steady_clock::now();
+    if (state_ == GoAroundIntegrationState::STANDBY || state_ == GoAroundIntegrationState::DISENGAGED) {
+        current_blended_commands_ = {};
+        last_go_around_commands_ = {};
+        last_autopilot_commands_ = {};
+    }
     
     // State entry actions
     switch (new_state) {
@@ -249,11 +295,6 @@ void CoupledGoAroundAutopilotIntegration::transitionState(GoAroundIntegrationSta
             current_blend_factor_ = 1.0;
             break;
             
-        case GoAroundIntegrationState::TRANSITIONING:
-            // Prepare for mode transition
-            preparePostGoAroundTransition();
-            break;
-            
         case GoAroundIntegrationState::DISENGAGED:
             // Reset to autopilot control
             current_blend_factor_ = 0.0;
@@ -265,14 +306,14 @@ void CoupledGoAroundAutopilotIntegration::transitionState(GoAroundIntegrationSta
     }
 }
 
-void CoupledGoAroundAutopilotIntegration::updateArmingState(const AircraftState& state) {
+void CoupledGoAroundAutopilotIntegration::updateArmingState() {
     // Quick transition to active
     if (getStateElapsedTime() > 100) { // 100ms arming time
         transitionState(GoAroundIntegrationState::ACTIVE);
     }
 }
 
-void CoupledGoAroundAutopilotIntegration::updateActiveState(const AircraftState& state) {
+void CoupledGoAroundAutopilotIntegration::updateActiveState() {
     // Gradually increase blend factor
     double blend_rate = command_blend_rate_ * (time_in_state_.count());
     current_blend_factor_ = std::min(1.0, blend_rate);
@@ -284,15 +325,12 @@ void CoupledGoAroundAutopilotIntegration::updateActiveState(const AircraftState&
         transitionState(GoAroundIntegrationState::MONITORING);
     }
     
-    // Monitor for pilot override
-    if (pilot_override_active_) {
-        handlePilotOverride();
-    }
 }
 
-void CoupledGoAroundAutopilotIntegration::updateMonitoringState(const AircraftState& state) {
-    // Monitor for go-around completion
-    if (isGoAroundComplete()) {
+void CoupledGoAroundAutopilotIntegration::updateMonitoringState() {
+    const auto captured = go_around_system_->capturedMode();
+    if (captured != AutopilotMode::NONE) {
+        target_post_go_around_mode_ = captured;
         transitionState(GoAroundIntegrationState::TRANSITIONING);
     }
     
@@ -300,21 +338,22 @@ void CoupledGoAroundAutopilotIntegration::updateMonitoringState(const AircraftSt
     health_check_counter_++;
 }
 
-void CoupledGoAroundAutopilotIntegration::updateTransitioningState(const AircraftState& state) {
+StatusCode CoupledGoAroundAutopilotIntegration::updateTransitioningState() {
     // Gradually decrease blend factor
     double blend_rate = command_blend_rate_ * (time_in_state_.count());
     current_blend_factor_ = std::max(0.0, 1.0 - blend_rate);
     
     // Complete transition when fully blended back
     if (current_blend_factor_ <= 0.05) {
-        // Deactivate go-around system
-        go_around_system_->deactivateGoAround();
-        
-        // Set target autopilot mode
-        autopilot_->engageMode(target_post_go_around_mode_);
-        
+        const auto result = go_around_system_->completeGoAround();
+        if (result != StatusCode::OK) {
+            transitionState(go_around_system_->isActive()
+                ? GoAroundIntegrationState::MONITORING : GoAroundIntegrationState::DISENGAGED);
+            return result;
+        }
         transitionState(GoAroundIntegrationState::STANDBY);
     }
+    return StatusCode::OK;
 }
 
 ControlCommands CoupledGoAroundAutopilotIntegration::blendCommands(
@@ -325,13 +364,10 @@ ControlCommands CoupledGoAroundAutopilotIntegration::blendCommands(
     ControlCommands blended = {};
     blended.valid = true;
     
-    // Blend pitch commands
-    blended.pitch = autopilot_commands.pitch * (1.0 - blend_factor) + 
-                   go_around_commands.pitch * blend_factor;
-    blended.pitch_angle_command = autopilot_commands.pitch_angle_command * (1.0 - blend_factor) + 
-                                 go_around_commands.pitch_angle_command * blend_factor;
-    blended.pitch_rate_command = autopilot_commands.pitch_rate_command * (1.0 - blend_factor) + 
-                                go_around_commands.pitch_rate_command * blend_factor;
+    // Both sources use the director attitude. The FCC limits the surface slew.
+    blended.pitch = autopilot_commands.pitch;
+    blended.pitch_angle_command = autopilot_commands.pitch_angle_command;
+    blended.pitch_rate_command = autopilot_commands.pitch_rate_command;
     
     // Blend roll commands
     blended.roll = autopilot_commands.roll * (1.0 - blend_factor) + 
@@ -344,8 +380,6 @@ ControlCommands CoupledGoAroundAutopilotIntegration::blendCommands(
     // Blend other commands
     blended.yaw = autopilot_commands.yaw * (1.0 - blend_factor) + 
                  go_around_commands.yaw * blend_factor;
-    blended.rudder = autopilot_commands.rudder * (1.0 - blend_factor) + 
-                    go_around_commands.rudder * blend_factor;
     
     // Throttle is fully controlled by go-around during active phase
     if (blend_factor > 0.5) {
@@ -355,81 +389,6 @@ ControlCommands CoupledGoAroundAutopilotIntegration::blendCommands(
     }
     
     return blended;
-}
-
-StatusCode CoupledGoAroundAutopilotIntegration::coordinateAutopilotMode() {
-    // Request mode change to GO_AROUND
-    auto status = autopilot_->requestModeChange(AutopilotMode::GO_AROUND);
-    if (status != StatusCode::SUCCESS) {
-        return status;
-    }
-    
-    // Verify mode change occurred
-    auto start_time = std::chrono::steady_clock::now();
-    while (autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
-        auto elapsed = std::chrono::steady_clock::now() - start_time;
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() > max_transition_time_) {
-            return StatusCode::ERROR_TIMEOUT;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    
-    return StatusCode::SUCCESS;
-}
-
-StatusCode CoupledGoAroundAutopilotIntegration::preparePostGoAroundTransition() {
-    // Determine appropriate post go-around mode
-    if (current_state_.altitude > 1000.0) {
-        target_post_go_around_mode_ = AutopilotMode::ALTITUDE_HOLD;
-    } else {
-        target_post_go_around_mode_ = AutopilotMode::CLIMB;
-    }
-    
-    // Notify autopilot of pending transition
-    if (transition_handler_) {
-        transition_handler_->startTransition(
-            AutopilotMode::GO_AROUND,
-            target_post_go_around_mode_,
-            current_state_.attitude
-        );
-    }
-    
-    return StatusCode::SUCCESS;
-}
-
-bool CoupledGoAroundAutopilotIntegration::isGoAroundComplete() const {
-    auto go_around_status = go_around_system_->getStatus();
-    
-    // Check if go-around phase is complete
-    if (go_around_status.current_phase != CoupledGoAroundPhase::COMPLETION) {
-        return false;
-    }
-    
-    // Check altitude and stability
-    if (current_state_.vertical_speed < 200.0 || // Low climb rate
-        current_state_.altitude < (initial_autopilot_mode_ == AutopilotMode::AUTOLAND ? 1000.0 : 500.0)) {
-        return false;
-    }
-    
-    return true;
-}
-
-StatusCode CoupledGoAroundAutopilotIntegration::coordinateFADECCommands() {
-    if (!fadec_manager_) {
-        return StatusCode::ERROR_NOT_INITIALIZED;
-    }
-    
-    // Get FADEC command from go-around system
-    auto fadec_command = go_around_system_->getFADECCommand();
-    
-    // Apply to all engines
-    fadec_manager_->setAllEnginesMode(fadec_command.requested_mode);
-    fadec_manager_->setSymmetricThrust(fadec_command.thrust_command_percent);
-    
-    // Enable thrust asymmetry protection
-    fadec_manager_->enableThrustAsymmetryProtection(true);
-    
-    return StatusCode::SUCCESS;
 }
 
 bool CoupledGoAroundAutopilotIntegration::verifyThrustResponse() const {

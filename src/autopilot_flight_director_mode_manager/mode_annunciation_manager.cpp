@@ -767,8 +767,9 @@ StatusCode ModeAnnunciationManager::updateDisplay(ModeAnnunciation& annunciation
             break;
             
         case AnnunciationType::AURAL_ALERT:
-            // Trigger audio alert
-            std::cout << "AUDIO ALERT: " << config.audio_message << std::endl;
+            if (annunciation.active) {
+                std::cout << "AUDIO ALERT: " << config.audio_message << std::endl;
+            }
             break;
             
         case AnnunciationType::STATUS_LIGHT:

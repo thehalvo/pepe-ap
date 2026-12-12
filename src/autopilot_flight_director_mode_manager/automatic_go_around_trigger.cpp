@@ -45,27 +45,32 @@ AutomaticGoAroundTrigger::~AutomaticGoAroundTrigger() = default;
 StatusCode AutomaticGoAroundTrigger::initialize(const AutomaticGoAroundConfig& config) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    config_ = config;
-
     // Validate configuration parameters
-    if (config_.detection_cycle_time_ms <= 0.0 ||
-        config_.detection_cycle_time_ms > 100.0) {
+    if (!std::isfinite(config.detection_cycle_time_ms) ||
+        config.detection_cycle_time_ms <= 0.0 || config.detection_cycle_time_ms > 100.0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Verify timing requirements per PR-FEP-01
-    if (config_.trigger_response_time_ms > 200.0) {
+    if (!std::isfinite(config.trigger_response_time_ms) ||
+        config.trigger_response_time_ms <= 0.0 || config.trigger_response_time_ms > 200.0) {
         std::cerr << "Trigger response time exceeds PR-FEP-01 requirement" << std::endl;
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
 
     // Validate stability criteria
-    if (config_.stability_criteria.max_descent_rate_fpm <= 0.0 ||
-        config_.stability_criteria.excessive_descent_rate_fpm <= 0.0) {
+    const auto& criteria = config.stability_criteria;
+    if (!std::isfinite(criteria.max_descent_rate_fpm) || criteria.max_descent_rate_fpm <= 0.0 ||
+        !std::isfinite(criteria.excessive_descent_rate_fpm) || criteria.excessive_descent_rate_fpm <= 0.0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     // Initialize timing
+    config_ = config;
+    go_around_triggered_ = false;
+    activation_status_ = StatusCode::OK;
+    trigger_reason_ = GoAroundTriggerReason::NONE;
+    stability_status_ = {};
     auto now = std::chrono::steady_clock::now();
     last_update_time_ = now;
     previous_state_time_ = now;
@@ -139,7 +144,8 @@ StatusCode AutomaticGoAroundTrigger::update(const AircraftState& state,
         GoAroundTriggerReason reason = evaluateTriggerConditions(state);
 
         if (reason != GoAroundTriggerReason::NONE) {
-            executeGoAroundTrigger(reason, state, sensor_data);
+            activation_status_ = executeGoAroundTrigger(reason, state, sensor_data);
+            go_around_triggered_ = true;
         }
     }
 
@@ -148,7 +154,7 @@ StatusCode AutomaticGoAroundTrigger::update(const AircraftState& state,
     previous_energy_ = energy_assessment_.total_energy_ft;
     previous_state_time_ = now;
 
-    return StatusCode::SUCCESS;
+    return activation_status_;
 }
 
 ApproachStabilityStatus AutomaticGoAroundTrigger::evaluateApproachStability(
@@ -304,6 +310,7 @@ bool AutomaticGoAroundTrigger::shouldTriggerGoAround() const {
 }
 
 GoAroundTriggerReason AutomaticGoAroundTrigger::getTriggerReason() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     return trigger_reason_;
 }
 
@@ -327,6 +334,7 @@ void AutomaticGoAroundTrigger::resetTriggerState() {
     std::lock_guard<std::mutex> lock(mutex_);
 
     go_around_triggered_ = false;
+    activation_status_ = StatusCode::OK;
     trigger_reason_ = GoAroundTriggerReason::NONE;
     stability_status_.consecutive_unstable_cycles = 0;
     stability_status_.total_unstable_cycles = 0;
@@ -370,11 +378,13 @@ void AutomaticGoAroundTrigger::setDistanceToThreshold(double distance_nm) {
 
 void AutomaticGoAroundTrigger::setCoupledGoAroundSystem(
     std::shared_ptr<CoupledGoAroundSystem> go_around_system) {
+    std::lock_guard<std::mutex> lock(mutex_);
     coupled_go_around_ = go_around_system;
 }
 
 void AutomaticGoAroundTrigger::setAuralAlertSystem(
     std::shared_ptr<AuralAlertSystem> aural_alerts) {
+    std::lock_guard<std::mutex> lock(mutex_);
     aural_alerts_ = aural_alerts;
 }
 
@@ -727,7 +737,7 @@ bool AutomaticGoAroundTrigger::checkUnstableApproach() {
     return false;
 }
 
-void AutomaticGoAroundTrigger::executeGoAroundTrigger(
+StatusCode AutomaticGoAroundTrigger::executeGoAroundTrigger(
     GoAroundTriggerReason reason,
     const AircraftState& state,
     const SensorData& sensor_data) {
@@ -735,7 +745,6 @@ void AutomaticGoAroundTrigger::executeGoAroundTrigger(
     auto now = std::chrono::steady_clock::now();
 
     // Set trigger state
-    go_around_triggered_ = true;
     trigger_reason_ = reason;
     trigger_time_ = now;
 
@@ -779,10 +788,14 @@ void AutomaticGoAroundTrigger::executeGoAroundTrigger(
         aural_alerts_->triggerCustomAlert("GO_AROUND", AuralAlertPriority::CRITICAL, "Go Around");
     }
 
-    // Activate coupled go-around system
-    if (coupled_go_around_) {
-        coupled_go_around_->update(state, sensor_data);
-        coupled_go_around_->activateGoAround(false); // Automatic, not pilot initiated
+    // A detected hazard still requires an alert if coupling is rejected.
+    StatusCode result = StatusCode::OK;
+    if (coupled_go_around_ && !coupled_go_around_->isActive()) {
+        result = coupled_go_around_->activateAutomaticGoAround(state, sensor_data);
+        if (result != StatusCode::OK) {
+            std::cerr << "Automatic Go Around coupling rejected with status "
+                      << static_cast<int>(result) << std::endl;
+        }
     }
 
     // Log for certification
@@ -805,6 +818,7 @@ void AutomaticGoAroundTrigger::executeGoAroundTrigger(
     log_msg << " at " << state.radar_altitude << " ft AGL";
 
     std::cerr << "CERT_LOG: GO_AROUND_TRIGGER: " << log_msg.str() << std::endl;
+    return result;
 }
 
 void AutomaticGoAroundTrigger::recordTriggerEvent(

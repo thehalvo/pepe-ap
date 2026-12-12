@@ -1,4 +1,5 @@
 #include "mode_command_structure.h"
+#include "go_around_guidance.h"
 #include "flight_envelope_protection.h"
 #include "mode_command_envelope_prelimiter.h"
 #include <cmath>
@@ -381,7 +382,7 @@ GoAroundCommand DiscreteModeCommandGenerator::generateGoAroundCommand(
     // Phase-specific command generation
     switch (phase) {
         case GoAroundCommand::GoAroundPhase::INITIATION:
-            command.target_pitch_deg = 15.0; // Initial pitch up
+            command.target_pitch_deg = GO_AROUND_INITIAL_PITCH_DEG;
             command.target_speed_kts = current_state.airspeed + 10.0; // Increase speed
             command.phase_timer_sec = 5; // 5 seconds for initial rotation
             break;
@@ -409,7 +410,14 @@ GoAroundCommand DiscreteModeCommandGenerator::generateGoAroundCommand(
             break;
     }
 
-    // Always valid - go-around must always be available
+    const auto reference = limitGoAroundReference(g_default_config, {command.target_pitch_deg});
+    if (!reference.valid()) {
+        command.validation_status = CommandValidationStatus::INVALID_CONFIGURATION;
+        command.validation_message = "Invalid go around pitch reference";
+        command.target_pitch_deg = 0.0;
+        return command;
+    }
+    command.target_pitch_deg = reference.pitch_deg;
     command.validation_status = CommandValidationStatus::VALID;
     command.requires_pilot_confirmation = false; // GA is pilot initiated
 
@@ -417,6 +425,7 @@ GoAroundCommand DiscreteModeCommandGenerator::generateGoAroundCommand(
     if (prelimiter && prelimiter->isEnabled()) {
         prelimiter->update(current_state);
         command = prelimiter->preLimitGoAroundCommand(command, current_state);
+        command.target_pitch_deg = std::min(command.target_pitch_deg, reference.pitch_deg);
     }
 
     return command;

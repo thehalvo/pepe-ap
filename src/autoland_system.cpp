@@ -13,6 +13,27 @@
 #endif
 
 namespace ap {
+namespace {
+
+std::optional<double> approachSinkRate(const AircraftState& state, Degrees angle,
+                                       double maximum_sink_rate_fpm) {
+    if (!std::isfinite(angle) || angle <= 0.0 || angle >= 90.0 ||
+        !std::isfinite(state.ground_speed) || state.ground_speed < 0.0 ||
+        (state.ground_speed == 0.0 && !state.on_ground) ||
+        !std::isfinite(maximum_sink_rate_fpm) || maximum_sink_rate_fpm <= 0.0) {
+        return std::nullopt;
+    }
+    // The descent path is measured over the ground. Sink is positive down.
+    constexpr double feet_per_minute_per_knot = 1852.0 / (0.3048 * 60.0);
+    const double sink_fpm = state.ground_speed * feet_per_minute_per_knot *
+                            std::tan(angle * M_PI / 180.0);
+    if (!std::isfinite(sink_fpm) || sink_fpm > maximum_sink_rate_fpm) {
+        return std::nullopt;
+    }
+    return sink_fpm;
+}
+
+}
 
 // AutolandGuidanceSystem Implementation
 
@@ -187,6 +208,13 @@ StatusCode AutolandGuidanceSystem::processILSGuidance(const ILSSignalData& ils_d
         return StatusCode::SIGNAL_WEAK;
     }
     
+    const auto sink_rate = approachSinkRate(aircraft_state, active_runway_.glideslope_angle,
+                                            config_.maximum_sink_rate_fpm);
+    if (!sink_rate) {
+        guidance_commands_.guidance_valid = false;
+        return StatusCode::INVALID_DATA;
+    }
+
     // Generate lateral guidance from localizer
     double lateral_deviation = ils_data.localizer_deviation; // Degrees
     guidance_commands_.lateral_command = generateLateralGuidance(lateral_deviation, aircraft_state);
@@ -207,9 +235,7 @@ StatusCode AutolandGuidanceSystem::processILSGuidance(const ILSSignalData& ils_d
     double track_error = aircraft_state.track - active_runway_.runway_heading;
     guidance_commands_.rudder_command = -track_error * 0.1; // Simple proportional control
     
-    // Calculate target sink rate based on glideslope
-    double glideslope_angle_rad = active_runway_.glideslope_angle * M_PI / 180.0;
-    guidance_commands_.sink_rate = aircraft_state.airspeed * sin(glideslope_angle_rad) * 60.0; // ft/min
+    guidance_commands_.sink_rate = *sink_rate;
     
     // Mark guidance as valid
     guidance_commands_.guidance_valid = true;
@@ -226,6 +252,13 @@ StatusCode AutolandGuidanceSystem::processGPSGuidance(const GPSApproachData& gps
         return StatusCode::INVALID_DATA;
     }
     
+    const auto sink_rate = approachSinkRate(aircraft_state, gps_data.vertical_angle,
+                                            config_.maximum_sink_rate_fpm);
+    if (!sink_rate) {
+        guidance_commands_.guidance_valid = false;
+        return StatusCode::INVALID_DATA;
+    }
+
     // Generate lateral guidance from GPS track
     double lateral_deviation = gps_data.lateral_deviation; // Meters
     double lateral_deviation_degrees = lateral_deviation * 0.00001; // Convert to approximate degrees
@@ -248,9 +281,7 @@ StatusCode AutolandGuidanceSystem::processGPSGuidance(const GPSApproachData& gps
     double course_error = aircraft_state.track - gps_data.approach_course;
     guidance_commands_.rudder_command = -course_error * 0.1;
     
-    // Calculate target sink rate
-    double vertical_angle_rad = gps_data.vertical_angle * M_PI / 180.0;
-    guidance_commands_.sink_rate = aircraft_state.airspeed * sin(vertical_angle_rad) * 60.0;
+    guidance_commands_.sink_rate = *sink_rate;
     
     // Mark guidance as valid
     guidance_commands_.guidance_valid = true;
@@ -844,11 +875,10 @@ StatusCode AutolandSafetyMonitor::updateSafetyMonitoring(const AircraftState& ai
         // Determine overall safety status
         safety_status_.safety_status = std::max({weather_status, signal_status, performance_status});
         
-        // Check for abort conditions
-        bool abort_condition = evaluateAbortConditions(aircraft_state);
-        
-        if (abort_condition) {
-            abort_required_ = true;
+        // Autoland latches the abort for this approach. The monitor reports the current sample.
+        abort_reason_.clear();
+        abort_required_ = evaluateAbortConditions(aircraft_state);
+        if (abort_required_) {
             safety_status_.safety_status = AutolandSafetyStatus::ABORT_REQUIRED;
             safety_status_.active_warnings.push_back("AUTOLAND ABORT REQUIRED");
         }
@@ -1153,10 +1183,16 @@ StatusCode AutolandSystem::update(const AircraftState& aircraft_state,
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
-    
+    if (current_phase_ == AutolandPhase::ABORT) {
+        return abort_result_;
+    }
+
     try {
         // Update timestamp
         last_update_time_ = std::chrono::steady_clock::now();
+        if (autoland_active_ && goAroundActiveUnlocked()) {
+            return abortUnlocked("GO AROUND ACTIVE", nullptr, StatusCode::OK);
+        }
         
         // Update safety monitoring first
         auto performance_metrics = guidance_system_->getPerformanceMetrics();
@@ -1167,23 +1203,27 @@ StatusCode AutolandSystem::update(const AircraftState& aircraft_state,
             return safety_result;
         }
         
-        // Check for abort conditions from safety monitor
+        SensorData sensors{};
+        sensors.state = aircraft_state;
+        sensors.timestamp = aircraft_state.timestamp;
+        sensors.origin = aircraft_state.origin;
+        sensors.airspeed_knots = aircraft_state.airspeed;
+        sensors.altitude_ft = aircraft_state.altitude;
+        sensors.attitude = aircraft_state.attitude;
+        const auto& sources = aircraft_state.sensor_status;
+        const bool available = aircraft_state.sensor_validity_flags != 0U;
+        sensors.airspeed_valid = available && sources.any_airspeed_valid &&
+            (sources.airspeed_primary_valid || sources.airspeed_secondary_valid ||
+             sources.airspeed_standby_valid) && std::isfinite(aircraft_state.airspeed);
+        sensors.altitude_valid = available && std::isfinite(aircraft_state.altitude);
+        sensors.attitude_valid = available && std::isfinite(aircraft_state.attitude.pitch) &&
+            std::isfinite(aircraft_state.attitude.roll) && std::isfinite(aircraft_state.attitude.yaw);
         if (safety_monitor_->isAbortRequired()) {
-            return executeAbort(safety_monitor_->getAbortReason());
+            return abortUnlocked(safety_monitor_->getAbortReason(), &sensors, std::nullopt);
         }
 
-        // Update automatic go-around trigger if available (FR-AFDM-04/FR-AFDM-08)
-        // This monitors for unstable approach, excessive descent rate, and low energy state
         if (automatic_go_around_trigger_) {
-            SensorData sensor_data;
-            sensor_data.state = aircraft_state;
-            sensor_data.airspeed_valid = true;
-            sensor_data.altitude_valid = true;
-            sensor_data.attitude_valid = true;
-
-            automatic_go_around_trigger_->update(aircraft_state, sensor_data);
-
-            // Check if automatic go-around was triggered
+            const auto activation = automatic_go_around_trigger_->update(aircraft_state, sensors);
             if (automatic_go_around_trigger_->shouldTriggerGoAround()) {
                 std::string trigger_reason;
                 switch (automatic_go_around_trigger_->getTriggerReason()) {
@@ -1197,10 +1237,13 @@ StatusCode AutolandSystem::update(const AircraftState& aircraft_state,
                         trigger_reason = "LOW ENERGY STATE";
                         break;
                     default:
-                        trigger_reason = "AUTOMATIC GO-AROUND";
+                        trigger_reason = "AUTOMATIC GO AROUND";
                         break;
                 }
-                return executeAbort(trigger_reason);
+                return abortUnlocked(trigger_reason, nullptr, activation);
+            }
+            if (activation != StatusCode::OK && activation != StatusCode::ERROR_TOO_FREQUENT) {
+                return activation;
             }
         }
         
@@ -1248,8 +1291,11 @@ StatusCode AutolandSystem::engageAutoland(const RunwayApproachData& runway_data,
                                          AutolandMode mode) {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    if (!initialized_) {
+    if (!initialized_ || !fcc_) {
         return StatusCode::NOT_INITIALIZED;
+    }
+    if (goAroundActiveUnlocked()) {
+        return StatusCode::ERROR_INVALID_MODE;
     }
     
     try {
@@ -1265,7 +1311,11 @@ StatusCode AutolandSystem::engageAutoland(const RunwayApproachData& runway_data,
             return engage_result;
         }
         
-        // Update system state
+        // A new approach must evaluate its own descent before requesting another climb.
+        if (!autoland_active_ && automatic_go_around_trigger_) {
+            automatic_go_around_trigger_->resetTriggerState();
+        }
+        abort_result_ = StatusCode::OK;
         autoland_active_ = true;
         current_mode_ = mode;
         current_phase_ = AutolandPhase::ARMED;
@@ -1310,37 +1360,52 @@ StatusCode AutolandSystem::disengageAutoland() {
     }
 }
 
+bool AutolandSystem::goAroundActiveUnlocked() const {
+    return (coupled_go_around_ && coupled_go_around_->isActive()) ||
+           (afd_ && afd_->getCurrentMode() == AutopilotMode::GO_AROUND) ||
+           (fcc_ && fcc_->getMode() == AutopilotMode::GO_AROUND);
+}
+
 StatusCode AutolandSystem::executeAbort(const std::string& reason) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return abortUnlocked(reason, nullptr, std::nullopt);
+}
 
+StatusCode AutolandSystem::abortUnlocked(const std::string& reason, const SensorData* sample,
+                                         std::optional<StatusCode> activation) {
+    if (!initialized_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    if (current_phase_ == AutolandPhase::ABORT) {
+        return abort_result_;
+    }
     try {
-        // Set abort phase
         current_phase_ = AutolandPhase::ABORT;
-
-        // Disengage autoland
-        guidance_system_->disengageAutoland();
-
-        // Trigger go-around per FR-AFDM-04 (automatic transition to GO_AROUND)
-        // This ensures the aircraft transitions to go-around mode when
-        // landing abort conditions are detected
-        if (coupled_go_around_) {
-            StatusCode ga_result = coupled_go_around_->activateGoAround(false);
-            if (ga_result != StatusCode::SUCCESS) {
-                std::cerr << "AutolandSystem: Failed to activate coupled go-around" << std::endl;
-            }
+        current_mode_ = AutolandMode::NONE;
+        autoland_active_ = false;
+        abort_result_ = guidance_system_->disengageAutoland();
+        // A trigger has already requested coupling. Never retry its rejected command here.
+        if (!activation && coupled_go_around_ && !goAroundActiveUnlocked()) {
+            activation = sample
+                ? coupled_go_around_->activateAutomaticGoAround(sample->state, *sample)
+                : coupled_go_around_->activateGoAround(false);
         }
-
-        // Update certification evidence
+        const bool engaged = goAroundActiveUnlocked();
+        if (activation && *activation != StatusCode::OK) {
+            abort_result_ = *activation;
+        } else if (coupled_go_around_ && !engaged) {
+            abort_result_ = StatusCode::ERROR_INVALID_STATE;
+        }
         certification_evidence_["Abort"] = "EXECUTED";
         certification_evidence_["Abort_Reason"] = reason;
         certification_evidence_["Abort_Time"] = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-        certification_evidence_["Go_Around_Triggered"] = coupled_go_around_ ? "YES" : "NO";
-
-        return StatusCode::SUCCESS;
-
+        certification_evidence_["Go_Around_Triggered"] = engaged ? "YES" : "NO";
+        certification_evidence_["Go_Around_Status"] = std::to_string(static_cast<int>(abort_result_));
+        return abort_result_;
     } catch (const std::exception& e) {
         std::cerr << "AutolandSystem::executeAbort() failed: " << e.what() << std::endl;
-        return StatusCode::FAILURE;
+        abort_result_ = StatusCode::FAILURE;
+        return abort_result_;
     }
 }
 
@@ -1373,7 +1438,7 @@ StatusCode AutolandSystem::integrateWithFCC(const AutolandGuidanceCommands& guid
         fcc_->setTargets(
             active_runway_.runway_elevation, // Target altitude
             active_runway_.runway_heading,   // Target heading
-            guidance_commands.sink_rate      // Target vertical speed
+            -guidance_commands.sink_rate     // FCC vertical speed is positive up
         );
         
         return StatusCode::SUCCESS;
@@ -1418,7 +1483,7 @@ StatusCode AutolandSystem::handlePhaseTransition(AutolandPhase new_phase) {
 StatusCode AutolandSystem::monitorSystemHealth() {
     
     // Check FCC health
-    if (!fcc_->isHealthy()) {
+    if (!fcc_ || !fcc_->isHealthy()) {
         return StatusCode::SYSTEM_FAULT;
     }
     
@@ -1480,10 +1545,11 @@ bool AutolandSystem::validateAutolandCapability(const RunwayApproachData& runway
 void AutolandSystem::setAutomaticGoAroundTrigger(
     std::shared_ptr<AutomaticGoAroundTrigger> trigger) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (automatic_go_around_trigger_ && automatic_go_around_trigger_ != trigger) {
+        automatic_go_around_trigger_->setCoupledGoAroundSystem(nullptr);
+    }
     automatic_go_around_trigger_ = trigger;
-
-    // Connect the trigger to the coupled go-around system
-    if (trigger && coupled_go_around_) {
+    if (trigger) {
         trigger->setCoupledGoAroundSystem(coupled_go_around_);
     }
 }
@@ -1492,9 +1558,12 @@ void AutolandSystem::setCoupledGoAroundSystem(
     std::shared_ptr<CoupledGoAroundSystem> go_around) {
     std::lock_guard<std::mutex> lock(mutex_);
     coupled_go_around_ = go_around;
+    if (coupled_go_around_ && afd_) {
+        coupled_go_around_->setAutopilotInterface(afd_);
+    }
 
     // Update the automatic trigger with the new go-around system
-    if (automatic_go_around_trigger_ && go_around) {
+    if (automatic_go_around_trigger_) {
         automatic_go_around_trigger_->setCoupledGoAroundSystem(go_around);
     }
 }

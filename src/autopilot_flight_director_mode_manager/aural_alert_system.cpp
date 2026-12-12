@@ -18,6 +18,10 @@ AuralAlertSystem::AuralAlertSystem()
     
     // Initialize timing metrics
     timing_metrics_["total_alerts"] = 0.0;
+    timing_metrics_["alerts_played"] = 0.0;
+    timing_metrics_["mode_change_alerts"] = 0.0;
+    timing_metrics_["alert_timing_violations"] = 0.0;
+    timing_metrics_["playback_failures"] = 0.0;
     timing_metrics_["average_latency_ms"] = 0.0;
     timing_metrics_["max_latency_ms"] = 0.0;
     timing_metrics_["critical_alerts"] = 0.0;
@@ -148,6 +152,12 @@ StatusCode AuralAlertSystem::registerModeAlertUnlocked(const AuralAlertConfig& c
 
 StatusCode AuralAlertSystem::triggerModeAlert(AutopilotMode mode,
                                              const std::map<std::string, std::string>& context) {
+    return triggerModeAlert(mode, context, {});
+}
+
+StatusCode AuralAlertSystem::triggerModeAlert(AutopilotMode mode,
+                                             const std::map<std::string, std::string>& context,
+                                             const std::string& request_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     if (!initialized_ || !system_active_) {
@@ -164,7 +174,10 @@ StatusCode AuralAlertSystem::triggerModeAlert(AutopilotMode mode,
     
     // Generate unique alert ID
     auto now = std::chrono::steady_clock::now();
-    std::string alert_id = generateAlertId(mode, now);
+    const std::string alert_id = request_id.empty() ? generateAlertId(mode, now) : request_id;
+    if (active_alerts_.count(alert_id) != 0) {
+        return StatusCode::ERROR_ALREADY_EXISTS;
+    }
     
     // Create queue entry
     AuralAlertQueueEntry entry;
@@ -471,11 +484,10 @@ StatusCode AuralAlertSystem::performSystemTest(const std::string& test_type) {
 }
 
 bool AuralAlertSystem::isTimingCompliant() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Check if any critical alerts violated timing
-    return timing_metrics_["critical_latency_violations"] == 0.0 &&
-           timing_metrics_["compliance_rate"] >= 95.0;
+    const auto metrics = getTimingMetrics();
+    return metrics.at("critical_latency_violations") == 0.0 &&
+           metrics.at("playback_failures") == 0.0 &&
+           metrics.at("compliance_rate") >= 95.0;
 }
 
 std::map<std::string, double> AuralAlertSystem::getTimingMetrics() const {
@@ -483,12 +495,11 @@ std::map<std::string, double> AuralAlertSystem::getTimingMetrics() const {
     
     auto metrics = timing_metrics_;
     
-    // Calculate compliance rate
-    if (metrics["total_alerts"] > 0) {
-        double violations = metrics["critical_latency_violations"] + 
-                          metrics["warning_latency_violations"];
-        metrics["compliance_rate"] = ((metrics["total_alerts"] - violations) / 
-                                     metrics["total_alerts"]) * 100.0;
+    // A cancellation before playback supplies no latency observation.
+    const double attempts = metrics.at("alerts_played") + metrics.at("playback_failures");
+    if (attempts > 0.0) {
+        const double on_time = metrics.at("alerts_played") - metrics.at("alert_timing_violations");
+        metrics["compliance_rate"] = 100.0 * on_time / attempts;
     }
     
     return metrics;
@@ -615,7 +626,7 @@ void AuralAlertSystem::initializeDefaultAlerts() {
     go_around_config.mode = AutopilotMode::GO_AROUND;
     go_around_config.type = AuralAlertType::VOICE;
     go_around_config.priority = AuralAlertPriority::CRITICAL;
-    go_around_config.voice_message = "GO AROUND! GO AROUND!";
+    go_around_config.voice_message = "GO AROUND! TOGA POWER!";
     go_around_config.frequency_hz = 0;
     go_around_config.duration_ms = 2500;
     go_around_config.pattern_count = 1;
@@ -693,23 +704,24 @@ bool AuralAlertSystem::processNextAlert() {
     current_alert_id_ = entry.alert_id;
     current_alert_start_time_ = std::chrono::steady_clock::now();
     alert.is_playing = true;
-    alert.last_play_time = current_alert_start_time_;
     alert.play_count++;
-    
-    // Calculate latency
-    alert.actual_latency = std::chrono::duration_cast<std::chrono::milliseconds>(
-        current_alert_start_time_ - entry.request_time);
-    
-    // Check latency compliance
-    alert.latency_compliant = checkLatencyCompliance(alert);
-    
-    // Update timing metrics
-    updateTimingMetrics(alert);
-    
     const StatusCode playback_status = playAlert(alert);
     if (playback_status != StatusCode::OK) {
+        timing_metrics_["playback_failures"] += 1.0;
         notifyCallbacks(entry.alert_id, "failed");
+        active_alerts_.erase(alert_it);
         return false;
+    }
+    alert.last_play_time = std::chrono::steady_clock::now();
+    alert.actual_latency = std::chrono::duration_cast<std::chrono::milliseconds>(
+        alert.last_play_time - entry.request_time);
+    alert.latency_compliant = checkLatencyCompliance(alert);
+    updateTimingMetrics(alert);
+    if (alert.config.mode != AutopilotMode::NONE && alert.play_count == 1) {
+        timing_metrics_["mode_change_alerts"] += 1.0;
+    }
+    if (!alert.latency_compliant) {
+        timing_metrics_["alert_timing_violations"] += 1.0;
     }
     
     // Notify callbacks
@@ -819,11 +831,10 @@ std::string AuralAlertSystem::generateAlertId(AutopilotMode mode,
                                              const std::chrono::steady_clock::time_point& timestamp) const {
     // Note: No lock here as this is called from methods that already hold the lock
     
-    auto time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-        timestamp.time_since_epoch()).count();
+    const auto ticks = timestamp.time_since_epoch().count();
     
     std::ostringstream id;
-    id << "ALERT_MODE_" << static_cast<int>(mode) << "_" << time_ms;
+    id << "ALERT_MODE_" << static_cast<int>(mode) << "_" << ticks;
     
     return id.str();
 }
@@ -849,7 +860,7 @@ void AuralAlertSystem::updateTimingMetrics(const ActiveAuralAlert& alert) {
     timing_metrics_["max_latency_ms"] = std::max(timing_metrics_["max_latency_ms"], latency_ms);
     
     // Update average latency
-    double total = timing_metrics_["total_alerts"];
+    const double total = ++timing_metrics_["alerts_played"];
     double current_avg = timing_metrics_["average_latency_ms"];
     timing_metrics_["average_latency_ms"] = ((current_avg * (total - 1)) + latency_ms) / total;
 }

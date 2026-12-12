@@ -97,6 +97,7 @@ public:
      * @return Timing result with compliance status
      */
     AuralAlertTimingResult completeAlertTiming(const std::string& alert_id);
+    void cancelAlertTiming(const std::string& alert_id);
 
     /**
      * @brief Validate timing for a complete alert cycle
@@ -209,6 +210,8 @@ private:
 
     // Aural alert system reference
     std::shared_ptr<AuralAlertSystem> aural_alert_system_;
+    int alert_callback_id_ = -1;
+    bool timingCompliantUnlocked() const;
 
     // Active timing entries
     std::map<std::string, AlertTimingEntry> active_timings_;

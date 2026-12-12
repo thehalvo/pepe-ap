@@ -107,9 +107,9 @@ struct CoupledGoAroundConfig {
     double thrust_asymmetry_limit_pct = 5.0; // Maximum thrust asymmetry allowed
     
     // Pitch control parameters
-    double initial_pitch_target_deg = 15.0;  // Initial pitch target
-    double max_pitch_rate_dps = 3.0;        // Maximum pitch rate deg/second
-    double pitch_limit_deg = 20.0;          // Maximum pitch angle
+    double initial_pitch_target_deg = GO_AROUND_INITIAL_PITCH_DEG;
+    double max_pitch_rate_dps = GO_AROUND_MAX_PITCH_RATE_DPS;
+    double pitch_limit_deg = GO_AROUND_MAX_PITCH_DEG;
     
     // Speed management
     double vref_increment_kts = 20.0;       // Speed increment above Vref
@@ -178,6 +178,7 @@ public:
      * @return Status code
      */
     StatusCode activateGoAround(bool pilot_initiated = true);
+    StatusCode activateAutomaticGoAround(const AircraftState& state, const SensorData& sensor_data);
     
     /**
      * @brief Deactivate go-around (pilot override)
@@ -267,26 +268,38 @@ public:
     bool generateCertificationEvidence(const std::string& filepath);
 
 private:
+    friend class CoupledGoAroundAutopilotIntegration;
+    StatusCode updateGuidance(const AircraftState& state, const SensorData& sensor_data, bool publish);
+    StatusCode activateDirectorUnlocked(AutopilotMode previous_mode);
+    StatusCode publishGuidanceUnlocked() const;
+    StatusCode completeGoAround();
+    StatusCode completeGoAroundUnlocked();
+    bool captureStableUnlocked() const;
+    AutopilotMode capturedMode() const;
+    AutopilotMode postGoAroundModeUnlocked() const;
+    AutopilotMode initial_mode_ = AutopilotMode::NONE;
+
     // Phase transition management
     void transitionToPhase(CoupledGoAroundPhase new_phase);
     bool canTransitionToPhase(CoupledGoAroundPhase new_phase) const;
     
     // Phase-specific update functions
-    void updateInitiationPhase(const AircraftState& state);
+    void updateInitiationPhase();
     void updateThrustAdvancePhase(const AircraftState& state);
     void updateRotationPhase(const AircraftState& state);
     void updateClimbEstablishedPhase(const AircraftState& state);
     void updateAccelerationPhase(const AircraftState& state);
     void updateAltitudeCapturePhase(const AircraftState& state);
-    void updateCompletionPhase(const AircraftState& state);
     
     // Control computation
-    ControlCommands computeControlCommands(const AircraftState& state);
+    ControlCommands computeControlCommands(const AircraftState& state, bool initiating = false);
+    StatusCode activateUnlocked(bool pilot_initiated);
+    void deactivateUnlocked();
     avionics::systems::FADECCommand computeFADECCommand(const AircraftState& state);
-    void applyFADECCommand();
+    StatusCode applyFADECCommand();
     
     // Thrust management
-    double computeTargetThrust(const AircraftState& state);
+    double computeTargetThrust() const;
     bool verifyThrustSymmetry();
     void handleEngineFailure(const AircraftState& state);
     
@@ -306,6 +319,8 @@ private:
     
     // Member variables
     CoupledGoAroundConfig config_;
+    Degrees pitch_limit_deg_ = GO_AROUND_MAX_PITCH_DEG;
+    Knots last_airspeed_ = 0.0;
     CoupledGoAroundStatus status_;
     CoupledGoAroundPerformanceMetrics metrics_;
     

@@ -4,6 +4,7 @@
 #include "redundancy_manager.h"
 #include "stall_protection.h"
 #include "control_surface_actuator_manager.h"
+#include "cockpit_display_status_interface.h"
 #include "fcc_fep_coordinator.h"
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -338,7 +339,20 @@ TEST(FCCProtectionActuatorPathTest, RejectsNonfiniteProtectionCommands) {
     EXPECT_DOUBLE_EQ(result.commands.elevator, 0.0);
 }
 
+TEST(FCCProtectionActuatorPathTest, SafeStateOverridesTheLastHealthySampleImmediately) {
+    RecordProperty("requirements", "SR-FCC-09 DR-FCC-06 IR-FCC-04");
+    FlightControlComputer fcc(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_TRUE(fcc.isHealthy());
+    ASSERT_TRUE(fcc.triggerManualSafeState());
+    EXPECT_TRUE(fcc.isInSafeState());
+    EXPECT_FALSE(fcc.isHealthy());
+    EXPECT_NE(fcc.generateBITComplianceReport().find("FCC Status: UNHEALTHY"), std::string::npos);
+}
+
 TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {
+    RecordProperty("requirements", "FR-FCC-03 SR-FCC-09 IR-FCC-04");
     auto fcc = std::make_unique<FlightControlComputer>(50.0);
     ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
     SafeStateBehavior behavior;
@@ -355,6 +369,9 @@ TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {
         StatusCode::OK);
 
     ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    auto display = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(display->initialize(DisplayStatusConfig{}), StatusCode::OK);
+    fcc->setCockpitDisplayStatusInterface(display);
     ASSERT_EQ(fcc->updateSensorData(createValidProtectionSensorData()), StatusCode::OK);
     ASSERT_EQ(fcc->start(), StatusCode::OK);
 
@@ -365,7 +382,8 @@ TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {
 
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::milliseconds(500);
-    while ((!fcc->isInSafeState() || actuator->lastCommand().position <= 0.5) &&
+    while ((!fcc->isInSafeState() || actuator->lastCommand().position <= 0.5 ||
+            !fcc->getCurrentDisplayStatus().engagement_status.status.bits.fcc_fault) &&
            std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -374,8 +392,12 @@ TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {
 
     EXPECT_TRUE(fcc->isInSafeState());
     EXPECT_FALSE(fcc->isHealthy());
+    const auto status = fcc->getCurrentDisplayStatus();
+    EXPECT_TRUE(status.engagement_status.status.bits.fcc_fault);
+    EXPECT_FALSE(status.health_status.status.bits.overall_healthy);
     EXPECT_GT(actuator->sendCount(), 0);
     EXPECT_GT(actuator->lastCommand().position, 0.5);
+    EXPECT_EQ(display->shutdown(), StatusCode::OK);
 }
 
 } // namespace test

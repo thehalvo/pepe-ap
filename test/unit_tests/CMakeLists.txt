@@ -283,6 +283,8 @@ set_tests_properties(CoupledGoAroundSystemTest PROPERTIES
     TIMEOUT 180
     LABELS "go-around;coupled;thrust;toga;do178c;critical"
 )
+set_property(TEST CoupledGoAroundSystemTest APPEND PROPERTY LABELS
+    FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-07 IR-AFDM-02)
 
 # Add FMS waypoint sequencing tests
 add_executable(fms_waypoint_sequencing_test

@@ -2,11 +2,13 @@
 #include <gmock/gmock.h>
 #include "coupled_go_around_system.h"
 #include "coupled_go_around_autopilot_integration.h"
+#include "afdm_fcc_command_interface.h"
 #include "mock_fadec_interface.h"
 #include "mock_autopilot_flight_director.h"
 #include "mock_flight_control_computer.h"
 #include <thread>
 #include <chrono>
+#include <limits>
 
 using namespace ap;
 using namespace avionics::systems;
@@ -84,6 +86,9 @@ protected:
         
         // Create mocks
         mock_fadec_ = std::make_shared<MockFADECSystemManager>();
+        ON_CALL(*mock_fadec_, setAllEnginesMode(EngineMode::GO_AROUND)).WillByDefault(Return(true));
+        ON_CALL(*mock_fadec_, setSymmetricThrust(_)).WillByDefault(Return(true));
+        ON_CALL(*mock_fadec_, enableThrustAsymmetryProtection(true)).WillByDefault(Return(true));
         mock_autopilot_ = std::make_shared<MockAutopilotFlightDirector>();
         mock_fcc_ = std::make_shared<MockFlightControlComputer>();
         
@@ -129,6 +134,25 @@ protected:
         data.radio_altimeter_valid = true;
         data.timestamp = std::chrono::steady_clock::now();
         return data;
+    }
+
+    void connectApproach(const std::shared_ptr<AutopilotFlightDirector>& director,
+                         const std::shared_ptr<FlightControlComputer>& fcc) {
+        auto link = std::make_shared<AFDMFCCCommandInterface>();
+        ASSERT_EQ(director->initialize(), StatusCode::OK);
+        ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+        ASSERT_EQ(link->initialize(), StatusCode::OK);
+        ASSERT_EQ(director->setFCCCommandInterface(link), StatusCode::OK);
+        fcc->setAFDMCommandInterface(link);
+        for (const auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                                 FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT,
+                                 FlightPhase::APPROACH}) {
+            ASSERT_EQ(director->requestFlightPhaseTransition(phase), StatusCode::OK);
+        }
+        ASSERT_EQ(director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+        config_.initial_pitch_target_deg = 11.0;
+        ASSERT_EQ(go_around_system_->initialize(config_), StatusCode::OK);
+        go_around_system_->setAutopilotInterface(director);
     }
     
     // Test objects
@@ -253,6 +277,322 @@ TEST_F(CoupledGoAroundSystemTest, ControlCommandTest) {
     EXPECT_TRUE(commands.valid);
     EXPECT_GT(commands.pitch_angle_command, 0.0); // Positive pitch for climb
     EXPECT_NEAR(commands.bank_angle_command, 0.0, 5.0); // Wings level
+}
+
+TEST_F(CoupledGoAroundSystemTest, SelectedPitchReachesTheDirectorAndVotedElevator) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-07 IR-AFDM-02");
+    AircraftConfiguration aircraft;
+    aircraft.max_pitch_angle = 14.0;
+    auto director = std::make_shared<AutopilotFlightDirector>(aircraft);
+    auto fcc = std::make_shared<FlightControlComputer>(aircraft);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(director->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(director->setFCCCommandInterface(link), StatusCode::OK);
+    fcc->setAFDMCommandInterface(link);
+    ASSERT_EQ(director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    config_.initial_pitch_target_deg = 11.0;
+    config_.max_pitch_rate_dps = 1.25;
+    ASSERT_EQ(go_around_system_->initialize(config_), StatusCode::OK);
+    ASSERT_EQ(integration_->initialize(go_around_system_, director, fcc, mock_fadec_), StatusCode::OK);
+    EXPECT_CALL(*mock_fadec_, isSystemHealthy()).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mock_fadec_, setAllEnginesMode(EngineMode::GO_AROUND)).Times(2);
+    EXPECT_CALL(*mock_fadec_, setSymmetricThrust(_)).Times(2);
+    auto state = createApproachState();
+    state.airspeed = 150.0;
+    state.altitude = 1300.0;
+    state.attitude.pitch = 12.0;
+    auto sample = createValidSensorData(state);
+    sample.attitude = state.attitude;
+    sample.airspeed_knots = state.airspeed;
+    sample.altitude_ft = state.altitude;
+    sample.aoa_deg = state.angle_of_attack;
+    ASSERT_EQ(integration_->update(state, sample), StatusCode::OK);
+    ASSERT_EQ(fcc->updateSensorData(sample), StatusCode::OK);
+    ASSERT_EQ(integration_->activateCoupledGoAround(true), StatusCode::OK);
+    ASSERT_EQ(director->getCurrentMode(), AutopilotMode::GO_AROUND);
+    EXPECT_EQ(link->getStatistics().published_messages, 1U);
+    const auto cue = director->generateControlCommands(state, {});
+    for (const auto& guidance : {cue, go_around_system_->getControlCommands(),
+                                 integration_->getBlendedControlCommands()}) {
+        ASSERT_TRUE(guidance.valid);
+        EXPECT_DOUBLE_EQ(guidance.pitch, 11.0);
+        EXPECT_DOUBLE_EQ(guidance.pitch_angle_command, 11.0);
+        EXPECT_DOUBLE_EQ(guidance.pitch_rate_command, -1.25);
+        EXPECT_DOUBLE_EQ(guidance.elevator, 0.0);
+    }
+    EXPECT_DOUBLE_EQ(cue.throttle, 1.0);
+    EXPECT_DOUBLE_EQ(go_around_system_->getStatus().target_pitch_deg, 11.0);
+    EXPECT_FLOAT_EQ(go_around_system_->getFADECCommand().thrust_command_percent, config_.toga_thrust_pct);
+    AFDMFCCCommandMessage message;
+    ASSERT_EQ(link->peek(message), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(message.control_commands.pitch, 11.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.elevator, 0.0);
+    EXPECT_DOUBLE_EQ(message.control_commands.throttle, 0.0);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
+    auto vote = fcc->evaluateSimulationCommands();
+    ASSERT_TRUE(vote.valid);
+    EXPECT_DOUBLE_EQ(vote.elevator, 0.01);
+    ASSERT_EQ(director->publishCommandToFCC({}, AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::ERROR_TIMEOUT);
+    EXPECT_DOUBLE_EQ(fcc->evaluateSimulationCommands().elevator, 0.02);
+    std::this_thread::sleep_for(110ms);
+    sample.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(integration_->update(state, sample), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(integration_->getBlendedControlCommands().pitch, 11.0);
+    EXPECT_EQ(link->getStatistics().published_messages, 3U);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
+    ASSERT_EQ(integration_->handlePilotOverride(), StatusCode::OK);
+    EXPECT_FALSE(go_around_system_->getControlCommands().valid);
+    EXPECT_FALSE(integration_->getBlendedControlCommands().valid);
+    ASSERT_EQ(director->disengageAutopilot(), StatusCode::OK);
+    ASSERT_EQ(director->engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(director->generateControlCommands(state, {}).pitch, 14.0);
+}
+
+TEST_F(CoupledGoAroundSystemTest, AutomaticActivationReplacesApproachAndRespectsDisengagement) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-04 FR-AFDM-06");
+    AircraftConfiguration config;
+    auto director = std::make_shared<AutopilotFlightDirector>(config);
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    ASSERT_NO_FATAL_FAILURE(connectApproach(director, fcc));
+    auto state = createApproachState();
+    state.altitude = 1300.0;
+    state.airspeed = 150.0;
+    state.attitude.pitch = 12.0;
+    EXPECT_CALL(*mock_fadec_, setAllEnginesMode(EngineMode::GO_AROUND)).Times(1);
+    EXPECT_CALL(*mock_fadec_, setSymmetricThrust(_)).Times(1);
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    ASSERT_EQ(go_around_system_->activateGoAround(false), StatusCode::OK);
+    ASSERT_EQ(director->getCurrentMode(), AutopilotMode::GO_AROUND);
+    ASSERT_EQ(director->getCurrentFlightPhase(), FlightPhase::EMERGENCY);
+    const auto cue = director->generateControlCommands(state, {});
+    ASSERT_TRUE(cue.valid);
+    EXPECT_DOUBLE_EQ(cue.pitch_angle_command, 11.0);
+    EXPECT_DOUBLE_EQ(cue.pitch, go_around_system_->getControlCommands().pitch);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
+    ASSERT_EQ(director->disengageAll(), StatusCode::OK);
+    ASSERT_EQ(director->publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    std::this_thread::sleep_for(25ms);
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    EXPECT_FALSE(go_around_system_->isActive());
+    EXPECT_FALSE(go_around_system_->getControlCommands().valid);
+    EXPECT_EQ(go_around_system_->activateGoAround(false), StatusCode::ERROR_INVALID_MODE);
+    EXPECT_EQ(director->getCurrentMode(), AutopilotMode::NONE);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::NONE);
+}
+
+TEST_F(CoupledGoAroundSystemTest, RejectedModeDoesNotApplyThrustOrIssueASecondCue) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-AFDM-04 SR-AFDM-06");
+    auto state = createApproachState();
+    EXPECT_CALL(*mock_autopilot_, getCurrentMode()).WillOnce(Return(AutopilotMode::APPROACH));
+    EXPECT_CALL(*mock_autopilot_, requestModeChange(AutopilotMode::GO_AROUND))
+        .WillOnce(Return(StatusCode::ERROR_INVALID_MODE));
+    EXPECT_CALL(*mock_fadec_, setAllEnginesMode(_)).Times(0);
+    EXPECT_CALL(*mock_fadec_, setSymmetricThrust(_)).Times(0);
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    EXPECT_EQ(go_around_system_->activateGoAround(false), StatusCode::ERROR_INVALID_MODE);
+    EXPECT_FALSE(go_around_system_->isActive());
+    EXPECT_FALSE(go_around_system_->getControlCommands().valid);
+}
+
+TEST_F(CoupledGoAroundSystemTest, RejectedEngineRequestsReportFailureWithoutFallbackThrust) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-AFDM-04");
+    auto state = createApproachState();
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    InSequence ordered;
+    EXPECT_CALL(*mock_fadec_, setAllEnginesMode(EngineMode::GO_AROUND))
+        .WillOnce(Return(false)).WillOnce(Return(true));
+    EXPECT_CALL(*mock_fadec_, setSymmetricThrust(FloatEq(config_.toga_thrust_pct))).WillOnce(Return(false));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_EQ(go_around_system_->activateGoAround(true), StatusCode::ERROR_HARDWARE_FAILURE);
+        EXPECT_FALSE(go_around_system_->isActive());
+        EXPECT_FALSE(go_around_system_->getStatus().thrust_coupled);
+        EXPECT_FALSE(go_around_system_->getControlCommands().valid);
+    }
+}
+
+TEST_F(CoupledGoAroundSystemTest, EngineRejectionRetainsThePublishedPitchUntilActualModeExit) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-07 IR-FCC-03");
+    AircraftConfiguration config;
+    config.max_pitch_angle = 14.0;
+    auto director = std::make_shared<AutopilotFlightDirector>(config);
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    config_.max_pitch_rate_dps = 1.25;
+    ASSERT_NO_FATAL_FAILURE(connectApproach(director, fcc));
+    auto state = createApproachState();
+    state.altitude = 1300.0;
+    state.attitude.pitch = 12.0;
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    EXPECT_CALL(*mock_fadec_, setAllEnginesMode(EngineMode::GO_AROUND)).WillOnce(Return(false));
+    EXPECT_CALL(*mock_fadec_, setSymmetricThrust(_)).Times(0);
+    ASSERT_EQ(go_around_system_->activateGoAround(false), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(go_around_system_->getStatus().thrust_coupled);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(director->getCurrentMode(), AutopilotMode::GO_AROUND);
+    ASSERT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+    const auto retained = director->generateControlCommands(state, {});
+    ASSERT_TRUE(retained.valid);
+    EXPECT_DOUBLE_EQ(retained.pitch, 11.0);
+    EXPECT_DOUBLE_EQ(retained.pitch_rate_command, -1.25);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), retained.pitch);
+    ASSERT_EQ(director->publishCommandToFCC({}, AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
+    ASSERT_EQ(director->disengageAll(), StatusCode::OK);
+    ASSERT_EQ(director->publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(director->engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    const auto fresh = director->generateControlCommands(state, {});
+    EXPECT_DOUBLE_EQ(fresh.pitch, 14.0);
+    ASSERT_EQ(director->publishCommandToFCC(fresh, AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 14.0);
+}
+
+TEST_F(CoupledGoAroundSystemTest, InvalidAndRejectedUpdatesCannotReplaceAcceptedPitch) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-02 FR-FCC-04 FR-FCC-05 FR-AFDM-07");
+    AircraftConfiguration config;
+    auto director = std::make_shared<AutopilotFlightDirector>(config);
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    ASSERT_NO_FATAL_FAILURE(connectApproach(director, fcc));
+    auto state = createApproachState();
+    state.altitude = 1300.0;
+    state.attitude.pitch = 12.0;
+    state.airspeed = 150.0;
+    auto sample = createValidSensorData(state);
+    const auto link = director->getFCCCommandInterface();
+    ASSERT_NE(link, nullptr);
+    EXPECT_CALL(*mock_fadec_, setAllEnginesMode(EngineMode::GO_AROUND)).Times(5);
+    EXPECT_CALL(*mock_fadec_, setSymmetricThrust(_))
+        .WillOnce(Return(true)).WillOnce(Return(true)).WillOnce(Return(true))
+        .WillOnce(Return(true)).WillOnce(Return(false));
+    ASSERT_EQ(go_around_system_->update(state, sample), StatusCode::OK);
+    ASSERT_EQ(go_around_system_->activateGoAround(false), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    sample.attitude_valid = false;
+    ASSERT_EQ(go_around_system_->update(state, sample), StatusCode::ERROR_DATA_INVALID);
+    auto invalid = state;
+    invalid.attitude.pitch = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_EQ(go_around_system_->update(invalid, createValidSensorData(invalid)), StatusCode::ERROR_DATA_INVALID);
+    EXPECT_FALSE(go_around_system_->getControlCommands().valid);
+    EXPECT_EQ(go_around_system_->getCurrentPhase(), CoupledGoAroundPhase::INITIATION);
+    EXPECT_EQ(link->getStatistics().published_messages, 1U);
+    EXPECT_DOUBLE_EQ(director->generateControlCommands(state, {}).pitch, 11.0);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
+    std::this_thread::sleep_for(115ms);
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    state.thrust_setting_pct = config_.toga_thrust_pct;
+    std::this_thread::sleep_for(25ms);
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    ASSERT_EQ(go_around_system_->getCurrentPhase(), CoupledGoAroundPhase::ROTATION);
+    // The accepted climb update adjusts pitch for five knots of speed error.
+    state.vertical_speed = 900.0;
+    std::this_thread::sleep_for(25ms);
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    ASSERT_EQ(go_around_system_->getCurrentPhase(), CoupledGoAroundPhase::CLIMB_ESTABLISHED);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(link->getStatistics().published_messages, 4U);
+    EXPECT_DOUBLE_EQ(director->generateControlCommands(state, {}).pitch, 11.5);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.5);
+    state.airspeed = 152.0;
+    std::this_thread::sleep_for(25ms);
+    EXPECT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(go_around_system_->isActive());
+    EXPECT_FALSE(go_around_system_->getControlCommands().valid);
+    EXPECT_EQ(director->getCurrentMode(), AutopilotMode::GO_AROUND);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+    EXPECT_EQ(link->getStatistics().published_messages, 4U);
+    EXPECT_DOUBLE_EQ(director->generateControlCommands(state, {}).pitch, 11.5);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.5);
+}
+
+TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitudeHold) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-04 FR-AFDM-05");
+    AircraftConfiguration config;
+    auto director = std::make_shared<AutopilotFlightDirector>(config);
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    ASSERT_NO_FATAL_FAILURE(connectApproach(director, fcc));
+    ASSERT_EQ(integration_->initialize(go_around_system_, director, fcc, mock_fadec_), StatusCode::OK);
+    EXPECT_CALL(*mock_fadec_, isSystemHealthy()).WillRepeatedly(Return(true));
+    auto state = createApproachState();
+    state.altitude = 2975.0;
+    state.airspeed = state.ground_speed = 145.0;
+    auto update = [&](std::chrono::milliseconds elapsed) {
+        std::this_thread::sleep_for(elapsed);
+        state.timestamp = std::chrono::steady_clock::now();
+        return integration_->update(state, createValidSensorData(state));
+    };
+    ASSERT_EQ(update(0ms), StatusCode::OK);
+    ASSERT_EQ(integration_->activateCoupledGoAround(false), StatusCode::OK);
+    ASSERT_EQ(update(115ms), StatusCode::OK);
+    state.thrust_setting_pct = config_.toga_thrust_pct;
+    ASSERT_EQ(update(25ms), StatusCode::OK);
+    state.attitude.pitch = 11.0;
+    state.vertical_speed = 2400.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(director->processFlightPhaseStateMachine(state), StatusCode::OK)
+        << director->generateSensorValidationReport();
+    ASSERT_EQ(director->getCurrentFlightPhase(), FlightPhase::CLIMB);
+    ASSERT_EQ(director->getCurrentMode(), AutopilotMode::GO_AROUND);
+    ASSERT_EQ(update(25ms), StatusCode::OK);
+    ASSERT_EQ(go_around_system_->getCurrentPhase(), CoupledGoAroundPhase::CLIMB_ESTABLISHED);
+    ASSERT_EQ(update(210ms), StatusCode::OK);
+    ASSERT_EQ(integration_->getState(), GoAroundIntegrationState::MONITORING);
+    ASSERT_EQ(go_around_system_->getCurrentPhase(), CoupledGoAroundPhase::ALTITUDE_CAPTURE);
+    state.altitude = config_.missed_approach_altitude_ft;
+    state.vertical_speed = 200.0;
+    ASSERT_EQ(update(25ms), StatusCode::OK);
+    EXPECT_EQ(integration_->getState(), GoAroundIntegrationState::MONITORING);
+    state.vertical_speed = 0.0;
+    ASSERT_EQ(update(25ms), StatusCode::OK);
+    ASSERT_EQ(integration_->getState(), GoAroundIntegrationState::TRANSITIONING);
+    ASSERT_EQ(update(210ms), StatusCode::OK);
+    EXPECT_EQ(integration_->getState(), GoAroundIntegrationState::STANDBY);
+    EXPECT_FALSE(go_around_system_->isActive());
+    EXPECT_FALSE(integration_->getBlendedControlCommands().valid);
+    EXPECT_EQ(director->getCurrentMode(), AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 0.0);
+    EXPECT_DOUBLE_EQ(director->getCurrentState().target_altitude, config_.missed_approach_altitude_ft);
+}
+
+TEST_F(CoupledGoAroundSystemTest, PitchLimitsAndThrustAsymmetryApplyToTheFirstCue) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-07 PR-AFDM-06");
+    auto rejected = config_;
+    rejected.initial_pitch_target_deg = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(go_around_system_->initialize(rejected), StatusCode::ERROR_INVALID_PARAMETER);
+    rejected = config_;
+    rejected.max_pitch_rate_dps = 0.0;
+    EXPECT_EQ(go_around_system_->initialize(rejected), StatusCode::ERROR_INVALID_PARAMETER);
+    rejected = config_;
+    rejected.pitch_limit_deg = 4.0;
+    EXPECT_EQ(go_around_system_->initialize(rejected), StatusCode::ERROR_INVALID_PARAMETER);
+    config_.pitch_limit_deg = 13.5;
+    ASSERT_EQ(go_around_system_->initialize(config_), StatusCode::OK);
+    auto state = createApproachState();
+    state.attitude.pitch = 12.5;
+    ASSERT_EQ(go_around_system_->update(state, createValidSensorData(state)), StatusCode::OK);
+    ASSERT_EQ(go_around_system_->activateGoAround(true), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(go_around_system_->getControlCommands().pitch, 13.5);
+    ASSERT_EQ(go_around_system_->deactivateGoAround(), StatusCode::OK);
+    std::map<EnginePosition, EngineParameters> engines;
+    engines[EnginePosition::LEFT_OUTBOARD].thrust_n = 50000.0;
+    engines[EnginePosition::RIGHT_OUTBOARD].thrust_n = 0.0;
+    EXPECT_CALL(*mock_fadec_, getAllEngineParameters()).WillRepeatedly(Return(engines));
+    ASSERT_EQ(go_around_system_->activateGoAround(false), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(go_around_system_->getStatus().target_pitch_deg, 12.0);
+    EXPECT_DOUBLE_EQ(go_around_system_->getControlCommands().pitch, 12.0);
+    EXPECT_DOUBLE_EQ(go_around_system_->getControlCommands().pitch_rate_command, -1.0);
 }
 
 // Test configuration management

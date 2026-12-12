@@ -29,10 +29,45 @@
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
+#include "aural_alert_system.h"
+#include "aural_alert_timing_validator.h"
 #include "mode_annunciation_timing_validator.h"
 
 namespace ap {
 namespace test {
+
+TEST(ModeAlertTiming, CancelledRequestsNeverCompleteOrOutliveTheValidator) {
+    RecordProperty("requirements", "IR-AFDM-05 PR-AFDM-04 VR-AFDM-03");
+    auto alerts = createAuralAlertSystem();
+    ASSERT_EQ(alerts->initialize(nullptr), StatusCode::OK);
+    const auto mode = AutopilotMode::GO_AROUND;
+    {
+        AuralAlertTimingValidator timer;
+        ASSERT_EQ(timer.initialize(alerts), StatusCode::OK);
+        ASSERT_EQ(timer.startAlertTiming("cancelled", mode, AuralAlertPriority::CRITICAL),
+                  StatusCode::OK);
+        ASSERT_EQ(alerts->triggerModeAlert(mode, {}, "cancelled"), StatusCode::OK);
+        EXPECT_EQ(alerts->triggerModeAlert(mode, {}, "cancelled"), StatusCode::ERROR_ALREADY_EXISTS);
+        ASSERT_EQ(alerts->cancelAlert("cancelled"), StatusCode::OK);
+        EXPECT_FALSE(timer.completeAlertTiming("cancelled").compliant);
+        EXPECT_EQ(timer.getTimingMetrics().total_alerts_validated, 0U);
+
+        ASSERT_EQ(timer.startAlertTiming("accepted", mode, AuralAlertPriority::CRITICAL),
+                  StatusCode::OK);
+        ASSERT_EQ(alerts->triggerModeAlert(mode, {}, "accepted"), StatusCode::OK);
+        ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
+        EXPECT_EQ(alerts->getPlaybackStatus().current_alert_id, "accepted");
+        const auto metrics = timer.getTimingMetrics();
+        EXPECT_EQ(metrics.total_alerts_validated, 1U);
+        EXPECT_EQ(metrics.timing_compliant_count, 1U);
+        EXPECT_LE(metrics.max_latency_ms, 100.0);
+        EXPECT_FALSE(timer.generateDO178CComplianceReport().empty());
+    }
+    ASSERT_EQ(alerts->cancelAlert("accepted"), StatusCode::OK);
+    ASSERT_EQ(alerts->triggerModeAlert(mode), StatusCode::OK);
+    ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
+    EXPECT_TRUE(alerts->getPlaybackStatus().currently_playing);
+}
 
 TEST(ModeAnnunciationCompletion, DisplayConsumesPendingEventOnceWithLogging) {
     RecordProperty("requirements", "PR-AFDM-03 SR-AFDM-04 VR-AFDM-03");
@@ -403,6 +438,55 @@ protected:
     AircraftConfiguration aircraft_config_;
     std::unique_ptr<AutopilotFlightDirector> flight_director_;
 };
+
+TEST_F(AutopilotFlightDirectorAnnunciationTest, GoAroundRetiresOnlyThePreviousDirectorAlert) {
+    RecordProperty("requirements", "FR-AFDM-04 PR-AFDM-04 IR-AFDM-05 SR-AFDM-04 VR-AFDM-03");
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                       FlightPhase::CLIMB, FlightPhase::CRUISE,
+                       FlightPhase::DESCENT, FlightPhase::APPROACH}) {
+        ASSERT_EQ(flight_director_->requestFlightPhaseTransition(phase), StatusCode::OK);
+    }
+    auto* alerts = flight_director_->getAuralAlertSystem();
+    ASSERT_NE(alerts, nullptr);
+    ASSERT_EQ(flight_director_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(alerts->getPlaybackStatus().queue_size, 1);
+    ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
+    ASSERT_TRUE(alerts->getPlaybackStatus().currently_playing);
+    ASSERT_EQ(alerts->triggerCustomAlert("separate", AuralAlertPriority::WARNING,
+                                        "Independent warning"), StatusCode::OK);
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_EQ(flight_director_->engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_EQ(alerts->getPlaybackStatus().queue_size, 2);
+    ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
+    const auto active = alerts->getActiveAlerts();
+    ASSERT_EQ(active.size(), 2U);
+    ASSERT_EQ(active.count("separate"), 1U);
+    const auto playing = alerts->getPlaybackStatus();
+    ASSERT_TRUE(playing.currently_playing);
+    ASSERT_EQ(active.count(playing.current_alert_id), 1U);
+    const auto& cue = active.at(playing.current_alert_id);
+    EXPECT_EQ(cue.config.mode, AutopilotMode::GO_AROUND);
+    EXPECT_EQ(cue.config.priority, AuralAlertPriority::CRITICAL);
+    EXPECT_NE(cue.config.voice_message.find("TOGA POWER"), std::string::npos);
+    EXPECT_EQ(cue.play_count, 1);
+    EXPECT_LE(cue.last_play_time - start, std::chrono::milliseconds(500));
+    EXPECT_LE(cue.actual_latency, cue.config.max_latency);
+    EXPECT_EQ(alerts->getTimingMetrics().at("mode_change_alerts"), 2.0);
+    ASSERT_EQ(flight_director_->disengageAll(), StatusCode::OK);
+    const auto after = alerts->getActiveAlerts();
+    EXPECT_FALSE(alerts->getPlaybackStatus().currently_playing);
+    EXPECT_EQ(after.count(playing.current_alert_id), 0U);
+    EXPECT_EQ(after.count("separate"), 1U);
+    ASSERT_EQ(after.size(), 2U);
+    for (const auto& entry : after) {
+        EXPECT_EQ(entry.second.config.mode, AutopilotMode::NONE);
+    }
+    ASSERT_EQ(alerts->cancelAlert("separate"), StatusCode::OK);
+    ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
+    const auto disconnect = alerts->getPlaybackStatus();
+    ASSERT_TRUE(disconnect.currently_playing);
+    EXPECT_EQ(after.at(disconnect.current_alert_id).config.voice_message, "Autopilot disconnected");
+}
 
 /**
  * @test Integrated annunciation timing verification

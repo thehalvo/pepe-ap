@@ -145,6 +145,7 @@ add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
 add_test(NAME flight_phase_state_machine_test COMMAND flight_phase_state_machine_test)
 add_test(NAME advanced_pilot_override_test COMMAND advanced_pilot_override_test)
 add_test(NAME mode_annunciation_timing_test COMMAND mode_annunciation_timing_test)
+set_tests_properties(mode_annunciation_timing_test PROPERTIES ENVIRONMENT "AP_AUDIO_BACKEND=simulator")
 # add_test(NAME unauthorized_interference_prevention_test COMMAND unauthorized_interference_prevention_test)  # Disabled temporarily
 # add_test(NAME logical_partitioning_test COMMAND logical_partitioning_test)  # Disabled temporarily
 # add_test(NAME formal_interference_prevention_test COMMAND formal_interference_prevention_test)  # Disabled temporarily

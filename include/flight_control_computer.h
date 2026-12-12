@@ -1423,6 +1423,7 @@ private:
      * @brief Check for failures and update health status
      */
     void performHealthCheck(uint32_t cycle_id);
+    bool hasHealthyControlState() const;
     
     /**
      * @brief Perform comprehensive fault detection with cross-channel analysis

@@ -1051,8 +1051,15 @@ void HILTestFramework::processFlightControlComputer() {
                 "AFDM_FCC_COMMAND_ERROR",
                 "FCC command reception failed");
         }
-        current_control_commands_ = sensor_status == StatusCode::OK
+        const auto voted = sensor_status == StatusCode::OK
             ? fcc_->evaluateSimulationCommands() : ControlCommands{};
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        current_control_commands_ = voted;
+        if (current_autopilot_commands_.autopilot_mode == static_cast<uint32_t>(AutopilotMode::GO_AROUND)) {
+            current_autopilot_commands_.pitch_command = voted.elevator;
+            current_autopilot_commands_.roll_command = voted.aileron;
+            current_autopilot_commands_.yaw_command = voted.rudder;
+        }
     });
 
     {

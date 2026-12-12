@@ -27,7 +27,9 @@ AuralAlertTimingValidator::AuralAlertTimingValidator()
 }
 
 AuralAlertTimingValidator::~AuralAlertTimingValidator() {
-    // Clean up any remaining active timings
+    if (aural_alert_system_ && alert_callback_id_ >= 0) {
+        aural_alert_system_->unregisterAlertCallback(alert_callback_id_);
+    }
     if (!active_timings_.empty() && detailed_logging_) {
         std::cerr << "Warning: " << active_timings_.size()
                   << " active timing entries at destruction" << std::endl;
@@ -41,17 +43,18 @@ StatusCode AuralAlertTimingValidator::initialize(std::shared_ptr<AuralAlertSyste
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    aural_alert_system_ = alert_system;
-
-    // Register callback to monitor alert playback
-    aural_alert_system_->registerAlertCallback(
-        [this](const std::string& alert_id, const std::string& event) {
+    if (initialized_) {
+        return alert_system == aural_alert_system_ ? StatusCode::OK : StatusCode::ERROR_ALREADY_EXISTS;
+    }
+    aural_alert_system_ = std::move(alert_system);
+    alert_callback_id_ = aural_alert_system_->registerAlertCallback(
+        [this](const std::string& id, const std::string& event) {
             if (event == "playing") {
-                // Complete timing when alert starts playing
-                completeAlertTiming(alert_id);
+                completeAlertTiming(id);
+            } else if (event == "cancelled" || event == "failed") {
+                cancelAlertTiming(id);
             }
-        }
-    );
+        });
 
     initialized_ = true;
     return StatusCode::OK;
@@ -85,6 +88,11 @@ StatusCode AuralAlertTimingValidator::startAlertTiming(const std::string& alert_
     }
 
     return StatusCode::OK;
+}
+
+void AuralAlertTimingValidator::cancelAlertTiming(const std::string& id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    active_timings_.erase(id);
 }
 
 AuralAlertTimingResult AuralAlertTimingValidator::completeAlertTiming(const std::string& alert_id) {
@@ -197,7 +205,10 @@ AuralAlertTimingMetrics AuralAlertTimingValidator::getTimingMetrics() const {
 
 bool AuralAlertTimingValidator::isDO178CCompliant() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return timingCompliantUnlocked();
+}
 
+bool AuralAlertTimingValidator::timingCompliantUnlocked() const {
     // DO-178C compliance requires:
     // 1. No critical timing violations
     // 2. Very high overall compliance rate (>99%)
@@ -235,7 +246,7 @@ std::string AuralAlertTimingValidator::generateDO178CComplianceReport() const {
     report << "Executive Summary:\n";
     report << "-----------------\n";
     report << "Total Alerts Validated: " << metrics_.total_alerts_validated << "\n";
-    report << "DO-178C Compliance: " << (isDO178CCompliant() ? "PASS" : "FAIL") << "\n";
+    report << "DO-178C Compliance: " << (timingCompliantUnlocked() ? "PASS" : "FAIL") << "\n";
     report << "Compliance Percentage: " << calculateDO178CCompliance() << "%\n\n";
 
     report << "Timing Performance:\n";
@@ -287,7 +298,7 @@ std::string AuralAlertTimingValidator::generateDO178CComplianceReport() const {
 
     report << "Certification Status:\n";
     report << "-------------------\n";
-    if (isDO178CCompliant()) {
+    if (timingCompliantUnlocked()) {
         report << "System meets all DO-178C timing requirements for aural alerts.\n";
         report << "Certification evidence package can be generated.\n";
     } else {

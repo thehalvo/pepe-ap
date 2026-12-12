@@ -433,7 +433,7 @@ private:
     bool checkUnstableApproach();
 
     // Trigger execution
-    void executeGoAroundTrigger(
+    StatusCode executeGoAroundTrigger(
         GoAroundTriggerReason reason,
         const AircraftState& state,
         const SensorData& sensor_data);
@@ -463,6 +463,7 @@ private:
 
     // Trigger state
     std::atomic<bool> go_around_triggered_;
+    StatusCode activation_status_ = StatusCode::OK;
     GoAroundTriggerReason trigger_reason_;
     std::chrono::steady_clock::time_point trigger_time_;
     std::chrono::steady_clock::time_point last_update_time_;

@@ -4,6 +4,10 @@
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
 #include "fcc_memory_protection_test_support.h"
+#include "flight_envelope_protection.h"
+#include "mode_specific_control_laws.h"
+#include "mode_command_structure.h"
+#include "mode_transition_handler.h"
 #include "multi_fcc_hardware_architecture.h"
 
 #include <gtest/gtest.h>
@@ -881,6 +885,311 @@ TEST_F(AFDMFCCCommandInterfaceTest, AFDValidatesModeStatusBeforePublication) {
     EXPECT_NE(message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID, 0U);
 
     ASSERT_EQ(interface->shutdown(), StatusCode::OK);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, GoAroundCuesAndControlLawsAgreeAcrossThePitchTarget) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-07 VR-FCC-01");
+    AircraftConfiguration config;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::GO_AROUND, 3000.0), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    ModeLogic logic(config);
+    ModeTransitionHandler transition;
+    ASSERT_EQ(transition.initialize(), StatusCode::OK);
+    auto state = createValidatedSensorData("go_around").state;
+    state.altitude = 1300.0;
+    state.airspeed = 150.0;
+    state.vertical_speed = -500.0;
+    state.attitude.roll = 4.0;
+    EXPECT_DOUBLE_EQ(transition.calculateTargetAttitude(
+        AutopilotMode::APPROACH, AutopilotMode::GO_AROUND, state.attitude).pitch, 15.0);
+    EXPECT_DOUBLE_EQ(DiscreteModeCommandGenerator::generateGoAroundCommand(
+        state, GoAroundCommand::GoAroundPhase::INITIATION).target_pitch_deg, 15.0);
+
+    for (const double pitch : {0.0, 10.0, 12.0, 15.0, 17.0}) {
+        SCOPED_TRACE(pitch);
+        state.attitude.pitch = pitch;
+        const auto cue = director.generateControlCommands(state, {});
+        const auto legacy = logic.generateCommands(state, AutopilotMode::GO_AROUND, 3000.0);
+        ASSERT_TRUE(cue.valid);
+        ASSERT_TRUE(legacy.valid);
+        EXPECT_DOUBLE_EQ(cue.throttle, 1.0);
+        for (const auto& guidance : {cue, legacy}) {
+            EXPECT_DOUBLE_EQ(guidance.pitch, 15.0);
+            EXPECT_DOUBLE_EQ(guidance.pitch_angle_command, 15.0);
+            EXPECT_DOUBLE_EQ(guidance.pitch_rate_command, pitch < 15.0 ? 3.0 : pitch > 15.0 ? -3.0 : 0.0);
+            EXPECT_DOUBLE_EQ(guidance.roll, 0.0);
+            EXPECT_DOUBLE_EQ(guidance.roll_rate_command, -5.0);
+            EXPECT_DOUBLE_EQ(guidance.elevator, 0.0);
+            EXPECT_DOUBLE_EQ(guidance.aileron, 0.0);
+            EXPECT_DOUBLE_EQ(guidance.rudder, 0.0);
+        }
+        PitchControlLaw law(config);
+        AdvancedControlLawManager advanced(config);
+        const auto direct = law.execute(state, AutopilotMode::GO_AROUND,
+                                        ControlLawFlightPhase::DESCENT, 0.02);
+        const auto managed = advanced.executeAll(state, AutopilotMode::GO_AROUND,
+                                                  ControlLawFlightPhase::CLIMB, 0.02);
+        ASSERT_TRUE(direct.valid);
+        ASSERT_TRUE(managed.valid);
+        EXPECT_DOUBLE_EQ(direct.pitch_angle_command, cue.pitch);
+        EXPECT_DOUBLE_EQ(direct.elevator, pitch < 15.0 ? -0.01 : pitch > 15.0 ? 0.01 : 0.0);
+        EXPECT_DOUBLE_EQ(managed.elevator, direct.elevator);
+        EXPECT_LT(managed.aileron, 0.0);
+        EXPECT_EQ(advanced.getFlightPhase(), ControlLawFlightPhase::GO_AROUND);
+    }
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, GoAroundReferencesRespectAircraftBoundsAndRejectBadSelections) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-FCC-07 PR-AFDM-06");
+    AircraftConfiguration config;
+    config.max_pitch_angle = 14.0;
+    config.envelope_limits.max_pitch_up_deg = {13.0, 14.5};
+    config.control_law_params.max_pitch_rate_deg_s = 1.0;
+    config.control_law_params.max_roll_rate_deg_s = 1.5;
+    config.control_law_params.phase_gains_valid = true;
+    auto& gains = config.control_law_params.phase_gains;
+    gains[static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)].pitch_attitude = {0.1, 0.0, 0.0};
+    auto sample = createValidatedSensorData("bounded");
+    sample.state.attitude.pitch = sample.attitude.pitch = 12.0;
+    sample.state.vertical_speed = -500.0;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    const auto cue = director.generateControlCommands(sample.state, {});
+    ASSERT_TRUE(cue.valid);
+    EXPECT_DOUBLE_EQ(cue.pitch_angle_command, 13.0);
+    EXPECT_DOUBLE_EQ(cue.pitch_rate_command, 1.0);
+    EXPECT_DOUBLE_EQ(cue.roll_rate_command, -1.5);
+
+    FlightControlComputer fcc(config);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+    ASSERT_EQ(fcc.setMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 13.0);
+    const auto standalone = fcc.evaluateSimulationCommands();
+    ASSERT_TRUE(standalone.valid);
+    EXPECT_DOUBLE_EQ(standalone.pitch_angle_command, cue.pitch);
+    EXPECT_DOUBLE_EQ(standalone.elevator, -0.002);
+
+    auto selected = cue;
+    selected.pitch = selected.pitch_angle_command = 11.0;
+    selected.elevator = -0.9;
+    ASSERT_EQ(fcc.setAutopilotCommands(selected, AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 11.0);
+    EXPECT_DOUBLE_EQ(fcc.evaluateSimulationCommands().elevator, 0.002);
+    for (const double invalid : {12.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
+        selected.pitch_angle_command = invalid;
+        EXPECT_EQ(fcc.setAutopilotCommands(selected, AutopilotMode::GO_AROUND), StatusCode::ERROR_DATA_INVALID);
+        EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 11.0);
+    }
+    ASSERT_EQ(fcc.setMode(AutopilotMode::NONE), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 0.0);
+    ASSERT_EQ(fcc.setMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 13.0);
+    config.envelope_limits.max_pitch_up_deg.hard_limit = std::numeric_limits<double>::quiet_NaN();
+    PitchControlLaw invalid_law(config);
+    EXPECT_FALSE(invalid_law.execute(sample.state, AutopilotMode::GO_AROUND,
+                                     ControlLawFlightPhase::GO_AROUND, 0.02).valid);
+    AutopilotFlightDirector invalid_director(config);
+    EXPECT_EQ(invalid_director.engageMode(AutopilotMode::GO_AROUND), StatusCode::ERROR_DATA_INVALID);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, GoAroundHandoverRetainsElevatorSlewAndDropsApproachErrors) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-05 VR-AFDM-02");
+    AircraftConfiguration config;
+    config.control_law_params.pitch_attitude = {1.0, 0.1, 0.2};
+    ControlLawManager manager(config);
+    auto state = createValidatedSensorData("transition").state;
+    state.attitude.pitch = 12.0;
+    state.vertical_speed = -500.0;
+    FMSGuidanceTargets approach;
+    approach.vertical_mode = approach.lateral_mode = AutopilotMode::APPROACH;
+    approach.vertical_valid = true;
+    approach.flight_path_angle_deg = -3.0;
+    manager.setFMSGuidance(approach);
+    double previous = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        previous = manager.executeAll(state, AutopilotMode::APPROACH,
+            ControlLawFlightPhase::APPROACH, 0.02, approach).elevator;
+    }
+    EXPECT_NEAR(previous, 0.08, 1e-12);
+    for (int cycle = 0; cycle < 16; ++cycle) {
+        state.vertical_speed = cycle < 5 ? -500.0 : 1000.0;
+        const auto phase = manager.determineFlightPhase(state, AutopilotMode::GO_AROUND);
+        EXPECT_EQ(phase, ControlLawFlightPhase::GO_AROUND);
+        const auto command = manager.executeAll(state, AutopilotMode::GO_AROUND, phase, 0.02, approach);
+        ASSERT_TRUE(command.valid);
+        EXPECT_DOUBLE_EQ(command.pitch_angle_command, 15.0);
+        EXPECT_LE(std::abs(command.elevator - previous), 0.010000000001);
+        EXPECT_LT(command.elevator, previous);
+        previous = command.elevator;
+    }
+    EXPECT_LT(previous, -0.06);
+    const auto exit = manager.executeAll(state, AutopilotMode::APPROACH,
+                                          ControlLawFlightPhase::APPROACH, 0.02, approach);
+    EXPECT_NEAR(exit.elevator, previous + 0.01, 1e-12);
+    EXPECT_DOUBLE_EQ(exit.pitch_angle_command, 0.0);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, GoAroundIncidenceGuardPreservesNoseDownRecovery) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FEP-03 FR-FEP-06 FR-SP-05");
+    AircraftConfiguration config;
+    ControlLawManager manager(config);
+    manager.setFEP(std::make_shared<StandardFEP>(config));
+    auto state = createValidatedSensorData("protection").state;
+    state.angle_of_attack = 17.0;
+    for (int i = 0; i < 5; ++i) {
+        const auto guarded = manager.executeAll(state, AutopilotMode::GO_AROUND,
+                                                ControlLawFlightPhase::GO_AROUND, 0.02);
+        ASSERT_TRUE(guarded.valid);
+        EXPECT_DOUBLE_EQ(guarded.elevator, 0.0);
+    }
+    state.angle_of_attack = 3.0;
+    EXPECT_DOUBLE_EQ(manager.executeAll(state, AutopilotMode::GO_AROUND,
+        ControlLawFlightPhase::GO_AROUND, 0.02).elevator, -0.01);
+    manager.resetAll();
+    state.attitude.pitch = 17.0;
+    state.angle_of_attack = 17.0;
+    EXPECT_DOUBLE_EQ(manager.executeAll(state, AutopilotMode::GO_AROUND,
+        ControlLawFlightPhase::GO_AROUND, 0.02).elevator, 0.01);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, GoAroundSavedBeforeDisengagementCannotReactivateTheFCC) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-06 IR-FCC-03");
+    AircraftConfiguration config;
+    FlightControlComputer fcc(config);
+    AutopilotFlightDirector director(config);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    fcc.setAFDMCommandInterface(link);
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    const auto saved = director.getCurrentState();
+    const auto cue = director.generateControlCommands(createValidatedSensorData("primary").state, {});
+    ASSERT_TRUE(cue.valid);
+    ASSERT_EQ(director.publishCommandToFCC(cue, saved.current_mode, saved), StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc.getMode(), AutopilotMode::GO_AROUND);
+    ASSERT_EQ(director.disengageAll(), StatusCode::OK);
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_EQ(director.publishCommandToFCC(cue, saved.current_mode, saved), StatusCode::ERROR_INVALID_MODE);
+    EXPECT_EQ(director.publishCommandToFCC({}, saved.current_mode), StatusCode::ERROR_INVALID_MODE);
+    EXPECT_EQ(fcc.processAFDMCommandInterface(), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 0.0);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, GoAroundVotesTrackTrafficAndSilenceOnBothArchitectures) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 IR-FCC-03 IR-FCC-05 SR-FCC-02");
+    for (const bool use_hardware_model : {false, true}) {
+        SCOPED_TRACE(use_hardware_model);
+        const std::vector<std::string> sources{"go_around_primary", "go_around_secondary"};
+        AircraftConfiguration config;
+        FlightControlComputer fcc(config);
+        std::shared_ptr<MultiFCCHardwareArchitecture> architecture;
+        if (use_hardware_model) {
+            auto provider = createSimulationFCCHardwareConfigurationProvider();
+            ASSERT_NE(provider, nullptr);
+            std::vector<FCCHardwareConfig> channels;
+            ASSERT_EQ(provider->createChannels(config, 50.0, sources, channels), StatusCode::OK);
+            architecture = std::make_shared<MultiFCCHardwareArchitecture>(2, FCCHardwareExecutionMode::SIMULATION);
+            ASSERT_EQ(architecture->initialize(channels), StatusCode::OK);
+            ASSERT_EQ(fcc.setMultiFCCHardwareArchitecture(architecture), StatusCode::OK);
+        }
+        ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+        ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+        auto link = std::make_shared<AFDMFCCCommandInterface>();
+        ASSERT_EQ(link->initialize(), StatusCode::OK);
+        AutopilotFlightDirector director(config);
+        ASSERT_EQ(director.initialize(), StatusCode::OK);
+        ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+        fcc.setAFDMCommandInterface(link);
+        std::vector<SensorData> samples(2);
+        auto refresh = [&](double vertical_speed) {
+            for (size_t i = 0; i < samples.size(); ++i) {
+                auto& sample = samples[i];
+                sample = createValidatedSensorData(sources[i]);
+                sample.state.airspeed = sample.airspeed_knots = 150.0;
+                sample.state.altitude = sample.altitude_ft = 1300.0;
+                sample.state.attitude.pitch = sample.attitude.pitch = 12.0;
+                sample.state.vertical_speed = vertical_speed;
+            }
+            return architecture ? fcc.updateRedundantSensorData(samples) : fcc.updateSensorData(samples[0]);
+        };
+        ASSERT_EQ(refresh(-500.0), StatusCode::OK);
+        ASSERT_EQ(director.engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+        ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::APPROACH), StatusCode::OK);
+        ASSERT_EQ(fcc.start(), StatusCode::OK);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline && fcc.getAutopilotCommands().elevator <= 0.0) {
+            ASSERT_EQ(refresh(-500.0), StatusCode::OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_GT(fcc.getAutopilotCommands().elevator, 0.0);
+        ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+        auto cue = director.generateControlCommands(samples[0].state, {});
+        ASSERT_TRUE(cue.valid);
+        cue.elevator = 0.3;
+        auto mixed_modes = director.getCurrentState();
+        mixed_modes.vertical_mode = AutopilotMode::APPROACH;
+        EXPECT_EQ(director.publishCommandToFCC(cue, AutopilotMode::GO_AROUND, mixed_modes),
+                  StatusCode::ERROR_INVALID_MODE);
+        while (std::chrono::steady_clock::now() < deadline && link->getStatistics().received_messages < 6U) {
+            ASSERT_EQ(refresh(-500.0), StatusCode::OK);
+            if (link->getStatistics().queue_depth == 0U) {
+                ASSERT_EQ(director.publishCommandToFCC(cue, AutopilotMode::GO_AROUND), StatusCode::OK);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_GE(link->getStatistics().received_messages, 6U);
+        const auto fresh = fcc.getAutopilotCommands();
+        ASSERT_TRUE(fresh.valid);
+        EXPECT_LT(fresh.elevator, 0.0);
+        EXPECT_DOUBLE_EQ(fresh.pitch_angle_command, 15.0);
+        EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 15.0);
+        const auto timeouts = fcc.getPilotInputIntegrationMetrics()["afdm_command_interface_queue_timeouts"];
+        ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::GO_AROUND), StatusCode::OK);
+        while (std::chrono::steady_clock::now() < deadline &&
+               (fcc.getAutopilotCommands().elevator > -0.059 ||
+                fcc.getPilotInputIntegrationMetrics()["afdm_command_interface_queue_timeouts"] < timeouts + 2)) {
+            ASSERT_EQ(refresh(1000.0), StatusCode::OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        ASSERT_EQ(fcc.stop(), StatusCode::OK);
+        EXPECT_EQ(fcc.getMode(), AutopilotMode::GO_AROUND);
+        EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 15.0);
+        const auto voted = fcc.getAutopilotCommands();
+        ASSERT_TRUE(voted.valid);
+        EXPECT_NEAR(voted.elevator, -0.06, 1e-12);
+        EXPECT_DOUBLE_EQ(voted.pitch, 15.0);
+        EXPECT_LT(fcc.getControlCommands().elevator, 0.0);
+        EXPECT_GE(fcc.getPilotInputIntegrationMetrics().at("afdm_command_interface_queue_timeouts"), timeouts + 2);
+        CrossChannelData votes[2];
+        for (int i = 0; i < 2; ++i) {
+            if (architecture) {
+                votes[i] = architecture->getInstance(i)->getCrossChannelData();
+            } else {
+                ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(i, votes[i]));
+            }
+            ASSERT_TRUE(votes[i].valid);
+            EXPECT_EQ(votes[i].mode_commands.active_mode, AutopilotMode::GO_AROUND);
+            EXPECT_DOUBLE_EQ(votes[i].pitch_error, 3.0);
+            EXPECT_DOUBLE_EQ(votes[i].commands.pitch_angle_command, 15.0);
+            EXPECT_DOUBLE_EQ(votes[i].commands.elevator, voted.elevator);
+        }
+        EXPECT_EQ(votes[0].input_sequence, votes[1].input_sequence);
+        if (architecture) {
+            architecture->stopAll();
+        }
+        EXPECT_EQ(link->shutdown(), StatusCode::OK);
+    }
 }
 
 } // namespace test

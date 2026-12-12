@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "go_around_guidance.h"
 #include "floating_point_precision.h"
 #include <algorithm>
 #include <array>
@@ -103,6 +104,7 @@ struct FMSGuidanceTargets {
     AutopilotMode vertical_mode = AutopilotMode::NONE;
     AutopilotMode lateral_mode = AutopilotMode::NONE;
     Degrees emergency_descent_bank_deg = 0.0;
+    Degrees go_around_pitch_deg = GO_AROUND_INITIAL_PITCH_DEG;
 };
 
 /**
@@ -175,7 +177,7 @@ public:
      * @param mode Current autopilot mode
      * @param phase Current flight phase
      * @param dt Time delta since last execution
-     * @return Control commands (only elevator is set)
+     * @return Elevator command and the active go around pitch reference
      */
     ControlCommands execute(const AircraftState& state, AutopilotMode mode, 
                            ControlLawFlightPhase phase, double dt) override;
@@ -252,6 +254,7 @@ public:
     bool isVerticalSpeedEstimatorInitialized() const;
 
 private:
+    friend class ControlLawManager;
     /**
      * @brief Get control gains for current flight phase
      * @param phase Current flight phase
@@ -311,6 +314,8 @@ private:
     Feet target_altitude_;
     double target_vertical_speed_;    // feet per minute
     Degrees target_pitch_;
+    Degrees selected_pitch_deg_ = GO_AROUND_INITIAL_PITCH_DEG;
+    bool go_around_active_ = false;
     Degrees glide_slope_;
     bool fms_guidance_active_;
     Degrees fms_flight_path_angle_;

@@ -67,6 +67,28 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
 
     double pitch_command = 0.0;
 
+    const bool go_around = mode == AutopilotMode::GO_AROUND;
+    if (go_around) {
+        const auto reference = limitGoAroundReference(aircraft_config_, {selected_pitch_deg_});
+        if (!reference.valid() || !std::isfinite(state.attitude.pitch) || !std::isfinite(dt)) {
+            return {};
+        }
+        target_pitch_ = reference.pitch_deg;
+        commands.pitch = commands.pitch_angle_command = target_pitch_;
+        commands.valid = true;
+    }
+    if (go_around != go_around_active_) {
+        // Discard errors from the previous objective but retain the actual elevator for slew limiting.
+        previous_error_ = go_around ? target_pitch_ - state.attitude.pitch : 0.0;
+        error_integral_ = 0.0;
+        filtered_altitude_error_ = 0.0;
+        vertical_speed_estimator_initialized_ = false;
+        go_around_active_ = go_around;
+        if (!go_around) {
+            selected_pitch_deg_ = GO_AROUND_INITIAL_PITCH_DEG;
+        }
+    }
+
     switch (mode) {
         case AutopilotMode::ALTITUDE_HOLD:
             pitch_command = calculateAltitudeHoldCommand(state, phase, dt);
@@ -96,8 +118,7 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
             break;
 
         case AutopilotMode::GO_AROUND:
-            target_pitch_ = 10.0;
-            pitch_command = calculatePitchAttitudeCommand(state, phase, dt);
+            pitch_command = calculatePitchAttitudeCommand(state, ControlLawFlightPhase::GO_AROUND, dt);
             break;
 
         default:
@@ -116,6 +137,8 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
 }
 
 void PitchControlLaw::reset() {
+    go_around_active_ = false;
+    selected_pitch_deg_ = GO_AROUND_INITIAL_PITCH_DEG;
     previous_error_ = 0.0;
     error_integral_ = 0.0;
     previous_command_ = 0.0;
@@ -158,7 +181,7 @@ void PitchControlLaw::setTargetVerticalSpeed(double vertical_speed) {
 }
 
 void PitchControlLaw::setTargetPitch(Degrees pitch) {
-    target_pitch_ = pitch;
+    selected_pitch_deg_ = pitch;
 }
 
 void PitchControlLaw::setGlideSlope(Degrees glide_slope) {

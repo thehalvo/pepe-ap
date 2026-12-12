@@ -34,7 +34,7 @@ ControlCommands ModeLogic::generateCommands(const AircraftState& state, Autopilo
             return generateApproachCommands(state, target_value);
             
         case AutopilotMode::GO_AROUND:
-            return generateGoAroundCommands(state, target_value);
+            return goAroundGuidance(state, limitGoAroundReference(aircraft_config_));
             
         case AutopilotMode::CLIMB:
             return generateClimbCommands(state, target_value);
@@ -227,36 +227,6 @@ ControlCommands ModeLogic::generateApproachCommands(const AircraftState& state, 
     // For lateral control, we would typically follow a localizer signal
     // In this simplified implementation, we'll just maintain wings level
     commands.aileron = -0.1 * state.attitude.roll;
-    
-    // Limit aileron command to valid range [-1.0, 1.0]
-    commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));
-    
-    // Set rudder to maintain coordinated flight
-    commands.rudder = -0.1 * state.sideslip_angle;
-    
-    // Limit rudder command to valid range [-1.0, 1.0]
-    commands.rudder = std::max(-1.0, std::min(1.0, commands.rudder));
-    
-    // Autopilot doesn't control throttle directly in this implementation
-    commands.throttle = 0.0;
-    
-    return commands;
-}
-
-ControlCommands ModeLogic::generateGoAroundCommands(const AircraftState& state, double target_value) {
-    ControlCommands commands;
-    
-    // For go-around, we want positive pitch to climb
-    double target_pitch = 10.0; // 10 degrees nose up for go-around
-    
-    // Set elevator command to achieve target pitch
-    commands.elevator = 0.2 * (target_pitch - state.attitude.pitch);
-    
-    // Limit elevator command to valid range [-1.0, 1.0]
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
-    
-    // For lateral control, we want wings level during go-around
-    commands.aileron = -0.2 * state.attitude.roll;
     
     // Limit aileron command to valid range [-1.0, 1.0]
     commands.aileron = std::max(-1.0, std::min(1.0, commands.aileron));

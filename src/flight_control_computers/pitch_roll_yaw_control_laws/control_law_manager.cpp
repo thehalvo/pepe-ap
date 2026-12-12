@@ -69,15 +69,25 @@ void ControlLawManager::setFMSGuidance(const FMSGuidanceTargets& guidance) {
 ControlCommands ControlLawManager::executeAll(const AircraftState& state, AutopilotMode mode,
                                                ControlLawFlightPhase phase, double dt,
                                                const FMSGuidanceTargets& guidance) {
-    current_phase_ = phase;
-
     ControlCommands combined_commands;
 
-    const auto vertical_mode = mode != AutopilotMode::NONE &&
+    const bool go_around = mode == AutopilotMode::GO_AROUND;
+    if (go_around) {
+        phase = ControlLawFlightPhase::GO_AROUND;
+        pitch_control_law_->setTargetPitch(guidance.go_around_pitch_deg);
+        roll_control_law_->setTargetBankAngle(0.0);
+    }
+    current_phase_ = phase;
+    const auto vertical_mode = !go_around && mode != AutopilotMode::NONE &&
         getAutopilotModeAxes(guidance.vertical_mode).vertical ? guidance.vertical_mode : mode;
-    const auto lateral_mode = mode != AutopilotMode::NONE &&
+    const auto lateral_mode = !go_around && mode != AutopilotMode::NONE &&
         getAutopilotModeAxes(guidance.lateral_mode).lateral ? guidance.lateral_mode : mode;
     ControlCommands pitch_commands = pitch_control_law_->execute(state, vertical_mode, phase, dt);
+    if (go_around && !pitch_commands.valid) {
+        return {};
+    }
+    combined_commands.pitch = pitch_commands.pitch;
+    combined_commands.pitch_angle_command = pitch_commands.pitch_angle_command;
     combined_commands.elevator = pitch_commands.elevator;
 
     ControlCommands roll_commands = roll_control_law_->execute(state, lateral_mode, phase, dt);
@@ -89,6 +99,10 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     applyCrossChannelCoordination(combined_commands, state, phase);
 
     combined_commands = validateCommands(combined_commands, state);
+    if (fep_ && state.angle_of_attack > 12.0) {
+        // Resume from the protected elevator when the incidence restriction clears.
+        pitch_control_law_->previous_command_ = combined_commands.elevator;
+    }
 
     previous_commands_ = combined_commands;
     last_execution_time_ = std::chrono::steady_clock::now();
@@ -120,6 +134,10 @@ ControlLawFlightPhase ControlLawManager::getFlightPhase() const {
 }
 
 ControlLawFlightPhase ControlLawManager::determineFlightPhase(const AircraftState& state, AutopilotMode mode) const {
+    if (mode == AutopilotMode::GO_AROUND) {
+        return ControlLawFlightPhase::GO_AROUND;
+    }
+
     if (state.altitude < 100.0 && state.airspeed < 80.0) {
         return ControlLawFlightPhase::TAKEOFF;
     }
@@ -147,10 +165,6 @@ ControlLawFlightPhase ControlLawManager::determineFlightPhase(const AircraftStat
         return ControlLawFlightPhase::APPROACH;
     }
 
-    if (mode == AutopilotMode::GO_AROUND) {
-        return ControlLawFlightPhase::GO_AROUND;
-    }
-
     return ControlLawFlightPhase::CRUISE;
 }
 
@@ -174,15 +188,10 @@ ControlCommands ControlLawManager::validateCommands(const ControlCommands& comma
     validated.rudder = std::clamp(validated.rudder, -1.0, 1.0);
     validated.throttle = std::clamp(validated.throttle, 0.0, 1.0);
 
-    if (fep_) {
-        double max_pitch_cmd = 1.0;
-        double min_pitch_cmd = -1.0;
-
-        if (state.angle_of_attack > 12.0) {
-            max_pitch_cmd = std::max(0.0, 1.0 - (state.angle_of_attack - 12.0) / 5.0);
-        }
-
-        validated.elevator = std::clamp(validated.elevator, min_pitch_cmd, max_pitch_cmd);
+    if (fep_ && state.angle_of_attack > 12.0) {
+        // Negative elevator increases pitch. Keep nose down recovery available.
+        const double permitted_pitch_up = std::max(0.0, 1.0 - (state.angle_of_attack - 12.0) / 5.0);
+        validated.elevator = std::max(validated.elevator, -permitted_pitch_up);
     }
 
     if (checkSaturation(validated)) {

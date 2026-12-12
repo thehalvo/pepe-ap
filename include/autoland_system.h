@@ -12,6 +12,7 @@
 #include <chrono>
 #include <vector>
 #include <map>
+#include <optional>
 
 namespace ap {
 
@@ -702,6 +703,9 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode integrateWithFCC(const AutolandGuidanceCommands& guidance_commands);
+    bool goAroundActiveUnlocked() const;
+    StatusCode abortUnlocked(const std::string& reason, const SensorData* sample,
+                             std::optional<StatusCode> activation);
 
     /**
      * @brief Handle autoland phase transitions
@@ -726,6 +730,7 @@ private:
     std::shared_ptr<AutopilotFlightDirector> afd_;
     std::shared_ptr<AutomaticGoAroundTrigger> automatic_go_around_trigger_;
     std::shared_ptr<CoupledGoAroundSystem> coupled_go_around_;
+    StatusCode abort_result_ = StatusCode::OK;
 
     std::atomic<bool> autoland_active_;
     std::atomic<bool> initialized_;

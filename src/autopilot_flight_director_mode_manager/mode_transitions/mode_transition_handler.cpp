@@ -1,4 +1,5 @@
 #include "mode_transition_handler.h"
+#include "go_around_guidance.h"
 #include <cmath>
 #include <algorithm>
 #include <sstream>
@@ -446,8 +447,7 @@ Attitude ModeTransitionHandler::calculateTargetAttitude(
     // Apply mode-specific adjustments
     switch (to_mode) {
         case AutopilotMode::GO_AROUND:
-            // Go-around typically requires positive pitch
-            target.pitch = std::min(current_attitude.pitch + 5.0, 10.0);
+            target.pitch = GO_AROUND_INITIAL_PITCH_DEG;
             target.roll = 0.0; // Wings level
             break;
             

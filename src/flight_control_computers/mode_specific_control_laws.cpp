@@ -612,6 +612,10 @@ ControlCommands AdvancedControlLawManager::executeAll(const AircraftState& state
 
     // Execute base control laws
     ControlCommands commands = ControlLawManager::executeAll(state, mode, phase, dt);
+    if (mode == AutopilotMode::GO_AROUND) {
+        // The base manager already ran the aircraft pitch and wings level laws.
+        return commands;
+    }
 
     // Override with mode-specific control if active
     if (mode_params_.vertical_mode != VerticalMode::NONE) {
@@ -637,6 +641,11 @@ ControlCommands AdvancedControlLawManager::executeAll(const AircraftState& state
 
 void AdvancedControlLawManager::updateControlModes(AutopilotMode mode,
                                                   const AircraftState& state) {
+    if (mode != AutopilotMode::GO_AROUND && mode_params_.vertical_mode == VerticalMode::GA_PITCH) {
+        mode_params_.vertical_mode = VerticalMode::NONE;
+        mode_params_.lateral_mode = LateralMode::NONE;
+        mode_params_.speed_mode = SpeedMode::NONE;
+    }
     // Map high-level autopilot mode to specific control modes
     switch (mode) {
         case AutopilotMode::ALTITUDE_HOLD:

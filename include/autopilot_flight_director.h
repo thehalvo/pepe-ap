@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "go_around_guidance.h"
 #include "pilot_override_manager.h"
 #include "mode_reversion_manager.h"
 #include "fms_autopilot_integration.h"
@@ -37,6 +38,7 @@ class ModeAnnunciationManager;
 class AuralAlertSystem;
 class FlightControlComputer;
 class AFDMFCCCommandInterface;
+class CoupledGoAroundSystem;
 class AuralAlertTimingValidator;
 class WarningSystem;
 class VNAVPathFollowing;
@@ -2207,13 +2209,6 @@ private:
     void configureStallProtectionAlerts();
 
     /**
-     * @brief Handle aural alert events for timing validation
-     * @param alert_id Alert identifier
-     * @param event Event type (triggered, playing, stopped)
-     */
-    void handleAuralAlertEvent(const std::string& alert_id, const std::string& event);
-
-    /**
      * @brief Trigger custom autopilot alert with timing validation
      * @param message Alert message
      * @param priority Alert priority
@@ -2419,6 +2414,12 @@ private:
         TimePoint timestamp) const;
 
     void setActiveModeUnlocked(AutopilotMode mode);
+    friend class CoupledGoAroundSystem;
+    GoAroundReference selectCoupledGoAroundReference(
+        const CoupledGoAroundSystem* source, GoAroundReference reference, bool initiating);
+    void releaseCoupledGoAroundReference(const CoupledGoAroundSystem* source);
+    StatusCode completeCoupledGoAround(const CoupledGoAroundSystem* source,
+                                      AutopilotMode next_mode, Feet captured_altitude);
     double getModeTargetUnlocked(
         AutopilotMode mode,
         double fallback = 0.0) const;
@@ -2478,6 +2479,9 @@ private:
 
     // Current mode state
     AutopilotMode active_mode_;
+    const CoupledGoAroundSystem* coupled_go_around_source_ = nullptr;
+    GoAroundReference go_around_reference_;
+    std::optional<GoAroundReference> accepted_coupled_reference_;
     std::map<AutopilotMode, bool> armed_modes_;
     
     // Mode targets
@@ -2555,6 +2559,7 @@ private:
     std::shared_ptr<WarningSystem> warning_system_;
     std::shared_ptr<AuralAlertSystem> aural_alert_system_;
     std::unique_ptr<AuralAlertTimingValidator> aural_timing_validator_;
+    std::string director_mode_alert_id_;
     
     // Timing metrics for certification
     mutable std::map<std::string, double> timing_metrics_;
@@ -2695,7 +2700,6 @@ private:
     ControlCommands generateAltitudeHoldCommands(const AircraftState& state, double target_altitude);
     ControlCommands generateHeadingHoldCommands(const AircraftState& state, double target_heading);
     ControlCommands generateApproachCommands(const AircraftState& state, double target_value);
-    ControlCommands generateGoAroundCommands(const AircraftState& state, double target_value);
     ControlCommands generateClimbCommands(const AircraftState& state, double target_vertical_speed);
     ControlCommands generateDescentCommands(const AircraftState& state, double target_vertical_speed);
     

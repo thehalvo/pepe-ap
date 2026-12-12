@@ -250,6 +250,7 @@ StatusCode statusForTransitionResult(TransitionResult result) noexcept {
 
 AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& config)
     : active_mode_(AutopilotMode::NONE),
+      go_around_reference_(limitGoAroundReference(config)),
       last_mode_change_time_(std::chrono::steady_clock::now()),
       pilot_override_active_(false),
       aircraft_config_(config) {
@@ -1568,6 +1569,9 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
 }
 
 StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
+    if (mode == AutopilotMode::GO_AROUND && !go_around_reference_.valid()) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
     // Start comprehensive timing validation per DO-178C Section 2.2
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "engageMode");
     auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "engageMode");
@@ -1916,7 +1920,13 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
 }
 
 StatusCode AutopilotFlightDirector::requestModeChange(AutopilotMode mode) {
-    return engageMode(mode);
+    std::lock_guard<std::mutex> lock(mutex_);
+    // A pending automatic request cannot clear a pilot disconnect or replace an escape.
+    if (mode == AutopilotMode::GO_AROUND && coupled_go_around_source_ &&
+        active_mode_ != mode && !isCoupledApproachMode(active_mode_)) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    return engageModeUnlocked(mode);
 }
 
 StatusCode AutopilotFlightDirector::armMode(AutopilotMode mode) {
@@ -2208,7 +2218,62 @@ void AutopilotFlightDirector::setActiveModeUnlocked(AutopilotMode mode) {
     if (active_mode_ == AutopilotMode::DESCENT && mode != active_mode_ && fcc_command_interface_) {
         fcc_command_interface_->selectEmergencyBank(this, 0.0);
     }
+    if (active_mode_ == AutopilotMode::GO_AROUND && mode != active_mode_) {
+        coupled_go_around_source_ = nullptr;
+        accepted_coupled_reference_.reset();
+        go_around_reference_ = limitGoAroundReference(aircraft_config_);
+    }
     active_mode_ = mode;
+}
+
+GoAroundReference AutopilotFlightDirector::selectCoupledGoAroundReference(
+    const CoupledGoAroundSystem* source, GoAroundReference reference, bool initiating) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Only a new activation may claim the selection. Late updates cannot reclaim it.
+    if (coupled_go_around_source_ != source && (coupled_go_around_source_ || !initiating)) {
+        return {0.0};
+    }
+    const auto limited = limitGoAroundReference(aircraft_config_, reference);
+    if (limited.valid()) {
+        coupled_go_around_source_ = source;
+        go_around_reference_ = limited;
+        if (!fcc_command_interface_) {
+            accepted_coupled_reference_ = limited;
+        }
+    }
+    return limited;
+}
+
+void AutopilotFlightDirector::releaseCoupledGoAroundReference(const CoupledGoAroundSystem* source) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (coupled_go_around_source_ == source) {
+        coupled_go_around_source_ = nullptr;
+        if (active_mode_ == AutopilotMode::GO_AROUND) {
+            // Losing the provider is not a mode exit. Keep the last selection
+            // accepted by the command interface, including the cue rate limits.
+            go_around_reference_ = accepted_coupled_reference_.value_or(go_around_reference_);
+        } else {
+            accepted_coupled_reference_.reset();
+            go_around_reference_ = limitGoAroundReference(aircraft_config_);
+        }
+    }
+}
+
+StatusCode AutopilotFlightDirector::completeCoupledGoAround(
+    const CoupledGoAroundSystem* source, AutopilotMode next_mode, Feet captured_altitude) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (coupled_go_around_source_ != source || active_mode_ != AutopilotMode::GO_AROUND ||
+        (next_mode != AutopilotMode::ALTITUDE_HOLD && next_mode != AutopilotMode::CLIMB)) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (next_mode == AutopilotMode::ALTITUDE_HOLD) {
+        const auto status = setModeTargetUnlocked(
+            next_mode, captured_altitude, ModeTargetSource::SYSTEM, std::chrono::steady_clock::now());
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    }
+    return engageModeUnlocked(next_mode);
 }
 
 StatusCode AutopilotFlightDirector::setEmergencyDescentBankTarget(Degrees bank) {
@@ -2957,15 +3022,6 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
     updateModeAnnunciation(previous_mode, false, armed_modes_[previous_mode]);
     updateModeAnnunciation(to_mode, true, false);
     
-    // Trigger aural alert for mode change
-    if (aural_alert_system_) {
-        StatusCode alert_result = aural_alert_system_->triggerModeAlert(to_mode);
-        if (alert_result != StatusCode::OK) {
-            std::cerr << "WARNING: Failed to trigger aural alert for mode " 
-                      << static_cast<int>(to_mode) << std::endl;
-        }
-    }
-    
     // Update last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
     mode_transition_has_occurred_ = true;
@@ -3206,6 +3262,11 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
             previous_aircraft_state_,
             state,
             formal_state_machine_->getCurrentState());
+        if (coupled_go_around_source_ && active_mode_ == AutopilotMode::GO_AROUND &&
+            formal_state_machine_->getCurrentState() == FlightPhase::EMERGENCY &&
+            state.vertical_speed > 500.0 && state.radar_altitude > 100.0) {
+            detected_event = FlightPhaseEvent::POSITIVE_CLIMB_RATE;
+        }
 
         if (detected_event.has_value()) {
             // Create event context
@@ -3827,6 +3888,12 @@ void AutopilotFlightDirector::updateModeAvailabilityForPhase(FlightPhase phase) 
     if (active_mode_ == AutopilotMode::NONE) {
         return;
     }
+    // Continue an established coupled maneuver until its checked handover to
+    // climb or altitude hold. This does not authorize a new engagement in climb.
+    if (phase == FlightPhase::CLIMB && flight_phase_context_.previous_phase == FlightPhase::EMERGENCY &&
+        (coupled_go_around_source_ || accepted_coupled_reference_) && active_mode_ == AutopilotMode::GO_AROUND) {
+        return;
+    }
     
     // Check if current active mode is valid for the new phase
     if (!isModeValidForPhase(active_mode_, phase)) {
@@ -3954,9 +4021,10 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
             autopilot_commands.roll_rate_command = std::clamp(autopilot_commands.roll_rate_command, -5.0, 5.0);
             autopilot_commands.speed_change_command = std::clamp(autopilot_commands.speed_change_command, -5.0, 5.0);
             
-            // Re-calculate surface deflections with limited rates
-            autopilot_commands.elevator = std::clamp(autopilot_commands.pitch_rate_command * 0.1, -0.5, 0.5);
-            autopilot_commands.aileron = std::clamp(autopilot_commands.roll_rate_command * 0.2, -0.5, 0.5);
+            if (active_mode_ != AutopilotMode::GO_AROUND) {
+                autopilot_commands.elevator = std::clamp(autopilot_commands.pitch_rate_command * 0.1, -0.5, 0.5);
+                autopilot_commands.aileron = std::clamp(autopilot_commands.roll_rate_command * 0.2, -0.5, 0.5);
+            }
             
             // Log the safety intervention
             std::cout << "SAFETY: Mode command integrity limits applied for " 
@@ -4170,6 +4238,11 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     if (context.active_lateral_mode == AutopilotMode::NONE && reported_axes.lateral) {
         context.active_lateral_mode = active_mode;
     }
+    const bool go_around = active_mode == AutopilotMode::GO_AROUND;
+    if ((context.active_vertical_mode == AutopilotMode::GO_AROUND) != go_around ||
+        (context.active_lateral_mode == AutopilotMode::GO_AROUND) != go_around) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
     context.armed_vertical_mode = state.armed_vertical_mode;
     context.armed_lateral_mode = state.armed_lateral_mode;
     context.current_flight_phase = state.current_flight_phase;
@@ -4228,11 +4301,34 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     if (fcc_command_interface_ != command_interface) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
-    if (active_mode_ != AutopilotMode::NONE && active_mode_ != active_mode) {
+    if (active_mode_ != active_mode &&
+        (active_mode_ != AutopilotMode::NONE || (go_around && mode_transition_has_occurred_))) {
         return StatusCode::ERROR_INVALID_MODE;
     }
-    return command_interface->publishFromModeAuthority(
+    if (go_around) {
+        // A mode only publication uses the same selected reference as a scheduled cue.
+        if (!go_around_reference_.valid() || !std::isfinite(commands.pitch) ||
+            !std::isfinite(commands.pitch_angle_command) || !std::isfinite(commands.pitch_rate_command) ||
+            !std::isfinite(commands.roll_rate_command)) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+        const auto& reference = go_around_reference_;
+        if (!commands.valid || commands.pitch_angle_command != reference.pitch_deg) {
+            guidance.pitch_rate_command = 0.0;
+        }
+        guidance.pitch = guidance.pitch_angle_command = reference.pitch_deg;
+        guidance.roll = guidance.bank_angle_command = 0.0;
+        guidance.pitch_rate_command = std::clamp(guidance.pitch_rate_command,
+            -reference.pitch_rate_limit_dps, reference.pitch_rate_limit_dps);
+        guidance.roll_rate_command = std::clamp(guidance.roll_rate_command,
+            -reference.roll_rate_limit_dps, reference.roll_rate_limit_dps);
+    }
+    const auto published = command_interface->publishFromModeAuthority(
         this, guidance, active_mode, context);
+    if (published == StatusCode::OK && go_around && coupled_go_around_source_) {
+        accepted_coupled_reference_ = go_around_reference_;
+    }
+    return published;
 }
 
 StatusCode AutopilotFlightDirector::configureOverrideHandling(
@@ -4736,25 +4832,10 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             }
             
             case AutopilotMode::GO_AROUND: {
-                // Aggressive climb with positive pitch
-                commands.pitch_angle_command = 15.0;  // Positive pitch for climb
-                commands.bank_angle_command = 0.0;    // Wings level
-                
-                // Maximum safe rates for go-around
-                double pitch_error = commands.pitch_angle_command - state.attitude.pitch;
-                commands.pitch_rate_command = std::clamp(pitch_error * 2.0, -MAX_PITCH_RATE, MAX_PITCH_RATE);
-                commands.roll_rate_command = std::clamp(-state.attitude.roll * 2.0, -MAX_ROLL_RATE, MAX_ROLL_RATE);
-                
-                // Surface commands
-                commands.elevator = 0.3;    // Pitch up for climb
-                commands.aileron = commands.roll_rate_command * 0.2;
-                commands.throttle = 1.0;    // Full power
-                commands.pitch = commands.pitch_angle_command;
-                commands.roll = commands.bank_angle_command;
-
-                // Accelerate for climb
-                commands.speed_change_command = 3.0;
-                commands.valid = true;
+                commands = goAroundGuidance(state, go_around_reference_);
+                if (commands.valid) {
+                    commands.throttle = 1.0;
+                }
                 break;
             }
 
@@ -5094,9 +5175,6 @@ StatusCode AutopilotFlightDirector::rejectHandoverTransitionUnlocked(
     if (restored_mode != AutopilotMode::NONE) {
         armed_modes_[restored_mode] = false;
         updateModeAnnunciation(restored_mode, true, false);
-        if (aural_alert_system_) {
-            aural_alert_system_->triggerModeAlert(restored_mode);
-        }
     }
 
     pending_mode_request_.is_pending = false;
@@ -5483,10 +5561,11 @@ StatusCode AutopilotFlightDirector::validateModeCommandIntegrityUnlocked(
             
         case AutopilotMode::GO_AROUND:
             // Ensure positive pitch for go-around
-            if (command.pitch_angle_command < 5.0) {
+            if (command.pitch_angle_command < GO_AROUND_MIN_PITCH_DEG ||
+                command.pitch_angle_command > go_around_reference_.pitch_deg) {
                 command_integrity_status_.pitch_angle_command_valid = false;
                 command_integrity_status_.integrity_violation_reason += 
-                    "Insufficient pitch angle for go-around (< 5°); ";
+                    "Pitch angle outside the selected go around limits ";
             }
             break;
             

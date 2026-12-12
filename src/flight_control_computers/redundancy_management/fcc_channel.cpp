@@ -385,8 +385,7 @@ void FCCChannel::updateCrossChannelData(const SensorData& sensor_data,
     mode_data.target_airspeed_kts = target_airspeed_;
     mode_data.mode_data_valid = true;
 
-    // Pitch error uses a level flight reference
-    cross_channel_data_.pitch_error = 0.0 - state.attitude.pitch;  // Target 0 degrees
+    cross_channel_data_.pitch_error = commands.pitch_angle_command - state.attitude.pitch;
     
     // Roll error uses the channel target heading
     cross_channel_data_.roll_error = target_heading_ - state.attitude.yaw;

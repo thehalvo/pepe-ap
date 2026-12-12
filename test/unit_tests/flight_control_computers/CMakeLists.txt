@@ -235,7 +235,7 @@ target_link_libraries(afdm_fcc_command_interface_test PRIVATE
 add_test(NAME afdm_fcc_command_interface_test
          COMMAND afdm_fcc_command_interface_test)
 set_property(TEST afdm_fcc_command_interface_test APPEND PROPERTY LABELS
-    FR-FCC-01 FR-FCC-05 IR-FCC-03 IR-FCC-05 SR-FCC-02 FR-AFDM-03 IR-AFDM-02)
+    FR-FCC-01 FR-FCC-04 FR-FCC-05 IR-FCC-03 IR-FCC-05 SR-FCC-02 FR-AFDM-03 FR-AFDM-07 IR-AFDM-02)
 
 # FCC sensor reasonableness bounds tests [SR-SIF-05]
 add_executable(fcc_sensor_reasonableness_test

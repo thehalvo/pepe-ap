@@ -1,8 +1,12 @@
 #include "automatic_go_around_trigger.h"
+#include "autoland_system.h"
+#include "control_laws.h"
 #include "coupled_go_around_system.h"
+#include "fcc_memory_protection_test_support.h"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <thread>
 
 namespace ap {
@@ -679,21 +683,179 @@ TEST_F(AutomaticGoAroundTriggerTest, PersistentInstabilityTriggers) {
 // =============================================================================
 
 TEST_F(AutomaticGoAroundTriggerTest, CoupledGoAroundSystemIntegration) {
+    RecordProperty("requirements", "FR-FCC-04 FR-AFDM-04 FR-AFDM-07");
     auto coupled_system = std::make_shared<CoupledGoAroundSystem>();
     CoupledGoAroundConfig ga_config;
-    coupled_system->initialize(ga_config);
+    ASSERT_EQ(coupled_system->initialize(ga_config), StatusCode::OK);
 
     trigger_->setCoupledGoAroundSystem(coupled_system);
 
     // Trigger go-around
     state_.vertical_speed = -2000.0;
     state_.radar_altitude = 200.0;
+    sensor_data_.state = state_;
     simulateUpdateCycles(15);
 
-    if (trigger_->shouldTriggerGoAround()) {
-        // Verify coupled system was activated
-        EXPECT_TRUE(coupled_system->isActive());
+    ASSERT_TRUE(trigger_->shouldTriggerGoAround());
+    EXPECT_TRUE(coupled_system->isActive());
+    EXPECT_EQ(coupled_system->getPerformanceMetrics().total_activations, 1U);
+}
+
+TEST_F(AutomaticGoAroundTriggerTest, SafetyAbortUsesCurrentStateOnce) {
+    RecordProperty("requirements", "FR-FCC-04 FR-AFDM-04 FR-AFDM-05 FR-AFDM-07");
+    AutolandConfiguration config{};
+    config.maximum_sink_rate_fpm = 950.0;
+    AutolandSystem landing(config, nullptr, nullptr);
+    ASSERT_EQ(landing.initialize(), StatusCode::OK);
+    auto coupled = std::make_shared<CoupledGoAroundSystem>();
+    ASSERT_EQ(coupled->initialize({}), StatusCode::OK);
+    landing.setCoupledGoAroundSystem(coupled);
+    state_.radar_altitude = 300.0;
+    state_.vertical_speed = -2000.0;
+    ASSERT_EQ(landing.update(state_, {}, {}, {}), StatusCode::OK);
+    ASSERT_EQ(landing.getAutolandStatus(), AutolandPhase::ABORT);
+    ASSERT_TRUE(coupled->isActive());
+    const auto cue = coupled->getControlCommands();
+    ASSERT_TRUE(cue.valid);
+    EXPECT_DOUBLE_EQ(cue.pitch_angle_command, 15.0);
+    const auto record = landing.generateCertificationEvidence();
+    EXPECT_EQ(record.at("Go_Around_Triggered"), "YES");
+    EXPECT_EQ(landing.update(state_, {}, {}, {}), StatusCode::OK);
+    EXPECT_EQ(coupled->getPerformanceMetrics().total_activations, 1U);
+}
+
+TEST_F(AutomaticGoAroundTriggerTest, SafetyAbortCannotQualifyInvalidState) {
+    RecordProperty("requirements", "FR-FCC-02 FR-FCC-04 SR-AFDM-06");
+    AutolandConfiguration config{};
+    config.maximum_sink_rate_fpm = 950.0;
+    AutolandSystem landing(config, nullptr, nullptr);
+    ASSERT_EQ(landing.initialize(), StatusCode::OK);
+    auto coupled = std::make_shared<CoupledGoAroundSystem>();
+    ASSERT_EQ(coupled->initialize({}), StatusCode::OK);
+    landing.setCoupledGoAroundSystem(coupled);
+    state_.vertical_speed = -2000.0;
+    state_.sensor_validity_flags = 0U;
+    ASSERT_EQ(landing.update(state_, {}, {}, {}), StatusCode::ERROR_DATA_INVALID);
+    EXPECT_EQ(landing.getAutolandStatus(), AutolandPhase::ABORT);
+    EXPECT_FALSE(coupled->getControlCommands().valid);
+    EXPECT_FALSE(coupled->isActive());
+    const auto record = landing.generateCertificationEvidence();
+    EXPECT_EQ(record.at("Go_Around_Triggered"), "NO");
+}
+
+TEST_F(AutomaticGoAroundTriggerTest, NewApproachRequiresGoAroundExitAndFreshHazard) {
+    RecordProperty("requirements", "FR-FCC-04 FR-AFDM-04 FR-AFDM-05 SR-AFDM-03 SR-AFDM-06");
+    AutolandConfiguration config{};
+    config.maximum_sink_rate_fpm = 950.0;
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    AutolandSystem landing(config, fcc, nullptr);
+    ASSERT_EQ(landing.initialize(), StatusCode::OK);
+    auto coupled = std::make_shared<CoupledGoAroundSystem>();
+    ASSERT_EQ(coupled->initialize({}), StatusCode::OK);
+    landing.setCoupledGoAroundSystem(coupled);
+    RunwayApproachData runway{};
+    runway.runway_heading = 180.0;
+    runway.glideslope_angle = 3.0;
+    ILSSignalData ils{};
+    ils.glideslope_valid = ils.localizer_valid = true;
+    ils.glideslope_signal_strength = ils.localizer_signal_strength = 0.8;
+    state_.vertical_speed = -2000.0;
+    ASSERT_EQ(landing.update(state_, {}, ils, {}), StatusCode::OK);
+    ASSERT_TRUE(coupled->isActive());
+    EXPECT_EQ(landing.engageAutoland(runway, AutolandMode::ILS_APPROACH), StatusCode::ERROR_INVALID_MODE);
+    EXPECT_EQ(landing.getAutolandStatus(), AutolandPhase::ABORT);
+
+    ASSERT_EQ(coupled->deactivateGoAround(), StatusCode::OK);
+    ASSERT_EQ(landing.disengageAutoland(), StatusCode::OK);
+    state_.vertical_speed = -650.0;
+    state_.ground_speed = 135.0;
+    ASSERT_EQ(landing.engageAutoland(runway, AutolandMode::ILS_APPROACH), StatusCode::OK);
+    ASSERT_EQ(landing.update(state_, {}, ils, {}), StatusCode::OK);
+    EXPECT_NE(landing.getAutolandStatus(), AutolandPhase::ABORT);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::APPROACH);
+    ASSERT_NE(fcc->getControlLawManager(), nullptr);
+    EXPECT_NEAR(fcc->getControlLawManager()->getPitchControlLaw().getTargetVerticalSpeed(),
+                -716.480368, 0.000001);
+    EXPECT_FALSE(coupled->isActive());
+    EXPECT_EQ(coupled->getPerformanceMetrics().total_activations, 1U);
+
+    // An independent selection takes precedence over the next landing update.
+    ASSERT_EQ(fcc->setMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_EQ(landing.update(state_, {}, ils, {}), StatusCode::OK);
+    EXPECT_EQ(landing.getAutolandStatus(), AutolandPhase::ABORT);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+    EXPECT_EQ(landing.engageAutoland(runway, AutolandMode::ILS_APPROACH), StatusCode::ERROR_INVALID_MODE);
+    EXPECT_EQ(coupled->getPerformanceMetrics().total_activations, 1U);
+}
+
+TEST_F(AutomaticGoAroundTriggerTest, NavigationApproachSendsDescentAndRejectsInvalidPath) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05 FR-AFDM-05 PR-AFDM-06");
+    AutolandConfiguration config{};
+    config.maximum_sink_rate_fpm = 950.0;
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    AutolandSystem landing(config, fcc, nullptr);
+    ASSERT_EQ(landing.initialize(), StatusCode::OK);
+    ASSERT_EQ(landing.engageAutoland({}, AutolandMode::GPS_APPROACH), StatusCode::OK);
+    GPSApproachData gps{};
+    gps.lateral_guidance_valid = gps.vertical_guidance_valid = true;
+    gps.approach_active = true;
+    gps.vertical_angle = 3.0;
+    state_.ground_speed = 135.0;
+    ASSERT_EQ(landing.update(state_, {}, {}, gps), StatusCode::OK);
+    ASSERT_NE(fcc->getControlLawManager(), nullptr);
+    const auto& pitch = fcc->getControlLawManager()->getPitchControlLaw();
+    const double accepted = pitch.getTargetVerticalSpeed();
+    EXPECT_NEAR(accepted, -716.480368, 0.000001);
+    for (double angle : {0.0, -3.0, 6.0, 90.0, std::numeric_limits<double>::quiet_NaN()}) {
+        gps.vertical_angle = angle;
+        EXPECT_EQ(landing.update(state_, {}, {}, gps), StatusCode::INVALID_DATA);
+        EXPECT_DOUBLE_EQ(pitch.getTargetVerticalSpeed(), accepted);
     }
+    gps.vertical_angle = 3.0;
+    for (double speed : {0.0, -135.0, std::numeric_limits<double>::infinity()}) {
+        state_.ground_speed = speed;
+        EXPECT_EQ(landing.update(state_, {}, {}, gps), StatusCode::INVALID_DATA);
+        EXPECT_DOUBLE_EQ(pitch.getTargetVerticalSpeed(), accepted);
+    }
+}
+
+TEST_F(AutomaticGoAroundTriggerTest, RejectedAutomaticActivationPreservesAbort) {
+    RecordProperty("requirements", "FR-FCC-04 FR-AFDM-04 SR-AFDM-05 SR-AFDM-06");
+    AutolandConfiguration config{};
+    config.maximum_sink_rate_fpm = 2500.0;
+    AutolandSystem landing(config, nullptr, nullptr);
+    ASSERT_EQ(landing.initialize(), StatusCode::OK);
+    auto coupled = std::make_shared<CoupledGoAroundSystem>();
+    auto automatic = std::shared_ptr<AutomaticGoAroundTrigger>(std::move(trigger_));
+    landing.setAutomaticGoAroundTrigger(automatic);
+    landing.setCoupledGoAroundSystem(coupled);
+    state_.radar_altitude = 200.0;
+    state_.vertical_speed = -2000.0;
+    auto result = StatusCode::OK;
+    for (int cycle = 0; cycle < 15 && !automatic->shouldTriggerGoAround(); ++cycle) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        result = landing.update(state_, {}, {}, {});
+    }
+    ASSERT_TRUE(automatic->shouldTriggerGoAround());
+    EXPECT_EQ(result, StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_EQ(landing.getAutolandStatus(), AutolandPhase::ABORT);
+    EXPECT_FALSE(coupled->isActive());
+    const auto record = landing.generateCertificationEvidence();
+    EXPECT_EQ(record.at("Go_Around_Triggered"), "NO");
+    ASSERT_EQ(coupled->initialize({}), StatusCode::OK);
+    EXPECT_EQ(landing.executeAbort("Repeated abort"), StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_FALSE(coupled->isActive());
+    ASSERT_EQ(automatic->initialize(config_), StatusCode::OK);
+    EXPECT_FALSE(automatic->shouldTriggerGoAround());
+    EXPECT_EQ(automatic->getTriggerReason(), GoAroundTriggerReason::NONE);
+    createStableApproachState();
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    EXPECT_EQ(automatic->update(state_, sensor_data_), StatusCode::OK);
+    EXPECT_FALSE(coupled->isActive());
 }
 
 } // namespace test

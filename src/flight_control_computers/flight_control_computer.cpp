@@ -961,12 +961,16 @@ StatusCode FlightControlComputer::setModeUnlocked(AutopilotMode mode) {
     if (!AFDMFCCCommandInterface::isModeValid(static_cast<uint32_t>(mode))) {
         return StatusCode::ERROR_INVALID_MODE;
     }
+    if (mode == AutopilotMode::GO_AROUND && !limitGoAroundReference(aircraft_config_).valid()) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
 
     // Check if mode is actually changing
     if (mode != current_mode_) {
         AutopilotMode previous_mode = current_mode_;
         current_mode_ = mode;
-        autopilot_pitch_guidance_ = 0.0;
+        autopilot_pitch_guidance_ = mode == AutopilotMode::GO_AROUND
+            ? limitGoAroundReference(aircraft_config_).pitch_deg : 0.0;
         afdm_mode_status_valid_ = false;
         afdm_autopilot_engaged_ = mode != AutopilotMode::NONE;
         afdm_flight_director_active_ = mode != AutopilotMode::NONE;
@@ -1371,6 +1375,9 @@ FMSGuidanceTargets FlightControlComputer::selectedGuidanceUnlocked() const {
     guidance.target_airspeed_kts = target_airspeed_;
     guidance.vertical_mode = active_vertical_mode_;
     guidance.lateral_mode = active_lateral_mode_;
+    if (current_mode_ == AutopilotMode::GO_AROUND) {
+        guidance.go_around_pitch_deg = autopilot_pitch_guidance_;
+    }
     if (current_mode_ == AutopilotMode::DESCENT && active_lateral_mode_ == AutopilotMode::NONE &&
         emergency_descent_bank_ != 0.0 && afdm_command_interface_ &&
         afdm_command_interface_->permitsEmergencyBank(
@@ -1388,14 +1395,21 @@ ControlCommands FlightControlComputer::computeVotedCommands(
     const FMSGuidanceTargets& guidance) {
     AP_REQUIREMENT_TRACE("FR-FCC-01", "Run the channel control laws for each accepted input");
     AP_REQUIREMENT_TRACE("IR-FCC-05", "Obtain a current vote from the configured channels");
+    ControlCommands voted;
     if (architecture) {
         architecture->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
                                  guidance.target_vertical_speed_fpm);
-        return architecture->process(channel_sensor_data, mode, guidance);
+        voted = architecture->process(channel_sensor_data, mode, guidance);
+    } else {
+        redundancy_manager_->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
+                                        guidance.target_vertical_speed_fpm);
+        voted = redundancy_manager_->process(sensor_data, mode, guidance);
     }
-    redundancy_manager_->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
-                                    guidance.target_vertical_speed_fpm);
-    return redundancy_manager_->process(sensor_data, mode, guidance);
+    if (voted.valid && mode == AutopilotMode::GO_AROUND) {
+        // This is the selected attitude. The elevator is exclusively the channel vote.
+        voted.pitch = voted.pitch_angle_command = guidance.go_around_pitch_deg;
+    }
+    return voted;
 }
 
 ControlCommands FlightControlComputer::evaluateSimulationCommands() {
@@ -1413,12 +1427,17 @@ ControlCommands FlightControlComputer::evaluateSimulationCommands() {
 }
 
 // Get the FCC health status with integrated BIT results
+bool FlightControlComputer::hasHealthyControlState() const {
+    // The safe state can change between periodic channel health checks.
+    return healthy_.load(std::memory_order_acquire) && !isInSafeState();
+}
+
 bool FlightControlComputer::isHealthy() const {
     bool base_healthy = false;
     AutopilotMode mode = AutopilotMode::NONE;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        base_healthy = healthy_;
+        base_healthy = hasHealthyControlState();
         mode = current_mode_;
     }
 
@@ -3885,7 +3904,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
             display_vertical_mode != AutopilotMode::NONE ? 1 : 0;
         status.engagement_status.status.bits.mode_transition =
             mode_transition_in_progress ? 1 : 0;
-        status.engagement_status.status.bits.fcc_fault = healthy_ ? 0 : 1;
+        status.engagement_status.status.bits.fcc_fault = hasHealthyControlState() ? 0 : 1;
         status.engagement_status.status.bits.channel_mismatch =
             (redundancy_manager_ && !redundancy_manager_->isNormal()) ? 1 : 0;
         status.engagement_status.status.bits.envelope_protection =
@@ -3946,7 +3965,8 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         control_law_ != nullptr;
 
     // Health status
-    status.health_status.status.bits.overall_healthy = healthy_ ? 1 : 0;
+    status.health_status.status.bits.overall_healthy =
+        status.engagement_status.status.bits.fcc_fault ? 0 : 1;
     status.health_status.status.bits.primary_channel_ok =
         primary_channel_ok ? 1 : 0;
     status.health_status.status.bits.secondary_channel_ok =
@@ -4017,6 +4037,9 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
 void FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration& config) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     aircraft_config_ = config;
+    if (current_mode_ == AutopilotMode::GO_AROUND) {
+        autopilot_pitch_guidance_ = limitGoAroundReference(config, {autopilot_pitch_guidance_}).pitch_deg;
+    }
 
     if (control_law_) {
         control_law_->setAircraftConfiguration(config);
@@ -4276,6 +4299,14 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
     if (!std::isfinite(autopilot_commands.pitch)) {
         return StatusCode::ERROR_DATA_INVALID;
     }
+    Degrees pitch = autopilot_commands.pitch;
+    if (active_mode == AutopilotMode::GO_AROUND) {
+        const auto reference = selectedGoAroundReference(aircraft_config_, autopilot_commands);
+        if (!reference.valid()) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+        pitch = reference.pitch_deg;
+    }
     const StatusCode status = setModeUnlocked(active_mode);
     if (status != StatusCode::OK) {
         if (status == StatusCode::ERROR_ACCESS_DENIED) {
@@ -4283,8 +4314,7 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
         }
         return status;
     }
-    autopilot_pitch_guidance_ = active_mode == AutopilotMode::NONE
-        ? 0.0 : autopilot_commands.pitch;
+    autopilot_pitch_guidance_ = active_mode == AutopilotMode::NONE ? 0.0 : pitch;
     pilot_input_metrics_["autopilot_command_updates"]++;
     pilot_input_metrics_["direct_afdm_command_updates"]++;
     return StatusCode::OK;
@@ -4415,14 +4445,22 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     }
 
     const AutopilotMode active_mode = static_cast<AutopilotMode>(message.active_mode);
+    Degrees pitch = message.control_commands.pitch;
+    if (active_mode == AutopilotMode::GO_AROUND) {
+        const auto reference = selectedGoAroundReference(aircraft_config_, message.control_commands);
+        if (!reference.valid()) {
+            pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+        pitch = reference.pitch_deg;
+    }
     pending_target_capture_ &= ~message.flags;
     // Only mode and guidance are inputs. Surface authority stays in the FCC.
     current_mode_ = active_mode;
     last_afdm_command_sequence_ = message.sequence_number;
     emergency_descent_bank_ = active_mode == AutopilotMode::DESCENT
         ? message.control_commands.bank_angle_command : 0.0;
-    autopilot_pitch_guidance_ = active_mode == AutopilotMode::NONE
-        ? 0.0 : message.control_commands.pitch;
+    autopilot_pitch_guidance_ = active_mode == AutopilotMode::NONE ? 0.0 : pitch;
     pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
     pilot_input_metrics_[
         "afdm_command_interface_stream_silence_duration_ms"] = 0.0;
@@ -6170,7 +6208,7 @@ std::string FlightControlComputer::generateBITComplianceReport() const {
 
     report << "Report Generated: " << std::chrono::system_clock::to_time_t(
         std::chrono::system_clock::now()) << "\n";
-    report << "FCC Status: " << (healthy_.load() ? "HEALTHY" : "UNHEALTHY") << "\n\n";
+    report << "FCC Status: " << (hasHealthyControlState() ? "HEALTHY" : "UNHEALTHY") << "\n\n";
 
     report << "1. CONTROL LAW DEEP BIT RESULTS\n";
     report << "   ----------------------------\n";

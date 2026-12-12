@@ -50,13 +50,6 @@ StatusCode AutopilotFlightDirector::initializeAuralAlertSystem() {
     configureFEPAlerts();
     configureStallProtectionAlerts();
 
-    // Register callback for alert events
-    aural_alert_system_->registerAlertCallback(
-        [this](const std::string& alert_id, const std::string& event) {
-            handleAuralAlertEvent(alert_id, event);
-        }
-    );
-
     return StatusCode::OK;
 }
 
@@ -163,89 +156,46 @@ void AutopilotFlightDirector::configureDefaultModeAlerts() {
 }
 
 void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode) {
-    // Start timing validation
-    std::string alert_id = generateModeAlertId(new_mode);
-    AuralAlertPriority priority = getAlertPriorityForMode(new_mode);
-
-    if (aural_timing_validator_ && new_mode != AutopilotMode::NONE) {
-        aural_timing_validator_->startAlertTiming(alert_id, new_mode, priority);
+    if (aural_alert_system_ && !director_mode_alert_id_.empty()) {
+        // Retire only the director request, including any queued repeat.
+        aural_alert_system_->cancelAlert(director_mode_alert_id_);
+        director_mode_alert_id_.clear();
     }
 
-    // Trigger aural alert for new mode
-    if (aural_alert_system_ && new_mode != AutopilotMode::NONE) {
-        std::map<std::string, std::string> context;
-        context["from_mode"] = std::to_string(static_cast<int>(old_mode));
-        context["to_mode"] = std::to_string(static_cast<int>(new_mode));
-        context["flight_phase"] = std::to_string(static_cast<int>(flight_phase_context_.current_phase));
-
-        auto status = aural_alert_system_->triggerModeAlert(new_mode, context);
-        if (status != StatusCode::OK) {
-            // Log error but don't fail the mode change
-            std::cerr << "Failed to trigger aural alert for mode "
-                     << static_cast<int>(new_mode) << std::endl;
+    const auto priority = getAlertPriorityForMode(new_mode);
+    const bool disconnect = new_mode == AutopilotMode::NONE && old_mode != AutopilotMode::NONE;
+    if (aural_alert_system_ && (new_mode != AutopilotMode::NONE || disconnect)) {
+        const auto id = generateModeAlertId(new_mode);
+        const auto config = aural_alert_system_->getModeAlertConfig(new_mode);
+        const auto audio_priority = disconnect ? AuralAlertPriority::WARNING
+                                               : (config ? config->priority : priority);
+        if (aural_timing_validator_) {
+            aural_timing_validator_->startAlertTiming(id, new_mode, audio_priority);
         }
-    }
-
-    // Special handling for critical modes
-    if (new_mode == AutopilotMode::GO_AROUND) {
-        // Go-around gets repeated alerts with timing validation
-        if (aural_alert_system_) {
-            std::string ga_urgent_id = "go_around_urgent_" + std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count());
-
-            if (aural_timing_validator_) {
-                aural_timing_validator_->startAlertTiming(
-                    ga_urgent_id, AutopilotMode::GO_AROUND, AuralAlertPriority::CRITICAL);
+        const auto status = disconnect
+            ? aural_alert_system_->triggerCustomAlert(id, audio_priority, "Autopilot disconnected")
+            : aural_alert_system_->triggerModeAlert(new_mode, {
+                {"from_mode", std::to_string(static_cast<int>(old_mode))},
+                {"to_mode", std::to_string(static_cast<int>(new_mode))},
+                {"flight_phase", std::to_string(static_cast<int>(flight_phase_context_.current_phase))}
+              }, id);
+        if (status == StatusCode::OK) {
+            if (!disconnect) {
+                director_mode_alert_id_ = id;
             }
-
-            aural_alert_system_->triggerCustomAlert(
-                ga_urgent_id,
-                AuralAlertPriority::CRITICAL,
-                "GO AROUND - TOGA POWER"
-            );
-        }
-    }
-
-    // Alert on autopilot disconnect
-    if (new_mode == AutopilotMode::NONE && old_mode != AutopilotMode::NONE) {
-        if (aural_alert_system_) {
-            std::string disconnect_id = "autopilot_disconnect_" + std::to_string(
-                std::chrono::steady_clock::now().time_since_epoch().count());
-
+        } else {
             if (aural_timing_validator_) {
-                aural_timing_validator_->startAlertTiming(
-                    disconnect_id, AutopilotMode::NONE, AuralAlertPriority::WARNING);
+                aural_timing_validator_->cancelAlertTiming(id);
             }
-
-            aural_alert_system_->triggerCustomAlert(
-                disconnect_id,
-                AuralAlertPriority::WARNING,
-                "Autopilot disconnected"
-            );
+            std::cerr << "Failed to queue aural alert for mode " << static_cast<int>(new_mode)
+                      << " with status " << static_cast<int>(status) << std::endl;
         }
     }
 
-    // Update visual annunciations in parallel
     if (annunciation_manager_) {
         annunciation_manager_->requestModeAnnunciation(new_mode, true, false,
             static_cast<AnnunciationPriority>(priority));
         annunciation_manager_->processAnnunciationTiming();
-    }
-}
-
-void AutopilotFlightDirector::handleAuralAlertEvent(
-    const std::string& alert_id, 
-    const std::string& event) {
-    
-    // Log alert events for certification evidence
-    std::ostringstream log;
-    log << "Aural alert event: " << alert_id << " - " << event;
-    
-    // Update metrics
-    if (event == "playing") {
-        timing_metrics_["aural_alerts_played"] += 1.0;
-    } else if (event == "latency_violation") {
-        timing_metrics_["aural_latency_violations"] += 1.0;
     }
 }
 
@@ -274,24 +224,7 @@ StatusCode AutopilotFlightDirector::processAuralAlerts(double dt) {
     }
     
     // Update aural alert system
-    auto status = aural_alert_system_->update(dt);
-    if (status != StatusCode::OK) {
-        return status;
-    }
-    
-    // Check DO-178C timing compliance
-    if (!aural_alert_system_->isTimingCompliant()) {
-        // Log compliance violation
-        timing_metrics_["aural_timing_violations"] += 1.0;
-        
-        // In a real system, this might trigger a caution
-        if (timing_metrics_["aural_timing_violations"] > 10.0) {
-            // Degraded mode - disable non-critical alerts
-            // This is a safety measure to ensure critical alerts get through
-        }
-    }
-    
-    return StatusCode::OK;
+    return aural_alert_system_->update(dt);
 }
 
 void AutopilotFlightDirector::triggerWaypointAlert(const std::string& waypoint_id) {
@@ -391,13 +324,7 @@ std::map<std::string, double> AutopilotFlightDirector::getAuralAlertMetrics() co
         return std::map<std::string, double>();
     }
     
-    auto metrics = aural_alert_system_->getTimingMetrics();
-    
-    // Add autopilot-specific metrics
-    metrics["mode_change_alerts"] = timing_metrics_.at("aural_alerts_played");
-    metrics["alert_timing_violations"] = timing_metrics_.at("aural_timing_violations");
-    
-    return metrics;
+    return aural_alert_system_->getTimingMetrics();
 }
 
 StatusCode AuralAlertIntegration::initializeModeAlerts(AuralAlertSystem& alert_system) {

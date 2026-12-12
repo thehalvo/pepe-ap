@@ -145,6 +145,9 @@ public:
      */
     StatusCode triggerModeAlert(AutopilotMode mode,
                                const std::map<std::string, std::string>& context = {});
+    StatusCode triggerModeAlert(AutopilotMode mode,
+                               const std::map<std::string, std::string>& context,
+                               const std::string& request_id);
     
     /**
      * @brief Trigger custom aural alert

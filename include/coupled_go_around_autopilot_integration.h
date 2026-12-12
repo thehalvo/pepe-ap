@@ -6,7 +6,6 @@
 #include "coupled_go_around_system.h"
 #include "flight_control_computer.h"
 #include "fadec_interface.h"
-#include "mode_transition_handler.h"
 #include <memory>
 #include <mutex>
 
@@ -116,10 +115,12 @@ public:
 private:
     // State management
     void transitionState(GoAroundIntegrationState new_state);
-    void updateArmingState(const AircraftState& state);
-    void updateActiveState(const AircraftState& state);
-    void updateMonitoringState(const AircraftState& state);
-    void updateTransitioningState(const AircraftState& state);
+    bool readyForGoAroundUnlocked() const;
+    StatusCode publishGuidance() const;
+    void updateArmingState();
+    void updateActiveState();
+    void updateMonitoringState();
+    StatusCode updateTransitioningState();
     
     // Command blending
     ControlCommands blendCommands(
@@ -128,13 +129,7 @@ private:
         double blend_factor
     );
     
-    // Mode coordination
-    StatusCode coordinateAutopilotMode();
-    StatusCode preparePostGoAroundTransition();
-    bool isGoAroundComplete() const;
-    
     // FADEC coordination
-    StatusCode coordinateFADECCommands();
     bool verifyThrustResponse() const;
     
     // Safety monitoring
@@ -155,7 +150,6 @@ private:
     std::shared_ptr<AutopilotFlightDirector> autopilot_;
     std::shared_ptr<FlightControlComputer> fcc_;
     std::shared_ptr<avionics::systems::FADECSystemManager> fadec_manager_;
-    std::shared_ptr<ModeTransitionHandler> transition_handler_;
     
     // Command tracking
     ControlCommands current_blended_commands_;
@@ -163,9 +157,7 @@ private:
     ControlCommands last_autopilot_commands_;
     
     // State tracking
-    AutopilotMode initial_autopilot_mode_;
     AutopilotMode target_post_go_around_mode_;
-    AircraftState current_state_;
     
     // Timing
     TimePoint state_start_time_;

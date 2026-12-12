@@ -1,4 +1,5 @@
 #include "coupled_go_around_system.h"
+#include "afdm_fcc_command_interface.h"
 #include "automatic_go_around_trigger.h"
 #include "aural_alert_system.h"
 #include "flight_envelope_protection.h"
@@ -11,6 +12,16 @@
 #include <sstream>
 
 namespace ap {
+
+namespace {
+bool validGoAroundInput(const AircraftState& state, const SensorData& data) noexcept {
+    return data.attitude_valid && data.airspeed_valid && data.altitude_valid &&
+        std::isfinite(state.attitude.pitch) && std::isfinite(state.attitude.roll) &&
+        std::isfinite(state.airspeed) && std::isfinite(state.airspeed_reference) &&
+        std::isfinite(state.vertical_speed) && std::isfinite(state.altitude) &&
+        std::isfinite(state.radar_altitude) && std::isfinite(state.thrust_setting_pct);
+}
+}
 
 CoupledGoAroundSystem::CoupledGoAroundSystem()
     : initialized_(false)
@@ -28,31 +39,46 @@ CoupledGoAroundSystem::CoupledGoAroundSystem()
     
 }
 
-CoupledGoAroundSystem::~CoupledGoAroundSystem() = default;
+CoupledGoAroundSystem::~CoupledGoAroundSystem() {
+    if (autopilot_) {
+        autopilot_->releaseCoupledGoAroundReference(this);
+    }
+}
 
 StatusCode CoupledGoAroundSystem::initialize(const CoupledGoAroundConfig& config) {
     std::lock_guard<std::mutex> lock(status_mutex_);
     
-    config_ = config;
-    
-    // Validate configuration parameters
-    if (config_.toga_thrust_pct < 50.0 || config_.toga_thrust_pct > 100.0) {
+    if (active_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    if (!std::isfinite(config.toga_thrust_pct) || config.toga_thrust_pct < 50.0 ||
+        config.toga_thrust_pct > 100.0 || !std::isfinite(config.initial_pitch_target_deg) ||
+        config.initial_pitch_target_deg < GO_AROUND_MIN_PITCH_DEG ||
+        !std::isfinite(config.pitch_limit_deg) || config.pitch_limit_deg < GO_AROUND_MIN_PITCH_DEG ||
+        !std::isfinite(config.max_pitch_rate_dps) || config.max_pitch_rate_dps <= 0.0 ||
+        !std::isfinite(config.vref_increment_kts) || !std::isfinite(config.missed_approach_altitude_ft)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
-    if (config_.max_activation_time_ms > 200.0) {
+    if (!std::isfinite(config.max_activation_time_ms) || config.max_activation_time_ms > 200.0) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
     
-    if (config_.control_update_rate_hz < 40.0) {
+    if (!std::isfinite(config.control_update_rate_hz) || config.control_update_rate_hz < 40.0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
+    config_ = config;
     initialized_ = true;
     return StatusCode::SUCCESS;
 }
 
 StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const SensorData& sensor_data) {
+    return updateGuidance(state, sensor_data, true);
+}
+
+StatusCode CoupledGoAroundSystem::updateGuidance(
+    const AircraftState& state, const SensorData& sensor_data, bool publish) {
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
@@ -62,6 +88,15 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
     auto now = std::chrono::steady_clock::now();
     current_state_ = state;
     current_sensor_data_ = sensor_data;
+    if (status_.autopilot_engaged && autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
+        // A pilot or another authorized mode has already taken control.
+        deactivateUnlocked();
+        return StatusCode::SUCCESS;
+    }
+    if (!validGoAroundInput(state, sensor_data)) {
+        current_control_commands_ = {};
+        return StatusCode::ERROR_DATA_INVALID;
+    }
 
     if (last_update_time_.time_since_epoch().count() > 0) {
         auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_update_time_);
@@ -84,7 +119,7 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
     // Phase-specific updates
     switch (status_.current_phase) {
         case CoupledGoAroundPhase::INITIATION:
-            updateInitiationPhase(state);
+            updateInitiationPhase();
             break;
         case CoupledGoAroundPhase::THRUST_ADVANCE:
             updateThrustAdvancePhase(state);
@@ -102,16 +137,35 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
             updateAltitudeCapturePhase(state);
             break;
         case CoupledGoAroundPhase::COMPLETION:
-            updateCompletionPhase(state);
+            if (getPhaseElapsedTime() > 2000 && captureStableUnlocked()) {
+                return completeGoAroundUnlocked();
+            }
             break;
         default:
             break;
     }
     
-    // Compute control outputs
-    current_control_commands_ = computeControlCommands(state);
+    if (!active_) {
+        return StatusCode::SUCCESS;
+    }
+    // Apply a single engine pitch limit in the same cycle as its detection.
     current_fadec_command_ = computeFADECCommand(state);
-    applyFADECCommand();
+    current_control_commands_ = computeControlCommands(state);
+    if (!current_control_commands_.valid) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
+    const auto applied = applyFADECCommand();
+    if (applied != StatusCode::OK) {
+        deactivateUnlocked();
+        return applied;
+    }
+    if (publish && status_.autopilot_engaged) {
+        const auto published = publishGuidanceUnlocked();
+        if (published != StatusCode::OK) {
+            deactivateUnlocked();
+            return published;
+        }
+    }
     
     // Update performance metrics
     updatePerformanceMetrics(state);
@@ -125,42 +179,87 @@ StatusCode CoupledGoAroundSystem::update(const AircraftState& state, const Senso
 }
 
 StatusCode CoupledGoAroundSystem::activateGoAround(bool pilot_initiated) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return activateUnlocked(pilot_initiated);
+}
+
+StatusCode CoupledGoAroundSystem::activateAutomaticGoAround(
+    const AircraftState& state, const SensorData& sensor_data) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-    
-    std::lock_guard<std::mutex> lock(status_mutex_);
-    
     if (active_) {
         return StatusCode::ERROR_ALREADY_EXISTS;
+    }
+    // Bind the initiating sample to its request before a periodic update can replace it.
+    current_state_ = state;
+    current_sensor_data_ = sensor_data;
+    return activateUnlocked(false);
+}
+
+StatusCode CoupledGoAroundSystem::activateUnlocked(bool pilot_initiated) {
+    if (!initialized_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    if (active_) {
+        return StatusCode::ERROR_ALREADY_EXISTS;
+    }
+    if (!validGoAroundInput(current_state_, current_sensor_data_)) {
+        return StatusCode::ERROR_DATA_INVALID;
     }
     
     // Check conditions
     if (!checkGoAroundConditions(current_state_)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
+    initial_mode_ = autopilot_ ? autopilot_->getCurrentMode() : AutopilotMode::NONE;
+    const auto link = autopilot_ ? autopilot_->getFCCCommandInterface() : nullptr;
+    if (link && !link->isActive()) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (!isCoupledApproachMode(initial_mode_) && initial_mode_ != AutopilotMode::GO_AROUND &&
+        (initial_mode_ != AutopilotMode::NONE || link)) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
     
     // Initialize go-around
     active_ = true;
     activation_time_ = std::chrono::steady_clock::now();
     initial_state_ = current_state_;
+    last_airspeed_ = initial_state_.airspeed;
     
     // Set initial status
     status_.go_around_active = true;
     status_.thrust_coupled = true;
-    status_.autopilot_engaged = (autopilot_ != nullptr);
+    status_.autopilot_engaged = initial_mode_ != AutopilotMode::NONE;
     status_.toga_active = true;
     status_.engine_mode = avionics::systems::EngineMode::GO_AROUND;
     
     // Initial targets
     status_.target_thrust_pct = config_.toga_thrust_pct;
-    status_.target_pitch_deg = config_.initial_pitch_target_deg;
+    pitch_limit_deg_ = std::min(config_.pitch_limit_deg, GO_AROUND_MAX_PITCH_DEG);
     status_.target_airspeed_kts = current_state_.airspeed_reference + config_.vref_increment_kts;
     status_.current_thrust_pct = current_state_.thrust_setting_pct;
 
     current_fadec_command_ = computeFADECCommand(current_state_);
-    current_control_commands_ = computeControlCommands(current_state_);
-    applyFADECCommand();
+    current_control_commands_ = computeControlCommands(current_state_, true);
+    if (!current_control_commands_.valid) {
+        deactivateUnlocked();
+        return StatusCode::ERROR_DATA_INVALID;
+    }
+    if (status_.autopilot_engaged) {
+        const auto result = activateDirectorUnlocked(initial_mode_);
+        if (result != StatusCode::OK) {
+            deactivateUnlocked();
+            return result;
+        }
+    }
+    const auto applied = applyFADECCommand();
+    if (applied != StatusCode::OK) {
+        deactivateUnlocked();
+        return applied;
+    }
     
     // Transition to initiation phase
     transitionToPhase(CoupledGoAroundPhase::INITIATION);
@@ -177,28 +276,59 @@ StatusCode CoupledGoAroundSystem::activateGoAround(bool pilot_initiated) {
     return StatusCode::SUCCESS;
 }
 
+StatusCode CoupledGoAroundSystem::activateDirectorUnlocked(AutopilotMode previous_mode) {
+    if (previous_mode != AutopilotMode::GO_AROUND) {
+        const auto result = autopilot_->requestModeChange(AutopilotMode::GO_AROUND);
+        if (result != StatusCode::OK) {
+            return result;
+        }
+    }
+    return publishGuidanceUnlocked();
+}
+
+StatusCode CoupledGoAroundSystem::publishGuidanceUnlocked() const {
+    if (autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (autopilot_->getFCCCommandInterface()) {
+        return autopilot_->publishCommandToFCC(current_control_commands_, AutopilotMode::GO_AROUND);
+    }
+    return StatusCode::OK;
+}
+
 StatusCode CoupledGoAroundSystem::deactivateGoAround() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
     if (!active_) {
         return StatusCode::ERROR_NOT_FOUND;
     }
-    
-    std::lock_guard<std::mutex> lock(status_mutex_);
-    
+    deactivateUnlocked();
+    metrics_.pilot_interventions++;
+    Logger::info("Go around deactivated by pilot intervention");
+    return StatusCode::SUCCESS;
+}
+
+void CoupledGoAroundSystem::deactivateUnlocked() {
+    if (autopilot_) {
+        autopilot_->releaseCoupledGoAroundReference(this);
+    }
+    current_control_commands_ = {};
+    current_fadec_command_ = {};
     active_ = false;
     status_.go_around_active = false;
     status_.thrust_coupled = false;
     status_.toga_active = false;
+    status_.autopilot_engaged = false;
+    status_.target_pitch_deg = 0.0;
     
     transitionToPhase(CoupledGoAroundPhase::INACTIVE);
     
-    metrics_.pilot_interventions++;
-    Logger::info("Go-around deactivated: Pilot intervention");
-    
-    return StatusCode::SUCCESS;
 }
 
 ControlCommands CoupledGoAroundSystem::getControlCommands() const {
     std::lock_guard<std::mutex> lock(status_mutex_);
+    if (status_.autopilot_engaged && autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
+        return {};
+    }
     return current_control_commands_;
 }
 
@@ -222,11 +352,29 @@ CoupledGoAroundPhase CoupledGoAroundSystem::getCurrentPhase() const {
 }
 
 void CoupledGoAroundSystem::setFADECInterface(std::shared_ptr<avionics::systems::FADECSystemManager> fadec_manager) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
     fadec_manager_ = fadec_manager;
 }
 
 void CoupledGoAroundSystem::setAutopilotInterface(std::shared_ptr<AutopilotFlightDirector> autopilot) {
-    autopilot_ = autopilot;
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    if (autopilot_ != autopilot) {
+        if (autopilot_) {
+            autopilot_->releaseCoupledGoAroundReference(this);
+        }
+        autopilot_ = std::move(autopilot);
+        if (active_) {
+            if (autopilot_ && autopilot_->getCurrentMode() != AutopilotMode::GO_AROUND) {
+                deactivateUnlocked();
+                return;
+            }
+            status_.autopilot_engaged = autopilot_ != nullptr;
+            current_control_commands_ = computeControlCommands(current_state_, true);
+            if (!current_control_commands_.valid) {
+                deactivateUnlocked();
+            }
+        }
+    }
 }
 
 void CoupledGoAroundSystem::setEnvelopeProtection(std::shared_ptr<FlightEnvelopeProtection> fep) {
@@ -248,6 +396,7 @@ void CoupledGoAroundSystem::resetPerformanceMetrics() {
 }
 
 BITResult CoupledGoAroundSystem::runBuiltInTest() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
     if (!initialized_) {
         return BITResult::FAIL;
     }
@@ -383,7 +532,7 @@ bool CoupledGoAroundSystem::canTransitionToPhase(CoupledGoAroundPhase new_phase)
     return false;
 }
 
-void CoupledGoAroundSystem::updateInitiationPhase(const AircraftState& state) {
+void CoupledGoAroundSystem::updateInitiationPhase() {
     // Quick transition to thrust advance
     if (getPhaseElapsedTime() > 100) { // 100ms max for initiation
         transitionToPhase(CoupledGoAroundPhase::THRUST_ADVANCE);
@@ -476,44 +625,71 @@ void CoupledGoAroundSystem::updateAltitudeCapturePhase(const AircraftState& stat
     }
 }
 
-void CoupledGoAroundSystem::updateCompletionPhase(const AircraftState& state) {
-    // Go-around complete, prepare for mode transition
-    if (getPhaseElapsedTime() > 2000) { // 2 seconds in completion
-        deactivateGoAround();
-    }
+bool CoupledGoAroundSystem::captureStableUnlocked() const {
+    return status_.current_phase == CoupledGoAroundPhase::COMPLETION &&
+        std::abs(current_state_.altitude - config_.missed_approach_altitude_ft) < 50.0 &&
+        std::abs(current_state_.vertical_speed) < 200.0 &&
+        current_state_.altitude >= (initial_mode_ == AutopilotMode::AUTOLAND ? 1000.0 : 500.0);
 }
 
-ControlCommands CoupledGoAroundSystem::computeControlCommands(const AircraftState& state) {
-    ControlCommands commands = {};
-    commands.valid = true;
-    
-    // Pitch control
-    double pitch_error = status_.target_pitch_deg - state.attitude.pitch;
-    double pitch_rate_command = std::min(std::max(pitch_error * 0.5, -config_.max_pitch_rate_dps), 
-                                        config_.max_pitch_rate_dps);
-    
-    commands.pitch_angle_command = status_.target_pitch_deg;
-    commands.pitch_rate_command = pitch_rate_command;
-    commands.pitch = pitch_rate_command / 10.0; // Simplified pitch command
-    
-    // Speed control through pitch
+AutopilotMode CoupledGoAroundSystem::postGoAroundModeUnlocked() const {
+    return current_state_.altitude > 1000.0 ? AutopilotMode::ALTITUDE_HOLD : AutopilotMode::CLIMB;
+}
+
+AutopilotMode CoupledGoAroundSystem::capturedMode() const {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return captureStableUnlocked() ? postGoAroundModeUnlocked() : AutopilotMode::NONE;
+}
+
+StatusCode CoupledGoAroundSystem::completeGoAround() {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    return completeGoAroundUnlocked();
+}
+
+StatusCode CoupledGoAroundSystem::completeGoAroundUnlocked() {
+    if (!active_ || !captureStableUnlocked()) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    if (status_.autopilot_engaged) {
+        const auto next_mode = postGoAroundModeUnlocked();
+        const auto result = autopilot_->completeCoupledGoAround(
+            this, next_mode, config_.missed_approach_altitude_ft);
+        if (result != StatusCode::OK) {
+            return result;
+        }
+        deactivateUnlocked();
+        if (autopilot_->getFCCCommandInterface()) {
+            return autopilot_->publishCommandToFCC({}, next_mode);
+        }
+        return StatusCode::OK;
+    }
+    deactivateUnlocked();
+    return StatusCode::OK;
+}
+
+ControlCommands CoupledGoAroundSystem::computeControlCommands(
+    const AircraftState& state, bool initiating) {
+    if (!std::isfinite(state.attitude.pitch) || !std::isfinite(state.attitude.roll) ||
+        !std::isfinite(state.airspeed) || !std::isfinite(status_.target_airspeed_kts) ||
+        !std::isfinite(status_.current_thrust_pct)) {
+        return {};
+    }
+    Degrees pitch = std::min(config_.initial_pitch_target_deg, pitch_limit_deg_);
     if (status_.current_phase == CoupledGoAroundPhase::CLIMB_ESTABLISHED ||
         status_.current_phase == CoupledGoAroundPhase::ACCELERATION) {
-        double speed_error = status_.target_airspeed_kts - state.airspeed;
-        double pitch_adjustment = speed_error * 0.1; // 0.1 deg per knot error
-        commands.pitch_angle_command += pitch_adjustment;
+        // Reduce pitch when below target speed. Never exceed the engine limit.
+        pitch = std::clamp(pitch + (state.airspeed - status_.target_airspeed_kts) * 0.1,
+                           GO_AROUND_MIN_PITCH_DEG, pitch_limit_deg_);
     }
-    
-    // Lateral control - maintain wings level
-    commands.roll = -state.attitude.roll * 0.1; // Simple wings level
-    commands.bank_angle_command = 0.0;
-    
-    // Rudder coordination
-    commands.rudder = state.attitude.roll * 0.01; // Simplified coordination
-    
-    // Throttle managed by FADEC
-    commands.throttle = status_.current_thrust_pct / 100.0;
-    
+    GoAroundReference reference{pitch, std::min(config_.max_pitch_rate_dps, GO_AROUND_MAX_PITCH_RATE_DPS)};
+    if (status_.autopilot_engaged) {
+        reference = autopilot_->selectCoupledGoAroundReference(this, reference, initiating);
+    }
+    auto commands = goAroundGuidance(state, reference);
+    if (commands.valid) {
+        status_.target_pitch_deg = commands.pitch;
+        commands.throttle = std::clamp(status_.current_thrust_pct / 100.0, 0.0, 1.0);
+    }
     return commands;
 }
 
@@ -521,7 +697,7 @@ avionics::systems::FADECCommand CoupledGoAroundSystem::computeFADECCommand(const
     avionics::systems::FADECCommand fadec_cmd = {};
     
     fadec_cmd.requested_mode = avionics::systems::EngineMode::GO_AROUND;
-    fadec_cmd.thrust_command_percent = computeTargetThrust(state);
+    fadec_cmd.thrust_command_percent = computeTargetThrust();
     fadec_cmd.auto_throttle_engaged = true;
     fadec_cmd.continuous_ignition = true; // For go-around
     fadec_cmd.timestamp = std::chrono::steady_clock::now();
@@ -534,16 +710,16 @@ avionics::systems::FADECCommand CoupledGoAroundSystem::computeFADECCommand(const
     return fadec_cmd;
 }
 
-void CoupledGoAroundSystem::applyFADECCommand() {
-    if (!fadec_manager_) {
-        return;
+StatusCode CoupledGoAroundSystem::applyFADECCommand() {
+    if (fadec_manager_ &&
+        (!fadec_manager_->setAllEnginesMode(current_fadec_command_.requested_mode) ||
+         !fadec_manager_->setSymmetricThrust(current_fadec_command_.thrust_command_percent))) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
-
-    fadec_manager_->setAllEnginesMode(current_fadec_command_.requested_mode);
-    fadec_manager_->setSymmetricThrust(current_fadec_command_.thrust_command_percent);
+    return StatusCode::OK;
 }
 
-double CoupledGoAroundSystem::computeTargetThrust(const AircraftState& state) {
+double CoupledGoAroundSystem::computeTargetThrust() const {
     double target_thrust = status_.target_thrust_pct;
     
     // Apply rate limiting during thrust advance
@@ -597,7 +773,7 @@ bool CoupledGoAroundSystem::verifyThrustSymmetry() {
 
 void CoupledGoAroundSystem::handleEngineFailure(const AircraftState& state) {
     // Adjust target pitch for single engine operations
-    status_.target_pitch_deg = std::min(status_.target_pitch_deg, 12.0); // Reduced pitch
+    pitch_limit_deg_ = std::min(pitch_limit_deg_, 12.0);
     
     // Adjust target speed
     status_.target_airspeed_kts = state.airspeed_reference + 10.0; // Less speed increment
@@ -687,10 +863,9 @@ void CoupledGoAroundSystem::updatePerformanceMetrics(const AircraftState& state)
     }
     
     // Track acceleration
-    static double last_airspeed = state.airspeed;
-    double acceleration = (state.airspeed - last_airspeed) / 
+    double acceleration = (state.airspeed - last_airspeed_) /
                          (1.0 / config_.control_update_rate_hz);
-    last_airspeed = state.airspeed;
+    last_airspeed_ = state.airspeed;
     
     if (status_.current_phase == CoupledGoAroundPhase::ACCELERATION) {
         metrics_.average_acceleration_kts_per_s = 
