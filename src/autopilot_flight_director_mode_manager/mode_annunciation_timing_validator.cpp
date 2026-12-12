@@ -110,7 +110,8 @@ bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t event_i
         return false;
     }
 
-    AnnunciationTimingEvent& event = it->second;
+    auto completed = pending_events_.extract(it);
+    AnnunciationTimingEvent& event = completed.mapped();
     event.display_time = std::chrono::steady_clock::now();
 
     // Calculate elapsed time
@@ -140,9 +141,6 @@ bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t event_i
 
     // Process completed event
     processCompletedEvent(event);
-
-    // Remove from pending
-    pending_events_.erase(it);
 
     if (config_.enable_detailed_logging) {
         std::cout << "[TIMING] Annunciation displayed - "

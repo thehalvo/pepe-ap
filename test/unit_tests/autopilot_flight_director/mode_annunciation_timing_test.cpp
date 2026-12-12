@@ -29,9 +29,31 @@
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
+#include "mode_annunciation_timing_validator.h"
 
 namespace ap {
 namespace test {
+
+TEST(ModeAnnunciationCompletion, DisplayConsumesPendingEventOnceWithLogging) {
+    RecordProperty("requirements", "PR-AFDM-03 SR-AFDM-04 VR-AFDM-03");
+    TimingValidationConfig config;
+    config.enable_detailed_logging = true;
+    config.event_history_size = 1;
+    ModeAnnunciationTimingValidator validator(config);
+    ASSERT_EQ(validator.initialize(), StatusCode::OK);
+    const auto request = [&validator](AutopilotMode mode) {
+        return validator.recordAnnunciationRequest(
+            mode, AnnunciationType::VISUAL_DISPLAY, AnnunciationPriority::STATUS, "PFD");
+    };
+    const auto first = request(AutopilotMode::ALTITUDE_HOLD);
+    const auto second = request(AutopilotMode::HEADING_HOLD);
+    ASSERT_TRUE(validator.recordAnnunciationDisplay(first));
+    EXPECT_TRUE(validator.validateTiming(first));
+    EXPECT_FALSE(validator.recordAnnunciationDisplay(first));
+    ASSERT_TRUE(validator.recordAnnunciationDisplay(second));
+    EXPECT_FALSE(validator.validateTiming(first));
+    EXPECT_TRUE(validator.validateTiming(second));
+}
 
 /**
  * @brief Test fixture for mode annunciation timing verification
