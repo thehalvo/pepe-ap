@@ -183,45 +183,15 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
         return first_filter_error;
     }
 
-    // Combine states from all valid filters
+    const auto filters_complete = std::chrono::steady_clock::now();
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     SensorFusionMetadata fused_metadata = metadataForSensorData(
         *fusion_input, {}, fusion_input->timestamp);
     applyStateQuality(fused_metadata, combined_state);
     fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
-    
-    // Perform cross-validation between filters
-    performCrossValidation(states);
-    
-    // Validate accuracy requirements per Section 3.2
-    validateAccuracyRequirements(combined_state, states);
-    
-    // FORMAL END-TO-END PIPELINE LATENCY VERIFICATION per DO-178C Section 3.2
-    auto update_end = std::chrono::steady_clock::now();
-    double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
-    
-    if (latency > 50.0) {
-        std::cerr << "CRITICAL: Data fusion pipeline latency violation: " << latency 
-                  << "ms exceeds 50ms requirement (DO-178C Section 3.2)" << std::endl;
-        std::cerr << "  Pipeline breakdown - Filters: " << (latency * 0.7) << "ms, "
-                  << "Cross-validation: " << (latency * 0.2) << "ms, "
-                  << "Accuracy validation: " << (latency * 0.1) << "ms" << std::endl;
-        return StatusCode::ERROR_TIMING_VIOLATION;
-    }
-    
-    // Log successful timing compliance for certification evidence
-    if (latency > 40.0) { // Warning threshold at 80% of limit
-        std::cout << "WARNING: Data fusion approaching latency limit: " << latency << "ms (80% of 50ms limit)" << std::endl;
-    }
 
-    const StatusCode publish_status =
-        state_publisher_.publish(combined_state, fused_metadata);
-    if (publish_status != StatusCode::OK) {
-        return publish_status;
-    }
-    
-    return StatusCode::OK;
+    return validateAndPublish(combined_state, fused_metadata, states, update_start, filters_complete);
 }
 
 StatusCode DataFusionManager::updateWithIndependentSources(
@@ -297,6 +267,7 @@ StatusCode DataFusionManager::updateWithIndependentSources(
         return first_filter_error;
     }
 
+    const auto filters_complete = std::chrono::steady_clock::now();
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     SensorFusionMetadata fused_metadata;
@@ -312,21 +283,36 @@ StatusCode DataFusionManager::updateWithIndependentSources(
     applyStateQuality(fused_metadata, combined_state);
     fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
 
-    performCrossValidation(states);
-    validateAccuracyRequirements(combined_state, states);
+    return validateAndPublish(combined_state, fused_metadata, states, update_start, filters_complete);
+}
 
-    const auto update_end = std::chrono::steady_clock::now();
-    const double latency = std::chrono::duration<double, std::milli>(
-        update_end - update_start).count();
-    if (latency > 50.0) {
+StatusCode DataFusionManager::validateAndPublish(
+    const AircraftState& combined_state,
+    const SensorFusionMetadata& metadata,
+    const std::vector<AircraftState>& states,
+    TimePoint update_start,
+    TimePoint filters_complete) {
+    const auto fusion_complete = std::chrono::steady_clock::now();
+    performCrossValidation(states);
+    const auto cross_check_complete = std::chrono::steady_clock::now();
+    validateAccuracyRequirements(combined_state, states);
+    const auto accuracy_complete = std::chrono::steady_clock::now();
+
+    using DurationMs = std::chrono::duration<double, std::milli>;
+    const double latency = DurationMs(accuracy_complete - update_start).count();
+    if (latency >= 50.0) {
+        std::cerr << "Data fusion missed the 50 ms deadline. Total " << latency
+                  << " ms. Input and filters " << DurationMs(filters_complete - update_start).count()
+                  << " ms. State fusion " << DurationMs(fusion_complete - filters_complete).count()
+                  << " ms. Cross validation " << DurationMs(cross_check_complete - fusion_complete).count()
+                  << " ms. Accuracy validation " << DurationMs(accuracy_complete - cross_check_complete).count()
+                  << " ms." << std::endl;
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
-
-    const StatusCode publish_status =
-        state_publisher_.publish(combined_state, fused_metadata);
-    return publish_status == StatusCode::OK
-        ? StatusCode::OK
-        : publish_status;
+    if (latency > 40.0) {
+        std::cerr << "Data fusion approaching the 50 ms deadline at " << latency << " ms." << std::endl;
+    }
+    return state_publisher_.publish(combined_state, metadata);
 }
 
 StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data) {

@@ -1265,6 +1265,45 @@ TEST_F(DataFusionManagerTest, UpdateWithAllFailedFilters) {
     EXPECT_FALSE(data_fusion_manager->isValid());
 }
 
+TEST_F(DataFusionManagerTest, LateFiltersBlockPublicationAndReportTheirMeasuredDuration) {
+    RecordProperty("requirements", "PR-SIF-04 FR-SIF-08 CR-PT-02");
+    class LateFilter final : public MockDataFusionFilter {
+    public:
+        StatusCode update(const SensorData& data) override {
+            std::this_thread::sleep_for(std::chrono::milliseconds(55));
+            return MockDataFusionFilter::update(data);
+        }
+    };
+
+    auto data = createValidSensorData();
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto prior = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(prior.has_value());
+    ASSERT_EQ(data_fusion_manager->addFilter(std::make_unique<LateFilter>()), StatusCode::OK);
+
+    for (bool independent : {false, true}) {
+        data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+        data.state.altitude += 1.0;
+        ::testing::internal::CaptureStderr();
+        const auto status = independent
+            ? data_fusion_manager->updateWithIndependentSources({
+                  {"A", data, true}, {"B", data, true}, {"C", data, true}})
+            : data_fusion_manager->update(data);
+        const auto diagnostic = ::testing::internal::GetCapturedStderr();
+        EXPECT_EQ(status, StatusCode::ERROR_TIMING_VIOLATION);
+        const std::string marker = "Input and filters ";
+        const auto offset = diagnostic.find(marker);
+        ASSERT_NE(offset, std::string::npos) << diagnostic;
+        EXPECT_GE(std::stod(diagnostic.substr(offset + marker.size())), 55.0);
+        const auto current = data_fusion_manager->getLatestPublishedState();
+        ASSERT_TRUE(current.has_value());
+        EXPECT_EQ(current->sequence_number, prior->sequence_number);
+        EXPECT_EQ(current->published_at, prior->published_at);
+        EXPECT_EQ(current->state.altitude, prior->state.altitude);
+    }
+}
+
 // Test formal data fusion pipeline latency verification per DO-178C Section 3.2
 TEST_F(DataFusionManagerTest, FormalPipelineLatencyVerification) {
     // DO-178C Section 3.2 requires end-to-end pipeline latency < 50ms

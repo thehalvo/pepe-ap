@@ -36,39 +36,6 @@ KalmanFilter::KalmanFilter()
     metrics_.timing_compliance = true;
     metrics_.accuracy_compliance = true;
     
-    // Initialize dynamic adjustment configuration with default values
-    dynamic_config_.turbulence_threshold = 0.3;        // 0.3g
-    dynamic_config_.high_dynamics_threshold = 20.0;    // 20 deg/s
-    dynamic_config_.sensor_quality_threshold = 2.0;    // 2-sigma
-    dynamic_config_.noise_scale_factor_min = 0.5;      // 50% of nominal
-    dynamic_config_.noise_scale_factor_max = 5.0;      // 500% of nominal
-    dynamic_config_.adaptation_rate = 0.1;             // 10% adaptation rate
-    dynamic_config_.enable_flight_phase_adaptation = true;
-    dynamic_config_.enable_sensor_quality_adaptation = true;
-    dynamic_config_.enable_environmental_adaptation = true;
-
-    // Temperature dependent covariance tuning configuration per DR-SIF-01
-    dynamic_config_.enable_temperature_adaptation = true;
-    dynamic_config_.nominal_temperature_c = 15.0;      // ISA standard day temperature
-    dynamic_config_.cold_threshold_c = -30.0;          // Extreme cold threshold
-    dynamic_config_.hot_threshold_c = 40.0;            // Extreme hot threshold
-    dynamic_config_.icing_min_temp_c = -10.0;          // Minimum icing temperature
-    dynamic_config_.icing_max_temp_c = 2.0;            // Maximum icing temperature
-    dynamic_config_.temperature_noise_scale_per_10c = 0.05;  // 5% per 10C deviation
-    dynamic_config_.icing_condition_noise_scale = 1.5;       // 50% increase for icing
-    dynamic_config_.temperature_rate_threshold_c_per_min = 5.0;  // Rapid temperature change threshold
-
-    // AoA sideslip aerodynamic coupling configuration per DR-SIF-01
-    // Models real aerodynamic coupling where sideslip influences AoA measurement
-    dynamic_config_.enable_aoa_sideslip_coupling = true;
-    dynamic_config_.aoa_sideslip_coupling_k = 0.15;           // Sideslip effect on AoA measurement
-    dynamic_config_.sideslip_aoa_coupling_k = 0.05;           // AoA effect on sideslip measurement
-    dynamic_config_.coupling_airspeed_scale = 1.0;            // Airspeed scaling factor
-    dynamic_config_.coupling_reference_airspeed = 150.0;      // Reference airspeed in knots
-    dynamic_config_.aoa_sideslip_covariance = 0.002;          // Cross covariance in rad squared
-    dynamic_config_.coupling_high_aoa_threshold = 12.0;       // High AoA threshold in degrees
-    dynamic_config_.coupling_high_aoa_scale = 1.5;            // Scale factor at high AoA
-
     // Initialize dynamic adjustment metrics
     dynamic_metrics_.dynamic_adjustment_active = false;
     dynamic_metrics_.current_flight_phase = FlightPhase::CRUISE;
@@ -80,7 +47,7 @@ KalmanFilter::KalmanFilter()
     dynamic_metrics_.last_adjustment_time = std::chrono::steady_clock::now();
 
     // Initialize temperature dependent metrics per DR-SIF-01
-    dynamic_metrics_.current_temperature_c = 15.0;     // ISA standard day
+    dynamic_metrics_.current_temperature_c = dynamic_config_.nominal_temperature_c;
     dynamic_metrics_.temperature_noise_scale_factor = 1.0;
     dynamic_metrics_.temperature_rate_c_per_min = 0.0;
     dynamic_metrics_.icing_conditions_detected = false;
@@ -89,8 +56,8 @@ KalmanFilter::KalmanFilter()
 
     // Initialize AoA sideslip coupling metrics per DR-SIF-01
     dynamic_metrics_.aoa_sideslip_coupling_active = false;
-    dynamic_metrics_.current_aoa_sideslip_coupling_k = 0.15;
-    dynamic_metrics_.current_sideslip_aoa_coupling_k = 0.05;
+    dynamic_metrics_.current_aoa_sideslip_coupling_k = dynamic_config_.aoa_sideslip_coupling_k;
+    dynamic_metrics_.current_sideslip_aoa_coupling_k = dynamic_config_.sideslip_aoa_coupling_k;
     dynamic_metrics_.coupling_scale_factor = 1.0;
     dynamic_metrics_.aoa_measurement_correction_rad = 0.0;
     dynamic_metrics_.sideslip_measurement_correction_rad = 0.0;
@@ -477,21 +444,25 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
     // Calculate innovation: y = z - H * x
     Eigen::VectorXd y = z - H_ * x_;
     
-    // Calculate innovation covariance: S = H * P * H^T + R
-    Eigen::MatrixXd S = H_ * P_ * H_.transpose() + R_;
-    
-    // Check for measurement faults using innovation analysis
+    // Reuse one covariance factorization for the fault check, gain and innovation metric.
+    const Eigen::MatrixXd projected_covariance = H_ * P_;
+    const Eigen::MatrixXd S = projected_covariance * H_.transpose() + R_;
     AP_REQUIREMENT_TRACE("SENSOR-3.1", "Sensor fault detection within 200ms requirement");
-    detectSensorFaults(y, S);
-    
-    Eigen::LDLT<Eigen::MatrixXd> innovation_factor(S);
+    const auto detection_start = std::chrono::steady_clock::now();
+    const Eigen::LDLT<Eigen::MatrixXd> innovation_factor(S);
+    Eigen::VectorXd normalized_innovation;
     Eigen::MatrixXd K;
     if (innovation_factor.info() == Eigen::Success) {
-        K = innovation_factor.solve(H_ * P_).transpose();
+        normalized_innovation = innovation_factor.solve(y);
+        K = innovation_factor.solve(projected_covariance).transpose();
     } else {
-        K = P_ * H_.transpose() * S.inverse();
+        const Eigen::JacobiSVD<Eigen::MatrixXd> svd(
+            S, Eigen::ComputeFullU | Eigen::ComputeFullV);
+        normalized_innovation = svd.solve(y);
+        K = svd.solve(projected_covariance).transpose();
     }
-    
+    detectSensorFaults(normalized_innovation, detection_start);
+
     // Update state: x = x + K * y
     x_ = x_ + K * y;
     
@@ -508,7 +479,6 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
     
     // Store covariance normalized innovation for monitoring
     if (innovation_factor.info() == Eigen::Success) {
-        const Eigen::VectorXd normalized_innovation = innovation_factor.solve(y);
         const double normalized_squared = y.dot(normalized_innovation);
         metrics_.innovation_magnitude = std::sqrt(std::max(0.0, normalized_squared));
     } else {
@@ -573,22 +543,9 @@ bool KalmanFilter::validateSensorData(const SensorData& sensor_data) {
     return true;
 }
 
-void KalmanFilter::detectSensorFaults(const Eigen::VectorXd& innovation, const Eigen::MatrixXd& innovation_cov) {
-    auto fault_detection_start = std::chrono::steady_clock::now();
-    
+void KalmanFilter::detectSensorFaults(const Eigen::VectorXd& normalized_innovation,
+                                      TimePoint detection_start) {
     sensor_fault_status_ = 0;
-    
-    Eigen::VectorXd normalized_innovation;
-    Eigen::LDLT<Eigen::MatrixXd> innovation_factor(innovation_cov);
-    if (innovation_factor.info() == Eigen::Success) {
-        normalized_innovation = innovation_factor.solve(innovation);
-    } else {
-        Eigen::JacobiSVD<Eigen::MatrixXd> svd(
-            innovation_cov, Eigen::ComputeFullU | Eigen::ComputeFullV);
-        normalized_innovation = svd.solve(innovation);
-    }
-    
-    // Enhanced fault detection with multiple thresholds per requirement 3.1
     double threshold_sq = FAULT_DETECTION_THRESHOLD * FAULT_DETECTION_THRESHOLD;
     double critical_threshold_sq = 9.0;  // 3-sigma for critical sensors
     
@@ -643,7 +600,7 @@ void KalmanFilter::detectSensorFaults(const Eigen::VectorXd& innovation, const E
     
     // Ensure fault detection completes within 200ms requirement (typically <1ms)
     auto fault_detection_end = std::chrono::steady_clock::now();
-    double fault_detection_time = std::chrono::duration<double, std::milli>(fault_detection_end - fault_detection_start).count();
+    double fault_detection_time = std::chrono::duration<double, std::milli>(fault_detection_end - detection_start).count();
     
     if (fault_detection_time > 200.0) {
         std::cerr << "WARNING: Fault detection exceeded 200ms requirement: " 
@@ -662,7 +619,7 @@ void KalmanFilter::updatePerformanceMetrics(double latency_ms) {
     
     // Enhanced timing compliance checking per requirement 3.2
     // End-to-end sensor pipeline latency must be < 50 ms
-    if (latency_ms > 50.0) {
+    if (latency_ms >= 50.0) {
         metrics_.timing_compliance = false;
         
         // Log timing violation for certification evidence

@@ -113,37 +113,36 @@ public:
      * @param config Configuration for dynamic parameter adjustment
      */
     struct DynamicAdjustmentConfig {
-        double turbulence_threshold;          // G-force threshold to detect turbulence (default: 0.3g)
-        double high_dynamics_threshold;       // Angular rate threshold for high dynamics (default: 20 deg/s)
-        double sensor_quality_threshold;      // Innovation threshold for sensor quality assessment (default: 2.0)
-        double noise_scale_factor_min;        // Minimum noise scaling factor (default: 0.5)
-        double noise_scale_factor_max;        // Maximum noise scaling factor (default: 5.0)
-        double adaptation_rate;               // Rate of parameter adaptation (default: 0.1)
-        bool enable_flight_phase_adaptation;  // Enable flight phase specific tuning
-        bool enable_sensor_quality_adaptation; // Enable sensor quality based tuning
-        bool enable_environmental_adaptation; // Enable environmental condition based tuning
+        double turbulence_threshold{0.3};  // g
+        double high_dynamics_threshold{20.0};  // degrees per second
+        double sensor_quality_threshold{2.0};  // standard deviations
+        double noise_scale_factor_min{0.5};
+        double noise_scale_factor_max{5.0};
+        double adaptation_rate{0.1};
+        bool enable_flight_phase_adaptation{true};
+        bool enable_sensor_quality_adaptation{true};
+        bool enable_environmental_adaptation{true};
 
-        // Temperature dependent covariance tuning per DR-SIF-01
-        bool enable_temperature_adaptation;   // Enable temperature based covariance tuning
-        double nominal_temperature_c;         // Nominal operating temperature in Celsius (default: 15.0)
-        double cold_threshold_c;              // Temperature below which cold adjustment applies (default: -30.0)
-        double hot_threshold_c;               // Temperature above which hot adjustment applies (default: 40.0)
-        double icing_min_temp_c;              // Minimum icing temperature (default: -10.0)
-        double icing_max_temp_c;              // Maximum icing temperature (default: 2.0)
-        double temperature_noise_scale_per_10c; // Noise scale factor per 10C deviation from nominal (default: 0.05)
-        double icing_condition_noise_scale;   // Additional noise scale for icing conditions (default: 1.5)
-        double temperature_rate_threshold_c_per_min; // Temperature rate change threshold (default: 5.0)
+        // Temperature dependent covariance tuning
+        bool enable_temperature_adaptation{true};
+        double nominal_temperature_c{15.0};
+        double cold_threshold_c{-30.0};
+        double hot_threshold_c{40.0};
+        double icing_min_temp_c{-10.0};
+        double icing_max_temp_c{2.0};
+        double temperature_noise_scale_per_10c{0.05};
+        double icing_condition_noise_scale{1.5};
+        double temperature_rate_threshold_c_per_min{5.0};  // degrees Celsius per minute
 
-        // AoA and sideslip aerodynamic coupling per DR-SIF-01
-        // Real aerodynamic coupling where sideslip influences AoA measurement
-        bool enable_aoa_sideslip_coupling;    // Enable aerodynamic coupling model (default: true)
-        double aoa_sideslip_coupling_k;       // Coupling coefficient: alpha_measured = alpha_true + k * beta (default: 0.15)
-        double sideslip_aoa_coupling_k;       // Coupling coefficient: beta_measured = beta_true + k * alpha (default: 0.05)
-        double coupling_airspeed_scale;       // Airspeed scaling factor for coupling (default: 1.0 at 150 kts reference)
-        double coupling_reference_airspeed;   // Reference airspeed for coupling scaling in knots (default: 150.0)
-        double aoa_sideslip_covariance;       // Cross covariance between AoA and sideslip measurements in rad squared (default: 0.002)
-        double coupling_high_aoa_threshold;   // AoA threshold above which coupling increases in degrees (default: 12.0)
-        double coupling_high_aoa_scale;       // Scale factor for coupling at high AoA (default: 1.5)
+        // Coupling between angle of attack and sideslip
+        bool enable_aoa_sideslip_coupling{true};
+        double aoa_sideslip_coupling_k{0.15};
+        double sideslip_aoa_coupling_k{0.05};
+        double coupling_airspeed_scale{1.0};
+        double coupling_reference_airspeed{150.0};  // knots
+        double aoa_sideslip_covariance{0.002};  // radians squared
+        double coupling_high_aoa_threshold{12.0};  // degrees
+        double coupling_high_aoa_scale{1.5};
     };
     
     void setDynamicAdjustmentConfig(const DynamicAdjustmentConfig& config);
@@ -254,7 +253,7 @@ private:
     StatusCode correct(const SensorData& sensor_data);
     bool validateSensorData(const SensorData& sensor_data);
     void updatePerformanceMetrics(double latency_ms);
-    void detectSensorFaults(const Eigen::VectorXd& innovation, const Eigen::MatrixXd& innovation_cov);
+    void detectSensorFaults(const Eigen::VectorXd& normalized_innovation, TimePoint detection_start);
     Eigen::VectorXd createMeasurementVector(const SensorData& sensor_data);
     void updateStateFromVector();
     void reconcileStateWithMeasurements(const SensorData& sensor_data);
@@ -506,6 +505,12 @@ private:
      * @param individual_states Individual filter states for comparison
      */
     void validateAccuracyRequirements(const AircraftState& fused_state, const std::vector<AircraftState>& individual_states);
+
+    StatusCode validateAndPublish(const AircraftState& combined_state,
+                                  const SensorFusionMetadata& metadata,
+                                  const std::vector<AircraftState>& states,
+                                  TimePoint update_start,
+                                  TimePoint filters_complete);
 
     bool hasGPSAccuracyViolation(const SensorData& sensor_data);
     void rejectGPSInput(SensorData& sensor_data);

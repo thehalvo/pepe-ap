@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <cmath>
 #include <gmock/gmock.h>
 #include "data_fusion.h"
 #include <chrono>
@@ -46,6 +47,34 @@ protected:
     std::unique_ptr<KalmanFilter> filter_;
     SensorData sensor_data_;
 };
+
+TEST_F(DynamicFilterTest, PartialConfigurationPreservesSensorModelDefaults) {
+    RecordProperty("requirements", "FR-SIF-05 DR-SIF-01 DR-SIF-03");
+    KalmanFilter::DynamicAdjustmentConfig config;
+    config.adaptation_rate = 0.2;
+    EXPECT_TRUE(config.enable_flight_phase_adaptation);
+    EXPECT_TRUE(config.enable_sensor_quality_adaptation);
+    EXPECT_TRUE(config.enable_environmental_adaptation);
+    EXPECT_TRUE(config.enable_temperature_adaptation);
+    EXPECT_TRUE(config.enable_aoa_sideslip_coupling);
+    EXPECT_DOUBLE_EQ(config.nominal_temperature_c, 15.0);
+    EXPECT_DOUBLE_EQ(config.aoa_sideslip_coupling_k, 0.15);
+    EXPECT_DOUBLE_EQ(config.sideslip_aoa_coupling_k, 0.05);
+    EXPECT_DOUBLE_EQ(config.coupling_reference_airspeed, 150.0);
+
+    filter_->setDynamicAdjustmentConfig(config);
+    filter_->enableDynamicParameterAdjustment(true);
+    sensor_data_.state.temperature_c = -35.0;
+    sensor_data_.state.angle_of_attack = 4.0;
+    sensor_data_.state.sideslip_angle = 2.0;
+    ASSERT_EQ(filter_->update(sensor_data_), StatusCode::OK);
+    ASSERT_EQ(filter_->update(sensor_data_), StatusCode::OK);
+    const auto metrics = filter_->getDynamicAdjustmentMetrics();
+    EXPECT_TRUE(metrics.temperature_adaptation_active);
+    EXPECT_TRUE(metrics.aoa_sideslip_coupling_active);
+    EXPECT_GT(metrics.coupling_adjustments_count, 0);
+    EXPECT_TRUE(std::isfinite(metrics.measurement_noise_scale_factor));
+}
 
 /**
  * @brief Test basic dynamic parameter adjustment functionality
