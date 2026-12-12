@@ -263,8 +263,9 @@ private:
     std::string log_file_path_;
     std::ofstream log_file_;
     
+    static constexpr size_t HISTORY_CAPACITY = 1000;
     std::vector<LogMessage> recent_logs_;
-    size_t max_recent_logs_;
+    size_t oldest_log_ = 0;
     
     std::atomic<int> next_handler_id_;
     std::unordered_map<int, std::pair<LogHandler, LogLevel>> handlers_;

@@ -12,6 +12,10 @@ target_link_libraries(application_runtime_configuration_test PRIVATE
 add_test(NAME ApplicationRuntimeConfigurationTest
     COMMAND application_runtime_configuration_test)
 
+add_executable(logger_history_test logger_history_test.cpp)
+target_link_libraries(logger_history_test PRIVATE GTest::gtest_main autopilot_system)
+add_test(NAME LoggerHistoryTest COMMAND logger_history_test)
+
 # Add subdirectories for each component's unit tests
 
 # Flight Control Computers

@@ -3,6 +3,7 @@
 #include <ctime>
 #include <iomanip>
 #include <iostream>
+#include <utility>
 
 namespace ap {
 
@@ -119,8 +120,8 @@ Logger::Logger()
       file_min_level_(LogLevel::DEBUG),
       console_enabled_(true),
       file_enabled_(false),
-      max_recent_logs_(1000),
       next_handler_id_(0) {
+    recent_logs_.reserve(HISTORY_CAPACITY);
 }
 
 // Logger destructor
@@ -144,6 +145,7 @@ StatusCode Logger::initialize(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         recent_logs_.clear();
+        oldest_log_ = 0;
     }
     
     // Setup file logging if path is provided
@@ -184,15 +186,17 @@ void Logger::log(
     // Add thread-local context
     log_msg.context = g_log_context;
     
-    // Store in recent logs
+    // Keep the original event intact for handlers. Release the evicted entry
+    // outside the lock without shifting the entire history on every FCC cycle.
+    LogMessage saved = log_msg;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        
-        if (recent_logs_.size() >= max_recent_logs_) {
-            recent_logs_.erase(recent_logs_.begin());
+        if (recent_logs_.size() < HISTORY_CAPACITY) {
+            recent_logs_.push_back(std::move(saved));
+        } else {
+            std::swap(recent_logs_[oldest_log_], saved);
+            oldest_log_ = (oldest_log_ + 1) % HISTORY_CAPACITY;
         }
-        
-        recent_logs_.push_back(log_msg);
     }
     
     // Write to console if level is high enough
@@ -320,11 +324,14 @@ std::vector<LogMessage> Logger::getRecentLogs(size_t max_count) const {
         return {};
     }
     
-    // Determine how many logs to return
-    size_t count = std::min(max_count, recent_logs_.size());
-    auto start_pos = recent_logs_.end() - count;
-    
-    return std::vector<LogMessage>(start_pos, recent_logs_.end());
+    const size_t size = recent_logs_.size();
+    const size_t count = std::min(max_count, size);
+    std::vector<LogMessage> result;
+    result.reserve(count);
+    for (size_t i = size - count; i < size; ++i) {
+        result.push_back(recent_logs_[(oldest_log_ + i) % size]);
+    }
+    return result;
 }
 
 // Flush log buffers
