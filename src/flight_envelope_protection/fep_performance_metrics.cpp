@@ -704,7 +704,7 @@ void FEPPerformanceMetricsCollector::updateStatistics() {
         }
         
         // Collect timing data
-        if (event.timing_metrics.detection_to_warning_ms > 0) {
+        if (event.timing_metrics.warning_time != std::chrono::steady_clock::time_point{}) {
             detection_times.push_back(event.timing_metrics.detection_to_warning_ms);
         } else if (event.timing_metrics.total_engagement_time_ms > 0) {
             detection_times.push_back(event.timing_metrics.total_engagement_time_ms);
