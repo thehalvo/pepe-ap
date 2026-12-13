@@ -189,6 +189,37 @@ bool readFlightEnvelopeParameters(const Json::Value& root,
            readFlapConfigurations(*flap_values, parameters.flap_configurations, error);
 }
 
+bool readControlSurfaces(const Json::Value& values,
+                         ConventionalControlSurfaces& surfaces,
+                         std::string& error) {
+    if (!values.isObject() || values.size() != 4) {
+        error = "control_surfaces requires three axes and aileron pitch roll coupling";
+        return false;
+    }
+    const auto readAxis = [&](const char* name, ControlSurfaceParameters& axis) {
+        const auto& object = values[name];
+        const std::string path = std::string("control_surfaces.") + name;
+        if (!object.isObject() || object.size() != 5) {
+            error = path + " requires both deflection limits, coefficient, rate and load limit";
+            return false;
+        }
+        const auto read = [&](const char* key, double& value) {
+            return readNumber(object, {key}, value, path + "." + key, error, true);
+        };
+        return read("min_deflection_deg", axis.min_deflection_deg) &&
+               read("max_deflection_deg", axis.max_deflection_deg) &&
+               read("coefficient_deg", axis.coefficient_deg) &&
+               read("max_rate_deg_per_sec", axis.max_rate_deg_per_sec) &&
+               read("max_deflection_at_max_load_deg", axis.max_deflection_at_max_load_deg);
+    };
+    return readAxis("elevator", surfaces.elevator) &&
+           readAxis("aileron", surfaces.aileron) &&
+           readAxis("rudder", surfaces.rudder) &&
+           readNumber(values, {"aileron_pitch_roll_coupling_deg"},
+                      surfaces.aileron_pitch_roll_coupling_deg,
+                      "control_surfaces.aileron_pitch_roll_coupling_deg", error, true);
+}
+
 bool readPidGains(const Json::Value& object,
                   PIDGains& destination,
                   const std::string& path,
@@ -429,7 +460,8 @@ bool validateConfiguration(const AircraftConfiguration& config, std::string& err
         return false;
     }
 
-    if (!validateControlLawParameters(config.control_law_params, error)) {
+    if (!validateControlLawParameters(config.control_law_params, error) ||
+        !validateControlSurfaces(config, &error)) {
         return false;
     }
 
@@ -472,6 +504,51 @@ bool validateConfiguration(const AircraftConfiguration& config, std::string& err
     return true;
 }
 
+}
+
+bool validateControlSurfaces(const AircraftConfiguration& config, std::string* error) {
+    const auto fail = [error](const char* name) {
+        if (error) *error = std::string("Invalid control_surfaces settings for ") + name;
+        return false;
+    };
+    const auto validPosition = [](Degrees value) {
+        // A stop between actuator increments could round past the permitted travel.
+        const double steps = value / ACTUATOR_COMMAND_RESOLUTION_DEG;
+        return std::isfinite(steps) && std::abs(steps - std::round(steps)) <= 1e-9;
+    };
+    const auto validAxis = [&](const ControlSurfaceParameters& axis,
+                               const ControlSurfaceParameters& limits) {
+        return validPosition(axis.min_deflection_deg) &&
+               validPosition(axis.max_deflection_deg) &&
+               axis.min_deflection_deg >= limits.min_deflection_deg &&
+               axis.max_deflection_deg <= limits.max_deflection_deg &&
+               validPosition(axis.max_deflection_at_max_load_deg) &&
+               axis.max_deflection_at_max_load_deg >= ACTUATOR_COMMAND_RESOLUTION_DEG &&
+               axis.max_deflection_at_max_load_deg <= limits.max_deflection_at_max_load_deg &&
+               axis.max_deflection_at_max_load_deg <= axis.max_deflection_deg &&
+               axis.max_deflection_at_max_load_deg <= -axis.min_deflection_deg &&
+               std::isfinite(axis.coefficient_deg) &&
+               axis.coefficient_deg > 0.0 && axis.coefficient_deg <= limits.coefficient_deg &&
+               std::isfinite(axis.max_rate_deg_per_sec) &&
+               axis.max_rate_deg_per_sec > 0.0 &&
+               axis.max_rate_deg_per_sec <= limits.max_rate_deg_per_sec;
+    };
+    const auto& surfaces = config.control_surfaces;
+    const auto& limits = CONVENTIONAL_SURFACE_LIMITS;
+    if (!validAxis(surfaces.elevator, limits.elevator)) return fail("elevator");
+    if (!validAxis(surfaces.aileron, limits.aileron) ||
+        !std::isfinite(surfaces.aileron_pitch_roll_coupling_deg) ||
+        std::abs(surfaces.aileron_pitch_roll_coupling_deg) >= surfaces.aileron.coefficient_deg) {
+        return fail("aileron");
+    }
+    if (!validAxis(surfaces.rudder, limits.rudder)) return fail("rudder");
+    const auto& load = config.envelope_limits.max_load_factor_g;
+    if (!std::isfinite(load.soft_limit) || load.soft_limit <= 1.0 ||
+        !std::isfinite(load.hard_limit) || load.soft_limit > load.hard_limit) {
+        return fail("load factor");
+    }
+    if (error) error->clear();
+    return true;
 }
 
 bool validateApproachEnvelopeMargins(
@@ -841,6 +918,7 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
 
     Json::CharReaderBuilder reader_builder;
     reader_builder["collectComments"] = false;
+    reader_builder["rejectDupKeys"] = true;
     Json::Value root;
     std::string parse_errors;
     if (!Json::parseFromStream(reader_builder, input, &root, &parse_errors)) {
@@ -866,6 +944,8 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
     const auto predefined = configurations_.find(requested_type);
     if (requested_type != AircraftType::CUSTOM && predefined != configurations_.end()) {
         loaded = predefined->second;
+    } else {
+        loaded.control_surfaces = {};
     }
     loaded.type = requested_type;
     loaded.approach_envelope_margins = {};
@@ -931,6 +1011,12 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
             last_error_ = parse_error;
             return false;
         }
+    }
+
+    if (root.isMember("control_surfaces") &&
+        !readControlSurfaces(root["control_surfaces"], loaded.control_surfaces, parse_error)) {
+        last_error_ = parse_error;
+        return false;
     }
 
     if (!readFlightEnvelopeParameters(root, loaded.flight_envelope_params, parse_error)) {
@@ -1113,6 +1199,7 @@ const std::string& AircraftConfigurationManager::getLastError() const noexcept {
 
 // Set a custom aircraft configuration
 void AircraftConfigurationManager::setCustomConfiguration(const AircraftConfiguration& config) {
+    if (!validateControlSurfaces(config, &last_error_)) return;
     // Make a copy and ensure it's marked as custom
     current_config_ = config;
     current_config_.type = AircraftType::CUSTOM;
@@ -1127,6 +1214,7 @@ void AircraftConfigurationManager::setCustomConfiguration(const AircraftConfigur
 
 // Register a new aircraft configuration
 void AircraftConfigurationManager::registerConfiguration(AircraftType type, const AircraftConfiguration& config) {
+    if (!validateControlSurfaces(config, &last_error_)) return;
     configurations_[type] = config;
     last_error_.clear();
 }

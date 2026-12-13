@@ -12,6 +12,7 @@
 namespace ap {
 
 inline constexpr double REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS = 5.0;
+inline constexpr Degrees ACTUATOR_COMMAND_RESOLUTION_DEG = 0.1;
 
 /**
  * @brief Aircraft type identifiers
@@ -144,6 +145,24 @@ struct AoAResponseParameters {
     double response_delay_sec = 0.06;
 };
 
+struct ControlSurfaceParameters {
+    Degrees min_deflection_deg;
+    Degrees max_deflection_deg;
+    Degrees coefficient_deg;  // Magnitude per unit of normalized axis command
+    DegreesPerSecond max_rate_deg_per_sec;
+    Degrees max_deflection_at_max_load_deg;
+};
+
+struct ConventionalControlSurfaces {
+    ControlSurfaceParameters elevator{-25.0, 25.0, 25.0, 15.0, 15.0};
+    ControlSurfaceParameters aileron{-20.0, 20.0, 20.0, 20.0, 15.0};
+    ControlSurfaceParameters rudder{-25.0, 25.0, 25.0, 15.0, 15.0};
+    Degrees aileron_pitch_roll_coupling_deg = 0.01;
+};
+
+// The supplied actuator paths set the outer bounds for aircraft profiles.
+inline constexpr ConventionalControlSurfaces CONVENTIONAL_SURFACE_LIMITS{};
+
 /**
  * @brief Control law parameters structure
  * 
@@ -234,6 +253,7 @@ struct AircraftConfiguration {
     AoAResponseParameters aoa_response;
     ApproachEnvelopeMargins approach_envelope_margins;
     ControlLawParameters control_law_params;  // Control law parameters
+    ConventionalControlSurfaces control_surfaces;
     GainCalibrationMetadata gain_calibration; // Gain calibration provenance
     StallProtectionParameters stall_params;   // Stall protection parameters
     AutopilotModeParameters mode_params;      // Autopilot mode parameters
@@ -263,6 +283,9 @@ struct AircraftConfiguration {
     // Constructor with aircraft type
     explicit AircraftConfiguration(AircraftType aircraft_type = AircraftType::GENERIC_NARROW_BODY);
 };
+
+bool validateControlSurfaces(const AircraftConfiguration& config,
+                             std::string* error = nullptr);
 
 bool validateApproachEnvelopeMargins(
     const ApproachEnvelopeMargins& margins,

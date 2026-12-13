@@ -543,7 +543,7 @@ public:
      * @brief Set aircraft configuration
      * @param config Aircraft configuration
      */
-    void setAircraftConfiguration(const AircraftConfiguration& config);
+    StatusCode setAircraftConfiguration(const AircraftConfiguration& config);
     AircraftConfiguration getAircraftConfiguration() const;
     
     /**

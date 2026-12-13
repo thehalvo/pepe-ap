@@ -104,6 +104,11 @@ std::string surfaceIdentifier(ControlSurfaceType type) {
 
 ActuatorConfig createSurfaceActuatorConfig(ControlSurfaceType type) {
     ActuatorConfig config;
+    const auto apply_limits = [&](const ControlSurfaceParameters& limits) {
+        config.min_position = limits.min_deflection_deg;
+        config.max_position = limits.max_deflection_deg;
+        config.max_rate = limits.max_rate_deg_per_sec;
+    };
 
     switch (type) {
         case ControlSurfaceType::ELEVATOR_LEFT:
@@ -111,9 +116,7 @@ ActuatorConfig createSurfaceActuatorConfig(ControlSurfaceType type) {
         case ControlSurfaceType::ELEVON_LEFT:
         case ControlSurfaceType::ELEVON_RIGHT:
             config.type = ActuatorType::ELEVATOR;
-            config.min_position = -25.0;
-            config.max_position = 25.0;
-            config.max_rate = 15.0;
+            apply_limits(CONVENTIONAL_SURFACE_LIMITS.elevator);
             break;
 
         case ControlSurfaceType::AILERON_LEFT:
@@ -121,17 +124,13 @@ ActuatorConfig createSurfaceActuatorConfig(ControlSurfaceType type) {
         case ControlSurfaceType::FLAPERON_LEFT:
         case ControlSurfaceType::FLAPERON_RIGHT:
             config.type = ActuatorType::AILERON;
-            config.min_position = -20.0;
-            config.max_position = 20.0;
-            config.max_rate = 20.0;
+            apply_limits(CONVENTIONAL_SURFACE_LIMITS.aileron);
             break;
 
         case ControlSurfaceType::RUDDER_UPPER:
         case ControlSurfaceType::RUDDER_LOWER:
             config.type = ActuatorType::RUDDER;
-            config.min_position = -25.0;
-            config.max_position = 25.0;
-            config.max_rate = 15.0;
+            apply_limits(CONVENTIONAL_SURFACE_LIMITS.rudder);
             break;
 
         case ControlSurfaceType::HORIZONTAL_STABILIZER:

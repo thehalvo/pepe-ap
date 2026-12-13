@@ -243,11 +243,14 @@ int main(int argc, char** argv) {
     AP_LOG_INFO(Subsystem::GENERAL, "Loading aircraft configuration");
     
     AircraftType selected_type = AircraftType::GENERIC_NARROW_BODY;
+    std::string aircraft_profile;
     
     // Parse command line arguments for aircraft type
     if (argc > 1) {
         std::string arg = argv[1];
-        if (arg == "wide_body") {
+        if (arg.size() >= 5 && arg.compare(arg.size() - 5, 5, ".json") == 0) {
+            aircraft_profile = arg;
+        } else if (arg == "wide_body") {
             selected_type = AircraftType::GENERIC_WIDE_BODY;
             std::cout << "Selected aircraft type: Generic Wide Body" << std::endl;
         } else if (arg == "regional") {
@@ -267,7 +270,10 @@ int main(int argc, char** argv) {
     }
     
     auto& config_manager = AircraftConfigurationManager::getInstance();
-    if (!config_manager.loadConfiguration(selected_type)) {
+    const bool loaded = aircraft_profile.empty()
+        ? config_manager.loadConfiguration(selected_type)
+        : config_manager.loadConfigurationFromFile(aircraft_profile);
+    if (!loaded) {
         std::cerr << "Failed to load aircraft configuration: "
                   << config_manager.getLastError() << std::endl;
         return 1;

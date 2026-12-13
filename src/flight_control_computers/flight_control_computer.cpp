@@ -101,8 +101,6 @@ struct FlightControlComputer::ActuatorDispatcher {
     };
 
     void start() {
-        configured_target = fcc.control_surface_mixer_->convertSafeStateCommands(
-            fcc.safe_state_behavior_.commands);
         stopping = false;
         armed = false;
         claimed = false;
@@ -266,6 +264,8 @@ private:
         // Do not invoke a protection callback again, consume an old vote or
         // renew an elapsed budget. The control thread handles crew callbacks.
         const auto permit = [this] { return permitted(expires); };
+        const auto configured_target = fcc.control_surface_mixer_->convertSafeStateCommands(
+            fcc.safe_state_behavior_.commands);
         const auto result = send(configured_target, AircraftState{}, false,
             FCCActuatorSource::SAFE_STATE, 0U, 0, static_cast<uint32_t>(cycle), permit);
         using Elapsed = std::chrono::duration<double, std::milli>;
@@ -299,7 +299,6 @@ private:
     TimePoint armed_at{};
     TimePoint due{};
     TimePoint expires{};
-    ControlCommands configured_target{};
     uint32_t last_channels = 0;
     FCCActuatorSource last_source = FCCActuatorSource::NONE;
     std::optional<ControlSurfaceDeflections> reference;
@@ -614,6 +613,7 @@ FlightControlComputer::~FlightControlComputer() {
 
 // Initialize the FCC
 StatusCode FlightControlComputer::initialize() {
+    if (!control_surface_mixer_) return StatusCode::INVALID_CONFIGURATION;
     AP_REQUIREMENT_TRACE("FCC-1.1", "Initialize real-time control algorithms for pitch/roll/yaw control");
     AP_REQUIREMENT_TRACE("FCC-3.1", "Initialize dual-redundant FCC channels with cross-check logic");
     AP_REQUIREMENT_TRACE("FCC-2.5", "Maintain control loop jitter below 5% of cycle time");
@@ -702,15 +702,12 @@ StatusCode FlightControlComputer::initialize() {
     }
 
     // Initialize control surface mixer
-    if (control_surface_mixer_) {
-        status = control_surface_mixer_->initialize();
-        if (status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                        "Failed to initialize control surface mixer");
-            return status;
-        }
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface mixer initialized");
+    status = control_surface_mixer_->initialize();
+    if (status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Failed to initialize control surface mixer");
+        return status;
     }
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control surface mixer initialized");
 
     // Initialize control surface actuator manager
     if (multi_fcc_architecture_ && multi_fcc_architecture_->isPhysicalRedundancyEstablished()) {
@@ -972,6 +969,7 @@ StatusCode FlightControlComputer::startWithRTOS() {
 }
 
 StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
+    if (!control_surface_mixer_) return StatusCode::INVALID_CONFIGURATION;
     if (running_) {
         const StatusCode scheduler_status =
             BITScheduler::getInstance().startForFlightControlComputer(this);
@@ -4628,8 +4626,18 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
 }
 
 // Set aircraft configuration
-void FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration& config) {
+StatusCode FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration& config) {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (control_surface_mixer_) {
+        const auto status = control_surface_mixer_->setAircraftConfiguration(config);
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Rejected aircraft control surface update");
+            return status;
+        }
+    } else {
+        control_surface_mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(config);
+        if (!control_surface_mixer_) return StatusCode::INVALID_CONFIGURATION;
+    }
     aircraft_config_ = config;
     if (current_mode_ == AutopilotMode::GO_AROUND) {
         autopilot_pitch_guidance_ = limitGoAroundReference(config, {autopilot_pitch_guidance_}).pitch_deg;
@@ -4643,16 +4651,13 @@ void FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration
         redundancy_manager_->setAircraftConfiguration(config);
     }
 
-    if (control_surface_mixer_) {
-        control_surface_mixer_->setAircraftConfiguration(config);
-    }
-
     if (control_law_bit_) {
         control_law_bit_->setAircraftConfiguration(config);
     }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Aircraft configuration updated");
+    return StatusCode::OK;
 }
 
 AircraftConfiguration FlightControlComputer::getAircraftConfiguration() const {
@@ -5481,9 +5486,14 @@ std::string FlightControlComputer::generatePilotInputIntegrationReport() const {
     report << "5. CONTROL SURFACE LIMITS (FR-FCC-07)\n";
     report << "   ----------------------------------\n";
     report << "   Limits Applied: " << (output.authority_limited_applied ? "YES" : "NO") << "\n";
-    report << "   Max Elevator: +/- 25.0 deg\n";
-    report << "   Max Aileron: +/- 20.0 deg\n";
-    report << "   Max Rudder: +/- 30.0 deg\n\n";
+    const auto travel = [&](const char* name, const ControlSurfaceParameters& axis) {
+        report << "   " << name << " travel " << axis.min_deflection_deg << " to "
+               << axis.max_deflection_deg << " deg at up to " << axis.max_rate_deg_per_sec << " deg/s\n";
+    };
+    travel("Elevator", aircraft_config_.control_surfaces.elevator);
+    travel("Aileron", aircraft_config_.control_surfaces.aileron);
+    travel("Rudder", aircraft_config_.control_surfaces.rudder);
+    report << "\n";
 
     report << "6. COMPLIANCE STATUS\n";
     report << "   -----------------\n";

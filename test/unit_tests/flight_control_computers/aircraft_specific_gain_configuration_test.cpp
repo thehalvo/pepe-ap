@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 
 namespace ap {
@@ -205,6 +206,177 @@ TEST_F(AircraftSpecificGainConfigurationTest, FccPropagatesConfigurationToContro
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     EXPECT_EQ(fcc.getRedundancyManager()->getAircraftConfiguration().type,
               AircraftType::GENERIC_REGIONAL);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, LoadsConventionalSurfaceProfileIntoFcc) {
+    RecordProperty("requirements", "FR-FCC-07 PR-FCC-07 SR-FCC-09");
+    const auto path = makeConfigurationPath();
+    const std::string content = R"json({
+        "aircraft_type": "CUSTOM",
+        "aircraft_id": "SURFACE_TEST",
+        "control_law_params": {
+            "pitch_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "roll_attitude": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1},
+            "yaw_damper": {"p_gain": 1.0, "i_gain": 0.1, "d_gain": 0.1}
+        },
+        "control_surfaces": {
+            "elevator": {"min_deflection_deg": -18, "max_deflection_deg": 19,
+                "coefficient_deg": 21, "max_rate_deg_per_sec": 12, "max_deflection_at_max_load_deg": 10},
+            "aileron": {"min_deflection_deg": -12, "max_deflection_deg": 13,
+                "coefficient_deg": 16, "max_rate_deg_per_sec": 14, "max_deflection_at_max_load_deg": 8},
+            "rudder": {"min_deflection_deg": -17, "max_deflection_deg": 18,
+                "coefficient_deg": 20, "max_rate_deg_per_sec": 10, "max_deflection_at_max_load_deg": 9},
+            "aileron_pitch_roll_coupling_deg": 0.4
+        }
+    })json";
+    auto& manager = AircraftConfigurationManager::getInstance();
+    ASSERT_TRUE(writeConfiguration(path, content));
+    const bool loaded = manager.loadConfigurationFromFile(path.string());
+    std::filesystem::remove(path);
+    ASSERT_TRUE(loaded) << manager.getLastError();
+
+    FlightControlComputer fcc(manager.getConfiguration(), 50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    const auto report = fcc.generatePilotInputIntegrationReport();
+    EXPECT_NE(report.find("Elevator travel -18 to 19 deg at up to 12 deg/s"), std::string::npos);
+    EXPECT_NE(report.find("Aileron travel -12 to 13 deg at up to 14 deg/s"), std::string::npos);
+    EXPECT_NE(report.find("Rudder travel -17 to 18 deg at up to 10 deg/s"), std::string::npos);
+    auto* mixer = fcc.getControlSurfaceMixer();
+    ASSERT_NE(mixer, nullptr);
+    const auto state = makeValidState();
+    ControlCommands command;
+    command.valid = true;
+    mixer->mix(command, state, 0.02);
+    command.elevator = command.aileron = command.rudder = 0.5;
+    auto frame = mixer->mix(command, state, 0.02);
+    EXPECT_DOUBLE_EQ(frame.elevator_left, 0.24);
+    EXPECT_DOUBLE_EQ(frame.elevator_right, 0.24);
+    EXPECT_DOUBLE_EQ(frame.aileron_left, -0.28);
+    EXPECT_DOUBLE_EQ(frame.aileron_right, 0.28);
+    EXPECT_DOUBLE_EQ(frame.rudder_upper, 0.2);
+
+    const auto settle = [&] {
+        for (int i = 0; i < 200; ++i) frame = mixer->mix(command, state, 0.02);
+    };
+    settle();
+    EXPECT_DOUBLE_EQ(frame.elevator_left, 10.5);
+    EXPECT_DOUBLE_EQ(frame.elevator_right, 10.5);
+    EXPECT_DOUBLE_EQ(frame.aileron_left, -7.9);
+    EXPECT_DOUBLE_EQ(frame.aileron_right, 8.1);
+    EXPECT_DOUBLE_EQ(frame.rudder_upper, 10.0);
+
+    command.elevator = command.aileron = command.rudder = 1.0;
+    settle();
+    EXPECT_DOUBLE_EQ(frame.elevator_right, 19.0);
+    EXPECT_DOUBLE_EQ(frame.aileron_left, -12.0);
+    EXPECT_DOUBLE_EQ(frame.aileron_right, 13.0);
+    EXPECT_DOUBLE_EQ(frame.rudder_upper, 18.0);
+    EXPECT_TRUE(frame.elevator_saturated && frame.aileron_saturated && frame.rudder_saturated);
+    command.elevator = command.aileron = command.rudder = -1.0;
+    settle();
+    EXPECT_DOUBLE_EQ(frame.elevator_left, -18.0);
+    EXPECT_DOUBLE_EQ(frame.aileron_left, 13.0);
+    EXPECT_DOUBLE_EQ(frame.aileron_right, -12.0);
+    EXPECT_DOUBLE_EQ(frame.rudder_upper, -17.0);
+
+    auto incomplete = content;
+    const std::string field = R"("coefficient_deg": 21,)";
+    incomplete.erase(incomplete.find(field), field.size());
+    ASSERT_TRUE(writeConfiguration(path, incomplete));
+    EXPECT_FALSE(manager.loadConfigurationFromFile(path.string()));
+    std::filesystem::remove(path);
+    EXPECT_NE(manager.getLastError().find("control_surfaces.elevator"), std::string::npos);
+    EXPECT_DOUBLE_EQ(manager.getConfiguration().control_surfaces.elevator.coefficient_deg, 21.0);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, SurfaceUpdatesPreserveHistoryTrimAndSafeTargets) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 SR-FCC-09");
+    FlightControlComputer fcc(50.0);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    auto* mixer = fcc.getControlSurfaceMixer();
+    ASSERT_NE(mixer, nullptr);
+    auto state = makeValidState();
+    ControlCommands command;
+    command.valid = true;
+    command.elevator = 0.2;
+    ControlSurfaceDeflections frame;
+    for (int i = 0; i < 30; ++i) frame = mixer->mix(command, state, 0.02);
+    ASSERT_DOUBLE_EQ(frame.elevator_left, 5.0);
+    ASSERT_EQ(mixer->setTrim(ControlSurfaceType::ELEVATOR_RIGHT, 1.0), StatusCode::OK);
+    ASSERT_EQ(mixer->removeSurface(ControlSurfaceType::RUDDER_UPPER), StatusCode::OK);
+
+    AircraftConfiguration next(AircraftType::GENERIC_BUSINESS);
+    next.control_surfaces.elevator = {-17.0, 18.0, 16.0, 10.0, 9.0};
+    next.control_surfaces.aileron.coefficient_deg = 15.0;
+    next.control_surfaces.rudder.coefficient_deg = 18.0;
+    ASSERT_EQ(fcc.setAircraftConfiguration(next), StatusCode::OK);
+    frame = mixer->mix(command, state, 0.02);
+    EXPECT_DOUBLE_EQ(frame.elevator_left, 4.8);
+    EXPECT_DOUBLE_EQ(frame.elevator_right, 4.8);
+    for (int i = 0; i < 20; ++i) frame = mixer->mix(command, state, 0.02);
+    EXPECT_DOUBLE_EQ(frame.elevator_left, 3.2);
+    EXPECT_DOUBLE_EQ(frame.elevator_right, 4.2);
+
+    SafeStateControlCommands safe;
+    safe.elevator_deg = 8.0;
+    safe.aileron_deg = -7.5;
+    safe.rudder_deg = 9.0;
+    const auto normalized = mixer->convertSafeStateCommands(safe);
+    ASSERT_TRUE(normalized.valid);
+    EXPECT_DOUBLE_EQ(normalized.elevator, 0.5);
+    EXPECT_DOUBLE_EQ(normalized.aileron, -0.5);
+    EXPECT_DOUBLE_EQ(normalized.rudder, 0.5);
+
+    command.elevator = 1.0;
+    for (int i = 0; i < 50; ++i) frame = mixer->mix(command, state, 0.02, false);
+    EXPECT_NEAR(frame.elevator_left, 6.4, 1e-9);
+    EXPECT_NEAR(frame.elevator_right, 6.9, 1e-9);
+
+    auto unsafe = next;
+    unsafe.control_surfaces.elevator = {-4.0, 4.0, 4.0, 10.0, 3.0};
+    EXPECT_EQ(fcc.setAircraftConfiguration(unsafe), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_DOUBLE_EQ(mixer->getAircraftConfiguration().control_surfaces.elevator.coefficient_deg, 16.0);
+    EXPECT_DOUBLE_EQ(fcc.getAircraftConfiguration().control_surfaces.elevator.coefficient_deg, 16.0);
+}
+
+TEST_F(AircraftSpecificGainConfigurationTest, RejectsUnsafeProfilesBeforeAnyControlPathChanges) {
+    RecordProperty("requirements", "FR-FCC-07 PR-FCC-07");
+    FlightControlComputer fcc(50.0);
+    AircraftConfiguration invalid(AircraftType::CUSTOM);
+    ControlSurfaceConfig bad_surface;
+    bad_surface.limits.max_deflection_at_max_load = -1.0;
+    EXPECT_EQ(fcc.getControlSurfaceMixer()->addSurface(bad_surface), StatusCode::INVALID_PARAMETER);
+    const auto reject = [&] {
+        EXPECT_EQ(fcc.setAircraftConfiguration(invalid), StatusCode::INVALID_CONFIGURATION);
+        EXPECT_EQ(fcc.getAircraftConfiguration().type, AircraftType::GENERIC_NARROW_BODY);
+        EXPECT_EQ(fcc.getControlSurfaceMixer()->getAircraftConfiguration().type,
+                  AircraftType::GENERIC_NARROW_BODY);
+        EXPECT_EQ(fcc.getRedundancyManager()->getAircraftConfiguration().type,
+                  AircraftType::GENERIC_NARROW_BODY);
+        invalid.control_surfaces = {};
+    };
+    invalid.control_surfaces.elevator.max_deflection_deg = 25.1;
+    reject();
+    invalid.control_surfaces.aileron.min_deflection_deg = 2.0;
+    reject();
+    invalid.control_surfaces.rudder.min_deflection_deg = -18.06;
+    reject();
+    invalid.control_surfaces.rudder.max_rate_deg_per_sec = 15.1;
+    reject();
+    invalid.control_surfaces.elevator.max_rate_deg_per_sec = 0.0;
+    reject();
+    invalid.control_surfaces.aileron.coefficient_deg = std::numeric_limits<double>::quiet_NaN();
+    reject();
+    invalid.control_surfaces.aileron_pitch_roll_coupling_deg = 20.0;
+    reject();
+    invalid.control_surfaces.elevator.max_deflection_at_max_load_deg = 20.0;
+    reject();
+
+    invalid.control_surfaces.elevator.coefficient_deg = -1.0;
+    FlightControlComputer malformed(invalid, 50.0);
+    EXPECT_EQ(malformed.initialize(), StatusCode::INVALID_CONFIGURATION);
+    ASSERT_EQ(malformed.setAircraftConfiguration(AircraftConfiguration{}), StatusCode::OK);
+    EXPECT_EQ(malformed.initialize(), StatusCode::OK);
 }
 
 TEST_F(AircraftSpecificGainConfigurationTest, LoadsSpecificAircraftGainProfileFromJson) {

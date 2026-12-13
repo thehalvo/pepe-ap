@@ -2,12 +2,52 @@
 #include "logger.h"
 #include "certification.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <sstream>
 #include <iomanip>
+#include <utility>
 
 namespace ap {
+
+namespace {
+
+std::array<ControlSurfaceConfig, 5> conventionalSurfaces(const AircraftConfiguration& config) {
+    const auto makeSurface = [&](ControlSurfaceType type, const char* name,
+                                 const ControlSurfaceParameters& parameters) {
+        ControlSurfaceConfig surface;
+        surface.type = type;
+        surface.name = name;
+        surface.limits.max_deflection_down = parameters.min_deflection_deg;
+        surface.limits.max_deflection_up = parameters.max_deflection_deg;
+        surface.limits.max_rate_deg_per_sec = parameters.max_rate_deg_per_sec;
+        surface.limits.max_deflection_at_max_load = parameters.max_deflection_at_max_load_deg;
+        surface.limits.max_load_factor = config.envelope_limits.max_load_factor_g.soft_limit;
+        surface.use_speed_scheduling = true;
+        return surface;
+    };
+    const auto& profile = config.control_surfaces;
+    auto elevator_left = makeSurface(ControlSurfaceType::ELEVATOR_LEFT, "Elevator Left", profile.elevator);
+    elevator_left.pitch_coefficient = profile.elevator.coefficient_deg;
+    auto elevator_right = elevator_left;
+    elevator_right.type = ControlSurfaceType::ELEVATOR_RIGHT;
+    elevator_right.name = "Elevator Right";
+
+    auto aileron_left = makeSurface(ControlSurfaceType::AILERON_LEFT, "Aileron Left", profile.aileron);
+    aileron_left.roll_coefficient = -profile.aileron.coefficient_deg;
+    aileron_left.pitch_roll_coupling = profile.aileron_pitch_roll_coupling_deg;
+    auto aileron_right = aileron_left;
+    aileron_right.type = ControlSurfaceType::AILERON_RIGHT;
+    aileron_right.name = "Aileron Right";
+    aileron_right.roll_coefficient = profile.aileron.coefficient_deg;
+
+    auto rudder = makeSurface(ControlSurfaceType::RUDDER_UPPER, "Rudder", profile.rudder);
+    rudder.yaw_coefficient = profile.rudder.coefficient_deg;
+    return {elevator_left, elevator_right, aileron_left, aileron_right, rudder};
+}
+
+}
 
 // Constructor
 ControlSurfaceMixer::ControlSurfaceMixer(const AircraftConfiguration& config)
@@ -27,6 +67,7 @@ StatusCode ControlSurfaceMixer::initialize() {
     AP_REQUIREMENT_TRACE("FCC-SURF-1.2", "Configure rate limiting per DO-178C requirements (10-20 deg/s)");
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing Control Surface Mixer");
+    std::unique_lock<std::mutex> lock(configuration_mutex_);
 
     // Reset all tracking structures
     previous_deflections_.clear();
@@ -45,14 +86,41 @@ StatusCode ControlSurfaceMixer::initialize() {
     rate_limit_events_ = 0;
 
     initialized_ = true;
+    lock.unlock();
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control Surface Mixer initialized successfully");
     return StatusCode::OK;
 }
 
-void ControlSurfaceMixer::setAircraftConfiguration(const AircraftConfiguration& config) {
+StatusCode ControlSurfaceMixer::setAircraftConfiguration(const AircraftConfiguration& config) {
+    if (conventional_ && !validateControlSurfaces(config)) {
+        return StatusCode::INVALID_CONFIGURATION;
+    }
+    AircraftConfiguration candidate = config;
     std::lock_guard<std::mutex> lock(configuration_mutex_);
-    aircraft_config_ = config;
+    if (conventional_) {
+        AP_REQUIREMENT_TRACE("FR-FCC-07", "Apply aircraft deflection limits, mixing and movement rates");
+        auto surfaces = conventionalSurfaces(config);
+        for (const auto& surface : surfaces) {
+            // Reject a change that would require an immediate jump to a new stop.
+            const auto position = getPreviousDeflection(surface.type);
+            if (!std::isfinite(position) || position < surface.limits.max_deflection_down ||
+                position > surface.limits.max_deflection_up) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+        }
+        for (auto& surface : surfaces) {
+            auto [current, inserted] = surface_configs_.try_emplace(surface.type);
+            if (inserted && initialized_) {
+                previous_deflections_[surface.type] = surface.limits.neutral_position;
+                saturation_status_[surface.type] = false;
+            }
+            surface.trim_bias = current->second.trim_bias;
+            current->second = std::move(surface);
+        }
+    }
+    aircraft_config_ = std::move(candidate);
+    return StatusCode::OK;
 }
 
 AircraftConfiguration ControlSurfaceMixer::getAircraftConfiguration() const {
@@ -62,6 +130,7 @@ AircraftConfiguration ControlSurfaceMixer::getAircraftConfiguration() const {
 
 ControlCommands ControlSurfaceMixer::convertSafeStateCommands(
     const SafeStateControlCommands& commands) const {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
     ControlCommands normalized_commands;
     if (!commands.valid ||
         !std::isfinite(commands.elevator_deg) ||
@@ -124,7 +193,9 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
     AP_REQUIREMENT_TRACE("FCC-SURF-2.2", "Apply rate limiting to all control surface commands");
     AP_REQUIREMENT_TRACE("FCC-SURF-2.3", "Enforce physical position limits for all surfaces");
 
+    std::unique_lock<std::mutex> lock(configuration_mutex_);
     if (!initialized_) {
+        lock.unlock();
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Control Surface Mixer called before initialization");
         return ControlSurfaceDeflections();
     }
@@ -335,7 +406,8 @@ Degrees ControlSurfaceMixer::applyLoadFactorLimits(Degrees deflection,
     double reduction_factor = limits.max_deflection_at_max_load /
                              std::max(limits.max_deflection_up, std::abs(limits.max_deflection_down));
 
-    return deflection * reduction_factor;
+    return std::clamp(deflection * reduction_factor,
+                      -limits.max_deflection_at_max_load, limits.max_deflection_at_max_load);
 }
 
 // Check saturation
@@ -411,10 +483,18 @@ void ControlSurfaceMixer::storePreviousDeflection(ControlSurfaceType type, Degre
 
 // Add surface configuration
 StatusCode ControlSurfaceMixer::addSurface(const ControlSurfaceConfig& config) {
+    std::unique_lock<std::mutex> lock(configuration_mutex_);
+    if (config.limits.load_factor_limiting_enabled &&
+        (!std::isfinite(config.limits.max_deflection_at_max_load) ||
+         config.limits.max_deflection_at_max_load <= 0.0 ||
+         !std::isfinite(config.limits.max_load_factor) || config.limits.max_load_factor <= 0.0)) {
+        return StatusCode::INVALID_PARAMETER;
+    }
     surface_configs_[config.type] = config;
     previous_deflections_[config.type] = config.limits.neutral_position;
     has_previous_deflection_[config.type] = false;
     saturation_status_[config.type] = false;
+    lock.unlock();
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Added control surface: " + config.name);
@@ -424,6 +504,7 @@ StatusCode ControlSurfaceMixer::addSurface(const ControlSurfaceConfig& config) {
 
 // Remove surface
 StatusCode ControlSurfaceMixer::removeSurface(ControlSurfaceType type) {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
     surface_configs_.erase(type);
     previous_deflections_.erase(type);
     has_previous_deflection_.erase(type);
@@ -433,6 +514,7 @@ StatusCode ControlSurfaceMixer::removeSurface(ControlSurfaceType type) {
 
 // Set trim
 StatusCode ControlSurfaceMixer::setTrim(ControlSurfaceType type, Degrees trim_degrees) {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
     auto it = surface_configs_.find(type);
     if (it == surface_configs_.end()) {
         return StatusCode::NOT_FOUND;
@@ -444,6 +526,7 @@ StatusCode ControlSurfaceMixer::setTrim(ControlSurfaceType type, Degrees trim_de
 
 // Get trim
 Degrees ControlSurfaceMixer::getTrim(ControlSurfaceType type) const {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
     auto it = surface_configs_.find(type);
     if (it == surface_configs_.end()) {
         return 0.0;
@@ -453,6 +536,7 @@ Degrees ControlSurfaceMixer::getTrim(ControlSurfaceType type) const {
 
 // Reset all surfaces
 void ControlSurfaceMixer::reset() {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
     for (auto& [type, config] : surface_configs_) {
         previous_deflections_[type] = config.limits.neutral_position;
         has_previous_deflection_[type] = false;
@@ -466,6 +550,7 @@ void ControlSurfaceMixer::reset() {
 
 // Check if saturated
 bool ControlSurfaceMixer::isSaturated() const {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
     for (const auto& [type, saturated] : saturation_status_) {
         if (saturated) {
             return true;
@@ -476,30 +561,45 @@ bool ControlSurfaceMixer::isSaturated() const {
 
 // Get saturation status
 std::map<ControlSurfaceType, bool> ControlSurfaceMixer::getSaturationStatus() const {
+    std::lock_guard<std::mutex> lock(configuration_mutex_);
     return saturation_status_;
 }
 
 // Get certification report
 std::string ControlSurfaceMixer::getCertificationReport() const {
+    std::unique_lock<std::mutex> lock(configuration_mutex_);
+    const auto surfaces = surface_configs_;
+    const auto saturation = saturation_status_;
+    const auto calls = total_mix_calls_;
+    const auto saturations = saturation_events_;
+    const auto rate_limits = rate_limit_events_;
+    const auto aircraft_id = aircraft_config_.aircraft_id;
+    lock.unlock();
     std::ostringstream report;
 
     report << "Control Surface Mixer Certification Report\n";
     report << "==========================================\n\n";
 
-    report << "Total Mix Calls: " << total_mix_calls_ << "\n";
-    report << "Saturation Events: " << saturation_events_ << "\n";
-    report << "Rate Limit Events: " << rate_limit_events_ << "\n\n";
+    report << "Aircraft ID " << aircraft_id << "\n";
+    report << "Total Mix Calls: " << calls << "\n";
+    report << "Saturation Events: " << saturations << "\n";
+    report << "Rate Limit Events: " << rate_limits << "\n\n";
 
     report << "Configured Surfaces:\n";
-    for (const auto& [type, config] : surface_configs_) {
+    for (const auto& [type, config] : surfaces) {
         report << "  - " << config.name << "\n";
         report << "    Max Up: " << config.limits.max_deflection_up << " deg\n";
         report << "    Max Down: " << config.limits.max_deflection_down << " deg\n";
         report << "    Max Rate: " << config.limits.max_rate_deg_per_sec << " deg/s\n";
+        report << "    Pitch, roll and yaw coefficients " << config.pitch_coefficient << ", "
+               << config.roll_coefficient << ", " << config.yaw_coefficient << " deg\n";
+        report << "    Pitch roll coupling " << config.pitch_roll_coupling << " deg\n";
+        report << "    Load limit " << config.limits.max_deflection_at_max_load << " deg at "
+               << config.limits.max_load_factor << " g\n";
         report << "    Trim: " << config.trim_bias << " deg\n";
 
-        auto sat_it = saturation_status_.find(type);
-        if (sat_it != saturation_status_.end()) {
+        auto sat_it = saturation.find(type);
+        if (sat_it != saturation.end()) {
             report << "    Currently Saturated: " << (sat_it->second ? "YES" : "NO") << "\n";
         }
     }
@@ -509,14 +609,20 @@ std::string ControlSurfaceMixer::getCertificationReport() const {
 
 // Enable/disable rate limiting
 void ControlSurfaceMixer::setRateLimitingEnabled(bool enabled) {
-    rate_limiting_enabled_ = enabled;
+    {
+        std::lock_guard<std::mutex> lock(configuration_mutex_);
+        rate_limiting_enabled_ = enabled;
+    }
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Rate limiting " + std::string(enabled ? "enabled" : "disabled"));
 }
 
 // Enable/disable load factor limiting
 void ControlSurfaceMixer::setLoadFactorLimitingEnabled(bool enabled) {
-    load_factor_limiting_enabled_ = enabled;
+    {
+        std::lock_guard<std::mutex> lock(configuration_mutex_);
+        load_factor_limiting_enabled_ = enabled;
+    }
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Load factor limiting " + std::string(enabled ? "enabled" : "disabled"));
 }
@@ -528,55 +634,12 @@ std::unique_ptr<ControlSurfaceMixer> ControlSurfaceMixerFactory::createConventio
 
     auto mixer = std::make_unique<ControlSurfaceMixer>(config);
 
-    // Configure left elevator
-    ControlSurfaceConfig elevator_left;
-    elevator_left.type = ControlSurfaceType::ELEVATOR_LEFT;
-    elevator_left.name = "Elevator Left";
-    elevator_left.pitch_coefficient = 25.0;  // Full deflection at normalized command = 1.0
-    elevator_left.limits.max_deflection_up = 25.0;
-    elevator_left.limits.max_deflection_down = -25.0;
-    elevator_left.limits.max_rate_deg_per_sec = 15.0;
-    elevator_left.use_speed_scheduling = true;
-    mixer->addSurface(elevator_left);
-
-    // Configure right elevator
-    ControlSurfaceConfig elevator_right = elevator_left;
-    elevator_right.type = ControlSurfaceType::ELEVATOR_RIGHT;
-    elevator_right.name = "Elevator Right";
-    mixer->addSurface(elevator_right);
-
-    // Configure left aileron
-    ControlSurfaceConfig aileron_left;
-    aileron_left.type = ControlSurfaceType::AILERON_LEFT;
-    aileron_left.name = "Aileron Left";
-    aileron_left.roll_coefficient = -20.0;  // Negative for left aileron (down on left roll)
-    aileron_left.pitch_roll_coupling = 0.01;
-    aileron_left.limits.max_deflection_up = 20.0;
-    aileron_left.limits.max_deflection_down = -20.0;
-    aileron_left.limits.max_rate_deg_per_sec = 20.0;
-    aileron_left.use_speed_scheduling = true;
-    mixer->addSurface(aileron_left);
-
-    // Configure right aileron
-    ControlSurfaceConfig aileron_right = aileron_left;
-    aileron_right.type = ControlSurfaceType::AILERON_RIGHT;
-    aileron_right.name = "Aileron Right";
-    aileron_right.roll_coefficient = 20.0;  // Positive for right aileron (up on left roll)
-    mixer->addSurface(aileron_right);
-
-    // Configure rudder
-    ControlSurfaceConfig rudder;
-    rudder.type = ControlSurfaceType::RUDDER_UPPER;
-    rudder.name = "Rudder";
-    rudder.yaw_coefficient = 25.0;  // Full deflection at normalized command = 1.0
-    rudder.limits.max_deflection_up = 25.0;
-    rudder.limits.max_deflection_down = -25.0;
-    rudder.limits.max_rate_deg_per_sec = 15.0;
-    rudder.use_speed_scheduling = true;
-    mixer->addSurface(rudder);
-
-    mixer->initialize();
-
+    mixer->conventional_ = true;
+    if (mixer->setAircraftConfiguration(config) != StatusCode::OK ||
+        mixer->initialize() != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Invalid conventional control surface configuration");
+        return nullptr;
+    }
     return mixer;
 }
 

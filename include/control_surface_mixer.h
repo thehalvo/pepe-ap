@@ -18,7 +18,7 @@ namespace ap {
 struct ControlSurfaceLimits {
     Degrees max_deflection_up = 25.0;       // Maximum upward deflection (positive)
     Degrees max_deflection_down = -25.0;    // Maximum downward deflection (negative)
-    Degrees max_rate_deg_per_sec = 15.0;    // Maximum rate of deflection change (deg/s)
+    DegreesPerSecond max_rate_deg_per_sec = 15.0;
     Degrees neutral_position = 0.0;         // Neutral position (degrees)
     bool rate_limiting_enabled = true;      // Enable rate limiting
 
@@ -131,7 +131,7 @@ public:
      */
     StatusCode initialize();
 
-    void setAircraftConfiguration(const AircraftConfiguration& config);
+    StatusCode setAircraftConfiguration(const AircraftConfiguration& config);
     AircraftConfiguration getAircraftConfiguration() const;
 
     /**
@@ -214,6 +214,8 @@ public:
     void setLoadFactorLimitingEnabled(bool enabled);
 
 private:
+    friend class ControlSurfaceMixerFactory;
+
     /**
      * @brief Compute base deflection for a surface before limits
      * @param config Surface configuration
@@ -304,6 +306,7 @@ private:
 
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
+    bool conventional_ = false;
     mutable std::mutex configuration_mutex_;
 
     // Control surface configurations

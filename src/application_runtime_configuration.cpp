@@ -107,6 +107,7 @@ ApplicationRuntimeConfiguration ApplicationRuntimeConfiguration::fromEnvironment
 }
 
 bool ApplicationRuntimeConfiguration::validate(std::string& error) const {
+    if (!validateControlSurfaces(aircraft, &error)) return false;
     if (hardware_mode == RuntimeHardwareMode::INVALID) {
         error = "Hardware mode must be production or simulation";
         return false;

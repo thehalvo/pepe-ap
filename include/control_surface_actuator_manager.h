@@ -67,16 +67,6 @@ struct AggregatedActuatorFeedback {
     AggregatedActuatorFeedback() : timestamp(std::chrono::steady_clock::now()) {}
 };
 
-/**
- * @brief Actuator command resolution constant per PR-FCC-07
- *
- * The system shall maintain actuator command resolution of at least 0.1 degrees
- * of control surface deflection. All outgoing actuator commands are quantized
- * to this resolution to ensure deterministic behavior and compliance with
- * DO-178C DAL A requirements.
- */
-constexpr double ACTUATOR_COMMAND_RESOLUTION_DEG = 0.1;
-
 constexpr double PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG = 2.0;
 
 /**

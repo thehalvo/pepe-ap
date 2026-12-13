@@ -92,7 +92,9 @@ Look for `Hardware mode: simulation` followed by `Pepe Autopilot is now running.
 
 Press **Ctrl+C** to stop. The `Simulation recorded` line reports cycle counts, state publications, director validations, sensor to actuator delays and lost observations. Open `flight_data.csv`, `system_state.csv` and `envelope_limits.csv` in `build/local/viz_output_final/` to inspect the run.
 
-The first argument selects an [aircraft profile](src/configuration/aircraft_configuration.cpp). Choose `narrow_body`, `wide_body`, `regional`, `business` or `commuter`. An omitted or unrecognized argument selects `narrow_body`. Check the printed profile when comparing gains or limits across aircraft.
+The first argument selects an [aircraft profile](src/configuration/aircraft_configuration.cpp). Choose `narrow_body`, `wide_body`, `regional`, `business`, `commuter` or a path ending in `.json`. An omitted or unrecognized profile name selects `narrow_body`. A missing or invalid JSON file stops startup.
+
+The named profiles share the supplied actuator limits. A JSON profile can include a `control_surfaces` object alongside the required control gains. It specifies the elevator, aileron and rudder travel limits, coefficients, rates and load limits, plus aileron coupling. The [configuration tests](test/unit_tests/flight_control_computers/aircraft_specific_gain_configuration_test.cpp) include a complete example.
 
 ### Hardware selection
 
