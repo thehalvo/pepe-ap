@@ -866,7 +866,7 @@ WCETAnalysisTools::WCETAnalysisReport WCETAnalysisTools::analyzeAutopilotSystem(
     
     // Generate summary
     std::stringstream ss;
-    ss << "WCET Analysis Report for Autopilot System" << std::endl;
+    ss << "WCET Analysis Report for Pepe Autopilot" << std::endl;
     auto report_time = std::chrono::system_clock::to_time_t(report.timestamp);
     ss << "Date: " << std::put_time(std::localtime(&report_time), "%Y-%m-%d %H:%M:%S") << std::endl;
     ss << "Overall compliance: " << (overall_compliance ? "PASS" : "FAIL") << std::endl;
@@ -895,7 +895,7 @@ void WCETAnalysisTools::generateWCETReport(const std::string& filename) {
         return;
     }
     
-    file << "# WCET Analysis Report for Autopilot System" << std::endl;
+    file << "# WCET Analysis Report for Pepe Autopilot" << std::endl;
     file << "Report ID: " << report.report_id << std::endl;
     auto time_val = std::chrono::system_clock::to_time_t(report.timestamp);
     file << "Date: " << std::put_time(std::localtime(&time_val), "%Y-%m-%d %H:%M:%S") << std::endl;

@@ -8,7 +8,7 @@
  * This module monitors system performance, detects faults, and provides
  * health status reporting for the TCAS collision avoidance system.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

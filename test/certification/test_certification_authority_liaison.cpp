@@ -76,7 +76,7 @@ TEST_F(CertificationAuthorityLiaisonTest, TestInitialization) {
 TEST_F(CertificationAuthorityLiaisonTest, TestCreateSubmissionPackage) {
     // Create test configuration
     CertificationPackageConfig config;
-    config.project_name = "Autopilot System Certification";
+    config.project_name = "Pepe Autopilot Certification";
     config.project_version = "1.0.0";
     config.applicant_name = "Test Aircraft Company";
     config.aircraft_type = "Boeing 737";
@@ -98,13 +98,13 @@ TEST_F(CertificationAuthorityLiaisonTest, TestCreateSubmissionPackage) {
     EXPECT_EQ(package.authority, CertificationAuthority::FAA);
     EXPECT_EQ(package.submission_type, SubmissionType::INITIAL_SUBMISSION);
     EXPECT_EQ(package.applicant_name, "Test Aircraft Company");
-    EXPECT_EQ(package.project_name, "Autopilot System Certification");
+    EXPECT_EQ(package.project_name, "Pepe Autopilot Certification");
 }
 
 TEST_F(CertificationAuthorityLiaisonTest, TestGenerateTransmittalLetter) {
     // Create submission package
     CertificationPackageConfig config;
-    config.project_name = "Autopilot System";
+    config.project_name = "Pepe Autopilot";
     config.applicant_name = "Test Company";
     config.aircraft_type = "A320";
 
@@ -128,7 +128,7 @@ TEST_F(CertificationAuthorityLiaisonTest, TestGenerateTransmittalLetter) {
     file.close();
 
     EXPECT_TRUE(content.find("Federal Aviation Administration") != std::string::npos);
-    EXPECT_TRUE(content.find("Autopilot System") != std::string::npos);
+    EXPECT_TRUE(content.find("Pepe Autopilot") != std::string::npos);
     EXPECT_TRUE(content.find("Test Company") != std::string::npos);
 }
 
@@ -423,7 +423,7 @@ TEST_F(CertificationAuthorityLiaisonTest, TestRecordMeeting) {
 TEST_F(CertificationAuthorityLiaisonTest, TestGenerateMeetingMinutesTemplate) {
     // Create meeting
     CertificationPackageConfig config;
-    config.project_name = "Autopilot System";
+    config.project_name = "Pepe Autopilot";
 
     std::string package_id = liaison_->createSubmissionPackage(
         CertificationAuthority::FAA,

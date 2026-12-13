@@ -5,7 +5,7 @@
  * Implementation of TCAS interface for traffic collision avoidance integration
  * with autopilot systems, following DO-178C DAL B compliance requirements.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

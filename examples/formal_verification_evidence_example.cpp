@@ -81,7 +81,7 @@ int main(int argc, char* argv[]) {
     
     EvidenceGenerationConfig config;
     config.output_directory = "./certification_evidence";
-    config.project_name = "Autopilot System";
+    config.project_name = "Pepe Autopilot";
     config.project_version = "2.0.0";
     config.dal_level = DevelopmentAssuranceLevel::DAL_A;
     

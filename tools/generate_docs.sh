@@ -1,5 +1,5 @@
 #!/bin/bash
-# Documentation generation script for Autopilot System
+# Documentation generation script for Pepe Autopilot
 # This script generates Doxygen documentation and certification reports
 
 # Exit on error
@@ -18,7 +18,7 @@ NC='\033[0m' # No Color
 
 # Print header
 echo -e "${BLUE}==========================================${NC}"
-echo -e "${BLUE}Autopilot System Documentation Generator${NC}"
+echo -e "${BLUE}Pepe Autopilot Documentation Generator${NC}"
 echo -e "${BLUE}==========================================${NC}"
 
 # Check if Doxygen is installed

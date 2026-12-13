@@ -68,7 +68,7 @@ struct ReportConfiguration {
     bool generate_html = true;
     bool generate_pdf = false;
     std::string report_title = "FCC Channel Failover Transient Disruption Certification Report";
-    std::string project_info = "Autopilot System DO-178C Compliance";
+    std::string project_info = "Pepe Autopilot DO-178C Compliance";
     std::string dal_level = "DAL A";
 };
 

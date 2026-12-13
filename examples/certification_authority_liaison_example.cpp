@@ -54,7 +54,7 @@ void demonstrateBasicSubmissionPackageCreation() {
 
     // Create submission package configuration
     CertificationPackageConfig config;
-    config.project_name = "Advanced Autopilot System";
+    config.project_name = "Pepe Autopilot";
     config.project_version = "3.1.0";
     config.applicant_name = "Example Aviation Systems Inc.";
     config.aircraft_type = "Boeing 737 MAX";

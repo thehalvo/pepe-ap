@@ -8,7 +8,7 @@
  * This module handles visual and aural annunciations for traffic advisories,
  * resolution advisories, and system status indications.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

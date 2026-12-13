@@ -1,4 +1,4 @@
-Formal Specification Models for Autopilot System
+Formal Specification Models for Pepe Autopilot
 ================================================
 
 This directory contains formal specification model files for verifying

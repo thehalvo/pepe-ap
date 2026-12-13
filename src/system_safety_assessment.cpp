@@ -1921,7 +1921,7 @@ bool SystemSafetyAssessment::generateCertificationDiagramPackage(const std::stri
 
 // AutopilotSafetyAssessmentFactory implementation
 std::unique_ptr<SystemSafetyAssessment> AutopilotSafetyAssessmentFactory::createAutopilotSSA() {
-    auto ssa = std::make_unique<SystemSafetyAssessment>("Autopilot System");
+    auto ssa = std::make_unique<SystemSafetyAssessment>("Pepe Autopilot");
     
     addFCCHazards(*ssa);
     addFEPHazards(*ssa);

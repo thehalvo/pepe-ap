@@ -3,7 +3,7 @@
 
 /**
  * @file autopilot_rtos_scheduler.h
- * @brief RTOS Scheduling Framework for Autopilot System
+ * @brief RTOS Scheduling Framework for Pepe Autopilot
  *
  * This header defines the RTOS scheduling framework that implements DR-AFDM-03:
  * "RTOS scheduling framework relies on external RTOS provision"

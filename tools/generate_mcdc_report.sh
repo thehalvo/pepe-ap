@@ -467,7 +467,7 @@ print_final_report() {
 # Main execution
 main() {
     echo_info "Starting MC/DC Coverage Analysis for DAL A Components"
-    echo_info "Project: Autopilot System (DO-178C Compliant)"
+    echo_info "Project: Pepe Autopilot (DO-178C Compliant)"
     echo ""
     
     check_dependencies

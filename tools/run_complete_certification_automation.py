@@ -275,7 +275,7 @@ class PSACAutomation:
         }
     }
 
-    def __init__(self, dal_level: str = 'A', project_name: str = 'Autopilot System'):
+    def __init__(self, dal_level: str = 'A', project_name: str = 'Pepe Autopilot'):
         self.dal_level = dal_level
         self.project_name = project_name
         self.objectives = self.DO_178C_OBJECTIVES.get(dal_level, self.DO_178C_OBJECTIVES['A'])
@@ -698,7 +698,7 @@ class CertificationAutomationOrchestrator:
         """Load CI/CD platform specific configuration from environment"""
         return {
             'dal_level': os.environ.get('DAL_LEVEL', 'A'),
-            'project_name': os.environ.get('PROJECT_NAME', 'Autopilot System'),
+            'project_name': os.environ.get('PROJECT_NAME', 'Pepe Autopilot'),
             'project_version': os.environ.get('PROJECT_VERSION', '1.0.0'),
             'fail_fast': os.environ.get('FAIL_FAST', 'false').lower() == 'true',
             'verbose': os.environ.get('VERBOSE', 'false').lower() == 'true',
@@ -1010,7 +1010,7 @@ class CertificationAutomationOrchestrator:
     <div class="header">
         <h1>Plan for Software Aspects of Certification (PSAC)</h1>
         <h2>Automation Compliance Report</h2>
-        <p>{psac_report.get('project_name', 'Autopilot System')} | DAL {dal_level}</p>
+        <p>{psac_report.get('project_name', 'Pepe Autopilot')} | DAL {dal_level}</p>
         <p>Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
         <p><span class="automation-badge">PSAC AS AUTOMATION</span></p>
     </div>
@@ -1381,7 +1381,7 @@ class CertificationAutomationOrchestrator:
         """Create final certification deliverable package"""
         print("\nCreating Certification Package...")
 
-        package_name = f"Autopilot_Certification_Package_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        package_name = f"Pepe_Autopilot_Certification_Package_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
         package_path = self.output_dir / 'package' / f"{package_name}.zip"
 
         with zipfile.ZipFile(package_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
@@ -1396,7 +1396,7 @@ class CertificationAutomationOrchestrator:
                 'package_name': package_name,
                 'created': datetime.now().isoformat(),
                 'project': {
-                    'name': 'Autopilot System',
+                    'name': 'Pepe Autopilot',
                     'version': '1.0.0',
                     'dal_level': 'A'
                 },
@@ -1436,7 +1436,7 @@ class CertificationAutomationOrchestrator:
 <body>
     <div class="header">
         <h1>Requirements Traceability Matrix</h1>
-        <h2>Autopilot System - DO-178C DAL A Compliance</h2>
+        <h2>Pepe Autopilot DO-178C DAL A Compliance</h2>
         <p>Generated: """ + datetime.now().strftime('%Y-%m-%d %H:%M:%S') + """</p>
     </div>
 
@@ -1593,7 +1593,7 @@ class CertificationAutomationOrchestrator:
 <body>
     <div class="header">
         <h1>Functional Hazard Assessment (FHA)</h1>
-        <h2>Autopilot System</h2>
+        <h2>Pepe Autopilot</h2>
         <p>Document No: FHA-AP-001 | Revision: 1.0 | Date: """ + datetime.now().strftime('%Y-%m-%d') + """</p>
     </div>
 
@@ -1684,7 +1684,7 @@ class CertificationAutomationOrchestrator:
 <body>
     <div class="header">
         <h1>Preliminary System Safety Assessment (PSSA)</h1>
-        <h2>Autopilot System</h2>
+        <h2>Pepe Autopilot</h2>
         <p>Document No: PSSA-AP-001 | Revision: 1.0 | Date: """ + datetime.now().strftime('%Y-%m-%d') + """</p>
     </div>
 
@@ -1747,7 +1747,7 @@ class CertificationAutomationOrchestrator:
 <body>
     <div class="header">
         <h1>System Safety Assessment (SSA)</h1>
-        <h2>Autopilot System</h2>
+        <h2>Pepe Autopilot</h2>
         <p>Document No: SSA-AP-001 | Revision: 1.0 | Date: """ + datetime.now().strftime('%Y-%m-%d') + """</p>
     </div>
 
@@ -1830,7 +1830,7 @@ class CertificationAutomationOrchestrator:
     </style>
 </head>
 <body>
-    <h1>FMEA - Autopilot System Components</h1>
+    <h1>FMEA for Pepe Autopilot Components</h1>
     <p>Date: """ + datetime.now().strftime('%Y-%m-%d') + """</p>
 
     <table>
@@ -1901,7 +1901,7 @@ class CertificationAutomationOrchestrator:
 <body>
     <div class="header">
         <h1>Common Cause Analysis (CCA)</h1>
-        <p>Autopilot System - """ + datetime.now().strftime('%Y-%m-%d') + """</p>
+        <p>Pepe Autopilot | """ + datetime.now().strftime('%Y-%m-%d') + """</p>
     </div>
 
     <h2>1. Zonal Safety Analysis</h2>
@@ -2084,7 +2084,7 @@ class CertificationAutomationOrchestrator:
 
     <h2>1. Executive Summary</h2>
     <p>This report documents the formal Fault Tree Analysis conducted for all catastrophic and
-    hazardous failure conditions of the Autopilot System in accordance with SAE ARP4761 guidelines.</p>
+    hazardous failure conditions of Pepe Autopilot in accordance with SAE ARP4761 guidelines.</p>
 
     <h2>2. Analysis Results Summary</h2>
     <table>
@@ -2431,7 +2431,7 @@ class CertificationAutomationOrchestrator:
     <div class="section">
         <h2>Project Information</h2>
         <ul>
-            <li><strong>Project:</strong> Autopilot System</li>
+            <li><strong>Project:</strong> Pepe Autopilot</li>
             <li><strong>Version:</strong> 1.0.0</li>
             <li><strong>DAL Level:</strong> A</li>
             <li><strong>Standard:</strong> DO-178C / ARP4754A</li>
@@ -2580,7 +2580,7 @@ def main():
     parser.add_argument('--build-dir', required=True, help='Build directory with coverage data')
     parser.add_argument('--output-dir', default='certification_output',
                        help='Output directory for deliverables (default: certification_output)')
-    parser.add_argument('--project-name', default='Autopilot System',
+    parser.add_argument('--project-name', default='Pepe Autopilot',
                        help='Project name for documentation')
     parser.add_argument('--project-version', default='1.0.0',
                        help='Project version')

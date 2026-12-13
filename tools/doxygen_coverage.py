@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Documentation Coverage Analysis Tool for Autopilot System.
+Documentation Coverage Analysis Tool for Pepe Autopilot.
 
 This script analyzes the Doxygen XML output to generate reports on documentation
 coverage, especially focusing on certification-related documentation.
@@ -232,7 +232,7 @@ class DocumentationAnalyzer:
         html = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>Autopilot System Documentation Coverage Report</title>
+    <title>Pepe Autopilot Documentation Coverage Report</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 20px; }}
         h1, h2, h3 {{ color: #333366; }}
@@ -262,10 +262,10 @@ class DocumentationAnalyzer:
     </style>
 </head>
 <body>
-    <h1>Autopilot System Documentation Coverage Report</h1>
+    <h1>Pepe Autopilot Documentation Coverage Report</h1>
     <div class="summary">
         <p>Generated on: {import datetime; datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
-        <p>This report provides metrics on documentation coverage for the Autopilot System, with focus on certification requirements.</p>
+        <p>This report provides metrics on documentation coverage for Pepe Autopilot, with focus on certification requirements.</p>
     </div>
     
     <h2>Documentation Coverage Summary</h2>

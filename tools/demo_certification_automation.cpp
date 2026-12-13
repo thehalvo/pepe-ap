@@ -104,7 +104,7 @@ int main(int argc, char* argv[]) {
 
     // Create pipeline configuration
     PipelineConfiguration config;
-    config.project_name = "Autopilot System";
+    config.project_name = "Pepe Autopilot";
     config.project_version = "1.0.0";
     config.company_name = "Aerospace Company";
     config.certification_authority = "FAA/EASA";

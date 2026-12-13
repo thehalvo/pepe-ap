@@ -125,7 +125,7 @@ private:
         report << "1. SYSTEM OVERVIEW\n";
         report << "==================\n\n";
 
-        report << "1.1 Autopilot System Architecture\n";
+        report << "1.1 Pepe Autopilot Architecture\n";
         report << "The autopilot system implements a partitioned architecture with the following\n";
         report << "critical components:\n\n";
         report << "  - Flight Control Computers (FCCs) - DAL A\n";
@@ -415,7 +415,7 @@ void generateAndSaveDO178CReport(
     std::shared_ptr<FormalInterferencePreventionFramework> framework) {
 
     DO178CInterferencePreventionReportGenerator::ReportConfiguration config;
-    config.project_name = "Advanced Autopilot System";
+    config.project_name = "Pepe Autopilot";
     config.system_name = "Autopilot Flight Director & Mode Manager";
     config.dal_level = "A/B";
     config.certification_authority = "FAA/EASA";

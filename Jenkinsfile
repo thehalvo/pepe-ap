@@ -58,7 +58,7 @@ pipeline {
         CMAKE_BUILD_PARALLEL_LEVEL = '4'
         CERTIFICATION_OUTPUT = 'certification_deliverables'
         COVERAGE_OUTPUT = 'coverage_reports'
-        PROJECT_NAME = 'AutopilotSystem'
+        PROJECT_NAME = 'Pepe Autopilot'
         PROJECT_VERSION = '1.0.0'
     }
 

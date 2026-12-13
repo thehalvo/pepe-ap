@@ -8,7 +8,7 @@
  * This module interfaces with Mode S transponder hardware, processes
  * transponder replies, and provides traffic data to the TCAS system.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

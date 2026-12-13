@@ -8,7 +8,7 @@
  * This module analyzes traffic targets, determines threat levels, and
  * generates appropriate resolution advisories for collision avoidance.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

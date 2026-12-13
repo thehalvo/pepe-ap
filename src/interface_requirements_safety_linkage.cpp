@@ -16,7 +16,7 @@ InterfaceRequirementsSafetyLinkage::InterfaceRequirementsSafetyLinkage(
     std::shared_ptr<certification::InterfaceRequirementDocumentation> interface_docs)
     : ssa_(ssa),
       interface_docs_(interface_docs),
-      project_name_("Autopilot System"),
+      project_name_("Pepe Autopilot"),
       document_version_("1.0") {
 
     Logger::info("Interface Requirements Safety Linkage system initialized for CR-SYS-02 compliance");

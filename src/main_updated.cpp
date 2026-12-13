@@ -90,7 +90,7 @@ bool parseCommandLine(int argc, char** argv, AircraftType& aircraft_type,
 }
 
 /**
- * @brief Main entry point for the Autopilot System
+ * @brief Main entry point for Pepe Autopilot
  * 
  * This is a simple demonstration program that creates all the main components
  * and shows how they would interact in a real system.
@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
     // Initialize logger
     Logger::getInstance().initialize(log_level, LogLevel::DEBUG, log_file);
     
-    AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System - Starting up...");
+    AP_LOG_INFO(Subsystem::GENERAL, "Starting Pepe Autopilot...");
     
     // Register an error callback to automatically log errors
     ErrorManager::getInstance().registerErrorCallback(
@@ -203,7 +203,7 @@ int main(int argc, char** argv) {
         
         AP_LOG_INFO(Subsystem::GENERAL, 
                   "All components initialized and started successfully.");
-        AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System is now running...");
+        AP_LOG_INFO(Subsystem::GENERAL, "Pepe Autopilot is now running...");
         
         // In a real implementation, this would be an event loop processing
         // sensor data, control commands, etc. For this example, we'll just
@@ -364,7 +364,7 @@ int main(int argc, char** argv) {
         // Stop the FCC
         fcc->stop();
         
-        AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System shutting down...");
+        AP_LOG_INFO(Subsystem::GENERAL, "Pepe Autopilot shutting down...");
         
         // Flush log buffers before exit
         Logger::getInstance().flush();

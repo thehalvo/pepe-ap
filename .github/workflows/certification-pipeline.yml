@@ -797,7 +797,7 @@ jobs:
             --test-dir test \
             --build-dir build \
             --output-dir certification_deliverables \
-            --project-name "Autopilot System" \
+            --project-name "Pepe Autopilot" \
             --project-version "1.0.0" \
             --dal-level ${{ env.DAL_LEVEL }}
 

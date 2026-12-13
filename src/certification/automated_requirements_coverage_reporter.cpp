@@ -56,7 +56,7 @@ AutomatedCoverageReport AutomatedRequirementsCoverageReporter::generateReport(co
     // Generate unique report ID
     report.report_id = "COV-RPT-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
     report.generation_timestamp = std::chrono::system_clock::now();
-    report.project_name = "Autopilot System";
+    report.project_name = "Pepe Autopilot";
     report.certification_standard = "DO-178C DAL A";
 
     // Calculate current metrics
@@ -269,7 +269,7 @@ std::string AutomatedRequirementsCoverageReporter::generateExecutiveSummary() {
     summary << "EXECUTIVE SUMMARY - Requirements Coverage Report\n";
     summary << "==============================================\n\n";
 
-    summary << "Project: Autopilot System\n";
+    summary << "Project: Pepe Autopilot\n";
     summary << "Standard: DO-178C Design Assurance Level A\n";
     summary << "Report Date: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
         std::chrono::system_clock::now())), "%Y-%m-%d %H:%M:%S") << "\n\n";

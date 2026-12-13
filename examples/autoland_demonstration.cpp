@@ -16,7 +16,7 @@
  * DO-178C Compliance: DAL A
  * ARP4754A Compliance: System-level safety assessment
  * 
- * @author Autopilot System Development Team
+ * @author Pepe Autopilot Development Team
  * @date 2024
  */
 

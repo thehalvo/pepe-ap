@@ -446,7 +446,7 @@ TEST_F(SystemSafetyPlanFactoryTest, CreateAutopilotSSPReturnsPopulatedPlan) {
     auto ssp = SystemSafetyPlanFactory::createAutopilotSSP("Autopilot Project");
 
     EXPECT_EQ(ssp->getProjectName(), "Autopilot Project");
-    EXPECT_EQ(ssp->getSystemName(), "Autopilot System");
+    EXPECT_EQ(ssp->getSystemName(), "Pepe Autopilot");
 
     auto roles = ssp->getOrganizationRoles();
     EXPECT_GE(roles.size(), 3);

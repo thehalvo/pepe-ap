@@ -81,7 +81,7 @@ std::string CertificationAuthorityLiaison::createSubmissionPackage(
     package.applicant_name = config.applicant_name;
     package.project_name = config.project_name;
     package.aircraft_model = config.aircraft_type;
-    package.system_name = "Autopilot System";
+    package.system_name = "Pepe Autopilot";
     package.software_version = config.project_version;
 
     package.submission_date = std::chrono::system_clock::now();

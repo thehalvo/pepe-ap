@@ -566,7 +566,7 @@ StatusCode MCDCCoverageToolAdapter::exportDO178CFormat(const std::string& export
     
     coverage_file << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
     coverage_file << "<DO178C_Coverage type=\"MC/DC\">\n";
-    coverage_file << "  <Project>Autopilot System</Project>\n";
+    coverage_file << "  <Project>Pepe Autopilot</Project>\n";
     coverage_file << "  <Standard>DO-178C</Standard>\n";
     coverage_file << "  <CoverageLevel>MC/DC</CoverageLevel>\n";
     coverage_file << "  <ExportDate>" << getCurrentTimestamp() << "</ExportDate>\n";

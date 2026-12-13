@@ -98,7 +98,7 @@ bool SSADocumentationGenerator::generateExecutiveSummary(const std::string& outp
     
     file << "## Overview\n\n";
     file << "This System Safety Assessment (SSA) demonstrates compliance with ARP4754A ";
-    file << "guidelines for the Autopilot Flight Control System. The assessment provides ";
+    file << "guidelines for Pepe Autopilot. The assessment provides ";
     file << "comprehensive safety analysis, hazard identification, and mitigation strategies.\n\n";
     
     // Key metrics
@@ -323,7 +323,7 @@ bool SSADocumentationGenerator::generateFailureConditionAnalysis(
     
     file << "## 1. Overview\n\n";
     file << "This document provides detailed analysis of all identified failure conditions ";
-    file << "for the Autopilot Flight Control System. Each failure condition is analyzed for ";
+    file << "for Pepe Autopilot. Each failure condition is analyzed for ";
     file << "probability, effects, and mitigation strategies.\n\n";
     
     auto all_conditions = ssa_->getFailureConditions();
@@ -724,7 +724,7 @@ bool SSADocumentationGenerator::generateInterfaceRequirementsReport(const std::s
     file << generateDocumentHeader("Interface Requirements Validation Report");
     
     file << "## 1. Overview\n\n";
-    file << "This report documents all interface requirements between the Autopilot System and ";
+    file << "This report documents all interface requirements between Pepe Autopilot and ";
     file << "other aircraft systems. Each interface is analyzed for criticality, verification status, ";
     file << "and impact of failure.\n\n";
     
@@ -1603,7 +1603,7 @@ bool SSADocumentationFactory::createCertificationPackage(
     std::ofstream cert_basis(output_dir + "/Certification_Basis.md");
     if (cert_basis.is_open()) {
         cert_basis << "# Certification Basis\n\n";
-        cert_basis << "**System**: Autopilot Flight Control System\n";
+        cert_basis << "**System**: Pepe Autopilot\n";
         cert_basis << "**Certification Basis**: " << certification_basis << "\n\n";
         cert_basis << "## Applicable Regulations\n";
         cert_basis << "- 14 CFR Part 25.1309 - Equipment, Systems, and Installations\n";

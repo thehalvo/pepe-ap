@@ -48,7 +48,7 @@ ReleaseReadinessReport ReleaseReadinessValidator::validateReleaseReadiness() {
     // Initialize report metadata
     report.report_id = "RRV-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
     report.validation_timestamp = std::chrono::system_clock::now();
-    report.project_name = "Autopilot System";
+    report.project_name = "Pepe Autopilot";
     report.software_version = "1.0.0"; // Should be parameterized
     report.certification_standard = "DO-178C DAL A";
 
@@ -258,7 +258,7 @@ StatusCode ReleaseReadinessValidator::generateReleaseChecklist(const std::string
 
     out << "RELEASE READINESS CHECKLIST\n";
     out << "==========================\n\n";
-    out << "Project: Autopilot System\n";
+    out << "Project: Pepe Autopilot\n";
     out << "Standard: DO-178C DAL A\n";
     out << "Date: " << std::put_time(std::localtime(&std::chrono::system_clock::to_time_t(
         std::chrono::system_clock::now())), "%Y-%m-%d") << "\n\n";

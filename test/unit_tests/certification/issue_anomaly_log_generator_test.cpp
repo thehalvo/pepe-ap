@@ -24,7 +24,7 @@ protected:
         tracker_ = std::make_shared<IssueAnomalyTracker>();
 
         IssueLogGeneratorConfig config;
-        config.project_name = "Autopilot System";
+        config.project_name = "Pepe Autopilot";
         config.project_version = "1.0.0";
         config.system_name = "Flight Control Computer";
         config.dal_level = DesignAssuranceLevel::A;
@@ -84,7 +84,7 @@ protected:
  */
 TEST_F(IssueAnomalyLogGeneratorTest, InitializationWithValidConfig) {
     auto config = generator_->getConfig();
-    EXPECT_EQ(config.project_name, "Autopilot System");
+    EXPECT_EQ(config.project_name, "Pepe Autopilot");
     EXPECT_EQ(config.system_name, "Flight Control Computer");
     EXPECT_EQ(config.dal_level, DesignAssuranceLevel::A);
     EXPECT_EQ(config.certification_authority, "FAA");
@@ -361,7 +361,7 @@ TEST_F(IssueAnomalyLogGeneratorTest, HTMLLogGeneration) {
     file.close();
 
     EXPECT_TRUE(content.find("Issue and Anomaly Log") != std::string::npos);
-    EXPECT_TRUE(content.find("Autopilot System") != std::string::npos);
+    EXPECT_TRUE(content.find("Pepe Autopilot") != std::string::npos);
     EXPECT_TRUE(content.find("CR-DEL-04") != std::string::npos);
     EXPECT_TRUE(content.find("ISS-001") != std::string::npos);
     EXPECT_TRUE(content.find("ISS-002") != std::string::npos);

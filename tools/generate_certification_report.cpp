@@ -594,7 +594,7 @@ std::string generateDO178CComplianceSummary(ap::certification::CertificationMana
     html << "<div class='header'>\n";
     html << "<h1>DO-178C Design Assurance Level " << dal_level << " Compliance Summary</h1>\n";
     html << "<p>Generated: " << getCurrentDateTime() << "</p>\n";
-    html << "<p>Autopilot System Certification Evidence Package</p>\n";
+    html << "<p>Pepe Autopilot Certification Evidence Package</p>\n";
     html << "</div>\n";
     
     // Compliance objectives section
@@ -730,7 +730,7 @@ std::string generateExecutiveSummary(ap::certification::CertificationManager& ma
     summary << "=" << std::string(60, '=') << "\n\n";
     
     summary << "Generated: " << getCurrentDateTime() << "\n";
-    summary << "Project: Autopilot System\n";
+    summary << "Project: Pepe Autopilot\n";
     summary << "Standard: DO-178C Design Assurance Level " << dal_level << "\n\n";
     
     summary << "COMPLIANCE STATUS: " << (certification_ready ? "COMPLIANT" : "NON COMPLIANT") << "\n";

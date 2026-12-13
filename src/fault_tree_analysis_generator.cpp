@@ -2215,7 +2215,7 @@ std::unique_ptr<FaultTreeAnalysisGenerator> AutopilotFTAFactory::createModeManag
 }
 
 std::unique_ptr<FaultTreeAnalysisGenerator> AutopilotFTAFactory::createCompleteCatastrophicFTA() {
-    auto fta = std::make_unique<FaultTreeAnalysisGenerator>("Autopilot System");
+    auto fta = std::make_unique<FaultTreeAnalysisGenerator>("Pepe Autopilot");
     fta->setSeverityCategory(SeverityCategory::CATASTROPHIC);
 
     fta->setTopEvent("TOP_CAT", "Catastrophic Autopilot Failure",

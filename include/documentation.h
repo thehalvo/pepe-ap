@@ -1,6 +1,6 @@
 /**
  * @file documentation.h
- * @brief Main documentation file for the Autopilot System
+ * @brief Main documentation file for Pepe Autopilot
  * 
  * This file contains documentation groups and namespaces for 
  * organizing the documentation related to certification.

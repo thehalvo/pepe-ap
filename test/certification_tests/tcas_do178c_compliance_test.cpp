@@ -5,7 +5,7 @@
  * Comprehensive compliance tests for TCAS system following DO-178C
  * Development Assurance Level B requirements and ARP4754A system safety.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

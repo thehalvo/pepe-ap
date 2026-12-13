@@ -1,123 +1,312 @@
-# Autopilot System
+![Pepe AP mascot in an exploded view of a spacesuit with eight labeled parts](docs/images/masthead.png)
 
-## Overview
+# Pepe Autopilot
 
-This project implements a DO-178C compliant autopilot system for aircraft. The implementation follows the guidelines and requirements specified in the standards to ensure safety and reliability.
+Pepe Autopilot is an open source aircraft autopilot written in C++17. It combines measurements from two avionics buses with guidance from the pilot and flight management system. Two flight control computer (FCC) channels compute commands for the elevator, ailerons and rudder.
 
-## Components
+In simulation, `autopilot_app` generates an eastbound cruise near 10,000 feet and prints aircraft state, warnings and control commands. The trajectory is scripted. Surface commands do not change the next simulated sensor sample.
 
-The system is divided into several major components:
+[Setup](#setup) · [Simulation](#simulation) · [Architecture](#architecture) · [Code map](#code-map) · [Testing](#testing) · [Troubleshooting](#troubleshooting) · [Documentation](#documentation) · [Contributing](#contributing) · [License](#license)
 
-1. **Flight Control Computers (FCCs)**: Executes real-time control algorithms that continuously adjust aircraft control surfaces based on pilot selections, active autopilot modes, and sensor inputs.
+> **Use the simulator for development.** This repository does not establish airworthiness or DO 178C compliance. The application links a [predictive stall detector stub](src/stubs/additional_stubs.cpp) that always reports no predicted stall. The [conventional stall detector](src/stall_protection/stall_detection/stall_detector.cpp) remains active.
 
-2. **Autopilot Flight Director & Mode Manager**: Interprets pilot selections and flight plan data, then issues discrete mode commands.
-
-3. **Sensor Interfaces & Data Fusion**: Accepts real-time data from various sensors and fuses them to provide accurate aircraft state information.
-
-4. **Flight Envelope Protection (FEP)**: Monitors speed, angle-of-attack, bank, and pitch angles, intervening if the aircraft approaches or exceeds safe operating limits.
-
-5. **Stall Protection**: Monitors AoA, airspeed trends, and pitch rates to identify approach-to-stall or stall events, providing alerts and initiating corrective actions.
-
-## Development Assurance Levels (DAL)
-
-Components are assigned different Development Assurance Levels (DAL) according to DO-178C:
-
-- Flight Control Computers: DAL A
-- Autopilot Flight Director & Mode Manager: DAL B
-- Sensor Interfaces & Data Fusion: DAL B
-- Flight Envelope Protection: DAL A
-- Stall Protection: DAL A
-
-## Building the Project
-
-### Prerequisites
-
-- CMake 3.14 or higher
-- C++17 compliant compiler
-
-### Build Instructions
-
-```bash
-# Create a build directory
-mkdir build && cd build
-
-# Configure the build
-cmake ..
-
-# Build the project
-cmake --build .
+```mermaid
+flowchart TD
+    B["Two ARINC 429 sensor buses"] --> F["Sensor validation and fusion"]
+    F --> S["Aircraft state accepted by the FCC"]
+    M["Mode control panel and flight plan"] --> D["Flight director"]
+    S --> D
+    S --> C["Two flight control channels"]
+    D -->|Mode and targets| C
+    C --> V["Command vote"]
+    V --> P["Pilot input and protection limits"]
+    P --> A["Surface mixer and actuators"]
+    A -->|Delivery status| W["Control warning"]
+    S --> W
 ```
 
-## Running the Application
+## Setup
 
-After building, you can run the main application:
+Use GCC or Clang with C++17 support, Git, Python 3, CMake and Ninja. The project declares CMake 3.14 as its minimum. The commands below use CMake 3.20 or newer for `ctest --test-dir`.
 
-```bash
-./bin/autopilot_app
+### macOS
+
+Install the Xcode Command Line Tools with `xcode-select --install` if needed. Run these Homebrew commands in the same shell you will use for CMake.
+
+```sh
+brew install cmake ninja pkgconf python eigen openssl@3 jsoncpp libzip
+export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
 ```
 
-This will execute a simple demonstration of the autopilot system with simulated sensors and flight conditions.
+The macOS SDK provides the headers for libcurl, libxml2, SQLite and UUID.
+
+### Ubuntu and Debian
+
+```sh
+sudo apt-get update
+sudo apt-get install build-essential git cmake ninja-build pkg-config python3 \
+  libeigen3-dev libssl-dev libxml2-dev libcurl4-openssl-dev \
+  libjsoncpp-dev libzip-dev libsqlite3-dev uuid-dev
+```
+
+### Build the application
+
+Skip the clone step if you already have a checkout. Run the remaining commands from the repository root.
+
+```sh
+git clone https://github.com/thehalvo/pepe-ap.git
+cd pepe-ap
+```
+
+```sh
+cmake -S . -B build/local -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+  -DCMAKE_DISABLE_FIND_PACKAGE_GTest=ON \
+  -DENABLE_COVERAGE=OFF \
+  -DBUILD_DOCUMENTATION=OFF
+cmake --build build/local --target autopilot_app --parallel 4
+```
+
+CMake [configures tests](test/CMakeLists.txt) even when you build only the app. With `CMAKE_DISABLE_FIND_PACKAGE_GTest=ON`, CMake downloads GoogleTest and GoogleMock 1.12.1 from GitHub. For an offline build, add `-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=/absolute/path/to/googletest` pointing to a local checkout of that release.
+
+This builds `build/local/bin/autopilot_app` and writes compiler settings for editors to `build/local/compile_commands.json`. The [project defaults](CMakeLists.txt) are Debug with coverage enabled. The command uses Release without coverage to reduce instrumentation overhead in timing measurements.
+
+## Simulation
+
+**Set `AP_HARDWARE_MODE=simulation` explicitly.** An unset or empty value selects `production`. The following command clears device overrides in a subshell, selects simulated audio and keeps runtime files inside the build directory.
+
+```sh
+(
+  cd build/local || exit 1
+  unset AP_SENSOR_ARINC429_PRIMARY AP_SENSOR_ARINC429_SECONDARY
+  unset AP_SENSOR_AOA_PRIMARY_ID AP_SENSOR_AOA_SECONDARY_ID
+  unset AP_DISPLAY_ARINC429 AP_AFDX_DEVICE
+  AP_HARDWARE_MODE=simulation AP_AUDIO_BACKEND=simulator \
+    SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy \
+    ./bin/autopilot_app narrow_body
+)
+```
+
+Look for `Hardware mode: simulation` followed by `Pepe Autopilot is now running...`. The first status block includes the aircraft configuration. Subsequent blocks appear about every five seconds.
+
+Press **Ctrl+C** to stop. The `Simulation recorded` line reports cycle counts, state publications, director validations, sensor to actuator delays and lost observations. Open `flight_data.csv`, `system_state.csv` and `envelope_limits.csv` in `build/local/viz_output_final/` to inspect the run.
+
+The first argument selects an [aircraft profile](src/configuration/aircraft_configuration.cpp). Choose `narrow_body`, `wide_body`, `regional`, `business` or `commuter`. An omitted or unrecognized argument selects `narrow_body`. Check the printed profile when comparing gains or limits across aircraft.
+
+### Hardware selection
+
+[Runtime configuration](src/application_runtime_configuration.cpp) validates the bus names and device settings before [startup](src/main.cpp) connects the components.
+
+```mermaid
+flowchart TD
+    A["Load aircraft profile and environment"] --> B{"Hardware mode"}
+    B -->|simulation| C["Simulated buses, platform and FCC channels"]
+    B -->|production| D["Validate devices and look up hardware providers"]
+    D -->|Missing configuration or provider| E["Stop with a startup error"]
+    D -->|Available| F["Initialize components and start reception"]
+    C --> F
+    F --> G{"Both inputs ready and first fused state accepted?"}
+    G -->|No| E
+    G -->|Yes| H["Start scheduled tasks and the application loop"]
+```
+
+Production requires separate ARINC 429 devices for the two sensor buses and the display, two angle of attack sensor identifiers and an AFDX network device. Startup also looks up a platform provider and an FCC hardware provider. This checkout does not register either provider, so setting device names alone cannot start that path.
+
+## Architecture
+
+Start in [`src/main.cpp`](src/main.cpp). It connects the components, publishes the first aircraft state and registers work with the real time operating system (RTOS) scheduler. The main loop handles pilot input, alerts, displays and reporting. The FCC runs its own control loop.
+
+### From bus samples to aircraft state
+
+The [ARINC 429 adapter](src/arinc429_sensor_input_adapter.cpp) assembles a `SensorData` sample for each source. [`DataFusionManager::updateWithIndependentSources`](src/sensor_interfaces_data_fusion/data_fusion_filters/data_fusion_manager.cpp) checks each source, runs its Kalman filter and combines the usable estimates by weight. After startup, a single accepted source can produce a degraded publication. If neither source contributes, fusion publishes nothing new.
+
+```mermaid
+flowchart TD
+    A["Primary sample"] --> KA["Filter A"]
+    B["Secondary sample"] --> KB["Filter B"]
+    KA --> P["Weighted estimate and source metadata"]
+    KB --> P
+    P --> Q["FCC checks the publication against its source samples"]
+    A --> Q
+    B --> Q
+    Q -->|Accepted| S["Shared aircraft state"]
+    Q -->|Rejected| X["Control state unavailable"]
+    S --> D["Scheduled director"]
+    S --> L["Channel A control laws"]
+    S --> R["Channel B control laws"]
+```
+
+The channels check their own measurements, then compute commands from the same accepted estimate. If both channels agree on an unexpected command, inspect the shared estimate and guidance as well as the individual control laws.
+
+Compare these timestamps when debugging [`AircraftStatePublication`](include/ap_types.h).
+
+| Field | Meaning |
+| --- | --- |
+| `state.timestamp` | Acquisition time of the newest contributing sample |
+| `state.oldest_contributing_sample` | Acquisition time that limits how long control can use the estimate |
+| `published_at` | Time the publisher stored the result |
+
+For example, if the two contributing samples are 8 ms and 43 ms old, the [freshness check](include/aircraft_state_publisher.h) will fail in 7 ms. Publishing a new estimate does not reset the 50 ms age limit on its inputs.
+
+### Following a heading selection
+
+The mode control panel supplies pilot selections to the autopilot flight director and mode manager (AFDM). The flight management system (FMS) supplies route guidance for navigation modes. The director sends mode and target information through [`AFDMFCCCommandInterface`](src/afdm_fcc_command_interface.cpp). The FCC computes the surface commands.
+
+For example, suppose the pilot selects 001° while flying 359° in `HEADING_HOLD`. The roll law wraps the heading error to +2°, filters it and calculates a target bank angle. It then compares that target with the measured bank to compute an aileron command.
+
+```mermaid
+sequenceDiagram
+    participant Panel as Mode panel
+    participant Director as Director
+    participant Queue as Command interface
+    participant FCC as FCC
+    participant Laws as Channel control laws
+    Panel->>Director: Set the selected heading
+    Director->>FCC: Request the accepted aircraft state
+    FCC-->>Director: Return the current snapshot
+    Director->>Director: Validate state and recheck the active mode
+    Director->>Queue: Publish mode and target heading
+    FCC->>Queue: Read the latest selection
+    Queue-->>FCC: Return selection and authority
+    FCC->>Laws: Supply state, mode and heading target
+    Laws-->>FCC: Return commands for voting
+```
+
+Follow the selection through [`ModeControlPanel::setSelectedHeading`](src/pilot_interfaces/mode_control_panel.cpp), [`runScheduledFlightDirector`](src/autopilot_flight_director_mode_manager/autopilot_flight_director.cpp), [`processAFDMCommandInterface`](src/flight_control_computers/flight_control_computer.cpp) and [`RollControlLaw::execute`](src/flight_control_computers/pitch_roll_yaw_control_laws/roll_control_law.cpp).
+
+The director can skip a publication if the state changes during calculation. When the FCC times out waiting for a message from the same director, it keeps the previous selection. When debugging a disconnect, compare the announced mode with the last selection the FCC accepted.
+
+### Pilot input
+
+The [pilot input adapter](src/pilot_interfaces/pilot_control_input_adapter.cpp) decodes elevator, aileron, rudder and throttle messages. The same values go to the director for override detection and to the FCC for blending.
+
+```mermaid
+flowchart LR
+    A["Pilot axis messages"] --> B["Last value for each axis"]
+    B --> D["Director override logic"]
+    B --> F["FCC input blend"]
+    D -->|Override state| F
+    V["Channel vote"] --> F
+    F --> P["Protection checks"]
+```
+
+When investigating an unexpected override, check when the axis message arrived. The main loop resubmits cached values each cycle, and `setPilotInputs` timestamps each call. That timestamp can stay current after the pilot input stream stops.
+
+### From vote to delivery
+
+The FCC updates flight envelope protection (FEP) and the stall protection system (SPS) before voting. It blends eligible pilot inputs with the vote, then the [protection arbiter](src/flight_control_computers/protection_command_arbiter.cpp) resolves the command. The [mixer](src/flight_control_computers/control_surface_mixer.cpp) converts it to deflections for the [actuator manager](src/flight_control_computers/control_surface_actuator_manager.cpp).
+
+```mermaid
+flowchart TD
+    A["Channel A"] --> V{"Usable vote and current inputs?"}
+    B["Channel B"] --> V
+    V -->|Yes| I["Blend pilot input"]
+    I --> P{"Protection checks pass?"}
+    P -->|Yes| M["Mix surface deflections"]
+    V -->|No| F["Request configured fallback"]
+    P -->|No| F
+    F --> M
+    M --> R{"All required surfaces accepted in time?"}
+    R -->|Yes| D["Record delivery and its source"]
+    R -->|No| X["No acknowledgement for this attempt"]
+```
+
+One healthy channel can still contribute a valid vote. For a delivery issue, inspect [`FCCActuatorDelivery`](include/flight_control_computer.h). Its `source` distinguishes `CHANNEL_VOTE` from `SAFE_STATE`, `channel_mask` identifies contributors and `accepted_at` records actuator acceptance. The printed command alone cannot tell you whether delivery succeeded. [`FCCControlWarning`](include/fcc_control_warning.h) uses the receipt, state availability and safe state status to raise or clear `FCC FAIL`.
+
+### Timing
+
+These are nominal periods from the [scheduler](src/rtos/autopilot_rtos_scheduler.cpp) and [application configuration](include/application_runtime_configuration.h). Actual timing depends on the host.
+
+| Work | Period | Rate |
+| --- | ---: | ---: |
+| Simulated sensor transmission, fusion and FCC control | 20 ms | 50 Hz |
+| Main loop for pilot input and warnings | 20 ms | 50 Hz |
+| Director processing of pilot input | 50 ms | 20 Hz |
+| Mode management, flight director and mode transitions | 100 ms | 10 Hz |
+| Display updates | 100 ms | 10 Hz |
+
+Fusion and control share a frame clock. The scheduler offsets the first FCC release by 6 ms to allow input transfer and fusion. Several control cycles can use one guidance selection. Each cycle still needs fresh aircraft data.
+
+## Code map
+
+The [root build](CMakeLists.txt) adds `src`, `test` and `tools`. [`src/CMakeLists.txt`](src/CMakeLists.txt) builds `autopilot_app` from `src/main.cpp` and links `pilot_interfaces` and `autopilot_system`. Check the component's CMake file to see which implementation it compiles. The [examples](examples/) and [formal models](specifications/README.txt) live outside the default build.
+
+| If you are working on | Start here |
+| --- | --- |
+| Shared types, units and profile settings | [Aircraft state and commands](include/ap_types.h), [aircraft configuration](include/aircraft_configuration.h) |
+| A missing or rejected sensor reading | [Sensor registration](src/application_sensor_registration.cpp), [bus adapter](src/arinc429_sensor_input_adapter.cpp), [state publisher](src/sensor_interfaces_data_fusion/aircraft_state_publisher.cpp) |
+| A surprising state estimate | [Kalman filter](src/sensor_interfaces_data_fusion/data_fusion_filters/kalman_filter.cpp), [coordinate transforms](include/sensor_coordinate_transform.h), [filter design](docs/Error_State_Kalman_Filter_Algorithm.md) |
+| Mode changes and navigation | [Engagement conditions](src/autopilot_flight_director_mode_manager/mode_engagement_interlock.cpp), [flight phases](docs/Flight_Phase_State_Diagrams.md), [FMS guidance](src/flight_control_computers/fcc_fms_navigation_interface.cpp) |
+| Control outputs and channel loss | [Channel execution](src/flight_control_computers/multi_fcc_hardware_architecture.cpp), [control laws](src/flight_control_computers/pitch_roll_yaw_control_laws/control_law_manager.cpp), [safe state](src/flight_control_computers/fcc_safe_state.cpp) |
+| Envelope limits and stall response | [Envelope protection](src/flight_envelope_protection/), [stall protection](src/stall_protection/standard_sps.cpp), [override authority](docs/FEP_Override_Authority_Matrix.md) |
+| Cockpit controls and displays | [Pilot axes](src/pilot_interfaces/pilot_control_input_adapter.cpp), [display coordinator](src/pilot_interfaces/cockpit_display_coordinator.cpp), [warnings](src/warning_system.cpp) |
+| Platform integration and scheduling | [Hardware abstraction](src/hal/), [RTOS integration](src/rtos/rtos_integration_manager.cpp), [scheduler](src/rtos/autopilot_rtos_scheduler.cpp) |
+| Assurance and traceability | [Design documents](docs/), [requirements matrix](src/requirements_traceability_matrix.cpp), [reporting tools](tools/) |
 
 ## Testing
 
-The project includes a comprehensive test suite to verify the functionality of all components. These tests are designed to meet the verification objectives of DO-178C.
+### Run the application check
 
-To run the tests:
+After building `autopilot_app`, run the following from the repository root.
 
-```bash
-cd build
-ctest
+```sh
+ctest --test-dir build/local -R '^ApplicationFusedStateTest$' --output-on-failure
 ```
+
+The [Python harness](test/integration_tests/application_fused_state_test.py) starts the simulator in a temporary directory and stops it automatically. It requires at least 450 application cycles, 450 state publications, 450 sensor to actuator samples and 40 successful director validations. It checks for faults, rejected inputs, lost observations and delays above 40 ms. It does not check the direction or magnitude of individual surface commands.
+
+### Run focused checks
+
+Build the target for the behavior you are changing, then select its CTest name. For example, the published state tests exercise stale samples, channel failures and missed deadlines.
+
+```sh
+cmake --build build/local --target fcc_published_state_test --parallel 4
+ctest --test-dir build/local -R '^fcc_published_state_test$' --output-on-failure
+```
+
+| Behavior | Build target and source | CTest name |
+| --- | --- | --- |
+| Startup and hardware selection | [`test_startup_hardware_requirements`](tests/test_startup_hardware_requirements.cpp) | `StartupHardwareRequirementsTests` |
+| ARINC 429 input | [`test_arinc429_sensor_input_adapter`](tests/test_arinc429_sensor_input_adapter.cpp) | `ARINC429SensorInputAdapterTests` |
+| State acceptance and delivery | [`fcc_published_state_test`](test/unit_tests/flight_control_computers/fcc_published_state_test.cpp) | `fcc_published_state_test` |
+| Mode and target transfer | [`afdm_fcc_command_interface_test`](test/unit_tests/flight_control_computers/afdm_fcc_command_interface_test.cpp) | `afdm_fcc_command_interface_test` |
+| Conflicting protection commands | [`fcc_protection_actuator_path_test`](test/unit_tests/flight_control_computers/fcc_protection_actuator_path_test.cpp) | `fcc_protection_actuator_path_test` |
+
+### Run the registered suite
+
+Most tests are registered under [`test/`](test/CMakeLists.txt). The root build also selects individual files from [`tests/`](tests/). Build all targets, list the registered tests, then run them.
+
+```sh
+cmake --build build/local --parallel 4
+ctest --test-dir build/local -N
+ctest --test-dir build/local --output-on-failure
+```
+
+For coverage, configure a separate build directory with `-DENABLE_COVERAGE=ON` and run its tests. The `coverage_reports` target uses [the coverage collector](tools/coverage_collection.py). Check the underlying results before relying on a generated report. For example, `FaultInjectionEvidence` invokes the [fault injection tool](tools/hardware_fault_injection_executor.py) with `--dry-run` and does not exercise physical hardware.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| CMake cannot find Eigen or OpenSSL | Check that CMake can find `Eigen3Config.cmake` and the OpenSSL headers. On macOS, run the Homebrew export in the same shell as CMake. |
+| CMake cannot find JsonCpp or libzip | Run `pkg-config --modversion jsoncpp libzip`. Both libraries need development headers and package metadata. |
+| `Invalid runtime configuration` | Use the full [simulation command](#simulation). Check for inherited sensor, display or AFDX settings. |
+| `Aircraft state unavailable` | Check both bus sources, the oldest contributing sample and the first sensor or fusion error in the log. |
+| A test executable is missing | Build its CMake target first. The Python check uses `autopilot_app` directly. |
 
 ## Documentation
 
-Detailed documentation for each component is provided in the `docs` directory, including:
+Read the [flight phase specification](docs/Flight_Phase_State_Machine_Specification.md), [filter tuning guide](docs/Kalman_Filter_Tuning_Validation_Specification.md) and [sensor assurance assignments](docs/DAL_Assignment_Documentation_Sensor_Interfaces.md) alongside the implementation.
 
-- Requirements specifications
-- Design documents
-- Safety and certification documentation
-- Test plans and results
+To generate the API reference, install Doxygen and Graphviz and run `doxygen Doxyfile` from the repository root. The [Doxyfile](Doxyfile) writes the HTML entry point to `docs/html/index.html`.
 
-### Generating Documentation
+## Contributing
 
-The project uses Doxygen to generate comprehensive documentation that satisfies DO-178C certification requirements. To generate documentation:
+Open an [issue](https://github.com/thehalvo/pepe-ap/issues) with the aircraft profile, hardware mode, compiler, build settings and steps to reproduce the behavior. For a timing issue, include the shutdown measurements. For a control issue, include the selected mode, expected command and observed delivery source.
 
-```bash
-# Install Doxygen if not already installed
-# On Ubuntu/Debian:
-# sudo apt-get install doxygen graphviz
-# On macOS:
-# brew install doxygen graphviz
-
-# Use the provided script to generate documentation
-./tools/generate_docs.sh
-```
-
-This will generate:
-- HTML documentation in `build/docs/html/`
-- Certification documentation in `build/docs/certification/`
-- Documentation coverage report in `build/docs/doc_coverage_report.html`
-
-The documentation includes:
-- Requirements traceability
-- Design assurance level (DAL) verification
-- Performance requirements
-- Safety requirements
-- Test coverage
-- Certification evidence
-
-### Documentation Standards
-
-The code documentation follows strict standards to ensure compliance with DO-178C:
-
-- Each component is documented with its assigned Design Assurance Level (DAL)
-- Each function has comprehensive documentation including parameters and return values
-- Requirements are explicitly linked to implementation
-- Test cases are documented and linked to requirements
-- Performance metrics are documented and verified
-
-The documentation coverage report will identify any gaps in documentation that need to be addressed for certification.
+Keep a pull request focused on one behavior. Link the relevant requirement when available, add a regression case to the owning test target and describe which checks you ran.
 
 ## License
 
-This project is proprietary and confidential. All rights reserved.
+Pepe Autopilot is open source under the [MIT License](LICENSE).

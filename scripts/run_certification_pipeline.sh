@@ -330,7 +330,7 @@ run_deliverables() {
         --test-dir "${TEST_DIR}" \
         --build-dir "${BUILD_DIR}" \
         --output-dir "${OUTPUT_DIR}" \
-        --project-name "AutopilotSystem" \
+        --project-name "Pepe Autopilot" \
         --project-version "1.0.0" \
         --dal-level "${DAL_LEVEL}"
 

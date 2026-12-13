@@ -103,7 +103,7 @@ bool parseCommandLine(int argc, char** argv, AircraftType& aircraft_type,
 }
 
 /**
- * @brief Main entry point for the Autopilot System with RTOS integration
+ * @brief Main entry point for Pepe Autopilot with RTOS integration
  * 
  * This version of the main function initializes the RTOS and runs the autopilot
  * system using the RTOS scheduler.
@@ -125,7 +125,7 @@ int main(int argc, char** argv) {
     // Initialize logger
     Logger::getInstance().initialize(log_level, LogLevel::DEBUG, log_file);
     
-    AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System with RTOS - Starting up...");
+    AP_LOG_INFO(Subsystem::GENERAL, "Starting Pepe Autopilot with RTOS...");
     
     // Register an error callback to automatically log errors
     ErrorManager::getInstance().registerErrorCallback(
@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
         }
         
         AP_LOG_INFO(Subsystem::GENERAL, 
-                  "RTOS started successfully. The autopilot system is now running...");
+                  "RTOS started successfully. Pepe Autopilot is now running...");
         
         // In a real application, the RTOS scheduler would take over at this point,
         // and the main function would not return until the system is shut down.
@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
         // Stop the FCC
         fcc->stop();
         
-        AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System shutting down...");
+        AP_LOG_INFO(Subsystem::GENERAL, "Pepe Autopilot shutting down...");
         
         // Flush log buffers before exit
         Logger::getInstance().flush();

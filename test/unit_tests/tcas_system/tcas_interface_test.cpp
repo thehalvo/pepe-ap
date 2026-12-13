@@ -5,7 +5,7 @@
  * Comprehensive unit tests for TCAS interface following DO-178C DAL B
  * requirements with MC/DC coverage analysis.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

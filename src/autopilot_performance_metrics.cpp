@@ -539,7 +539,7 @@ void AutopilotPerformanceMetrics::generatePerformanceReport(const std::string& f
         return;
     }
     
-    report << "=== Autopilot System Performance Report ===\n";
+    report << "=== Pepe Autopilot Performance Report ===\n";
     report << "Generated: " << std::chrono::system_clock::now().time_since_epoch().count() << "\n\n";
     
     auto profile = getCurrentProfile();

@@ -28,7 +28,7 @@ This document provides explicit DAL assignments for all sensor interface softwar
 ### 2.1 Sensor Interface Architecture
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                    Autopilot System (DAL A)                      │
+│                     Pepe Autopilot (DAL A)                       │
 ├─────────────────────────────────────────────────────────────────┤
 │                  Sensor Interface Layer                          │
 ├─────────────┬─────────────┬─────────────┬─────────────┬────────┤

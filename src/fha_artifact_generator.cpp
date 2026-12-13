@@ -246,7 +246,7 @@ bool FHAArtifactGenerator::generateFHADocument(const std::string& output_file) {
     
     // Aircraft Functions
     file << "## Aircraft Functions\n\n";
-    file << "### Autopilot System Functions\n\n";
+    file << "### Pepe Autopilot Functions\n\n";
     
     file << "| Function ID | Function Name | Description | Safety Critical | Active Phases |\n";
     file << "|-------------|---------------|-------------|-----------------|---------------|\n";
@@ -1201,7 +1201,7 @@ std::string FHAArtifactGenerator::generateDocumentHeader(const std::string& titl
     ss << "# " << title << "\n\n";
     ss << "**Organization**: " << organization_name_ << "  \n";
     ss << "**Aircraft Type**: " << aircraft_type_ << "  \n";
-    ss << "**System**: Autopilot Flight Control System  \n";
+    ss << "**System**: Pepe Autopilot  \n";
     ss << "**Date**: " << generateTimestamp() << "  \n";
     ss << "**Standard**: ARP4754A / ARP4761  \n\n";
     ss << "---\n\n";

@@ -21,7 +21,7 @@ protected:
         generator_ = std::make_unique<SoftwareConfigurationIndexGenerator>();
 
         SCIGeneratorConfig config;
-        config.project_name = "Autopilot System";
+        config.project_name = "Pepe Autopilot";
         config.project_version = "1.0.0";
         config.system_name = "Flight Control Computer";
         config.part_number = "PN-FCC-001";
@@ -100,7 +100,7 @@ protected:
  */
 TEST_F(SoftwareConfigurationIndexGeneratorTest, InitializationWithValidConfig) {
     auto config = generator_->getConfig();
-    EXPECT_EQ(config.project_name, "Autopilot System");
+    EXPECT_EQ(config.project_name, "Pepe Autopilot");
     EXPECT_EQ(config.system_name, "Flight Control Computer");
     EXPECT_EQ(config.dal_level, DesignAssuranceLevel::A);
     EXPECT_EQ(config.certification_authority, "FAA");
@@ -392,7 +392,7 @@ TEST_F(SoftwareConfigurationIndexGeneratorTest, HTMLSCIGeneration) {
     file.close();
 
     EXPECT_TRUE(content.find("Software Configuration Index") != std::string::npos);
-    EXPECT_TRUE(content.find("Autopilot System") != std::string::npos);
+    EXPECT_TRUE(content.find("Pepe Autopilot") != std::string::npos);
     EXPECT_TRUE(content.find("CR-DEL-05") != std::string::npos);
     EXPECT_TRUE(content.find("CI-SRC-0001") != std::string::npos);
 }

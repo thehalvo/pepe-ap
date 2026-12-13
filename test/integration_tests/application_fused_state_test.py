@@ -56,7 +56,7 @@ def verify(text):
         r"([\d.]+) ms maximum delay and (\d+) lost observations\.",
         text,
     )
-    if not report or "Autopilot System shutting down" not in text:
+    if not report or "Pepe Autopilot shutting down" not in text:
         raise RuntimeError("Application did not finish reporting control measurements")
     print(report.group())
     cycles, states, accepted, rejected, outputs, violations, delay, lost = map(float, report.groups())

@@ -152,7 +152,7 @@ void analyzeFCCTiming() {
     std::cout << "Analyzing autopilot system..." << std::endl;
     WCETAnalysisTools::WCETAnalysisReport report = wcet_tools.analyzeAutopilotSystem();
     
-    std::cout << "Autopilot System Analysis Summary:" << std::endl;
+    std::cout << "Pepe Autopilot Analysis Summary:" << std::endl;
     std::cout << "==================================" << std::endl;
     std::cout << "Total functions analyzed: " << report.results.size() << std::endl;
     

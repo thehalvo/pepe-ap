@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(AutopilotSystem VERSION 0.1.0 LANGUAGES CXX)
+project(PepeAutopilot VERSION 0.1.0 LANGUAGES CXX)
 
 # Specify C++ standard
 set(CMAKE_CXX_STANDARD 17)
@@ -164,9 +164,9 @@ if(BUILD_DOCUMENTATION)
     set(DOXYGEN_CONFIG_FILE ${CMAKE_CURRENT_SOURCE_DIR}/Doxyfile)
     
     # Define key variables for Doxygen configuration
-    set(DOXYGEN_PROJECT_NAME "Autopilot System")
+    set(DOXYGEN_PROJECT_NAME "Pepe Autopilot")
     set(DOXYGEN_PROJECT_NUMBER ${PROJECT_VERSION})
-    set(DOXYGEN_PROJECT_BRIEF "DO-178C Certifiable Autopilot System")
+    set(DOXYGEN_PROJECT_BRIEF "DO-178C certifiable autopilot system")
     set(DOXYGEN_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/docs)
     set(DOXYGEN_WARN_LOGFILE ${CMAKE_CURRENT_BINARY_DIR}/doxygen_warnings.log)
     

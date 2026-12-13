@@ -295,7 +295,7 @@ ComponentComplianceAssessment ReliabilityComplianceValidator::assessComponentCom
 SystemComplianceReport ReliabilityComplianceValidator::assessSystemCompliance() const {
     SystemComplianceReport report;
     report.report_date = std::chrono::system_clock::now();
-    report.system_name = "Autopilot System";
+    report.system_name = "Pepe Autopilot";
 
     if (!initialized_) {
         report.blocking_issues.push_back("Validator not initialized");

@@ -684,7 +684,7 @@ class FormalVerificationCIRunner:
             "document_id": f"FVE-{self.results['pipeline_id']}",
             "generation_timestamp": datetime.now().isoformat(),
             "dal_level": self.config["dal_level"],
-            "project_name": "Autopilot System",
+            "project_name": "Pepe Autopilot",
             "verification_summary": {
                 "modules_verified": self.results["modules_verified"],
                 "total_properties_checked": self.results["properties_checked"],

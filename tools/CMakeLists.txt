@@ -61,7 +61,7 @@ add_custom_target(arp4754a_compliance_package
     COMMAND ${CMAKE_COMMAND} -E echo "Generating ARP4754A compliance package..."
     COMMAND ${CMAKE_BINARY_DIR}/bin/generate_arp4754a_compliance_report
         --output-dir ${CMAKE_BINARY_DIR}/arp4754a_compliance
-        --system-name "Autopilot System"
+        --system-name "Pepe Autopilot"
         --generate-all
         --dal-level A
     DEPENDS generate_arp4754a_compliance_report
@@ -90,7 +90,7 @@ add_custom_target(performance_bounds_reports
     COMMAND ${CMAKE_COMMAND} -E echo "Generating performance bounds compliance reports..."
     COMMAND ${CMAKE_BINARY_DIR}/bin/generate_performance_bounds_report
         --output-dir ${CMAKE_BINARY_DIR}/performance_bounds
-        --project-name "Autopilot System Performance Bounds"
+        --project-name "Pepe Autopilot Performance Bounds"
         --version "1.0.0"
     DEPENDS generate_performance_bounds_report
     COMMENT "Building performance bounds verification reports"

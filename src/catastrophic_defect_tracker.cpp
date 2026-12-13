@@ -596,7 +596,7 @@ bool CatastrophicDefectTracker::generateExecutiveSafetyReport(const std::string&
     
     auto metrics = calculateMetrics();
     
-    report << "# Executive Safety Report - Autopilot System\n";
+    report << "# Executive Safety Report for Pepe Autopilot\n";
     report << "Generated: " << formatTimestamp(std::chrono::system_clock::now()) << "\n\n";
     
     report << "## Safety Metrics Summary\n\n";

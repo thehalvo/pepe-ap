@@ -1326,7 +1326,7 @@ def main():
     )
     parser.add_argument(
         '--project',
-        default='Autopilot System',
+        default='Pepe Autopilot',
         help='Project name'
     )
     parser.add_argument(

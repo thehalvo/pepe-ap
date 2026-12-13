@@ -215,13 +215,13 @@ def generate_demo_issues() -> List[Dict]:
 def run_demo_scenario():
     """Run complete demonstration scenario"""
     
-    print("🚁 Autopilot System Issue/Anomaly Tracking Demo")
+    print("Pepe Autopilot Issue/Anomaly Tracking Demo")
     print("=" * 60)
     print()
     
     # Initialize the issue reporter
     print("1. Initializing Issue/Anomaly Tracking System...")
-    reporter = CertificationIssueReporter("Autopilot_System_Demo")
+    reporter = CertificationIssueReporter("Pepe Autopilot Demo")
     
     # Generate and load demo issues
     print("2. Loading demonstration issues...")
@@ -316,7 +316,7 @@ def create_sample_issue_file(output_file: str):
 
     sample_data = {
         "metadata": {
-            "project_name": "Autopilot_System_Demo",
+            "project_name": "Pepe Autopilot Demo",
             "generation_timestamp": datetime.now().isoformat(),
             "total_issues": len(demo_issues),
             "version": "1.0"
@@ -360,7 +360,7 @@ def create_sample_tracker_config(output_file: str, tracker_type: str = "jira"):
                     "name": "github_autopilot",
                     "type": "github",
                     "owner": "your-org",
-                    "repo": "autopilot-system",
+                    "repo": "pepe-ap",
                     "api_token": "YOUR_GITHUB_TOKEN"
                 }
             ]
@@ -372,7 +372,7 @@ def create_sample_tracker_config(output_file: str, tracker_type: str = "jira"):
                     "name": "azure_autopilot",
                     "type": "azure_devops",
                     "organization": "your-org",
-                    "project": "Autopilot",
+                    "project": "Pepe Autopilot",
                     "api_token": "YOUR_AZURE_PAT"
                 }
             ]
@@ -392,7 +392,7 @@ def create_sample_tracker_config(output_file: str, tracker_type: str = "jira"):
                     "name": "github_issues",
                     "type": "github",
                     "owner": "company",
-                    "repo": "autopilot",
+                    "repo": "pepe-ap",
                     "api_token": "GITHUB_TOKEN"
                 }
             ]
@@ -468,7 +468,7 @@ def demo_live_tracker_integration(tracker_type: str, output_dir: str):
     print("   from live_issue_tracker_integration import GitHubIssuesClient")
     print("   client = GitHubIssuesClient(")
     print("       owner='your-org',")
-    print("       repo='autopilot',")
+    print("       repo='pepe-ap',")
     print("       api_token='ghp_xxxx'")
     print("   )")
     print()
@@ -477,7 +477,7 @@ def demo_live_tracker_integration(tracker_type: str, output_dir: str):
     print("   from live_issue_tracker_integration import AzureDevOpsClient")
     print("   client = AzureDevOpsClient(")
     print("       organization='your-org',")
-    print("       project='Autopilot',")
+    print("       project='Pepe Autopilot',")
     print("       api_token='your_pat'")
     print("   )")
     print()
@@ -524,7 +524,7 @@ def demo_certification_workflow(output_dir: str):
     print()
 
     print("1. Initializing Issue/Anomaly Tracking System...")
-    reporter = CertificationIssueReporter("Autopilot_System_Demo")
+    reporter = CertificationIssueReporter("Pepe Autopilot Demo")
 
     print("2. Loading demonstration issues...")
     demo_issues = generate_demo_issues()

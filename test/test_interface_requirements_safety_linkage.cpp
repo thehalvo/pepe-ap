@@ -12,7 +12,7 @@ namespace test {
 class InterfaceRequirementsSafetyLinkageTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        ssa_ = std::make_shared<SystemSafetyAssessment>("Autopilot System");
+        ssa_ = std::make_shared<SystemSafetyAssessment>("Pepe Autopilot");
 
         FunctionalHazard fha_loss_control;
         fha_loss_control.function_id = "FHA-001";
@@ -608,7 +608,7 @@ TEST_F(InterfaceRequirementsSafetyLinkageTest, RemoveLinkage) {
 class AutopilotSafetyLinkageFactoryTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        ssa_ = std::make_shared<SystemSafetyAssessment>("Autopilot System");
+        ssa_ = std::make_shared<SystemSafetyAssessment>("Pepe Autopilot");
         ssa_integration_ = std::make_shared<ARP4754ASSAIntegration>(ssa_);
         interface_docs_ = std::make_shared<certification::InterfaceRequirementDocumentation>(
             ssa_, ssa_integration_);
@@ -653,7 +653,7 @@ TEST_F(AutopilotSafetyLinkageFactoryTest, FactoryObjectivesHaveCorrectDAL) {
 class CRSYS02ComplianceValidatorTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        ssa_ = std::make_shared<SystemSafetyAssessment>("Autopilot System");
+        ssa_ = std::make_shared<SystemSafetyAssessment>("Pepe Autopilot");
         ssa_integration_ = std::make_shared<ARP4754ASSAIntegration>(ssa_);
         interface_docs_ = std::make_shared<certification::InterfaceRequirementDocumentation>(
             ssa_, ssa_integration_);

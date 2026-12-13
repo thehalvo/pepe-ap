@@ -20,7 +20,7 @@ class CertificationSystemDemo {
 public:
     void run() {
         std::cout << "=================================================\n";
-        std::cout << "Autopilot Certification System Demonstration\n";
+        std::cout << "Pepe Autopilot Certification System Demonstration\n";
         std::cout << "=================================================\n\n";
 
         // Initialize all components
@@ -55,7 +55,7 @@ private:
 
         // Initialize RTM
         rtm_ = std::make_shared<RequirementsTraceabilityMatrix>();
-        rtm_->initialize("Autopilot System", "DO-178C DAL A");
+        rtm_->initialize("Pepe Autopilot", "DO-178C DAL A");
         std::cout << "   ✓ Requirements Traceability Matrix initialized\n";
 
         // Initialize Issue Tracker

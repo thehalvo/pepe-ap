@@ -13,7 +13,7 @@ protected:
         // Configure test suite
         config_.test_suite_id = "ENV-QUAL-TEST-001";
         config_.aircraft_type = "Test Aircraft";
-        config_.system_configuration = "Autopilot System";
+        config_.system_configuration = "Pepe Autopilot";
         config_.software_version = "v1.0.0";
         config_.hardware_version = "hw1.0";
 

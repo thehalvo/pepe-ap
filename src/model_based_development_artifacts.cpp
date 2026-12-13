@@ -1407,7 +1407,7 @@ void CertificationToolIntegration::generateAuditEvidence(
     const std::string& output_dir) {
 
     cm::CMCertificationEvidenceGenerator generator;
-    generator.setProjectName("Autopilot System");
+    generator.setProjectName("Pepe Autopilot");
     generator.setCertificationBasis("DO-178C DAL A");
 
     std::vector<cm::CMCertificationEvidenceGenerator::CertificationEvidence> evidence;

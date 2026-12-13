@@ -23,7 +23,7 @@ Usage:
     python3 final_certification_deliverable_generator.py --source-dir src --test-dir test --build-dir build --output-dir certification_deliverables
 
 Example:
-    python3 tools/final_certification_deliverable_generator.py --source-dir src --test-dir test --build-dir build --output-dir certification_package --project-name "Autopilot_System"
+    python3 tools/final_certification_deliverable_generator.py --source-dir src --test-dir test --build-dir build --output-dir certification_package --project-name "Pepe Autopilot"
 """
 
 import argparse
@@ -184,7 +184,7 @@ class FinalCertificationDeliverableGenerator:
     }
 
     def __init__(self, source_dir: str, test_dir: str, build_dir: Optional[str] = None, 
-                 output_dir: str = "certification_deliverables", project_name: str = "Autopilot_System"):
+                 output_dir: str = "certification_deliverables", project_name: str = "Pepe Autopilot"):
         self.source_dir = Path(source_dir)
         self.test_dir = Path(test_dir)
         self.build_dir = Path(build_dir) if build_dir else None
@@ -3223,7 +3223,7 @@ def main():
     parser.add_argument('--test-dir', required=True, help='Test directory')
     parser.add_argument('--build-dir', help='Build directory with coverage data (optional)')
     parser.add_argument('--output-dir', default='certification_deliverables', help='Output directory for certification package')
-    parser.add_argument('--project-name', default='Autopilot_System', help='Project name for certification package')
+    parser.add_argument('--project-name', default='Pepe Autopilot', help='Project name for certification package')
     
     args = parser.parse_args()
     

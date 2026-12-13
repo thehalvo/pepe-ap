@@ -1,4 +1,4 @@
-# Examples for Autopilot System
+# Examples for Pepe Autopilot
 
 # Enhanced Stall Protection Demo
 add_executable(enhanced_stall_protection_demo

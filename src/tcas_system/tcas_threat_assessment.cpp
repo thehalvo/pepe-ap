@@ -5,7 +5,7 @@
  * Implementation of traffic threat assessment and resolution advisory generation
  * for TCAS collision avoidance systems, following DO-178C DAL B compliance.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

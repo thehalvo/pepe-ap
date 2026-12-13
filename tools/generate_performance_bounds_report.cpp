@@ -30,7 +30,7 @@ public:
         bool generate_csv_exports = true;
         bool generate_summary_dashboard = true;
         std::string certification_standard = "DO-178C";
-        std::string project_name = "Autopilot System";
+        std::string project_name = "Pepe Autopilot";
         std::string version = "1.0.0";
     };
     

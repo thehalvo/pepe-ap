@@ -17,7 +17,7 @@ protected:
         // Create test config file
         std::ofstream config("test_project_config.json");
         config << R"({
-            "project_name": "Autopilot System",
+            "project_name": "Pepe Autopilot",
             "dal_level": "DAL-A",
             "version": "1.0.0"
         })";

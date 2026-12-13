@@ -5,7 +5,7 @@
  * Comprehensive integration tests for TCAS system components
  * following DO-178C DAL B requirements.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

@@ -5,7 +5,7 @@
  * Implementation of Mode S transponder sensor interface for TCAS traffic
  * detection and collision avoidance systems, following DO-178C DAL B compliance.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

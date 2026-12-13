@@ -208,7 +208,7 @@ bool waitForSensorInputReady(
 }
 
 /**
- * @brief Main entry point for the Autopilot System
+ * @brief Main entry point for Pepe Autopilot
  * 
  * This is a simple demonstration program that creates all the main components
  * and shows how they would interact in a real system.
@@ -220,7 +220,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "Autopilot System - Starting up..." << std::endl;
+    std::cout << "Starting Pepe Autopilot..." << std::endl;
     
     // Initialize logger
     Logger::getInstance().initialize(LogLevel::INFO, LogLevel::DEBUG);
@@ -1202,7 +1202,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "All components initialized and started successfully." << std::endl;
-    std::cout << "Autopilot System is now running..." << std::endl;
+    std::cout << "Pepe Autopilot is now running..." << std::endl;
     
     const auto application_integration_period = application_update_period;
     const double loop_period_seconds =
@@ -1455,8 +1455,8 @@ int main(int argc, char** argv) {
     // Generate final visualization output
     viz_manager.generateOutputs("./viz_output_final");
     
-    std::cout << "\nAutopilot System shutting down..." << std::endl;
-    AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System shutting down");
+    std::cout << "\nPepe Autopilot shutting down..." << std::endl;
+    AP_LOG_INFO(Subsystem::GENERAL, "Pepe Autopilot shutting down");
     
     return exit_status;
 }

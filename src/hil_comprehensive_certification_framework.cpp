@@ -54,7 +54,7 @@ StatusCode HILComprehensiveCertificationFramework::initialize(
     timing_config.pipeline_analysis_enabled = true;
     timing_config.interrupt_analysis_enabled = true;
 
-    auto status = timing_reporter_->initialize("Autopilot System", timing_config);
+    auto status = timing_reporter_->initialize("Pepe Autopilot", timing_config);
     if (status != StatusCode::SUCCESS) {
         Logger::error("Failed to initialize timing reporter");
         return status;

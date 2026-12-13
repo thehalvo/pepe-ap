@@ -25,7 +25,7 @@ Live Tracker Usage:
     python3 certification_issue_reporter.py --tracker-config tracker_config.json --output-dir reports --format all
 
 Example:
-    python3 tools/certification_issue_reporter.py --source-dir src --issues-file issues.json --output-dir certification_reports --project-name "Autopilot_System"
+    python3 tools/certification_issue_reporter.py --source-dir src --issues-file issues.json --output-dir certification_reports --project-name "Pepe Autopilot"
 """
 
 import argparse
@@ -88,7 +88,7 @@ class ComplianceCheck:
 class CertificationIssueReporter:
     """Main issue reporting and compliance validation system"""
     
-    def __init__(self, project_name: str = "Autopilot_System"):
+    def __init__(self, project_name: str = "Pepe Autopilot"):
         self.project_name = project_name
         self.issues = []
         self.compliance_rules = self._load_default_compliance_rules()
@@ -755,7 +755,7 @@ def main():
 
     parser.add_argument(
         "--project-name",
-        default="Autopilot_System",
+        default="Pepe Autopilot",
         help="Project name for reports"
     )
 

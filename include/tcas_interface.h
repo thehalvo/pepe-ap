@@ -9,7 +9,7 @@
  * data, generates resolution advisories, and integrates with flight control
  * computers to provide collision avoidance capabilities.
  * 
- * @author Autopilot System
+ * @author Pepe Autopilot
  * @version 1.0
  * @date 2024
  */

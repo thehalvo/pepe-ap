@@ -91,7 +91,7 @@ class CIPipelineIntegration:
             'build_dir': os.environ.get('BUILD_DIR', 'build'),
             'output_dir': os.environ.get('OUTPUT_DIR', 'certification_output'),
             'dal_level': os.environ.get('DAL_LEVEL', 'A'),
-            'project_name': os.environ.get('PROJECT_NAME', 'AutopilotSystem'),
+            'project_name': os.environ.get('PROJECT_NAME', 'Pepe Autopilot'),
             'project_version': os.environ.get('PROJECT_VERSION', '1.0.0'),
             'fail_fast': os.environ.get('FAIL_FAST', 'false').lower() == 'true',
             'verbose': os.environ.get('VERBOSE', 'false').lower() == 'true',
@@ -549,7 +549,7 @@ Environment Variables:
   BUILD_DIR       Build directory (default: build)
   OUTPUT_DIR      Output directory (default: certification_output)
   DAL_LEVEL       Development Assurance Level A/B/C/D (default: A)
-  PROJECT_NAME    Project name (default: AutopilotSystem)
+  PROJECT_NAME    Project name (default: Pepe Autopilot)
   PROJECT_VERSION Project version (default: 1.0.0)
   FAIL_FAST       Stop on first failure (default: false)
   VERBOSE         Verbose output (default: false)

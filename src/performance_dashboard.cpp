@@ -14,14 +14,14 @@ const std::string DashboardResourceManager::EMBEDDED_HTML = R"(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Autopilot Performance Dashboard</title>
+    <title>Pepe Autopilot Performance Dashboard</title>
     <link rel="stylesheet" href="/dashboard.css">
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
     <div class="dashboard-container">
         <header>
-            <h1>Autopilot Performance Monitoring Dashboard</h1>
+            <h1>Pepe Autopilot Performance Monitoring Dashboard</h1>
             <div class="status-bar">
                 <span id="connection-status" class="status-indicator">Disconnected</span>
                 <span id="system-time"></span>

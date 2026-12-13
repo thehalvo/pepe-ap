@@ -651,8 +651,8 @@ bool SSAArtifactGeneratorComplete::generateExecutiveSummary(
         
         file << "<h2>System Safety Assessment Overview</h2>\n";
         file << "<p>This document provides an executive summary of the System Safety ";
-        file << "Assessment activities performed for the " << project_name_ << " autopilot ";
-        file << "system on the " << aircraft_type_ << " aircraft.</p>\n";
+        file << "Assessment activities performed for " << project_name_;
+        file << " on the " << aircraft_type_ << " aircraft.</p>\n";
         
         // Key findings
         file << "<h2>Key Findings</h2>\n";
@@ -914,7 +914,7 @@ bool SSAArtifactGeneratorComplete::generateCCA(const std::string& output_file) {
 
         // Scope
         file << "<h2>2. Analysis Scope</h2>\n";
-        file << "<p>System: " << project_name_ << " Autopilot System</p>\n";
+        file << "<p>System: " << project_name_ << "</p>\n";
         file << "<p>Aircraft: " << aircraft_type_ << "</p>\n";
         file << "<p>Certification Basis: " << certification_basis_ << "</p>\n";
 

@@ -80,7 +80,7 @@ private:
 
     void generateHeader(std::ofstream& report) {
         report << "================================================================================\n";
-        report << "              AUTOPILOT SYSTEM PERFORMANCE CERTIFICATION REPORT\n";
+        report << "               PEPE AUTOPILOT PERFORMANCE CERTIFICATION REPORT\n";
         report << "                         DO-178C Compliance Evidence\n";
         report << "================================================================================\n\n";
         
@@ -89,7 +89,7 @@ private:
         report << "Generated: " << std::put_time(std::localtime(&time_t), "%Y-%m-%d %H:%M:%S") << "\n";
         report << "Report Version: 2.0\n";
         report << "Certification Standard: DO-178C / DO-254\n";
-        report << "System: Autopilot Flight Control System\n\n";
+        report << "System: Pepe Autopilot\n\n";
     }
 
     void generateExecutiveSummary(std::ofstream& report) {

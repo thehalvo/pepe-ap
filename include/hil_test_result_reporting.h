@@ -13,7 +13,7 @@ namespace test {
 
 struct HILResultReportingConfig {
     std::string output_directory = "hil_certification_results";
-    std::string project_name = "Autopilot System";
+    std::string project_name = "Pepe Autopilot";
     std::string software_version = "unversioned";
     std::string hardware_configuration = "host";
     bool generate_json = true;

@@ -1156,7 +1156,7 @@ std::vector<std::string> SystemSafetyPlan::validateActivityDependencies() const 
 // Factory implementation
 std::unique_ptr<SystemSafetyPlan> SystemSafetyPlanFactory::createAutopilotSSP(
     const std::string& project_name) {
-    auto ssp = std::make_unique<SystemSafetyPlan>(project_name, "Autopilot System");
+    auto ssp = std::make_unique<SystemSafetyPlan>(project_name, "Pepe Autopilot");
 
     addStandardOrganizationRoles(*ssp);
     addStandardAssessmentMethods(*ssp);

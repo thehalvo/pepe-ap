@@ -153,7 +153,7 @@ struct ComponentComplianceAssessment {
 // System-level compliance report
 struct SystemComplianceReport {
     std::chrono::system_clock::time_point report_date;
-    std::string system_name;                  // E.g., "Autopilot System"
+    std::string system_name;                  // E.g., "Pepe Autopilot"
 
     // Overall system assessment
     uint64_t total_system_operational_hours_ms;

@@ -29,7 +29,7 @@ namespace fs = std::filesystem;
  * 
  * Options:
  *   --output-dir <dir>          Output directory for reports (default: ./arp4754a_compliance)
- *   --system-name <name>        System name for assessment (default: "Autopilot System")
+ *   --system-name <name>        System name for assessment (default: "Pepe Autopilot")
  *   --generate-all              Generate all compliance artifacts
  *   --generate-ssa              Generate System Safety Assessment only
  *   --generate-interface        Generate Interface Requirements validation only
@@ -45,7 +45,7 @@ void printUsage() {
               << "requirements validation, and fault-tolerance strategy documentation.\n\n"
               << "Options:\n"
               << "  --output-dir <dir>          Output directory for reports (default: ./arp4754a_compliance)\n"
-              << "  --system-name <name>        System name for assessment (default: \"Autopilot System\")\n"
+              << "  --system-name <name>        System name for assessment (default: \"Pepe Autopilot\")\n"
               << "  --generate-all              Generate all compliance artifacts (default)\n"
               << "  --generate-ssa              Generate System Safety Assessment only\n"
               << "  --generate-interface        Generate Interface Requirements validation only\n"
@@ -509,7 +509,7 @@ bool generateComprehensiveComplianceReport(const fs::path& output_dir,
 int main(int argc, char* argv[]) {
     // Parse command line arguments
     fs::path output_dir = "./arp4754a_compliance";
-    std::string system_name = "Autopilot System";
+    std::string system_name = "Pepe Autopilot";
     std::string format = "all";
     std::string dal_level = "A";
     bool generate_all = true;

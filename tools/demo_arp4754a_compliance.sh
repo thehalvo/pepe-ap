@@ -15,7 +15,7 @@ echo ""
 # Configuration
 BUILD_DIR=${1:-build}
 OUTPUT_DIR=${2:-arp4754a_compliance_demo}
-SYSTEM_NAME="Autopilot System"
+SYSTEM_NAME="Pepe Autopilot"
 DAL_LEVEL="A"
 
 echo "Configuration:"
