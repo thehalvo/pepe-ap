@@ -628,15 +628,12 @@ HALResult ADCDriverImpl::readChannel(uint8_t channel_id, ADCConversionResult& re
         return HALResult::ERROR_INVALID_PARAMETER;
     }
 
-    auto start_time = std::chrono::steady_clock::now();
+    const auto start_time = std::chrono::steady_clock::now();
 
     // Perform conversion
     uint32_t raw_value = 0;
     HALResult conv_result = performConversion(channel_id, raw_value);
-
-    auto end_time = std::chrono::steady_clock::now();
-    float conversion_time_us = std::chrono::duration<float, std::micro>(
-        end_time - start_time).count();
+    const auto sample_time = std::chrono::steady_clock::now();
 
     if (conv_result != HALResult::SUCCESS) {
         result.valid = false;
@@ -647,14 +644,16 @@ HALResult ADCDriverImpl::readChannel(uint8_t channel_id, ADCConversionResult& re
     // Apply calibration
     uint32_t calibrated_value = applyCalibration(channel_id, raw_value);
 
-    // Convert to voltage
+    // Time the conversion through calibrated voltage while preserving the sample time.
     float voltage = convertToVoltage(channel_id, calibrated_value);
+    const float conversion_time_us = std::chrono::duration<float, std::micro>(
+        std::chrono::steady_clock::now() - start_time).count();
 
     // Populate result
     result.channel_id = channel_id;
     result.raw_value = raw_value;
     result.voltage_v = voltage;
-    result.timestamp = end_time;
+    result.timestamp = sample_time;
     result.sample_count = channel_configs_[channel_id].oversampling_ratio;
 
     // Check range validity
