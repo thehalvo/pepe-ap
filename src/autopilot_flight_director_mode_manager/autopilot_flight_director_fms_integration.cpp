@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "aircraft_state_publisher.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
 #include "mode_command_structure.h"
@@ -203,30 +204,11 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
     mode_targets_[AutopilotMode::APPROACH_LNAV] = 0.0; // Approach course
     mode_targets_[AutopilotMode::APPROACH_VNAV] = 0.0; // Approach altitude
 
-    // Initialize mode annunciations for FMS modes
-    ModeAnnunciation lnav_annunciation;
-    lnav_annunciation.mode = AutopilotMode::LNAV;
-    lnav_annunciation.active = false;
-    lnav_annunciation.armed = false;
-    lnav_annunciation.type = AnnunciationType::VISUAL_DISPLAY;
-    lnav_annunciation.priority = AnnunciationPriority::STATUS;
-    mode_annunciations_[AutopilotMode::LNAV] = lnav_annunciation;
-
-    ModeAnnunciation vnav_annunciation;
-    vnav_annunciation.mode = AutopilotMode::VNAV;
-    vnav_annunciation.active = false;
-    vnav_annunciation.armed = false;
-    vnav_annunciation.type = AnnunciationType::VISUAL_DISPLAY;
-    vnav_annunciation.priority = AnnunciationPriority::STATUS;
-    mode_annunciations_[AutopilotMode::VNAV] = vnav_annunciation;
-
-    ModeAnnunciation lnav_vnav_annunciation;
-    lnav_vnav_annunciation.mode = AutopilotMode::LNAV_VNAV;
-    lnav_vnav_annunciation.active = false;
-    lnav_vnav_annunciation.armed = false;
-    lnav_vnav_annunciation.type = AnnunciationType::VISUAL_DISPLAY;
-    lnav_vnav_annunciation.priority = AnnunciationPriority::STATUS;
-    mode_annunciations_[AutopilotMode::LNAV_VNAV] = lnav_vnav_annunciation;
+    for (const auto mode : {AutopilotMode::LNAV, AutopilotMode::VNAV,
+                            AutopilotMode::LNAV_VNAV, AutopilotMode::APPROACH_LNAV,
+                            AutopilotMode::APPROACH_VNAV}) {
+        mode_annunciations_[mode].mode = mode;
+    }
 
     // Update phase-mode matrix for FMS modes
     phase_mode_matrix_[FlightPhase::CLIMB].push_back(AutopilotMode::LNAV);
@@ -248,6 +230,9 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
 }
 
 StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state) {
+    if (!AircraftStatePublisher::isFreshForControl(state)) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "updateFMSGuidance");
     auto timingValidator = TimingValidation::getInstance().createValidator(
         "AutopilotFlightDirector", "updateFMSGuidance");
@@ -276,6 +261,9 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
+        if (!AircraftStatePublisher::isFreshForControl(state)) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
         fms_lateral_guidance_ = lateral_guidance;
         fms_vertical_guidance_ = vertical_guidance;
 

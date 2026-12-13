@@ -2,6 +2,7 @@
 #include "sensor_fusion_metadata.h"
 #include "sensor_coordinate_transform.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -87,6 +88,47 @@ void applyStateQuality(ap::SensorFusionMetadata& metadata,
             ap::clampSensorQuality(metadata.confidence), quality);
     }
     metadata.degraded = metadata.degraded || quality < 1.0;
+}
+
+void applyBusSensorStatus(
+    ap::AircraftState& state,
+    const std::vector<ap::DataFusionManager::SensorChannelInput>& sources,
+    const std::array<bool, 2>& accepted) {
+    auto& status = state.sensor_status;
+    const auto assign = [&](size_t index, bool& aoa_valid, bool& reading_available,
+                            std::string& id, double& angle, double& quality,
+                            bool& airspeed_valid, double& speed) {
+        const auto& source = sources[index];
+        const auto& data = source.sensor_data;
+        const auto& health = data.state.sensor_status;
+        id = source.physical_aoa_sensor_id;
+        aoa_valid = accepted[index] && data.aoa_valid && health.any_aoa_valid &&
+                    !health.all_aoa_invalid && std::isfinite(data.state.angle_of_attack);
+        reading_available = aoa_valid;
+        angle = aoa_valid ? data.state.angle_of_attack : 0.0;
+        quality = aoa_valid ? ap::clampSensorQuality(data.signalQuality) : 0.0;
+        airspeed_valid = accepted[index] && data.airspeed_valid && health.any_airspeed_valid &&
+                         std::isfinite(data.state.airspeed);
+        speed = airspeed_valid ? data.state.airspeed : std::numeric_limits<double>::quiet_NaN();
+    };
+    assign(0, status.aoa_primary_valid, status.aoa_primary_reading_available,
+           status.aoa_primary_sensor_id, status.aoa_primary_deg, status.aoa_primary_quality,
+           status.airspeed_primary_valid, status.airspeed_primary_kts);
+    assign(1, status.aoa_secondary_valid, status.aoa_secondary_reading_available,
+           status.aoa_secondary_sensor_id, status.aoa_secondary_deg, status.aoa_secondary_quality,
+           status.airspeed_secondary_valid, status.airspeed_secondary_kts);
+    status.independent_quality_available = true;
+    status.airspeed_primary_quality = status.airspeed_primary_valid
+        ? ap::clampSensorQuality(sources[0].sensor_data.signalQuality) : 0.0;
+    status.airspeed_secondary_quality = status.airspeed_secondary_valid
+        ? ap::clampSensorQuality(sources[1].sensor_data.signalQuality) : 0.0;
+    status.airspeed_standby_installed = false;
+    status.airspeed_standby_valid = false;
+    status.airspeed_standby_kts = std::numeric_limits<double>::quiet_NaN();
+    status.aoa_degraded = status.aoa_degraded || !status.aoa_primary_valid || !status.aoa_secondary_valid;
+    status.airspeed_degraded = status.airspeed_degraded ||
+                              !status.airspeed_primary_valid || !status.airspeed_secondary_valid;
+    status.updateAggregateStatus();
 }
 
 }
@@ -186,6 +228,7 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     const auto filters_complete = std::chrono::steady_clock::now();
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    combined_state.oldest_contributing_sample = fusion_input->timestamp;
     SensorFusionMetadata fused_metadata = metadataForSensorData(
         *fusion_input, {}, fusion_input->timestamp);
     applyStateQuality(fused_metadata, combined_state);
@@ -197,6 +240,16 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
 StatusCode DataFusionManager::updateWithIndependentSources(
     const std::vector<SensorChannelInput>& source_inputs) {
     const auto update_start = std::chrono::steady_clock::now();
+    std::array<bool, 2> accepted_buses{};
+    const bool bus_probes = std::any_of(source_inputs.begin(), source_inputs.end(),
+        [](const auto& input) { return !input.physical_aoa_sensor_id.empty(); });
+    if (bus_probes &&
+        (source_inputs.size() != accepted_buses.size() ||
+         source_inputs[0].physical_aoa_sensor_id.empty() ||
+         source_inputs[1].physical_aoa_sensor_id.empty() ||
+         source_inputs[0].physical_aoa_sensor_id == source_inputs[1].physical_aoa_sensor_id)) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
 
     std::vector<double> configured_weights;
     {
@@ -227,7 +280,9 @@ StatusCode DataFusionManager::updateWithIndependentSources(
             if (source_is_unique) {
                 seen_source_ids.push_back(channel.source_id);
             }
-            input_available = channel.valid && source_is_unique;
+            input_available = channel.valid && source_is_unique &&
+                (!bus_probes || AircraftStatePublisher::validateControlSource(
+                    channel.sensor_data, channel.source_id, update_start) == StatusCode::OK);
             if (input_available) {
                 filter_input = channel.sensor_data;
                 if (filter_input.fusion_metadata.source_id.empty()) {
@@ -256,6 +311,9 @@ StatusCode DataFusionManager::updateWithIndependentSources(
                 states.push_back(state);
                 weights.push_back(weight);
                 accepted_inputs.push_back(filter_input);
+                if (bus_probes) {
+                    accepted_buses[filter_index] = true;
+                }
             }
         } else if (result != StatusCode::OK &&
                    first_filter_error == StatusCode::ERROR_GENERAL) {
@@ -270,12 +328,30 @@ StatusCode DataFusionManager::updateWithIndependentSources(
     const auto filters_complete = std::chrono::steady_clock::now();
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    combined_state.timestamp = accepted_inputs.front().timestamp;
+    combined_state.oldest_contributing_sample = combined_state.timestamp;
+    if (bus_probes) {
+        applyBusSensorStatus(combined_state, source_inputs, accepted_buses);
+    }
     SensorFusionMetadata fused_metadata;
     for (const SensorData& input : accepted_inputs) {
+        combined_state.timestamp = std::max(combined_state.timestamp, input.timestamp);
+        combined_state.oldest_contributing_sample =
+            std::min(combined_state.oldest_contributing_sample, input.timestamp);
         SensorData normalized_input = input;
         prepareSensorFusionMetadata(normalized_input);
         mergeSensorFusionMetadata(fused_metadata,
                                   normalized_input.fusion_metadata);
+    }
+    if (bus_probes) {
+        for (size_t index = 0; index < accepted_buses.size(); ++index) {
+            if (!accepted_buses[index]) {
+                const auto& id = source_inputs[index].source_id;
+                addRejectedSensorSource(fused_metadata, id);
+                addSensorSourceQuality(fused_metadata, id, 0.0, false);
+                fused_metadata.degraded = true;
+            }
+        }
     }
     if (fused_metadata.valid) {
         fused_metadata.fusion_time = combined_state.timestamp;
@@ -368,6 +444,7 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    combined_state.oldest_contributing_sample = fusion_input->timestamp;
     SensorFusionMetadata fused_metadata = metadataForSensorData(
         *fusion_input,
         synchronized_data.contributing_sensors,
@@ -734,8 +811,12 @@ AircraftState DataFusionManager::combineStates(
         [](const AircraftState& state) { return state.vertical_speed; }, 100.0);
     combined.ground_speed = fuse_linear(
         [](const AircraftState& state) { return state.ground_speed; }, 3.0);
+    combined.track_valid = std::any_of(states.begin(), states.end(),
+        [](const AircraftState& state) { return state.track_valid && std::isfinite(state.track); });
     combined.track = fuse_circular(
-        [](const AircraftState& state) { return state.track; }, 2.0);
+        [](const AircraftState& state) {
+            return state.track_valid ? state.track : std::numeric_limits<double>::quiet_NaN();
+        }, 2.0);
     combined.heading = fuse_circular(
         [](const AircraftState& state) { return state.heading; }, 2.0);
     combined.airspeed_reference = fuse_linear(
@@ -872,7 +953,8 @@ AircraftState DataFusionManager::combineStates(
         combined.sensor_status.airspeed_secondary_valid =
             combined.sensor_status.airspeed_secondary_valid && status.airspeed_secondary_valid;
         combined.sensor_status.airspeed_standby_valid =
-            combined.sensor_status.airspeed_standby_valid && status.airspeed_standby_valid;
+            combined.sensor_status.airspeed_standby_valid &&
+            status.hasValidStandbyAirspeed();
         combined.sensor_status.aoa_degraded =
             combined.sensor_status.aoa_degraded || status.aoa_degraded;
         combined.sensor_status.airspeed_degraded =

@@ -2,6 +2,7 @@
 #define FLIGHT_CONTROL_COMPUTER_H
 
 #include "ap_types.h"
+#include "aircraft_state_publisher.h"
 #include "aircraft_configuration.h"
 #include "physical_channel_separation.h"
 #include "cockpit_display_status_interface.h"
@@ -22,6 +23,7 @@
 #include "processor_utilization_meter.h"
 #include "hal/board_support_package.h"
 #include "hal/platform/platform_hal.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -29,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -259,6 +262,7 @@ struct VerticalCommandStatus {
  */
 class FlightControlComputer {
     friend class BITScheduler;
+    friend class FCCHardwareInstance;
 
 public:
     /**
@@ -317,6 +321,13 @@ public:
     StatusCode updateSensorData(const SensorData& data);
     StatusCode updateRedundantSensorData(
         const std::vector<SensorData>& channel_data);
+
+    // Independent sources must be in configured channel order.
+    static constexpr auto maximum_publication_age = AircraftStatePublisher::maximum_control_state_age;
+    StatusCode updatePublishedAircraftState(
+        const AircraftStatePublication& publication,
+        const std::vector<SensorData>& channel_data);
+    std::optional<AircraftState> getPublishedAircraftState() const;
     StatusCode setMultiFCCHardwareArchitecture(
         std::shared_ptr<MultiFCCHardwareArchitecture> architecture);
     StatusCode setPhysicalChannelConfigurations(
@@ -1409,7 +1420,8 @@ private:
 
     static SensorData normalizeSensorData(const SensorData& sensor_data);
 
-    bool validateSensorReasonableness(const SensorData& sensor_data);
+    bool validateSensorReasonableness(const SensorData& sensor_data,
+                                     SensorData& previous);
 
     bool isSensorDataStructurallyValid(const SensorData& sensor_data) const;
     
@@ -1423,7 +1435,8 @@ private:
      * @brief Check for failures and update health status
      */
     void performHealthCheck(uint32_t cycle_id);
-    bool hasHealthyControlState() const;
+    bool hasHealthyControlStateUnlocked() const;
+    bool healthSampleFreshUnlocked(TimePoint now) const;
     
     /**
      * @brief Perform comprehensive fault detection with cross-channel analysis
@@ -1444,6 +1457,11 @@ private:
     StatusCode updateSensorDataInternal(
         const SensorData& data,
         const std::vector<SensorData>* channel_data);
+    bool validatePublicationChannel(const SensorData& published, const SensorData& raw,
+                                    std::size_t index);
+    StatusCode updatePublishedChannelInput(const SensorData& published,
+                                           const SensorData& channel_data);
+    StatusCode rejectSensorInput(StatusCode status);
     
     /**
      * @brief Check hardware status of FCC components
@@ -1546,6 +1564,9 @@ private:
     std::vector<FCCPhysicalChannelConfiguration> physical_channel_configurations_;
     mutable std::mutex sensor_update_mutex_;
     bool sensor_input_rejected_{false};
+    std::atomic<bool> publication_required_{false};
+    uint64_t last_publication_sequence_{0};
+    TimePoint last_publication_timestamp_{};
 
     // FR-FCC-06: Pilot control input integration
     PilotInputState pilot_input_state_;
@@ -1824,8 +1845,7 @@ private:
     std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
     mutable std::mutex reasonableness_mutex_;
     SensorData previous_sensor_data_;
-    std::chrono::steady_clock::time_point previous_sensor_data_time_;
-    bool has_previous_sensor_data_{false};
+    std::array<SensorData, 2> previous_channel_data_{};
     TimePoint last_reasonableness_log_time_{};
     bool has_last_reasonableness_log_time_{false};
     mutable std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>

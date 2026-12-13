@@ -4,6 +4,7 @@
 #include <cmath>
 #include <sstream>
 #include <iomanip>
+#include <limits>
 #include <fstream>
 #include <cstring>
 #include <thread>
@@ -54,13 +55,11 @@ bool ARINC629Message::validateCRC() const {
 }
 
 bool ARINC629Message::isValid() const {
-    return (header.data_length >= MIN_DATA_LENGTH) &&
-           (header.data_length <= MAX_DATA_LENGTH) &&
-           validateCRC();
+    return header.data_length >= MIN_DATA_LENGTH && validateCRC();
 }
 
 void ARINC629Message::setData(const std::vector<uint8_t>& input_data) {
-    if (input_data.size() > MAX_DATA_LENGTH) {
+    if (input_data.size() > MAX_ENCODED_LENGTH) {
         throw std::invalid_argument("Data length exceeds maximum");
     }
     
@@ -173,7 +172,8 @@ class MockARINC629Hardware : public ARINC629Hardware {
 private:
     std::queue<ARINC629Message> mock_rx_buffer_;
     std::mutex mock_mutex_;
-    bool initialized_{false};
+    std::condition_variable received_;
+    std::atomic<bool> initialized_{false};
     
 public:
     StatusCode initialize(const ARINC629Interface::Config& config) override {
@@ -185,6 +185,8 @@ public:
     StatusCode shutdown() override {
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = false;
+        mock_rx_buffer_ = {};
+        received_.notify_all();
         return StatusCode::SUCCESS;
     }
     
@@ -193,18 +195,19 @@ public:
         
         std::lock_guard<std::mutex> lock(mock_mutex_);
         mock_rx_buffer_.push(message);
+        received_.notify_one();
         return StatusCode::SUCCESS;
     }
     
-    StatusCode receiveMessage(ARINC629Message& message, 
-                            std::chrono::milliseconds timeout) override {
-        if (!initialized_) return StatusCode::NOT_INITIALIZED;
-        
-        std::lock_guard<std::mutex> lock(mock_mutex_);
-        if (mock_rx_buffer_.empty()) {
+    StatusCode receiveMessage(ARINC629Message& message,
+                              std::chrono::milliseconds timeout) override {
+        std::unique_lock<std::mutex> lock(mock_mutex_);
+        if (!received_.wait_for(lock, timeout, [this] {
+                return !initialized_ || !mock_rx_buffer_.empty();
+            })) {
             return StatusCode::ERROR_TIMEOUT;
         }
-        
+        if (!initialized_) return StatusCode::NOT_INITIALIZED;
         message = mock_rx_buffer_.front();
         mock_rx_buffer_.pop();
         return StatusCode::SUCCESS;
@@ -479,6 +482,7 @@ bool ARINC629BusArbitrator::requestBusAccess(ARINC629Priority priority,
         return false;
     }
     
+    total_transmission_time_ += transmission_time;
     bus_busy_ = true;
     return true;
 }
@@ -613,6 +617,10 @@ ARINC629Interface::~ARINC629Interface() {
 }
 
 StatusCode ARINC629Interface::initialize() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (!config_.tx_buffer_size || !config_.rx_buffer_size || config_.message_timeout.count() <= 0) {
+        return StatusCode::INVALID_PARAMETER;
+    }
     if (initialized_.load()) {
         return StatusCode::ALREADY_INITIALIZED;
     }
@@ -623,6 +631,7 @@ StatusCode ARINC629Interface::initialize() {
     }
     
     shutdown_requested_.store(false);
+    delivery_status_.store(StatusCode::SUCCESS);
     
     try {
         rx_thread_ = std::thread(&ARINC629Interface::receiveThreadFunction, this);
@@ -630,6 +639,7 @@ StatusCode ARINC629Interface::initialize() {
         schedule_thread_ = std::thread(&ARINC629Interface::scheduleThreadFunction, this);
         monitor_thread_ = std::thread(&ARINC629Interface::monitorThreadFunction, this);
     } catch (const std::exception& e) {
+        stopWorkers();
         hardware_->shutdown();
         return StatusCode::ERROR_GENERAL;
     }
@@ -640,28 +650,33 @@ StatusCode ARINC629Interface::initialize() {
     return StatusCode::SUCCESS;
 }
 
-StatusCode ARINC629Interface::shutdown() {
-    if (!initialized_.load()) {
-        return StatusCode::NOT_INITIALIZED;
+void ARINC629Interface::stopWorkers() {
+    {
+        std::scoped_lock lock(rx_mutex_, tx_mutex_, schedule_mutex_);
+        drain_deadline_ = std::chrono::steady_clock::now() + config_.message_timeout;
+        shutdown_requested_.store(true);
     }
-    
-    shutdown_requested_.store(true);
-    
     rx_cv_.notify_all();
     tx_cv_.notify_all();
     schedule_cv_.notify_all();
-    
     if (rx_thread_.joinable()) rx_thread_.join();
     if (tx_thread_.joinable()) tx_thread_.join();
     if (schedule_thread_.joinable()) schedule_thread_.join();
     if (monitor_thread_.joinable()) monitor_thread_.join();
-    
-    hardware_->shutdown();
-    initialized_.store(false);
-    
+    std::scoped_lock lock(rx_mutex_, tx_mutex_);
+    rx_buffer_ = {};
+    tx_buffer_ = {};
+}
+
+StatusCode ARINC629Interface::shutdown() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (!initialized_.exchange(false)) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    stopWorkers();
+    const auto status = hardware_->shutdown();
     logComplianceEvent("ARINC 629 interface shutdown");
-    
-    return StatusCode::SUCCESS;
+    return status == StatusCode::SUCCESS ? delivery_status_.load() : status;
 }
 
 StatusCode ARINC629Interface::transmitMessage(const ARINC629Message& message) {
@@ -675,6 +690,9 @@ StatusCode ARINC629Interface::transmitMessage(const ARINC629Message& message) {
     }
     
     std::unique_lock<std::mutex> lock(tx_mutex_);
+    if (!initialized_ || shutdown_requested_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
     if (tx_buffer_.size() >= config_.tx_buffer_size) {
         return StatusCode::ERROR_GENERAL;
     }
@@ -684,6 +702,45 @@ StatusCode ARINC629Interface::transmitMessage(const ARINC629Message& message) {
     
     tx_cv_.notify_one();
     return StatusCode::SUCCESS;
+}
+
+StatusCode ARINC629Interface::transmitWords(
+    ARINC629MessageID id, const uint32_t* words, size_t count) {
+    if (!words || count == 0) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    constexpr size_t wire_bytes = DATA_RATE_BPS * MAX_MESSAGE_TRANSMISSION_TIME.count() /
+                                  (8ULL * 1000000ULL);
+    constexpr size_t overhead = ARINC629Message::HEADER_LENGTH + ARINC629Message::CRC_LENGTH;
+    static_assert(wire_bytes >= overhead + sizeof(uint32_t));
+    constexpr size_t words_per_message = std::min<size_t>(
+        ARINC629Message::MAX_ENCODED_LENGTH, wire_bytes - overhead) / sizeof(uint32_t);
+    const size_t messages = 1 + (count - 1) / words_per_message;
+    std::unique_lock<std::mutex> lock(tx_mutex_);
+    if (!initialized_ || shutdown_requested_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    if (messages > config_.tx_buffer_size - tx_buffer_.size()) {
+        return StatusCode::ERROR_QUEUE_FULL;
+    }
+
+    // Reserve consecutive sequence numbers even when scheduled traffic is active.
+    auto sequence = sequence_counter_.fetch_add(static_cast<uint8_t>(messages));
+    while (count > 0) {
+        const auto chunk = std::min(count, words_per_message);
+        ARINC629Message message;
+        message.header.message_id = static_cast<uint16_t>(id);
+        message.header.data_length = static_cast<uint8_t>(chunk * sizeof(uint32_t));
+        message.header.sequence_number = sequence++;
+        std::memcpy(message.data.data(), words, message.header.data_length);
+        message.calculateCRC();
+        tx_buffer_.push(message);
+        words += chunk;
+        count -= chunk;
+    }
+    lock.unlock();
+    tx_cv_.notify_one();
+    return StatusCode::OK;
 }
 
 StatusCode ARINC629Interface::receiveMessage(ARINC629Message& message, 
@@ -699,7 +756,7 @@ StatusCode ARINC629Interface::receiveMessage(ARINC629Message& message,
             return !rx_buffer_.empty() || shutdown_requested_.load(); 
         })) {
             if (shutdown_requested_.load()) {
-                return StatusCode::SUCCESS;
+                return StatusCode::NOT_INITIALIZED;
             }
         } else {
             updatePerformanceMetrics(false, "timeout");
@@ -709,8 +766,6 @@ StatusCode ARINC629Interface::receiveMessage(ARINC629Message& message,
     
     message = rx_buffer_.front();
     rx_buffer_.pop();
-    
-    updatePerformanceMetrics(true);
     return StatusCode::SUCCESS;
 }
 
@@ -739,6 +794,9 @@ StatusCode ARINC629Interface::unregisterMessageHandler(ARINC629MessageID message
 StatusCode ARINC629Interface::transmitMessageData(ARINC629MessageID message_id, 
                                                  const std::vector<uint8_t>& data,
                                                  ARINC629Priority priority) {
+    if (data.empty() || data.size() > ARINC629Message::MAX_ENCODED_LENGTH) {
+        return StatusCode::INVALID_PARAMETER;
+    }
     ARINC629Message message;
     message.header.message_id = static_cast<uint16_t>(message_id);
     message.header.sequence_number = getNextSequenceNumber();
@@ -966,37 +1024,36 @@ void ARINC629Interface::receiveThreadFunction() {
 }
 
 void ARINC629Interface::transmitThreadFunction() {
-    while (!shutdown_requested_.load()) {
+    for (;;) {
         std::unique_lock<std::mutex> lock(tx_mutex_);
-        
-        if (tx_buffer_.empty()) {
-            tx_cv_.wait(lock, [this] { return !tx_buffer_.empty() || shutdown_requested_.load(); });
-            if (shutdown_requested_.load()) break;
+        tx_cv_.wait(lock, [this] { return !tx_buffer_.empty() || shutdown_requested_.load(); });
+        if (tx_buffer_.empty()) return;
+        if (shutdown_requested_ && std::chrono::steady_clock::now() >= drain_deadline_) {
+            delivery_status_ = StatusCode::ERROR_TIMEOUT;
+            return;
         }
-        
-        ARINC629Message message = tx_buffer_.front();
+        const ARINC629Message message = tx_buffer_.front();
         tx_buffer_.pop();
         lock.unlock();
-        
-        if (canTransmitMessage(message)) {
-            auto transmission_time = calculateTransmissionTime(message);
-            
-            if (bus_arbitrator_->requestBusAccess(
-                arinc629_utils::getMessagePriority(static_cast<ARINC629MessageID>(message.header.message_id)),
-                transmission_time)) {
-                
-                StatusCode status = hardware_->transmitMessage(message);
-                updatePerformanceMetrics(status == StatusCode::SUCCESS);
-                updateBusUtilization(message);
-                
+
+        // A busy bus must not reorder or discard part of a recorder frame.
+        const auto deadline = std::chrono::steady_clock::now() + config_.message_timeout;
+        const auto priority = arinc629_utils::getMessagePriority(
+            static_cast<ARINC629MessageID>(message.header.message_id));
+        const auto duration = calculateTransmissionTime(message);
+        StatusCode status = StatusCode::ERROR_TIMEOUT;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (bus_arbitrator_->requestBusAccess(priority, duration)) {
+                status = hardware_->transmitMessage(message);
                 bus_arbitrator_->releaseBusAccess();
-            } else {
-                lock.lock();
-                tx_buffer_.push(message);
-                lock.unlock();
-                std::this_thread::sleep_for(std::chrono::microseconds{100});
+                break;
             }
+            std::this_thread::sleep_for(std::chrono::microseconds{100});
         }
+        if (status != StatusCode::OK) {
+            delivery_status_.store(status);
+        }
+        updatePerformanceMetrics(status == StatusCode::OK, status == StatusCode::ERROR_TIMEOUT ? "timeout" : "");
     }
 }
 
@@ -1022,7 +1079,12 @@ void ARINC629Interface::scheduleThreadFunction() {
 
 void ARINC629Interface::monitorThreadFunction() {
     while (!shutdown_requested_.load()) {
-        std::this_thread::sleep_for(config_.fault_detection_timeout);
+        std::unique_lock<std::mutex> lock(schedule_mutex_);
+        if (schedule_cv_.wait_for(lock, config_.fault_detection_timeout,
+                                  [this] { return shutdown_requested_.load(); })) {
+            return;
+        }
+        lock.unlock();
         
         if (config_.enable_performance_monitoring) {
             detectFaults();
@@ -1039,7 +1101,8 @@ void ARINC629Interface::processReceivedMessage(const ARINC629Message& message) {
     }
     
     updateActiveTerminals(config_.terminal_id);
-    
+    metrics_.messages_received.fetch_add(1);
+
     std::unique_lock<std::mutex> rx_lock(rx_mutex_);
     if (rx_buffer_.size() >= config_.rx_buffer_size) {
         rx_buffer_.pop();
@@ -1102,17 +1165,9 @@ void ARINC629Interface::checkBusUtilization() {
     }
 }
 
-bool ARINC629Interface::canTransmitMessage(const ARINC629Message& message) const {
-    return bus_arbitrator_->isBusAvailable();
-}
-
 std::chrono::microseconds ARINC629Interface::calculateTransmissionTime(const ARINC629Message& message) const {
     size_t total_bits = message.getTotalLength() * 8;
     return std::chrono::microseconds(total_bits * 1000000 / DATA_RATE_BPS);
-}
-
-void ARINC629Interface::updateBusUtilization(const ARINC629Message& message) {
-    // Bus utilization is updated by the bus arbitrator
 }
 
 void ARINC629Interface::logComplianceEvent(const std::string& event) const {
@@ -1145,21 +1200,106 @@ std::unique_ptr<ARINC629Interface> createARINC629Interface(const ARINC629Interfa
 
 namespace arinc629_utils {
 
+namespace {
+// Flight status uses eight binary32 values in network byte order. Air data
+// extends those fields with rates, accelerations, heading, quality and status.
+static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559);
+constexpr size_t flight_bytes = 32;
+constexpr size_t sensor_bytes = 64;
+constexpr uint8_t sensor_format = 1;
+static_assert(sensor_bytes <= ARINC629Message::MAX_ENCODED_LENGTH);
+
+void writeWord(uint8_t* bytes, uint32_t word) {
+    bytes[0] = static_cast<uint8_t>(word >> 24);
+    bytes[1] = static_cast<uint8_t>(word >> 16);
+    bytes[2] = static_cast<uint8_t>(word >> 8);
+    bytes[3] = static_cast<uint8_t>(word);
+}
+
+uint32_t readWord(const uint8_t* bytes) {
+    return (static_cast<uint32_t>(bytes[0]) << 24) |
+           (static_cast<uint32_t>(bytes[1]) << 16) |
+           (static_cast<uint32_t>(bytes[2]) << 8) | bytes[3];
+}
+
+bool writeField(uint8_t* bytes, double value) {
+    if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
+        return false;
+    }
+    const float field = static_cast<float>(value);
+    uint32_t word;
+    std::memcpy(&word, &field, sizeof(word));
+    writeWord(bytes, word);
+    return true;
+}
+
+double readField(const uint8_t* bytes) {
+    const uint32_t word = readWord(bytes);
+    float field;
+    std::memcpy(&field, &word, sizeof(field));
+    return field;
+}
+
+bool validFlightFields(const AircraftState& state) {
+    return state.airspeed >= 0.0 && std::isfinite(state.airspeed) &&
+           std::isfinite(state.altitude) && std::abs(state.attitude.pitch) <= 90.0 &&
+           std::abs(state.attitude.roll) <= 180.0 && std::abs(state.attitude.yaw) <= 360.0 &&
+           std::abs(state.angle_of_attack) <= 180.0 && std::isfinite(state.pitch_rate) &&
+           std::isfinite(state.roll_rate);
+}
+
+bool writeFlightFields(uint8_t* bytes, const AircraftState& state) {
+    return validFlightFields(state) &&
+           writeField(bytes, state.airspeed) && writeField(bytes + 4, state.altitude) &&
+           writeField(bytes + 8, state.attitude.pitch) && writeField(bytes + 12, state.attitude.roll) &&
+           writeField(bytes + 16, state.attitude.yaw) && writeField(bytes + 20, state.angle_of_attack) &&
+           writeField(bytes + 24, state.pitch_rate) && writeField(bytes + 28, state.roll_rate);
+}
+
+bool readFlightFields(const ARINC629Message& message, AircraftState& state) {
+    const auto* bytes = message.data.data();
+    state.airspeed = readField(bytes);
+    state.altitude = readField(bytes + 4);
+    state.attitude.pitch = readField(bytes + 8);
+    state.attitude.roll = readField(bytes + 12);
+    state.attitude.yaw = readField(bytes + 16);
+    state.angle_of_attack = readField(bytes + 20);
+    state.pitch_rate = readField(bytes + 24);
+    state.roll_rate = readField(bytes + 28);
+    state.timestamp = message.timestamp;
+    return validFlightFields(state);
+}
+
+void decodeSensorStatus(ap::SensorStatus& status, uint8_t bits) {
+    status.aoa_primary_valid = (bits & 1U) != 0;
+    status.aoa_secondary_valid = (bits & 2U) != 0;
+    status.aoa_tertiary_valid = (bits & 4U) != 0;
+    status.aoa_computed_valid = (bits & 8U) != 0;
+    status.airspeed_primary_valid = (bits & 16U) != 0;
+    status.airspeed_secondary_valid = (bits & 32U) != 0;
+    status.airspeed_standby_installed = (bits & 128U) == 0;
+    status.airspeed_standby_valid = status.airspeed_standby_installed && (bits & 64U) != 0;
+    status.updateAggregateStatus();
+}
+
+AircraftState invalidFlightState() {
+    AircraftState state;
+    state.timestamp = {};
+    state.sensor_validity_flags = 0;
+    decodeSensorStatus(state.sensor_status, 0);
+    return state;
+}
+}
+
 ARINC629Message createFlightControlMessage(const AircraftState& state) {
     ARINC629Message message;
+    if (!writeFlightFields(message.data.data(), state)) {
+        return {};
+    }
     message.header.message_id = static_cast<uint16_t>(ARINC629MessageID::FCC_STATUS);
-    
-    std::vector<uint8_t> data(32);
-    memcpy(data.data(), &state.airspeed, sizeof(float));
-    memcpy(data.data() + 4, &state.altitude, sizeof(float));
-    memcpy(data.data() + 8, &state.attitude.pitch, sizeof(float));
-    memcpy(data.data() + 12, &state.attitude.roll, sizeof(float));
-    memcpy(data.data() + 16, &state.attitude.yaw, sizeof(float));
-    memcpy(data.data() + 20, &state.angle_of_attack, sizeof(float));
-    memcpy(data.data() + 24, &state.pitch_rate, sizeof(float));
-    memcpy(data.data() + 28, &state.roll_rate, sizeof(float));
-    
-    message.setData(data);
+    message.header.data_length = flight_bytes;
+    message.timestamp = state.timestamp;
+    message.calculateCRC();
     return message;
 }
 
@@ -1181,12 +1321,36 @@ ARINC629Message createAutopilotMessage(const AutopilotCommands& commands) {
 
 ARINC629Message createSensorDataMessage(const SensorData& sensor_data) {
     ARINC629Message message;
+    auto* bytes = message.data.data();
+    const auto& state = sensor_data.state;
+    const auto& status = state.sensor_status;
+    if (sensor_data.origin != state.origin ||
+        sensor_data.origin > ap::SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+        (sensor_data.fusion_metadata.origin == ap::SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+         sensor_data.origin != sensor_data.fusion_metadata.origin) ||
+        !writeFlightFields(bytes, state) || !writeField(bytes + 32, state.yaw_rate) ||
+        !writeField(bytes + 36, state.nx) || !writeField(bytes + 40, state.ny) ||
+        !writeField(bytes + 44, state.nz) || std::abs(state.heading) > 360.0 ||
+        !writeField(bytes + 48, state.heading) || sensor_data.signalQuality < 0.0 ||
+        sensor_data.signalQuality > 1.0 || !writeField(bytes + 52, sensor_data.signalQuality)) {
+        return {};
+    }
+    writeWord(bytes + 56, state.sensor_validity_flags);
+    bytes[60] = (sensor_data.airspeed_valid && status.any_airspeed_valid ? 1U : 0U) |
+                (sensor_data.altitude_valid ? 2U : 0U) | (sensor_data.attitude_valid ? 4U : 0U) |
+                (sensor_data.aoa_valid && status.any_aoa_valid && !status.all_aoa_invalid ? 8U : 0U) |
+                (sensor_data.rates_valid ? 16U : 0U);
+    bytes[61] = (status.aoa_primary_valid ? 1U : 0U) | (status.aoa_secondary_valid ? 2U : 0U) |
+                (status.aoa_tertiary_valid ? 4U : 0U) | (status.aoa_computed_valid ? 8U : 0U) |
+                (status.airspeed_primary_valid ? 16U : 0U) |
+                (status.airspeed_secondary_valid ? 32U : 0U) |
+                (status.airspeed_standby_installed ? (status.airspeed_standby_valid ? 64U : 0U) : 128U);
+    bytes[62] = static_cast<uint8_t>(sensor_data.origin);
+    bytes[63] = sensor_format;
     message.header.message_id = static_cast<uint16_t>(ARINC629MessageID::AIR_DATA_COMPUTER);
-    
-    std::vector<uint8_t> data(64);
-    memcpy(data.data(), &sensor_data.state, sizeof(AircraftState));
-    
-    message.setData(data);
+    message.header.data_length = sensor_bytes;
+    message.timestamp = sensor_data.timestamp;
+    message.calculateCRC();
     return message;
 }
 
@@ -1221,19 +1385,11 @@ ARINC629Message createWarningMessage(const WarningData& warnings) {
 
 AircraftState parseFlightControlMessage(const ARINC629Message& message) {
     AircraftState state;
-    auto data = message.getData();
-    
-    if (data.size() >= 32) {
-        memcpy(&state.airspeed, data.data(), sizeof(float));
-        memcpy(&state.altitude, data.data() + 4, sizeof(float));
-        memcpy(&state.attitude.pitch, data.data() + 8, sizeof(float));
-        memcpy(&state.attitude.roll, data.data() + 12, sizeof(float));
-        memcpy(&state.attitude.yaw, data.data() + 16, sizeof(float));
-        memcpy(&state.angle_of_attack, data.data() + 20, sizeof(float));
-        memcpy(&state.pitch_rate, data.data() + 24, sizeof(float));
-        memcpy(&state.roll_rate, data.data() + 28, sizeof(float));
+    if (message.header.message_id != static_cast<uint16_t>(ARINC629MessageID::FCC_STATUS) ||
+        message.header.data_length != flight_bytes || !message.isValid() ||
+        !readFlightFields(message, state)) {
+        return invalidFlightState();
     }
-    
     return state;
 }
 
@@ -1254,14 +1410,55 @@ AutopilotCommands parseAutopilotMessage(const ARINC629Message& message) {
 }
 
 SensorData parseSensorDataMessage(const ARINC629Message& message) {
-    SensorData sensor_data;
-    auto data = message.getData();
-    
-    if (data.size() >= sizeof(AircraftState)) {
-        memcpy(&sensor_data.state, data.data(), sizeof(AircraftState));
+    const auto invalid = [] {
+        SensorData sample;
+        sample.state = invalidFlightState();
+        sample.timestamp = {};
+        sample.signalQuality = 0.0;
+        return sample;
+    };
+    SensorData sample;
+    auto& state = sample.state;
+    const auto* bytes = message.data.data();
+    if (message.header.message_id != static_cast<uint16_t>(ARINC629MessageID::AIR_DATA_COMPUTER) ||
+        message.header.data_length != sensor_bytes || !message.isValid() ||
+        bytes[63] != sensor_format || (bytes[60] & 0xE0U) != 0 || (bytes[61] & 0xC0U) == 0xC0U ||
+        bytes[62] > static_cast<uint8_t>(ap::SensorDataOrigin::FUSED_STATE_ESTIMATE) ||
+        !readFlightFields(message, state)) {
+        return invalid();
     }
-    
-    return sensor_data;
+    state.yaw_rate = readField(bytes + 32);
+    state.nx = readField(bytes + 36);
+    state.ny = readField(bytes + 40);
+    state.nz = readField(bytes + 44);
+    state.heading = readField(bytes + 48);
+    sample.signalQuality = readField(bytes + 52);
+    if (!std::isfinite(state.yaw_rate) || !std::isfinite(state.nx) || !std::isfinite(state.ny) ||
+        !std::isfinite(state.nz)) {
+        return invalid();
+    }
+    if (!std::isfinite(state.heading) || std::abs(state.heading) > 360.0 ||
+        !std::isfinite(sample.signalQuality) || sample.signalQuality < 0.0 ||
+        sample.signalQuality > 1.0) {
+        return invalid();
+    }
+    state.sensor_validity_flags = readWord(bytes + 56);
+    decodeSensorStatus(state.sensor_status, bytes[61]);
+    sample.origin = state.origin = sample.fusion_metadata.origin =
+        static_cast<ap::SensorDataOrigin>(bytes[62]);
+    sample.timestamp = message.timestamp;
+    sample.airspeed_knots = state.airspeed;
+    sample.altitude_ft = state.altitude;
+    sample.attitude = state.attitude;
+    sample.aoa_deg = state.angle_of_attack;
+    if (state.sensor_validity_flags != 0 && sample.signalQuality > 0.0) {
+        sample.airspeed_valid = (bytes[60] & 1U) && state.sensor_status.any_airspeed_valid;
+        sample.altitude_valid = (bytes[60] & 2U) != 0;
+        sample.attitude_valid = (bytes[60] & 4U) != 0;
+        sample.aoa_valid = (bytes[60] & 8U) && state.sensor_status.any_aoa_valid;
+        sample.rates_valid = (bytes[60] & 16U) != 0;
+    }
+    return sample;
 }
 
 SystemStatus parseSystemStatusMessage(const ARINC629Message& message) {

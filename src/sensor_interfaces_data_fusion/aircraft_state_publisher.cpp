@@ -51,7 +51,10 @@ bool AircraftStatePublisher::isFresh(
         return false;
     }
 
-    return now - latest_publication_->state.timestamp <= maximum_age;
+    const auto& state = latest_publication_->state;
+    const auto oldest = state.oldest_contributing_sample == TimePoint{}
+        ? state.timestamp : state.oldest_contributing_sample;
+    return oldest <= state.timestamp && now - oldest <= maximum_age;
 }
 
 void AircraftStatePublisher::reset() {
@@ -60,9 +63,8 @@ void AircraftStatePublisher::reset() {
     next_sequence_number_ = 1;
 }
 
-bool AircraftStatePublisher::isValidPublication(
-    const AircraftState& state,
-    const SensorFusionMetadata& metadata) {
+namespace {
+bool finiteAircraftState(const AircraftState& state) {
     const auto state_values = {
         state.attitude.pitch,
         state.attitude.roll,
@@ -121,9 +123,67 @@ bool AircraftStatePublisher::isValidPublication(
         state.radio_altitude,
         state.control_column_position,
         state.control_wheel_position};
-    const bool finite_state = std::all_of(
+    return std::all_of(
         state_values.begin(), state_values.end(),
         [](double value) { return std::isfinite(value); });
+}
+}
+
+bool AircraftStatePublisher::hasValidCriticalSensors(const AircraftState& state) {
+    const auto& status = state.sensor_status;
+    return state.sensor_validity_flags != 0 && status.any_aoa_valid &&
+           !status.all_aoa_invalid && status.any_airspeed_valid &&
+           (status.aoa_primary_valid || status.aoa_secondary_valid ||
+            status.aoa_tertiary_valid || status.aoa_computed_valid) &&
+           (status.airspeed_primary_valid || status.airspeed_secondary_valid ||
+            status.hasValidStandbyAirspeed());
+}
+
+StatusCode AircraftStatePublisher::validateControlSource(
+    const SensorData& sample, const std::string& source_id, TimePoint now) {
+    const auto& source = sample.fusion_metadata;
+    if (source_id.empty() || source.source_id != source_id ||
+        sample.origin != SensorDataOrigin::VALIDATED_SENSOR_SELECTION ||
+        sample.state.origin != sample.origin || source.origin != sample.origin ||
+        source.contributing_sources.size() != 1 || source.contributing_sources.front() != source_id ||
+        std::find(source.rejected_sources.begin(), source.rejected_sources.end(), source_id) !=
+            source.rejected_sources.end()) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
+    if (sample.timestamp == TimePoint{} || sample.timestamp > now ||
+        sample.timestamp != sample.state.timestamp || sample.timestamp != source.fusion_time ||
+        sample.timestamp <= now - maximum_control_state_age) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    const auto valid_weight = [](double value) {
+        return value > 0.0 && value <= 1.0;
+    };
+    if (!source.valid || !valid_weight(source.quality_factor) ||
+        !valid_weight(source.confidence) || !valid_weight(sample.signalQuality) ||
+        !std::isfinite(source.uncertainty) || source.uncertainty < 0.0) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    const auto& state = sample.state;
+    if (!sample.airspeed_valid || !sample.altitude_valid || !sample.attitude_valid ||
+        !sample.aoa_valid || !sample.rates_valid || !hasValidCriticalSensors(state) ||
+        !finiteAircraftState(state)) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    if (sample.airspeed_knots != state.airspeed || sample.altitude_ft != state.altitude ||
+        sample.aoa_deg != state.angle_of_attack || sample.attitude.pitch != state.attitude.pitch ||
+        sample.attitude.roll != state.attitude.roll || sample.attitude.yaw != state.attitude.yaw) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    if (sample.gps_valid &&
+        (!std::isfinite(sample.gps_latitude_deg) || !std::isfinite(sample.gps_longitude_deg))) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    return StatusCode::OK;
+}
+
+bool AircraftStatePublisher::isValidPublication(
+    const AircraftState& state,
+    const SensorFusionMetadata& metadata) {
     const bool valid_source_quality = std::all_of(
         metadata.source_quality.begin(), metadata.source_quality.end(),
         [](const SensorSourceQuality& source) {
@@ -142,7 +202,7 @@ bool AircraftStatePublisher::isValidPublication(
         std::isfinite(metadata.uncertainty) && metadata.uncertainty >= 0.0 &&
         valid_source_quality;
 
-    return finite_state && state.timestamp != TimePoint() &&
+    return finiteAircraftState(state) && state.timestamp != TimePoint() &&
            state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
            valid_metadata;
 }

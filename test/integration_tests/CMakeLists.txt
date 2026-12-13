@@ -7,11 +7,6 @@ add_subdirectory(fep_stall_protection)
 # Set compiler flags for integration tests
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra")
 
-# Add coverage flags if in Debug mode
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --coverage")
-endif()
-
 # Use Eigen3 include directory set by parent test/CMakeLists.txt
 # EIGEN3_INCLUDE_DIR is already set by the parent CMakeLists
 

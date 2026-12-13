@@ -1,5 +1,7 @@
+#include "periodic_release.h"
 #include "flight_control_computer.h"
 #include "fcc_hardware_configuration_provider.h"
+#include "fcc_certification_manager.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "afdm_fcc_command_interface.h"
 #include "fcc_fms_navigation_interface.h"
@@ -42,6 +44,7 @@
 #include "rtos_integration.h"
 #include "autopilot_rtos_scheduler.h"
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -49,6 +52,8 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <sstream>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -66,8 +71,105 @@ void requestShutdown(int) {
     shutdown_requested = 1;
 }
 
+struct SimulationSensorSource {
+    std::atomic<bool> running{false};
+    std::thread worker;
+
+    void stop() {
+        running.store(false);
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    ~SimulationSensorSource() { stop(); }
+};
+
+// Replay a shallow cruise oscillation through the same receiver used by the aircraft.
+// Both buses sample the same trajectory with separate pressure measurement errors.
+StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
+                                         TimePoint acquired, double seconds,
+                                         double cruise_knots, bool secondary) {
+    using avionics::ARINC429Label;
+    using avionics::ARINC429Word;
+    namespace encode = avionics::arinc429_utils;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double feet_per_knot_second = 1852.0 / (3600.0 * 0.3048);
+    constexpr double speed_frequency = 2.0 * pi / 12.0;
+    constexpr double height_frequency = 2.0 * pi / 20.0;
+    constexpr double latitude = 40.0;
+    constexpr double aoa = 3.0;
+    const double ground_speed = cruise_knots + 2.5 * std::sin(speed_frequency * seconds);
+    const double distance_nm = (cruise_knots * seconds +
+        2.5 * (1.0 - std::cos(speed_frequency * seconds)) / speed_frequency) / 3600.0;
+    const double longitude = std::remainder(
+        -74.0 + distance_nm / (60.0 * std::cos(latitude * pi / 180.0)), 360.0);
+    const double altitude = 10000.0 + 18.0 * std::sin(height_frequency * seconds);
+    const double vertical_fps = 18.0 * height_frequency * std::cos(height_frequency * seconds);
+    const double horizontal_fps = ground_speed * feet_per_knot_second;
+    const double pitch = aoa + std::atan2(vertical_fps, horizontal_fps) * 180.0 / pi;
+    const double vertical_acceleration = -height_frequency * height_frequency * (altitude - 10000.0);
+    const double horizontal_acceleration =
+        2.5 * speed_frequency * std::cos(speed_frequency * seconds) * feet_per_knot_second;
+    const double pitch_rate = (horizontal_fps * vertical_acceleration -
+        vertical_fps * horizontal_acceleration) /
+        (horizontal_fps * horizontal_fps + vertical_fps * vertical_fps) * 180.0 / pi;
+
+    const double phase = secondary ? pi / 2.0 : 0.0;
+    const double airspeed_error = 0.16 * std::sin(2.0 * pi * 1.37 * seconds + phase);
+    const double altitude_error = 0.32 * std::sin(2.0 * pi * 1.63 * seconds + phase);
+    const auto scaledWord = [](auto label, double value, float scale) {
+        ARINC429Word word;
+        word.setLabel(static_cast<uint8_t>(label));
+        word.setData(avionics::ARINC429Interface::encodeFloatToARINC429(
+            static_cast<float>(value), scale));
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+        word.calculateParity();
+        return word;
+    };
+    ARINC429GPSWord accuracy;
+    accuracy.setLabel(arinc429_gps_labels::GPS_HPL);
+    accuracy.setProtectionLevels(5.0, 0.0);
+    accuracy.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    accuracy.calculateParity();
+    ARINC429INSWord vertical_velocity;
+    vertical_velocity.setLabel(arinc429_ins_labels::INS_VERTICAL_VELOCITY);
+    vertical_velocity.setVerticalSpeedFpm(vertical_fps * 60.0);
+    vertical_velocity.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    vertical_velocity.calculateParity();
+
+    constexpr float velocity_scale =
+        static_cast<float>(1.0 / ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS);
+    std::array<ARINC429Word, 17> words{{
+        encode::encodeAirspeed(ground_speed + airspeed_error),
+        encode::encodeAltitude(altitude + altitude_error),
+        encode::encodeAttitude(pitch, ARINC429Label::PITCH_ANGLE),
+        encode::encodeAttitude(0.0, ARINC429Label::ROLL_ANGLE),
+        encode::encodeAttitude(90.0, ARINC429Label::MAGNETIC_HEADING),
+        encode::encodeAngleOfAttack(aoa),
+        encode::encodeVerticalSpeed(vertical_fps * 60.0),
+        scaledWord(ARINC429Label::PITCH_RATE, pitch_rate, 1.0F),
+        scaledWord(ARINC429Label::ROLL_RATE, 0.0, 1.0F),
+        scaledWord(ARINC429Label::YAW_RATE, 0.0, 1.0F),
+        scaledWord(ARINC429Label::GROUND_SPEED, ground_speed, 1.0F),
+        scaledWord(ARINC429Label::PRESENT_POSITION_LATITUDE, latitude, 1000.0F),
+        scaledWord(ARINC429Label::PRESENT_POSITION_LONGITUDE, longitude, 1000.0F),
+        accuracy,
+        scaledWord(arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY, 0.0, velocity_scale),
+        scaledWord(arinc429_ins_labels::INS_EAST_WEST_VELOCITY, ground_speed, velocity_scale),
+        vertical_velocity
+    }};
+    for (auto& word : words) {
+        word.timestamp = acquired;
+        const auto status = bus.transmitWord(word);
+        if (status != StatusCode::OK) return status;
+    }
+    return StatusCode::OK;
+}
+
 bool waitForSensorInputReady(
     const avionics::ARINC429SensorInputAdapter& adapter,
+    const SensorInterface& sensors,
     const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>& buses) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(2);
@@ -91,7 +193,8 @@ bool waitForSensorInputReady(
             mapping.rates_from_arinc && mapping.heading_from_arinc;
 
         if (buses_healthy && compliance.ir_fcc_01_compliant &&
-            compliance.redundant_sources_available && critical_data_valid) {
+            compliance.redundant_sources_available && critical_data_valid &&
+            sensors.isRuntimeBusSensorRedundancyCompliant()) {
             return true;
         }
 
@@ -211,13 +314,6 @@ int main(int argc, char** argv) {
     // Create sensor interface
     auto sensor_interface = std::make_shared<SensorInterface>();
 
-    if (simulation_mode &&
-        registerApplicationSensors(*sensor_interface) != StatusCode::OK) {
-        std::cerr << "Failed to register application sensors" << std::endl;
-        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to register application sensors");
-        return 1;
-    }
-    
     // Create data fusion manager
     auto data_fusion = std::make_shared<DataFusionManager>();
     
@@ -486,57 +582,6 @@ int main(int argc, char** argv) {
     auto cockpit_display_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(cockpit_display_bus_config));
 
-    const auto transmitSensorDataOnBus = [](const std::shared_ptr<avionics::ARINC429Interface>& bus) {
-        const StatusCode airspeed_status = bus->transmitAirspeed(250.0);
-        const StatusCode altitude_status = bus->transmitAltitude(10000.0);
-        const StatusCode attitude_status = bus->transmitAttitude(2.0, 0.0, 180.0);
-        const StatusCode aoa_status = bus->transmitAngleOfAttack(3.0);
-        const StatusCode vertical_speed_status = bus->transmitVerticalSpeed(0.0);
-        const StatusCode pitch_rate_status = bus->transmitLabel(
-            avionics::ARINC429Label::PITCH_RATE,
-            avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
-        const StatusCode roll_rate_status = bus->transmitLabel(
-            avionics::ARINC429Label::ROLL_RATE,
-            avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
-        const StatusCode yaw_rate_status = bus->transmitLabel(
-            avionics::ARINC429Label::YAW_RATE,
-            avionics::ARINC429Interface::encodeFloatToARINC429(0.0F));
-        const StatusCode latitude_status = bus->transmitLabel(
-            avionics::ARINC429Label::PRESENT_POSITION_LATITUDE,
-            avionics::ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F));
-        const StatusCode longitude_status = bus->transmitLabel(
-            avionics::ARINC429Label::PRESENT_POSITION_LONGITUDE,
-            avionics::ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F));
-        ARINC429GPSWord gps_hpl_word;
-        gps_hpl_word.setLabel(arinc429_gps_labels::GPS_HPL);
-        gps_hpl_word.setProtectionLevels(5.0, 0.0);
-        gps_hpl_word.setSSM(static_cast<uint8_t>(
-            avionics::ARINC429SSM::NORMAL_OPERATION));
-        gps_hpl_word.calculateParity();
-        const StatusCode gps_hpl_status = bus->transmitWord(gps_hpl_word);
-
-        if (airspeed_status != StatusCode::OK || altitude_status != StatusCode::OK ||
-            attitude_status != StatusCode::OK || aoa_status != StatusCode::OK ||
-            vertical_speed_status != StatusCode::OK || pitch_rate_status != StatusCode::OK ||
-            roll_rate_status != StatusCode::OK || yaw_rate_status != StatusCode::OK ||
-            latitude_status != StatusCode::OK || longitude_status != StatusCode::OK ||
-            gps_hpl_status != StatusCode::OK) {
-            return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
-
-        return StatusCode::OK;
-    };
-
-    const auto transmitSimulationSensorData =
-        [&primary_sensor_bus, &secondary_sensor_bus, &transmitSensorDataOnBus]() {
-            for (const auto& bus : {primary_sensor_bus, secondary_sensor_bus}) {
-                if (transmitSensorDataOnBus(bus) != StatusCode::OK) {
-                    return StatusCode::ERROR_HARDWARE_FAILURE;
-                }
-            }
-            return StatusCode::OK;
-        };
-
     fcc->setFEP(fep);
     fcc->setFMSNavigationInterface(fcc_fms_navigation);
 
@@ -623,12 +668,6 @@ int main(int argc, char** argv) {
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Sensor health reporting connected to maintenance data system");
 
-    if (simulation_mode && !sensor_interface->checkDALARedundancyCompliance()) {
-        std::cerr << "Application sensor redundancy check failed" << std::endl;
-        AP_LOG_ERROR(Subsystem::GENERAL, "Application sensor redundancy check failed");
-        return 1;
-    }
-
     if (!sensor_interface->checkBusSensorRedundancyCompliance()) {
         std::cerr << "Application bus sensor redundancy check failed" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
@@ -636,12 +675,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    AP_LOG_INFO(Subsystem::GENERAL,
-                "Registered air data sensors: " +
-                    std::to_string(sensor_interface->getValidAirDataSensorCount()));
-    AP_LOG_INFO(Subsystem::GENERAL,
-                "Registered inertial sensors: " +
-                    std::to_string(sensor_interface->getValidInertialSensorCount()));
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Registered bus sensor sources: " +
                     std::to_string(sensor_interface->getRegisteredBusSensorSourceCount()));
@@ -745,6 +778,8 @@ int main(int argc, char** argv) {
         secondary_sensor_bus->usesSimulationBackend();
     if (primary_bus_simulated != simulation_mode ||
         secondary_bus_simulated != simulation_mode ||
+        primary_sensor_bus->runBuiltInTest() != StatusCode::OK ||
+        secondary_sensor_bus->runBuiltInTest() != StatusCode::OK ||
         !primary_sensor_bus->isHealthy() || !secondary_sensor_bus->isHealthy()) {
         std::cerr << "ARINC sensor bus hardware mode or health check failed" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
@@ -759,7 +794,9 @@ int main(int argc, char** argv) {
         arinc_sensor_adapter->connectARINC429Interface(
             runtime_config.secondary_sensor_bus, secondary_sensor_bus) != StatusCode::OK ||
         arinc_sensor_adapter->connectSensorInterface(sensor_interface) != StatusCode::OK ||
-        arinc_sensor_adapter->connectFCC(fcc) != StatusCode::OK) {
+        arinc_sensor_adapter->connectFCC(
+            fcc, avionics::ARINC429SensorInputAdapter::FCCConnection::MONITORING_ONLY) !=
+            StatusCode::OK) {
         std::cerr << "Failed to connect ARINC sensor input path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to connect ARINC sensor input path");
         return 1;
@@ -860,16 +897,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const std::map<uint32_t, int> arinc653_partition_to_channel = {
-        {0, 0},
-        {1, 1},
-        {2, 2}
-    };
-    if (fcc->connectARINC653HealthMonitor(
-            arinc653_health_monitor, arinc653_partition_to_channel) != StatusCode::OK) {
-        std::cerr << "Failed to connect ARINC 653 health monitor to FCC" << std::endl;
+    // Each validated FCC instance occupies the partition with the same identifier.
+    std::map<uint32_t, int> arinc653_partition_to_channel;
+    for (const auto& channel : fcc_channel_configs) {
+        arinc653_partition_to_channel.emplace(
+            static_cast<uint32_t>(channel.instance_id), channel.instance_id);
+    }
+    const auto health_connection = fcc->connectARINC653HealthMonitor(
+        arinc653_health_monitor, arinc653_partition_to_channel);
+    if (health_connection != StatusCode::OK) {
         AP_LOG_ERROR(Subsystem::GENERAL,
-                     "Failed to connect ARINC 653 health monitor to FCC");
+                     "ARINC 653 health monitor connection failed for " +
+                         std::to_string(arinc653_partition_to_channel.size()) +
+                         " FCC channels with status " +
+                         std::to_string(static_cast<int>(health_connection)));
         return 1;
     }
 
@@ -890,15 +931,6 @@ int main(int argc, char** argv) {
         // Continue anyway, not critical
     }
     
-    if (simulation_mode &&
-        transmitSimulationSensorData() != StatusCode::OK) {
-        std::cerr << "Failed to transmit initial sensor data" << std::endl;
-        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to transmit initial sensor data");
-        fcc->disconnectARINC653HealthMonitor();
-        arinc653_health_monitor.stop();
-        return 1;
-    }
-
     if (arinc_sensor_adapter->startReception() != StatusCode::OK) {
         std::cerr << "Failed to start ARINC sensor input path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to start ARINC sensor input path");
@@ -907,9 +939,56 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const double application_update_rate_hz = runtime_config.fcc_update_rate_hz;
+    const auto application_update_period =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(1.0 / application_update_rate_hz));
+
+    SimulationSensorSource simulation_source;
+    if (simulation_mode) {
+        simulation_source.running.store(true);
+        try {
+            simulation_source.worker = std::thread([&]() {
+#if defined(__APPLE__)
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+                const auto& limits = aircraft_config.envelope_limits;
+                const double cruise = 0.5 * (limits.min_speed_knots.soft_limit +
+                                             limits.max_speed_knots.soft_limit);
+                const auto started = std::chrono::steady_clock::now();
+                auto next_transmission = started;
+                while (simulation_source.running.load()) {
+                    const auto acquired = std::chrono::steady_clock::now();
+                    const double seconds = std::chrono::duration<double>(acquired - started).count();
+                    if (transmitSimulatedCruiseSample(*primary_sensor_bus, acquired, seconds, cruise, false) !=
+                            StatusCode::OK ||
+                        transmitSimulatedCruiseSample(*secondary_sensor_bus, acquired, seconds, cruise, true) !=
+                            StatusCode::OK) {
+                        std::cerr << "ARINC sensor source transmission failed" << std::endl;
+                        AP_LOG_ERROR(Subsystem::GENERAL, "ARINC sensor source transmission failed");
+                        simulation_source.running.store(false);
+                        break;
+                    }
+                    const auto completed = std::chrono::steady_clock::now();
+                    do {
+                        next_transmission += application_update_period;
+                    } while (next_transmission <= completed);
+                    ap::waitForPeriodicRelease(next_transmission);
+                }
+            });
+        } catch (const std::system_error& error) {
+            std::cerr << "Failed to start simulation sensor source. " << error.what() << std::endl;
+            arinc_sensor_adapter->stopReception();
+            fcc->disconnectARINC653HealthMonitor();
+            arinc653_health_monitor.stop();
+            return 1;
+        }
+    }
+
     const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>
         active_sensor_buses = {primary_sensor_bus, secondary_sensor_bus};
-    if (!waitForSensorInputReady(*arinc_sensor_adapter, active_sensor_buses)) {
+    if (!waitForSensorInputReady(*arinc_sensor_adapter, *sensor_interface, active_sensor_buses) ||
+        !sensor_interface->executePowerOnSelfTest().overall_pass) {
         std::cerr << "Required redundant sensor data is not ready" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
                         "Required redundant sensor data is not ready");
@@ -919,21 +998,24 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    constexpr auto maximum_fusion_pipeline_age = std::chrono::milliseconds(50);
+    constexpr auto maximum_fusion_pipeline_age = FlightControlComputer::maximum_publication_age;
     const std::array<std::string, 2> fusion_source_ids = {
         runtime_config.primary_sensor_bus,
         runtime_config.secondary_sensor_bus};
     const auto collect_independent_fusion_inputs = [&]() {
         std::vector<DataFusionManager::SensorChannelInput> source_inputs;
         source_inputs.reserve(fusion_source_ids.size());
-        const auto now = std::chrono::steady_clock::now();
-        for (const std::string& source_id : fusion_source_ids) {
+        for (std::size_t index = 0; index < fusion_source_ids.size(); ++index) {
+            const auto& source_id = fusion_source_ids[index];
             DataFusionManager::SensorChannelInput channel;
             channel.source_id = source_id;
+            channel.physical_aoa_sensor_id = index == 0
+                ? runtime_config.primary_aoa_sensor_id : runtime_config.secondary_aoa_sensor_id;
             channel.sensor_data.fusion_metadata.source_id = source_id;
             const auto source_data =
                 arinc_sensor_adapter->getValidatedSensorDataForSource(source_id);
             if (source_data) {
+                const auto now = std::chrono::steady_clock::now();
                 channel.sensor_data = *source_data;
                 channel.valid = source_data->timestamp != TimePoint() &&
                     now >= source_data->timestamp &&
@@ -942,6 +1024,24 @@ int main(int argc, char** argv) {
             source_inputs.push_back(std::move(channel));
         }
         return source_inputs;
+    };
+    // The fusion task is the only writer. Pair its publication with the
+    // exact bus samples used by that update before readers can consume it.
+    const auto publish_control_state = [&](const auto& inputs) {
+        const auto status = data_fusion->updateWithIndependentSources(inputs);
+        if (status != StatusCode::OK) {
+            return status;
+        }
+        const auto publication = data_fusion->getLatestPublishedState();
+        if (!publication) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        std::vector<SensorData> channels;
+        channels.reserve(inputs.size());
+        for (const auto& input : inputs) {
+            channels.push_back(input.sensor_data);
+        }
+        return fcc->updatePublishedAircraftState(*publication, channels);
     };
     const std::vector<DataFusionManager::SensorChannelInput>
         initial_fusion_inputs = collect_independent_fusion_inputs();
@@ -961,11 +1061,10 @@ int main(int argc, char** argv) {
         initial_fusion_time - initial_fusion_timestamp <
             maximum_fusion_pipeline_age;
     const StatusCode initial_fusion_status = initial_fusion_inputs_fresh
-        ? data_fusion->updateWithIndependentSources(initial_fusion_inputs)
+        ? publish_control_state(initial_fusion_inputs)
         : StatusCode::ERROR_TIMING_VIOLATION;
     if (initial_fusion_status != StatusCode::OK ||
-        !data_fusion->isLatestPublishedStateFresh(
-            maximum_fusion_pipeline_age)) {
+        !fcc->getPublishedAircraftState()) {
         std::cerr << "Failed to publish an initial fresh fused aircraft state"
                   << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
@@ -1011,7 +1110,7 @@ int main(int argc, char** argv) {
                 fusion_start_time - newest_source_timestamp <
                     maximum_fusion_pipeline_age;
             const StatusCode fusion_status = input_is_fresh
-                ? data_fusion->updateWithIndependentSources(source_inputs)
+                ? publish_control_state(source_inputs)
                 : StatusCode::ERROR_TIMING_VIOLATION;
 
             if (fusion_status != previous_fusion_status) {
@@ -1033,7 +1132,7 @@ int main(int argc, char** argv) {
                                     "Scheduled fused state exceeded the 50 ms sensor pipeline limit");
                 }
             }
-        });
+        }, initial_fusion_timestamp);
     if (fusion_task_registration != TaskRegistrationStatus::SUCCESS) {
         std::cerr << "Failed to register the data fusion task with the RTOS scheduler"
                   << std::endl;
@@ -1046,79 +1145,50 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const auto unregister_data_fusion_task = [&]() {
-        if (!rtos_scheduler.unregisterTaskFunction("data_fusion")) {
-            AP_LOG_WARNING(Subsystem::RTOS,
-                           "Data fusion task callback was not registered during shutdown");
+    // Stop consumers before releasing the producer and its captured input channels.
+    const auto stop_control_runtime = [&]() {
+        bool stopped = true;
+        if (fcc->stop() != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC did not stop cleanly");
+            stopped = false;
         }
+        if (!stopRTOS()) {
+            AP_LOG_ERROR(Subsystem::RTOS, "RTOS runtime did not stop cleanly");
+            stopped = false;
+        }
+        if (!rtos_scheduler.unregisterTaskFunction("data_fusion")) {
+            AP_LOG_ERROR(Subsystem::RTOS, "Unable to release the data fusion task");
+            stopped = false;
+        }
+        simulation_source.stop();
+        if (arinc_sensor_adapter->stopReception() != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::SENSOR_INTERFACE, "Sensor reception did not stop cleanly");
+            stopped = false;
+        }
+        fcc->disconnectARINC653HealthMonitor();
+        arinc653_health_monitor.stop();
+        return stopped;
     };
 
-    if (fcc->startWithRTOS() != StatusCode::OK) {
-        std::cerr << "Failed to start flight control computer" << std::endl;
-        arinc_sensor_adapter->stopReception();
-        unregister_data_fusion_task();
-        stopRTOS();
-        fcc->disconnectARINC653HealthMonitor();
-        arinc653_health_monitor.stop();
-        return 1;
-    }
-
-    if (afdm->registerWithScheduler() != StatusCode::OK) {
-        std::cerr << "Failed to register flight director tasks with the active scheduler"
-                  << std::endl;
+    // Starting the FCC creates the RTOS tasks for all registered callbacks.
+    if (afdm->setScheduledAircraftStateSource(fcc) != StatusCode::OK ||
+        afdm->registerWithScheduler() != StatusCode::OK) {
         AP_LOG_CRITICAL(Subsystem::AUTOPILOT_DIRECTOR,
-                        "Failed to register flight director tasks with the active scheduler");
-        unregister_data_fusion_task();
-        fcc->stop();
-        stopRTOS();
-        arinc_sensor_adapter->stopReception();
-        fcc->disconnectARINC653HealthMonitor();
-        arinc653_health_monitor.stop();
+                        "Failed to register flight director tasks before RTOS startup");
+        stop_control_runtime();
         return 1;
     }
-
+    if (fcc->startWithRTOS() != StatusCode::OK) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL, "Failed to start flight control computer");
+        stop_control_runtime();
+        return 1;
+    }
     if (cockpit_display_status_interface->start() != StatusCode::OK) {
-        std::cerr << "Failed to start cockpit display status path" << std::endl;
-        AP_LOG_ERROR(Subsystem::GENERAL,
-                     "Failed to start cockpit display status path");
-        unregister_data_fusion_task();
-        fcc->stop();
-        stopRTOS();
-        arinc_sensor_adapter->stopReception();
-        fcc->disconnectARINC653HealthMonitor();
-        arinc653_health_monitor.stop();
+        AP_LOG_ERROR(Subsystem::GENERAL, "Failed to start cockpit display status path");
+        stop_control_runtime();
         return 1;
     }
 
-    const double application_update_rate_hz = runtime_config.fcc_update_rate_hz;
-    const auto application_update_period =
-        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(1.0 / application_update_rate_hz));
-
-    std::atomic<bool> simulation_source_running{simulation_mode};
-    std::thread simulation_source_thread;
-    if (simulation_mode) {
-        simulation_source_thread = std::thread([&]() {
-#if defined(__APPLE__)
-        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
-        auto next_transmission = std::chrono::steady_clock::now();
-        const auto source_period = application_update_period;
-
-        while (simulation_source_running.load()) {
-            if (transmitSimulationSensorData() != StatusCode::OK) {
-                std::cerr << "ARINC sensor source transmission failed" << std::endl;
-                AP_LOG_ERROR(Subsystem::GENERAL, "ARINC sensor source transmission failed");
-                simulation_source_running.store(false);
-                break;
-            }
-
-            next_transmission += source_period;
-            std::this_thread::sleep_until(next_transmission);
-        }
-        });
-    }
-    
     std::cout << "All components initialized and started successfully." << std::endl;
     std::cout << "Autopilot System is now running..." << std::endl;
     
@@ -1136,8 +1206,10 @@ int main(int argc, char** argv) {
     std::uint64_t integration_cycle = 0U;
     PilotControlInputAdapter pilot_control_input_adapter;
 
+    int exit_status = 0;
     while (shutdown_requested == 0) {
-        if (simulation_mode && !simulation_source_running.load()) {
+        if (simulation_mode && !simulation_source.running.load()) {
+            exit_status = 1;
             AP_LOG_CRITICAL(Subsystem::GENERAL,
                             "Simulation sensor source stopped unexpectedly");
             break;
@@ -1175,17 +1247,16 @@ int main(int argc, char** argv) {
             std::cout << "  Max Bank Angle: " << aircraft_config.envelope_limits.max_bank_angle_deg.soft_limit << " degrees" << std::endl;
         }
         
-        const auto state_publication = data_fusion->getLatestPublishedState();
-        if (!state_publication ||
-            !data_fusion->isLatestPublishedStateFresh(
-                maximum_fusion_pipeline_age)) {
+        const auto state_snapshot = fcc->getPublishedAircraftState();
+        if (!state_snapshot) {
+            exit_status = 1;
             AP_LOG_CRITICAL(Subsystem::GENERAL,
                             "No fresh authoritative aircraft state is available");
             afdm->disengageAutopilot();
             break;
         }
 
-        const AircraftState& fused_state = state_publication->state;
+        const AircraftState& fused_state = *state_snapshot;
 
         for (const ReceivedDisplayMessage& message :
              cockpit_display_driver->receiveMessages(std::chrono::milliseconds(0))) {
@@ -1208,11 +1279,9 @@ int main(int argc, char** argv) {
                          "FCC pilot input update failed");
         }
 
-        const StatusCode snapshot_status =
-            afdm->updateScheduledInputSnapshot(fused_state, pilot_input);
-        if (snapshot_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
-                         "Flight director input snapshot update failed");
+        if (pilot_control_input_adapter.hasReceivedInput() &&
+            afdm->updateScheduledPilotInput(pilot_input) != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR, "Flight director pilot input update failed");
         }
 
         warning_system->update(loop_period_seconds);
@@ -1305,26 +1374,32 @@ int main(int argc, char** argv) {
         if (next_integration_time <= now) {
             next_integration_time = now + application_integration_period;
         }
-        std::this_thread::sleep_until(next_integration_time);
+        ap::waitForPeriodicRelease(next_integration_time);
     }
 
-    simulation_source_running.store(false);
-    if (simulation_source_thread.joinable()) {
-        simulation_source_thread.join();
+    if (!stop_control_runtime()) {
+        exit_status = 1;
     }
-
-    unregister_data_fusion_task();
-    arinc_sensor_adapter->stopReception();
-
-    // Stop the FCC
-    const StatusCode fcc_stop_status = fcc->stop();
-    if (fcc_stop_status != StatusCode::OK) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "FCC did not stop cleanly");
-    }
-    if (!stopRTOS()) {
-        AP_LOG_ERROR(Subsystem::RTOS,
-                     "RTOS runtime did not stop cleanly");
+    if (simulation_mode) {
+        const auto monitors = fcc->getCertificationManager();
+        const auto performance = monitors->getPerformanceMonitor();
+        if (performance->stopContinuousMonitoring() != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Unable to finish simulation measurements");
+            exit_status = 1;
+        }
+        const auto latest = data_fusion->getLatestPublishedState();
+        const auto validation = afdm->getSensorValidationStatistics();
+        const auto delays = monitors->getLoopDelayValidator()->getStatistics();
+        std::ostringstream report;
+        report << "Simulation recorded " << integration_cycle << " application cycles, "
+               << (latest ? latest->sequence_number : 0) << " state publications, "
+               << validation.successful_validations << " successful director validations, "
+               << validation.failed_validations << " rejected director inputs, "
+               << delays.total_measurements << " sensor to actuator samples, "
+               << delays.violations << " delay violations, "
+               << delays.max_delay << " ms maximum delay and "
+               << performance->getLostObservationCount() << " lost observations.";
+        std::cout << report.str() << std::endl;
     }
     cockpit_display_driver->stop();
     cockpit_display.disconnectDisplayOutput();
@@ -1334,8 +1409,6 @@ int main(int argc, char** argv) {
     cockpit_display_bus->shutdown();
     cockpit_display_driver->shutdown();
     afdm_fcc_command_interface->shutdown();
-    fcc->disconnectARINC653HealthMonitor();
-    arinc653_health_monitor.stop();
 
     sensor_interface->setSensorHealthReportCallback({});
     if (sensor_health_maintenance_interface->shutdown() != StatusCode::SUCCESS) {
@@ -1359,5 +1432,5 @@ int main(int argc, char** argv) {
     std::cout << "\nAutopilot System shutting down..." << std::endl;
     AP_LOG_INFO(Subsystem::GENERAL, "Autopilot System shutting down");
     
-    return 0;
+    return exit_status;
 }

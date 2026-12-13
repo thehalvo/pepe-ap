@@ -46,8 +46,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         -Wextra
         -Wpedantic
         -Werror
-        -fprofile-arcs
-        -ftest-coverage
         -g
     )
 elseif(CMAKE_BUILD_TYPE STREQUAL "Release")

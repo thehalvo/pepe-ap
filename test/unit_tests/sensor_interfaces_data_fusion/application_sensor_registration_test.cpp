@@ -4,6 +4,7 @@
 #include <chrono>
 #include <gtest/gtest.h>
 #include <vector>
+#include <thread>
 
 namespace ap {
 namespace test {
@@ -273,6 +274,102 @@ TEST(ApplicationSensorRegistrationTest, TracksConfiguredIndependentAoAProbesAtRu
               StatusCode::OK);
     EXPECT_TRUE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
     EXPECT_EQ(sensor_interface.getSensorFaultStatus() & 0x40U, 0U);
+}
+
+TEST(ApplicationSensorRegistrationTest, LaterAttitudeWordsDoNotAdvanceAirspeedAcquisitionTime) {
+    RecordProperty("requirements", "FR-FCC-02 IR-FCC-01 FR-SIF-06 DR-SIF-01 VR-SIF-01");
+    SensorInterface sensors;
+    ASSERT_EQ(registerApplicationBusSensors(sensors, "left", "right", "probe_a", "probe_b"),
+              StatusCode::OK);
+    ASSERT_EQ(sensors.initialize(), StatusCode::OK);
+    sensors.enable200msValidation(true);
+    const auto time = std::chrono::steady_clock::now() - std::chrono::milliseconds(40);
+    for (int i = 0; i < 3; ++i) {
+        auto sample = makeBusSourceData(215.0, 40.0);
+        sample.timestamp = sample.state.timestamp = time + std::chrono::milliseconds(10 * i);
+        sample.state.attitude.pitch += 0.01 * i;
+        const std::vector<SensorInterface::RedundantSourceSample> pair = {
+            {"left", sample, time}, {"right", sample, time}};
+        ASSERT_EQ(sensors.updateFromRedundantSources(pair, sample, time), StatusCode::OK);
+    }
+    const auto status = sensors.getValidationManager().getValidationState("airspeed_primary");
+    EXPECT_EQ(status.total_validations, 1);
+    EXPECT_EQ(status.last_valid_time, time);
+    const auto accepted = sensors.getSensorData();
+    EXPECT_EQ(accepted.state.oldest_contributing_sample, time);
+    size_t air_data_sources = 0;
+    for (const auto& source : sensors.getSensorSourceRuntimeStatus()) {
+        if (source.type != SensorInterface::SensorSourceType::AIR_DATA) continue;
+        ++air_data_sources;
+        EXPECT_EQ(source.accepted_updates, 1U);
+        EXPECT_EQ(source.last_update, time);
+    }
+    EXPECT_EQ(air_data_sources, 2U);
+    const auto latest = makeBusSourceData(215.0, 40.0);
+    const auto expired = latest.timestamp - std::chrono::milliseconds(250);
+    const std::vector<SensorInterface::RedundantSourceSample> pair = {
+        {"left", latest, expired}, {"right", latest, expired}};
+    sensors.enableFallbackManagement(false);
+    EXPECT_EQ(sensors.updateFromRedundantSources(pair, latest, expired),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(sensors.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_EQ(sensors.getSensorData().timestamp, accepted.timestamp);
+    EXPECT_EQ(sensors.getValidationManager().getValidationState("airspeed_primary").last_valid_time,
+              time);
+}
+
+TEST(ApplicationSensorRegistrationTest, StartupAndPeriodicChecksRequireLiveBusMeasurements) {
+    RecordProperty("requirements", "FR-FCC-02 SR-SIF-04 SR-SIF-05 SR-SIF-06 DR-FCC-06");
+    SensorInterface sensors;
+    SensorPowerOnSelfTest post;
+    const auto empty = post.executePOST(sensors);
+    EXPECT_EQ(empty.tests_run, 0);
+    EXPECT_FALSE(empty.overall_pass);
+    EXPECT_FALSE(post.allCriticalSensorsPassed());
+    ASSERT_EQ(registerApplicationBusSensors(sensors, "left", "right", "probe_a", "probe_b"),
+              StatusCode::OK);
+    ASSERT_EQ(sensors.initialize(), StatusCode::OK);
+    EXPECT_FALSE(post.executePOST(sensors).overall_pass);
+    EXPECT_FALSE(sensors.runBuiltInTests());
+    EXPECT_EQ(sensors.getValidAirDataSensorCount(), 0);
+    EXPECT_EQ(sensors.getValidInertialSensorCount(), 0);
+
+    const auto left = makeBusSourceData(215.0, 40.0);
+    const auto right = makeBusSourceData(215.5, 40.001);
+    const std::vector<SensorInterface::RedundantSourceSample> pair = {
+        {"left", left}, {"right", right}};
+    ASSERT_EQ(sensors.updateFromRedundantSources(pair, right), StatusCode::OK);
+    const auto startup = sensors.executePowerOnSelfTest();
+    ASSERT_TRUE(startup.overall_pass);
+    EXPECT_EQ(startup.tests_run, 9);
+    EXPECT_EQ(startup.tests_passed, startup.tests_run);
+    EXPECT_EQ(sensors.getValidAirDataSensorCount(), 2);
+    EXPECT_EQ(sensors.getValidInertialSensorCount(), 2);
+    EXPECT_TRUE(sensors.runBuiltInTests());
+    ASSERT_TRUE(post.executePOST(sensors).overall_pass);
+    EXPECT_TRUE(post.allCriticalSensorsPassed());
+
+    std::this_thread::sleep_until(right.timestamp + std::chrono::milliseconds(201));
+    EXPECT_FALSE(sensors.runBuiltInTests());
+    EXPECT_FALSE(sensors.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_NE(sensors.getSensorFaultStatus() & 0x40U, 0U);
+    EXPECT_EQ(sensors.getValidAirDataSensorCount(), 0);
+    EXPECT_EQ(sensors.getValidInertialSensorCount(), 0);
+    for (const auto& source : sensors.getSensorSourceRuntimeStatus()) {
+        EXPECT_FALSE(source.valid);
+        EXPECT_FALSE(source.fresh);
+    }
+    EXPECT_FALSE(post.executePOST(sensors).overall_pass);
+    EXPECT_FALSE(post.allCriticalSensorsPassed());
+
+    const auto recovered = makeBusSourceData(215.0, 40.0);
+    ASSERT_EQ(sensors.updateFromRedundantSources({{"left", recovered}}, recovered),
+              StatusCode::OK);
+    EXPECT_EQ(sensors.getValidAirDataSensorCount(), 1);
+    EXPECT_EQ(sensors.getValidInertialSensorCount(), 1);
+    EXPECT_TRUE(sensors.runBuiltInTests());
+    EXPECT_FALSE(sensors.isRuntimeBusSensorRedundancyCompliant());
+    EXPECT_FALSE(post.executePOST(sensors).overall_pass);
 }
 
 TEST(ApplicationSensorRegistrationTest, RunsAnomalyDetectionOnRedundantBusData) {

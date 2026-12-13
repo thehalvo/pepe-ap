@@ -1214,7 +1214,7 @@ StatusCode AutolandSystem::update(const AircraftState& aircraft_state,
         const bool available = aircraft_state.sensor_validity_flags != 0U;
         sensors.airspeed_valid = available && sources.any_airspeed_valid &&
             (sources.airspeed_primary_valid || sources.airspeed_secondary_valid ||
-             sources.airspeed_standby_valid) && std::isfinite(aircraft_state.airspeed);
+             sources.hasValidStandbyAirspeed()) && std::isfinite(aircraft_state.airspeed);
         sensors.altitude_valid = available && std::isfinite(aircraft_state.altitude);
         sensors.attitude_valid = available && std::isfinite(aircraft_state.attitude.pitch) &&
             std::isfinite(aircraft_state.attitude.roll) && std::isfinite(aircraft_state.attitude.yaw);

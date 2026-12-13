@@ -417,8 +417,9 @@ private:
     mutable std::mutex metrics_mutex_;
     PerformanceMetrics metrics_;
     
-    // Communication queues
-    std::queue<MaintenanceMessage> outgoing_queue_;
+    // Outgoing messages use the bounded transport queue.
+    std::mutex transmission_mutex_;
+    std::mutex lifecycle_mutex_;
     std::queue<std::pair<TimePoint, std::vector<uint32_t>>> incoming_queue_;
     
     // State

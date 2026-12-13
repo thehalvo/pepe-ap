@@ -621,7 +621,7 @@ void SPSSensorFusionProvider::updateAirspeedChannels(const SensorData& sensor_da
     airspeed_channels_.push_back(secondary);
 
     // Standby airspeed
-    if (sensor_status.airspeed_standby_valid) {
+    if (sensor_status.hasValidStandbyAirspeed()) {
         SPSSensorChannelData standby;
         standby.sensor_id = "AIRSPEED_STANDBY";
         standby.source_type = SPSSensorSource::TERTIARY;

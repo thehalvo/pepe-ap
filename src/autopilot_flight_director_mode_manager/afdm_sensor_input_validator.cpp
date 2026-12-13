@@ -1,4 +1,5 @@
 #include "afdm_sensor_input_validator.h"
+#include "aircraft_state_publisher.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -83,22 +84,28 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
         return result;
     }
 
-    // Get previous state for rate validation
-    AircraftState previous_state;
-    double dt_seconds = 0.02;  // Default 50Hz update rate
-
-    if (!state_history_.empty()) {
-        auto& last_entry = state_history_.back();
-        previous_state = last_entry.state;
-        auto time_diff = validation_start - last_entry.timestamp;
-        dt_seconds = std::chrono::duration<double>(time_diff).count();
-
-        // Sanity check on dt
-        if (dt_seconds < 0.001) dt_seconds = 0.001;
-        if (dt_seconds > 1.0) dt_seconds = 1.0;
-    } else {
-        previous_state = state;  // First validation, use current state
+    // Scheduled tasks may run close together despite observing different
+    // acquisitions. Use measurement intervals for published data and keep
+    // callback timing only for direct inputs without a publication clock.
+    const bool published = state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    const bool fresh_at_receipt = AircraftStatePublisher::isFreshForControl(state, validation_start);
+    const bool same_clock = !state_history_.empty() &&
+        published == (state_history_.back().state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE);
+    const auto& previous_state = same_clock ? state_history_.back().state : state;
+    double dt_seconds = 0.0;
+    bool ordered = true;
+    if (same_clock && fresh_at_receipt) {
+        const auto sample_time = published ? state.timestamp : validation_start;
+        dt_seconds = std::chrono::duration<double>(
+            sample_time - state_history_.back().timestamp).count();
+        if (published) {
+            ordered = dt_seconds >= EPSILON;
+        } else {
+            dt_seconds = std::clamp(dt_seconds, 0.001, 1.0);
+        }
     }
+    const bool compare_to_history = same_clock && fresh_at_receipt && ordered &&
+                                    (published || last_result_.all_valid);
 
     // =========================================================================
     // Range Validation per DR-SIF-01
@@ -223,7 +230,7 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     // Rate of Change Validation per DR-SIF-01
     // =========================================================================
 
-    if (!state_history_.empty() && last_result_.all_valid) {
+    if (compare_to_history) {
         // Airspeed rate validation
         auto airspeed_rate_result = validateRateOfChange(
             "airspeed",
@@ -295,7 +302,7 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     const bool all_airspeed_channels_invalid =
         !state.sensor_status.airspeed_primary_valid &&
         !state.sensor_status.airspeed_secondary_valid &&
-        !state.sensor_status.airspeed_standby_valid;
+        !state.sensor_status.hasValidStandbyAirspeed();
     const bool critical_sensor_status_invalid =
         state.sensor_validity_flags == 0U ||
         state.sensor_status.all_aoa_invalid ||
@@ -311,7 +318,7 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     }
 
     // Attitude vs angular rate consistency
-    if (!state_history_.empty() && last_result_.all_valid) {
+    if (compare_to_history) {
         result.attitude_rate_consistent = validateAttitudeRateConsistency(
             state.attitude,
             state.pitch_rate,
@@ -340,20 +347,21 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
 
     // Ground track vs heading consistency
     if (state.ground_speed > 50.0 && state.airspeed > 50.0) {
-        result.ground_track_heading_consistent = validateTrackHeadingConsistency(
-            state.track,
-            state.heading,
-            state.ground_speed,
-            state.airspeed);
+        const bool missing_track = state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+                                   !state.track_valid;
+        result.ground_track_heading_consistent = !missing_track &&
+            validateTrackHeadingConsistency(state.track, state.heading,
+                                            state.ground_speed, state.airspeed);
         if (!result.ground_track_heading_consistent) {
             result.failures.push_back(ValidationFailureType::CONSISTENCY_FAILED);
-            result.failure_descriptions.push_back(
-                "Ground track and heading inconsistent beyond wind effects");
+            result.failure_descriptions.push_back(missing_track
+                ? "Ground track unavailable for heading consistency check"
+                : "Ground track and heading inconsistent beyond wind effects");
         }
     }
 
     // Energy balance validation
-    if (!state_history_.empty() && last_result_.all_valid && state.airspeed > 80.0) {
+    if (compare_to_history && state.airspeed > 80.0) {
         result.energy_balance_valid = validateEnergyBalance(
             state.airspeed,
             state.altitude,
@@ -426,7 +434,20 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     // Update State History and Statistics
     // =========================================================================
 
-    updateStateHistory(state);
+    if (!fresh_at_receipt || !ordered ||
+        !AircraftStatePublisher::isFreshForControl(state, validation_end)) {
+        result.all_valid = false;
+        result.critical_valid = false;
+        result.overall_confidence = 0.0;
+        result.failures.push_back(ValidationFailureType::STALE_DATA);
+        result.failure_descriptions.push_back(ordered
+            ? "Published state is outside the sensor age limit"
+            : "Published measurement time did not advance");
+    } else if (!published || result.all_valid) {
+        // A rejected publication must not become the next rate reference.
+        if (!same_clock) state_history_.clear();
+        updateStateHistory(state);
+    }
     updateStatistics(result);
 
     // Store last result
@@ -807,7 +828,8 @@ bool AFDMSensorInputValidator::validateEnergyBalance(
 void AFDMSensorInputValidator::updateStateHistory(const AircraftState& state) {
     StateHistoryEntry entry;
     entry.state = state;
-    entry.timestamp = std::chrono::steady_clock::now();
+    entry.timestamp = state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE
+        ? state.timestamp : std::chrono::steady_clock::now();
 
     state_history_.push_back(entry);
 

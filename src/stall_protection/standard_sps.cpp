@@ -575,7 +575,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         sensor_status.airspeed_secondary_valid =
             sensor_status.airspeed_secondary_valid && has_valid_airspeed;
         sensor_status.airspeed_standby_valid =
-            sensor_status.airspeed_standby_valid && has_valid_airspeed;
+            sensor_status.hasValidStandbyAirspeed() && has_valid_airspeed;
         sensor_status.updateAggregateStatus();
 
         const StatusCode fusion_status =

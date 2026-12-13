@@ -11,6 +11,16 @@ namespace ap {
 
 class AircraftStatePublisher {
 public:
+    static constexpr auto maximum_control_state_age = std::chrono::milliseconds(50);
+
+    static bool isFreshForControl(
+        const AircraftState& state, TimePoint now = std::chrono::steady_clock::now()) {
+        return state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+               (state.oldest_contributing_sample != TimePoint{} &&
+                state.oldest_contributing_sample <= state.timestamp && state.timestamp <= now &&
+                state.oldest_contributing_sample > now - maximum_control_state_age);
+    }
+
     StatusCode publish(const AircraftState& state,
                        const SensorFusionMetadata& metadata);
 
@@ -23,10 +33,14 @@ public:
 
     void reset();
 
-private:
+    static bool hasValidCriticalSensors(const AircraftState& state);
+    static StatusCode validateControlSource(const SensorData& sample,
+                                           const std::string& source_id,
+                                           TimePoint now);
     static bool isValidPublication(const AircraftState& state,
                                    const SensorFusionMetadata& metadata);
 
+private:
     mutable std::mutex mutex_;
     std::optional<AircraftStatePublication> latest_publication_;
     uint64_t next_sequence_number_ = 1;

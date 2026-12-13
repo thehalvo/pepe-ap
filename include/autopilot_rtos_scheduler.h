@@ -59,6 +59,8 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <chrono>
+#include <optional>
 
 namespace ap {
 
@@ -252,9 +254,11 @@ public:
         uint32_t stack_size,
         AutopilotTaskFunction task_function);
 
+    // The optional acquisition time anchors the periodic fusion and control tasks.
     TaskRegistrationStatus registerTaskFunction(
         const std::string& name,
-        AutopilotTaskFunction task_function);
+        AutopilotTaskFunction task_function,
+        std::optional<std::chrono::steady_clock::time_point> first_acquisition = std::nullopt);
 
     bool unregisterTaskFunction(const std::string& name);
 
@@ -335,11 +339,13 @@ private:
     void createBackgroundTasks();
 
     void executeTask(const std::string& task_name);
-    std::function<void()> createTaskWrapper(const RTOSTaskConfig& config);
+    std::function<void()> createTaskWrapper(const RTOSTaskConfig& config,
+                                            uint32_t epoch, bool coordinate_control);
 
     RTOSSystemInterface* rtos_;
     std::vector<RTOSTaskConfig> task_configs_;
     std::map<std::string, AutopilotTaskFunction> task_functions_;
+    std::optional<std::chrono::steady_clock::time_point> fusion_acquisition_;
     std::map<std::string, uint32_t> task_wcets_ms_;
     mutable std::mutex task_function_mutex_;
     std::condition_variable task_function_cv_;

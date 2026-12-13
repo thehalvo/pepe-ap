@@ -252,6 +252,13 @@ public:
     const FCCHardwareConfig& getConfig() const { return config_; }
 
 private:
+    friend class MultiFCCHardwareArchitecture;
+    ControlCommands processChannelInput(const SensorData& channel_data,
+                                        AutopilotMode mode,
+                                        const FMSGuidanceTargets& guidance,
+                                        uint64_t input_sequence,
+                                        const SensorData* publication);
+
     /**
      * @brief Monitor hardware health
      */
@@ -441,6 +448,12 @@ public:
     bool runSystemTest();
 
 private:
+    friend class FlightControlComputer;
+    ControlCommands processChannelInputs(const std::vector<SensorData>& channel_data,
+                                         AutopilotMode mode,
+                                         const FMSGuidanceTargets& guidance,
+                                         const SensorData* publication);
+
     /**
      * @brief Perform voting on control commands from all instances
      * @param commands Commands from each instance

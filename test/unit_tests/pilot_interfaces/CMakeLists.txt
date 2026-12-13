@@ -59,18 +59,6 @@ set_target_properties(mcp_mode_input_test PROPERTIES
 
 add_test(NAME MCPModeInputTest COMMAND mcp_mode_input_test)
 
-# DO-178C coverage options
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_options(mcp_fault_handler_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-    target_link_options(mcp_fault_handler_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-endif()
-
 # MCP Lamp Driver Test
 add_executable(mcp_lamp_driver_test
     mcp_lamp_driver_test.cpp
@@ -99,18 +87,6 @@ set_target_properties(mcp_lamp_driver_test PROPERTIES
 
 # Add to CTest
 add_test(NAME MCPLampDriverTest COMMAND mcp_lamp_driver_test)
-
-# DO-178C coverage options
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_options(mcp_lamp_driver_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-    target_link_options(mcp_lamp_driver_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-endif()
 
 # ARINC 664 Display Driver Test (IR-AFDM-03)
 add_executable(arinc664_display_driver_test
@@ -142,18 +118,6 @@ set_target_properties(arinc664_display_driver_test PROPERTIES
 
 # Add to CTest
 add_test(NAME ARINC664DisplayDriverTest COMMAND arinc664_display_driver_test)
-
-# DO-178C coverage options
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_options(arinc664_display_driver_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-    target_link_options(arinc664_display_driver_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-endif()
 
 # FEP Display Status Integration Test (IR-FEP-03)
 add_executable(fep_display_status_integration_test
@@ -213,15 +177,3 @@ set_target_properties(cockpit_sensor_failure_annunciation_test PROPERTIES
 
 add_test(NAME CockpitSensorFailureAnnunciationTest
     COMMAND cockpit_sensor_failure_annunciation_test)
-
-# DO-178C coverage options
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    target_compile_options(fep_display_status_integration_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-    target_link_options(fep_display_status_integration_test PRIVATE
-        -fprofile-arcs
-        -ftest-coverage
-    )
-endif()

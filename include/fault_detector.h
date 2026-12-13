@@ -56,6 +56,10 @@ struct FaultStatus {
  */
 class FaultDetector {
 public:
+    static constexpr double SENSOR_TOLERANCE_AIRSPEED = 5.0;
+    static constexpr double SENSOR_TOLERANCE_ALTITUDE = 100.0;
+    static constexpr double SENSOR_TOLERANCE_ATTITUDE = 2.0;
+
     struct RealtimeFaultReport {
         uint64_t fault_flags = 0;
         FaultSeverity highest_severity = FaultSeverity::NONE;
@@ -485,9 +489,6 @@ private:
     static constexpr Degrees CRITICAL_AOA = 20.0;                // Critical angle of attack
     
     // Cross-channel comparison tolerances
-    static constexpr double SENSOR_TOLERANCE_AIRSPEED = 5.0;     // ±5 knots
-    static constexpr double SENSOR_TOLERANCE_ALTITUDE = 100.0;   // ±100 feet
-    static constexpr double SENSOR_TOLERANCE_ATTITUDE = 2.0;     // ±2 degrees
     static constexpr double COMMAND_TOLERANCE = 0.1;             // ±0.1 for control commands
     
     // Fault detection statistics

@@ -1,18 +1,125 @@
 #include "sensor_interface.h"
+#include "sensor_fallback_manager.h"
 #include "sensor_timing_validation.h"
 #include "data_fusion.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <chrono>
+#include <cmath>
 #include <string>
 #include <thread>
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <limits>
 
 namespace ap {
 namespace test {
+
+TEST(SensorFallbackTiming, DistinguishesGradualMotionFromFrozenMeasurements) {
+    RecordProperty("requirements", "FR-SIF-06 FR-SIF-07 DR-SIF-01");
+    SensorFallbackManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    SensorFallbackManager::FallbackConfig config{};
+    config.sensor_type = "airspeed";
+    config.primary_sensor_ids = {"pitot"};
+    config.fallback_sensor_ids = {"backup"};
+    config.default_safe_value = 200.0;
+    ASSERT_EQ(manager.configureFallback(config), StatusCode::OK);
+    SensorData sample;
+    sample.airspeed_valid = true;
+    sample.timestamp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    SensorData output;
+    using Failure = SensorFallbackManager::FailureMode;
+    const auto observe = [&] {
+        SensorData backup = sample;
+        backup.state.airspeed = 215.0;
+        backup.timestamp = std::chrono::steady_clock::now();
+        backup.fusion_metadata.source_id = "backup";
+        EXPECT_EQ(manager.processSensorData("airspeed", sample, {sample, backup}, output), StatusCode::OK);
+        return manager.getSensorHealth("pitot").current_failure_mode;
+    };
+    for (size_t index = 0; index < 60; ++index) {
+        sample.timestamp += std::chrono::milliseconds(20);
+        sample.state.airspeed = 210.0 + index / 16.0;
+        EXPECT_EQ(observe(), Failure::NO_FAILURE);
+        EXPECT_DOUBLE_EQ(output.state.airspeed, sample.state.airspeed);
+    }
+    // Repeated polls of the same reading cannot create new measurements.
+    for (size_t index = 0; index < 30; ++index) {
+        EXPECT_EQ(observe(), Failure::NO_FAILURE);
+    }
+
+    // The peak to trough movement is a full count, split across the two votes.
+    const double center = sample.state.airspeed + 0.25;
+    constexpr std::array<double, 4> offsets{0.0, 0.0625, 0.0, -0.0625};
+    for (size_t i = 0; i < 52; ++i) {
+        sample.state.airspeed = center + offsets[i % offsets.size()];
+        sample.timestamp += std::chrono::milliseconds(20);
+        ASSERT_EQ(observe(), Failure::NO_FAILURE);
+    }
+
+    // Start the stationary interval at a distinct measured speed.
+    sample.state.airspeed += 0.5;
+    sample.timestamp += std::chrono::milliseconds(20);
+    ASSERT_EQ(observe(), Failure::NO_FAILURE);
+    for (size_t index = 1; index < 25; ++index) {
+        sample.timestamp += std::chrono::milliseconds(20);
+        EXPECT_EQ(observe(), Failure::NO_FAILURE);
+    }
+    sample.timestamp += std::chrono::milliseconds(20);
+    EXPECT_EQ(observe(), Failure::FROZEN_VALUE);
+    EXPECT_DOUBLE_EQ(output.state.airspeed, 215.0);
+    EXPECT_EQ(observe(), Failure::FROZEN_VALUE);
+    sample.timestamp += std::chrono::milliseconds(20);
+    sample.state.airspeed += 0.25;
+    EXPECT_EQ(observe(), Failure::NO_FAILURE);
+    EXPECT_DOUBLE_EQ(output.state.airspeed, sample.state.airspeed);
+}
+
+TEST(SensorFallbackTiming, BindsTheSelectedSensorToItsOwnValidMeasurement) {
+    RecordProperty("requirements", "FR-SIF-07 DR-SIF-01 DR-SIF-02");
+    SensorFallbackManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    SensorFallbackManager::FallbackConfig config{};
+    config.sensor_type = "altitude";
+    config.primary_sensor_ids = {"primary"};
+    config.fallback_sensor_ids = {"alternate", "standby"};
+    config.default_safe_value = 10000.0;
+    ASSERT_EQ(manager.configureFallback(config), StatusCode::OK);
+
+    SensorData primary;
+    primary.airspeed_valid = false;
+    primary.aoa_valid = false;
+    primary.attitude_valid = false;
+    primary.altitude_valid = false;
+    primary.fusion_metadata.source_id = "primary";
+    SensorData backup = primary;
+    backup.altitude_valid = true;
+    backup.timestamp = std::chrono::steady_clock::now();
+    backup.fusion_metadata.source_id = "standby";
+    backup.state.altitude = 12000.0;
+    SensorData stale = backup;
+    stale.fusion_metadata.source_id = "alternate";
+    stale.state.altitude = 11500.0;
+    stale.timestamp -= std::chrono::seconds(1);
+    SensorData output;
+    ASSERT_EQ(manager.processSensorData("altitude", primary, {primary, stale, backup}, output),
+              StatusCode::OK);
+    EXPECT_EQ(manager.getFallbackStatus("altitude").active_sensor_id, "standby");
+    EXPECT_EQ(output.fusion_metadata.source_id, "standby");
+    EXPECT_EQ(output.timestamp, backup.timestamp);
+    EXPECT_DOUBLE_EQ(output.state.altitude, 12000.0);
+    EXPECT_DOUBLE_EQ(output.altitude_ft, 12000.0);
+
+    backup.fusion_metadata.source_id = "primary";
+    ASSERT_EQ(manager.processSensorData("altitude", primary, {primary, stale, backup}, output),
+              StatusCode::OK);
+    EXPECT_EQ(manager.getFallbackStatus("altitude").active_source,
+              SensorFallbackManager::DataSourceType::DEFAULT_SAFE_VALUE);
+    EXPECT_DOUBLE_EQ(output.state.altitude, config.default_safe_value);
+}
 
 /**
  * @brief Mock Air Data Sensor for testing
@@ -96,6 +203,70 @@ private:
     Degrees sideslip_;
     std::chrono::steady_clock::time_point last_update_time_;
 };
+
+TEST(SensorAnomalyTiming, BothBusesScoreTheMeasuredChangeWithTheSameModel) {
+    RecordProperty("requirements", "FR-FCC-02 FR-SIF-06 DR-SIF-01 DR-SIF-02");
+    using Detector = autopilot::SensorAnomalyDetectionEngine;
+    class Sample final : public MockAirDataSensor {
+    public:
+        using MockAirDataSensor::MockAirDataSensor;
+        autopilot::SensorData getSensorData() const override {
+            auto data = MockAirDataSensor::getSensorData();
+            data.value = getAirspeed();
+            return data;
+        }
+    };
+    Detector::Config config;
+    config.enabledAlgorithms = {Detector::DetectionAlgorithm::ISOLATION_FOREST};
+    Detector primary(config);
+    Detector secondary(config);
+    auto a = std::make_shared<Sample>("primary");
+    auto b = std::make_shared<Sample>("secondary");
+    auto other = std::make_shared<Sample>("unrelated");
+    auto observe = [&](double speed) {
+        a->setAirspeed(speed);
+        b->setAirspeed(speed);
+        other->setAirspeed(speed + 100.0);
+        const auto left = primary.detectAnomaly(a, {other, b});
+        const auto right = secondary.detectAnomaly(b);
+        EXPECT_DOUBLE_EQ(left.anomalyScore, right.anomalyScore);
+        EXPECT_EQ(left.isAnomaly, right.isAnomaly);
+        return left;
+    };
+    for (int i = 0; i < 49; ++i) {
+        const auto warmup = observe(240.0 + std::sin(0.4 * i));
+        EXPECT_TRUE(warmup.detectorScores.empty());
+    }
+    const auto trained = observe(240.0 + std::sin(0.4 * 49));
+    ASSERT_EQ(trained.detectorScores.count("isolation_score"), 1U);
+    const auto normal = observe(240.0 + std::sin(0.4 * 50));
+    const auto spike = observe(320.0);
+    EXPECT_FALSE(normal.isAnomaly);
+    EXPECT_GT(spike.anomalyScore, normal.anomalyScore);
+    EXPECT_EQ(spike.isAnomaly, spike.anomalyScore > config.anomalyThreshold);
+    EXPECT_LT(observe(240.0).anomalyScore, 1.0);
+
+    // A statistical score cannot clear a physically impossible rate.
+    SensorValidationManager manager;
+    ASSERT_EQ(manager.initialize(std::make_shared<SensorReasonablenessBounds>()), StatusCode::OK);
+    SensorValidationManager::ValidationConfig validation{};
+    validation.sensor_type = "airspeed";
+    validation.enable_rate_check = true;
+    validation.consecutive_failures_allowed = 3;
+    ASSERT_EQ(manager.configureValidation(validation), StatusCode::OK);
+    const auto latest = std::chrono::steady_clock::now();
+    const auto validate = [&](double speed, TimePoint acquired) {
+        SensorData measurement{};
+        measurement.airspeed_valid = true;
+        measurement.timestamp = measurement.state.timestamp = acquired;
+        measurement.state.airspeed = measurement.airspeed_knots = speed;
+        return manager.validateSensorData("primary", "airspeed", measurement, acquired);
+    };
+    ASSERT_TRUE(validate(normal.actualValue, latest - std::chrono::milliseconds(20)).is_valid);
+    const auto rejected = validate(spike.actualValue, latest);
+    EXPECT_FALSE(rejected.is_valid);
+    EXPECT_EQ(rejected.failure_type, SensorValidationManager::ValidationFailureType::RATE_EXCEEDED);
+}
 
 /**
  * @brief Mock Inertial Sensor for testing

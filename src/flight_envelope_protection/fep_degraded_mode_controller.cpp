@@ -256,9 +256,13 @@ void FEPDegradedModeController::updateAirspeedSensorHealth(const AircraftState& 
 
     // Primary airspeed sensor
     auto& primary = sensor_health_[FEPSensorType::AIRSPEED_PRIMARY];
-    const double primary_confidence = sensor_status.airspeed_degraded ? 0.4 : 1.0;
+    const double primary_confidence = sensor_status.independent_quality_available
+        ? sensor_status.airspeed_primary_quality
+        : (sensor_status.airspeed_degraded ? 0.4 : 1.0);
+    const double secondary_confidence = sensor_status.independent_quality_available
+        ? sensor_status.airspeed_secondary_quality : 0.95;
     if (sensor_status.airspeed_primary_valid && isValidAirspeed(primary_value) &&
-        primary_confidence >= degraded_config_.min_confidence_threshold) {
+        primary_confidence <= 1.0 && primary_confidence >= degraded_config_.min_confidence_threshold) {
         primary.is_valid = true;
         primary.current_value = primary_value;
         primary.last_valid_value = primary_value;
@@ -282,12 +286,12 @@ void FEPDegradedModeController::updateAirspeedSensorHealth(const AircraftState& 
         secondary.confidence = 0.0;
         secondary.consecutive_failures = 0;
     } else if (sensor_status.airspeed_secondary_valid && isValidAirspeed(secondary_value) &&
-        0.95 >= degraded_config_.min_confidence_threshold) {
+        secondary_confidence <= 1.0 && secondary_confidence >= degraded_config_.min_confidence_threshold) {
         secondary.is_valid = true;
         secondary.current_value = secondary_value;
         secondary.last_valid_value = secondary_value;
         secondary.last_valid_time = now;
-        secondary.confidence = 0.95;
+        secondary.confidence = secondary_confidence;
         secondary.consecutive_failures = 0;
     } else {
         if (secondary.is_valid) {
@@ -301,7 +305,8 @@ void FEPDegradedModeController::updateAirspeedSensorHealth(const AircraftState& 
 
     // Standby airspeed sensor
     auto& standby = sensor_health_[FEPSensorType::AIRSPEED_STANDBY];
-    if (sensor_status.airspeed_standby_valid && std::isnan(standby_value)) {
+    if (!sensor_status.airspeed_standby_installed ||
+        (sensor_status.airspeed_standby_valid && std::isnan(standby_value))) {
         standby.is_valid = false;
         standby.confidence = 0.0;
         standby.consecutive_failures = 0;
@@ -346,9 +351,13 @@ void FEPDegradedModeController::updateAOASensorHealth(const AircraftState& state
 
     // Primary AOA sensor
     auto& primary = sensor_health_[FEPSensorType::AOA_PRIMARY];
-    const double primary_confidence = sensor_status.aoa_degraded ? 0.4 : 1.0;
+    const double primary_confidence = sensor_status.independent_quality_available
+        ? sensor_status.aoa_primary_quality
+        : (sensor_status.aoa_degraded ? 0.4 : 1.0);
+    const double secondary_confidence = sensor_status.independent_quality_available
+        ? sensor_status.aoa_secondary_quality : 0.95;
     if (sensor_status.aoa_primary_valid && isValidComputedAoA(primary_value) &&
-        primary_confidence >= degraded_config_.min_confidence_threshold) {
+        primary_confidence <= 1.0 && primary_confidence >= degraded_config_.min_confidence_threshold) {
         primary.is_valid = true;
         primary.current_value = primary_value;
         primary.last_valid_value = primary_value;
@@ -372,12 +381,12 @@ void FEPDegradedModeController::updateAOASensorHealth(const AircraftState& state
         secondary.confidence = 0.0;
         secondary.consecutive_failures = 0;
     } else if (sensor_status.aoa_secondary_valid && isValidComputedAoA(secondary_value) &&
-        0.95 >= degraded_config_.min_confidence_threshold) {
+        secondary_confidence <= 1.0 && secondary_confidence >= degraded_config_.min_confidence_threshold) {
         secondary.is_valid = true;
         secondary.current_value = secondary_value;
         secondary.last_valid_value = secondary_value;
         secondary.last_valid_time = now;
-        secondary.confidence = 0.95;
+        secondary.confidence = secondary_confidence;
         secondary.consecutive_failures = 0;
     } else {
         if (secondary.is_valid) {

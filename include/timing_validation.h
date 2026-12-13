@@ -155,14 +155,13 @@ private:
     TimingValidation(const TimingValidation&) = delete;
     TimingValidation& operator=(const TimingValidation&) = delete;
 
-    void checkRequirement(TimingMeasurement& measurement);
-    void updateStatistics(const TimingMeasurement& measurement);
-    void reportViolation(const TimingViolation& violation);
-    void cleanupOldMeasurements();
+    const TimingRequirement* findRequirementLocked(const std::string& componentName,
+                                                  const std::string& functionName) const;
+    void updateStatistics(const TimingMeasurement& measurement, bool withinRequirement);
+    static void logViolation(const TimingViolation& violation);
 
     mutable std::mutex dataMutex_;
     std::map<std::string, TimingRequirement> requirements_;
-    std::map<std::string, std::vector<TimingMeasurement>> measurements_;
     std::map<std::string, ComponentTimingStats> componentStats_;
     std::vector<TimingViolation> violations_;
 

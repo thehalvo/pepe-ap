@@ -245,15 +245,14 @@ private:
      */
     FailureMode detectFailureMode(const SensorData& sensor_data, const std::string& sensor_id);
     
-    /**
-     * @brief Select best available data source
-     * @param sensor_type Type of sensor
-     * @param all_sensor_data All available sensor data
-     * @return Selected data source type and sensor ID
-     */
-    std::pair<DataSourceType, std::string> selectDataSource(const std::string& sensor_type,
-                                                           const std::vector<SensorData>& all_sensor_data);
-    
+    struct SourceSelection {
+        DataSourceType type;
+        std::string id;
+        const SensorData* measurement = nullptr;
+    };
+    SourceSelection selectDataSource(const std::string& sensor_type,
+                                     const std::vector<SensorData>& all_sensor_data) const;
+
     /**
      * @brief Apply analytical model
      * @param sensor_type Type of sensor
@@ -317,7 +316,8 @@ private:
 
     // Previous sensor values for frozen value detection
     struct PreviousSensorValue {
-        double value;
+        double minimum_value;
+        double maximum_value;
         std::chrono::steady_clock::time_point timestamp;
         uint32_t frozen_sample_count;
     };

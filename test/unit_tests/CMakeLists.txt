@@ -12,6 +12,10 @@ target_link_libraries(application_runtime_configuration_test PRIVATE
 add_test(NAME ApplicationRuntimeConfigurationTest
     COMMAND application_runtime_configuration_test)
 
+add_executable(arinc629_recording_test arinc629_recording_test.cpp)
+target_link_libraries(arinc629_recording_test PRIVATE GTest::gtest_main autopilot_system)
+add_test(NAME ARINC629RecordingTest COMMAND arinc629_recording_test)
+
 add_executable(logger_history_test logger_history_test.cpp)
 target_link_libraries(logger_history_test PRIVATE GTest::gtest_main autopilot_system)
 add_test(NAME LoggerHistoryTest COMMAND logger_history_test)
@@ -56,11 +60,6 @@ add_subdirectory(mcdc_coverage)
 
 # Set compiler flags for unit tests
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra")
-
-# Add coverage flags if in Debug mode
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} --coverage")
-endif()
 
 # Build speed intervention system tests
 add_executable(test_speed_intervention_system

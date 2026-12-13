@@ -301,6 +301,7 @@ std::unique_ptr<ARINC429Interface> createARINC429Interface(const ARINC429Interfa
 
 // Helper functions for common conversions
 namespace arinc429_utils {
+    inline constexpr float AIRSPEED_COUNTS_PER_KNOT = 8.0F;
     ARINC429Word encodeAirspeed(Knots airspeed);
     ARINC429Word encodeAltitude(Feet altitude);
     ARINC429Word encodeAttitude(Degrees angle, ARINC429Label label);

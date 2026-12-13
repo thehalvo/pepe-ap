@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <vector>
 #include <memory>
 #include <unordered_map>
@@ -314,8 +315,7 @@ private:
     // Machine learning methods
     AnomalyResult detectIsolationForest(
         const std::string& sensorName,
-        double value,
-        const std::vector<double>& contextData);
+        const SensorDataBuffer& buffer);
 
     AnomalyResult detectLocalOutlierFactor(
         const std::string& sensorName,
@@ -368,29 +368,26 @@ private:
 
     // Helper methods
 
-    // Isolation Forest implementation
+    // The training and scoring features are the value and its first difference.
+    using IsolationPoint = std::array<double, 2>;
     struct IsolationTree {
         struct Node {
-            std::optional<size_t> splitFeature;
-            std::optional<double> splitValue;
-            std::unique_ptr<Node> left;
-            std::unique_ptr<Node> right;
-            size_t size{0};
+            size_t size;
+            size_t feature{0};
+            double split{0.0};
+            size_t left{0};
+            size_t right{0};
         };
-
-        std::unique_ptr<Node> root;
-        size_t maxDepth;
-
-        void build(const std::vector<std::vector<double>>& data,
-                  std::mt19937& rng);
-        double pathLength(const std::vector<double>& point) const;
+        std::vector<Node> nodes;
+        void build(std::vector<IsolationPoint>& sample, std::mt19937& rng);
+        double pathLength(const IsolationPoint& point) const;
     };
 
     std::vector<IsolationTree> buildIsolationForest(
-        const std::vector<std::vector<double>>& data);
+        const std::vector<IsolationPoint>& data);
 
     double computeIsolationScore(
-        const std::vector<double>& point,
+        const IsolationPoint& point,
         const std::vector<IsolationTree>& forest);
 
     // LOF implementation

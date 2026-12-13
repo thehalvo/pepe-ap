@@ -374,6 +374,68 @@ TEST_F(FEPDegradedModeTest, AutomaticFailoverToSecondaryAirspeed) {
         << "Should automatically failover to secondary airspeed";
 }
 
+TEST_F(FEPDegradedModeTest, PreservesPrimaryQualityAfterLossOfTheOtherBus) {
+    RecordProperty("requirements", "FR-FCC-02 SR-FEP-06 SR-SIF-06");
+    ASSERT_EQ(controller_->initialize(), StatusCode::OK);
+    AircraftState state = createNominalState();
+    auto& status = state.sensor_status;
+    status.independent_quality_available = true;
+    status.airspeed_standby_installed = false;
+    status.airspeed_standby_valid = false;
+    status.airspeed_primary_kts = 234.0;
+    status.airspeed_primary_quality = 0.93;
+    status.airspeed_secondary_valid = false;
+    status.airspeed_degraded = true;
+    status.aoa_primary_deg = 3.5;
+    status.aoa_primary_reading_available = true;
+    status.aoa_primary_quality = 0.94;
+    status.aoa_secondary_valid = false;
+    status.aoa_tertiary_valid = false;
+    status.aoa_computed_valid = false;
+    status.aoa_degraded = true;
+    status.updateAggregateStatus();
+    controller_->updateSensorStatus(state);
+
+    const auto air = controller_->getSensorHealth(FEPSensorType::AIRSPEED_PRIMARY);
+    const auto aoa = controller_->getSensorHealth(FEPSensorType::AOA_PRIMARY);
+    const auto standby = controller_->getSensorHealth(FEPSensorType::AIRSPEED_STANDBY);
+    EXPECT_TRUE(air.is_valid);
+    EXPECT_TRUE(aoa.is_valid);
+    EXPECT_DOUBLE_EQ(air.confidence, 0.93);
+    EXPECT_DOUBLE_EQ(aoa.confidence, 0.94);
+    EXPECT_FALSE(standby.is_valid);
+    EXPECT_EQ(standby.consecutive_failures, 0U);
+    const auto selected = controller_->getFusedSensorValues();
+    EXPECT_TRUE(selected.airspeed_valid);
+    EXPECT_DOUBLE_EQ(selected.airspeed_kts, 234.0);
+    EXPECT_TRUE(selected.aoa_valid);
+    EXPECT_DOUBLE_EQ(selected.aoa_deg, 3.5);
+
+    status.airspeed_primary_quality = 0.1;
+    status.aoa_primary_quality = 0.1;
+    status.airspeed_standby_installed = true;
+    controller_->updateSensorStatus(state);
+    EXPECT_FALSE(controller_->getSensorHealth(FEPSensorType::AIRSPEED_PRIMARY).is_valid);
+    EXPECT_FALSE(controller_->getSensorHealth(FEPSensorType::AOA_PRIMARY).is_valid);
+    EXPECT_EQ(controller_->getSensorHealth(FEPSensorType::AIRSPEED_STANDBY).consecutive_failures, 1U);
+}
+
+TEST_F(FEPDegradedModeTest, AbsentStandbyCannotSupplyAirspeedValidity) {
+    RecordProperty("requirements", "FR-FCC-02 SR-FEP-06 SR-SIF-06");
+    ASSERT_EQ(controller_->initialize(), StatusCode::OK);
+    AircraftState state = createNominalState();
+    auto& status = state.sensor_status;
+    status.airspeed_primary_valid = false;
+    status.airspeed_secondary_valid = false;
+    status.airspeed_standby_installed = false;
+    status.airspeed_standby_valid = true;
+    status.updateAggregateStatus();
+    EXPECT_FALSE(status.any_airspeed_valid);
+    controller_->updateSensorStatus(state);
+    EXPECT_FALSE(controller_->getSensorHealth(FEPSensorType::AIRSPEED_STANDBY).is_valid);
+    EXPECT_FALSE(controller_->getFusedSensorValues().airspeed_valid);
+}
+
 TEST_F(FEPDegradedModeTest, UsesIndependentSecondaryAirspeedReading) {
     controller_->initialize();
 

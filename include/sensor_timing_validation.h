@@ -211,6 +211,7 @@ public:
      * @return Status code
      */
     StatusCode registerSensor(const std::string& sensor_id, const std::string& sensor_type);
+    void unregisterSensor(const std::string& sensor_id);
 
     /**
      * @brief Create a real-time monitor for a sensor

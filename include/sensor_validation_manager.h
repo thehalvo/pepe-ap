@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <array>
 #include <deque>
 #include <atomic>
 #include <optional>
@@ -31,6 +32,7 @@ public:
     static constexpr double MAX_FAULT_DETECTION_TIME_MS = 200.0;
     static constexpr double MAX_CREW_ALERT_TIME_MS = 500.0;
     static constexpr size_t FAULT_TIMING_HISTORY_SIZE = 50000;
+    enum class AirspeedEncoding { DIRECT, ARINC429 };
     
     /**
      * @brief Types of sensor validation failures
@@ -139,22 +141,22 @@ public:
      */
     struct ValidationConfig {
         std::string sensor_type;
-        bool enable_range_check;
-        bool enable_rate_check;
-        bool enable_spike_detection;
-        bool enable_noise_detection;
-        bool enable_frozen_detection;
-        bool enable_cross_check;
+        bool enable_range_check{false};
+        bool enable_rate_check{false};
+        bool enable_spike_detection{false};
+        bool enable_noise_detection{false};
+        bool enable_frozen_detection{false};
+        bool enable_cross_check{false};
         
         // Thresholds
-        double spike_threshold_sigma;     // Standard deviations for spike
-        double noise_threshold_rms;       // RMS threshold for noise
-        double frozen_time_threshold_ms;  // Time before declaring frozen
-        int consecutive_failures_allowed; // Before flagging invalid
+        double spike_threshold_sigma{0.0};
+        double noise_threshold_rms{0.0};
+        double frozen_time_threshold_ms{0.0};
+        int consecutive_failures_allowed{0};
         
         // Cross-check parameters
         std::vector<std::string> cross_check_sensors;
-        double cross_check_tolerance;
+        double cross_check_tolerance{0.0};
     };
     
     SensorValidationManager();
@@ -186,7 +188,8 @@ public:
                                        const std::string& sensor_type,
                                        const SensorData& current_data,
                                        std::chrono::steady_clock::time_point timestamp = std::chrono::steady_clock::now(),
-                                       std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time = std::nullopt);
+                                       std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time = std::nullopt,
+                                       AirspeedEncoding encoding = AirspeedEncoding::DIRECT);
     
     /**
      * @brief Batch validate multiple sensors
@@ -337,23 +340,37 @@ private:
                                  const SensorData& previous_data,
                                  double dt);
     
-    /**
-     * @brief Detect spikes in sensor data
-     */
-    ValidationResult detectSpike(const std::string& sensor_id,
-                                const SensorData& current_data);
-    
-    /**
-     * @brief Detect excessive noise
-     */
-    ValidationResult detectNoise(const std::string& sensor_id,
-                                const SensorData& current_data);
-    
+    struct MovingStatistics {
+        struct Sample {
+            TimePoint timestamp;
+            double value;
+        };
+        std::array<Sample, 20> samples{};
+        size_t count{0};
+        size_t next{0};
+        std::optional<Sample> unchanged_since;
+
+        struct Trend {
+            double expected;
+            double rms;
+            double residual_sigma;
+            double step;
+        };
+
+        void addValue(TimePoint timestamp, double value);
+        Trend fitTrend() const;
+    };
+
+    ValidationResult detectSpike(const MovingStatistics::Trend& trend,
+                                 double value, double threshold, AirspeedEncoding encoding) const;
+    ValidationResult detectNoise(double rms, double threshold) const;
+
     /**
      * @brief Detect frozen sensor values
      */
     ValidationResult detectFrozenValue(const std::string& sensor_id,
-                                      const SensorData& current_data);
+                                       const SensorData& current_data,
+                                       TimePoint timestamp, double threshold_ms);
     
     /**
      * @brief Perform cross-sensor validation
@@ -367,22 +384,8 @@ private:
      */
     void updateValidationState(const std::string& sensor_id,
                               const ValidationResult& result,
-                              std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time);
-    
-    /**
-     * @brief Calculate moving statistics for noise detection
-     */
-    struct MovingStatistics {
-        std::deque<double> values;
-        size_t window_size;
-        double sum;
-        double sum_squared;
-        
-        void addValue(double value);
-        double getMean() const;
-        double getStdDev() const;
-        double getRMS() const;
-    };
+                              std::optional<TimePoint> fault_occurrence_time,
+                              int failures_allowed, bool revised_vote);
     
     // Configuration storage
     std::unordered_map<std::string, ValidationConfig> validation_configs_;
@@ -390,8 +393,16 @@ private:
     // Validation state for each sensor
     std::unordered_map<std::string, SensorValidationState> validation_states_;
     
-    // Previous sensor readings for rate/frozen detection
-    std::unordered_map<std::string, std::pair<SensorData, std::chrono::steady_clock::time_point>> previous_readings_;
+    struct Reading {
+        SensorData data;
+        TimePoint timestamp;
+    };
+    struct ReadingHistory {
+        std::optional<Reading> latest;
+        std::optional<Reading> previous;
+        std::optional<MovingStatistics::Sample> prior_frozen_anchor;
+    };
+    std::unordered_map<std::string, ReadingHistory> previous_readings_;
     
     // Moving statistics for spike/noise detection
     std::unordered_map<std::string, MovingStatistics> sensor_statistics_;

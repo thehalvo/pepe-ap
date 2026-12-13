@@ -360,7 +360,7 @@ private:
     };
     
     std::unordered_map<MetricKey, MetricsStatistics, MetricKeyHash> statistics_;
-    std::vector<MetricDataPoint> metric_history_;
+    std::deque<MetricDataPoint> metric_history_;
     std::unordered_map<int, OperationInfo> active_operations_;
     std::vector<ThresholdInfo> thresholds_;
     

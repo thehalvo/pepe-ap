@@ -49,11 +49,15 @@
  * DAL: A (catastrophic failure condition)
  */
 
+#include "periodic_release.h"
 #include "rtos_integration_specification.h"
 #include "logger.h"
 #include "error_management.h"
 #include "subsystem_errors.h"
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include <map>
 #include <mutex>
 #include <condition_variable>
@@ -136,7 +140,14 @@ public:
 
             try {
                 thread_it->second = std::thread(
-                    [this, task_function = info.task_function]() mutable {
+                    [this, task_function = info.task_function, priority = info.priority]() mutable {
+#if defined(__APPLE__)
+                        if (priority >= RTOSPriority::AUTOPILOT_MODES) {
+                            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                        }
+#else
+                        (void)priority;
+#endif
                         {
                             std::unique_lock<std::mutex> start_lock(mutex_);
                             simulation_start_cv_.wait(start_lock, [this]() {
@@ -1329,10 +1340,7 @@ public:
 #if SAFERTOS_AVAILABLE
         return xTaskGetTickCount();
 #else
-        auto now = std::chrono::steady_clock::now();
-        auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now.time_since_epoch()).count();
-        return static_cast<uint32_t>(ticks * tick_rate_hz_ / 1000);
+        return static_cast<uint32_t>(simulationTicks());
 #endif
     }
 
@@ -1369,19 +1377,31 @@ public:
             vTaskDelayUntil(&previous_wake, static_cast<TickType_t>(ticks_to_wait));
         }
 #else
-        uint32_t current = getTickCount();
-        const int32_t ticks_to_wait =
-            static_cast<int32_t>(static_cast<uint32_t>(tick_count - current));
-        if (ticks_to_wait > 0) {
-            const auto delay_ns = std::chrono::nanoseconds(
-                static_cast<int64_t>(ticks_to_wait) * 1000000000LL /
-                tick_rate_hz_);
-            std::this_thread::sleep_for(delay_ns);
+        const auto current = simulationTicks();
+        const auto ticks_to_wait = static_cast<int32_t>(tick_count - static_cast<uint32_t>(current));
+        if (ticks_to_wait > 0 && tick_rate_hz_ != 0) {
+            // Target the tick boundary rather than adding a whole number of ticks
+            // to the current time, which already includes a fractional tick.
+            const auto target = current + static_cast<uint32_t>(ticks_to_wait);
+            const auto seconds = std::chrono::seconds(target / tick_rate_hz_);
+            const auto fraction = std::chrono::nanoseconds(
+                ((target % tick_rate_hz_) * 1000000000ULL + tick_rate_hz_ - 1) / tick_rate_hz_);
+            ap::waitForPeriodicRelease(std::chrono::steady_clock::time_point{} + seconds + fraction);
         }
 #endif
     }
 
 private:
+#if !SAFERTOS_AVAILABLE
+    uint64_t simulationTicks() const {
+        using namespace std::chrono;
+        const auto elapsed = steady_clock::now().time_since_epoch();
+        const auto whole = duration_cast<seconds>(elapsed);
+        const auto remainder = duration_cast<nanoseconds>(elapsed - whole).count();
+        return static_cast<uint64_t>(whole.count()) * tick_rate_hz_ +
+               static_cast<uint64_t>(remainder) * tick_rate_hz_ / 1000000000ULL;
+    }
+#endif
     uint32_t tick_rate_hz_;
 };
 

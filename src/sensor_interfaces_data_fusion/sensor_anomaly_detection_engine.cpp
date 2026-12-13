@@ -76,7 +76,7 @@ SensorAnomalyDetectionEngine::SensorAnomalyDetectionEngine(const Config& config)
 SensorAnomalyDetectionEngine::AnomalyResult
 SensorAnomalyDetectionEngine::detectAnomaly(
     const std::shared_ptr<Sensor>& sensor,
-    const std::vector<std::shared_ptr<Sensor>>& contextSensors) {
+    const std::vector<std::shared_ptr<Sensor>>&) {
 
     auto startTime = std::chrono::steady_clock::now();
 
@@ -112,12 +112,7 @@ SensorAnomalyDetectionEngine::detectAnomaly(
     if (std::find(config_.enabledAlgorithms.begin(), config_.enabledAlgorithms.end(),
                   DetectionAlgorithm::ISOLATION_FOREST) != config_.enabledAlgorithms.end()) {
 
-        std::vector<double> contextData;
-        contextData.push_back(value);
-        for (const auto& contextSensor : contextSensors) {
-            contextData.push_back(contextSensor->getSensorData().value);
-        }
-        algorithmResults.push_back(detectIsolationForest(sensor->getName(), value, contextData));
+        algorithmResults.push_back(detectIsolationForest(sensor->getName(), buffer));
     }
 
     if (std::find(config_.enabledAlgorithms.begin(), config_.enabledAlgorithms.end(),
@@ -342,53 +337,33 @@ SensorAnomalyDetectionEngine::detectTukeyFence(
 SensorAnomalyDetectionEngine::AnomalyResult
 SensorAnomalyDetectionEngine::detectIsolationForest(
     const std::string& sensorName,
-    double value,
-    const std::vector<double>& contextData) {
+    const SensorDataBuffer& buffer) {
 
     AnomalyResult result;
     result.primaryDetector = "Isolation Forest";
-
-    // Check if model is trained
-    auto& modelState = modelStates_[sensorName][DetectionAlgorithm::ISOLATION_FOREST];
-    if (!modelState.trained || !modelState.modelData) {
-        // Train model with current data
-        auto& buffer = sensorBuffers_[sensorName];
-        auto trainingData = buffer.getRecentValues(config_.isolationForestSamples);
-
-        if (trainingData.size() < 50) {
+    const auto& history = buffer.values;
+    auto& model = modelStates_[sensorName][DetectionAlgorithm::ISOLATION_FOREST];
+    if (!model.trained || !model.modelData) {
+        const size_t count = std::min(history.size(), config_.isolationForestSamples);
+        if (count < 50 || config_.isolationForestTrees == 0) {
             result.anomalyScore = 0.0;
             return result;
         }
-
-        // Convert to multi-dimensional data (include context if available)
-        std::vector<std::vector<double>> multiDimData;
-        for (size_t i = 0; i < trainingData.size(); ++i) {
-            std::vector<double> point = {trainingData[i]};
-            // Add synthetic features
-            if (i > 0) {
-                point.push_back(trainingData[i] - trainingData[i-1]); // First difference
-            } else {
-                point.push_back(0.0);
-            }
-            multiDimData.push_back(point);
+        std::vector<IsolationPoint> points;
+        points.reserve(count);
+        const size_t start = history.size() - count;
+        for (size_t i = start; i < history.size(); ++i) {
+            points.push_back({history[i], i == start ? 0.0 : history[i] - history[i - 1]});
         }
-
-        // Build forest
-        auto forest = buildIsolationForest(multiDimData);
-        modelState.modelData = std::make_shared<std::vector<IsolationTree>>(std::move(forest));
-        modelState.trained = true;
-        modelState.trainingsamples = trainingData.size();
+        model.modelData = std::make_shared<std::vector<IsolationTree>>(buildIsolationForest(points));
+        model.trained = true;
+        model.trainingsamples = count;
     }
 
-    // Score the current point
-    auto forest = std::static_pointer_cast<std::vector<IsolationTree>>(modelState.modelData);
-
-    std::vector<double> point = contextData;
-    if (point.empty()) {
-        point = {value, 0.0}; // Add dummy feature if no context
-    }
-
-    double isolationScore = computeIsolationScore(point, *forest);
+    const auto forest = std::static_pointer_cast<std::vector<IsolationTree>>(model.modelData);
+    const double value = history.back();
+    const double delta = history.size() > 1 ? value - history[history.size() - 2] : 0.0;
+    const double isolationScore = computeIsolationScore({value, delta}, *forest);
     result.anomalyScore = isolationScore;
     result.detectorScores["isolation_score"] = isolationScore;
 
@@ -562,123 +537,76 @@ SensorAnomalyDetectionEngine::ensembleWeighted(
 
 std::vector<SensorAnomalyDetectionEngine::IsolationTree>
 SensorAnomalyDetectionEngine::buildIsolationForest(
-    const std::vector<std::vector<double>>& data) {
-
-    std::vector<IsolationTree> forest;
-    std::mt19937 rng(std::random_device{}());
-
-    for (size_t i = 0; i < config_.isolationForestTrees; ++i) {
-        // Subsample data
-        std::vector<std::vector<double>> sample;
-        std::uniform_int_distribution<size_t> dist(0, data.size() - 1);
-
-        size_t sampleSize = std::min(config_.isolationForestSamples, data.size());
-        for (size_t j = 0; j < sampleSize; ++j) {
-            sample.push_back(data[dist(rng)]);
-        }
-
-        // Build tree
-        IsolationTree tree;
-        tree.maxDepth = static_cast<size_t>(std::ceil(std::log2(sampleSize)));
+    const std::vector<IsolationPoint>& data) {
+    // Use the same resampling sequence for identical observations on each channel.
+    std::mt19937 rng(std::mt19937::default_seed);
+    std::uniform_int_distribution<size_t> draw(0, data.size() - 1);
+    std::vector<IsolationPoint> sample(data.size());
+    std::vector<IsolationTree> forest(config_.isolationForestTrees);
+    for (auto& tree : forest) {
+        for (auto& point : sample) point = data[draw(rng)];
         tree.build(sample, rng);
-        forest.push_back(std::move(tree));
     }
-
     return forest;
 }
 
 void SensorAnomalyDetectionEngine::IsolationTree::build(
-    const std::vector<std::vector<double>>& data,
-    std::mt19937& rng) {
+    std::vector<IsolationPoint>& sample, std::mt19937& rng) {
+    // Partition one sample buffer in place. A binary tree on N observations
+    // has fewer than 2N nodes, so no split allocates more storage.
+    const auto max_depth = static_cast<size_t>(std::ceil(std::log2(sample.size())));
+    nodes.reserve(2 * sample.size() - 1);
+    std::uniform_int_distribution<size_t> feature_index(0, sample.front().size() - 1);
+    const auto split = [&](auto& self, auto first, auto last, size_t depth) -> size_t {
+        const size_t count = static_cast<size_t>(last - first);
+        const size_t index = nodes.size();
+        nodes.push_back(Node{count});
+        if (count <= 1 || depth >= max_depth) return index;
 
-    std::function<std::unique_ptr<Node>(const std::vector<std::vector<double>>&, size_t)> buildNode;
-
-    buildNode = [&](const std::vector<std::vector<double>>& nodeData, size_t depth) -> std::unique_ptr<Node> {
-        auto node = std::make_unique<Node>();
-        node->size = nodeData.size();
-
-        if (nodeData.size() <= 1 || depth >= maxDepth) {
-            return node; // Leaf node
+        const size_t feature = feature_index(rng);
+        double low = (*first)[feature];
+        double high = low;
+        for (auto it = first + 1; it != last; ++it) {
+            low = std::min(low, (*it)[feature]);
+            high = std::max(high, (*it)[feature]);
         }
-
-        // Select random feature
-        std::uniform_int_distribution<size_t> featDist(0, nodeData[0].size() - 1);
-        node->splitFeature = featDist(rng);
-
-        // Find min/max for selected feature
-        double minVal = std::numeric_limits<double>::max();
-        double maxVal = std::numeric_limits<double>::lowest();
-
-        for (const auto& point : nodeData) {
-            minVal = std::min(minVal, point[*node->splitFeature]);
-            maxVal = std::max(maxVal, point[*node->splitFeature]);
-        }
-
-        if (minVal >= maxVal) {
-            node->splitFeature = std::nullopt; // Cannot split
-            return node;
-        }
-
-        // Select random split value
-        std::uniform_real_distribution<double> valDist(minVal, maxVal);
-        node->splitValue = valDist(rng);
-
-        // Split data
-        std::vector<std::vector<double>> leftData, rightData;
-        for (const auto& point : nodeData) {
-            if (point[*node->splitFeature] < *node->splitValue) {
-                leftData.push_back(point);
-            } else {
-                rightData.push_back(point);
-            }
-        }
-
-        // Recursively build children
-        if (!leftData.empty() && !rightData.empty()) {
-            node->left = buildNode(leftData, depth + 1);
-            node->right = buildNode(rightData, depth + 1);
-        }
-
-        return node;
+        if (low >= high) return index;
+        const double boundary = std::uniform_real_distribution<double>(low, high)(rng);
+        const auto middle = std::partition(first, last, [&](const IsolationPoint& point) {
+            return point[feature] < boundary;
+        });
+        if (first == middle || last == middle) return index;
+        nodes[index].feature = feature;
+        nodes[index].split = boundary;
+        nodes[index].left = self(self, first, middle, depth + 1);
+        nodes[index].right = self(self, middle, last, depth + 1);
+        return index;
     };
-
-    root = buildNode(data, 0);
+    split(split, sample.begin(), sample.end(), 0);
 }
 
-double SensorAnomalyDetectionEngine::IsolationTree::pathLength(const std::vector<double>& point) const {
-    std::function<double(const Node*, double)> traverse;
-
-    traverse = [&](const Node* node, double depth) -> double {
-        if (!node || !node->splitFeature.has_value()) {
-            // Leaf node - add average path length for remaining points
-            return depth + averagePathLength(node ? node->size : 1);
-        }
-
-        if (point[*node->splitFeature] < *node->splitValue) {
-            return traverse(node->left.get(), depth + 1);
-        } else {
-            return traverse(node->right.get(), depth + 1);
-        }
-    };
-
-    return traverse(root.get(), 0);
+double SensorAnomalyDetectionEngine::IsolationTree::pathLength(
+    const IsolationPoint& point) const {
+    size_t index = 0;
+    double depth = 0.0;
+    while (nodes[index].left != 0) {
+        const auto& node = nodes[index];
+        index = point[node.feature] < node.split ? node.left : node.right;
+        depth += 1.0;
+    }
+    return depth + averagePathLength(nodes[index].size);
 }
 
 double SensorAnomalyDetectionEngine::computeIsolationScore(
-    const std::vector<double>& point,
-    const std::vector<IsolationTree>& forest) {
-
+    const IsolationPoint& point, const std::vector<IsolationTree>& forest) {
     if (forest.empty()) return 0.5;
-
     double totalPathLength = 0.0;
     for (const auto& tree : forest) {
         totalPathLength += tree.pathLength(point);
     }
 
-    double avgPathLength = totalPathLength / forest.size();
-    double n = forest[0].root->size;
-    double normalization = averagePathLength(n);
-
+    const double avgPathLength = totalPathLength / forest.size();
+    const double normalization = averagePathLength(forest.front().nodes.front().size);
     if (normalization < EPSILON) return 0.5;
 
     // Isolation score formula

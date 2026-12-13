@@ -35,6 +35,7 @@ bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
     {
         std::lock_guard<std::mutex> lock(task_function_mutex_);
         task_functions_.clear();
+        fusion_acquisition_.reset();
         active_task_calls_.clear();
     }
 
@@ -303,7 +304,7 @@ void AutopilotRTOSScheduler::createSensorTasks() {
     data_fusion_task.priority = RTOSPriority::DATA_FUSION;
     data_fusion_task.stack_size = 8192;
     data_fusion_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
-    data_fusion_task.period_ms = 25;
+    data_fusion_task.period_ms = 20;
     data_fusion_task.max_execution_time_ms = 2;
     data_fusion_task.is_periodic = true;
     task_configs_.push_back(data_fusion_task);
@@ -502,13 +503,45 @@ bool AutopilotRTOSScheduler::createRTOSTasks() {
         return false;
     }
     created_task_names_.clear();
+    const bool paired = hasTaskFunction("data_fusion") && hasTaskFunction("flight_control_computer");
+    auto* clock = rtos_->getTimeInterface();
+    if (paired && !clock) {
+        tasks_running_.store(false);
+        AP_LOG_ERROR(Subsystem::RTOS, "A common control and fusion clock is required");
+        return false;
+    }
+    uint32_t epoch = 0;
+    if (paired) {
+        std::lock_guard<std::mutex> lock(task_function_mutex_);
+        epoch = clock->getTickCount();
+        if (fusion_acquisition_) {
+            // A complete set of 17 words with four bit gaps on each parallel
+            // 100 kbit/s link takes 6.12 ms. Schedule fusion at the next ms.
+            constexpr uint32_t transfer_ms = 7;
+            const auto* fusion = getTaskConfig("data_fusion");
+            const auto* control = getTaskConfig("flight_control_computer");
+            if (!fusion || !control || fusion->period_ms <= transfer_ms ||
+                fusion->period_ms != control->period_ms) {
+                tasks_running_.store(false);
+                AP_LOG_ERROR(Subsystem::RTOS, "Incompatible acquisition and control periods");
+                return false;
+            }
+            const auto age = std::chrono::steady_clock::now() - *fusion_acquisition_;
+            const auto age_ms = std::chrono::duration_cast<std::chrono::milliseconds>(age).count();
+            const auto phase_ms = static_cast<uint32_t>(age_ms % fusion->period_ms);
+            // Use the previous fusion release for unsigned tick rollover.
+            const auto since_release =
+                (phase_ms + fusion->period_ms - transfer_ms) % fusion->period_ms;
+            epoch -= clock->millisecondsToTicks(since_release);
+        }
+    }
     bool all_tasks_created = true;
 
     for (const auto& config : task_configs_) {
         if (!hasTaskFunction(config.name)) {
             continue;
         }
-        std::function<void()> task_wrapper = createTaskWrapper(config);
+        auto task_wrapper = createTaskWrapper(config, epoch, paired);
 
         AP_LOG_DEBUG(Subsystem::RTOS,
             "Delegating task creation to external RTOS: " + config.name +
@@ -569,15 +602,9 @@ bool AutopilotRTOSScheduler::areTasksRunning() const noexcept {
     return tasks_running_.load();
 }
 
-std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(const RTOSTaskConfig& config) {
-    return [this, config]() {
-        if (config.name == "flight_control_computer") {
-            if (tasks_running_.load()) {
-                executeTask(config.name);
-            }
-            return;
-        }
-
+std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
+    const RTOSTaskConfig& config, uint32_t epoch, bool coordinate_control) {
+    return [this, config, epoch, coordinate_control]() {
         RTOSTimeInterface* time_interface = rtos_->getTimeInterface();
         if (!time_interface) {
             AP_LOG_ERROR(Subsystem::RTOS,
@@ -592,8 +619,28 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(const RTOSTaskCo
             tasks_running_.store(false);
             return;
         }
-        uint32_t next_release_tick = time_interface->getTickCount() + period_ticks;
+        const bool control = config.name == "flight_control_computer";
+        uint32_t release = time_interface->getTickCount();
+        if (coordinate_control && (control || config.name == "data_fusion")) {
+            // Both tasks use the same frame clock. Allow the fusion budget of
+            // 2 ms plus 4 ms for input transfer and dispatch before control.
+            const auto phase = control ? time_interface->millisecondsToTicks(6) : 0U;
+            if (control && (phase == 0 || phase >= period_ticks)) {
+                AP_LOG_ERROR(Subsystem::RTOS, "Clock cannot represent the control release offset");
+                tasks_running_.store(false);
+                return;
+            }
+            const uint32_t elapsed = (release - epoch) % period_ticks;
+            const uint32_t wait = (period_ticks + phase - elapsed) % period_ticks;
+            release += wait;
+            if (wait > 0) time_interface->delayUntilTick(release);
+        }
 
+        if (control) {
+            if (tasks_running_.load()) executeTask(config.name);
+            return;
+        }
+        uint32_t next_release_tick = release + period_ticks;
         while (tasks_running_.load()) {
             uint32_t start_tick = time_interface->getTickCount();
 
@@ -617,7 +664,8 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(const RTOSTaskCo
             next_release_tick += period_ticks;
             const uint32_t after_wait_tick = time_interface->getTickCount();
             if (static_cast<int32_t>(after_wait_tick - next_release_tick) >= 0) {
-                next_release_tick = after_wait_tick + period_ticks;
+                const uint32_t late_ticks = after_wait_tick - next_release_tick;
+                next_release_tick += (1U + late_ticks / period_ticks) * period_ticks;
             }
         }
     };
@@ -742,12 +790,16 @@ bool AutopilotRTOSScheduler::unregisterTask(const std::string& name) {
 
 TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunction(
     const std::string& name,
-    AutopilotTaskFunction task_function) {
+    AutopilotTaskFunction task_function,
+    std::optional<std::chrono::steady_clock::time_point> first_acquisition) {
     if (!initialized_) {
         return TaskRegistrationStatus::RTOS_NOT_INITIALIZED;
     }
 
-    if (name.empty() || !task_function) {
+    if (name.empty() || !task_function ||
+        (first_acquisition && (name != "data_fusion" ||
+         *first_acquisition <= std::chrono::steady_clock::time_point{} ||
+         *first_acquisition > std::chrono::steady_clock::now()))) {
         return TaskRegistrationStatus::INVALID_PARAMETERS;
     }
 
@@ -767,6 +819,9 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunction(
         return TaskRegistrationStatus::ALREADY_EXISTS;
     }
 
+    if (name == "data_fusion") {
+        fusion_acquisition_ = first_acquisition;
+    }
     task_functions_[name] = std::move(task_function);
 
     AP_LOG_INFO(Subsystem::RTOS,
@@ -783,6 +838,9 @@ bool AutopilotRTOSScheduler::unregisterTaskFunction(const std::string& name) {
     }
 
     task_functions_.erase(function_it);
+    if (name == "data_fusion") {
+        fusion_acquisition_.reset();
+    }
     task_function_cv_.wait(lock, [this, &name]() {
         const auto active_it = active_task_calls_.find(name);
         return active_it == active_task_calls_.end() || active_it->second == 0;

@@ -66,6 +66,27 @@ TEST_F(PerformanceMetricsTest, MetricsStatistics) {
     EXPECT_EQ(stats.getSampleCount(), 0);
 }
 
+TEST_F(PerformanceMetricsTest, RetainsRecentMeasurementsInOrderAtCapacity) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 PR-SIF-04 DR-SIF-04");
+    PerformanceMonitorImpl monitor;
+    ASSERT_EQ(monitor.initialize(), StatusCode::OK);
+    for (std::size_t n = 0; n < 10003; ++n) {
+        ASSERT_EQ(monitor.recordMetric(MetricType::LATENCY, static_cast<double>(n),
+                                       MetricUnit::MILLISECONDS, "SensorPipeline", "Bus"),
+                  StatusCode::OK);
+    }
+    const auto entries = monitor.getMetricHistory(10003);
+    ASSERT_EQ(entries.size(), 10000U);
+    EXPECT_DOUBLE_EQ(entries.front().value, 3.0);
+    EXPECT_DOUBLE_EQ(entries.back().value, 10002.0);
+    const auto latest = monitor.getMetricHistory(2);
+    ASSERT_EQ(latest.size(), 2U);
+    EXPECT_DOUBLE_EQ(latest.front().value, 10001.0);
+    EXPECT_EQ(latest.back().component, "SensorPipeline");
+    EXPECT_EQ(latest.back().operation, "Bus");
+    EXPECT_TRUE(monitor.getMetricHistory(0).empty());
+}
+
 // Test PerformanceMonitor interface
 TEST_F(PerformanceMetricsTest, PerformanceMonitor) {
     PerformanceMonitor& monitor = PerformanceMetricsManager::getInstance().getMonitor();

@@ -15,6 +15,12 @@ namespace ap {
 
 namespace {
 
+bool freshBusSample(TimePoint timestamp, TimePoint now) {
+    return timestamp != TimePoint{} && now >= timestamp &&
+           now - timestamp <= std::chrono::milliseconds(200);
+}
+
+
 struct AirDataDriverSample {
     std::string sensor_id;
     std::chrono::steady_clock::time_point timestamp{};
@@ -217,6 +223,12 @@ SensorInterface::SensorInterface()
 SensorInterface::~SensorInterface() {
     stopPeriodicBIT();
 
+    for (const auto& source : source_registrations_) {
+        if (source.kind == SensorSourceKind::BUS) {
+            SensorTimingValidation::getInstance().unregisterSensor(source.source_id);
+        }
+    }
+
     // Clean up resources
     air_data_sensors_.clear();
     inertial_sensors_.clear();
@@ -256,11 +268,18 @@ StatusCode SensorInterface::initialize() {
     // Set timing violation callback for critical events
     sensor_timing_validator.setViolationCallback(
         [](const SensorTimingValidation::TimingViolationEvent& event) {
-            AP_LOG_CRITICAL_FMT(Subsystem::SENSOR_INTERFACE,
-                           "Critical sensor timing violation: %s sensor %s - %s %.2f ms (required %.2f ms)",
-                           event.sensor_id.c_str(), event.violation_type.c_str(),
-                           event.critical ? "CRITICAL" : "WARNING",
-                           event.measured_value, event.required_value);
+            const char* unit = event.violation_type == "rate" ? "Hz" : "ms";
+            if (event.critical) {
+                AP_LOG_CRITICAL_FMT(Subsystem::SENSOR_INTERFACE,
+                                    "Critical sensor timing violation for %s %s %.2f %s (required %.2f %s)",
+                                    event.sensor_id.c_str(), event.violation_type.c_str(),
+                                    event.measured_value, unit, event.required_value, unit);
+            } else {
+                AP_LOG_WARNING_FMT(Subsystem::SENSOR_INTERFACE,
+                                   "Sensor timing violation for %s %s %.2f %s (required %.2f %s)",
+                                   event.sensor_id.c_str(), event.violation_type.c_str(),
+                                   event.measured_value, unit, event.required_value, unit);
+            }
         }
     );
 
@@ -357,7 +376,7 @@ StatusCode SensorInterface::initialize() {
         }
         
         // Configure fallback for critical sensors
-        SensorFallbackManager::FallbackConfig airspeed_fallback;
+        SensorFallbackManager::FallbackConfig airspeed_fallback{};
         airspeed_fallback.sensor_type = "airspeed";
         airspeed_fallback.primary_sensor_ids = {"airspeed_primary"};
         airspeed_fallback.fallback_sensor_ids = {"airspeed_secondary", "airspeed_tertiary"};
@@ -369,7 +388,7 @@ StatusCode SensorInterface::initialize() {
         airspeed_fallback.default_safe_value_description = "250 knots safe operating speed";
         fallback_manager_->configureFallback(airspeed_fallback);
         
-        SensorFallbackManager::FallbackConfig altitude_fallback;
+        SensorFallbackManager::FallbackConfig altitude_fallback{};
         altitude_fallback.sensor_type = "altitude";
         altitude_fallback.primary_sensor_ids = {"altitude_primary"};
         altitude_fallback.fallback_sensor_ids = {"altitude_secondary", "gps_altitude"};
@@ -382,19 +401,20 @@ StatusCode SensorInterface::initialize() {
         fallback_manager_->configureFallback(altitude_fallback);
     }
     
-    // Execute power-on self-test if all sensors initialized successfully
     if (all_initialized) {
+        const bool test_direct_sources = !source_registrations_.empty() &&
+            std::all_of(source_registrations_.begin(), source_registrations_.end(),
+                        [](const auto& source) { return source.kind == SensorSourceKind::DIRECT; });
         lock.unlock();
-        std::cout << "Running Power-On Self-Test sequence..." << std::endl;
-        auto post_result = executePowerOnSelfTest();
-        
-        if (!post_result.overall_pass) {
-            std::cerr << "Power-On Self-Test failed: " << post_result.tests_failed 
-                      << " tests failed out of " << post_result.tests_run << std::endl;
-            return StatusCode::ERROR_HARDWARE_FAILURE;
+
+        // A bus receiver cannot demonstrate connectivity until acquisition starts.
+        if (test_direct_sources) {
+            if (!executePowerOnSelfTest().overall_pass) {
+                return StatusCode::ERROR_HARDWARE_FAILURE;
+            }
+        } else {
+            AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Awaiting sensor input for startup validation");
         }
-        
-        std::cout << "Power-On Self-Test completed successfully" << std::endl;
 
         const StatusCode periodic_bit_status = startPeriodicBIT();
         if (periodic_bit_status != StatusCode::OK) {
@@ -1436,7 +1456,9 @@ SensorData SensorInterface::normalizeExternalSensorData(const SensorData& sensor
 
 StatusCode SensorInterface::processExternalSensorData(
     const SensorData& sensor_data,
-    const SensorData* reference_data) {
+    const SensorData* reference_data,
+    SensorValidationManager::AirspeedEncoding encoding,
+    std::optional<TimePoint> airspeed_timestamp) {
     const auto update_start_time = std::chrono::steady_clock::now();
     SensorData normalized_data = normalizeExternalSensorData(sensor_data);
     std::optional<SensorData> normalized_reference;
@@ -1479,7 +1501,10 @@ StatusCode SensorInterface::processExternalSensorData(
             return false;
         }
 
-        const auto age = std::chrono::steady_clock::now() - previous_data.timestamp;
+        const auto oldest = previous_data.state.oldest_contributing_sample;
+        const auto acquired = oldest == TimePoint{} ? previous_data.timestamp
+                                                    : std::min(oldest, previous_data.timestamp);
+        const auto age = std::chrono::steady_clock::now() - acquired;
         return age >= std::chrono::steady_clock::duration::zero() &&
                age <= std::chrono::seconds(1);
     };
@@ -1546,8 +1571,9 @@ StatusCode SensorInterface::processExternalSensorData(
             sensor_id,
             sensor_type,
             field_data,
-            normalized_data.timestamp,
-            normalized_data.fault_occurrence_time);
+            field_data.timestamp,
+            normalized_data.fault_occurrence_time,
+            encoding);
         return result.is_valid;
     };
 
@@ -1584,12 +1610,20 @@ StatusCode SensorInterface::processExternalSensorData(
         normalized_data.state.nz >= -3.0 && normalized_data.state.nz <= 6.0;
 
     SensorData airspeed_primary = make_airspeed_data(normalized_data);
+    if (airspeed_timestamp) {
+        airspeed_primary.timestamp = *airspeed_timestamp;
+        airspeed_primary.state.timestamp = *airspeed_timestamp;
+        airspeed_primary.fusion_metadata.fusion_time = *airspeed_timestamp;
+        airspeed_primary.airspeed_valid = airspeed_primary.airspeed_valid &&
+            freshBusSample(*airspeed_timestamp, update_start_time) &&
+            *airspeed_timestamp <= normalized_data.timestamp;
+    }
     SensorData altitude_primary = make_altitude_data(normalized_data);
     SensorData attitude_primary = make_attitude_data(normalized_data);
     SensorData aoa_primary = make_aoa_data(normalized_data);
     SensorData rates_primary = make_rates_data(normalized_data);
 
-    const bool airspeed_validation_valid = normalized_data.airspeed_valid &&
+    const bool airspeed_validation_valid = airspeed_primary.airspeed_valid &&
         validate_external_field("airspeed_primary", "airspeed", airspeed_primary);
     const bool altitude_validation_valid = normalized_data.altitude_valid &&
         validate_external_field("altitude_primary", "altitude", altitude_primary);
@@ -1660,6 +1694,13 @@ StatusCode SensorInterface::processExternalSensorData(
         processed_data.state.airspeed = source.state.airspeed;
         processed_data.airspeed_knots = source.state.airspeed;
         processed_data.airspeed_valid = source.airspeed_valid;
+        if (airspeed_timestamp) {
+            auto& oldest = processed_data.state.oldest_contributing_sample;
+            const auto prior = source.state.oldest_contributing_sample;
+            const auto acquired = prior == TimePoint{} ? source.timestamp
+                                                        : std::min(prior, source.timestamp);
+            if (oldest == TimePoint{} || acquired < oldest) oldest = acquired;
+        }
         merge_source_metadata(source);
     };
     const auto copy_altitude = [&](const SensorData& source) {
@@ -1695,12 +1736,8 @@ StatusCode SensorInterface::processExternalSensorData(
 
     if (fallback_enabled && fallback_manager_) {
         SensorData airspeed_output = airspeed_primary;
-        std::vector<SensorData> airspeed_sources{airspeed_primary};
-        if (recent_previous(previous_data.airspeed_valid)) {
-            airspeed_sources.push_back(make_airspeed_data(previous_data));
-        }
         if (fallback_manager_->processSensorData(
-                "airspeed", airspeed_primary, airspeed_sources, airspeed_output) != StatusCode::OK) {
+                "airspeed", airspeed_primary, {}, airspeed_output) != StatusCode::OK) {
             return StatusCode::ERROR_SENSOR_FAILURE;
         }
         apply_fallback_metadata(airspeed_output, "airspeed");
@@ -1723,12 +1760,8 @@ StatusCode SensorInterface::processExternalSensorData(
 
     if (fallback_enabled && fallback_manager_) {
         SensorData altitude_output = altitude_primary;
-        std::vector<SensorData> altitude_sources{altitude_primary};
-        if (recent_previous(previous_data.altitude_valid)) {
-            altitude_sources.push_back(make_altitude_data(previous_data));
-        }
         if (fallback_manager_->processSensorData(
-                "altitude", altitude_primary, altitude_sources, altitude_output) != StatusCode::OK) {
+                "altitude", altitude_primary, {}, altitude_output) != StatusCode::OK) {
             return StatusCode::ERROR_SENSOR_FAILURE;
         }
         apply_fallback_metadata(altitude_output, "altitude");
@@ -2046,12 +2079,9 @@ bool SensorInterface::sourceSampleCoversType(
 
 StatusCode SensorInterface::updateFromRedundantSources(
     const std::vector<RedundantSourceSample>& source_samples,
-    const SensorData& fused_sensor_data) {
+    const SensorData& fused_sensor_data,
+    std::optional<TimePoint> airspeed_timestamp) {
     const auto now = std::chrono::steady_clock::now();
-    const auto freshness_limit = std::chrono::milliseconds(200);
-    std::array<size_t, 4> valid_source_counts{};
-    std::array<std::vector<std::string>, 4> valid_source_interfaces;
-    std::vector<std::string> valid_aoa_sensor_ids;
     std::vector<std::string> sample_interfaces;
     std::vector<std::string> valid_source_ids;
 
@@ -2104,16 +2134,19 @@ StatusCode SensorInterface::updateFromRedundantSources(
 
             bool valid = false;
             bool fresh = false;
+            bool new_measurement = false;
             if (sample != source_samples.end()) {
-                const auto age = now - sample->sensor_data.timestamp;
-                fresh = sample->sensor_data.timestamp != TimePoint() &&
-                        age >= std::chrono::steady_clock::duration::zero() &&
-                        age <= freshness_limit;
+                const auto timestamp = registration.type == SensorSourceType::AIR_DATA
+                    ? sample->air_data_timestamp.value_or(sample->sensor_data.timestamp)
+                    : sample->sensor_data.timestamp;
+                fresh = freshBusSample(timestamp, now) &&
+                        timestamp <= sample->sensor_data.timestamp &&
+                        timestamp >= runtime_status->second.last_update;
                 valid = fresh && sourceSampleCoversType(
                     sample->sensor_data, registration.type);
-                if (sample->sensor_data.timestamp != TimePoint()) {
-                    runtime_status->second.last_update =
-                        sample->sensor_data.timestamp;
+                if (fresh && timestamp > runtime_status->second.last_update) {
+                    new_measurement = true;
+                    runtime_status->second.last_update = timestamp;
                 }
             }
 
@@ -2121,41 +2154,16 @@ StatusCode SensorInterface::updateFromRedundantSources(
             runtime_status->second.valid = valid;
             runtime_status->second.fresh = fresh;
             if (valid) {
-                ++runtime_status->second.accepted_updates;
-                valid_source_ids.push_back(registration.source_id);
-                const size_t type_index = static_cast<size_t>(registration.type);
-                if (registration.type == SensorSourceType::ANGLE_OF_ATTACK) {
-                    if (!registration.physical_sensor_id.empty() &&
-                        std::find(valid_aoa_sensor_ids.begin(),
-                                  valid_aoa_sensor_ids.end(),
-                                  registration.physical_sensor_id) ==
-                            valid_aoa_sensor_ids.end()) {
-                        valid_aoa_sensor_ids.push_back(
-                            registration.physical_sensor_id);
-                    }
-                } else {
-                    auto& interfaces_for_type = valid_source_interfaces[type_index];
-                    if (std::find(interfaces_for_type.begin(),
-                                  interfaces_for_type.end(),
-                                  registration.interface_name) ==
-                        interfaces_for_type.end()) {
-                        interfaces_for_type.push_back(registration.interface_name);
-                        ++valid_source_counts[type_index];
-                    }
+                if (new_measurement) {
+                    ++runtime_status->second.accepted_updates;
                 }
+                valid_source_ids.push_back(registration.source_id);
             } else {
                 ++runtime_status->second.rejected_updates;
             }
         }
 
-        valid_source_counts[static_cast<size_t>(SensorSourceType::ANGLE_OF_ATTACK)] =
-            valid_aoa_sensor_ids.size();
-
-        runtime_bus_sensor_redundancy_compliant_ =
-            valid_source_counts[static_cast<size_t>(SensorSourceType::AIR_DATA)] >= 2 &&
-            valid_source_counts[static_cast<size_t>(SensorSourceType::INERTIAL)] >= 2 &&
-            valid_source_counts[static_cast<size_t>(SensorSourceType::ANGLE_OF_ATTACK)] >= 2 &&
-            valid_source_counts[static_cast<size_t>(SensorSourceType::POSITION)] >= 2;
+        runtime_bus_sensor_redundancy_compliant_ = hasFreshBusRedundancy(now);
 
         if (runtime_bus_sensor_redundancy_compliant_) {
             sensor_fault_status_ &= ~FAULT_REDUNDANCY_LOSS;
@@ -2205,7 +2213,8 @@ StatusCode SensorInterface::updateFromRedundantSources(
             runtime_data.state.sensor_degradation, 0.25);
     }
 
-    return processExternalSensorData(runtime_data);
+    return processExternalSensorData(runtime_data, nullptr,
+        SensorValidationManager::AirspeedEncoding::ARINC429, airspeed_timestamp);
 }
 
 std::vector<SensorInterface::SensorSourceRuntimeStatus>
@@ -2213,8 +2222,11 @@ SensorInterface::getSensorSourceRuntimeStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<SensorSourceRuntimeStatus> result;
     result.reserve(source_runtime_status_.size());
+    const auto now = std::chrono::steady_clock::now();
     for (const auto& entry : source_runtime_status_) {
-        result.push_back(entry.second);
+        auto& status = result.emplace_back(entry.second);
+        status.fresh = status.fresh && freshBusSample(status.last_update, now);
+        status.valid = status.valid && status.fresh;
     }
     std::sort(result.begin(), result.end(),
               [](const SensorSourceRuntimeStatus& left,
@@ -2224,9 +2236,42 @@ SensorInterface::getSensorSourceRuntimeStatus() const {
     return result;
 }
 
+int SensorInterface::countFreshBusSources(SensorSourceType type, TimePoint now) const {
+    return static_cast<int>(std::count_if(
+        source_runtime_status_.begin(), source_runtime_status_.end(),
+        [&](const auto& entry) {
+            const auto& sensor = entry.second;
+            return sensor.type == type && sensor.configured && sensor.valid && sensor.fresh &&
+                   freshBusSample(sensor.last_update, now);
+        }));
+}
+
+bool SensorInterface::hasFreshBusRedundancy(TimePoint now) const {
+    // Registration enforces one source per interface and measurement type.
+    // Two interfaces reporting the same physical probe still count as one.
+    if (countFreshBusSources(SensorSourceType::AIR_DATA, now) < 2 ||
+        countFreshBusSources(SensorSourceType::INERTIAL, now) < 2 ||
+        countFreshBusSources(SensorSourceType::POSITION, now) < 2) {
+        return false;
+    }
+    const std::string* first_probe = nullptr;
+    for (const auto& entry : source_runtime_status_) {
+        const auto& sensor = entry.second;
+        if (sensor.type != SensorSourceType::ANGLE_OF_ATTACK || !sensor.configured ||
+            !sensor.valid || !sensor.fresh || sensor.physical_sensor_id.empty() ||
+            !freshBusSample(sensor.last_update, now)) {
+            continue;
+        }
+        if (first_probe && *first_probe != sensor.physical_sensor_id) return true;
+        first_probe = &sensor.physical_sensor_id;
+    }
+    return false;
+}
+
 bool SensorInterface::isRuntimeBusSensorRedundancyCompliant() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return runtime_bus_sensor_redundancy_compliant_;
+    return runtime_bus_sensor_redundancy_compliant_ &&
+           hasFreshBusRedundancy(std::chrono::steady_clock::now());
 }
 
 SensorData SensorInterface::getSensorData() const {
@@ -2307,7 +2352,7 @@ StatusCode SensorInterface::registerBusSensorSource(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_, bus_timing_mutex_);
     const auto duplicate = std::find_if(
         source_registrations_.begin(), source_registrations_.end(),
         [&source_id](const SensorSourceRegistration& registration) {
@@ -2328,6 +2373,17 @@ StatusCode SensorInterface::registerBusSensorSource(
         return StatusCode::ERROR_ALREADY_EXISTS;
     }
 
+    const char* timing_type;
+    switch (type) {
+        case SensorSourceType::AIR_DATA: timing_type = "airdata"; break;
+        case SensorSourceType::INERTIAL: timing_type = "inertial"; break;
+        case SensorSourceType::ANGLE_OF_ATTACK: timing_type = "angle_of_attack"; break;
+        case SensorSourceType::POSITION: timing_type = "position"; break;
+        default: return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    const auto status = SensorTimingValidation::getInstance().registerSensor(source_id, timing_type);
+    if (status != StatusCode::OK) return status;
+
     SensorSourceRegistration registration;
     registration.source_id = source_id;
     registration.interface_name = interface_name;
@@ -2337,6 +2393,7 @@ StatusCode SensorInterface::registerBusSensorSource(
     registration.nominal_rate_hz = nominal_rate_hz;
     registration.redundancy_group = redundancy_group;
     registration.critical = true;
+    bus_timing_sources_.push_back({source_id, interface_name, type, {}});
     source_registrations_.push_back(std::move(registration));
 
     SensorSourceRuntimeStatus runtime_status;
@@ -2355,7 +2412,7 @@ StatusCode SensorInterface::unregisterBusSensorSource(const std::string& source_
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(mutex_, bus_timing_mutex_);
     const auto registration = std::find_if(
         source_registrations_.begin(), source_registrations_.end(),
         [&source_id](const SensorSourceRegistration& value) {
@@ -2366,10 +2423,48 @@ StatusCode SensorInterface::unregisterBusSensorSource(const std::string& source_
         return StatusCode::ERROR_NOT_FOUND;
     }
 
+    bus_timing_sources_.erase(
+        std::remove_if(bus_timing_sources_.begin(), bus_timing_sources_.end(),
+            [&](const BusTimingSource& source) { return source.source_id == source_id; }),
+        bus_timing_sources_.end());
     source_registrations_.erase(registration);
     source_runtime_status_.erase(source_id);
+    SensorTimingValidation::getInstance().unregisterSensor(source_id);
     runtime_bus_sensor_redundancy_compliant_ = false;
     return StatusCode::OK;
+}
+
+void SensorInterface::recordBusSensorTiming(
+    const std::string& interface_name, SensorSourceType type,
+    TimePoint first, TimePoint last, TimePoint received) {
+    if (first == TimePoint{} || last < first || received < last) return;
+
+    std::lock_guard<std::mutex> lock(bus_timing_mutex_);
+    const auto registration = std::find_if(
+        bus_timing_sources_.begin(), bus_timing_sources_.end(),
+        [&](const BusTimingSource& source) {
+            return source.type == type && source.interface_name == interface_name;
+        });
+    // Every field must be newer than the last complete group on this bus.
+    if (registration == bus_timing_sources_.end() || first <= registration->last_complete_sample) {
+        return;
+    }
+    registration->last_complete_sample = last;
+
+    const auto end = std::chrono::steady_clock::now();
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    SensorTimingValidation::SensorTimingMeasurement measurement{};
+    measurement.sensor_id = registration->source_id;
+    measurement.read_start_time = first;
+    measurement.validation_start_time = received;
+    measurement.processing_end_time = end;
+    measurement.loop_end_time = end;
+    measurement.sensor_read_time_ms = Milliseconds(received - first).count();
+    measurement.validation_time_ms = Milliseconds(end - received).count();
+    measurement.processing_time_ms = Milliseconds(end - first).count();
+    measurement.total_pipeline_latency_ms = measurement.processing_time_ms;
+    measurement.loop_delay_ms = measurement.processing_time_ms;
+    SensorTimingValidation::getInstance().recordMeasurement(measurement);
 }
 
 std::vector<SensorInterface::SensorSourceRegistration>
@@ -2472,18 +2567,38 @@ bool SensorInterface::checkBusSensorRedundancyCompliance(
     return true;
 }
 
+std::vector<std::pair<std::string, bool>> SensorInterface::getDirectSensorConnectivity() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<std::string, bool>> result;
+    const auto inspect = [&](const auto& sensors) {
+        for (const auto& sensor : sensors) {
+            result.emplace_back(sensor->getName(), sensor->isValid());
+        }
+    };
+    inspect(air_data_sensors_);
+    inspect(inertial_sensors_);
+    inspect(weather_radar_sensors_);
+    inspect(radio_altimeter_sensors_);
+    inspect(windshear_detection_sensors_);
+    return result;
+}
+
 int SensorInterface::getValidAirDataSensorCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    return std::count_if(air_data_sensors_.begin(), air_data_sensors_.end(),
-                         [](const auto& sensor) { return sensor->isValid(); });
+    const auto direct = std::count_if(
+        air_data_sensors_.begin(), air_data_sensors_.end(),
+        [](const auto& sensor) { return sensor->isValid(); });
+    return static_cast<int>(direct) +
+           countFreshBusSources(SensorSourceType::AIR_DATA, std::chrono::steady_clock::now());
 }
 
 int SensorInterface::getValidInertialSensorCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    return std::count_if(inertial_sensors_.begin(), inertial_sensors_.end(),
-                        [](const auto& sensor) { return sensor->isValid(); });
+    const auto direct = std::count_if(
+        inertial_sensors_.begin(), inertial_sensors_.end(),
+        [](const auto& sensor) { return sensor->isValid(); });
+    return static_cast<int>(direct) +
+           countFreshBusSources(SensorSourceType::INERTIAL, std::chrono::steady_clock::now());
 }
 
 int SensorInterface::getValidWeatherRadarSensorCount() const {
@@ -2509,18 +2624,14 @@ int SensorInterface::getValidWindshearDetectionSensorCount() const {
 
 bool SensorInterface::runBuiltInTests() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // In a real implementation, this would run built-in tests on all sensors
-    
-    // Check if we have at least one valid sensor of each type
-    bool has_valid_air_data = std::any_of(air_data_sensors_.begin(), air_data_sensors_.end(),
-                                         [](const auto& sensor) { return sensor->isValid(); });
-    
-    bool has_valid_inertial = std::any_of(inertial_sensors_.begin(), inertial_sensors_.end(),
-                                        [](const auto& sensor) { return sensor->isValid(); });
-    
-    // Both types must have at least one valid sensor
-    return has_valid_air_data && has_valid_inertial;
+    const auto now = std::chrono::steady_clock::now();
+    const auto connected = [&](const auto& sensors, SensorSourceType type) {
+        return std::any_of(sensors.begin(), sensors.end(),
+                           [](const auto& sensor) { return sensor->isValid(); }) ||
+               countFreshBusSources(type, now) > 0;
+    };
+    return connected(air_data_sensors_, SensorSourceType::AIR_DATA) &&
+           connected(inertial_sensors_, SensorSourceType::INERTIAL);
 }
 
 bool SensorInterface::validateSensorData(const SensorData& sensor_data) const {
@@ -2952,6 +3063,10 @@ void SensorInterface::enableEnhancedFaultDetection(bool enable) {
 
 uint32_t SensorInterface::getSensorFaultStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (runtime_bus_sensor_redundancy_compliant_ &&
+        !hasFreshBusRedundancy(std::chrono::steady_clock::now())) {
+        return sensor_fault_status_ | FAULT_REDUNDANCY_LOSS;
+    }
     return sensor_fault_status_;
 }
 
@@ -3231,18 +3346,18 @@ SensorPowerOnSelfTest::POSTResult SensorInterface::executePowerOnSelfTest() {
     // Configure POST parameters
     SensorPowerOnSelfTest::POSTConfiguration post_config;
     post_config.max_total_time_ms = 5000.0;  // 5 seconds max
-    post_config.enable_cross_check_test = (getValidAirDataSensorCount() > 1);
+    post_config.enable_cross_check_test = getRegisteredBusSensorSourceCount() != 0;
     power_on_self_test_->setConfiguration(post_config);
     
     // Execute POST
     auto post_result = power_on_self_test_->executePOST(*this);
     
-    // Check if all critical sensors passed
-    if (!power_on_self_test_->allCriticalSensorsPassed()) {
-        std::cerr << "CRITICAL: Power-On Self-Test failed for critical sensors" << std::endl;
+    if (!post_result.overall_pass) {
+        AP_LOG_CRITICAL(Subsystem::SENSOR_INTERFACE, "Sensor startup validation failed");
+        std::lock_guard<std::mutex> lock(mutex_);
         sensor_fault_status_ |= FAULT_DATA_QUALITY;
     }
-    
+
     // Generate and log POST report
     std::string post_report = power_on_self_test_->generatePOSTReport();
     std::cout << post_report << std::endl;
@@ -3383,25 +3498,8 @@ SensorInterface::getSensorTimingStats() const {
     auto& sensor_timing_validator = SensorTimingValidation::getInstance();
     std::unordered_map<std::string, SensorTimingValidation::SensorTimingStatistics> stats;
 
-    // Get statistics for all registered sensors
-    for (const auto& sensor : air_data_sensors_) {
-        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
-    }
-
-    for (const auto& sensor : inertial_sensors_) {
-        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
-    }
-
-    for (const auto& sensor : weather_radar_sensors_) {
-        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
-    }
-
-    for (const auto& sensor : radio_altimeter_sensors_) {
-        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
-    }
-
-    for (const auto& sensor : windshear_detection_sensors_) {
-        stats[sensor->getName()] = sensor_timing_validator.getSensorStatistics(sensor->getName());
+    for (const auto& sensor : getRegisteredSensorSources()) {
+        stats.emplace(sensor.source_id, sensor_timing_validator.getSensorStatistics(sensor.source_id));
     }
 
     return stats;
@@ -3420,11 +3518,11 @@ bool SensorInterface::isSensorTimingCompliant() const {
         // Get recent violations for diagnostics
         auto violations = sensor_timing_validator.getRecentViolations("", 10);
         for (const auto& violation : violations) {
+            const char* unit = violation.violation_type == "rate" ? "Hz" : "ms";
             AP_LOG_WARNING_FMT(Subsystem::SENSOR_INTERFACE,
-                          "Recent violation: %s sensor %s - %s: %.2f ms (required: %.2f ms)",
-                          violation.sensor_id.c_str(), violation.violation_type.c_str(),
-                          violation.critical ? "CRITICAL" : "WARNING",
-                          violation.measured_value, violation.required_value);
+                               "Recent timing violation for %s %s %.2f %s (required %.2f %s)",
+                               violation.sensor_id.c_str(), violation.violation_type.c_str(),
+                               violation.measured_value, unit, violation.required_value, unit);
         }
     }
 

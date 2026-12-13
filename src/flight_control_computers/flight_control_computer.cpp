@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "aircraft_state_publisher.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "afdm_fcc_command_interface.h"
 #include "autopilot_flight_director.h"  // For FlightPhaseChangeEvent [FR-FCC-05]
@@ -235,8 +236,31 @@ bool powerRailVoltageIsValid(autopilot::hal::PowerSupply::PowerRail rail,
     return std::abs(voltage - nominal) <= tolerance;
 }
 
+bool freshPublicationInput(const SensorData& input,
+                           TimePoint now = std::chrono::steady_clock::now()) {
+    return AircraftStatePublisher::isFreshForControl(input.state, now);
+}
+
+bool criticalMeasurementsAgree(const AircraftState& first, const AircraftState& second) {
+    const auto aligned = [](double a, double b) {
+        return std::abs(std::remainder(a - b, 360.0)) <= FaultDetector::SENSOR_TOLERANCE_ATTITUDE;
+    };
+    return std::abs(first.airspeed - second.airspeed) <= FaultDetector::SENSOR_TOLERANCE_AIRSPEED &&
+           std::abs(first.altitude - second.altitude) <= FaultDetector::SENSOR_TOLERANCE_ALTITUDE &&
+           std::abs(first.angle_of_attack - second.angle_of_attack) <=
+               RedundantMonitoringConfig{}.aoa_discrepancy_threshold_deg &&
+           aligned(first.attitude.pitch, second.attitude.pitch) &&
+           aligned(first.attitude.roll, second.attitude.roll) &&
+           aligned(first.attitude.yaw, second.attitude.yaw) && aligned(first.heading, second.heading);
+}
+
 void copyControlLoopSensorData(const SensorData& source,
-                               SensorData& target) noexcept {
+                               SensorData& target) {
+    if (source.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE) {
+        // The validated control input includes its contributing sources.
+        target = source;
+        return;
+    }
     target.state = source.state;
     target.airspeed_valid = source.airspeed_valid;
     target.altitude_valid = source.altitude_valid;
@@ -349,7 +373,6 @@ FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config
     // This validates sensor data at FCC input per DO-178C requirements
     reasonableness_bounds_ = std::make_unique<SensorReasonablenessBounds>();
     current_sensor_data_.timestamp = TimePoint();
-    previous_sensor_data_time_ = std::chrono::steady_clock::now();
 }
 
 // Destructor
@@ -637,8 +660,7 @@ StatusCode FlightControlComputer::initialize() {
     {
         std::lock_guard<std::mutex> lock(reasonableness_mutex_);
         previous_sensor_data_ = SensorData{};
-        previous_sensor_data_time_ = std::chrono::steady_clock::now();
-        has_previous_sensor_data_ = false;
+        previous_channel_data_ = {};
         last_reasonableness_log_time_ = TimePoint();
         has_last_reasonableness_log_time_ = false;
         last_reasonableness_results_.clear();
@@ -649,7 +671,16 @@ StatusCode FlightControlComputer::initialize() {
     excessive_rate_count_ = 0;
     rejected_sensor_samples_ = 0;
     {
+        std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
         std::lock_guard<std::mutex> lock(data_mutex_);
+        if (publication_required_) {
+            current_sensor_data_ = SensorData{};
+            current_sensor_data_.timestamp = TimePoint{};
+            channel_sensor_data_.clear();
+            last_publication_sequence_ = 0;
+            last_publication_timestamp_ = TimePoint{};
+            publication_required_ = false;
+        }
         sensor_input_rejected_ = false;
     }
     
@@ -1029,6 +1060,9 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
 StatusCode FlightControlComputer::updateRedundantSensorData(
     const std::vector<SensorData>& channel_data) {
     std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    if (publication_required_) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
     const auto reject_channel_input = [this](StatusCode status) {
         std::lock_guard<std::mutex> lock(data_mutex_);
         channel_sensor_data_.clear();
@@ -1043,6 +1077,7 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
     for (const auto& sample : channel_data) {
         const std::string& source_id = sample.fusion_metadata.source_id;
         if (source_id.empty() || !source_ids.insert(source_id).second ||
+            sensorDataIsFusedEstimate(sample) ||
             sample.origin != SensorDataOrigin::VALIDATED_SENSOR_SELECTION ||
             sample.fusion_metadata.origin !=
                 SensorDataOrigin::VALIDATED_SENSOR_SELECTION) {
@@ -1074,6 +1109,223 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
         sensor_input_rejected_ = true;
     }
     return last_status;
+}
+
+StatusCode FlightControlComputer::rejectSensorInput(StatusCode status) {
+    if (!sensor_data_event_latched_.exchange(true, std::memory_order_relaxed)) {
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::SENSOR_DATA_REJECTED, 0, 0.0,
+            static_cast<double>(static_cast<int>(status))});
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    rejected_sensor_samples_.fetch_add(1, std::memory_order_release);
+    channel_sensor_data_.clear();
+    sensor_input_rejected_ = true;
+    if (!isInSafeState()) {
+        autopilot_commands_ = ControlCommands{};
+        control_commands_ = ControlCommands{};
+    }
+    return status;
+}
+
+StatusCode FlightControlComputer::updatePublishedAircraftState(
+    const AircraftStatePublication& publication,
+    const std::vector<SensorData>& channel_data) {
+    AP_REQUIREMENT_TRACE("FR-FCC-02", "Validate the published control state and its sources");
+    std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    publication_required_ = true;
+    const auto& state = publication.state;
+    const auto& metadata = publication.metadata;
+    const auto& contributors = metadata.contributing_sources;
+    const auto contributed = [&](const std::string& id) {
+        return std::find(contributors.begin(), contributors.end(), id) != contributors.end();
+    };
+    if (channel_data.size() != previous_channel_data_.size() ||
+        contributors.empty() || contributors.size() > channel_data.size() ||
+        metadata.source_id != contributors.front() ||
+        metadata.source_quality.size() > channel_data.size() + 1 ||
+        channel_data[0].fusion_metadata.source_id == channel_data[1].fusion_metadata.source_id) {
+        return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+    }
+    for (const auto& quality : metadata.source_quality) {
+        if (quality.source_id.empty() || quality.valid != contributed(quality.source_id) ||
+            std::count_if(metadata.source_quality.begin(), metadata.source_quality.end(),
+                [&](const auto& other) { return other.source_id == quality.source_id; }) != 1) {
+            return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (publication.sequence_number <= last_publication_sequence_ ||
+        state.timestamp <= last_publication_timestamp_ ||
+        !AircraftStatePublisher::isFreshForControl(state, now) ||
+        publication.published_at < state.timestamp || publication.published_at > now ||
+        metadata.fusion_time != state.timestamp) {
+        return rejectSensorInput(StatusCode::ERROR_TIMING_VIOLATION);
+    }
+    if (!AircraftStatePublisher::isValidPublication(state, metadata) ||
+        metadata.quality_factor <= 0.0 || metadata.confidence <= 0.0 ||
+        !AircraftStatePublisher::hasValidCriticalSensors(state)) {
+        return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE);
+    }
+
+    std::shared_ptr<MultiFCCHardwareArchitecture> architecture;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        architecture = multi_fcc_architecture_;
+    }
+    SensorData control;
+    control.origin = state.origin;
+    control.state = state;
+    control.fusion_metadata = metadata;
+    control.signalQuality = metadata.quality_factor;
+    control.airspeed_knots = state.airspeed;
+    control.altitude_ft = state.altitude;
+    control.attitude = state.attitude;
+    control.aoa_deg = state.angle_of_attack;
+    control.gps_latitude_deg = state.position.latitude;
+    control.gps_longitude_deg = state.position.longitude;
+    control.timestamp = state.timestamp;
+
+    TimePoint newest_input{};
+    std::size_t accepted = 0;
+    auto channels = channel_data;
+    for (std::size_t index = 0; index < channels.size(); ++index) {
+        auto& sample = channels[index];
+        const auto& source = sample.fusion_metadata;
+        const auto& id = source.source_id;
+        if (id.empty() || sensorDataIsFusedEstimate(sample)) {
+            return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+        }
+        if (architecture) {
+            const auto instance = architecture->getInstance(static_cast<int>(index));
+            if (!instance || instance->getConfig().sensor_source_id != id) {
+                return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+            }
+        }
+        if (!contributed(id)) {
+            // A missing or excluded source retains its slot and cannot vote.
+            sample.fusion_metadata.valid = false;
+            continue;
+        }
+        const auto source_status = AircraftStatePublisher::validateControlSource(sample, id, now);
+        if (source_status != StatusCode::OK) {
+            return rejectSensorInput(source_status);
+        }
+        const auto quality = std::find_if(metadata.source_quality.begin(),
+            metadata.source_quality.end(), [&](const auto& entry) { return entry.source_id == id; });
+        if (quality == metadata.source_quality.end() || !quality->valid ||
+            quality->quality_factor <= 0.0 || quality->quality_factor > source.quality_factor ||
+            std::find(metadata.rejected_sources.begin(), metadata.rejected_sources.end(), id) !=
+                metadata.rejected_sources.end()) {
+            return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+        }
+        if (metadata.uncertainty < source.uncertainty ||
+            metadata.quality_factor > std::min(sample.signalQuality, quality->quality_factor) ||
+            metadata.confidence > source.confidence || (source.degraded && !metadata.degraded) ||
+            !criticalMeasurementsAgree(state, sample.state) ||
+            (accepted && !criticalMeasurementsAgree(channels.front().state, sample.state))) {
+            return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE);
+        }
+        if (sample.timestamp > state.timestamp) {
+            return rejectSensorInput(StatusCode::ERROR_TIMING_VIOLATION);
+        }
+        newest_input = std::max(newest_input, sample.timestamp);
+        // A new measurement on one bus must not refresh older measurements
+        // used by fusion. Preserve the publisher time on the state itself.
+        control.timestamp = std::min(control.timestamp, sample.timestamp);
+        control.airspeed_valid = sample.airspeed_valid;
+        control.altitude_valid = sample.altitude_valid;
+        control.attitude_valid = sample.attitude_valid;
+        control.aoa_valid = sample.aoa_valid;
+        control.rates_valid = sample.rates_valid;
+        control.sideslip_valid = (accepted == 0 || control.sideslip_valid) && sample.sideslip_valid;
+        control.gps_valid = (accepted == 0 || control.gps_valid) && sample.gps_valid;
+        control.inertial_velocity_valid = (accepted == 0 || control.inertial_velocity_valid) &&
+            sample.inertial_velocity_valid;
+        control.temperature_valid = (accepted == 0 || control.temperature_valid) &&
+            sample.temperature_valid;
+        if (sample.fault_occurrence_time &&
+            (!control.fault_occurrence_time ||
+             *sample.fault_occurrence_time < *control.fault_occurrence_time)) {
+            control.fault_occurrence_time = sample.fault_occurrence_time;
+        }
+        ++accepted;
+    }
+    if (accepted != contributors.size() || newest_input != state.timestamp ||
+        control.timestamp != state.oldest_contributing_sample) {
+        return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+    }
+    if (std::find(metadata.rejected_sources.begin(), metadata.rejected_sources.end(),
+                  "GPS_POSITION") != metadata.rejected_sources.end()) {
+        control.gps_valid = false;
+    }
+    for (std::size_t index = 0; index < channels.size(); ++index) {
+        if (channels[index].fusion_metadata.valid &&
+            !validatePublicationChannel(control, channels[index], index)) {
+            return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE);
+        }
+    }
+    if (accepted > 1 && !validateSensorReasonableness(control, previous_sensor_data_)) {
+        return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE);
+    }
+    if (!freshPublicationInput(control)) {
+        return rejectSensorInput(StatusCode::ERROR_TIMING_VIOLATION);
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    current_sensor_data_ = std::move(control);
+    channel_sensor_data_ = std::move(channels);
+    last_publication_sequence_ = publication.sequence_number;
+    last_publication_timestamp_ = state.timestamp;
+    sensor_input_rejected_ = false;
+    capturePendingTargetsUnlocked();
+    return StatusCode::OK;
+}
+
+std::optional<AircraftState> FlightControlComputer::getPublishedAircraftState() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (sensor_input_rejected_ ||
+        current_sensor_data_.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE) {
+        return std::nullopt;
+    }
+    auto snapshot = current_sensor_data_.state;
+    if (!AircraftStatePublisher::isFreshForControl(snapshot)) {
+        return std::nullopt;
+    }
+    return snapshot;
+}
+
+bool FlightControlComputer::validatePublicationChannel(
+    const SensorData& published, const SensorData& raw, std::size_t index) {
+    auto& history = previous_channel_data_[index];
+    if (published.fusion_metadata.contributing_sources.size() == 1) {
+        // Compare a surviving source to its own history. A change in fusion
+        // weights is not a change in the measured flight dynamics.
+        auto previous = history;
+        return validateSensorReasonableness(raw, history) &&
+               validateSensorReasonableness(published, previous);
+    }
+    return validateSensorReasonableness(raw, history);
+}
+
+StatusCode FlightControlComputer::updatePublishedChannelInput(
+    const SensorData& published, const SensorData& channel_data) {
+    std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    publication_required_ = true;
+    // The channel still checks its own measurements and maintains its own
+    // rate history. Only the common estimate enters its control laws.
+    if (!validatePublicationChannel(published, channel_data, 0) ||
+        (published.fusion_metadata.contributing_sources.size() > 1 &&
+         !validateSensorReasonableness(published, previous_sensor_data_))) {
+        return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE);
+    }
+    if (!freshPublicationInput(published)) {
+        return rejectSensorInput(StatusCode::ERROR_TIMING_VIOLATION);
+    }
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    current_sensor_data_ = published;
+    sensor_input_rejected_ = false;
+    capturePendingTargetsUnlocked();
+    return StatusCode::OK;
 }
 
 StatusCode FlightControlComputer::setMultiFCCHardwareArchitecture(
@@ -1126,19 +1378,15 @@ StatusCode FlightControlComputer::updateSensorDataInternal(
     const SensorData& data,
     const std::vector<SensorData>* channel_data) {
 
+    if (publication_required_) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
     if (sensorDataIsFusedEstimate(data)) {
-        rejected_sensor_samples_++;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            sensor_input_rejected_ = true;
-            channel_sensor_data_.clear();
-        }
-
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
-                     "Rejected fused state estimate at FCC input");
+                     "Fused input requires a publication with independent sources");
         AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
                          "FlightControlComputer", "rejectedFusedEstimate");
-        return StatusCode::ERROR_INVALID_SOURCE;
+        return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
     }
     
     SensorData data_copy = data;
@@ -1147,21 +1395,15 @@ StatusCode FlightControlComputer::updateSensorDataInternal(
     }
 
     const SensorData normalized_data = normalizeSensorData(data_copy);
-    const bool sensor_data_valid = validateSensorReasonableness(normalized_data);
+    const bool sensor_data_valid = validateSensorReasonableness(
+        normalized_data, previous_sensor_data_);
 
     if (!sensor_data_valid) {
-        rejected_sensor_samples_++;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            sensor_input_rejected_ = true;
-            channel_sensor_data_.clear();
-        }
-
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
                      "Rejected sensor sample at FCC input; safe fallback remains active");
         AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
                          "FlightControlComputer", "rejectedSensorSample");
-        return StatusCode::ERROR_SENSOR_FAILURE;
+        return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE);
     }
 
     {
@@ -1193,7 +1435,8 @@ StatusCode FlightControlComputer::updateFEPRedundantMonitoring(
     return standard_fep->updateRedundantMonitoring(channel_states);
 }
 
-bool FlightControlComputer::validateSensorReasonableness(const SensorData& sensor_data) {
+bool FlightControlComputer::validateSensorReasonableness(
+    const SensorData& sensor_data, SensorData& previous) {
     AP_REQUIREMENT_TRACE("SR-SIF-05", "Validate sensor data at FCC input");
 
     if (!reasonableness_bounds_) {
@@ -1202,17 +1445,20 @@ bool FlightControlComputer::validateSensorReasonableness(const SensorData& senso
 
     std::lock_guard<std::mutex> lock(reasonableness_mutex_);
 
-    const auto current_time = sensor_data.timestamp != TimePoint()
-        ? sensor_data.timestamp
-        : std::chrono::steady_clock::now();
+    const auto measurement_time = [](const SensorData& sample) {
+        return sample.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE
+            ? sample.state.timestamp : sample.timestamp;
+    };
+    const auto current_time = measurement_time(sensor_data);
+    const auto previous_time = measurement_time(previous);
     double dt = 0.0;
-    if (has_previous_sensor_data_ && current_time > previous_sensor_data_time_) {
-        dt = std::chrono::duration<double>(current_time - previous_sensor_data_time_).count();
+    if (previous.airspeed_valid && current_time > previous_time) {
+        dt = std::chrono::duration<double>(current_time - previous_time).count();
     }
 
     const auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(sensor_data);
     const auto reasonableness_results = reasonableness_bounds_->checkAllSensorData(
-        sensor_data, previous_sensor_data_, dt, flight_phase);
+        sensor_data, previous, dt, flight_phase);
 
     const auto make_state_view = [](const SensorData& source) {
         SensorData state_view = source;
@@ -1223,7 +1469,7 @@ bool FlightControlComputer::validateSensorReasonableness(const SensorData& senso
         return state_view;
     };
     const SensorData state_view = make_state_view(sensor_data);
-    const SensorData previous_state_view = make_state_view(previous_sensor_data_);
+    const SensorData previous_state_view = make_state_view(previous);
     const auto state_reasonableness_results = reasonableness_bounds_->checkAllSensorData(
         state_view, previous_state_view, dt, flight_phase);
 
@@ -1301,9 +1547,7 @@ bool FlightControlComputer::validateSensorReasonableness(const SensorData& senso
 
     last_reasonableness_results_ = results_to_store;
     if (!any_failure) {
-        previous_sensor_data_ = sensor_data;
-        previous_sensor_data_time_ = current_time;
-        has_previous_sensor_data_ = true;
+        previous = sensor_data;
     }
 
     return !any_failure;
@@ -1396,10 +1640,15 @@ ControlCommands FlightControlComputer::computeVotedCommands(
     AP_REQUIREMENT_TRACE("FR-FCC-01", "Run the channel control laws for each accepted input");
     AP_REQUIREMENT_TRACE("IR-FCC-05", "Obtain a current vote from the configured channels");
     ControlCommands voted;
+    if (!freshPublicationInput(sensor_data)) {
+        return voted;
+    }
     if (architecture) {
         architecture->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
                                  guidance.target_vertical_speed_fpm);
-        voted = architecture->process(channel_sensor_data, mode, guidance);
+        const auto* publication = sensor_data.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE
+            ? &sensor_data : nullptr;
+        voted = architecture->processChannelInputs(channel_sensor_data, mode, guidance, publication);
     } else {
         redundancy_manager_->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
                                         guidance.target_vertical_speed_fpm);
@@ -1426,10 +1675,25 @@ ControlCommands FlightControlComputer::evaluateSimulationCommands() {
                                 current_mode_, selectedGuidanceUnlocked());
 }
 
-// Get the FCC health status with integrated BIT results
-bool FlightControlComputer::hasHealthyControlState() const {
-    // The safe state can change between periodic channel health checks.
-    return healthy_.load(std::memory_order_acquire) && !isInSafeState();
+bool FlightControlComputer::healthSampleFreshUnlocked(TimePoint now) const {
+    if (publication_required_) {
+        return !sensor_input_rejected_ &&
+               current_sensor_data_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+               freshPublicationInput(current_sensor_data_, now);
+    }
+    // A rejected direct observation inhibits delivery. Health continues to
+    // use the last accepted observation only within its existing age limit.
+    const auto sample_time = current_sensor_data_.timestamp;
+    const auto limit = std::chrono::duration<double, std::milli>(
+        100.0 + std::min(50.0, 5.0 * cycle_time_ms_));
+    return sample_time != TimePoint{} && sample_time <= now && now - sample_time <= limit;
+}
+
+bool FlightControlComputer::hasHealthyControlStateUnlocked() const {
+    // Device health is available before the first direct measurement.
+    const bool awaiting_input = !publication_required_ && current_sensor_data_.timestamp == TimePoint{};
+    return healthy_.load(std::memory_order_acquire) && !isInSafeState() &&
+           (awaiting_input || healthSampleFreshUnlocked(std::chrono::steady_clock::now()));
 }
 
 bool FlightControlComputer::isHealthy() const {
@@ -1437,7 +1701,7 @@ bool FlightControlComputer::isHealthy() const {
     AutopilotMode mode = AutopilotMode::NONE;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        base_healthy = hasHealthyControlState();
+        base_healthy = hasHealthyControlStateUnlocked();
         mode = current_mode_;
     }
 
@@ -1694,6 +1958,7 @@ void FlightControlComputer::controlLoop() {
         AutopilotMode mode;
         FMSGuidanceTargets fms_guidance;
         bool sensor_input_rejected = false;
+        uint64_t rejection_count_at_read = 0;
         std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface;
         std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture;
         
@@ -1705,6 +1970,7 @@ void FlightControlComputer::controlLoop() {
             synchronizeDirectorAuthorityUnlocked();
             mode = current_mode_;
             sensor_input_rejected = sensor_input_rejected_;
+            rejection_count_at_read = rejected_sensor_samples_.load(std::memory_order_relaxed);
             fms_nav_interface = fms_nav_interface_;
             multi_fcc_architecture = multi_fcc_architecture_;
             fms_guidance = selectedGuidanceUnlocked();
@@ -1721,7 +1987,9 @@ void FlightControlComputer::controlLoop() {
         // Process sensor data with performance tracking
         auto validation_start = steady_clock::now();
         StatusCode sensor_processing_status = StatusCode::OK;
-        if (runtime_checkpoint()) {
+        if (sensor_input_rejected && sensor_data.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE) {
+            sensor_processing_status = StatusCode::ERROR_SENSOR_FAILURE;
+        } else if (runtime_checkpoint()) {
             sensor_processing_status = processSensorData(sensor_data);
         } else {
             sensor_processing_status = StatusCode::ERROR_TIMEOUT;
@@ -1730,7 +1998,8 @@ void FlightControlComputer::controlLoop() {
         timing_breakdown.dataValidationTime = 
             duration_cast<duration<double, std::milli>>(validation_end - validation_start).count();
 
-        if (runtime_checkpoint() && sensor_data_available && fms_nav_interface) {
+        if (runtime_checkpoint() && sensor_data_available && fms_nav_interface &&
+            sensor_processing_status == StatusCode::OK && !sensor_input_rejected) {
             const auto navigation_start = steady_clock::now();
             const StatusCode navigation_status =
                 fms_nav_interface->processNavigationData(sensor_data.state);
@@ -1842,7 +2111,8 @@ void FlightControlComputer::controlLoop() {
             checkAndEnterSafeState();
 
             // If currently in safe state, attempt automatic recovery
-            if (safe_state_manager_ && safe_state_manager_->isInSafeState()) {
+            if (safe_state_manager_ && safe_state_manager_->isInSafeState() &&
+                !sensor_input_rejected && freshPublicationInput(sensor_data)) {
                 // Update safe state manager with current sensor data
                 safe_state_manager_->update(sensor_data);
 
@@ -1853,14 +2123,9 @@ void FlightControlComputer::controlLoop() {
 
         if (runtime_checkpoint() && sensor_data_available &&
             sensor_processing_status == StatusCode::OK &&
-            !sensor_input_rejected && healthy_) {
+            !sensor_input_rejected && healthy_ && freshPublicationInput(sensor_data)) {
 
-            AircraftState protection_state;
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                protection_state = current_state_;
-            }
-
+            const AircraftState& protection_state = sensor_data.state;
             const StatusCode protection_update_status =
                 updateProtectionSystems(protection_state);
 
@@ -1937,7 +2202,7 @@ void FlightControlComputer::controlLoop() {
                 }
             } else if (runtime_checkpoint() && healthy_ && sensor_data_available &&
                        sensor_processing_status == StatusCode::OK &&
-                       !sensor_input_rejected) {
+                       !sensor_input_rejected && freshPublicationInput(sensor_data)) {
                 {
                     std::lock_guard<std::mutex> lock(data_mutex_);
                     if (control_law_) {
@@ -1988,7 +2253,7 @@ void FlightControlComputer::controlLoop() {
             sensor_data.state,
             sensor_data_available &&
                 sensor_processing_status == StatusCode::OK &&
-                !sensor_input_rejected);
+                !sensor_input_rejected && freshPublicationInput(sensor_data));
 
         ControlSurfaceDeflections surface_deflections;
         if (runtime_checkpoint() && control_surface_mixer_) {
@@ -2000,6 +2265,8 @@ void FlightControlComputer::controlLoop() {
         TimePoint actuator_sent{};
         auto actuator_start = steady_clock::now();
         const auto actuator_commit_time = steady_clock::now();
+        const bool input_revoked = sensor_input_rejected ||
+            rejection_count_at_read != rejected_sensor_samples_.load(std::memory_order_acquire);
         const bool actuator_commit_permitted =
             cycle_budget.permitsActuatorCommit(actuator_commit_time) &&
             !watchdog_timeout_latched_->load(std::memory_order_acquire) &&
@@ -2007,6 +2274,11 @@ void FlightControlComputer::controlLoop() {
              safe_state_active);
         if (!actuator_commit_permitted) {
             report_cycle_budget_overrun(actuator_commit_time);
+        } else if (!safe_state_active &&
+                   (input_revoked || !freshPublicationInput(sensor_data, actuator_commit_time))) {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            autopilot_commands_ = ControlCommands{};
+            control_commands_ = ControlCommands{};
         } else {
             // Send deflections to actuators
             if (control_surface_actuator_manager_ && (healthy_ || safe_state_active)) {
@@ -2259,6 +2531,16 @@ void FlightControlComputer::controlLoop() {
 StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_data) {
     AP_REQUIREMENT_TRACE("FCC-1.2", "Process validated sensor inputs at nominal 50Hz update rate");
 
+    if (!freshPublicationInput(sensor_data)) {
+        if (!sensor_timing_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::SENSOR_TIMING_NONCOMPLIANT, 0,
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - sensor_data.timestamp).count(),
+                static_cast<double>(maximum_publication_age.count())});
+        }
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
     if (!isSensorDataStructurallyValid(sensor_data)) {
         if (!sensor_data_event_latched_.exchange(true, std::memory_order_relaxed)) {
             const uint32_t validity_flags =
@@ -2813,18 +3095,15 @@ bool FlightControlComputer::validateCurrentSensorData() {
     
     // Check sensor data age (should be recent for real-time operation)
     auto now = std::chrono::steady_clock::now();
-    auto data_age = std::chrono::duration_cast<std::chrono::milliseconds>(
-        now - current_sensor_data_.timestamp).count();
-    
-    const double MAX_SENSOR_DATA_AGE_MS =
-        100.0 + std::min(50.0, 5.0 * cycle_time_ms_);
-    if (data_age > MAX_SENSOR_DATA_AGE_MS) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
-                       "Sensor data too old: " + std::to_string(data_age) + " ms");
-        return false;
+    const bool fresh = healthSampleFreshUnlocked(now);
+    if (!fresh && !publication_required_) {
+        const auto data_age = std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - current_sensor_data_.timestamp).count();
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "Direct sensor age outside the health limit at " +
+                       std::to_string(data_age) + " ms");
     }
-    
-    return true;
+    return fresh;
 }
 
 StatusCode FlightControlComputer::initializeHardwareInterfaces() {
@@ -3904,7 +4183,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
             display_vertical_mode != AutopilotMode::NONE ? 1 : 0;
         status.engagement_status.status.bits.mode_transition =
             mode_transition_in_progress ? 1 : 0;
-        status.engagement_status.status.bits.fcc_fault = hasHealthyControlState() ? 0 : 1;
+        status.engagement_status.status.bits.fcc_fault = hasHealthyControlStateUnlocked() ? 0 : 1;
         status.engagement_status.status.bits.channel_mismatch =
             (redundancy_manager_ && !redundancy_manager_->isNormal()) ? 1 : 0;
         status.engagement_status.status.bits.envelope_protection =
@@ -4375,7 +4654,8 @@ uint64_t FlightControlComputer::synchronizeDirectorAuthorityUnlocked() {
 void FlightControlComputer::capturePendingTargetsUnlocked() {
     // After a transfer, capture only references the new director did not select.
     if (pending_target_capture_ == 0U || sensor_input_rejected_ ||
-        current_sensor_data_.timestamp == TimePoint{}) {
+        current_sensor_data_.timestamp == TimePoint{} ||
+        !freshPublicationInput(current_sensor_data_)) {
         return;
     }
     const auto& state = current_sensor_data_.state;
@@ -6208,7 +6488,10 @@ std::string FlightControlComputer::generateBITComplianceReport() const {
 
     report << "Report Generated: " << std::chrono::system_clock::to_time_t(
         std::chrono::system_clock::now()) << "\n";
-    report << "FCC Status: " << (hasHealthyControlState() ? "HEALTHY" : "UNHEALTHY") << "\n\n";
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        report << "FCC Status: " << (hasHealthyControlStateUnlocked() ? "HEALTHY" : "UNHEALTHY") << "\n\n";
+    }
 
     report << "1. CONTROL LAW DEEP BIT RESULTS\n";
     report << "   ----------------------------\n";

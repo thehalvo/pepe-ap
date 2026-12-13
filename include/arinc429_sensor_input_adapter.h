@@ -226,19 +226,23 @@ public:
      */
     StatusCode disconnectARINC429Interface(const std::string& name);
 
+    enum class FCCConnection { DIRECT_INPUT, MONITORING_ONLY };
+
     /**
      * @brief Connect to Flight Control Computer for sensor data delivery
      *
-     * Sets up the FCC as the destination for ARINC 429 sourced sensor data.
-     * The adapter selects fresh validated source samples independently of the
-     * voted mapping provided to the sensor interface.
+     * Both modes supply independent envelope monitoring. With a state
+     * publisher the fusion task exclusively delivers control inputs.
      *
      * @param fcc Flight Control Computer instance
+     * @param connection Whether to also supply direct control inputs
      * @return Status code indicating success or failure
      *
      * @requirement [IR-FCC-01] FCC receives sensor data via ARINC 429
      */
-    StatusCode connectFCC(std::shared_ptr<ap::FlightControlComputer> fcc);
+    StatusCode connectFCC(
+        std::shared_ptr<ap::FlightControlComputer> fcc,
+        FCCConnection connection = FCCConnection::DIRECT_INPUT);
 
     /**
      * Connect the adapter to the sensor interface.
@@ -397,13 +401,13 @@ private:
     std::unordered_map<std::string, std::shared_ptr<ARINC429Interface>> interfaces_;
 
     std::weak_ptr<ap::FlightControlComputer> fcc_;
+    FCCConnection fcc_connection_ = FCCConnection::DIRECT_INPUT;
     mutable std::mutex fcc_mutex_;
 
     std::weak_ptr<ap::SensorInterface> sensor_interface_;
     mutable std::mutex sensor_interface_mutex_;
 
     mutable std::mutex sensor_data_mutex_;
-    SensorDataMapping current_sensor_data_;
     std::unordered_map<std::string, SensorDataMapping> source_sensor_data_;
     std::unique_ptr<ap::SensorVotingAlgorithms> sensor_voting_algorithms_;
     std::chrono::steady_clock::time_point last_fcc_update_;
@@ -434,7 +438,7 @@ private:
     void updateSensorDataFromWord(
         const std::string& interface_name,
         const ARINC429Word& word);
-    void deliverSensorDataToFCC();
+    void deliverSensorDataToFCC(bool& awaiting_first_frame);
     void calculateUpdateRate();
     void checkComplianceStatus();
     bool isWordValid(const ARINC429Word& word) const;

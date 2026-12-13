@@ -500,23 +500,23 @@ struct ModeAnnunciationConfig {
  * @brief Enhanced Flight Director Mode annunciation status with timing compliance
  */
 struct ModeAnnunciation {
-    AutopilotMode mode;
+    AutopilotMode mode = AutopilotMode::NONE;
     AutopilotMode previous_mode = AutopilotMode::NONE;
-    bool active;
-    bool armed;
-    AnnunciationType type;
-    AnnunciationPriority priority;
-    std::chrono::steady_clock::time_point activation_time;
-    std::chrono::steady_clock::time_point deactivation_time;
-    std::chrono::steady_clock::time_point annunciation_request_time;
-    std::chrono::steady_clock::time_point annunciation_display_time;
-    std::chrono::steady_clock::time_point last_update_time;
-    bool annunciation_pending;
-    bool timing_compliant;              // True if within 0.5s requirement
-    double actual_display_time_ms;      // Actual time taken for display update
-    bool pilot_acknowledged;            // Pilot acknowledgment status
-    uint32_t update_sequence_number;    // Sequence number for tracking updates
-    uint64_t timing_event_id;           // Event ID from timing validator for explicit 0.5s tracking
+    bool active = false;
+    bool armed = false;
+    AnnunciationType type = AnnunciationType::VISUAL_DISPLAY;
+    AnnunciationPriority priority = AnnunciationPriority::STATUS;
+    std::chrono::steady_clock::time_point activation_time{};
+    std::chrono::steady_clock::time_point deactivation_time{};
+    std::chrono::steady_clock::time_point annunciation_request_time{};
+    std::chrono::steady_clock::time_point annunciation_display_time{};
+    std::chrono::steady_clock::time_point last_update_time{};
+    bool annunciation_pending = false;
+    bool timing_compliant = true;
+    double actual_display_time_ms = 0.0;
+    bool pilot_acknowledged = false;
+    uint32_t update_sequence_number = 0;
+    uint64_t timing_event_id = 0;
 };
 
 /**
@@ -945,6 +945,11 @@ public:
     StatusCode initialize();
 
     StatusCode registerWithScheduler();
+
+    // A connected director reads the accepted FCC publication at task execution.
+    StatusCode setScheduledAircraftStateSource(
+        const std::shared_ptr<const FlightControlComputer>& source);
+    StatusCode updateScheduledPilotInput(const ControlCommands& pilot_input);
 
     StatusCode updateScheduledInputSnapshot(
         const AircraftState& state,
@@ -2468,10 +2473,11 @@ private:
 
     StatusCode registerSchedulerTasksUnlocked();
     void unregisterSchedulerTasks();
-    bool getSchedulerInputSnapshot(
-        AircraftState& state,
-        ControlCommands& pilot_input,
-        bool* sensor_state_validated = nullptr) const;
+    bool refreshScheduledState(std::unique_lock<std::mutex>& director_lock);
+    StatusCode validateScheduledStateUnlocked();
+    StatusCode processInputsUnlocked(const AircraftState& state,
+                                     const ControlCommands& pilot_input,
+                                     bool scheduled);
     void runScheduledModeManager();
     void runScheduledFlightDirector();
     void runScheduledPilotInputProcessing();
@@ -2534,8 +2540,10 @@ private:
     bool mode_transition_has_occurred_{false};
     AircraftState scheduler_aircraft_state_{};
     ControlCommands scheduler_pilot_input_{};
+    std::optional<std::weak_ptr<const FlightControlComputer>> scheduler_state_source_;
+    std::optional<AFDMSensorInputValidator::ValidationResult> scheduler_validation_;
     bool scheduler_input_valid_{false};
-    bool scheduler_sensor_state_validated_{false};
+    bool scheduler_pilot_input_available_{false};
     bool scheduler_tasks_registered_{false};
     
     // Mode engagement timing enforcement

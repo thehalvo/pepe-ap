@@ -35,6 +35,7 @@ StandardMaintenanceComputerInterface::~StandardMaintenanceComputerInterface() {
 }
 
 StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceComputerConfig& config) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     std::lock_guard<std::mutex> lock(faults_mutex_);
     
     if (initialized_) {
@@ -47,7 +48,11 @@ StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceCom
     // Initialize bus interface based on configuration
     if (config.bus_type == "ARINC_629") {
         avionics::ARINC629Interface::Config arinc629_config;
+        if (config.max_message_queue == 0 || config.max_message_queue > UINT32_MAX) {
+            return StatusCode::INVALID_PARAMETER;
+        }
         arinc629_config.port_name = "MAINT_COMPUTER_BUS";
+        arinc629_config.tx_buffer_size = static_cast<uint32_t>(config.max_message_queue);
         arinc629_config.enable_bit_monitoring = true;
         arinc629_config.enable_performance_monitoring = true;
         
@@ -124,6 +129,7 @@ StatusCode StandardMaintenanceComputerInterface::initialize(const MaintenanceCom
 }
 
 StatusCode StandardMaintenanceComputerInterface::shutdown() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(faults_mutex_);
 
@@ -144,14 +150,15 @@ StatusCode StandardMaintenanceComputerInterface::shutdown() {
         active_faults_.clear();
     }
 
-    // Shutdown bus interfaces
+    std::lock_guard<std::mutex> transport(transmission_mutex_);
+    StatusCode bus_status = StatusCode::OK;
     if (arinc629_) {
-        arinc629_->shutdown();
+        bus_status = arinc629_->shutdown();
         arinc629_.reset();
     }
     
     if (arinc429_) {
-        arinc429_->shutdown();
+        bus_status = arinc429_->shutdown();
         arinc429_.reset();
     }
     
@@ -162,7 +169,7 @@ StatusCode StandardMaintenanceComputerInterface::shutdown() {
     }
 
     Logger::info("Maintenance computer interface shut down");
-    return StatusCode::SUCCESS;
+    return bus_status;
 }
 
 StatusCode StandardMaintenanceComputerInterface::reportFault(const MaintenanceMessage& fault) {
@@ -171,7 +178,8 @@ StatusCode StandardMaintenanceComputerInterface::reportFault(const MaintenanceMe
     }
     
     std::unique_lock<std::mutex> lock(faults_mutex_);
-    
+    if (!initialized_) return StatusCode::NOT_INITIALIZED;
+
     // Check if fault already exists
     auto it = active_faults_.find(fault.fault_code);
     if (it != active_faults_.end()) {
@@ -201,9 +209,6 @@ StatusCode StandardMaintenanceComputerInterface::reportFault(const MaintenanceMe
         }
     }
     
-    // Queue for transmission
-    outgoing_queue_.push(active_faults_[fault.fault_code]);
-    
     // Update metrics
     {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
@@ -211,25 +216,27 @@ StatusCode StandardMaintenanceComputerInterface::reportFault(const MaintenanceMe
     }
     
     // Notify callbacks
-    MaintenanceMessage reported_fault = active_faults_[fault.fault_code];
+    const MaintenanceMessage reported_fault = active_faults_[fault.fault_code];
+    const auto status = transmitMessage(reported_fault);
     lock.unlock();
-    
+
+    std::vector<std::function<void(const MaintenanceMessage&)>> recipients;
     {
         std::lock_guard<std::mutex> cb_lock(callback_mutex_);
-        for (const auto& [id, callback_pair] : callbacks_) {
-            if (reported_fault.priority >= callback_pair.second) {
-                callback_pair.first(reported_fault);
+        recipients.reserve(callbacks_.size());
+        for (const auto& entry : callbacks_) {
+            const auto& [callback, priority] = entry.second;
+            if (callback && reported_fault.priority >= priority) {
+                recipients.push_back(callback);
             }
         }
     }
-    
-    // Transmit fault immediately if high priority
-    if (fault.priority >= MaintenancePriority::URGENT) {
-        transmitMessage(reported_fault);
+    for (const auto& callback : recipients) {
+        callback(reported_fault);
     }
     
     Logger::warning("Reported maintenance fault: " + fault.fault_code + " - " + fault.description);
-    return StatusCode::SUCCESS;
+    return status;
 }
 
 StatusCode StandardMaintenanceComputerInterface::clearFault(const std::string& fault_code) {
@@ -245,15 +252,15 @@ StatusCode StandardMaintenanceComputerInterface::clearFault(const std::string& f
         return StatusCode::NOT_FOUND;
     }
     
-    // Mark as inactive
-    it->second.active = false;
-    
     // Send clear message
     MaintenanceMessage clear_msg = it->second;
+    clear_msg.active = false;
     clear_msg.type = MaintenanceMessageType::FAULT_HISTORY;
     clear_msg.description = "CLEARED: " + clear_msg.description;
     
-    outgoing_queue_.push(clear_msg);
+    clear_msg.timestamp = std::chrono::steady_clock::now();
+    const auto status = transmitMessage(clear_msg);
+    if (status != StatusCode::OK) return status;
     
     // Remove from active faults
     active_faults_.erase(it);
@@ -310,7 +317,8 @@ StatusCode StandardMaintenanceComputerInterface::updateSystemHealth(const System
         status_msg.parameters["memory_usage"] = std::to_string(snapshot.memory_utilization);
         status_msg.parameters["temperature"] = std::to_string(snapshot.temperature_celsius);
         
-        transmitMessage(status_msg);
+        const auto status = transmitMessage(status_msg);
+        if (status != StatusCode::OK) return status;
         last_status_update_ = now;
     }
     
@@ -455,10 +463,9 @@ StatusCode StandardMaintenanceComputerInterface::runDiagnosticTest(
     diag_msg.parameters = results;
     
     lock.unlock();
-    transmitMessage(diag_msg);
-    
-    Logger::info("Diagnostic test completed: " + test_id + " - " + results["result"]);
-    return StatusCode::SUCCESS;
+    const auto delivery = transmitMessage(diag_msg);
+    Logger::info("Diagnostic test completed " + test_id + " with result " + results["result"]);
+    return delivery;
 }
 
 std::map<std::string, std::map<std::string, std::string>> 
@@ -739,6 +746,7 @@ StandardMaintenanceComputerInterface::getPerformanceMetrics() const {
 }
 
 StatusCode StandardMaintenanceComputerInterface::transmitMessage(const MaintenanceMessage& message) {
+    std::lock_guard<std::mutex> transport(transmission_mutex_);
     if (!initialized_ || !communication_active_) {
         return StatusCode::NOT_INITIALIZED;
     }
@@ -755,13 +763,8 @@ StatusCode StandardMaintenanceComputerInterface::transmitMessage(const Maintenan
     auto start_time = std::chrono::steady_clock::now();
     
     if (arinc629_) {
-        avionics::ARINC629Message message;
-        message.header.message_id = static_cast<uint16_t>(avionics::ARINC629MessageID::FCC_STATUS);
-        message.header.data_length = static_cast<uint8_t>(std::min(
-            encoded_data.size(),
-            static_cast<size_t>(avionics::ARINC629Message::MAX_DATA_LENGTH)));
-        std::memcpy(message.data.data(), encoded_data.data(), message.header.data_length);
-        status = arinc629_->transmitMessage(message);
+        status = arinc629_->transmitWords(avionics::ARINC629MessageID::MAINTENANCE_DATA,
+                                          encoded_data.data(), encoded_data.size());
     } else if (arinc429_) {
         // Transmit message as series of ARINC 429 words
         for (const auto& word_data : encoded_data) {
@@ -806,11 +809,15 @@ void StandardMaintenanceComputerInterface::processIncomingCommands() {
         return;
     }
     
-    std::lock_guard<std::mutex> lock(faults_mutex_);
-    
-    while (!incoming_queue_.empty()) {
-        auto [timestamp, data] = incoming_queue_.front();
-        incoming_queue_.pop();
+    // Command handlers can access the active faults and submit a new report.
+    decltype(incoming_queue_) commands;
+    {
+        std::lock_guard<std::mutex> lock(faults_mutex_);
+        commands.swap(incoming_queue_);
+    }
+    while (!commands.empty()) {
+        auto data = std::move(commands.front().second);
+        commands.pop();
         
         // Process command based on data content
         if (!data.empty()) {
@@ -835,7 +842,7 @@ void StandardMaintenanceComputerInterface::processIncomingCommands() {
                     
                 case 0x03: // Request status
                     {
-                        // Force status update
+                        std::lock_guard<std::mutex> lock(health_mutex_);
                         last_status_update_ = std::chrono::steady_clock::now() - 
                                             config_.status_update_interval;
                     }

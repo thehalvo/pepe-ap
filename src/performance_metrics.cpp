@@ -262,11 +262,11 @@ StatusCode PerformanceMonitorImpl::recordMetric(
     data_point.operation = operation_name;
     
     // Add to history
-    metric_history_.push_back(data_point);
+    metric_history_.push_back(std::move(data_point));
     
     // Limit history size
     if (metric_history_.size() > max_history_size_) {
-        metric_history_.erase(metric_history_.begin());
+        metric_history_.pop_front();
     }
     
     // Create key for statistics lookup

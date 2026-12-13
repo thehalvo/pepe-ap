@@ -3,11 +3,60 @@
 #include "autopilot_flight_director.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
+#include <chrono>
 #include <limits>
 #include <memory>
+#include <thread>
 
 namespace ap {
 namespace test {
+
+TEST(FMSDirectorStartup, OnlyRequestedDisplaysAreTimedBeforeFirstPilotInput) {
+    RecordProperty("requirements", "FR-FCC-02 PR-AFDM-03 SR-AFDM-04 VR-AFDM-03");
+    AircraftConfiguration config;
+    auto fms = std::make_shared<FMSInterface>(config);
+    auto database = std::make_shared<NavigationDatabaseManager>(config);
+    ASSERT_EQ(fms->initialize(), StatusCode::OK);
+    ASSERT_EQ(database->initialize(), StatusCode::OK);
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initializeFMSIntegration(fms, database), StatusCode::OK);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    auto& manager = director.getAnnunciationManager();
+    ASSERT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_TRUE(director.getModeAnnunciations().empty());
+    EXPECT_DOUBLE_EQ(director.getTimingMetrics().at("annunciation_time_ms"), 0.0);
+    for (const auto mode : {AutopilotMode::LNAV, AutopilotMode::VNAV, AutopilotMode::LNAV_VNAV}) {
+        const auto initial = manager.getModeAnnunciation(mode);
+        EXPECT_EQ(initial.mode, mode);
+        EXPECT_FALSE(initial.annunciation_pending);
+        EXPECT_EQ(initial.update_sequence_number, 0U);
+        EXPECT_EQ(initial.timing_event_id, 0U);
+    }
+
+    const auto mode = AutopilotMode::LNAV_VNAV;
+    ASSERT_EQ(manager.requestModeAnnunciation(mode, true, false, AnnunciationPriority::STATUS),
+              StatusCode::OK);
+    ASSERT_TRUE(manager.getModeAnnunciation(mode).annunciation_pending);
+    ASSERT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    const auto displayed = manager.getModeAnnunciation(mode);
+    EXPECT_FALSE(displayed.annunciation_pending);
+    EXPECT_TRUE(displayed.timing_compliant);
+    EXPECT_EQ(displayed.update_sequence_number, 1U);
+    EXPECT_GE(displayed.annunciation_display_time, displayed.annunciation_request_time);
+    EXPECT_LE(displayed.actual_display_time_ms, 500.0);
+
+    ASSERT_EQ(manager.requestModeAnnunciation(mode, false, false, AnnunciationPriority::STATUS),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(510));
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::ERROR_TIMING_VIOLATION);
+    const auto late = manager.getModeAnnunciation(mode);
+    EXPECT_FALSE(late.annunciation_pending);
+    EXPECT_FALSE(late.timing_compliant);
+    EXPECT_GT(late.actual_display_time_ms, 500.0);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_TRUE(manager.hasTimingViolations());
+}
 
 class FMSGuidanceActivationTest : public ::testing::Test {
 protected:

@@ -331,26 +331,38 @@ TEST_F(FlightControlComputerTest, ComprehensiveFaultDetection_TrendAnalysis) {
     // Start the FCC
     EXPECT_EQ(fcc->start(), StatusCode::OK);
     
+    RecordProperty("requirements", "FR-FCC-02 SR-FCC-03 FR-SIF-06 SR-SIF-05");
+    ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(10000.0, 45.0);
     // Provide consistent sensor data for several cycles to build history
     SensorData consistent_data = createValidSensorData();
     consistent_data.state.airspeed = 250.0;
     
     for (int i = 0; i < 15; ++i) {
         consistent_data.timestamp = std::chrono::steady_clock::now();
-        fcc->updateSensorData(consistent_data);
+        ASSERT_EQ(fcc->updateSensorData(consistent_data), StatusCode::OK);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
+    ASSERT_TRUE(fcc->getAutopilotCommands().valid);
     
     // Now provide anomalous data that should trigger trend detection
     SensorData anomaly_data = createValidSensorData();
     anomaly_data.state.airspeed = 350.0; // Sudden jump in airspeed
-    fcc->updateSensorData(anomaly_data);
+    ASSERT_EQ(fcc->updateSensorData(anomaly_data), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(fcc->getAutopilotCommands().valid);
+    EXPECT_FALSE(fcc->getControlCommands().valid);
     
     // Let the system detect the trend anomaly
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     
-    // System should still be healthy as this is a caution-level fault
+    // A direct sample rejection blocks command delivery but the previous
+    // observation is still current for the device health check.
     EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->getAutopilotCommands().valid);
+    EXPECT_FALSE(fcc->getControlCommands().valid);
+    std::this_thread::sleep_until(consistent_data.timestamp + std::chrono::milliseconds(151));
+    EXPECT_FALSE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->getControlCommands().valid);
     
     // Stop the FCC
     EXPECT_EQ(fcc->stop(), StatusCode::OK);

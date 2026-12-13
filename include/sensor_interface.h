@@ -23,6 +23,7 @@
 #include <unordered_map>
 #include <deque>
 #include <optional>
+#include <utility>
 #include <functional>
 
 namespace ap {
@@ -361,6 +362,7 @@ public:
     struct RedundantSourceSample {
         std::string interface_name;
         SensorData sensor_data;
+        std::optional<TimePoint> air_data_timestamp{};
     };
 
     struct SensorSourceRuntimeStatus {
@@ -489,8 +491,11 @@ public:
         const std::string& physical_sensor_id = {});
 
     StatusCode unregisterBusSensorSource(const std::string& source_id);
+    void recordBusSensorTiming(const std::string& interface_name, SensorSourceType type,
+                               TimePoint first, TimePoint last, TimePoint received);
 
     std::vector<SensorSourceRegistration> getRegisteredSensorSources() const;
+    std::vector<std::pair<std::string, bool>> getDirectSensorConnectivity() const;
 
     size_t getRegisteredBusSensorSourceCount() const;
 
@@ -501,7 +506,8 @@ public:
 
     StatusCode updateFromRedundantSources(
         const std::vector<RedundantSourceSample>& source_samples,
-        const SensorData& fused_sensor_data);
+        const SensorData& fused_sensor_data,
+        std::optional<TimePoint> airspeed_timestamp = std::nullopt);
 
     std::vector<SensorSourceRuntimeStatus> getSensorSourceRuntimeStatus() const;
 
@@ -979,7 +985,12 @@ private:
     SensorData normalizeExternalSensorData(const SensorData& sensor_data) const;
     StatusCode processExternalSensorData(
         const SensorData& sensor_data,
-        const SensorData* reference_data = nullptr);
+        const SensorData* reference_data = nullptr,
+        SensorValidationManager::AirspeedEncoding encoding =
+            SensorValidationManager::AirspeedEncoding::DIRECT,
+        std::optional<TimePoint> airspeed_timestamp = std::nullopt);
+    int countFreshBusSources(SensorSourceType type, TimePoint now) const;
+    bool hasFreshBusRedundancy(TimePoint now) const;
     static bool sourceSampleCoversType(
         const SensorData& sensor_data, SensorSourceType type);
     void runCrossSensorValidation(const SensorData& sensor_data);
@@ -991,6 +1002,15 @@ private:
     std::vector<std::unique_ptr<RadioAltimeterSensor>> radio_altimeter_sensors_;
     std::vector<std::unique_ptr<WindshearDetectionSensor>> windshear_detection_sensors_;
     SensorData current_sensor_data_;
+    // A receiver must never wait for the statistical analysis of a prior sample.
+    struct BusTimingSource {
+        std::string source_id;
+        std::string interface_name;
+        SensorSourceType type;
+        TimePoint last_complete_sample{};
+    };
+    std::mutex bus_timing_mutex_;
+    std::vector<BusTimingSource> bus_timing_sources_;
     std::vector<SensorSourceRegistration> source_registrations_;
     std::unordered_map<std::string, SensorSourceRuntimeStatus>
         source_runtime_status_;

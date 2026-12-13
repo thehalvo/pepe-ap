@@ -220,7 +220,6 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
     current_frame_ = FDRFrame();
     current_frame_.sync_word_valid = true;
     current_word_ = 2;
-    frame_queue_ = {};
     last_frame_time_ = std::chrono::steady_clock::now();
     
     // Set sync word pattern (ARINC 767 standard)
@@ -234,22 +233,15 @@ StatusCode StandardFlightDataRecorderInterface::initialize(const FDRInterfaceCon
 }
 
 StatusCode StandardFlightDataRecorderInterface::shutdown() {
-    bool transmit_remaining_frame = false;
+    StatusCode status = StatusCode::OK;
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
-
-        if (!initialized_) {
+        if (!initialized_ || !recording_.exchange(false)) {
             return StatusCode::NOT_INITIALIZED;
         }
-
-        recording_ = false;
-        std::lock_guard<std::mutex> event_lock(event_mutex_);
-        transmit_remaining_frame = current_word_ > 2 || !event_queue_.empty();
-    }
-
-    // Transmit any remaining data
-    if (transmit_remaining_frame) {
-        transmitFrame();
+        if (current_word_ > 2) {
+            status = transmitFrameLocked();
+        }
     }
 
     // Generate final compliance report if required
@@ -259,19 +251,21 @@ StatusCode StandardFlightDataRecorderInterface::shutdown() {
     
     // Shutdown bus interfaces
     if (arinc629_) {
-        arinc629_->shutdown();
+        const auto bus_status = arinc629_->shutdown();
+        if (status == StatusCode::OK) status = bus_status;
         arinc629_.reset();
     }
     
     if (arinc429_) {
-        arinc429_->shutdown();
+        const auto bus_status = arinc429_->shutdown();
+        if (status == StatusCode::OK) status = bus_status;
         arinc429_.reset();
     }
     
     initialized_ = false;
     
     Logger::info("FDR interface shut down");
-    return StatusCode::SUCCESS;
+    return status;
 }
 
 StatusCode StandardFlightDataRecorderInterface::registerParameter(const FDRParameter& parameter) {
@@ -329,6 +323,9 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
     
     const FDRParameter& param = param_it->second;
     
+    if (!std::isfinite(value)) {
+        return StatusCode::INVALID_DATA;
+    }
     // Validate value range
     if (value < param.min_value || value > param.max_value) {
         Logger::warning("Parameter value out of range: " + param.name + 
@@ -341,9 +338,9 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
     // Store current value
     current_values_[parameter_id] = {value, record_time};
     
-    params_lock.unlock();
-    
-    // Encode and add to frame if due for recording
+    // Frame ownership also protects the recording interval and the flush decision.
+    std::unique_lock<std::mutex> frame_lock(frame_mutex_);
+    if (!recording_) return StatusCode::NOT_INITIALIZED;
     auto now = std::chrono::steady_clock::now();
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         now - last_frame_time_);
@@ -369,7 +366,6 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
     }
     
     if (should_record) {
-        std::lock_guard<std::mutex> frame_lock(frame_mutex_);
         
         // Encode parameter
         uint32_t encoded_value;
@@ -379,28 +375,15 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
             return status;
         }
         
-        // Add to current frame
-        if (current_word_ < FDRFrame::FRAME_SIZE - 1) { // Leave room for checksum
-            current_frame_.data[current_word_++] = encoded_value;
-        } else {
-            // Frame full, transmit and start new one
-            status = transmitFrame();
-            if (status != StatusCode::SUCCESS) {
-                Logger::error("Failed to transmit full frame");
-                return status;
-            }
-            
-            // Add to new frame
-            current_frame_.data[current_word_++] = encoded_value;
+        if (current_word_ >= FDRFrame::FRAME_SIZE - 1) {
+            status = transmitFrameLocked();
+            if (status != StatusCode::SUCCESS) return status;
         }
+        current_frame_.data[current_word_++] = encoded_value;
     }
-    
-    // Update metrics
-    {
-        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
-        metrics_.parameters_recorded++;
-    }
-    
+    frame_lock.unlock();
+    params_lock.unlock();
+
     // Measure recording latency
     auto end_time = std::chrono::steady_clock::now();
     const double latency_us = std::chrono::duration<double, std::micro>(
@@ -408,6 +391,7 @@ StatusCode StandardFlightDataRecorderInterface::recordParameter(
 
     {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        ++metrics_.parameters_recorded;
         metrics_.average_latency_us = (metrics_.average_latency_us * 
             (metrics_.parameters_recorded - 1) + latency_us) /
             metrics_.parameters_recorded;
@@ -440,51 +424,38 @@ StatusCode StandardFlightDataRecorderInterface::recordParameters(
     auto record_time = (timestamp == TimePoint()) ? 
                        std::chrono::steady_clock::now() : timestamp;
     
+    auto& words = parameter_words_;
     for (const auto& [param_id, value] : values) {
-        // Find parameter definition
-        auto param_it = registered_params_.find(param_id);
+        const auto param_it = registered_params_.find(param_id);
         if (param_it == registered_params_.end()) {
             Logger::warning("Skipping unregistered parameter: " + std::to_string(param_id));
             continue;
         }
-
-        double value_to_record = value;
-        const FDRParameter& parameter = param_it->second;
-        if (value_to_record < parameter.min_value || value_to_record > parameter.max_value) {
-            Logger::warning("Parameter value out of range: " + parameter.name +
-                       " = " + std::to_string(value_to_record));
-            value_to_record = std::clamp(value_to_record,
-                                         static_cast<double>(parameter.min_value),
-                                         static_cast<double>(parameter.max_value));
-        }
-        
-        // Store value with same timestamp
-        current_values_[param_id] = {value_to_record, record_time};
+        if (recorded_parameter_count == words.size()) return StatusCode::ERROR_QUEUE_FULL;
+        if (!std::isfinite(value)) return StatusCode::INVALID_DATA;
+        const auto& parameter = param_it->second;
+        const double bounded = std::clamp(value, static_cast<double>(parameter.min_value),
+                                          static_cast<double>(parameter.max_value));
+        const auto status = encodeParameter(parameter, bounded, words[recorded_parameter_count]);
+        if (status != StatusCode::OK) return status;
+        ++recorded_parameter_count;
     }
-    
-    // Build frame with atomic update
-    std::lock_guard<std::mutex> frame_lock(frame_mutex_);
-    
-    for (const auto& [param_id, value] : values) {
-        auto param_it = registered_params_.find(param_id);
-        if (param_it == registered_params_.end()) {
-            continue;
-        }
-        
-        double value_to_record = std::clamp(value,
-                                            static_cast<double>(param_it->second.min_value),
-                                            static_cast<double>(param_it->second.max_value));
-        uint32_t encoded_value;
-        StatusCode status = encodeParameter(param_it->second, value_to_record, encoded_value);
-        if (status != StatusCode::SUCCESS) {
-            return status;
-        }
-        if (current_word_ >= FDRFrame::FRAME_SIZE - 1) {
-            return StatusCode::ERROR_QUEUE_FULL;
-        }
 
-        current_frame_.data[current_word_++] = encoded_value;
-        recorded_parameter_count++;
+    // Keep a single sensor snapshot together, including at the end of a frame.
+    std::lock_guard<std::mutex> frame_lock(frame_mutex_);
+    if (!recording_) return StatusCode::NOT_INITIALIZED;
+    if (current_word_ + recorded_parameter_count > FDRFrame::FRAME_SIZE - 1) {
+        const auto status = transmitFrameLocked();
+        if (status != StatusCode::OK) return status;
+    }
+    std::copy_n(words.begin(), recorded_parameter_count, current_frame_.data.begin() + current_word_);
+    current_word_ += recorded_parameter_count;
+    for (const auto& [id, value] : values) {
+        auto it = registered_params_.find(id);
+        if (it != registered_params_.end()) {
+            current_values_[id] = {std::clamp(value, static_cast<double>(it->second.min_value),
+                                              static_cast<double>(it->second.max_value)), record_time};
+        }
     }
 
     const auto end_time = std::chrono::steady_clock::now();
@@ -494,7 +465,8 @@ StatusCode StandardFlightDataRecorderInterface::recordParameters(
         const uint64_t previous_count = metrics_.parameters_recorded;
         metrics_.parameters_recorded += recorded_parameter_count;
         metrics_.average_latency_us =
-            (metrics_.average_latency_us * static_cast<double>(previous_count) + latency) /
+            (metrics_.average_latency_us * static_cast<double>(previous_count) +
+             latency * static_cast<double>(recorded_parameter_count)) /
             static_cast<double>(metrics_.parameters_recorded);
         metrics_.max_latency_us = std::max(metrics_.max_latency_us, latency);
         if (std::chrono::duration_cast<std::chrono::microseconds>(end_time - record_time) > config_.max_latency) {
@@ -523,11 +495,14 @@ StatusCode StandardFlightDataRecorderInterface::recordCertificationData(
               << " Phase: " << cert_data.test_phase
               << " Passed: " << (cert_data.test_passed ? "YES" : "NO");
     
-    recordEvent("CERTIFICATION", event_msg.str(), 
-                cert_data.test_passed ? 1 : 5, // Severity 1 for pass, 5 for fail
-                {{"test_id", cert_data.test_id},
-                 {"dal_level", cert_data.certification_level}});
-    
+    const auto status = recordEvent("CERTIFICATION", event_msg.str(),
+                                    cert_data.test_passed ? 1 : 5,
+                                    {{"test_id", cert_data.test_id},
+                                     {"dal_level", cert_data.certification_level}});
+    if (status != StatusCode::OK) {
+        certification_data_.pop_back();
+        return status;
+    }
     Logger::info("Recorded certification data: " + cert_data.test_id);
     return StatusCode::SUCCESS;
 }
@@ -559,43 +534,46 @@ StatusCode StandardFlightDataRecorderInterface::recordEvent(
     }
     
     const std::string formatted_event = event_msg.str();
+    constexpr size_t maximum_event_bytes = (FDRFrame::FRAME_SIZE - 4) * sizeof(uint32_t);
+    if (formatted_event.size() > maximum_event_bytes) return StatusCode::INVALID_PARAMETER;
+    const size_t words = (formatted_event.size() + 3) / 4;
     {
-        std::lock_guard<std::mutex> event_lock(event_mutex_);
-        event_queue_.push({std::chrono::steady_clock::now(), formatted_event});
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+        if (!recording_) return StatusCode::NOT_INITIALIZED;
+        if (current_word_ + words + 1 > FDRFrame::FRAME_SIZE - 1) {
+            const auto status = transmitFrameLocked();
+            if (status != StatusCode::OK) return status;
+        }
+        current_frame_.data[current_word_++] = 0xEE000000U | static_cast<uint32_t>(formatted_event.size());
+        for (size_t i = 0; i < formatted_event.size(); i += 4) {
+            uint32_t word = 0;
+            for (size_t j = 0; j < 4 && i + j < formatted_event.size(); ++j) {
+                word |= static_cast<uint32_t>(static_cast<uint8_t>(formatted_event[i + j])) << (j * 8);
+            }
+            current_frame_.data[current_word_++] = word;
+        }
+        if (severity >= 4) {
+            const auto status = transmitFrameLocked();
+            if (status != StatusCode::OK) return status;
+        }
     }
-    
-    // Update metrics
     {
         std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         metrics_.events_recorded++;
     }
-    
-    // For high severity events, force frame transmission
-    if (severity >= 4) {
-        const StatusCode transmit_status = transmitFrame();
-        if (transmit_status != StatusCode::SUCCESS) {
-            return transmit_status;
-        }
-    }
-    
+
     Logger::info("Recorded FDR event: " + formatted_event);
     return StatusCode::SUCCESS;
 }
 
 StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
     std::lock_guard<std::mutex> frame_lock(frame_mutex_);
-    
-    if (!initialized_) {
-        return StatusCode::NOT_INITIALIZED;
-    }
+    if (!recording_) return StatusCode::NOT_INITIALIZED;
+    return transmitFrameLocked();
+}
 
-    const StatusCode build_status = buildFrame();
-    if (build_status != StatusCode::SUCCESS) {
-        return build_status;
-    }
-    
-    // Update frame metadata
-    current_frame_.frame_counter = frame_counter_++;
+StatusCode StandardFlightDataRecorderInterface::transmitFrameLocked() {
+    current_frame_.frame_counter = frame_counter_;
     current_frame_.timestamp = std::chrono::steady_clock::now();
     
     // Calculate and set checksum
@@ -618,16 +596,9 @@ StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
     
     if (arinc629_) {
         // Transmit via ARINC 629 using message interface
-        avionics::ARINC629Message message;
-        message.header.message_id = static_cast<uint16_t>(avionics::ARINC629MessageID::FCC_STATUS);
-        message.header.data_length = static_cast<uint8_t>(std::min(
-            static_cast<size_t>(current_word_ * sizeof(uint32_t)),
-            static_cast<size_t>(avionics::ARINC629Message::MAX_DATA_LENGTH)));
-        std::memcpy(message.data.data(), current_frame_.data.data(),
-                   message.header.data_length);
-        message.calculateCRC();
-
-        status = arinc629_->transmitMessage(message);
+        // Preserve the recorder sync, counter and final checksum across the entire transfer.
+        status = arinc629_->transmitWords(avionics::ARINC629MessageID::FCC_STATUS,
+                                          current_frame_.data.data(), current_frame_.data.size());
     } else if (arinc429_) {
         // Transmit via ARINC 429 (word by word)
         for (size_t i = 0; i < current_word_; ++i) {
@@ -666,7 +637,8 @@ StatusCode StandardFlightDataRecorderInterface::transmitFrame() {
         }
     }
     
-    // Reset frame for next transmission
+    // A failed transmission retains the original counter so the frame can be retried.
+    ++frame_counter_;
     current_frame_ = FDRFrame();
     current_frame_.sync_word_valid = true;
     current_frame_.data[0] = 0x5A5A5A5A; // Sync pattern
@@ -899,63 +871,19 @@ StatusCode StandardFlightDataRecorderInterface::encodeParameter(
     double value, 
     uint32_t& encoded) const {
     
-    // Quantize value based on resolution
-    double quantized = std::round(value / parameter.resolution) * parameter.resolution;
-    
-    // Normalize to parameter range
-    double normalized = (quantized - parameter.min_value) / 
-                       (parameter.max_value - parameter.min_value);
-    
-    // Scale to bit range
-    uint32_t max_val = (1U << parameter.bits) - 1;
-    if (parameter.signed_value && parameter.bits < 32) {
-        max_val = (1U << (parameter.bits - 1)) - 1;
+    if (parameter.bits == 0 || parameter.bits > 32 || !std::isfinite(value) ||
+        !std::isfinite(parameter.resolution) || parameter.resolution <= 0.0 ||
+        !std::isfinite(parameter.min_value) || !std::isfinite(parameter.max_value) ||
+        parameter.max_value <= parameter.min_value) {
+        return StatusCode::INVALID_DATA;
     }
-    
-    // Encode value
-    if (parameter.signed_value) {
-        int32_t signed_val = static_cast<int32_t>(normalized * max_val);
-        encoded = static_cast<uint32_t>(signed_val) & ((1U << parameter.bits) - 1);
-    } else {
-        encoded = static_cast<uint32_t>(normalized * max_val) & ((1U << parameter.bits) - 1);
-    }
-    
-    // Add parameter ID as identifier (upper bits)
-    encoded |= (parameter.parameter_id << parameter.bits);
-    
-    return StatusCode::SUCCESS;
-}
-
-StatusCode StandardFlightDataRecorderInterface::buildFrame() {
-    // Frame is built incrementally as parameters are recorded
-    // This method would be called to finalize frame structure
-    
-    // Add any pending events to frame
-    std::lock_guard<std::mutex> event_lock(event_mutex_);
-    
-    while (!event_queue_.empty() && current_word_ < FDRFrame::FRAME_SIZE - 10) {
-        auto [timestamp, message] = event_queue_.front();
-        event_queue_.pop();
-        
-        // Encode event as series of words
-        // Simple encoding: length + ASCII characters packed into words
-        uint32_t length = static_cast<uint32_t>(message.length());
-        current_frame_.data[current_word_++] = 0xEE000000 | (length & 0xFFF);
-        
-        // Pack message characters into words (4 chars per word)
-        for (size_t i = 0; i < message.length(); i += 4) {
-            uint32_t word = 0;
-            for (size_t j = 0; j < 4 && i + j < message.length(); ++j) {
-                word |= (static_cast<uint32_t>(message[i + j]) << (j * 8));
-            }
-            current_frame_.data[current_word_++] = word;
-            
-            if (current_word_ >= FDRFrame::FRAME_SIZE - 1) {
-                break;
-            }
-        }
-    }
-    
+    const double quantized = std::round(value / parameter.resolution) * parameter.resolution;
+    const double range = static_cast<double>(parameter.max_value) - parameter.min_value;
+    const double normalized = std::clamp((quantized - parameter.min_value) / range, 0.0, 1.0);
+    const auto magnitude_bits = parameter.bits - (parameter.signed_value ? 1 : 0);
+    const auto maximum = (uint64_t{1} << magnitude_bits) - 1;
+    const auto identifier = static_cast<uint64_t>(parameter.parameter_id) << parameter.bits;
+    encoded = static_cast<uint32_t>(identifier) | static_cast<uint32_t>(normalized * maximum);
     return StatusCode::SUCCESS;
 }
 

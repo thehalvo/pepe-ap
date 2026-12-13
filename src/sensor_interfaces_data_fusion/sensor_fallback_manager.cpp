@@ -27,6 +27,8 @@ StatusCode SensorFallbackManager::initialize() {
     active_fallbacks_.clear();
     sensor_health_.clear();
     last_known_good_.clear();
+    previous_sensor_values_.clear();
+    rate_of_change_states_.clear();
     
     // Reset statistics
     statistics_.total_fallbacks_triggered = 0;
@@ -142,9 +144,9 @@ StatusCode SensorFallbackManager::processSensorData(const std::string& sensor_ty
         
         // Store as last known good
         if (sensor_type == "airspeed" && primary_data.airspeed_valid) {
-            last_known_good_[sensor_type] = {primary_data.state.airspeed, std::chrono::steady_clock::now()};
+            last_known_good_[sensor_type] = {primary_data.state.airspeed, primary_data.timestamp};
         } else if (sensor_type == "altitude" && primary_data.altitude_valid) {
-            last_known_good_[sensor_type] = {primary_data.state.altitude, std::chrono::steady_clock::now()};
+            last_known_good_[sensor_type] = {primary_data.state.altitude, primary_data.timestamp};
         }
         
         return StatusCode::OK;
@@ -156,10 +158,10 @@ StatusCode SensorFallbackManager::processSensorData(const std::string& sensor_ty
                    ", failure mode: " + std::to_string(static_cast<int>(failure_mode)));
     
     // Select best fallback source
-    auto [source_type, source_id] = selectDataSource(sensor_type, all_sensor_data);
+    const auto [source_type, source_id, measurement] = selectDataSource(sensor_type, all_sensor_data);
     
     // Create or update fallback status
-    FallbackStatus status;
+    FallbackStatus status{};
     status.sensor_type = sensor_type;
     status.active_source = source_type;
     status.active_sensor_id = source_id;
@@ -184,25 +186,13 @@ StatusCode SensorFallbackManager::processSensorData(const std::string& sensor_ty
     switch (source_type) {
         case DataSourceType::SECONDARY_SENSOR:
         case DataSourceType::TERTIARY_SENSOR: {
-            // Find the fallback sensor data
-            for (const auto& sensor_data : all_sensor_data) {
-                // Would need sensor ID in SensorData to match properly
-                // For now, use first valid alternative
-                if (sensor_type == "airspeed" && sensor_data.airspeed_valid) {
-                    output_data = sensor_data;
-                    status.data_quality_factor = 0.9; // Secondary sensor
-                    status.status_message = "Using backup sensor";
-                    break;
-                } else if (sensor_type == "altitude" && sensor_data.altitude_valid) {
-                    output_data = sensor_data;
-                    status.data_quality_factor = 0.9;
-                    status.status_message = "Using backup sensor";
-                    break;
-                }
-            }
+            if (!measurement) return StatusCode::ERROR_INVALID_SOURCE;
+            output_data = *measurement;
+            status.data_quality_factor = std::min(0.9, output_data.signalQuality);
+            status.status_message = "Using backup sensor";
             break;
         }
-        
+
         case DataSourceType::ANALYTICAL_MODEL: {
             if (config.enable_analytical_model && config.analytical_model) {
                 double model_value = config.analytical_model(primary_data);
@@ -226,8 +216,10 @@ StatusCode SensorFallbackManager::processSensorData(const std::string& sensor_ty
             if (config.enable_last_known_good && !isFrozenValueTimeout(sensor_type)) {
                 auto lkg_it = last_known_good_.find(sensor_type);
                 if (lkg_it != last_known_good_.end()) {
-                    output_data = primary_data; // Copy structure
-                    
+                    output_data = primary_data;
+                    output_data.timestamp = lkg_it->second.second;
+                    output_data.state.timestamp = output_data.timestamp;
+                    output_data.fusion_metadata.fusion_time = output_data.timestamp;
                     if (sensor_type == "airspeed") {
                         output_data.state.airspeed = lkg_it->second.first;
                         output_data.airspeed_valid = true;
@@ -267,6 +259,9 @@ StatusCode SensorFallbackManager::processSensorData(const std::string& sensor_ty
             break;
     }
     
+    if (sensor_type == "airspeed") output_data.airspeed_knots = output_data.state.airspeed;
+    if (sensor_type == "altitude") output_data.altitude_ft = output_data.state.altitude;
+
     // Store active fallback status
     active_fallbacks_[sensor_type] = status;
     
@@ -320,7 +315,7 @@ SensorFallbackManager::FallbackStatus SensorFallbackManager::getFallbackStatus(c
     }
     
     // Return no fallback status
-    FallbackStatus status;
+    FallbackStatus status{};
     status.sensor_type = sensor_type;
     status.active_source = DataSourceType::PRIMARY_SENSOR;
     status.detected_failure = FailureMode::NO_FAILURE;
@@ -420,13 +415,15 @@ SensorFallbackManager::FailureMode SensorFallbackManager::detectFailureMode(cons
 
     // Check for range exceedances
     if (sensor_data.airspeed_valid) {
-        if (sensor_data.state.airspeed < 0 || sensor_data.state.airspeed > 600) {
+        if (!std::isfinite(sensor_data.state.airspeed) ||
+            sensor_data.state.airspeed < 0 || sensor_data.state.airspeed > 600) {
             return FailureMode::RANGE_EXCEEDANCE;
         }
     }
 
     if (sensor_data.altitude_valid) {
-        if (sensor_data.state.altitude < -2000 || sensor_data.state.altitude > 60000) {
+        if (!std::isfinite(sensor_data.state.altitude) ||
+            sensor_data.state.altitude < -2000 || sensor_data.state.altitude > 60000) {
             return FailureMode::RANGE_EXCEEDANCE;
         }
     }
@@ -441,8 +438,10 @@ SensorFallbackManager::FailureMode SensorFallbackManager::detectFailureMode(cons
         }
     }
 
-    // Frozen value detection: compare with previous readings
-    auto now = std::chrono::steady_clock::now();
+    // Count acquired samples, since the consumer can run faster than the bus.
+    const auto received = std::chrono::steady_clock::now();
+    const auto now = sensor_data.timestamp == TimePoint{} ? received : sensor_data.timestamp;
+    if (now > received) return FailureMode::INTERMITTENT;
     double current_value = 0.0;
     std::string value_key = sensor_id;
 
@@ -454,32 +453,29 @@ SensorFallbackManager::FailureMode SensorFallbackManager::detectFailureMode(cons
         value_key = sensor_id + "_altitude";
     }
 
-    auto prev_it = previous_sensor_values_.find(value_key);
-    if (prev_it != previous_sensor_values_.end()) {
-        double value_diff = std::abs(current_value - prev_it->second.value);
-
-        if (value_diff < FROZEN_VALUE_TOLERANCE) {
-            prev_it->second.frozen_sample_count++;
-
-            if (prev_it->second.frozen_sample_count >= FROZEN_SAMPLE_THRESHOLD) {
-                AP_LOG_WARNING(Subsystem::SENSOR_FUSION,
-                    "Frozen value detected for sensor: " + sensor_id +
-                    " (stuck at " + std::to_string(current_value) + " for " +
-                    std::to_string(prev_it->second.frozen_sample_count) + " samples)");
-                return FailureMode::FROZEN_VALUE;
+    auto [previous, inserted] = previous_sensor_values_.try_emplace(
+        value_key, PreviousSensorValue{current_value, current_value, now, 0});
+    if (!inserted) {
+        auto& history = previous->second;
+        if (now < history.timestamp) return FailureMode::INTERMITTENT;
+        if (now > history.timestamp) {
+            // A changing quantized value can move to either side of its first reading.
+            history.minimum_value = std::min(history.minimum_value, current_value);
+            history.maximum_value = std::max(history.maximum_value, current_value);
+            if (history.maximum_value - history.minimum_value >= FROZEN_VALUE_TOLERANCE) {
+                history.minimum_value = current_value;
+                history.maximum_value = current_value;
+                history.frozen_sample_count = 0;
+            } else if (history.frozen_sample_count < FROZEN_SAMPLE_THRESHOLD) {
+                ++history.frozen_sample_count;
+                if (history.frozen_sample_count == FROZEN_SAMPLE_THRESHOLD) {
+                    AP_LOG_WARNING(Subsystem::SENSOR_FUSION,
+                                   "Frozen value detected for sensor " + sensor_id);
+                }
             }
-        } else {
-            prev_it->second.frozen_sample_count = 0;
+            history.timestamp = now;
         }
-
-        prev_it->second.value = current_value;
-        prev_it->second.timestamp = now;
-    } else {
-        PreviousSensorValue new_value;
-        new_value.value = current_value;
-        new_value.timestamp = now;
-        new_value.frozen_sample_count = 0;
-        previous_sensor_values_[value_key] = new_value;
+        if (history.frozen_sample_count == FROZEN_SAMPLE_THRESHOLD) return FailureMode::FROZEN_VALUE;
     }
 
     // Rate exceedance detection
@@ -514,39 +510,39 @@ SensorFallbackManager::FailureMode SensorFallbackManager::detectFailureMode(cons
     return FailureMode::NO_FAILURE;
 }
 
-std::pair<SensorFallbackManager::DataSourceType, std::string> SensorFallbackManager::selectDataSource(
-    const std::string& sensor_type,
-    const std::vector<SensorData>& all_sensor_data) {
-    
-    auto config_it = fallback_configs_.find(sensor_type);
-    if (config_it == fallback_configs_.end()) {
-        return {DataSourceType::PRIMARY_SENSOR, ""};
-    }
-    
-    const FallbackConfig& config = config_it->second;
-    
-    bool alternative_data_available = false;
-    for (size_t index = 1; index < all_sensor_data.size(); ++index) {
-        const auto& sensor_data = all_sensor_data[index];
-        if ((sensor_type == "airspeed" && sensor_data.airspeed_valid &&
-             std::isfinite(sensor_data.state.airspeed)) ||
-            (sensor_type == "altitude" && sensor_data.altitude_valid &&
-             std::isfinite(sensor_data.state.altitude))) {
-            alternative_data_available = true;
-            break;
+SensorFallbackManager::SourceSelection SensorFallbackManager::selectDataSource(
+    const std::string& sensor_type, const std::vector<SensorData>& all_sensor_data) const {
+    const auto& config = fallback_configs_.at(sensor_type);
+    const auto now = std::chrono::steady_clock::now();
+    // Slot zero is the rejected primary. Named backups must match their registered
+    // identity. Inputs without identifiers follow the configured physical order.
+    for (size_t channel = 0; channel < config.fallback_sensor_ids.size(); ++channel) {
+        const auto& id = config.fallback_sensor_ids[channel];
+        const auto health = sensor_health_.find(id);
+        if (id.empty() || health == sensor_health_.end() || !health->second.is_valid ||
+            std::find(config.primary_sensor_ids.begin(), config.primary_sensor_ids.end(), id) !=
+                config.primary_sensor_ids.end()) {
+            continue;
         }
-    }
-
-    // Try secondary sensors first
-    if (alternative_data_available) {
-        for (const auto& fallback_id : config.fallback_sensor_ids) {
-            const auto health_it = sensor_health_.find(fallback_id);
-            if (health_it == sensor_health_.end() || health_it->second.is_valid) {
-                return {DataSourceType::SECONDARY_SENSOR, fallback_id};
+        for (size_t index = 1; index < all_sensor_data.size(); ++index) {
+            const auto& sample = all_sensor_data[index];
+            const auto& source = sample.fusion_metadata.source_id;
+            if (source.empty() ? index != channel + 1 : source != id) continue;
+            if (sample.timestamp == TimePoint{} || sample.timestamp > now ||
+                now - sample.timestamp > std::chrono::milliseconds(200) ||
+                !std::isfinite(sample.signalQuality) || sample.signalQuality <= 0.0 ||
+                sample.signalQuality > 1.0) continue;
+            const bool valid = (sensor_type == "airspeed" && sample.airspeed_valid &&
+                                sample.state.airspeed >= 0.0 && sample.state.airspeed <= 600.0) ||
+                               (sensor_type == "altitude" && sample.altitude_valid &&
+                                sample.state.altitude >= -2000.0 && sample.state.altitude <= 60000.0);
+            if (valid) {
+                return {channel == 0 ? DataSourceType::SECONDARY_SENSOR : DataSourceType::TERTIARY_SENSOR,
+                        id, &sample};
             }
         }
     }
-    
+
     // Try analytical model
     if (config.enable_analytical_model && config.analytical_model) {
         return {DataSourceType::ANALYTICAL_MODEL, "analytical_model"};

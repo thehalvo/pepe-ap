@@ -21,11 +21,13 @@ public:
                    uint32_t stack_size,
                    std::function<void()> task_function) override {
         created_tasks_[name] = priority;
+        wrappers_[name] = std::move(task_function);
         return true;
     }
 
     bool deleteTask(const std::string& name) override {
         created_tasks_.erase(name);
+        wrappers_.erase(name);
         return true;
     }
 
@@ -61,7 +63,13 @@ public:
         return created_tasks_.find(name) != created_tasks_.end();
     }
 
+    void runTask(const std::string& name) {
+        auto wrapper = wrappers_.at(name);
+        wrapper();
+    }
+
 private:
+    std::map<std::string, std::function<void()>> wrappers_;
     std::map<std::string, RTOSPriority> created_tasks_;
 };
 
@@ -408,6 +416,95 @@ TEST_F(AutopilotRTOSSchedulerTest, TaskConfigurationCreatesTaskSet) {
     EXPECT_TRUE(has_protection) << "Should have protection tasks";
     EXPECT_TRUE(has_mode_management) << "Should have mode management tasks";
     EXPECT_TRUE(has_monitoring) << "Should have monitoring tasks";
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, AnchorsControlToAcquisitionAndClearsItOnRemoval) {
+    RecordProperty("requirements", "FR-FCC-02 PR-FCC-02 PR-SIF-04 DR-FCC-04");
+    using Clock = std::chrono::steady_clock;
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    auto* clock = mock_rtos_->getTimeInterface();
+    auto* tasks = mock_rtos_->getMockTaskInterface();
+    uint32_t control = 0;
+    uint32_t fusion = 0;
+    const auto sample = [&] {
+        fusion = clock->getTickCount();
+        scheduler.stopTasks();
+    };
+    const auto command = [&] { control = clock->getTickCount(); };
+    EXPECT_EQ(scheduler.registerTaskFunction("data_fusion", sample, Clock::time_point{}),
+              TaskRegistrationStatus::INVALID_PARAMETERS);
+    EXPECT_EQ(scheduler.registerTaskFunction("data_fusion", sample,
+                                             Clock::now() + std::chrono::hours(1)),
+              TaskRegistrationStatus::INVALID_PARAMETERS);
+    EXPECT_EQ(scheduler.registerTaskFunction("flight_control_computer", command, Clock::now()),
+              TaskRegistrationStatus::INVALID_PARAMETERS);
+    ASSERT_EQ(scheduler.registerTaskFunction("flight_control_computer", command),
+              TaskRegistrationStatus::SUCCESS);
+    const auto execute = [&] {
+        clock->delayUntilTick(0);
+        tasks->runTask("flight_control_computer");
+        clock->delayUntilTick(0);
+        tasks->runTask("data_fusion");
+    };
+    const auto acquisition = Clock::now() - std::chrono::milliseconds(22);
+    ASSERT_EQ(scheduler.registerTaskFunction("data_fusion", sample, acquisition),
+              TaskRegistrationStatus::SUCCESS);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - acquisition).count();
+    execute();
+    EXPECT_LT(fusion, 20U);
+    // The first release is at 27 ms, less any time spent registering.
+    const auto registration_ms = (25U - fusion) % 20U;
+    EXPECT_LE(22U + registration_ms, static_cast<uint64_t>(elapsed));
+    EXPECT_EQ(control, (fusion + 6U) % 20U);
+    ASSERT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
+    ASSERT_EQ(scheduler.registerTaskFunction("data_fusion", sample),
+              TaskRegistrationStatus::SUCCESS);
+    clock->delayUntilTick(0);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    execute();
+    EXPECT_EQ(fusion, 0U);
+    EXPECT_EQ(control, 6U);
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, AlignsFusionAndControlAcrossTickRollover) {
+    RecordProperty("requirements", "FR-FCC-02 FR-FCC-03 PR-FCC-01 PR-FCC-02 DR-FCC-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    auto* clock = mock_rtos_->getTimeInterface();
+    auto* tasks = mock_rtos_->getMockTaskInterface();
+    constexpr uint32_t epoch = UINT32_MAX - 3U;
+    clock->delayUntilTick(epoch);
+
+    uint32_t control = 0;
+    std::vector<uint32_t> fusion;
+    ASSERT_EQ(scheduler.registerTaskFunction("flight_control_computer", [&] {
+        control = clock->getTickCount();
+    }), TaskRegistrationStatus::SUCCESS);
+    ASSERT_EQ(scheduler.registerTaskFunction("data_fusion", [&] {
+        fusion.push_back(clock->getTickCount());
+        if (fusion.size() == 3) scheduler.stopTasks();
+    }), TaskRegistrationStatus::SUCCESS);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    ASSERT_NE(scheduler.getTaskConfig("data_fusion"), nullptr);
+    EXPECT_EQ(scheduler.getTaskConfig("data_fusion")->period_ms, 20U);
+    EXPECT_LE(scheduler.getUtilization(), 0.7);
+
+    // Dispatch both tasks against the same epoch with different startup costs.
+    clock->delayUntilTick(epoch + 2U);
+    tasks->runTask("flight_control_computer");
+    EXPECT_EQ(control - epoch, 6U);
+    clock->delayUntilTick(epoch);
+    tasks->runTask("data_fusion");
+    EXPECT_EQ(fusion, (std::vector<uint32_t>{epoch, epoch + 20U, epoch + 40U}));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
 }
 
 /**

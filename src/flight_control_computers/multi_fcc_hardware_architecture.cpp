@@ -3,6 +3,7 @@
 #include "physical_channel_separation.h"
 #include "timing_certification_evidence.h"
 #include "sensor_redundancy.h"
+#include "sensor_fusion_metadata.h"
 #include "control_surface_actuator_manager.h"
 #include "hal/platform/platform_hal.h"
 #include "logger.h"
@@ -601,19 +602,33 @@ ControlCommands FCCHardwareInstance::processSensorData(
     AutopilotMode mode,
     const FMSGuidanceTargets& guidance,
     uint64_t input_sequence) {
+    return processChannelInput(sensor_data, mode, guidance, input_sequence, nullptr);
+}
+
+ControlCommands FCCHardwareInstance::processChannelInput(
+    const SensorData& channel_data,
+    AutopilotMode mode,
+    const FMSGuidanceTargets& guidance,
+    uint64_t input_sequence,
+    const SensorData* publication) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_ || (!control_channel_ && !require_physical_hardware_)) {
         return ControlCommands{};
     }
 
     if (fcc_) {
-        const StatusCode sensor_status = fcc_->updateSensorData(sensor_data);
+        const StatusCode sensor_status = publication
+            ? fcc_->updatePublishedChannelInput(*publication, channel_data)
+            : fcc_->updateSensorData(channel_data);
         if (sensor_status != StatusCode::OK) {
-            reportHardwareFault();
+            if (sensor_status != StatusCode::ERROR_TIMING_VIOLATION) {
+                reportHardwareFault();
+            }
             return ControlCommands{};
         }
     }
 
+    const auto& sensor_data = publication ? *publication : channel_data;
     input_sequence_ = input_sequence;
     if (require_physical_hardware_) {
         if (!config_.control_processor ||
@@ -1139,12 +1154,13 @@ StatusCode MultiFCCHardwareArchitecture::stopAll() {
 ControlCommands MultiFCCHardwareArchitecture::process(
     const SensorData& sensor_data, AutopilotMode mode) {
 
-    if (execution_mode_ == FCCHardwareExecutionMode::PHYSICAL) {
+    if (execution_mode_ == FCCHardwareExecutionMode::PHYSICAL ||
+        sensorDataIsFusedEstimate(sensor_data)) {
         std::lock_guard<std::mutex> lock(mutex_);
         system_healthy_ = false;
         healthy_instance_count_ = 0;
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "Physical FCC channels reject a shared sensor sample");
+                     "Shared samples cannot establish independent control inputs");
         return ControlCommands{};
     }
 
@@ -1183,6 +1199,14 @@ ControlCommands MultiFCCHardwareArchitecture::process(
     const std::vector<SensorData>& channel_sensor_data,
     AutopilotMode mode,
     const FMSGuidanceTargets& guidance) {
+    return processChannelInputs(channel_sensor_data, mode, guidance, nullptr);
+}
+
+ControlCommands MultiFCCHardwareArchitecture::processChannelInputs(
+    const std::vector<SensorData>& channel_sensor_data,
+    AutopilotMode mode,
+    const FMSGuidanceTargets& guidance,
+    const SensorData* publication) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -1248,6 +1272,7 @@ ControlCommands MultiFCCHardwareArchitecture::process(
             const bool channel_input_valid =
                 channel_input.fusion_metadata.source_id == expected_source_id &&
                 channel_input.fusion_metadata.valid &&
+                !sensorDataIsFusedEstimate(channel_input) &&
                 channel_input.fusion_metadata.origin ==
                     SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
                 channel_input.origin ==
@@ -1261,8 +1286,8 @@ ControlCommands MultiFCCHardwareArchitecture::process(
                 continue;
             }
 
-            ControlCommands channel_commands = instance->processSensorData(
-                channel_input, mode, guidance, input_sequence);
+            ControlCommands channel_commands = instance->processChannelInput(
+                channel_input, mode, guidance, input_sequence, publication);
             if (!channel_commands.valid) {
                 continue;
             }

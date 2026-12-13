@@ -414,6 +414,69 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
     arinc_interface->shutdown();
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, CountsOnlyNewCompleteSamplesOnTheRegisteredBus) {
+    RecordProperty("requirements", "IR-FCC-01 FR-FCC-02 PR-SIF-01 DR-SIF-02");
+    using Type = ap::SensorInterface::SensorSourceType;
+    ASSERT_EQ(sensor_interface_->registerBusSensorSource("first_air", "first", Type::AIR_DATA,
+                                                        50.0, "air"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->registerBusSensorSource("second_air", "second", Type::AIR_DATA,
+                                                        50.0, "air"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->registerBusSensorSource("first_attitude", "first", Type::INERTIAL,
+                                                        50.0, "attitude"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ARINC429Interface::Config config;
+    config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::shared_ptr<ARINC429Interface>(createARINC429Interface(config));
+    ASSERT_NE(bus, nullptr);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("first", bus), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    const auto waitFor = [](auto ready) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ready()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return ready();
+    };
+    const auto count = [&](const char* id) {
+        return sensor_interface_->getSensorTimingStats().at(id).total_measurements;
+    };
+    const auto acquisition = std::chrono::steady_clock::now();
+    ASSERT_EQ(bus->transmitAirspeed(215.0), StatusCode::OK);
+    ASSERT_EQ(bus->transmitAltitude(12000.0), StatusCode::OK);
+    ASSERT_EQ(bus->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+    ASSERT_TRUE(waitFor([&] { return count("first_air") == 1; }));
+    EXPECT_EQ(count("second_air"), 0U);
+    EXPECT_EQ(count("first_attitude"), 0U);
+    const auto first = sensor_interface_->getSensorTimingStats().at("first_air");
+    ASSERT_EQ(first.recent_measurements.size(), 1U);
+    EXPECT_GE(first.recent_measurements.front().read_start_time, acquisition);
+    EXPECT_LE(first.recent_measurements.front().read_start_time,
+              first.recent_measurements.front().validation_start_time);
+    ASSERT_EQ(bus->transmitAirspeed(216.0), StatusCode::OK);
+    for (const auto rate : {ARINC429Label::PITCH_RATE, ARINC429Label::ROLL_RATE, ARINC429Label::YAW_RATE}) {
+        ASSERT_EQ(bus->transmitLabel(rate, ARINC429Interface::encodeFloatToARINC429(0.0F)), StatusCode::OK);
+    }
+    ASSERT_TRUE(waitFor([&] { return count("first_attitude") == 1; }));
+    EXPECT_EQ(count("first_air"), 1U);
+    ASSERT_EQ(bus->transmitAltitude(12001.0), StatusCode::OK);
+    ASSERT_TRUE(waitFor([&] { return count("first_air") == 2; }));
+
+    // Allow several delivery periods with no further bus input.
+    std::this_thread::sleep_for(std::chrono::milliseconds(85));
+    EXPECT_EQ(count("first_air"), 2U);
+    EXPECT_EQ(count("first_attitude"), 1U);
+    EXPECT_EQ(count("second_air"), 0U);
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    EXPECT_EQ(bus->shutdown(), StatusCode::OK);
+    EXPECT_EQ(sensor_interface_->unregisterBusSensorSource("first_air"), StatusCode::OK);
+    EXPECT_EQ(sensor_interface_->getSensorTimingStats().count("first_air"), 0U);
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, MapsGpsPositionAndInertialVelocity) {
     ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
 

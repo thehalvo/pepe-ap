@@ -287,12 +287,8 @@ private:
                              double value, 
                              uint32_t& encoded) const;
     
-    /**
-     * @brief Build FDR frame from recorded data
-     * @return Status code indicating success or failure
-     */
-    StatusCode buildFrame();
-    
+    StatusCode transmitFrameLocked();
+
     /**
      * @brief Calculate frame checksum
      * @param frame Frame to calculate checksum for
@@ -331,6 +327,7 @@ private:
     
     // Parameter management
     mutable std::mutex params_mutex_;
+    std::array<uint32_t, FDRFrame::FRAME_SIZE - 3> parameter_words_{};
     std::map<uint16_t, FDRParameter> registered_params_;
     std::map<uint16_t, std::pair<double, TimePoint>> current_values_;
     
@@ -340,12 +337,7 @@ private:
     uint32_t frame_counter_;
     size_t current_subframe_;
     size_t current_word_;
-    std::queue<FDRFrame> frame_queue_;
-    
-    // Event recording
-    mutable std::mutex event_mutex_;
-    std::queue<std::pair<TimePoint, std::string>> event_queue_;
-    
+
     // Certification data
     mutable std::mutex cert_mutex_;
     std::vector<FDRCertificationData> certification_data_;

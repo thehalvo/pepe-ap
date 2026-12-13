@@ -6,6 +6,7 @@
 #include <fstream>
 #include <cmath>
 #include <cstring>
+#include <utility>
 
 namespace ap {
 
@@ -28,7 +29,6 @@ TimingValidation& TimingValidation::getInstance() {
 void TimingValidation::reset() {
     std::lock_guard<std::mutex> lock(dataMutex_);
     requirements_.clear();
-    measurements_.clear();
     componentStats_.clear();
     violations_.clear();
     violationCallback_ = {};
@@ -110,84 +110,60 @@ TimingValidation::FunctionTimingValidator TimingValidation::createValidator(
 }
 
 void TimingValidation::recordTiming(const TimingMeasurement& measurement) {
-    std::lock_guard<std::mutex> lock(dataMutex_);
+    std::unique_lock<std::mutex> lock(dataMutex_);
+    const auto* requirement = findRequirementLocked(measurement.componentName, measurement.functionName);
+    const bool withinRequirement = !requirement || measurement.executionTimeMs <= requirement->maxTimeMs;
 
-    TimingMeasurement mutableMeasurement = measurement;
-    mutableMeasurement.withinRequirement = true;
-    checkRequirement(mutableMeasurement);
+    // Keep running statistics and individual violations. Copying every sample
+    // into a growing history can stall every sensor sharing this lock.
+    updateStatistics(measurement, withinRequirement);
+    if (withinRequirement) return;
 
-    std::string key = mutableMeasurement.componentName + "::" + mutableMeasurement.functionName;
-    measurements_[key].push_back(mutableMeasurement);
-    
-    // Update statistics
-    updateStatistics(mutableMeasurement);
-    
-    // Cleanup old measurements periodically
-    static size_t callCount = 0;
-    if (++callCount % 1000 == 0) {
-        cleanupOldMeasurements();
+    TimingViolation violation{};
+    violation.timestamp = std::chrono::system_clock::now();
+    violation.requirementId = requirement->requirementId;
+    violation.componentName = measurement.componentName;
+    violation.functionName = measurement.functionName;
+    violation.measuredTimeMs = measurement.executionTimeMs;
+    violation.requiredTimeMs = requirement->maxTimeMs;
+    violation.excessTimeMs = measurement.executionTimeMs - requirement->maxTimeMs;
+    violation.dal = requirement->dal;
+    violation.description = requirement->description;
+    violation.critical = requirement->dal == DesignAssuranceLevel::DAL_A;
+    violation.warning_only = requirement->warning_only;
+    violations_.push_back(violation);
+    componentStats_.at(measurement.componentName).violations.push_back(violation);
+
+    // A monitor can query the completed measurement from its callback.
+    const auto callback = violationCallback_;
+    lock.unlock();
+    if (callback) callback(violation);
+    logViolation(violation);
+}
+
+const TimingValidation::TimingRequirement* TimingValidation::findRequirementLocked(
+    const std::string& componentName, const std::string& functionName) const {
+    for (const auto& entry : requirements_) {
+        const auto& requirement = entry.second;
+        if (requirement.enabled && requirement.componentName == componentName &&
+            requirement.functionName == functionName) {
+            return &requirement;
+        }
     }
+    return nullptr;
 }
 
 bool TimingValidation::validateTiming(const std::string& componentName,
-                                    const std::string& functionName,
-                                    double executionTimeMs) {
+                                      const std::string& functionName,
+                                      double executionTimeMs) {
     std::lock_guard<std::mutex> lock(dataMutex_);
-    
-    std::string key = componentName + "::" + functionName;
-    
-    // Find matching requirement
-    for (const auto& [reqId, req] : requirements_) {
-        if (req.componentName == componentName && req.functionName == functionName && req.enabled) {
-            return executionTimeMs <= req.maxTimeMs;
-        }
-    }
-    
-    // No requirement found - assume compliant
-    return true;
+    const auto* requirement = findRequirementLocked(componentName, functionName);
+    return !requirement || executionTimeMs <= requirement->maxTimeMs;
 }
 
-void TimingValidation::checkRequirement(TimingMeasurement& measurement) {
-    measurement.withinRequirement = true;
-
-    // Find matching requirement
-    for (const auto& [reqId, req] : requirements_) {
-        if (req.componentName == measurement.componentName && 
-            req.functionName == measurement.functionName && req.enabled) {
-            
-            measurement.withinRequirement = measurement.executionTimeMs <= req.maxTimeMs;
-            
-            if (!measurement.withinRequirement) {
-                // Record violation
-                TimingViolation violation;
-                violation.timestamp = std::chrono::system_clock::now();
-                violation.requirementId = reqId;
-                violation.componentName = measurement.componentName;
-                violation.functionName = measurement.functionName;
-                violation.measuredTimeMs = measurement.executionTimeMs;
-                violation.requiredTimeMs = req.maxTimeMs;
-                violation.excessTimeMs = measurement.executionTimeMs - req.maxTimeMs;
-                violation.dal = req.dal;
-                violation.description = req.description;
-                violation.critical = (req.dal == DesignAssuranceLevel::DAL_A);
-                violation.warning_only = req.warning_only;
-                
-                measurement.violationReason = "Execution time " + 
-                    std::to_string(measurement.executionTimeMs) + "ms exceeds requirement " +
-                    std::to_string(req.maxTimeMs) + "ms";
-                
-                reportViolation(violation);
-            }
-            break;
-        }
-    }
-}
-
-void TimingValidation::updateStatistics(const TimingMeasurement& measurement) {
-    std::string componentName = measurement.componentName;
-    
-    auto& stats = componentStats_[componentName];
-    stats.componentName = componentName;
+void TimingValidation::updateStatistics(const TimingMeasurement& measurement, bool withinRequirement) {
+    auto& stats = componentStats_[measurement.componentName];
+    if (stats.totalMeasurements == 0) stats.componentName = measurement.componentName;
     stats.totalMeasurements++;
     
     // Update min/max/avg
@@ -206,7 +182,7 @@ void TimingValidation::updateStatistics(const TimingMeasurement& measurement) {
     stats.worstCaseTimeMs = std::max(stats.worstCaseTimeMs, measurement.executionTimeMs);
     
     // Count violations
-    if (!measurement.withinRequirement) {
+    if (!withinRequirement) {
         stats.violationCount++;
     }
     
@@ -214,18 +190,7 @@ void TimingValidation::updateStatistics(const TimingMeasurement& measurement) {
     stats.violationRate = static_cast<double>(stats.violationCount) / stats.totalMeasurements;
 }
 
-void TimingValidation::reportViolation(const TimingViolation& violation) {
-    violations_.push_back(violation);
-    
-    // Add to component statistics
-    auto& stats = componentStats_[violation.componentName];
-    stats.violations.push_back(violation);
-    
-    // Call violation callback if set
-    if (violationCallback_) {
-        violationCallback_(violation);
-    }
-    
+void TimingValidation::logViolation(const TimingViolation& violation) {
     const std::string severity =
         violation.critical && !violation.warning_only ? "CRITICAL" : "WARNING";
     const std::string message =
@@ -644,26 +609,6 @@ void BasicSensorTimingValidation::initialize() {
     Logger::info("SensorTimingValidation initialized with DO-178C requirements");
 }
 
-// Additional methods for sensor timing validation would be implemented here...
-// (Similar pattern as FCC and AFD implementations)
-
-// =============================================================================
-// Utility Functions for Cleanup
-// =============================================================================
-
-void TimingValidation::cleanupOldMeasurements() {
-    auto cutoffTime = std::chrono::high_resolution_clock::now() - std::chrono::hours(1);
-    
-    for (auto& [key, measurementList] : measurements_) {
-        measurementList.erase(
-            std::remove_if(measurementList.begin(), measurementList.end(),
-                [cutoffTime](const TimingMeasurement& m) {
-                    return m.endTime < cutoffTime;
-                }),
-            measurementList.end());
-    }
-}
-
 void TimingValidation::initializeFCCRequirements(TimingValidation& validator) {
     FCCTimingValidation::initialize();
 }
@@ -693,7 +638,8 @@ void TimingValidation::enableRequirement(const std::string& requirementId, bool 
 }
 
 void TimingValidation::setViolationCallback(std::function<void(const TimingViolation&)> callback) {
-    violationCallback_ = callback;
+    std::lock_guard<std::mutex> lock(dataMutex_);
+    violationCallback_ = std::move(callback);
 }
 
 std::vector<TimingValidation::TimingViolation> TimingValidation::getViolations(const std::string& componentName) const {

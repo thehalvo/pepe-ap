@@ -264,6 +264,11 @@ struct SensorStatus {
     bool airspeed_secondary_valid = true; // Secondary airspeed sensor valid
     bool airspeed_standby_valid = true;   // Standby airspeed indicator valid
 
+    bool airspeed_standby_installed = true;
+    bool independent_quality_available = false;
+    double airspeed_primary_quality = 1.0;
+    double airspeed_secondary_quality = 1.0;
+
     // NaN means an individual airspeed channel value was not supplied.
     double airspeed_primary_kts = std::numeric_limits<double>::quiet_NaN();
     double airspeed_secondary_kts = std::numeric_limits<double>::quiet_NaN();
@@ -277,6 +282,10 @@ struct SensorStatus {
     // Sensor degradation indicators
     bool aoa_degraded = false;          // AOA data quality degraded
     bool airspeed_degraded = false;     // Airspeed data quality degraded
+
+    bool hasValidStandbyAirspeed() const {
+        return airspeed_standby_installed && airspeed_standby_valid;
+    }
 
     int countValidPhysicalAoASensors() const {
         int identified_count = 0;
@@ -329,7 +338,7 @@ struct SensorStatus {
                         aoa_tertiary_valid || aoa_computed_valid;
         all_aoa_invalid = !any_aoa_valid;
         any_airspeed_valid = airspeed_primary_valid || airspeed_secondary_valid ||
-                            airspeed_standby_valid;
+                            hasValidStandbyAirspeed();
         last_update = std::chrono::steady_clock::now();
     }
 };
@@ -443,6 +452,10 @@ struct AircraftState {
     // Pilot control input positions for override detection
     double control_column_position = 0.0;       // Control column position (normalized: -1.0 to 1.0)
     double control_wheel_position = 0.0;        // Control wheel position (normalized: -1.0 to 1.0)
+
+    // A fused estimate represents the newest sample but expires with the oldest.
+    TimePoint oldest_contributing_sample{};
+    bool track_valid = false; // North is a valid measured track, distinct from missing data.
 };
 
 /**

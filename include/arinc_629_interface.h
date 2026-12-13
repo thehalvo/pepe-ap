@@ -32,6 +32,8 @@ struct WarningData;
 struct ARINC629Message {
     static constexpr uint16_t MAX_DATA_LENGTH = 256;
     static constexpr uint16_t MIN_DATA_LENGTH = 1;
+    // The storage has 256 bytes but zero is not a valid payload length.
+    static constexpr uint16_t MAX_ENCODED_LENGTH = UINT8_MAX;
     static constexpr uint16_t HEADER_LENGTH = 4;
     static constexpr uint16_t CRC_LENGTH = 4;
     static constexpr uint16_t MAX_MESSAGE_LENGTH = HEADER_LENGTH + MAX_DATA_LENGTH + CRC_LENGTH;
@@ -223,6 +225,8 @@ public:
     
     // Message operations
     StatusCode transmitMessage(const ARINC629Message& message);
+    // Admit an entire sequence of complete words or leave the transmit queue unchanged.
+    StatusCode transmitWords(ARINC629MessageID id, const uint32_t* words, size_t count);
     StatusCode receiveMessage(ARINC629Message& message, 
                             std::chrono::milliseconds timeout = MESSAGE_TIMEOUT);
     
@@ -291,6 +295,10 @@ private:
     Config config_;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> shutdown_requested_{false};
+    std::mutex lifecycle_mutex_;
+    std::atomic<StatusCode> delivery_status_{StatusCode::SUCCESS};
+    std::chrono::steady_clock::time_point drain_deadline_{};
+    void stopWorkers();
     
     // Hardware interface (platform-specific)
     std::unique_ptr<class ARINC629Hardware> hardware_;
@@ -349,9 +357,7 @@ private:
     void checkBusUtilization();
     
     // Bus arbitration helpers
-    bool canTransmitMessage(const ARINC629Message& message) const;
     std::chrono::microseconds calculateTransmissionTime(const ARINC629Message& message) const;
-    void updateBusUtilization(const ARINC629Message& message);
     
     // DO-178C compliance helpers
     void logComplianceEvent(const std::string& event) const;

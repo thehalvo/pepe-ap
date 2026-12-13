@@ -400,6 +400,8 @@ public:
         std::string source_id;
         SensorData sensor_data;
         bool valid{false};
+        // A bus identifier alone does not establish a physical probe identity.
+        std::string physical_aoa_sensor_id{};
     };
 
     DataFusionManager();

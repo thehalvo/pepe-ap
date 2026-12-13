@@ -154,6 +154,12 @@ StatusCode SensorTimingValidation::registerSensor(const std::string& sensor_id,
     return StatusCode::OK;
 }
 
+void SensorTimingValidation::unregisterSensor(const std::string& sensor_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sensor_stats_.erase(sensor_id);
+    refreshControlTimingSnapshotUnlocked();
+}
+
 // Record sensor timing measurement
 StatusCode SensorTimingValidation::recordMeasurement(const SensorTimingMeasurement& measurement) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -166,6 +172,10 @@ StatusCode SensorTimingValidation::recordMeasurement(const SensorTimingMeasureme
     }
 
     SensorTimingMeasurement recorded_measurement = measurement;
+    recorded_measurement.sensor_type = it->second.sensor_type;
+    if (recorded_measurement.sequence_number == 0) {
+        recorded_measurement.sequence_number = it->second.total_measurements + 1;
+    }
     if (recorded_measurement.read_start_time !=
         std::chrono::steady_clock::time_point{}) {
         const auto previous_update_time = it->second.last_update_time;
@@ -501,8 +511,8 @@ void SensorTimingValidation::refreshControlTimingSnapshotUnlocked() noexcept {
     bool system_compliant = true;
     bool air_data_found = false;
     bool inertial_found = false;
-    bool air_data_nominal = false;
-    bool inertial_nominal = false;
+    bool air_data_nominal = true;
+    bool inertial_nominal = true;
     uint32_t critical_event_count = 0;
 
     for (const auto& entry : sensor_stats_) {
@@ -521,12 +531,12 @@ void SensorTimingValidation::refreshControlTimingSnapshotUnlocked() noexcept {
         const bool nominal_rate =
             stats.current_rate_hz >= NOMINAL_SENSOR_UPDATE_RATE_HZ * 0.95 &&
             stats.current_rate_hz <= NOMINAL_SENSOR_UPDATE_RATE_HZ * 1.05;
-        if (sensor_id == "AIR_DATA_PRIMARY") {
+        if (sensor_id == "AIR_DATA_PRIMARY" || sensor_id == "ARINC429_PRIMARY_AIR_DATA") {
             air_data_found = true;
-            air_data_nominal = nominal_rate;
-        } else if (sensor_id == "INERTIAL_PRIMARY") {
+            air_data_nominal = air_data_nominal && nominal_rate;
+        } else if (sensor_id == "INERTIAL_PRIMARY" || sensor_id == "ARINC429_PRIMARY_INERTIAL") {
             inertial_found = true;
-            inertial_nominal = nominal_rate;
+            inertial_nominal = inertial_nominal && nominal_rate;
         }
     }
 
@@ -773,6 +783,7 @@ void SensorTimingValidation::resetStatistics(const std::string& sensor_id) {
                         std::string("Reset timing statistics for sensor: ") + sensor_id);
         }
     }
+    refreshControlTimingSnapshotUnlocked();
 }
 
 // Get timing requirement margins
@@ -1058,7 +1069,7 @@ void SensorTimingValidation::RealTimeSensorMonitor::recordLoopEnd() {
     loop_end_ = steady_clock::now();
 
     // Calculate timing measurements
-    SensorTimingMeasurement measurement;
+    SensorTimingMeasurement measurement{};
     measurement.sensor_id = sensor_id_;
     measurement.sensor_type = "unknown";  // Would be set from sensor registration
     measurement.read_start_time = read_start_;
@@ -1091,7 +1102,7 @@ void SensorTimingValidation::RealTimeSensorMonitor::recordLoopEnd() {
 SensorTimingValidation::SensorTimingMeasurement
 SensorTimingValidation::RealTimeSensorMonitor::getCurrentMeasurement() const {
     // Return partial measurement for monitoring
-    SensorTimingMeasurement measurement;
+    SensorTimingMeasurement measurement{};
     measurement.sensor_id = sensor_id_;
     measurement.read_start_time = read_start_;
     measurement.validation_start_time = validation_start_;

@@ -39,109 +39,64 @@ SensorPowerOnSelfTest::POSTResult SensorPowerOnSelfTest::executePOST(SensorInter
     
     std::cout << "Starting Power-On Self-Test sequence..." << std::endl;
     
-    // Test all air data sensors
-    auto air_data_count = sensor_interface.getValidAirDataSensorCount();
-    if (air_data_count > 0) {
-        std::cout << "Testing " << air_data_count << " air data sensors..." << std::endl;
-        // Note: In real implementation, would iterate through actual sensors
-        // For now, simulating test execution
-        TestResult air_data_test;
-        air_data_test.test_name = "Air Data Sensors POST";
-        air_data_test.test_type = TestType::COMMUNICATION_TEST;
-        air_data_test.status = TestStatus::PASSED;
-        air_data_test.execution_time_ms = 150.0;
-        air_data_test.timestamp = std::chrono::steady_clock::now();
-        overall_result.test_results.push_back(air_data_test);
-        overall_result.tests_passed++;
+    using Clock = std::chrono::steady_clock;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    const auto record = [&](const std::string& name, TestType type, const auto& inspect) {
+        TestResult test{};
+        test.test_name = name;
+        test.test_type = type;
+        test.timestamp = Clock::now();
+        if (inspect(test)) {
+            test.status = TestStatus::PASSED;
+            ++overall_result.tests_passed;
+        } else {
+            test.status = TestStatus::FAILED;
+            ++overall_result.tests_failed;
+        }
+        test.execution_time_ms = Milliseconds(Clock::now() - test.timestamp).count();
+        overall_result.test_results.push_back(std::move(test));
+    };
+
+    const auto bus_sources = sensor_interface.getSensorSourceRuntimeStatus();
+    if (config_.enable_communication_test) {
+        for (const auto& source : bus_sources) {
+            record(source.source_id, TestType::COMMUNICATION_TEST, [&](TestResult& test) {
+                test.measurements["accepted_samples"] = static_cast<double>(source.accepted_updates);
+                if (source.last_update != TimePoint{}) {
+                    test.measurements["sample_age_ms"] =
+                        Milliseconds(test.timestamp - source.last_update).count();
+                }
+                if (!source.configured || !source.valid || !source.fresh || source.accepted_updates == 0) {
+                    test.failure_reason = "No fresh validated measurement";
+                    return false;
+                }
+                return true;
+            });
+        }
+        for (const auto& source : sensor_interface.getDirectSensorConnectivity()) {
+            record(source.first, TestType::COMMUNICATION_TEST, [&](TestResult& test) {
+                if (!source.second) test.failure_reason = "Direct sensor is invalid";
+                return source.second;
+            });
+        }
     }
-    
-    // Test all inertial sensors
-    auto inertial_count = sensor_interface.getValidInertialSensorCount();
-    if (inertial_count > 0) {
-        std::cout << "Testing " << inertial_count << " inertial sensors..." << std::endl;
-        TestResult inertial_test;
-        inertial_test.test_name = "Inertial Sensors POST";
-        inertial_test.test_type = TestType::COMMUNICATION_TEST;
-        inertial_test.status = TestStatus::PASSED;
-        inertial_test.execution_time_ms = 200.0;
-        inertial_test.timestamp = std::chrono::steady_clock::now();
-        overall_result.test_results.push_back(inertial_test);
-        overall_result.tests_passed++;
+    if (!bus_sources.empty() && config_.enable_cross_check_test) {
+        record("Independent sensor paths", TestType::CROSS_CHECK_TEST, [&](TestResult& test) {
+            if (!sensor_interface.isRuntimeBusSensorRedundancyCompliant()) {
+                test.failure_reason = "Insufficient independent sensor paths";
+                return false;
+            }
+            return true;
+        });
     }
-    
-    // Test weather radar sensors
-    auto weather_count = sensor_interface.getValidWeatherRadarSensorCount();
-    if (weather_count > 0) {
-        std::cout << "Testing " << weather_count << " weather radar sensors..." << std::endl;
-        TestResult weather_test;
-        weather_test.test_name = "Weather Radar Sensors POST";
-        weather_test.test_type = TestType::COMMUNICATION_TEST;
-        weather_test.status = TestStatus::PASSED;
-        weather_test.execution_time_ms = 300.0;
-        weather_test.timestamp = std::chrono::steady_clock::now();
-        overall_result.test_results.push_back(weather_test);
-        overall_result.tests_passed++;
-    }
-    
-    // Test radio altimeter sensors (DAL A critical)
-    auto radio_alt_count = sensor_interface.getValidRadioAltimeterSensorCount();
-    if (radio_alt_count > 0) {
-        std::cout << "Testing " << radio_alt_count << " radio altimeter sensors (DAL A)..." << std::endl;
-        TestResult radio_alt_test;
-        radio_alt_test.test_name = "Radio Altimeter Sensors POST";
-        radio_alt_test.test_type = TestType::COMMUNICATION_TEST;
-        radio_alt_test.status = TestStatus::PASSED;
-        radio_alt_test.execution_time_ms = 250.0;
-        radio_alt_test.timestamp = std::chrono::steady_clock::now();
-        radio_alt_test.measurements["signal_strength_db"] = -45.0;
-        radio_alt_test.measurements["self_test_voltage"] = 5.02;
-        overall_result.test_results.push_back(radio_alt_test);
-        overall_result.tests_passed++;
-    }
-    
-    // Test windshear detection sensors (DAL A critical)
-    auto windshear_count = sensor_interface.getValidWindshearDetectionSensorCount();
-    if (windshear_count > 0) {
-        std::cout << "Testing " << windshear_count << " windshear detection sensors (DAL A)..." << std::endl;
-        TestResult windshear_test;
-        windshear_test.test_name = "Windshear Detection Sensors POST";
-        windshear_test.test_type = TestType::COMMUNICATION_TEST;
-        windshear_test.status = TestStatus::PASSED;
-        windshear_test.execution_time_ms = 350.0;
-        windshear_test.timestamp = std::chrono::steady_clock::now();
-        overall_result.test_results.push_back(windshear_test);
-        overall_result.tests_passed++;
-    }
-    
-    // Execute system-level tests
-    if (config_.enable_cross_check_test && air_data_count > 1) {
-        TestResult cross_check;
-        cross_check.test_name = "Sensor Cross-Check Test";
-        cross_check.test_type = TestType::CROSS_CHECK_TEST;
-        cross_check.status = TestStatus::PASSED;
-        cross_check.execution_time_ms = 100.0;
-        cross_check.timestamp = std::chrono::steady_clock::now();
-        cross_check.measurements["max_deviation_knots"] = 1.5;
-        overall_result.test_results.push_back(cross_check);
-        overall_result.tests_passed++;
-    }
-    
-    // Calculate totals
-    overall_result.end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        overall_result.end_time - overall_result.start_time);
-    overall_result.total_execution_time_ms = static_cast<double>(duration.count());
-    
-    overall_result.tests_run = overall_result.test_results.size();
-    overall_result.overall_pass = (overall_result.tests_failed == 0);
-    
-    // Check if total time exceeded limit
-    if (overall_result.total_execution_time_ms > config_.max_total_time_ms) {
-        std::cerr << "WARNING: POST exceeded time limit (" 
-                  << overall_result.total_execution_time_ms << "ms > " 
-                  << config_.max_total_time_ms << "ms)" << std::endl;
-    }
-    
+
+    overall_result.end_time = Clock::now();
+    overall_result.total_execution_time_ms =
+        Milliseconds(overall_result.end_time - overall_result.start_time).count();
+    overall_result.tests_run = static_cast<int>(overall_result.test_results.size());
+    overall_result.overall_pass = overall_result.tests_run > 0 && overall_result.tests_failed == 0 &&
+                                  overall_result.total_execution_time_ms <= config_.max_total_time_ms;
+
     last_post_result_ = overall_result;
     post_in_progress_ = false;
     
@@ -245,22 +200,8 @@ SensorPowerOnSelfTest::POSTResult SensorPowerOnSelfTest::getLastPOSTResults() co
 bool SensorPowerOnSelfTest::allCriticalSensorsPassed() const {
     std::lock_guard<std::mutex> lock(mutex_);
     
-    // Check if we have POST results
-    if (last_post_result_.tests_run == 0) {
-        return false;
-    }
-    
-    // For critical sensors (DAL A), no failures are acceptable
-    for (const auto& test : last_post_result_.test_results) {
-        if (test.test_name.find("Radio Altimeter") != std::string::npos ||
-            test.test_name.find("Windshear") != std::string::npos) {
-            if (test.status != TestStatus::PASSED) {
-                return false;
-            }
-        }
-    }
-    
-    return true;
+    return last_post_result_.overall_pass && last_post_result_.tests_run > 0 &&
+           last_post_result_.tests_passed == last_post_result_.tests_run;
 }
 
 std::string SensorPowerOnSelfTest::generatePOSTReport() const {

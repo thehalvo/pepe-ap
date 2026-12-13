@@ -30,6 +30,8 @@
 #include <vector>
 #include <mutex>
 
+namespace {
+
 using namespace avionics;
 using namespace testing;
 using namespace std::chrono_literals;
@@ -92,33 +94,16 @@ protected:
     }
 
     ARINC629Message createFCCStatusMessage(const AircraftState& state, uint8_t sequence) {
-        ARINC629Message message;
-        message.header.message_id = static_cast<uint16_t>(ARINC629MessageID::FCC_STATUS);
+        auto message = arinc629_utils::createFlightControlMessage(state);
         message.header.sequence_number = sequence;
-
-        std::vector<uint8_t> data(32);
-        memcpy(data.data(), &state.airspeed, sizeof(float));
-        memcpy(data.data() + 4, &state.altitude, sizeof(float));
-        memcpy(data.data() + 8, &state.attitude.pitch, sizeof(float));
-        memcpy(data.data() + 12, &state.attitude.roll, sizeof(float));
-        memcpy(data.data() + 16, &state.attitude.yaw, sizeof(float));
-        memcpy(data.data() + 20, &state.angle_of_attack, sizeof(float));
-        memcpy(data.data() + 24, &state.pitch_rate, sizeof(float));
-        memcpy(data.data() + 28, &state.roll_rate, sizeof(float));
-
-        message.setData(data);
+        message.calculateCRC();
         return message;
     }
 
     ARINC629Message createSensorDataMessage(const SensorData& sensor_data, uint8_t sequence) {
-        ARINC629Message message;
-        message.header.message_id = static_cast<uint16_t>(ARINC629MessageID::AIR_DATA_COMPUTER);
+        auto message = arinc629_utils::createSensorDataMessage(sensor_data);
         message.header.sequence_number = sequence;
-
-        std::vector<uint8_t> data(64);
-        memcpy(data.data(), &sensor_data.state, sizeof(AircraftState));
-
-        message.setData(data);
+        message.calculateCRC();
         return message;
     }
 
@@ -670,7 +655,7 @@ TEST_F(ARINC629FCCIntegrationTest, MessageHandlerRegistration) {
     std::atomic<int> handler_call_count{0};
 
     ARINC629MessageHandler handler(
-        [&handler_call_count](const ARINC629Message& msg) {
+        [&handler_call_count](const ARINC629Message&) {
             handler_call_count++;
         },
         ARINC629Priority::HIGH,

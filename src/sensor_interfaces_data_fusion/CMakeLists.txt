@@ -78,4 +78,14 @@ endif()
 # Add subdirectories for subcomponents
 add_subdirectory(sensor_drivers)
 add_subdirectory(data_fusion_filters)
+
+# Optimize the fusion calculations and model initialization in timed debug builds.
+# Retain assertions, debug information and coverage.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE
+        data_fusion_filters/kalman_filter.cpp
+        data_fusion_filters/data_fusion_manager.cpp
+        sensor_anomaly_detection_engine.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+endif()
 add_subdirectory(built_in_tests)

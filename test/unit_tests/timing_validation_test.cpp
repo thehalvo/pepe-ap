@@ -52,6 +52,50 @@ protected:
     TimingValidation* validator_;
 };
 
+TEST_F(TimingValidationTest, StreamingSensorTimingPreservesStatisticsAndViolationEvidence) {
+    RecordProperty("requirements", "PR-FCC-02 PR-SIF-04 CR-PT-01 CR-PT-02");
+    const std::string component = "SensorPublication";
+    const std::string function = "IndependentSensorChannels";
+    validator_->registerRequirement({"PublicationTiming", component, function, 2.0, 1.6,
+                                     DesignAssuranceLevel::DAL_A, "Sensor processing", true, true});
+
+    std::size_t callbacks = 0;
+    validator_->setViolationCallback([&](const TimingValidation::TimingViolation& violation) {
+        ++callbacks;
+        const auto stats = validator_->getComponentStats(component);
+        EXPECT_EQ(stats.totalMeasurements, 4097u);
+        EXPECT_EQ(stats.violationCount, 1u);
+        EXPECT_EQ(stats.violations.size(), 1u);
+        EXPECT_EQ(validator_->getViolations(component).size(), 1u);
+        EXPECT_EQ(violation.requirementId, "PublicationTiming");
+        EXPECT_TRUE(violation.warning_only);
+        EXPECT_DOUBLE_EQ(violation.excessTimeMs, 0.5);
+    });
+    for (int i = 0; i < 4096; ++i) {
+        validator_->recordTiming(makeTimingMeasurement(component, function, i % 2 == 0 ? 1.0 : 2.0));
+    }
+    EXPECT_EQ(callbacks, 0u);
+    EXPECT_TRUE(validator_->validateTiming(component, function, 2.0));
+    EXPECT_FALSE(validator_->validateTiming(component, function, 2.5));
+    validator_->recordTiming(makeTimingMeasurement(component, function, 2.5));
+    validator_->enableRequirement("PublicationTiming", false);
+    EXPECT_TRUE(validator_->validateTiming(component, function, 2.5));
+    validator_->recordTiming(makeTimingMeasurement(component, function, 2.5));
+    validator_->setViolationCallback({});
+
+    const auto stats = validator_->getComponentStats(component);
+    EXPECT_EQ(callbacks, 1u);
+    EXPECT_EQ(stats.totalMeasurements, 4098u);
+    EXPECT_EQ(stats.violationCount, 1u);
+    EXPECT_DOUBLE_EQ(stats.violationRate, 1.0 / 4098.0);
+    EXPECT_DOUBLE_EQ(stats.minTimeMs, 1.0);
+    EXPECT_DOUBLE_EQ(stats.maxTimeMs, 2.5);
+    EXPECT_DOUBLE_EQ(stats.worstCaseTimeMs, 2.5);
+    EXPECT_NEAR(stats.avgTimeMs, (4096.0 * 1.5 + 5.0) / 4098.0, 1e-12);
+    ASSERT_EQ(stats.violations.size(), 1u);
+    EXPECT_EQ(stats.violations.front().functionName, function);
+}
+
 /**
  * @brief Test FCC timing validation per Section 1.2 & 1.3
  */

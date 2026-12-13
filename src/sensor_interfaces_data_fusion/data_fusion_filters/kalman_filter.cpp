@@ -503,6 +503,21 @@ bool KalmanFilter::validateSensorData(const SensorData& sensor_data) {
         !sensor_data.attitude_valid || !sensor_data.rates_valid) {
         return false;
     }
+    const auto& state = sensor_data.state;
+    const auto measurements = {
+        state.airspeed, state.altitude, state.attitude.pitch, state.attitude.roll,
+        state.attitude.yaw, state.pitch_rate, state.roll_rate, state.yaw_rate,
+        state.angle_of_attack, state.sideslip_angle, state.nx, state.ny, state.nz};
+    if (!std::all_of(measurements.begin(), measurements.end(),
+                     [](double value) { return std::isfinite(value); }) ||
+        (sensor_data.gps_valid &&
+         (!std::isfinite(state.position_x) || !std::isfinite(state.position_y) ||
+          (state.position_ecef_valid && !std::isfinite(state.position_z)))) ||
+        ((sensor_data.inertial_velocity_valid || sensor_data.gps_valid) &&
+         (!std::isfinite(state.velocity_x) || !std::isfinite(state.velocity_y) ||
+          !std::isfinite(state.velocity_z)))) {
+        return false;
+    }
     
     // Enhanced range checking with more precise limits per requirement 3.2
     // ±3 knots airspeed error tolerance requirement
@@ -814,9 +829,13 @@ void KalmanFilter::updateStateFromVector() {
 
 void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data) {
     gps_available_ = sensor_data.gps_valid;
-    if (sensor_data.state.position_ecef_valid) {
-        filtered_state_.position_ecef_valid = true;
-    }
+    // Retain configuration, sensor status and measured quantities outside
+    // the filter vector. Navigation keeps its own reference during GPS loss.
+    const auto position = filtered_state_.position;
+    const bool ecef_valid = filtered_state_.position_ecef_valid;
+    filtered_state_ = sensor_data.state;
+    filtered_state_.position = position;
+    filtered_state_.position_ecef_valid = ecef_valid || sensor_data.state.position_ecef_valid;
 
     if (sensor_data.gps_valid && !sensor_data.state.position_ecef_valid &&
         !filtered_state_.position_ecef_valid) {
@@ -863,6 +882,10 @@ void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data)
     updateStateFromVector();
 
     filtered_state_.timestamp = sensor_data.timestamp;
+    if (sensor_data.inertial_velocity_valid) {
+        filtered_state_.track_valid = sensor_coordinates::groundTrackDegrees(
+            sensor_data.state.velocity_x, sensor_data.state.velocity_y, filtered_state_.track);
+    }
     if (!filtered_state_.position_ecef_valid) {
         filtered_state_.position_z = sensor_data.state.position_z;
     }

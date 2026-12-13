@@ -437,6 +437,7 @@ StatusCode ARINC429Interface::finishShutdown() {
 }
 
 StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
+    const auto submitted_at = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(tx_mutex_);
     if (!initialized_.load()) {
         return StatusCode::NOT_INITIALIZED;
@@ -451,7 +452,14 @@ StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
         return StatusCode::ERROR_GENERAL;
     }
     
+    if (word.timestamp > submitted_at) {
+        return StatusCode::INVALID_PARAMETER;
+    }
     tx_buffer_.push(word);
+    if (tx_buffer_.back().timestamp == std::chrono::steady_clock::time_point{}) {
+        // Include time spent in both simulated queues in the sample age.
+        tx_buffer_.back().timestamp = submitted_at;
+    }
     lock.unlock();
     
     tx_cv_.notify_one();
@@ -811,7 +819,7 @@ namespace arinc429_utils {
 ARINC429Word encodeAirspeed(Knots airspeed) {
     ARINC429Word word;
     word.setLabel(static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED));
-    word.setData(ARINC429Interface::encodeFloatToARINC429(airspeed, 8.0f));
+    word.setData(ARINC429Interface::encodeFloatToARINC429(airspeed, AIRSPEED_COUNTS_PER_KNOT));
     word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
     word.calculateParity();
     return word;
@@ -854,7 +862,7 @@ ARINC429Word encodeAngleOfAttack(Degrees aoa) {
 }
 
 Knots decodeAirspeed(const ARINC429Word& word) {
-    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), 8.0f);
+    return ARINC429Interface::decodeARINC429ToFloat(word.getData(), AIRSPEED_COUNTS_PER_KNOT);
 }
 
 Feet decodeAltitude(const ARINC429Word& word) {

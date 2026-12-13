@@ -1,4 +1,6 @@
 #include "autopilot_flight_director.h"
+#include "aircraft_state_publisher.h"
+#include "flight_control_computer.h"
 #include "afdm_fcc_command_interface.h"
 #include "control_laws.h"
 #include "afd_arinc653_partition_adapter.h"
@@ -414,28 +416,10 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     mode_targets_[AutopilotMode::VERTICAL_SPEED] = 0.0;
     mode_targets_[AutopilotMode::FPA] = 0.0;
     
-    // Initialize mode annunciations
-    for (auto& pair : armed_modes_) {
-        ModeAnnunciation annunciation;
-        annunciation.mode = pair.first;
-        annunciation.active = false;
-        annunciation.armed = false;
-        annunciation.type = AnnunciationType::VISUAL_DISPLAY;
-        annunciation.priority = AnnunciationPriority::STATUS;
-        annunciation.activation_time = std::chrono::steady_clock::time_point();
-        annunciation.deactivation_time = std::chrono::steady_clock::time_point();
-        annunciation.annunciation_request_time = std::chrono::steady_clock::time_point();
-        annunciation.annunciation_display_time = std::chrono::steady_clock::time_point();
-        annunciation.last_update_time = std::chrono::steady_clock::time_point();
-        annunciation.annunciation_pending = false;
-        annunciation.timing_compliant = true;
-        annunciation.actual_display_time_ms = 0.0;
-        annunciation.pilot_acknowledged = false;
-        annunciation.update_sequence_number = 0;
-        annunciation.timing_event_id = 0;
-        mode_annunciations_[pair.first] = annunciation;
+    for (const auto& pair : armed_modes_) {
+        mode_annunciations_[pair.first].mode = pair.first;
     }
-    
+
     // Define valid mode transitions
     // From NONE to any mode
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::ALTITUDE_HOLD, true, "Direct engagement", FlightPhase::CRUISE});
@@ -641,10 +625,9 @@ StatusCode AutopilotFlightDirector::initialize() {
         pair.second = false;
     }
     
-    // Reset mode annunciations
+    // Pending events and display times belong to a single director session.
     for (auto& pair : mode_annunciations_) {
-        pair.second.active = false;
-        pair.second.armed = false;
+        pair.second = ModeAnnunciation{pair.first};
     }
     
     pilot_override_active_ = false;
@@ -683,7 +666,9 @@ StatusCode AutopilotFlightDirector::initialize() {
     pilot_override_source_mode_ = AutopilotMode::NONE;
     sensor_validation_failure_logged_ = false;
     scheduler_input_valid_ = false;
-    scheduler_sensor_state_validated_ = false;
+    scheduler_pilot_input_available_ = false;
+    scheduler_pilot_input_ = {};
+    scheduler_validation_.reset();
 
     if (use_formal_state_machine_) {
         const StatusCode formal_state_machine_result =
@@ -720,33 +705,63 @@ StatusCode AutopilotFlightDirector::registerWithScheduler() {
     return registerSchedulerTasksUnlocked();
 }
 
+StatusCode AutopilotFlightDirector::setScheduledAircraftStateSource(
+    const std::shared_ptr<const FlightControlComputer>& source) {
+    if (!source) return StatusCode::ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (scheduler_state_source_) {
+        return scheduler_state_source_->lock() == source
+            ? StatusCode::OK : StatusCode::ERROR_INVALID_STATE;
+    }
+    scheduler_state_source_ = source;
+    scheduler_input_valid_ = false;
+    scheduler_validation_.reset();
+    return StatusCode::OK;
+}
+
+namespace {
+bool validPilotControls(const ControlCommands& input) {
+    return input.elevator >= -1.0 && input.elevator <= 1.0 &&
+           input.aileron >= -1.0 && input.aileron <= 1.0 &&
+           input.rudder >= -1.0 && input.rudder <= 1.0 &&
+           input.throttle >= 0.0 && input.throttle <= 1.0;
+}
+}
+
+StatusCode AutopilotFlightDirector::updateScheduledPilotInput(
+    const ControlCommands& pilot_input) {
+    if (!pilot_input.valid || !validPilotControls(pilot_input)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    scheduler_pilot_input_ = pilot_input;
+    scheduler_pilot_input_available_ = true;
+    return StatusCode::OK;
+}
+
 StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
     const AircraftState& state,
     const ControlCommands& pilot_input) {
-    const double pilot_control_values[] = {
-        pilot_input.elevator,
-        pilot_input.aileron,
-        pilot_input.rudder,
-        pilot_input.throttle
-    };
-    for (const double value : pilot_control_values) {
-        if (!std::isfinite(value)) {
-            return StatusCode::ERROR_INVALID_PARAMETER;
-        }
-    }
-    if (pilot_input.elevator < -1.0 || pilot_input.elevator > 1.0 ||
-        pilot_input.aileron < -1.0 || pilot_input.aileron > 1.0 ||
-        pilot_input.rudder < -1.0 || pilot_input.rudder > 1.0 ||
-        pilot_input.throttle < 0.0 || pilot_input.throttle > 1.0) {
-        return StatusCode::ERROR_INVALID_PARAMETER;
-    }
-
+    if (!validPilotControls(pilot_input)) return StatusCode::ERROR_INVALID_PARAMETER;
     std::lock_guard<std::mutex> lock(mutex_);
-    scheduler_aircraft_state_ = state;
+    if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
+    // Keep pilot takeover available even if the measurement just expired.
     scheduler_pilot_input_ = pilot_input;
+    scheduler_pilot_input_available_ = true;
+    const bool fresh = AircraftStatePublisher::isFreshForControl(state);
+    if (fresh && scheduler_input_valid_ &&
+        state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+        scheduler_aircraft_state_.origin == state.origin &&
+        scheduler_aircraft_state_.timestamp == state.timestamp &&
+        scheduler_aircraft_state_.oldest_contributing_sample == state.oldest_contributing_sample) {
+        // A repeated delivery may update pilot controls only. Never replace
+        // validated data with different values carrying the same sample time.
+        return StatusCode::OK;
+    }
+    scheduler_aircraft_state_ = state;
     scheduler_input_valid_ = true;
-    scheduler_sensor_state_validated_ = false;
-    return StatusCode::OK;
+    scheduler_validation_.reset();
+    return fresh ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
 }
 
 bool AutopilotFlightDirector::areSchedulerTasksRegistered() const {
@@ -881,25 +896,68 @@ void AutopilotFlightDirector::unregisterSchedulerTasks() {
     scheduler_tasks_registered_ = false;
 }
 
-bool AutopilotFlightDirector::getSchedulerInputSnapshot(
-    AircraftState& state,
-    ControlCommands& pilot_input,
-    bool* sensor_state_validated) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!scheduler_input_valid_) {
+bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>& director_lock) {
+    if (!scheduler_state_source_) return scheduler_input_valid_;
+
+    // Never hold the director lock while entering the FCC. A configured
+    // source that expired or rejected its input cannot fall back to a cache.
+    const auto source = *scheduler_state_source_;
+    director_lock.unlock();
+    std::optional<AircraftState> current;
+    if (const auto fcc = source.lock()) {
+        current = fcc->getPublishedAircraftState();
+    }
+    director_lock.lock();
+    if (!current || !AircraftStatePublisher::isFreshForControl(*current)) {
+        scheduler_input_valid_ = false;
+        scheduler_validation_.reset();
+        last_sensor_validation_ = {};
+        last_sensor_validation_.all_valid = false;
+        last_sensor_validation_.critical_valid = false;
+        last_sensor_validation_.overall_confidence = 0.0;
+        last_sensor_validation_.validation_timestamp = std::chrono::steady_clock::now();
+        last_sensor_validation_.failures.push_back(
+            AFDMSensorInputValidator::ValidationFailureType::STALE_DATA);
+        last_sensor_validation_.failure_descriptions.emplace_back(
+            "No fresh accepted aircraft publication");
+        logSensorValidationFailure(last_sensor_validation_, active_mode_);
         return false;
     }
 
-    state = scheduler_aircraft_state_;
-    pilot_input = scheduler_pilot_input_;
-    if (sensor_state_validated != nullptr) {
-        *sensor_state_validated = scheduler_sensor_state_validated_;
+    // Accepted FCC sample times are strictly increasing. A concurrent task
+    // may already have fetched and validated a newer publication.
+    if (!scheduler_input_valid_ || current->timestamp > scheduler_aircraft_state_.timestamp) {
+        scheduler_aircraft_state_ = std::move(*current);
+        scheduler_input_valid_ = true;
+        scheduler_validation_.reset();
     }
-    return true;
+    return AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_);
+}
+
+StatusCode AutopilotFlightDirector::validateScheduledStateUnlocked() {
+    const auto& state = scheduler_aircraft_state_;
+    if (scheduler_validation_ && AircraftStatePublisher::isFreshForControl(state)) {
+        last_sensor_validation_ = *scheduler_validation_;
+        return last_sensor_validation_.all_valid && last_sensor_validation_.critical_valid
+            ? StatusCode::OK : StatusCode::ERROR_INVALID_STATE;
+    }
+    const StatusCode status = validateSensorStateUnlocked(state);
+    // Cache failures too. A second task must not retry the same rejected
+    // measurement as though it were a new observation.
+    scheduler_validation_ = last_sensor_validation_;
+    return status;
 }
 
 void AutopilotFlightDirector::runScheduledModeManager() {
-    const StatusCode result = processTimingEnforcement();
+    StatusCode result;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (scheduler_state_source_ && pending_mode_request_.is_pending &&
+            refreshScheduledState(lock)) {
+            validateScheduledStateUnlocked();
+        }
+        result = processTimingEnforcementUnlocked();
+    }
     if (result != StatusCode::OK) {
         AP_LOG_WARNING(
             Subsystem::AUTOPILOT_DIRECTOR,
@@ -911,15 +969,28 @@ void AutopilotFlightDirector::runScheduledModeManager() {
 void AutopilotFlightDirector::runScheduledFlightDirector() {
     AircraftState state;
     ControlCommands pilot_input;
-    bool sensor_state_validated = false;
-    if (!getSchedulerInputSnapshot(state, pilot_input, &sensor_state_validated) ||
-        !sensor_state_validated ||
-        !isFCCCommandInterfaceConnected()) {
-        return;
+    AutopilotMode mode;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!fcc_command_interface_ || !refreshScheduledState(lock) ||
+            validateScheduledStateUnlocked() != StatusCode::OK) {
+            return;
+        }
+        state = scheduler_aircraft_state_;
+        mode = active_mode_;
+        if (scheduler_pilot_input_available_) pilot_input = scheduler_pilot_input_;
     }
-
     const ControlCommands commands = generateControlCommands(state, pilot_input);
     const AutopilotState guidance_state = getCurrentState();
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!refreshScheduledState(lock) || !AircraftStatePublisher::isFreshForControl(state) ||
+            state.timestamp != scheduler_aircraft_state_.timestamp ||
+            !scheduler_validation_ || !scheduler_validation_->all_valid ||
+            active_mode_ != mode || guidance_state.current_mode != mode) {
+            return;
+        }
+    }
     const StatusCode result = publishCommandToFCC(
         commands, guidance_state.current_mode, guidance_state);
     if (result != StatusCode::OK && result != StatusCode::NOT_CONFIGURED) {
@@ -931,13 +1002,23 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
 }
 
 void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
-    AircraftState state;
-    ControlCommands pilot_input;
-    if (!getSchedulerInputSnapshot(state, pilot_input)) {
-        return;
+    StatusCode result;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!scheduler_pilot_input_available_) return;
+        if (refreshScheduledState(lock)) {
+            result = processInputsUnlocked(scheduler_aircraft_state_, scheduler_pilot_input_, true);
+        } else {
+            // A loss of sensor input must still allow takeover and automatic
+            // reversion. Explicitly invalidate the previous observation.
+            AircraftState unavailable = previous_aircraft_state_;
+            unavailable.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+            unavailable.timestamp = {};
+            unavailable.oldest_contributing_sample = {};
+            unavailable.sensor_validity_flags = 0U;
+            result = processInputsUnlocked(unavailable, scheduler_pilot_input_, false);
+        }
     }
-
-    const StatusCode result = processInputs(state, pilot_input);
     if (result != StatusCode::OK && result != StatusCode::ERROR_TIMEOUT) {
         AP_LOG_WARNING(
             Subsystem::AUTOPILOT_DIRECTOR,
@@ -947,18 +1028,18 @@ void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
 }
 
 void AutopilotFlightDirector::runScheduledModeTransition() {
-    AircraftState state;
-    ControlCommands pilot_input;
-    bool sensor_state_validated = false;
-    if (!getSchedulerInputSnapshot(state, pilot_input, &sensor_state_validated) ||
-        !sensor_state_validated) {
-        return;
-    }
-
     StatusCode result;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        result = processFlightPhaseStateMachineUnlocked(state);
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!refreshScheduledState(lock) || validateScheduledStateUnlocked() != StatusCode::OK ||
+            !AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_)) {
+            return;
+        }
+        result = processFlightPhaseStateMachineUnlocked(scheduler_aircraft_state_);
+        if (result == StatusCode::OK) {
+            flight_phase_state_received_ = true;
+            previous_aircraft_state_ = scheduler_aircraft_state_;
+        }
     }
 
     if (result != StatusCode::OK) {
@@ -976,20 +1057,17 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         return scheduler_result;
     }
 
-    // Start comprehensive timing validation for pilot override detection per DO-178C Section 2.1
+    std::lock_guard<std::mutex> lock(mutex_);
+    return processInputsUnlocked(state, pilot_input, false);
+}
+
+StatusCode AutopilotFlightDirector::processInputsUnlocked(
+    const AircraftState& state, const ControlCommands& pilot_input, bool scheduled) {
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
-    auto timingValidator = TimingValidation::getInstance().createValidator("AutopilotFlightDirector", "processInputs");
-
-    AutopilotMode measured_mode = AutopilotMode::NONE;
-    {
-        std::lock_guard<std::mutex> mode_lock(mutex_);
-        measured_mode = active_mode_;
-    }
-
-    {
-        MODE_WCET_MEASURE(measured_mode);
-        std::lock_guard<std::mutex> lock(mutex_);
-        const bool had_sensor_state = flight_phase_state_received_;
+    auto timingValidator = TimingValidation::getInstance().createValidator(
+        "AutopilotFlightDirector", "processInputs");
+    MODE_WCET_MEASURE_PATH(active_mode_, "processInputs");
+    const bool had_sensor_state = flight_phase_state_received_;
 
     // Record processing start time for pilot override detection
     timingValidator.recordPhase("input_processing_start");
@@ -1001,15 +1079,24 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
     // =========================================================================
     const auto validation_start = std::chrono::steady_clock::now();
-    const StatusCode sensor_validation_result = validateSensorStateUnlocked(state);
+    const StatusCode sensor_validation_result = scheduled
+        ? validateScheduledStateUnlocked() : validateSensorStateUnlocked(state);
     const auto validation_time = std::chrono::steady_clock::now() - validation_start;
     const double validationTimeMs =
         std::chrono::duration<double, std::milli>(validation_time).count();
     const bool sensor_state_valid =
         sensor_validation_result == StatusCode::OK &&
-        isCriticalSensorStateValidForModeLogicUnlocked();
-    if (!sensor_state_valid) {
-        scheduler_sensor_state_validated_ = false;
+        isCriticalSensorStateValidForModeLogicUnlocked() &&
+        AircraftStatePublisher::isFreshForControl(state);
+    if (!scheduled && !scheduler_state_source_ &&
+        (!scheduler_input_valid_ ||
+         scheduler_aircraft_state_.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+         scheduler_aircraft_state_.timestamp <= state.timestamp)) {
+        scheduler_aircraft_state_ = state;
+        scheduler_pilot_input_ = pilot_input;
+        scheduler_input_valid_ = true;
+        scheduler_pilot_input_available_ = true;
+        scheduler_validation_ = last_sensor_validation_;
     }
     timingValidator.recordMetric("sensor_validation_time_ms", validationTimeMs);
 
@@ -1043,8 +1130,8 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         previous_aircraft_state_ = state;
         timingValidator.recordPhase("flight_phase_processing_complete");
 
-        // Process timing enforcement after accepting the current aircraft state.
-        timing_result = processTimingEnforcementUnlocked();
+        // Measure mode requests and the following display work separately.
+        timing_result = processPendingModeRequests();
         timingValidator.recordPhase("timing_enforcement_complete");
     } else {
         timing_metrics_["flight_phase_state_rejections"] += 1.0;
@@ -1052,9 +1139,9 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     }
     
     // Process annunciation timing with mode-specific requirements
-    if (sensor_state_valid && annunciation_manager_) {
+    if (sensor_state_valid) {
         auto annunciation_start = std::chrono::steady_clock::now();
-        StatusCode annunciation_result = annunciation_manager_->processAnnunciationTiming();
+        StatusCode annunciation_result = processPendingAnnunciations();
         auto annunciation_time = std::chrono::steady_clock::now() - annunciation_start;
         double annunciationTimeMs = std::chrono::duration<double, std::milli>(annunciation_time).count();
         
@@ -1110,7 +1197,6 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     }
 
     if (!sensor_state_valid) {
-        scheduler_sensor_state_validated_ = false;
         return StatusCode::ERROR_INVALID_STATE;
     }
     
@@ -1194,17 +1280,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // Additional automatic mode transitions would be implemented here based on
     // specific aircraft and autopilot requirements
 
-    scheduler_aircraft_state_ = state;
-    scheduler_pilot_input_ = pilot_input;
-    scheduler_input_valid_ = true;
-    scheduler_sensor_state_validated_ = true;
-    
-    if (timing_result == StatusCode::ERROR_TIMEOUT) {
-        return timing_result;
-    }
-
-        return StatusCode::OK;
-    }
+    return timing_result == StatusCode::ERROR_TIMEOUT ? timing_result : StatusCode::OK;
 }
 
 std::map<SystemFailureType, FailureSeverity>
@@ -1220,7 +1296,7 @@ AutopilotFlightDirector::collectAutomaticReversionFailures(
     const bool all_airspeed_invalid =
         !state.sensor_status.airspeed_primary_valid &&
         !state.sensor_status.airspeed_secondary_valid &&
-        !state.sensor_status.airspeed_standby_valid;
+        !state.sensor_status.hasValidStandbyAirspeed();
 
     if (!last_sensor_validation_.critical_valid ||
         state.sensor_validity_flags == 0U ||
@@ -1442,6 +1518,11 @@ AutopilotMode AutopilotFlightDirector::getCurrentMode() const {
 
 AircraftState AutopilotFlightDirector::buildModeEngagementStateUnlocked(
     AutopilotMode mode) const {
+    if (scheduler_state_source_ && scheduler_input_valid_ && scheduler_validation_ &&
+        scheduler_validation_->all_valid && scheduler_validation_->critical_valid &&
+        AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_)) {
+        return scheduler_aircraft_state_;
+    }
     if (flight_phase_state_received_) {
         return previous_aircraft_state_;
     }
@@ -3135,6 +3216,12 @@ StatusCode AutopilotFlightDirector::processPendingModeRequests() {
         return StatusCode::ERROR_TIMEOUT;
     }
     
+    if (scheduler_state_source_ && pending_mode_request_.requested_mode != AutopilotMode::NONE &&
+        (!scheduler_input_valid_ || !scheduler_validation_ || !scheduler_validation_->all_valid ||
+         !scheduler_validation_->critical_valid ||
+         !AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_))) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
     // Attempt to complete the mode engagement
     StatusCode result = engageModeUnlocked(pending_mode_request_.requested_mode);
     
@@ -3151,14 +3238,15 @@ StatusCode AutopilotFlightDirector::processPendingModeRequests() {
 }
 
 StatusCode AutopilotFlightDirector::processPendingAnnunciations() {
-    // Note: No mutex lock here as this is called from methods that already have the lock
-    
-    auto current_time = std::chrono::steady_clock::now();
-    StatusCode result = StatusCode::OK;
+    // Both scheduled and direct callers must service actual display requests.
+    // The scheduled mode manager can run before the first pilot input.
+    StatusCode result = annunciation_manager_
+        ? annunciation_manager_->processAnnunciationTiming() : StatusCode::OK;
+    const auto current_time = std::chrono::steady_clock::now();
     
     for (auto& pair : mode_annunciations_) {
         if (pair.second.annunciation_pending) {
-            auto time_since_update = current_time - pair.second.annunciation_display_time;
+            auto time_since_update = current_time - pair.second.annunciation_request_time;
             
             // Check if annunciation timing requirement is met (≤ 0.5 seconds)
             if (time_since_update >= TimingConstraints::ANNUNCIATION_TIMEOUT) {
@@ -3170,7 +3258,9 @@ StatusCode AutopilotFlightDirector::processPendingAnnunciations() {
                 
                 // Check if we exceeded the requirement
                 if (time_since_update > TimingConstraints::ANNUNCIATION_TIMEOUT) {
-                    std::cerr << "WARNING: Annunciation timing exceeded 0.5 second requirement" << std::endl;
+                    std::cerr << "WARNING: Annunciation timing exceeded 0.5 second requirement for mode "
+                              << static_cast<int>(pair.first) << " after "
+                              << timing_metrics_["annunciation_time_ms"] << " ms" << std::endl;
                     result = StatusCode::ERROR_TIMING_VIOLATION;
                 }
             }
@@ -3991,7 +4081,7 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
 
     // FR-AFDM-07: If no autopilot engaged (override active), return pilot input
     // or neutral commands. FD cues should not provide misleading guidance.
-    if (!override_manager_) {
+    if (!override_manager_ || !AircraftStatePublisher::isFreshForControl(state)) {
         return pilot_override_active_ ? pilot_input : ControlCommands{};
     }
 

@@ -1,8 +1,8 @@
+#include "periodic_release.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc429_ins_gps_labels.h"
 #include "flight_control_computer.h"
 #include "sensor_interface.h"
-#include "sensor_timing_validation.h"
 #include "sensor_voting_algorithms.h"
 #include "sensor_fusion_metadata.h"
 #include "sensor_coordinate_transform.h"
@@ -60,30 +60,37 @@ void updateEcefPosition(ap::SensorData& sensor_data) {
     state.position_ecef_valid = true;
 }
 
-void updateInertialVelocityValidity(
-    ap::SensorData& sensor_data,
-    bool north_valid,
-    bool east_valid,
-    bool down_valid,
-    std::chrono::steady_clock::time_point north_timestamp,
-    std::chrono::steady_clock::time_point east_timestamp,
-    std::chrono::steady_clock::time_point down_timestamp,
-    std::chrono::steady_clock::time_point now,
-    std::chrono::milliseconds maximum_age) {
-    const auto is_fresh = [now, maximum_age](
-                              std::chrono::steady_clock::time_point timestamp) {
-        return timestamp != std::chrono::steady_clock::time_point{} &&
-               now >= timestamp && now - timestamp <= maximum_age;
-    };
-    sensor_data.inertial_velocity_valid = north_valid && east_valid && down_valid &&
-        is_fresh(north_timestamp) && is_fresh(east_timestamp) &&
-        is_fresh(down_timestamp) &&
-        std::isfinite(sensor_data.state.velocity_x) &&
-        std::isfinite(sensor_data.state.velocity_y) &&
-        std::isfinite(sensor_data.state.velocity_z) &&
-        std::abs(sensor_data.state.velocity_x) <= 1000.0 &&
-        std::abs(sensor_data.state.velocity_y) <= 1000.0 &&
-        std::abs(sensor_data.state.velocity_z) <= 1000.0;
+using SourceMapping = ARINC429SensorInputAdapter::SensorDataMapping;
+
+bool freshVelocity(bool supplied, double value, ap::TimePoint timestamp,
+                   ap::TimePoint now, std::chrono::milliseconds maximum_age) {
+    return supplied && timestamp != ap::TimePoint{} && timestamp <= now &&
+           timestamp > now - maximum_age && std::isfinite(value) && std::abs(value) <= 1000.0;
+}
+
+bool hasHorizontalVelocity(const SourceMapping& source, ap::TimePoint now,
+                           std::chrono::milliseconds maximum_age) {
+    const auto& state = source.sensor_data.state;
+    return freshVelocity(source.north_velocity_from_arinc, state.velocity_x,
+                         source.north_velocity_timestamp, now, maximum_age) &&
+           freshVelocity(source.east_velocity_from_arinc, state.velocity_y,
+                         source.east_velocity_timestamp, now, maximum_age);
+}
+
+bool hasDownVelocity(const SourceMapping& source, ap::TimePoint now,
+                     std::chrono::milliseconds maximum_age) {
+    return freshVelocity(source.down_velocity_from_arinc, source.sensor_data.state.velocity_z,
+                         source.down_velocity_timestamp, now, maximum_age);
+}
+
+void updateInertialVelocityValidity(ap::SensorData& data, const SourceMapping& source,
+                                    ap::TimePoint now, std::chrono::milliseconds maximum_age) {
+    const bool horizontal = hasHorizontalVelocity(source, now, maximum_age);
+    data.inertial_velocity_valid = horizontal && hasDownVelocity(source, now, maximum_age);
+    auto& state = data.state;
+    state.track = 0.0;
+    state.track_valid = horizontal && ap::sensor_coordinates::groundTrackDegrees(
+        state.velocity_x, state.velocity_y, state.track);
 }
 
 }
@@ -91,14 +98,12 @@ void updateInertialVelocityValidity(
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter()
     : config_()
     , sensor_voting_algorithms_(std::make_unique<ap::SensorVotingAlgorithms>()) {
-    current_sensor_data_.mapping_timestamp = std::chrono::steady_clock::now();
     last_fcc_update_ = std::chrono::steady_clock::now();
 }
 
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter(const Config& config)
     : config_(config)
     , sensor_voting_algorithms_(std::make_unique<ap::SensorVotingAlgorithms>()) {
-    current_sensor_data_.mapping_timestamp = std::chrono::steady_clock::now();
     last_fcc_update_ = std::chrono::steady_clock::now();
 }
 
@@ -169,8 +174,6 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
         source_sensor_data_.clear();
-        current_sensor_data_ = SensorDataMapping{};
-        current_sensor_data_.mapping_timestamp = std::chrono::steady_clock::now();
     }
 
     initialized_.store(true);
@@ -205,7 +208,6 @@ StatusCode ARINC429SensorInputAdapter::shutdown() {
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
         source_sensor_data_.clear();
-        current_sensor_data_ = SensorDataMapping{};
     }
 
     initialized_.store(false);
@@ -268,13 +270,12 @@ StatusCode ARINC429SensorInputAdapter::disconnectARINC429Interface(const std::st
     {
         std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
         source_sensor_data_.erase(name);
-        current_sensor_data_ = fuseSensorMappingsLocked();
     }
     return StatusCode::OK;
 }
 
 StatusCode ARINC429SensorInputAdapter::connectFCC(
-    std::shared_ptr<ap::FlightControlComputer> fcc) {
+    std::shared_ptr<ap::FlightControlComputer> fcc, FCCConnection connection) {
 
     if (!fcc) {
         return StatusCode::INVALID_PARAMETER;
@@ -282,6 +283,7 @@ StatusCode ARINC429SensorInputAdapter::connectFCC(
 
     std::lock_guard<std::mutex> lock(fcc_mutex_);
     fcc_ = fcc;
+    fcc_connection_ = connection;
 
     return StatusCode::OK;
 }
@@ -410,16 +412,7 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
     } else {
         sensor_data.state.position_ecef_valid = false;
     }
-    updateInertialVelocityValidity(
-        sensor_data,
-        mapping.north_velocity_from_arinc,
-        mapping.east_velocity_from_arinc,
-        mapping.down_velocity_from_arinc,
-        mapping.north_velocity_timestamp,
-        mapping.east_velocity_timestamp,
-        mapping.down_velocity_timestamp,
-        now,
-        config_.stale_data_timeout);
+    updateInertialVelocityValidity(sensor_data, mapping, now, config_.stale_data_timeout);
     sensor_data.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
     sensor_data.state.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
     sensor_data.fusion_metadata.origin =
@@ -441,19 +434,35 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
         mapping.pitch_rate_timestamp,
         mapping.roll_rate_timestamp,
         mapping.yaw_rate_timestamp});
+    // A cached optional measurement must not gain the age of a newer word.
+    if (mapping.vertical_speed_from_arinc) {
+        sensor_data.timestamp = std::min(sensor_data.timestamp, mapping.vertical_speed_timestamp);
+    }
+    if (mapping.ground_speed_from_arinc) {
+        sensor_data.timestamp = std::min(sensor_data.timestamp, mapping.ground_speed_timestamp);
+    }
+    if (mapping.mach_from_arinc) {
+        sensor_data.timestamp = std::min(sensor_data.timestamp, mapping.mach_timestamp);
+    }
     if (sensor_data.gps_valid) {
         sensor_data.timestamp = std::min({
             sensor_data.timestamp,
             mapping.latitude_timestamp,
             mapping.longitude_timestamp});
+        if (sensor_data.gps_horizontal_accuracy_valid) {
+            sensor_data.timestamp =
+                std::min(sensor_data.timestamp, mapping.gps_horizontal_accuracy_timestamp);
+        }
+    }
+    if (sensor_data.state.track_valid || sensor_data.inertial_velocity_valid) {
+        sensor_data.timestamp = std::min({sensor_data.timestamp,
+            mapping.north_velocity_timestamp, mapping.east_velocity_timestamp});
     }
     if (sensor_data.inertial_velocity_valid) {
-        sensor_data.timestamp = std::min({
-            sensor_data.timestamp,
-            mapping.north_velocity_timestamp,
-            mapping.east_velocity_timestamp,
-            mapping.down_velocity_timestamp});
+        sensor_data.timestamp = std::min(sensor_data.timestamp, mapping.down_velocity_timestamp);
     }
+    sensor_data.state.timestamp = sensor_data.timestamp;
+    sensor_data.fusion_metadata.fusion_time = sensor_data.timestamp;
     return sensor_data;
 }
 
@@ -713,21 +722,21 @@ std::string ARINC429SensorInputAdapter::generateComplianceReport() const {
 
     report << "\nSensor Data Source Attribution:\n";
     {
-        std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+        const auto snapshot = getCurrentSensorData();
         report << "  Airspeed from ARINC 429:       "
-               << (current_sensor_data_.airspeed_from_arinc ? "YES" : "NO") << "\n";
+               << (snapshot.airspeed_from_arinc ? "YES" : "NO") << "\n";
         report << "  Altitude from ARINC 429:       "
-               << (current_sensor_data_.altitude_from_arinc ? "YES" : "NO") << "\n";
+               << (snapshot.altitude_from_arinc ? "YES" : "NO") << "\n";
         report << "  Attitude from ARINC 429:       "
-               << (current_sensor_data_.attitude_from_arinc ? "YES" : "NO") << "\n";
+               << (snapshot.attitude_from_arinc ? "YES" : "NO") << "\n";
         report << "  AoA from ARINC 429:            "
-               << (current_sensor_data_.aoa_from_arinc ? "YES" : "NO") << "\n";
+               << (snapshot.aoa_from_arinc ? "YES" : "NO") << "\n";
         report << "  Angular Rates from ARINC 429:  "
-               << (current_sensor_data_.rates_from_arinc ? "YES" : "NO") << "\n";
+               << (snapshot.rates_from_arinc ? "YES" : "NO") << "\n";
         report << "  Vertical Speed from ARINC 429: "
-               << (current_sensor_data_.vertical_speed_from_arinc ? "YES" : "NO") << "\n";
+               << (snapshot.vertical_speed_from_arinc ? "YES" : "NO") << "\n";
         report << "  Heading from ARINC 429:        "
-               << (current_sensor_data_.heading_from_arinc ? "YES" : "NO") << "\n";
+               << (snapshot.heading_from_arinc ? "YES" : "NO") << "\n";
     }
 
     report << "\nDO-178C Certification Notes:\n";
@@ -889,15 +898,16 @@ void ARINC429SensorInputAdapter::updateThreadFunction() {
     const auto update_period = std::chrono::milliseconds(
         static_cast<int>(1000.0 / config_.minimum_update_rate_hz));
 
+    bool awaiting_first_frame = true;
     while (!shutdown_requested_.load() && receiving_.load()) {
-        deliverSensorDataToFCC();
+        deliverSensorDataToFCC(awaiting_first_frame);
         calculateUpdateRate();
         checkComplianceStatus();
 
         next_update += update_period;
         auto now = std::chrono::steady_clock::now();
         if (now < next_update) {
-            std::this_thread::sleep_until(next_update);
+            ap::waitForPeriodicRelease(next_update);
         } else {
             missed_updates_.fetch_add(1);
             next_update = now + update_period;
@@ -909,7 +919,18 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     const std::string& interface_name,
     const ARINC429Word& word) {
 
-    if (!isWordValid(word)) {
+    const auto received_at = std::chrono::steady_clock::now();
+    const bool invalid_time = word.timestamp == ap::TimePoint{} || word.timestamp > received_at ||
+                              word.timestamp < received_at - config_.stale_data_timeout;
+    const bool test_or_fault = word.getSSM() != static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION);
+    if (invalid_time || test_or_fault || !isWordValid(word)) {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        const auto entry = label_statistics_.find(word.getLabel());
+        if (entry != label_statistics_.end()) {
+            if (invalid_time) entry->second.stale_data_events.fetch_add(1);
+            if (test_or_fault) entry->second.ssm_failures.fetch_add(1);
+            if (!word.validateParity()) entry->second.parity_errors.fetch_add(1);
+        }
         return;
     }
 
@@ -1022,7 +1043,7 @@ void ARINC429SensorInputAdapter::updateLabelStatistics(
     }
 
     auto& stats = it->second;
-    auto now = std::chrono::steady_clock::now();
+    const auto now = word.timestamp;
 
     if (stats.words_received.load() > 0) {
         auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1040,22 +1061,14 @@ void ARINC429SensorInputAdapter::updateLabelStatistics(
     }
 
     stats.words_received.fetch_add(1);
-    stats.last_reception = now;
+    stats.last_reception = std::max(stats.last_reception, now);
     stats.is_valid = true;
-
-    if (!word.validateParity()) {
-        stats.parity_errors.fetch_add(1);
-    }
-
-    if (word.getSSM() != static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION)) {
-        stats.ssm_failures.fetch_add(1);
-    }
 }
 
 void ARINC429SensorInputAdapter::updateSensorDataFromWord(
     const std::string& interface_name,
     const ARINC429Word& word) {
-    std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+    std::unique_lock<std::mutex> lock(sensor_data_mutex_);
 
     auto source_it = source_sensor_data_.find(interface_name);
     if (source_it == source_sensor_data_.end()) {
@@ -1065,10 +1078,16 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
     SensorDataMapping& current_sensor_data_ = source_it->second;
 
     uint8_t label = word.getLabel();
-    auto now = std::chrono::steady_clock::now();
+    const auto received_at = std::chrono::steady_clock::now();
+    const auto now = word.timestamp;
+    if (now == ap::TimePoint{} || now > received_at ||
+        now < received_at - config_.stale_data_timeout) {
+        return;
+    }
 
     switch (label) {
         case static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED): {
+            if (now <= current_sensor_data_.airspeed_timestamp) return;
             ap::Knots airspeed = arinc429_utils::decodeAirspeed(word);
             current_sensor_data_.sensor_data.state.airspeed = airspeed;
             current_sensor_data_.sensor_data.airspeed_knots = airspeed;
@@ -1079,6 +1098,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::BAROMETRIC_ALTITUDE): {
+            if (now <= current_sensor_data_.altitude_timestamp) return;
             ap::Feet altitude = arinc429_utils::decodeAltitude(word);
             current_sensor_data_.sensor_data.state.altitude = altitude;
             current_sensor_data_.sensor_data.altitude_ft = altitude;
@@ -1089,6 +1109,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::PITCH_ANGLE): {
+            if (now <= current_sensor_data_.pitch_timestamp) return;
             ap::Degrees pitch = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.pitch = pitch;
             current_sensor_data_.sensor_data.attitude.pitch = pitch;
@@ -1100,6 +1121,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::ROLL_ANGLE): {
+            if (now <= current_sensor_data_.roll_timestamp) return;
             ap::Degrees roll = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.roll = roll;
             current_sensor_data_.sensor_data.attitude.roll = roll;
@@ -1111,6 +1133,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
 
         case static_cast<uint8_t>(ARINC429Label::MAGNETIC_HEADING):
         case static_cast<uint8_t>(ARINC429Label::TRUE_HEADING): {
+            if (now <= current_sensor_data_.heading_timestamp) return;
             ap::Degrees heading = arinc429_utils::decodeAttitude(word);
             current_sensor_data_.sensor_data.state.attitude.yaw = heading;
             current_sensor_data_.sensor_data.state.heading = heading;
@@ -1121,6 +1144,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK): {
+            if (now <= current_sensor_data_.aoa_timestamp) return;
             ap::Degrees aoa = arinc429_utils::decodeAngleOfAttack(word);
             current_sensor_data_.sensor_data.state.angle_of_attack = aoa;
             current_sensor_data_.sensor_data.aoa_deg = aoa;
@@ -1131,6 +1155,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::VERTICAL_SPEED): {
+            if (now <= current_sensor_data_.vertical_speed_timestamp) return;
             ap::FeetPerMinute vs = arinc429_utils::decodeVerticalSpeed(word);
             current_sensor_data_.sensor_data.state.vertical_speed = vs;
             current_sensor_data_.vertical_speed_from_arinc = true;
@@ -1139,6 +1164,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::PITCH_RATE): {
+            if (now <= current_sensor_data_.pitch_rate_timestamp) return;
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.pitch_rate = rate;
             current_sensor_data_.pitch_rate_from_arinc = true;
@@ -1147,6 +1173,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::ROLL_RATE): {
+            if (now <= current_sensor_data_.roll_rate_timestamp) return;
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.roll_rate = rate;
             current_sensor_data_.roll_rate_from_arinc = true;
@@ -1155,6 +1182,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::YAW_RATE): {
+            if (now <= current_sensor_data_.yaw_rate_timestamp) return;
             float rate = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.yaw_rate = rate;
             current_sensor_data_.yaw_rate_from_arinc = true;
@@ -1163,6 +1191,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::GROUND_SPEED): {
+            if (now <= current_sensor_data_.ground_speed_timestamp) return;
             float gs = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.ground_speed = gs;
             current_sensor_data_.ground_speed_from_arinc = true;
@@ -1171,6 +1200,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LATITUDE): {
+            if (now <= current_sensor_data_.latitude_timestamp) return;
             const double latitude = ARINC429Interface::decodeARINC429ToFloat(
                 word.getData(), 1000.0f);
             if (std::isfinite(latitude) && std::abs(latitude) <= 90.0) {
@@ -1183,6 +1213,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LONGITUDE): {
+            if (now <= current_sensor_data_.longitude_timestamp) return;
             const double longitude = ARINC429Interface::decodeARINC429ToFloat(
                 word.getData(), 1000.0f);
             if (std::isfinite(longitude) && std::abs(longitude) <= 180.0) {
@@ -1195,6 +1226,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case ap::arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY: {
+            if (now <= current_sensor_data_.north_velocity_timestamp) return;
             const double velocity_kts = ARINC429Interface::decodeARINC429ToFloat(
                 word.getData(),
                 static_cast<float>(1.0 /
@@ -1207,6 +1239,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY: {
+            if (now <= current_sensor_data_.east_velocity_timestamp) return;
             const double velocity_kts = ARINC429Interface::decodeARINC429ToFloat(
                 word.getData(),
                 static_cast<float>(1.0 /
@@ -1219,20 +1252,23 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY: {
+            if (now <= current_sensor_data_.down_velocity_timestamp) return;
             const double vertical_speed_fpm =
                 ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
             current_sensor_data_.sensor_data.state.velocity_z =
                 -vertical_speed_fpm * METERS_PER_SECOND_PER_FOOT_PER_MINUTE;
-            current_sensor_data_.sensor_data.state.vertical_speed =
-                vertical_speed_fpm;
-            current_sensor_data_.vertical_speed_from_arinc = true;
-            current_sensor_data_.vertical_speed_timestamp = now;
+            if (now > current_sensor_data_.vertical_speed_timestamp) {
+                current_sensor_data_.sensor_data.state.vertical_speed = vertical_speed_fpm;
+                current_sensor_data_.vertical_speed_from_arinc = true;
+                current_sensor_data_.vertical_speed_timestamp = now;
+            }
             current_sensor_data_.down_velocity_from_arinc = true;
             current_sensor_data_.down_velocity_timestamp = now;
             break;
         }
 
         case ap::arinc429_gps_labels::GPS_HPL: {
+            if (now <= current_sensor_data_.gps_horizontal_accuracy_timestamp) return;
             ap::ARINC429GPSWord gps_word;
             gps_word.raw_word = word.raw_word;
             gps_word.timestamp = word.timestamp;
@@ -1253,6 +1289,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::MACH_NUMBER): {
+            if (now <= current_sensor_data_.mach_timestamp) return;
             float mach = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 0.001f);
             current_sensor_data_.sensor_data.state.mach_number = mach;
             current_sensor_data_.mach_from_arinc = true;
@@ -1261,7 +1298,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         default:
-            break;
+            return;
     }
 
     current_sensor_data_.attitude_from_arinc =
@@ -1278,20 +1315,58 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         current_sensor_data_.longitude_from_arinc) {
         updateEcefPosition(current_sensor_data_.sensor_data);
     }
-    updateInertialVelocityValidity(
-        current_sensor_data_.sensor_data,
-        current_sensor_data_.north_velocity_from_arinc,
-        current_sensor_data_.east_velocity_from_arinc,
-        current_sensor_data_.down_velocity_from_arinc,
-        current_sensor_data_.north_velocity_timestamp,
-        current_sensor_data_.east_velocity_timestamp,
-        current_sensor_data_.down_velocity_timestamp,
-        now,
-        config_.stale_data_timeout);
-    current_sensor_data_.mapping_timestamp = now;
-    current_sensor_data_.sensor_data.timestamp = now;
-    current_sensor_data_.sensor_data.state.timestamp = now;
-    this->current_sensor_data_ = fuseSensorMappingsLocked();
+    updateInertialVelocityValidity(current_sensor_data_.sensor_data, current_sensor_data_,
+                                   received_at, config_.stale_data_timeout);
+    current_sensor_data_.mapping_timestamp = std::max(current_sensor_data_.mapping_timestamp, now);
+    current_sensor_data_.sensor_data.timestamp = current_sensor_data_.mapping_timestamp;
+    current_sensor_data_.sensor_data.state.timestamp = current_sensor_data_.mapping_timestamp;
+
+    using SourceType = ap::SensorInterface::SensorSourceType;
+    const auto& sample = current_sensor_data_;
+    SourceType type;
+    std::pair<ap::TimePoint, ap::TimePoint> interval;
+    switch (label) {
+        case static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED):
+        case static_cast<uint8_t>(ARINC429Label::BAROMETRIC_ALTITUDE):
+            type = SourceType::AIR_DATA;
+            interval = std::minmax({sample.airspeed_timestamp, sample.altitude_timestamp});
+            break;
+        case static_cast<uint8_t>(ARINC429Label::PITCH_ANGLE):
+        case static_cast<uint8_t>(ARINC429Label::ROLL_ANGLE):
+        case static_cast<uint8_t>(ARINC429Label::MAGNETIC_HEADING):
+        case static_cast<uint8_t>(ARINC429Label::TRUE_HEADING):
+        case static_cast<uint8_t>(ARINC429Label::PITCH_RATE):
+        case static_cast<uint8_t>(ARINC429Label::ROLL_RATE):
+        case static_cast<uint8_t>(ARINC429Label::YAW_RATE):
+            type = SourceType::INERTIAL;
+            interval = std::minmax({sample.pitch_timestamp, sample.roll_timestamp, sample.heading_timestamp,
+                                    sample.pitch_rate_timestamp, sample.roll_rate_timestamp,
+                                    sample.yaw_rate_timestamp});
+            break;
+        case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK):
+            type = SourceType::ANGLE_OF_ATTACK;
+            interval = {sample.aoa_timestamp, sample.aoa_timestamp};
+            break;
+        case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LATITUDE):
+        case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LONGITUDE):
+            type = SourceType::POSITION;
+            interval = std::minmax({sample.latitude_timestamp, sample.longitude_timestamp});
+            break;
+        default:
+            return;
+    }
+    if (interval.first == ap::TimePoint{} || received_at - interval.first > config_.stale_data_timeout) {
+        return;
+    }
+    lock.unlock();
+    std::shared_ptr<ap::SensorInterface> sensor_interface;
+    {
+        std::lock_guard<std::mutex> connection_lock(sensor_interface_mutex_);
+        sensor_interface = sensor_interface_.lock();
+    }
+    if (sensor_interface) {
+        sensor_interface->recordBusSensorTiming(interface_name, type, interval.first, interval.second, received_at);
+    }
 }
 
 ARINC429SensorInputAdapter::SensorDataMapping
@@ -1534,42 +1609,32 @@ ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
     selected.roll_rate_from_arinc = data.rates_valid;
     selected.yaw_rate_from_arinc = data.rates_valid;
 
-    const auto select_velocity_component = [&](bool SensorDataMapping::*available,
-                                               double ap::AircraftState::*value,
-                                               std::chrono::steady_clock::time_point
-                                                   SensorDataMapping::*timestamp) {
+    // A track requires a pair measured by the same sensor. Prefer a full
+    // vector to a horizontal pair and never borrow a component from another bus.
+    for (bool require_down : {true, false}) {
         for (const auto& source : sources) {
-            const SensorDataMapping& candidate = *source.second;
-            const auto sample_time = candidate.*timestamp;
-            const double component = candidate.sensor_data.state.*value;
-            if (!(candidate.*available) || !is_fresh_sample(sample_time) ||
-                !std::isfinite(component) || std::abs(component) > 1000.0 ||
+            const auto& candidate = *source.second;
+            if (!hasHorizontalVelocity(candidate, now, config_.stale_data_timeout) ||
+                (require_down && !hasDownVelocity(candidate, now, config_.stale_data_timeout)) ||
                 ap::clampSensorQuality(candidate.sensor_data.signalQuality) <= 0.0) {
                 continue;
             }
-            data.state.*value = component;
-            record_source(source, sample_time);
-            return true;
+            data.state.velocity_x = candidate.sensor_data.state.velocity_x;
+            data.state.velocity_y = candidate.sensor_data.state.velocity_y;
+            data.state.track_valid = ap::sensor_coordinates::groundTrackDegrees(
+                data.state.velocity_x, data.state.velocity_y, data.state.track);
+            selected.north_velocity_from_arinc = selected.east_velocity_from_arinc = true;
+            record_source(source, std::min(candidate.north_velocity_timestamp,
+                                           candidate.east_velocity_timestamp));
+            if (require_down) {
+                data.state.velocity_z = candidate.sensor_data.state.velocity_z;
+                data.inertial_velocity_valid = selected.down_velocity_from_arinc = true;
+                record_source(source, candidate.down_velocity_timestamp);
+            }
+            break;
         }
-        return false;
-    };
-    const bool north_velocity_valid = select_velocity_component(
-        &SensorDataMapping::north_velocity_from_arinc,
-        &ap::AircraftState::velocity_x,
-        &SensorDataMapping::north_velocity_timestamp);
-    const bool east_velocity_valid = select_velocity_component(
-        &SensorDataMapping::east_velocity_from_arinc,
-        &ap::AircraftState::velocity_y,
-        &SensorDataMapping::east_velocity_timestamp);
-    const bool down_velocity_valid = select_velocity_component(
-        &SensorDataMapping::down_velocity_from_arinc,
-        &ap::AircraftState::velocity_z,
-        &SensorDataMapping::down_velocity_timestamp);
-    data.inertial_velocity_valid = north_velocity_valid && east_velocity_valid &&
-                                   down_velocity_valid;
-    selected.north_velocity_from_arinc = north_velocity_valid;
-    selected.east_velocity_from_arinc = east_velocity_valid;
-    selected.down_velocity_from_arinc = down_velocity_valid;
+        if (selected.north_velocity_from_arinc) break;
+    }
 
     selected.vertical_speed_from_arinc = choose_value(
         [](const SensorDataMapping& source) {
@@ -1714,6 +1779,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         double value{0.0};
         bool valid{false};
         bool discrepancy{false};
+        ap::TimePoint latest_acquisition{};
+        ap::TimePoint first_acquisition{};
         size_t count{0};
         double confidence{0.0};
         double quality_factor{0.0};
@@ -1811,6 +1878,14 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
                 ? (valid ? 1.0 : 0.0)
                 : measurement->quality_factor;
             if (valid) {
+                if (measurement != measurements.end()) {
+                    result.latest_acquisition = std::max(result.latest_acquisition,
+                                                         measurement->timestamp);
+                    if (result.first_acquisition == ap::TimePoint{} ||
+                        measurement->timestamp < result.first_acquisition) {
+                        result.first_acquisition = measurement->timestamp;
+                    }
+                }
                 ap::appendUniqueSensorSource(result.contributing_sources,
                                               source_id);
                 if (result.source_id.empty()) {
@@ -1977,6 +2052,10 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
             return;
         }
 
+        auto& oldest = fused.sensor_data.state.oldest_contributing_sample;
+        if (oldest == ap::TimePoint{} || result.first_acquisition < oldest) {
+            oldest = result.first_acquisition;
+        }
         auto& metadata = fused.sensor_data.fusion_metadata;
         const bool metadata_was_valid = metadata.valid;
         if (!metadata_was_valid) {
@@ -2035,6 +2114,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         fused.sensor_data.airspeed_knots = airspeed.value;
         fused.sensor_data.airspeed_valid = true;
         fused.airspeed_from_arinc = true;
+        fused.airspeed_timestamp = airspeed.latest_acquisition;
     }
 
     const FusionValue altitude = fuse_scalar(
@@ -2250,13 +2330,19 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         fused.ground_speed_from_arinc = true;
     }
 
+    const auto full_velocity = [&](const SensorDataMapping& source) {
+        return hasHorizontalVelocity(source, now, config_.stale_data_timeout) &&
+               hasDownVelocity(source, now, config_.stale_data_timeout);
+    };
+    const bool any_full_velocity = std::any_of(active_sources.begin(), active_sources.end(),
+        [&](const auto* source) { return full_velocity(*source); });
+    const auto horizontal_velocity = [&](const SensorDataMapping& source) {
+        return any_full_velocity ? full_velocity(source)
+                                 : hasHorizontalVelocity(source, now, config_.stale_data_timeout);
+    };
     const FusionValue north_velocity = fuse_scalar(
-        [](const SensorDataMapping& source) {
-            return source.north_velocity_from_arinc;
-        },
-        [](const SensorDataMapping& source) {
-            return source.north_velocity_from_arinc;
-        },
+        [](const SensorDataMapping& source) { return source.north_velocity_from_arinc; },
+        horizontal_velocity,
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.velocity_x;
         },
@@ -2266,12 +2352,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         "north_velocity",
         1.0);
     const FusionValue east_velocity = fuse_scalar(
-        [](const SensorDataMapping& source) {
-            return source.east_velocity_from_arinc;
-        },
-        [](const SensorDataMapping& source) {
-            return source.east_velocity_from_arinc;
-        },
+        [](const SensorDataMapping& source) { return source.east_velocity_from_arinc; },
+        horizontal_velocity,
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.velocity_y;
         },
@@ -2281,12 +2363,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         "east_velocity",
         1.0);
     const FusionValue down_velocity = fuse_scalar(
-        [](const SensorDataMapping& source) {
-            return source.down_velocity_from_arinc;
-        },
-        [](const SensorDataMapping& source) {
-            return source.down_velocity_from_arinc;
-        },
+        [](const SensorDataMapping& source) { return source.down_velocity_from_arinc; },
+        full_velocity,
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.velocity_z;
         },
@@ -2298,11 +2376,17 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     apply_quality(north_velocity);
     apply_quality(east_velocity);
     apply_quality(down_velocity);
-    if (north_velocity.valid && east_velocity.valid && down_velocity.valid) {
-        fused.sensor_data.state.velocity_x = north_velocity.value;
-        fused.sensor_data.state.velocity_y = east_velocity.value;
-        fused.sensor_data.state.velocity_z = down_velocity.value;
-        fused.sensor_data.inertial_velocity_valid = true;
+    if (north_velocity.valid && east_velocity.valid) {
+        auto& state = fused.sensor_data.state;
+        state.velocity_x = north_velocity.value;
+        state.velocity_y = east_velocity.value;
+        state.track_valid = ap::sensor_coordinates::groundTrackDegrees(
+            state.velocity_x, state.velocity_y, state.track);
+        fused.north_velocity_from_arinc = fused.east_velocity_from_arinc = true;
+        if (down_velocity.valid) {
+            state.velocity_z = down_velocity.value;
+            fused.sensor_data.inertial_velocity_valid = fused.down_velocity_from_arinc = true;
+        }
     }
 
     const FusionValue latitude = fuse_scalar(
@@ -2515,11 +2599,13 @@ bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
            longitude_sources >= 2;
 }
 
-void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
+void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_frame) {
     std::shared_ptr<ap::FlightControlComputer> fcc;
+    FCCConnection connection;
     {
         std::lock_guard<std::mutex> lock(fcc_mutex_);
         fcc = fcc_.lock();
+        connection = fcc_connection_;
     }
 
     std::shared_ptr<ap::SensorInterface> sensor_interface;
@@ -2577,6 +2663,14 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
     bool fep_source_activity = false;
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+        if (awaiting_first_frame && connection == FCCConnection::MONITORING_ONLY) {
+            // The first poll can occur partway through a transfer. Allow one
+            // period to complete it, then report missing channels as usual.
+            size_t active = 0;
+            const bool complete = hasRedundantSourcesLocked(active);
+            if (active != 0) awaiting_first_frame = false;
+            if (!complete) return;
+        }
         fused_mapping = fuseSensorMappingsLocked();
         source_samples.reserve(source_sensor_data_.size());
         for (const auto& entry : source_sensor_data_) {
@@ -2584,6 +2678,8 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
             ap::SensorInterface::RedundantSourceSample sample;
             sample.interface_name = entry.first;
             sample.sensor_data = entry.second.sensor_data;
+            sample.air_data_timestamp = std::min(entry.second.airspeed_timestamp,
+                                                 entry.second.altitude_timestamp);
             source_samples.push_back(std::move(sample));
         }
         sort_source_names(fcc_source_names);
@@ -2651,7 +2747,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         const ap::StatusCode sensor_status =
             sensor_interface->getRegisteredBusSensorSourceCount() > 0
                 ? sensor_interface->updateFromRedundantSources(
-                      source_samples, sensor_data)
+                      source_samples, sensor_data, fused_mapping.airspeed_timestamp)
                 : sensor_interface->update(sensor_data);
         if (sensor_status == ap::StatusCode::OK) {
             sensor_data = sensor_interface->getSensorData();
@@ -2670,19 +2766,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC() {
         }
     }
 
-    const auto record_sensor_timing = [] (const char* sensor_id) {
-        auto monitor = ap::SensorTimingValidation::getInstance().createMonitor(sensor_id);
-        monitor->recordReadStart();
-        monitor->recordValidationStart();
-        monitor->recordProcessingEnd();
-    };
-
-    record_sensor_timing("AIR_DATA_PRIMARY");
-    record_sensor_timing("AIR_DATA_SECONDARY");
-    record_sensor_timing("INERTIAL_PRIMARY");
-    record_sensor_timing("INERTIAL_SECONDARY");
-
-    if (fcc) {
+    if (fcc && connection == FCCConnection::DIRECT_INPUT) {
         const bool enough_sources_for_redundancy =
             !config_.require_redundant_sources || fcc_source_names.size() >= 2;
         const std::vector<ap::SensorData> selected_samples =

@@ -25,6 +25,16 @@ constexpr double METERS_PER_FOOT = 0.3048;
 constexpr double DEGREES_TO_RADIANS = 3.14159265358979323846 / 180.0;
 constexpr double RADIANS_TO_DEGREES = 180.0 / 3.14159265358979323846;
 
+inline bool groundTrackDegrees(double north, double east, double& track) {
+    track = 0.0;
+    if (!std::isfinite(north) || !std::isfinite(east) || (north == 0.0 && east == 0.0)) {
+        return false;
+    }
+    track = std::atan2(east, north) * RADIANS_TO_DEGREES;
+    if (track < 0.0) track += 360.0;
+    return true;
+}
+
 inline bool geodeticToEcef(double latitude_deg,
                            double longitude_deg,
                            double altitude_m,

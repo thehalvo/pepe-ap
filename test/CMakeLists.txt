@@ -35,6 +35,19 @@ include_directories(
 
 # Deterministic fault injection evidence execution
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+if(UNIX)
+    add_test(
+        NAME ApplicationFusedStateTest
+        COMMAND ${Python3_EXECUTABLE}
+                ${PROJECT_SOURCE_DIR}/test/integration_tests/application_fused_state_test.py
+                $<TARGET_FILE:autopilot_app>
+    )
+    set_tests_properties(ApplicationFusedStateTest PROPERTIES
+        TIMEOUT 40 RUN_SERIAL TRUE
+        LABELS "fr_fcc_02;fr_sif_08;ir_afdm_06"
+    )
+endif()
+
 set(FAULT_INJECTION_EVIDENCE_DIR "${CMAKE_BINARY_DIR}/coverage_reports/fault_injection")
 add_test(
     NAME FaultInjectionEvidence
