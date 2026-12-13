@@ -1290,22 +1290,17 @@ int main(int argc, char** argv) {
                 message.type == DisplayMessageType::PILOT_INPUT &&
                 message.crc_valid && message.sequence_valid) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                               "Rejected pilot control input outside the protocol range");
+                               "Rejected pilot control input with invalid value or reception time");
             }
         }
 
-        const ControlCommands pilot_input =
-            pilot_control_input_adapter.getControlCommands();
-
-        const StatusCode pilot_input_status = fcc->setPilotInputs(pilot_input);
-        if (pilot_input_status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "FCC pilot input update failed");
-        }
-
-        if (pilot_control_input_adapter.hasReceivedInput() &&
-            afdm->updateScheduledPilotInput(pilot_input) != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR, "Flight director pilot input update failed");
+        if (const auto input = pilot_control_input_adapter.takeUpdate()) {
+            if (fcc->setPilotInputSample(*input) != StatusCode::OK) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC pilot input update failed");
+            }
+            if (afdm->updateScheduledPilotInputSample(*input) != StatusCode::OK) {
+                AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR, "Flight director pilot input update failed");
+            }
         }
 
         warning_system->update(loop_period_seconds);

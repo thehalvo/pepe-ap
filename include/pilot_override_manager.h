@@ -2,6 +2,7 @@
 #define PILOT_OVERRIDE_MANAGER_H
 
 #include "ap_types.h"
+#include "pilot_input_sample.h"
 #include "aircraft_configuration.h"
 #include <atomic>
 #include <chrono>
@@ -178,6 +179,11 @@ public:
                            const ControlCommands& pilot_input,
                            FlightPhase current_phase,
                            AutopilotMode active_mode);
+
+    StatusCode processInputSample(const AircraftState& state,
+                                  const PilotInputSample& sample,
+                                  FlightPhase current_phase,
+                                  AutopilotMode active_mode);
     
     /**
      * @brief Check if pilot override is currently active
@@ -315,7 +321,7 @@ private:
      * @brief Update control input history for rate detection
      * @param pilot_input Current pilot inputs
      */
-    void updateInputHistory(const ControlCommands& pilot_input);
+    void updateInputHistory(const PilotInputSample& pilot_input);
     
     /**
      * @brief Calculate rate of change for control inputs
@@ -361,7 +367,7 @@ private:
     
     // Input history for rate detection
     static constexpr size_t INPUT_HISTORY_SIZE = 10;
-    std::vector<std::pair<std::chrono::steady_clock::time_point, ControlCommands>> input_history_;
+    std::vector<PilotInputSample> input_history_;
     
     // Event history
     std::vector<OverrideEvent> override_events_;

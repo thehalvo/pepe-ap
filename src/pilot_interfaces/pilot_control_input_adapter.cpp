@@ -17,72 +17,51 @@ PilotControlInputUpdateStatus PilotControlInputAdapter::apply(
         return PilotControlInputUpdateStatus::IGNORED;
     }
 
-    AxisIndex axis;
-    double normalized_value = 0.0;
+    PilotInputSample::Axis axis;
     switch (static_cast<PilotControlAxisCode>(input.input_code)) {
         case PilotControlAxisCode::ELEVATOR:
-            axis = AxisIndex::ELEVATOR;
-            if (input.input_value < -INPUT_FULL_SCALE ||
-                input.input_value > INPUT_FULL_SCALE) {
-                return PilotControlInputUpdateStatus::INVALID;
-            }
-            normalized_value = static_cast<double>(input.input_value) /
-                               INPUT_FULL_SCALE;
-            control_commands_.elevator = normalized_value;
+            axis = PilotInputSample::ELEVATOR;
             break;
-
         case PilotControlAxisCode::AILERON:
-            axis = AxisIndex::AILERON;
-            if (input.input_value < -INPUT_FULL_SCALE ||
-                input.input_value > INPUT_FULL_SCALE) {
-                return PilotControlInputUpdateStatus::INVALID;
-            }
-            normalized_value = static_cast<double>(input.input_value) /
-                               INPUT_FULL_SCALE;
-            control_commands_.aileron = normalized_value;
+            axis = PilotInputSample::AILERON;
             break;
-
         case PilotControlAxisCode::RUDDER:
-            axis = AxisIndex::RUDDER;
-            if (input.input_value < -INPUT_FULL_SCALE ||
-                input.input_value > INPUT_FULL_SCALE) {
-                return PilotControlInputUpdateStatus::INVALID;
-            }
-            normalized_value = static_cast<double>(input.input_value) /
-                               INPUT_FULL_SCALE;
-            control_commands_.rudder = normalized_value;
+            axis = PilotInputSample::RUDDER;
             break;
-
         case PilotControlAxisCode::THROTTLE:
-            axis = AxisIndex::THROTTLE;
-            if (input.input_value < 0 || input.input_value > INPUT_FULL_SCALE) {
-                return PilotControlInputUpdateStatus::INVALID;
-            }
-            normalized_value = static_cast<double>(input.input_value) /
-                               INPUT_FULL_SCALE;
-            control_commands_.throttle = normalized_value;
+            axis = PilotInputSample::THROTTLE;
             break;
-
         default:
             return PilotControlInputUpdateStatus::IGNORED;
     }
 
-    axis_received_[static_cast<std::size_t>(axis)] = true;
-    control_commands_.valid = true;
+    const int32_t minimum = axis == PilotInputSample::THROTTLE ? 0 : -INPUT_FULL_SCALE;
+    if (input.input_value < minimum || input.input_value > INPUT_FULL_SCALE ||
+        !PilotInputSample::fresh(message.reception_time, std::chrono::steady_clock::now()) ||
+        message.reception_time <= sample_.received_at[axis]) {
+        return PilotControlInputUpdateStatus::INVALID;
+    }
+
+    sample_.commands.*PilotInputSample::axes[axis] =
+        static_cast<double>(input.input_value) / INPUT_FULL_SCALE;
+    sample_.received_at[axis] = message.reception_time;
+    sample_.commands.valid = true;
+    update_pending_ = true;
     return PilotControlInputUpdateStatus::APPLIED;
 }
 
+std::optional<PilotInputSample> PilotControlInputAdapter::takeUpdate() noexcept {
+    if (!update_pending_) return std::nullopt;
+    update_pending_ = false;
+    return sample_;
+}
+
 ControlCommands PilotControlInputAdapter::getControlCommands() const noexcept {
-    return control_commands_;
+    return sample_.current(std::chrono::steady_clock::now());
 }
 
 bool PilotControlInputAdapter::hasReceivedInput() const noexcept {
-    for (const bool received : axis_received_) {
-        if (received) {
-            return true;
-        }
-    }
-    return false;
+    return sample_.commands.valid;
 }
 
 }  // namespace ap

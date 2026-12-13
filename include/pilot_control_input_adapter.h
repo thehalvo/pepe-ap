@@ -2,8 +2,8 @@
 #define PILOT_CONTROL_INPUT_ADAPTER_H
 
 #include "arinc664_display_driver.h"
-#include <array>
-#include <cstddef>
+#include "pilot_input_sample.h"
+#include <optional>
 
 namespace ap {
 
@@ -23,20 +23,16 @@ public:
     PilotControlInputUpdateStatus apply(
         const ReceivedDisplayMessage& message) noexcept;
 
+    // Consume a batch once, including when a new observation repeats a value.
+    std::optional<PilotInputSample> takeUpdate() noexcept;
+
     ControlCommands getControlCommands() const noexcept;
 
     bool hasReceivedInput() const noexcept;
 
 private:
-    enum class AxisIndex : std::size_t {
-        ELEVATOR = 0,
-        AILERON = 1,
-        RUDDER = 2,
-        THROTTLE = 3
-    };
-
-    ControlCommands control_commands_{};
-    std::array<bool, 4> axis_received_{};
+    PilotInputSample sample_{};
+    bool update_pending_{false};
 };
 
 }  // namespace ap

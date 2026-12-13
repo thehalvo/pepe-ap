@@ -26,6 +26,7 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <memory>
+#include <limits>
 #include <chrono>
 #include <thread>
 
@@ -148,6 +149,115 @@ TEST_F(FCCPilotInputIntegrationTest, SetPilotInputs_BasicFunctionality) {
     EXPECT_NEAR(state.raw_inputs.throttle, 0.7, 1e-6);
 }
 
+TEST_F(FCCPilotInputIntegrationTest, PilotRateLimitUsesOnlyNewObservationsOnEachAxis) {
+    RecordProperty("requirements", "FR-FCC-06 FR-FCC-07");
+    using namespace std::chrono_literals;
+    EXPECT_FALSE(fcc_->validatePilotInputTiming());
+    const auto now = std::chrono::steady_clock::now();
+    PilotInputSample sample;
+    sample.received_at[PilotInputSample::ELEVATOR] = now - 100ms;
+    EXPECT_EQ(fcc_->setPilotInputSample(sample), StatusCode::ERROR_DATA_INVALID);
+    sample.commands.valid = true;
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+
+    sample.commands.elevator = 1.0;
+    sample.received_at[PilotInputSample::ELEVATOR] += 20ms;
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc_->getPilotInputState().processed_inputs.elevator, 0.1);
+    for (const auto time : {TimePoint{}, now - 500ms, now - 90ms, now - 80ms, now + 1s}) {
+        auto replay = sample;
+        replay.received_at[PilotInputSample::ELEVATOR] = time;
+        EXPECT_EQ(fcc_->setPilotInputSample(replay), StatusCode::ERROR_TIMING_VIOLATION);
+    }
+    auto invalid = sample;
+    invalid.received_at[PilotInputSample::ELEVATOR] = now;
+    invalid.commands.elevator = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(fcc_->setPilotInputSample(invalid), StatusCode::ERROR_DATA_INVALID);
+    EXPECT_EQ(fcc_->getPilotInputState().last_input_time, now - 80ms);
+    EXPECT_EQ(fcc_->getPilotInputIntegrationMetrics().at("pilot_input_updates"), 2.0);
+
+    sample.commands.rudder = 0.25;
+    sample.received_at[PilotInputSample::RUDDER] = now - 70ms;
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc_->getPilotInputState().processed_inputs.elevator, 0.1);
+    sample.received_at[PilotInputSample::ELEVATOR] += 20ms;
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    const auto state = fcc_->getPilotInputState();
+    EXPECT_DOUBLE_EQ(state.processed_inputs.elevator, 0.2);
+    EXPECT_DOUBLE_EQ(state.processed_inputs.rudder, 0.25);
+    EXPECT_EQ(state.last_input_time, now - 60ms);
+    EXPECT_EQ(fcc_->getPilotInputIntegrationMetrics().at("last_input_interval_ms"), 20.0);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, EachAxisExpiresWithItsOwnObservationAndRecovers) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06");
+    using namespace std::chrono_literals;
+    ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    const auto vote = getVotedReference();
+    ASSERT_TRUE(vote.valid);
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+
+    const auto now = std::chrono::steady_clock::now();
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = -0.4;
+    sample.received_at[PilotInputSample::ELEVATOR] = now - 300ms;
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    sample.commands.aileron = 0.25;
+    sample.received_at[PilotInputSample::AILERON] = now;
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    const auto both = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(both.valid);
+    EXPECT_DOUBLE_EQ(both.elevator, sample.commands.elevator);
+    EXPECT_DOUBLE_EQ(both.aileron, sample.commands.aileron);
+    EXPECT_DOUBLE_EQ(both.throttle, vote.throttle);
+
+    std::this_thread::sleep_until(now + 200ms);
+    EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
+    const auto partial = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(partial.valid);
+    EXPECT_DOUBLE_EQ(partial.elevator, vote.elevator);
+    EXPECT_DOUBLE_EQ(partial.aileron, sample.commands.aileron);
+    EXPECT_DOUBLE_EQ(fcc_->getPilotInputState().processed_inputs.elevator, 0.0);
+    EXPECT_TRUE(fcc_->validatePilotInputTiming());
+
+    std::this_thread::sleep_until(now + 500ms);
+    EXPECT_FALSE(fcc_->validatePilotInputTiming());
+    EXPECT_FALSE(fcc_->getPilotInputState().inputs_valid);
+    EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
+    EXPECT_NE(fcc_->generatePilotInputIntegrationReport().find("COMPLIANCE: FAIL"), std::string::npos);
+    const auto automatic = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(automatic.valid);
+    EXPECT_DOUBLE_EQ(automatic.elevator, vote.elevator);
+    EXPECT_DOUBLE_EQ(automatic.aileron, vote.aileron);
+    EXPECT_DOUBLE_EQ(fcc_->getIntegratedControlOutput().pilot_contribution, 0.0);
+
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    EXPECT_TRUE(fcc_->validatePilotInputTiming());
+    const auto recovered = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(recovered.valid);
+    EXPECT_DOUBLE_EQ(recovered.elevator, sample.commands.elevator);
+    EXPECT_DOUBLE_EQ(recovered.aileron, vote.aileron);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, ManualOverrideRetainsSafeTargetsAtTheAgeLimit) {
+    RecordProperty("requirements", "FR-FCC-06 SR-FCC-05");
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    PilotInputSample sample;
+    sample.commands = createPilotInputs(0.2, -0.3, 0.4, 0.8);
+    sample.received_at = {now - 40ms, now - 39ms, TimePoint{}, now + 1ms};
+    const auto safe = createPilotInputs(0.05, 0.02, 0.01, 0.4);
+    EXPECT_EQ(PilotInputSample::retainCurrent(sample.commands, sample.received_at, now, 40.0, safe),
+              now - 39ms);
+    EXPECT_DOUBLE_EQ(sample.commands.elevator, safe.elevator);
+    EXPECT_DOUBLE_EQ(sample.commands.aileron, -0.3);
+    EXPECT_DOUBLE_EQ(sample.commands.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(sample.commands.throttle, safe.throttle);
+}
+
 /**
  * @test Verify autopilot commands can be set
  * @requirement FR-FCC-05, FR-FCC-06
@@ -212,6 +322,8 @@ TEST_F(FCCPilotInputIntegrationTest, FCCVoteCannotBeReplacedByDirectCommands) {
 }
 
 TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 PR-FCC-01");
+    using namespace std::chrono_literals;
     const SensorData sensor_data = createValidSensorData();
     ASSERT_EQ(fcc_->updateSensorData(sensor_data), StatusCode::OK);
 
@@ -249,6 +361,21 @@ TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop
     EXPECT_NEAR(first_output.aileron, pilot_inputs.aileron, 1e-6);
     EXPECT_NEAR(held_output.elevator, pilot_inputs.elevator, 1e-6);
     EXPECT_NEAR(held_output.aileron, pilot_inputs.aileron, 1e-6);
+
+    const auto received = fcc_->getPilotInputState().last_input_time;
+    std::this_thread::sleep_until(received + 500ms);
+    const auto deadline = received + 1s;
+    while (std::chrono::steady_clock::now() < deadline &&
+           !fcc_->getIntegratedControlOutput().commands.valid) {
+        std::this_thread::sleep_for(2ms);
+    }
+    const auto automatic = fcc_->getIntegratedControlOutput();
+    EXPECT_TRUE(automatic.commands.valid);
+    EXPECT_EQ(automatic.pilot_contribution, 0.0);
+    EXPECT_EQ(fcc_->getPilotInputState().last_input_time, received);
+    EXPECT_FALSE(fcc_->validatePilotInputTiming());
+    EXPECT_EQ(fcc_->getActuatorDelivery().source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_FALSE(fcc_->isInSafeState());
 
     sensor_feed_active.store(false, std::memory_order_release);
     sensor_feed.join();

@@ -179,11 +179,11 @@ The director can skip a publication if the state changes during calculation. Whe
 
 ### Pilot input
 
-The [pilot input adapter](src/pilot_interfaces/pilot_control_input_adapter.cpp) decodes elevator, aileron, rudder and throttle messages. The same values go to the director for override detection and to the FCC for blending.
+The [pilot input adapter](src/pilot_interfaces/pilot_control_input_adapter.cpp) records the value and reception time of each accepted elevator, aileron, rudder and throttle message. The application sends updates to the director for override detection and to the FCC for blending.
 
 ```mermaid
 flowchart LR
-    A["Pilot axis messages"] --> B["Last value for each axis"]
+    A["Pilot axis messages"] --> B["Value and reception time per axis"]
     B --> D["Director override logic"]
     B --> F["FCC input blend"]
     D -->|Override state| F
@@ -191,7 +191,7 @@ flowchart LR
     F --> P["Protection checks"]
 ```
 
-When investigating an unexpected override, check when the axis message arrived. The main loop resubmits cached values each cycle, and `setPilotInputs` timestamps each call. That timestamp can stay current after the pilot input stream stops.
+Each axis expires independently. A new message with the same value refreshes that axis. Reading a cached value or receiving a message for another axis leaves its age unchanged.
 
 ### From vote to delivery
 

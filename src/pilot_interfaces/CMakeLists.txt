@@ -69,6 +69,7 @@ install(FILES
     cockpit_display_coordinator.h
     ${CMAKE_SOURCE_DIR}/include/arinc664_display_driver.h
     ${CMAKE_SOURCE_DIR}/include/pilot_control_input_adapter.h
+    ${CMAKE_SOURCE_DIR}/include/pilot_input_sample.h
     ${CMAKE_SOURCE_DIR}/include/cockpit_display_renderer.h
     DESTINATION include/pilot_interfaces
 )

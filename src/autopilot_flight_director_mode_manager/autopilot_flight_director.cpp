@@ -666,7 +666,6 @@ StatusCode AutopilotFlightDirector::initialize() {
     pilot_override_source_mode_ = AutopilotMode::NONE;
     sensor_validation_failure_logged_ = false;
     scheduler_input_valid_ = false;
-    scheduler_pilot_input_available_ = false;
     scheduler_pilot_input_ = {};
     scheduler_validation_.reset();
 
@@ -730,13 +729,18 @@ bool validPilotControls(const ControlCommands& input) {
 
 StatusCode AutopilotFlightDirector::updateScheduledPilotInput(
     const ControlCommands& pilot_input) {
-    if (!pilot_input.valid || !validPilotControls(pilot_input)) {
+    return updateScheduledPilotInputSample(
+        PilotInputSample::simultaneous(pilot_input, std::chrono::steady_clock::now()));
+}
+
+StatusCode AutopilotFlightDirector::updateScheduledPilotInputSample(
+    const PilotInputSample& sample) {
+    if (!sample.commands.valid || !validPilotControls(sample.commands)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    scheduler_pilot_input_ = pilot_input;
-    scheduler_pilot_input_available_ = true;
-    return StatusCode::OK;
+    return scheduler_pilot_input_.merge(sample, std::chrono::steady_clock::now())
+        ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
 }
 
 StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
@@ -746,8 +750,9 @@ StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
     std::lock_guard<std::mutex> lock(mutex_);
     if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
     // Keep pilot takeover available even if the measurement just expired.
-    scheduler_pilot_input_ = pilot_input;
-    scheduler_pilot_input_available_ = true;
+    scheduler_pilot_input_ = PilotInputSample::simultaneous(
+        pilot_input, std::chrono::steady_clock::now());
+    scheduler_pilot_input_.commands.valid = true;
     const bool fresh = AircraftStatePublisher::isFreshForControl(state);
     if (fresh && scheduler_input_valid_ &&
         state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
@@ -978,7 +983,7 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
         }
         state = scheduler_aircraft_state_;
         mode = active_mode_;
-        if (scheduler_pilot_input_available_) pilot_input = scheduler_pilot_input_;
+        pilot_input = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
     }
     const ControlCommands commands = generateControlCommands(state, pilot_input);
     const AutopilotState guidance_state = getCurrentState();
@@ -1005,9 +1010,15 @@ void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
     StatusCode result;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!scheduler_pilot_input_available_) return;
-        if (refreshScheduledState(lock)) {
-            result = processInputsUnlocked(scheduler_aircraft_state_, scheduler_pilot_input_, true);
+        if (!PilotInputSample::fresh(scheduler_pilot_input_.latest(), std::chrono::steady_clock::now())) {
+            return;
+        }
+        const bool state_available = refreshScheduledState(lock);
+        // Refresh may release the lock while reading the FCC.
+        const auto pilot = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
+        if (!pilot.valid) return;
+        if (state_available) {
+            result = processInputsUnlocked(scheduler_aircraft_state_, pilot, true);
         } else {
             // A loss of sensor input must still allow takeover and automatic
             // reversion. Explicitly invalidate the previous observation.
@@ -1016,7 +1027,7 @@ void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
             unavailable.timestamp = {};
             unavailable.oldest_contributing_sample = {};
             unavailable.sensor_validity_flags = 0U;
-            result = processInputsUnlocked(unavailable, scheduler_pilot_input_, false);
+            result = processInputsUnlocked(unavailable, pilot, true);
         }
     }
     if (result != StatusCode::OK && result != StatusCode::ERROR_TIMEOUT) {
@@ -1079,7 +1090,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
     // =========================================================================
     const auto validation_start = std::chrono::steady_clock::now();
-    const StatusCode sensor_validation_result = scheduled
+    const StatusCode sensor_validation_result = scheduled && scheduler_input_valid_
         ? validateScheduledStateUnlocked() : validateSensorStateUnlocked(state);
     const auto validation_time = std::chrono::steady_clock::now() - validation_start;
     const double validationTimeMs =
@@ -1093,9 +1104,9 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
          scheduler_aircraft_state_.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
          scheduler_aircraft_state_.timestamp <= state.timestamp)) {
         scheduler_aircraft_state_ = state;
-        scheduler_pilot_input_ = pilot_input;
+        scheduler_pilot_input_ = PilotInputSample::simultaneous(pilot_input, validation_start);
+        scheduler_pilot_input_.commands.valid = validPilotControls(pilot_input);
         scheduler_input_valid_ = true;
-        scheduler_pilot_input_available_ = true;
         scheduler_validation_ = last_sensor_validation_;
     }
     timingValidator.recordMetric("sensor_validation_time_ms", validationTimeMs);
@@ -1162,7 +1173,10 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     
     // Process advanced pilot override detection with timing validation per Section 2.1
     auto override_start_time = std::chrono::steady_clock::now();
-    StatusCode override_result = processAdvancedPilotOverride(pilot_input, state);
+    const StatusCode override_result = scheduled && override_manager_
+        ? override_manager_->processInputSample(state, scheduler_pilot_input_,
+                                                flight_phase_context_.current_phase, active_mode_)
+        : processAdvancedPilotOverride(pilot_input, state);
     auto override_time = std::chrono::steady_clock::now() - override_start_time;
     double overrideTimeMs = std::chrono::duration<double, std::milli>(override_time).count();
     

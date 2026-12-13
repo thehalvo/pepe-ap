@@ -85,7 +85,6 @@ static constexpr Degrees HEADING_ACCURACY_REQUIREMENT = 2.0;  // ±2°
 static constexpr Milliseconds LOOP_DELAY_REQUIREMENT = 40.0;  // 40ms max
 static constexpr double CPU_UTILIZATION_THRESHOLD = 70.0;    // 70% max
 static constexpr double HEADING_ERROR_FILTER_ALPHA = 0.5;
-static constexpr Milliseconds APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS = 500.0;
 static constexpr double PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE = 0.1;
 static constexpr double PILOT_INPUT_NOMINAL_CYCLE_SECONDS = 0.02;
 
@@ -2465,14 +2464,8 @@ void FlightControlComputer::controlLoop() {
                                         fms_guidance, available_channels);
             if (vote.commands.valid && !isInSafeState()) {
                 std::unique_lock<std::mutex> lock(data_mutex_);
-                const auto age = steady_clock::now() - pilot_input_state_.last_input_time;
-                const auto limit = duration<double, std::milli>(std::max(
-                    cycle_time_ms_ * 2.0, APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS));
-                const bool use_pilot = pilot_input_state_.inputs_valid &&
-                    age >= steady_clock::duration::zero() && age < limit;
-                commands = use_pilot
-                    ? integrateControlInputsInternal(vote.commands) : vote.commands;
-                if (use_pilot && !pilot_input_state_.timing_compliant) {
+                commands = integrateControlInputsInternal(vote.commands);
+                if (oldest_integrated_pilot_input_ != TimePoint{} && !pilot_input_state_.timing_compliant) {
                     const auto elapsed = pilot_input_metrics_.at("integration_time_ms");
                     lock.unlock();
                     reportPilotIntegrationOverrun(elapsed);
@@ -3020,14 +3013,17 @@ ControlCommands FlightControlComputer::safeActuatorCommands(
     auto request = configured;
     if (protection.complete) {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        const auto now = std::chrono::steady_clock::now();
-        const auto age = now - pilot_input_state_.last_input_time;
         if (safe_state_behavior_.allow_manual_override && pilot_input_state_.inputs_valid &&
-            pilot_input_state_.override_active && age >= TimePoint::duration::zero() &&
-            age < std::chrono::duration<double, std::milli>(cycle_time_ms_ * 2.0)) {
+            pilot_input_state_.override_active) {
             request = pilot_input_state_.processed_inputs;
-            safety_event_recorder_.tryRecord({
-                FCCSafetyEventCode::PILOT_OVERRIDE_DURING_SAFE_STATE, cycle_id, 1.0, 0.0});
+            if (PilotInputSample::retainCurrent(
+                    request, pilot_input_state_.received_at, std::chrono::steady_clock::now(),
+                    cycle_time_ms_ * 2.0, configured) == TimePoint{}) {
+                request = configured;
+            } else {
+                safety_event_recorder_.tryRecord({
+                    FCCSafetyEventCode::PILOT_OVERRIDE_DURING_SAFE_STATE, cycle_id, 1.0, 0.0});
+            }
         }
     }
     // Each failed protection is removed before the remaining protection is applied.
@@ -4804,66 +4800,70 @@ StatusCode FlightControlComputer::setAutoBrake(double brake_command) {
 // FR-FCC-06: Pilot Control Input Integration Implementation
 // =============================================================================
 
-// Set pilot control inputs for integration with autopilot commands
+Milliseconds FlightControlComputer::pilotInputAgeLimit() const noexcept {
+    return std::max(cycle_time_ms_ * 2.0, PilotInputSample::maximum_age_ms);
+}
+
+bool FlightControlComputer::pilotInputCurrentUnlocked(TimePoint now) const noexcept {
+    return pilot_input_state_.inputs_valid &&
+           PilotInputSample::fresh(pilot_input_state_.last_input_time, now, pilotInputAgeLimit());
+}
+
 StatusCode FlightControlComputer::setPilotInputs(const ControlCommands& pilot_inputs) {
+    // A direct control column read supplies all four axes at the call site.
+    auto sample = PilotInputSample::simultaneous(pilot_inputs, std::chrono::steady_clock::now());
+    sample.commands.valid = true;
+    return setPilotInputSample(sample);
+}
+
+StatusCode FlightControlComputer::setPilotInputSample(const PilotInputSample& sample) {
     AP_REQUIREMENT_TRACE("FR-FCC-06", "Process pilot control inputs and integrate with autopilot commands");
 
+    if (!sample.commands.valid) return StatusCode::ERROR_DATA_INVALID;
+    for (const auto axis : PilotInputSample::axes) {
+        if (!std::isfinite(sample.commands.*axis)) return StatusCode::ERROR_DATA_INVALID;
+    }
+
     std::unique_lock<std::mutex> lock(data_mutex_);
+    auto& state = pilot_input_state_;
+    PilotInputSample accepted{state.raw_inputs, state.received_at};
+    if (!accepted.merge(sample, std::chrono::steady_clock::now(), pilotInputAgeLimit())) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
 
-    // Record timing for compliance validation
-    auto now = std::chrono::steady_clock::now();
-    pilot_input_state_.last_input_time = now;
-
-    // Store raw pilot inputs
-    pilot_input_state_.raw_inputs = pilot_inputs;
-
-    // Apply input filtering and rate limiting per control laws.
-    const bool have_previous_input = pilot_input_state_.inputs_valid &&
-        last_pilot_input_time_.time_since_epoch().count() > 0;
+    // Only a new observation on an axis advances that axis through its rate limit.
     bool rate_limited = false;
     double input_interval_seconds = 0.0;
     double maximum_change = 0.0;
+    const auto& pilot_inputs = accepted.commands;
+    for (std::size_t i = 0; i < PilotInputSample::axes.size(); ++i) {
+        const auto received = accepted.received_at[i];
+        const auto previous = state.received_at[i];
+        if (received == previous) continue;
 
-    ControlCommands processed_inputs = pilot_input_state_.processed_inputs;
-    processed_inputs.elevator = pilot_inputs.elevator;
-    processed_inputs.aileron = pilot_inputs.aileron;
-    processed_inputs.rudder = pilot_inputs.rudder;
-    processed_inputs.throttle = pilot_inputs.throttle;
-
-    if (have_previous_input) {
-        input_interval_seconds = std::chrono::duration<double>(
-            now - last_pilot_input_time_).count();
-
-        if (std::isfinite(input_interval_seconds) && input_interval_seconds > 0.0) {
-            maximum_change = PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE *
-                (input_interval_seconds / PILOT_INPUT_NOMINAL_CYCLE_SECONDS);
-
-            auto rate_limit = [&rate_limited, maximum_change](double requested,
-                                                               double previous) {
-                const double limited = previous + std::clamp(
-                    requested - previous, -maximum_change, maximum_change);
-                if (limited != requested) {
-                    rate_limited = true;
-                }
-                return limited;
-            };
-
-            processed_inputs.elevator = rate_limit(
-                pilot_inputs.elevator, pilot_input_state_.processed_inputs.elevator);
-            processed_inputs.aileron = rate_limit(
-                pilot_inputs.aileron, pilot_input_state_.processed_inputs.aileron);
-            processed_inputs.rudder = rate_limit(
-                pilot_inputs.rudder, pilot_input_state_.processed_inputs.rudder);
-            processed_inputs.throttle = rate_limit(
-                pilot_inputs.throttle, pilot_input_state_.processed_inputs.throttle);
+        const auto axis = PilotInputSample::axes[i];
+        const double requested = pilot_inputs.*axis;
+        auto& processed = state.processed_inputs.*axis;
+        if (previous == TimePoint{}) {
+            processed = requested;
+            continue;
         }
+
+        const double interval = std::chrono::duration<double>(received - previous).count();
+        const double limit = PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE *
+                             (interval / PILOT_INPUT_NOMINAL_CYCLE_SECONDS);
+        processed += std::clamp(requested - processed, -limit, limit);
+        rate_limited = rate_limited || processed != requested;
+        input_interval_seconds = std::max(input_interval_seconds, interval);
+        maximum_change = std::max(maximum_change, limit);
     }
 
-    pilot_input_state_.processed_inputs = processed_inputs;
+    state.raw_inputs = pilot_inputs;
+    state.processed_inputs.valid = true;
+    state.received_at = accepted.received_at;
+    state.last_input_time = accepted.latest();
+    state.inputs_valid = true;
     pilot_input_rate_limited_ = rate_limited;
-
-    pilot_input_state_.inputs_valid = true;
-    last_pilot_input_time_ = now;
 
     // Update metrics
     pilot_input_metrics_["pilot_input_updates"]++;
@@ -5228,12 +5228,23 @@ PilotInputIntegrationMode FlightControlComputer::getPilotInputIntegrationMode() 
 // Get current pilot input state
 PilotInputState FlightControlComputer::getPilotInputState() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return pilot_input_state_;
+    auto state = pilot_input_state_;
+    const auto now = std::chrono::steady_clock::now();
+    state.inputs_valid = pilotInputCurrentUnlocked(now);
+    PilotInputSample::retainCurrent(state.raw_inputs, state.received_at, now, pilotInputAgeLimit(), {});
+    PilotInputSample::retainCurrent(state.processed_inputs, state.received_at, now, pilotInputAgeLimit(), {});
+    state.raw_inputs.valid = state.processed_inputs.valid = state.inputs_valid;
+    return state;
 }
 
 // Get integrated control output
 IntegratedControlOutput FlightControlComputer::getIntegratedControlOutput() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (integrated_output_.pilot_contribution > 0.0 &&
+        !PilotInputSample::fresh(oldest_integrated_pilot_input_, std::chrono::steady_clock::now(),
+                                 pilotInputAgeLimit())) {
+        return {};
+    }
     return integrated_output_;
 }
 
@@ -5243,7 +5254,7 @@ ControlCommands FlightControlComputer::integrateControlInputs(const AircraftStat
     const auto result = integrateControlInputsInternal(autopilot_commands_);
     const auto pilot = integrated_output_.pilot_contribution;
     const auto automatic = integrated_output_.autopilot_contribution;
-    const auto overrun = pilot_input_state_.timing_compliant
+    const auto overrun = oldest_integrated_pilot_input_ == TimePoint{} || pilot_input_state_.timing_compliant
         ? 0.0 : pilot_input_metrics_.at("integration_time_ms");
     lock.unlock();
 
@@ -5261,7 +5272,17 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     AP_REQUIREMENT_TRACE("FR-FCC-06", "Integrate pilot and autopilot commands per control laws");
     AP_REQUIREMENT_TRACE("FR-FCC-07", "Maintain control surface commands within defined limits");
 
-    auto integration_start = std::chrono::steady_clock::now();
+    const auto integration_start = std::chrono::steady_clock::now();
+    if (!pilotInputCurrentUnlocked(integration_start)) {
+        if (integrated_output_.pilot_contribution > 0.0) {
+            pilot_input_metrics_.at("pilot_weight") = 0.0;
+            pilot_input_metrics_.at("autopilot_weight") = 1.0;
+        }
+        integrated_output_ = {voted_commands, 0.0, 1.0, true, false, false,
+                              PilotInputIntegrationMode::AUTOPILOT_ONLY, integration_start};
+        oldest_integrated_pilot_input_ = {};
+        return voted_commands;
+    }
     ControlCommands result;
 
     // Determine blending weights based on integration mode
@@ -5317,6 +5338,10 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
         result.throttle = pilot_weight * pilot.throttle + autopilot_weight * ap.throttle;
     }
 
+    // Only axes with a current pilot observation enter the blending limits.
+    oldest_integrated_pilot_input_ = PilotInputSample::retainCurrent(
+        result, pilot_input_state_.received_at, integration_start, pilotInputAgeLimit(), {});
+
     // Apply control surface limits per FR-FCC-07
     const double MAX_ELEVATOR_DEFLECTION = 25.0;  // degrees
     const double MAX_AILERON_DEFLECTION = 20.0;   // degrees
@@ -5336,6 +5361,10 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
         limits_applied = true;
     }
     result.throttle = std::clamp(result.throttle, 0.0, 1.0);
+    if (voted_commands.valid) {
+        PilotInputSample::retainCurrent(result, pilot_input_state_.received_at, integration_start,
+                                        pilotInputAgeLimit(), voted_commands);
+    }
     result.valid = (autopilot_weight == 0.0 || voted_commands.valid) &&
                    (pilot_weight == 0.0 || pilot_input_state_.inputs_valid);
     if (!result.valid) {
@@ -5464,7 +5493,8 @@ std::string FlightControlComputer::generatePilotInputIntegrationReport() const {
 
     report << "6. COMPLIANCE STATUS\n";
     report << "   -----------------\n";
-    bool compliant = pilot_input_state_.inputs_valid && pilot_input_state_.timing_compliant;
+    const bool compliant = pilotInputCurrentUnlocked(std::chrono::steady_clock::now()) &&
+                           pilot_input_state_.timing_compliant;
     report << "   FR-FCC-06 COMPLIANCE: " << (compliant ? "PASS" : "FAIL") << "\n\n";
 
     report << "=============================================================\n";
@@ -5478,16 +5508,8 @@ std::string FlightControlComputer::generatePilotInputIntegrationReport() const {
 bool FlightControlComputer::validatePilotInputTiming() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
 
-    // Check if inputs are recent enough (within one control cycle)
-    auto now = std::chrono::steady_clock::now();
-    auto input_age = std::chrono::duration<double, std::milli>(
-        now - pilot_input_state_.last_input_time).count();
-
-    const double MAX_INPUT_AGE_MS = std::max(
-        cycle_time_ms_ * 2.0,
-        APPLICATION_INTEGRATION_INPUT_TIMEOUT_MS);
-
-    return input_age <= MAX_INPUT_AGE_MS && pilot_input_state_.timing_compliant;
+    return pilotInputCurrentUnlocked(std::chrono::steady_clock::now()) &&
+           pilot_input_state_.timing_compliant;
 }
 
 // =============================================================================

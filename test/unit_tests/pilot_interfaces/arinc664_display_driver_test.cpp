@@ -1447,6 +1447,63 @@ TEST_F(ARINC664DisplayDriverTest, PilotControlAxisMessageFeedsControlAdapter) {
     EXPECT_EQ(adapter.apply(messages.front()),
               PilotControlInputUpdateStatus::APPLIED);
     EXPECT_DOUBLE_EQ(adapter.getControlCommands().elevator, -0.35);
+    const auto update = adapter.takeUpdate();
+    ASSERT_TRUE(update);
+    EXPECT_EQ(update->latest(), messages.front().reception_time);
+    EXPECT_FALSE(adapter.takeUpdate());
+}
+
+TEST(PilotControlInputAdapterTest, OnlyNewTrustedAxisObservationsProduceUpdates) {
+    RecordProperty("requirements", "FR-FCC-06");
+    PilotControlInputAdapter adapter;
+    EXPECT_FALSE(adapter.takeUpdate());
+    const auto now = std::chrono::steady_clock::now();
+    ReceivedDisplayMessage message{};
+    message.type = DisplayMessageType::PILOT_INPUT;
+    message.crc_valid = true;
+    message.sequence_valid = true;
+    auto& input = message.payload.pilot_input;
+    input.input_type = static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+    input.input_code = static_cast<uint16_t>(PilotControlAxisCode::ELEVATOR);
+    input.input_value = -250;
+
+    for (const auto time : {TimePoint{}, now - 500ms, now + 1s}) {
+        message.reception_time = time;
+        EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::INVALID);
+        EXPECT_FALSE(adapter.takeUpdate());
+    }
+
+    message.reception_time = now - 100ms;
+    ASSERT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::APPLIED);
+    const auto first = adapter.takeUpdate();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->latest(), now - 100ms);
+    EXPECT_FALSE(adapter.takeUpdate());
+
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::INVALID);
+    message.reception_time = now - 120ms;
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::INVALID);
+    message.reception_time = now - 80ms;
+    message.sequence_valid = false;
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::INVALID);
+    message.sequence_valid = true;
+    input.input_type = static_cast<uint8_t>(PilotInputType::KNOB);
+    EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::IGNORED);
+    EXPECT_FALSE(adapter.takeUpdate());
+
+    input.input_type = static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+    ASSERT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::APPLIED);
+    message.reception_time = now;
+    input.input_code = static_cast<uint16_t>(PilotControlAxisCode::AILERON);
+    input.input_value = 400;
+    ASSERT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::APPLIED);
+    const auto second = adapter.takeUpdate();
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->received_at[PilotInputSample::ELEVATOR], now - 80ms);
+    EXPECT_EQ(second->received_at[PilotInputSample::AILERON], now);
+    EXPECT_DOUBLE_EQ(second->commands.elevator, first->commands.elevator);
+    EXPECT_DOUBLE_EQ(second->commands.aileron, 0.4);
+    EXPECT_FALSE(adapter.takeUpdate());
 }
 
 TEST(PilotControlInputAdapterTest, AppliesAxisValuesToControlSnapshot) {
@@ -1455,6 +1512,7 @@ TEST(PilotControlInputAdapterTest, AppliesAxisValuesToControlSnapshot) {
     const auto apply_axis = [&adapter](PilotControlAxisCode axis, int32_t value) {
         ReceivedDisplayMessage message{};
         message.type = DisplayMessageType::PILOT_INPUT;
+        message.reception_time = std::chrono::steady_clock::now();
         message.crc_valid = true;
         message.sequence_valid = true;
         message.payload.pilot_input.input_type =
@@ -1488,6 +1546,7 @@ TEST(PilotControlInputAdapterTest, PreservesOtherAxesWhenOneAxisChanges) {
 
     ReceivedDisplayMessage message{};
     message.type = DisplayMessageType::PILOT_INPUT;
+    message.reception_time = std::chrono::steady_clock::now();
     message.crc_valid = true;
     message.sequence_valid = true;
     message.payload.pilot_input.input_type =
@@ -1513,6 +1572,7 @@ TEST(PilotControlInputAdapterTest, RejectsInvalidAndUntrustedAxisValues) {
     PilotControlInputAdapter adapter;
     ReceivedDisplayMessage message{};
     message.type = DisplayMessageType::PILOT_INPUT;
+    message.reception_time = std::chrono::steady_clock::now();
     message.crc_valid = true;
     message.sequence_valid = true;
     message.payload.pilot_input.input_type =
@@ -1537,6 +1597,7 @@ TEST(PilotControlInputAdapterTest, IgnoresNonAxisDisplayEvents) {
     PilotControlInputAdapter adapter;
     ReceivedDisplayMessage message{};
     message.type = DisplayMessageType::PILOT_INPUT;
+    message.reception_time = std::chrono::steady_clock::now();
     message.crc_valid = true;
     message.sequence_valid = true;
     message.payload.pilot_input.input_type =

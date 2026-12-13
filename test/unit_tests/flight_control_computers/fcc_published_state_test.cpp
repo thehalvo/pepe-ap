@@ -962,7 +962,7 @@ TEST_F(FCCPublishedStateTest, DirectorUsesAcquisitionIntervalsForRatesAttitudeAn
 }
 
 TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyOfPilotUpdates) {
-    RecordProperty("requirements", "FR-FCC-02 FR-FCC-05 FR-AFDM-07 IR-AFDM-06 DR-AFDM-03");
+    RecordProperty("requirements", "FR-FCC-02 FR-FCC-05 FR-FCC-06 FR-AFDM-07 IR-AFDM-06 DR-AFDM-03");
     auto fcc = std::make_shared<FlightControlComputer>(config);
     ASSERT_EQ(fcc->initialize(), StatusCode::OK);
     auto link = std::make_shared<AFDMFCCCommandInterface>();
@@ -982,6 +982,16 @@ TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyO
     pilot.aileron = std::numeric_limits<double>::quiet_NaN();
     EXPECT_EQ(director.updateScheduledPilotInput(pilot), StatusCode::ERROR_INVALID_PARAMETER);
     pilot.aileron = 0.0;
+
+    // A takeover observation can expire while waiting for the first scheduled read.
+    auto takeover = pilot;
+    takeover.elevator = 0.9;
+    takeover.aileron = 0.9;
+    const auto received = std::chrono::steady_clock::now() - 300ms;
+    const auto sample = PilotInputSample::simultaneous(takeover, received);
+    ASSERT_EQ(director.updateScheduledPilotInputSample(sample), StatusCode::OK);
+    EXPECT_EQ(director.updateScheduledPilotInputSample(sample), StatusCode::ERROR_TIMING_VIOLATION);
+    std::this_thread::sleep_until(received + 500ms);
 
     const auto feed = [&](std::chrono::milliseconds interval, bool pilot_available) {
         const auto end = std::chrono::steady_clock::now() + interval;

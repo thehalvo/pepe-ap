@@ -271,6 +271,66 @@ TEST_F(AdvancedPilotOverrideTest, RateBasedDetection) {
     EXPECT_TRUE(autopilot_->isPilotOverrideActive());
 }
 
+TEST_F(AdvancedPilotOverrideTest, AxisExpiryAndRecoveryAreNotPilotMovement) {
+    RecordProperty("requirements", "FR-FCC-06 FR-AFDM-05");
+    using namespace std::chrono_literals;
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    const auto now = std::chrono::steady_clock::now();
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = 0.12;
+    sample.commands.aileron = 0.12;
+    sample.received_at[PilotInputSample::ELEVATOR] = now - 300ms;
+    sample.received_at[PilotInputSample::AILERON] = now;
+    const auto process = [&] {
+        return manager.processInputSample(aircraft_state_, sample, FlightPhase::CRUISE,
+                                          AutopilotMode::HEADING_HOLD);
+    };
+    ASSERT_EQ(process(), StatusCode::OK);
+    EXPECT_FALSE(manager.isOverrideActive());
+
+    std::this_thread::sleep_until(now + 200ms);
+    ASSERT_EQ(process(), StatusCode::OK);
+    EXPECT_FALSE(manager.isOverrideActive());
+
+    sample.commands.elevator = -0.12;
+    sample.received_at[PilotInputSample::ELEVATOR] = now + 180ms;
+    sample.received_at[PilotInputSample::AILERON] = now + 180ms;
+    ASSERT_EQ(process(), StatusCode::OK);
+    EXPECT_FALSE(manager.isOverrideActive());
+
+    sample.received_at[PilotInputSample::AILERON] = now + 200ms;
+    sample.commands.aileron = 0.18;
+    ASSERT_EQ(process(), StatusCode::OK);
+    ASSERT_TRUE(manager.isOverrideActive());
+    EXPECT_EQ(manager.getOverrideState().detection_method, OverrideDetectionMethod::CONTROL_RATE);
+}
+
+TEST_F(AdvancedPilotOverrideTest, FirstReadingOnAnAxisCannotCreateAnIncreasingTrend) {
+    RecordProperty("requirements", "FR-FCC-06 FR-AFDM-05");
+    using namespace std::chrono_literals;
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    const auto now = std::chrono::steady_clock::now();
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.aileron = 0.11;
+    sample.received_at[PilotInputSample::AILERON] = now - 200ms;
+    const auto process = [&] {
+        return manager.processInputSample(aircraft_state_, sample, FlightPhase::CRUISE,
+                                          AutopilotMode::HEADING_HOLD);
+    };
+    ASSERT_EQ(process(), StatusCode::OK);
+    sample.commands.aileron = 0.12;
+    sample.received_at[PilotInputSample::AILERON] = now - 100ms;
+    ASSERT_EQ(process(), StatusCode::OK);
+    sample.commands.elevator = 0.08;
+    sample.received_at[PilotInputSample::ELEVATOR] = now;
+    ASSERT_EQ(process(), StatusCode::OK);
+    EXPECT_FALSE(manager.isOverrideActive());
+}
+
 // Test timing requirements compliance
 TEST_F(AdvancedPilotOverrideTest, TimingRequirementsCompliance) {
     auto detection_config = createDetectionConfig();

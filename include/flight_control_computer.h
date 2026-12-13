@@ -2,6 +2,7 @@
 #define FLIGHT_CONTROL_COMPUTER_H
 
 #include "ap_types.h"
+#include "pilot_input_sample.h"
 #include "aircraft_state_publisher.h"
 #include "aircraft_configuration.h"
 #include "physical_channel_separation.h"
@@ -171,6 +172,7 @@ struct PilotInputState {
     PilotInputIntegrationMode integration_mode;
 
     // Timing information
+    PilotInputSample::ReceptionTimes received_at{};
     std::chrono::steady_clock::time_point last_input_time;
     std::chrono::steady_clock::time_point override_start_time;
 
@@ -936,6 +938,9 @@ public:
      */
     StatusCode setPilotInputs(const ControlCommands& pilot_inputs);
 
+    // Display observations carry their original local reception times.
+    StatusCode setPilotInputSample(const PilotInputSample& sample);
+
     /**
      * @brief Supply mode and pitch guidance to a standalone FCC.
      * Surface fields are ignored. The FCC computes them each control cycle.
@@ -1537,6 +1542,8 @@ private:
      * @requirement FR-FCC-06 Pilot control input integration
      */
     ControlCommands integrateControlInputsInternal(const ControlCommands& voted_commands);
+    Milliseconds pilotInputAgeLimit() const noexcept;
+    bool pilotInputCurrentUnlocked(TimePoint now) const noexcept;
     std::string powerStatusToString(PowerStatus status);
 
     // Control loop parameters
@@ -1609,10 +1616,10 @@ private:
     Degrees emergency_descent_bank_{0.0};
     uint32_t pending_target_capture_{0};
     Degrees autopilot_pitch_guidance_{0.0};
-    IntegratedControlOutput integrated_output_;
+    IntegratedControlOutput integrated_output_{};
     std::function<void(bool, double)> pilot_override_callback_;
     mutable std::map<std::string, double> pilot_input_metrics_;
-    std::chrono::steady_clock::time_point last_pilot_input_time_;
+    TimePoint oldest_integrated_pilot_input_{};
     bool pilot_input_rate_limited_{false};
 
     // Flight phase synchronization with AFD [FR-FCC-05]

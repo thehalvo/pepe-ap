@@ -2,6 +2,7 @@
 #define AUTOPILOT_FLIGHT_DIRECTOR_H
 
 #include "ap_types.h"
+#include "pilot_input_sample.h"
 #include "aircraft_configuration.h"
 #include "go_around_guidance.h"
 #include "pilot_override_manager.h"
@@ -950,6 +951,7 @@ public:
     StatusCode setScheduledAircraftStateSource(
         const std::shared_ptr<const FlightControlComputer>& source);
     StatusCode updateScheduledPilotInput(const ControlCommands& pilot_input);
+    StatusCode updateScheduledPilotInputSample(const PilotInputSample& sample);
 
     StatusCode updateScheduledInputSnapshot(
         const AircraftState& state,
@@ -2539,11 +2541,10 @@ private:
     std::chrono::steady_clock::time_point last_mode_change_time_;
     bool mode_transition_has_occurred_{false};
     AircraftState scheduler_aircraft_state_{};
-    ControlCommands scheduler_pilot_input_{};
+    PilotInputSample scheduler_pilot_input_{};
     std::optional<std::weak_ptr<const FlightControlComputer>> scheduler_state_source_;
     std::optional<AFDMSensorInputValidator::ValidationResult> scheduler_validation_;
     bool scheduler_input_valid_{false};
-    bool scheduler_pilot_input_available_{false};
     bool scheduler_tasks_registered_{false};
     
     // Mode engagement timing enforcement

@@ -120,6 +120,15 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
                                               const ControlCommands& pilot_input,
                                               FlightPhase current_phase,
                                               AutopilotMode active_mode) {
+    auto sample = PilotInputSample::simultaneous(pilot_input, std::chrono::steady_clock::now());
+    sample.commands.valid = true;
+    return processInputSample(state, sample, current_phase, active_mode);
+}
+
+StatusCode PilotOverrideManager::processInputSample(const AircraftState& state,
+                                                   const PilotInputSample& sample,
+                                                   FlightPhase current_phase,
+                                                   AutopilotMode active_mode) {
     std::function<void(const OverrideState&)> callback;
     OverrideState callback_state{};
 
@@ -129,8 +138,15 @@ StatusCode PilotOverrideManager::processInputs(const AircraftState& state,
     auto processing_start = std::chrono::steady_clock::now();
     detection_start_time_ = processing_start;
     
-    // Update input history for rate detection
-    updateInputHistory(pilot_input);
+    // Preserve the observation time of each axis through scheduled reads.
+    auto observation = sample;
+    observation.commands = sample.current(processing_start);
+    if (!observation.commands.valid) return StatusCode::ERROR_TIMING_VIOLATION;
+    for (auto& received : observation.received_at) {
+        if (!PilotInputSample::fresh(received, processing_start)) received = {};
+    }
+    const auto& pilot_input = observation.commands;
+    updateInputHistory(observation);
     
     // Multiple detection methods for robust override detection
     bool override_detected = false;
@@ -420,14 +436,19 @@ bool PilotOverrideManager::detectPredictiveOverride(const ControlCommands& pilot
     // Analyze input trends
     bool increasing_trend = true;
     for (size_t i = 1; i < input_history_.size(); ++i) {
-        const auto& current = input_history_[i].second;
-        const auto& previous = input_history_[i-1].second;
-        
-        double total_current = std::abs(current.elevator) + std::abs(current.aileron) + 
-                              std::abs(current.rudder);
-        double total_previous = std::abs(previous.elevator) + std::abs(previous.aileron) + 
-                               std::abs(previous.rudder);
-        
+        const auto& current = input_history_[i];
+        const auto& previous = input_history_[i-1];
+        double total_current = 0.0;
+        double total_previous = 0.0;
+        for (std::size_t axis = 0; axis < PilotInputSample::THROTTLE; ++axis) {
+            if (!PilotInputSample::fresh(previous.received_at[axis], current.received_at[axis])) {
+                continue;
+            }
+            const auto field = PilotInputSample::axes[axis];
+            total_current += std::abs(current.commands.*field);
+            total_previous += std::abs(previous.commands.*field);
+        }
+
         if (total_current <= total_previous) {
             increasing_trend = false;
             break;
@@ -536,16 +557,11 @@ StatusCode PilotOverrideManager::completeTransition() {
     return StatusCode::OK;
 }
 
-void PilotOverrideManager::updateInputHistory(const ControlCommands& pilot_input) {
-    auto current_time = std::chrono::steady_clock::now();
-    
-    // Add current input to history
-    input_history_.emplace_back(current_time, pilot_input);
-    
-    // Maintain history size limit
-    if (input_history_.size() > INPUT_HISTORY_SIZE) {
+void PilotOverrideManager::updateInputHistory(const PilotInputSample& pilot_input) {
+    if (input_history_.size() == INPUT_HISTORY_SIZE) {
         input_history_.erase(input_history_.begin());
     }
+    input_history_.push_back(pilot_input);
 }
 
 ControlCommands PilotOverrideManager::calculateInputRates() const {
@@ -557,19 +573,17 @@ ControlCommands PilotOverrideManager::calculateInputRates() const {
     const auto& latest = input_history_.back();
     const auto& previous = input_history_[input_history_.size() - 2];
     
-    auto time_diff = latest.first - previous.first;
-    double dt = std::chrono::duration<double>(time_diff).count();
-    
-    if (dt <= 0.0) {
-        return ControlCommands{};
-    }
-    
     ControlCommands rates;
-    rates.elevator = (latest.second.elevator - previous.second.elevator) / dt;
-    rates.aileron = (latest.second.aileron - previous.second.aileron) / dt;
-    rates.rudder = (latest.second.rudder - previous.second.rudder) / dt;
-    rates.throttle = (latest.second.throttle - previous.second.throttle) / dt;
-    
+    for (std::size_t i = 0; i < PilotInputSample::axes.size(); ++i) {
+        const auto now = latest.received_at[i];
+        const auto then = previous.received_at[i];
+        // A held value, loss of an axis or first sample after a gap is not motion.
+        if (now <= then || !PilotInputSample::fresh(then, now)) continue;
+        const auto field = PilotInputSample::axes[i];
+        const double dt = std::chrono::duration<double>(now - then).count();
+        rates.*field = (latest.commands.*field - previous.commands.*field) / dt;
+    }
+
     return rates;
 }
 
