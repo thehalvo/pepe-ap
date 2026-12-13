@@ -994,8 +994,8 @@ public:
     StatusCode setPilotInputIntegrationMode(PilotInputIntegrationMode mode);
 
     /**
-     * @brief Get current pilot input integration mode
-     * @return Current integration mode
+     * @brief Get the configured blend. The integrated output reports the mode used.
+     * @return Configured integration mode
      */
     PilotInputIntegrationMode getPilotInputIntegrationMode() const;
 
@@ -1544,6 +1544,7 @@ private:
     ControlCommands integrateControlInputsInternal(const ControlCommands& voted_commands);
     Milliseconds pilotInputAgeLimit() const noexcept;
     bool pilotInputCurrentUnlocked(TimePoint now) const noexcept;
+    IntegratedControlOutput currentIntegratedOutputUnlocked(TimePoint now) const noexcept;
     std::string powerStatusToString(PowerStatus status);
 
     // Control loop parameters

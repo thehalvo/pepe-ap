@@ -193,6 +193,8 @@ flowchart LR
 
 Each axis expires independently. A new message with the same value refreshes that axis. Reading a cached value or receiving a message for another axis leaves its age unchanged.
 
+With the autopilot disengaged, the FCC uses each current pilot axis without waiting for an override. Missing or expired axes retain the channel vote during normal operation. At 50 Hz, the FCC accepts pilot input for less than 500 ms in normal operation and less than 40 ms for a permitted safe state override.
+
 ### From vote to delivery
 
 The FCC updates flight envelope protection (FEP) and the stall protection system (SPS) before voting. It blends eligible pilot inputs with the vote, then the [protection arbiter](src/flight_control_computers/protection_command_arbiter.cpp) resolves the command. The [mixer](src/flight_control_computers/control_surface_mixer.cpp) converts it to deflections for the [actuator manager](src/flight_control_computers/control_surface_actuator_manager.cpp).

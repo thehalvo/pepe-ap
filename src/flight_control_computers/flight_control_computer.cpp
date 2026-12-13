@@ -1953,8 +1953,9 @@ ControlCommands FlightControlComputer::evaluateSimulationCommands() {
         current_sensor_data_.timestamp == TimePoint{} || !healthy_ || isInSafeState()) {
         return ControlCommands{};
     }
-    return computeVotedCommands(current_sensor_data_, channel_sensor_data_, nullptr,
-                                current_mode_, selectedGuidanceUnlocked()).commands;
+    const auto vote = computeVotedCommands(current_sensor_data_, channel_sensor_data_, nullptr,
+                                          current_mode_, selectedGuidanceUnlocked());
+    return vote.commands.valid ? integrateControlInputsInternal(vote.commands) : ControlCommands{};
 }
 
 TimePoint FlightControlComputer::controlInputDeadline(const SensorData& input) const {
@@ -5240,9 +5241,12 @@ PilotInputState FlightControlComputer::getPilotInputState() const {
 // Get integrated control output
 IntegratedControlOutput FlightControlComputer::getIntegratedControlOutput() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    return currentIntegratedOutputUnlocked(std::chrono::steady_clock::now());
+}
+
+IntegratedControlOutput FlightControlComputer::currentIntegratedOutputUnlocked(TimePoint now) const noexcept {
     if (integrated_output_.pilot_contribution > 0.0 &&
-        !PilotInputSample::fresh(oldest_integrated_pilot_input_, std::chrono::steady_clock::now(),
-                                 pilotInputAgeLimit())) {
+        !PilotInputSample::fresh(oldest_integrated_pilot_input_, now, pilotInputAgeLimit())) {
         return {};
     }
     return integrated_output_;
@@ -5285,11 +5289,16 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     }
     ControlCommands result;
 
-    // Determine blending weights based on integration mode
+    // A disconnect takes effect independently of override updates. Keep the
+    // configured blend for the next engagement.
+    const bool disengaged = current_mode_ == AutopilotMode::NONE ||
+                            (afdm_mode_status_valid_ && !afdm_autopilot_engaged_);
+    const auto mode = disengaged
+        ? PilotInputIntegrationMode::PILOT_ONLY : pilot_input_state_.integration_mode;
     double pilot_weight = 0.0;
     double autopilot_weight = 1.0;
 
-    switch (pilot_input_state_.integration_mode) {
+    switch (mode) {
         case PilotInputIntegrationMode::AUTOPILOT_ONLY:
             pilot_weight = 0.0;
             autopilot_weight = 1.0;
@@ -5320,53 +5329,33 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
             break;
     }
 
-    // Perform command blending
-    const auto& pilot = pilot_input_state_.processed_inputs;
-    const auto& ap = voted_commands;
-
-    if (pilot_input_state_.integration_mode == PilotInputIntegrationMode::AUTOPILOT_WITH_CWS) {
-        // CWS mode: pilot inputs are additive
-        result.elevator = ap.elevator + pilot.elevator * pilot_weight;
-        result.aileron = ap.aileron + pilot.aileron * pilot_weight;
-        result.rudder = ap.rudder + pilot.rudder * pilot_weight;
-        result.throttle = ap.throttle + pilot.throttle * pilot_weight;
-    } else {
-        // Standard blending
-        result.elevator = pilot_weight * pilot.elevator + autopilot_weight * ap.elevator;
-        result.aileron = pilot_weight * pilot.aileron + autopilot_weight * ap.aileron;
-        result.rudder = pilot_weight * pilot.rudder + autopilot_weight * ap.rudder;
-        result.throttle = pilot_weight * pilot.throttle + autopilot_weight * ap.throttle;
-    }
-
-    // Only axes with a current pilot observation enter the blending limits.
-    oldest_integrated_pilot_input_ = PilotInputSample::retainCurrent(
-        result, pilot_input_state_.received_at, integration_start, pilotInputAgeLimit(), {});
-
-    // Apply control surface limits per FR-FCC-07
-    const double MAX_ELEVATOR_DEFLECTION = 25.0;  // degrees
-    const double MAX_AILERON_DEFLECTION = 20.0;   // degrees
-    const double MAX_RUDDER_DEFLECTION = 30.0;    // degrees
-
+    // Blend only observed axes. An absent axis must keep the unmodified vote.
+    oldest_integrated_pilot_input_ = {};
     bool limits_applied = false;
-    if (std::abs(result.elevator) > MAX_ELEVATOR_DEFLECTION / 30.0) {
-        result.elevator = std::copysign(MAX_ELEVATOR_DEFLECTION / 30.0, result.elevator);
-        limits_applied = true;
-    }
-    if (std::abs(result.aileron) > MAX_AILERON_DEFLECTION / 30.0) {
-        result.aileron = std::copysign(MAX_AILERON_DEFLECTION / 30.0, result.aileron);
-        limits_applied = true;
-    }
-    if (std::abs(result.rudder) > MAX_RUDDER_DEFLECTION / 30.0) {
-        result.rudder = std::copysign(MAX_RUDDER_DEFLECTION / 30.0, result.rudder);
-        limits_applied = true;
-    }
-    result.throttle = std::clamp(result.throttle, 0.0, 1.0);
-    if (voted_commands.valid) {
-        PilotInputSample::retainCurrent(result, pilot_input_state_.received_at, integration_start,
-                                        pilotInputAgeLimit(), voted_commands);
-    }
-    result.valid = (autopilot_weight == 0.0 || voted_commands.valid) &&
-                   (pilot_weight == 0.0 || pilot_input_state_.inputs_valid);
+    const auto blend = [&](PilotInputSample::Axis axis, double minimum, double maximum) {
+        const auto field = PilotInputSample::axes[axis];
+        const auto received = pilot_input_state_.received_at[axis];
+        if (!PilotInputSample::fresh(received, integration_start, pilotInputAgeLimit())) {
+            return voted_commands.valid ? voted_commands.*field : 0.0;
+        }
+        if (oldest_integrated_pilot_input_ == TimePoint{} || received < oldest_integrated_pilot_input_) {
+            oldest_integrated_pilot_input_ = received;
+        }
+        const double value = pilot_weight * (pilot_input_state_.processed_inputs.*field) +
+                             autopilot_weight * (voted_commands.*field);
+        const double limited = std::clamp(value, minimum, maximum);
+        limits_applied = limits_applied || limited != value;
+        return limited;
+    };
+
+    // Keep the existing normalized authority bounds. The mixer applies aircraft travel limits.
+    constexpr double pitch_authority = 25.0 / 30.0;
+    constexpr double roll_authority = 20.0 / 30.0;
+    result.elevator = blend(PilotInputSample::ELEVATOR, -pitch_authority, pitch_authority);
+    result.aileron = blend(PilotInputSample::AILERON, -roll_authority, roll_authority);
+    result.rudder = blend(PilotInputSample::RUDDER, -1.0, 1.0);
+    result.throttle = blend(PilotInputSample::THROTTLE, 0.0, 1.0);
+    result.valid = autopilot_weight == 0.0 || voted_commands.valid;
     if (!result.valid) {
         result = ControlCommands{};
     }
@@ -5378,7 +5367,7 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     integrated_output_.within_envelope_limits = !limits_applied;
     integrated_output_.rate_limited_applied = pilot_input_rate_limited_;
     integrated_output_.authority_limited_applied = limits_applied;
-    integrated_output_.mode_used = pilot_input_state_.integration_mode;
+    integrated_output_.mode_used = mode;
     integrated_output_.timestamp = integration_start;
 
     // Update metrics
@@ -5413,7 +5402,13 @@ void FlightControlComputer::setPilotOverrideCallback(
 // Get pilot input integration compliance status for certification
 std::map<std::string, double> FlightControlComputer::getPilotInputIntegrationMetrics() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return pilot_input_metrics_;
+    auto metrics = pilot_input_metrics_;
+    if (integrated_output_.pilot_contribution > 0.0 &&
+        !currentIntegratedOutputUnlocked(std::chrono::steady_clock::now()).commands.valid) {
+        metrics["pilot_weight"] = 0.0;
+        metrics["autopilot_weight"] = 0.0;
+    }
+    return metrics;
 }
 
 // Generate FR-FCC-06 compliance report
@@ -5434,8 +5429,10 @@ std::string FlightControlComputer::generatePilotInputIntegrationReport() const {
 
     report << "1. INTEGRATION MODE STATUS\n";
     report << "   -----------------------\n";
+    const auto now = std::chrono::steady_clock::now();
+    const auto output = currentIntegratedOutputUnlocked(now);
     std::string mode_str;
-    switch (pilot_input_state_.integration_mode) {
+    switch (output.mode_used) {
         case PilotInputIntegrationMode::AUTOPILOT_ONLY:
             mode_str = "AUTOPILOT_ONLY";
             break;
@@ -5452,7 +5449,7 @@ std::string FlightControlComputer::generatePilotInputIntegrationReport() const {
             mode_str = "PILOT_WITH_STABILITY";
             break;
     }
-    report << "   Current Mode: " << mode_str << "\n";
+    report << "   Current Mode: " << (output.commands.valid ? mode_str : "UNAVAILABLE") << "\n";
     report << "   Override Active: " << (pilot_input_state_.override_active ? "YES" : "NO") << "\n";
     report << "   Transition Progress: " << (pilot_input_state_.transition_progress * 100.0) << "%\n\n";
 
@@ -5478,23 +5475,19 @@ std::string FlightControlComputer::generatePilotInputIntegrationReport() const {
 
     report << "4. CURRENT BLENDING WEIGHTS\n";
     report << "   ------------------------\n";
-    auto pw_it = pilot_input_metrics_.find("pilot_weight");
-    report << "   Pilot Weight: " << (pw_it != pilot_input_metrics_.end() ? pw_it->second * 100.0 : 0.0) << "%\n";
-    auto aw_it = pilot_input_metrics_.find("autopilot_weight");
-    report << "   Autopilot Weight: " << (aw_it != pilot_input_metrics_.end() ? aw_it->second * 100.0 : 100.0) << "%\n\n";
+    report << "   Pilot Weight: " << output.pilot_contribution * 100.0 << "%\n";
+    report << "   Autopilot Weight: " << output.autopilot_contribution * 100.0 << "%\n\n";
 
     report << "5. CONTROL SURFACE LIMITS (FR-FCC-07)\n";
     report << "   ----------------------------------\n";
-    auto lim_it = pilot_input_metrics_.find("limits_applied");
-    report << "   Limits Applied: " << (lim_it != pilot_input_metrics_.end() && lim_it->second > 0.5 ? "YES" : "NO") << "\n";
+    report << "   Limits Applied: " << (output.authority_limited_applied ? "YES" : "NO") << "\n";
     report << "   Max Elevator: +/- 25.0 deg\n";
     report << "   Max Aileron: +/- 20.0 deg\n";
     report << "   Max Rudder: +/- 30.0 deg\n\n";
 
     report << "6. COMPLIANCE STATUS\n";
     report << "   -----------------\n";
-    const bool compliant = pilotInputCurrentUnlocked(std::chrono::steady_clock::now()) &&
-                           pilot_input_state_.timing_compliant;
+    const bool compliant = pilotInputCurrentUnlocked(now) && pilot_input_state_.timing_compliant;
     report << "   FR-FCC-06 COMPLIANCE: " << (compliant ? "PASS" : "FAIL") << "\n\n";
 
     report << "=============================================================\n";
