@@ -18,6 +18,8 @@
  */
 
 #include "flight_control_computer.h"
+#include "control_surface_mixer.h"
+#include "redundancy_manager.h"
 #include "fcc_memory_protection_test_support.h"
 #include "afdm_fcc_command_interface.h"
 #include "autopilot_flight_director.h"
@@ -418,6 +420,41 @@ TEST_F(FCCPilotInputIntegrationTest, PilotInputRateLimiting_IsApplied) {
 // =============================================================================
 // FR-FCC-06: Integration Mode Tests
 // =============================================================================
+
+TEST_F(FCCPilotInputIntegrationTest, DisengagedSimulationLimitsTheFirstManualAileronStep) {
+    RecordProperty("requirements", "FR-FCC-06 FR-FCC-07");
+    using namespace std::chrono_literals;
+    aircraft_config_.control_surfaces.aileron.max_rate_deg_per_sec = 10.0;
+    ASSERT_EQ(fcc_->setAircraftConfiguration(aircraft_config_), StatusCode::OK);
+    ASSERT_EQ(fcc_->getMode(), AutopilotMode::NONE);
+    auto sensor = createValidSensorData();
+    sensor.state.attitude.roll = 5.0;
+    ASSERT_EQ(fcc_->updateSensorData(sensor), StatusCode::OK);
+    const auto now = std::chrono::steady_clock::now();
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.aileron = 0.4;
+    sample.commands.elevator = -0.7;
+    sample.received_at[PilotInputSample::AILERON] = now;
+    sample.received_at[PilotInputSample::ELEVATOR] = now - 500ms;
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+
+    const auto manual = fcc_->evaluateSimulationCommands();
+    ASSERT_TRUE(manual.valid);
+    CrossChannelData channel;
+    ASSERT_TRUE(fcc_->getRedundancyManager()->getChannelCrossChannelData(0, channel));
+    EXPECT_LT(channel.commands.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(manual.aileron, 0.4);
+    EXPECT_DOUBLE_EQ(manual.elevator, channel.commands.elevator);
+    EXPECT_DOUBLE_EQ(fcc_->getIntegratedControlOutput().pilot_contribution, 1.0);
+    EXPECT_FALSE(fcc_->getControlCommands().valid);
+
+    auto* mixer = fcc_->getControlSurfaceMixer();
+    ASSERT_NE(mixer, nullptr);
+    const auto first = mixer->mix(manual, sensor.state, 0.02);
+    EXPECT_DOUBLE_EQ(first.aileron_left, -0.2);
+    EXPECT_DOUBLE_EQ(first.aileron_right, 0.2);
+}
 
 TEST_F(FCCPilotInputIntegrationTest, DirectorDisconnectDeliversPilotCommandsWithoutOverride) {
     RecordProperty("requirements", "FR-FCC-01 FR-FCC-05 FR-FCC-06 IR-FCC-03 SR-FCC-02");

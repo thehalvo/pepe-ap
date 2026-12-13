@@ -201,6 +201,8 @@ With the autopilot disengaged, the FCC uses each current pilot axis without wait
 
 The FCC updates flight envelope protection (FEP) and the stall protection system (SPS) before voting. It blends eligible pilot inputs with the vote, then the [protection arbiter](src/flight_control_computers/protection_command_arbiter.cpp) resolves the command. The [mixer](src/flight_control_computers/control_surface_mixer.cpp) converts it to deflections for the [actuator manager](src/flight_control_computers/control_surface_actuator_manager.cpp).
 
+The mixer limits the first movement from each surface's configured neutral position after initialization or reset. Later commands start from the previous deflection. For example, a rate of 15 degrees per second permits a change of 0.3 degrees in a 20 ms cycle. The actuator manager keeps the aircraft rate limit when it rounds positions to tenths of a degree.
+
 ```mermaid
 flowchart TD
     A["Channel A"] --> V{"Usable vote and current inputs?"}

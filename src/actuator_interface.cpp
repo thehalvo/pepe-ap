@@ -41,6 +41,7 @@ public:
         current_position_ = std::clamp(0.0, config_.min_position, config_.max_position);
         target_position_ = current_position_;
         current_rate_ = 0.0;
+        last_command_ = {};
         last_update_time_ = std::chrono::steady_clock::now();
 
         current_status_ = ActuatorStatus{};
@@ -59,6 +60,7 @@ public:
 
         if (!std::isfinite(command.position) ||
             !std::isfinite(command.rate) ||
+            (command.rate_limit && (!std::isfinite(*command.rate_limit) || *command.rate_limit <= 0.0)) ||
             command.position < config_.min_position ||
             command.position > config_.max_position) {
             current_status_.health = ActuatorHealth::DEGRADED;
@@ -69,7 +71,8 @@ public:
         const auto now = std::chrono::steady_clock::now();
         updatePositionLocked(now);
         target_position_ = command.position;
-        current_rate_ = std::clamp(command.rate, -config_.max_rate, config_.max_rate);
+        const double max_rate = rateLimit(command);
+        current_rate_ = std::clamp(command.rate, -max_rate, max_rate);
         last_command_ = command;
         last_command_.rate = current_rate_;
         current_status_.health = ActuatorHealth::HEALTHY;
@@ -155,6 +158,10 @@ public:
     }
 
 private:
+    double rateLimit(const ActuatorCommand& command) const noexcept {
+        return std::min(config_.max_rate, command.rate_limit.value_or(config_.max_rate));
+    }
+
     void updatePositionLocked(const std::chrono::steady_clock::time_point& now) {
         if (!initialized_) {
             return;
@@ -166,7 +173,7 @@ private:
             return;
         }
 
-        const double max_change = config_.max_rate * elapsed;
+        const double max_change = rateLimit(last_command_) * elapsed;
         const double requested_change = target_position_ - current_position_;
         const double applied_change = std::clamp(requested_change, -max_change, max_change);
         current_position_ += applied_change;

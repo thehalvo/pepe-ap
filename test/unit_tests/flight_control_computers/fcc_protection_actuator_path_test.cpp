@@ -244,9 +244,13 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     EXPECT_FALSE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
     EXPECT_NEAR(sps->received_elevator.load(std::memory_order_acquire),
                 fep->received_elevator.load(std::memory_order_acquire), 1e-9);
-    EXPECT_NEAR(fcc->getControlCommands().elevator,
-                fep->received_elevator.load(std::memory_order_acquire) + 0.5,
-                1e-9);
+    // Shutdown can cancel a cycle after protection runs. Compare the vote and
+    // protected command from the last delivery the FCC accepted.
+    const auto vote = fcc->getAutopilotCommands();
+    const auto delivered = fcc->getControlCommands();
+    ASSERT_TRUE(vote.valid);
+    ASSERT_TRUE(delivered.valid);
+    EXPECT_NEAR(delivered.elevator, vote.elevator + 0.5, 1e-9);
     EXPECT_GT(actuator->sendCount(), 0);
 
     const auto commands = fcc->getControlSurfaceActuatorManager()->getCurrentCommands();

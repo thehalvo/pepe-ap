@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
+#include "control_surface_actuator_manager.h"
 #include "control_surface_mixer.h"
 #include "aircraft_configuration.h"
+#include <algorithm>
 #include <cmath>
+#include <limits>
+#include <thread>
 
 using namespace ap;
 
@@ -19,6 +23,17 @@ protected:
 
     void TearDown() override {
         mixer_.reset();
+    }
+
+    static ControlSurfaceDeflections settle(ControlSurfaceMixer& mixer,
+                                            const ControlCommands& commands,
+                                            const AircraftState& state) {
+        // Two seconds at 50 Hz allow full travel from neutral for these surfaces.
+        ControlSurfaceDeflections frame;
+        for (int cycle = 0; cycle < 100; ++cycle) {
+            frame = mixer.mix(commands, state, 0.02);
+        }
+        return frame;
     }
 
     AircraftConfiguration config_;
@@ -67,7 +82,7 @@ TEST_F(ControlSurfaceDeflectionTest, PitchCommandToElevatorDeflection) {
     AircraftState state;
     state.airspeed = 150.0;
 
-    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+    const auto deflections = settle(*mixer_, commands, state);
 
     // For conventional config, elevator coefficient is 25.0 degrees
     // So 0.5 command should give ~12.5 degrees
@@ -91,7 +106,7 @@ TEST_F(ControlSurfaceDeflectionTest, RollCommandToAileronDeflection) {
     AircraftState state;
     state.airspeed = 150.0;
 
-    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+    const auto deflections = settle(*mixer_, commands, state);
 
     // For conventional config, aileron coefficient is ±20.0 degrees
     // Left aileron should be negative (down), right positive (up)
@@ -118,7 +133,7 @@ TEST_F(ControlSurfaceDeflectionTest, YawCommandToRudderDeflection) {
     AircraftState state;
     state.airspeed = 150.0;
 
-    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+    const auto deflections = settle(*mixer_, commands, state);
 
     // For conventional config, rudder coefficient is 25.0 degrees
     // So 0.4 command should give ~10 degrees
@@ -143,7 +158,7 @@ TEST_F(ControlSurfaceDeflectionTest, SafeStateCommandsAreConvertedToNormalizedUn
 
     AircraftState state;
     state.airspeed = 150.0;
-    const ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+    const auto deflections = settle(*mixer_, commands, state);
     EXPECT_NEAR(deflections.elevator_left, 5.0, 0.1);
     EXPECT_NEAR(deflections.aileron_left, -4.0, 0.1);
     EXPECT_NEAR(deflections.rudder_upper, -5.0, 0.1);
@@ -156,6 +171,190 @@ TEST_F(ControlSurfaceDeflectionTest, SafeStateCommandsRejectInvalidThrottlePerce
     const ControlCommands commands = mixer_->convertSafeStateCommands(safe_commands);
 
     EXPECT_FALSE(commands.valid);
+}
+
+TEST_F(ControlSurfaceDeflectionTest, FirstCommandAndReversalRespectEachSurfaceRate) {
+    RecordProperty("requirements", "FR-FCC-07 FCC-SURF-2.2 FCC-SURF-3.1");
+    AircraftState state;
+    state.airspeed = 150.0;
+    ControlCommands commands;
+    commands.elevator = 1.0;
+    commands.aileron = 1.0;
+    commands.rudder = -1.0;
+
+    const auto first = mixer_->mix(commands, state, 0.02);
+    EXPECT_NEAR(first.elevator_left, 0.3, 1e-9);
+    EXPECT_NEAR(first.elevator_right, 0.3, 1e-9);
+    EXPECT_NEAR(first.aileron_left, -0.4, 1e-9);
+    EXPECT_NEAR(first.aileron_right, 0.4, 1e-9);
+    EXPECT_NEAR(first.rudder_upper, -0.3, 1e-9);
+    EXPECT_NEAR(first.elevator_left_rate, 15.0, 1e-9);
+    EXPECT_NEAR(first.elevator_right_rate, 15.0, 1e-9);
+    EXPECT_NEAR(first.aileron_left_rate, -20.0, 1e-9);
+    EXPECT_NEAR(first.aileron_right_rate, 20.0, 1e-9);
+    EXPECT_NEAR(first.rudder_rate, -15.0, 1e-9);
+    EXPECT_FALSE(mixer_->isSaturated());
+    EXPECT_EQ(mixer_->getSaturationStatus().size(), 5u);
+    EXPECT_NE(mixer_->getCertificationReport().find("Rate Limit Events: 5\n"), std::string::npos);
+
+    commands.elevator = -1.0;
+    commands.aileron = -1.0;
+    commands.rudder = 1.0;
+    const auto reversed = mixer_->mix(commands, state, 0.01);
+    EXPECT_NEAR(reversed.elevator_left, 0.15, 1e-9);
+    EXPECT_NEAR(reversed.aileron_left, -0.2, 1e-9);
+    EXPECT_NEAR(reversed.rudder_upper, -0.15, 1e-9);
+    EXPECT_NEAR(reversed.elevator_left_rate, -15.0, 1e-9);
+}
+
+TEST_F(ControlSurfaceDeflectionTest, ProfileRatesSurviveActuatorPositionRounding) {
+    RecordProperty("requirements", "FR-FCC-07 PR-FCC-07 IR-FCC-02");
+    config_.control_surfaces.elevator.max_rate_deg_per_sec = 12.0;
+    config_.control_surfaces.aileron.max_rate_deg_per_sec = 14.0;
+    config_.control_surfaces.rudder.max_rate_deg_per_sec = 10.0;
+    ASSERT_EQ(mixer_->setAircraftConfiguration(config_), StatusCode::OK);
+    auto manager = ControlSurfaceActuatorManagerFactory::createSimulatedConfiguration();
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->initialize(), StatusCode::OK);
+
+    ControlCommands commands;
+    commands.elevator = commands.aileron = 1.0;
+    commands.rudder = -1.0;
+    const auto first = mixer_->mix(commands, {}, 0.02);
+    ASSERT_EQ(manager->sendCommands(first), StatusCode::OK);
+    auto accepted = manager->getLastAcceptedDeflections();
+    ASSERT_TRUE(accepted);
+    EXPECT_DOUBLE_EQ(accepted->elevator_left, 0.2);
+    EXPECT_DOUBLE_EQ(accepted->elevator_right_rate, 12.0);
+    EXPECT_DOUBLE_EQ(accepted->aileron_left_rate, -14.0);
+    EXPECT_DOUBLE_EQ(accepted->aileron_right_rate, 14.0);
+    EXPECT_DOUBLE_EQ(accepted->rudder_rate, -10.0);
+
+    // Consecutive elevator targets of 0.24 and 0.48 round to 0.2 and 0.5.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    auto second = mixer_->mix(commands, {}, 0.02);
+    ASSERT_EQ(manager->sendCommands(second), StatusCode::OK);
+    accepted = manager->getLastAcceptedDeflections();
+    ASSERT_TRUE(accepted);
+    EXPECT_DOUBLE_EQ(accepted->elevator_left, 0.5);
+    EXPECT_LE(std::abs(accepted->elevator_left_rate), 12.0);
+    EXPECT_LE(std::abs(accepted->aileron_right_rate), 14.0);
+    EXPECT_LE(std::abs(accepted->rudder_rate), 10.0);
+    const auto feedback = manager->getFeedback(ControlSurfaceType::ELEVATOR_LEFT);
+    ASSERT_TRUE(feedback.position_valid);
+    EXPECT_GT(feedback.actual_position, 0.0);
+    EXPECT_LE(std::abs(feedback.actual_rate), 12.0 + 1e-9);
+
+    ASSERT_TRUE(second.rate_limits);
+    second.rate_limits->rudder = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(manager->sendCommands(second), StatusCode::INVALID_PARAMETER);
+    second.rate_limits->rudder = 0.0;
+    EXPECT_EQ(manager->sendCommands(second), StatusCode::INVALID_PARAMETER);
+    second.rate_limits->rudder = 10.0;
+    second.aileron_left_rate = std::numeric_limits<double>::infinity();
+    EXPECT_EQ(manager->sendCommands(second), StatusCode::INVALID_PARAMETER);
+}
+
+TEST_F(ControlSurfaceDeflectionTest, AdditionResetAndInitializationUseConfiguredNeutral) {
+    RecordProperty("requirements", "FR-FCC-07 FCC-SURF-1.1 FCC-SURF-3.1");
+    ControlSurfaceConfig surface;
+    surface.type = ControlSurfaceType::ELEVATOR_LEFT;
+    surface.limits.neutral_position = -2.0;
+    surface.limits.max_rate_deg_per_sec = 8.0;
+    surface.trim_bias = 4.0;
+    ASSERT_EQ(mixer_->removeSurface(surface.type), StatusCode::OK);
+    ASSERT_EQ(mixer_->addSurface(surface), StatusCode::OK);
+
+    AircraftState state;
+    state.nz = 3.0;
+    const auto first = mixer_->mix({}, state, 0.02);
+    EXPECT_NEAR(first.elevator_left, -1.84, 1e-9);
+    EXPECT_NEAR(first.elevator_left_rate, 8.0, 1e-9);
+    const auto settled = settle(*mixer_, {}, state);
+    EXPECT_NEAR(settled.elevator_left, 2.4, 1e-9);
+    EXPECT_DOUBLE_EQ(settled.elevator_left_rate, 0.0);
+
+    mixer_->reset();
+    EXPECT_NEAR(mixer_->mix({}, state, 0.02, false).elevator_left, -1.84, 1e-9);
+    ASSERT_EQ(mixer_->setTrim(surface.type, -5.0), StatusCode::OK);
+    ASSERT_EQ(mixer_->initialize(), StatusCode::OK);
+    const auto restarted = mixer_->mix({}, state, 0.02);
+    EXPECT_NEAR(restarted.elevator_left, -2.16, 1e-9);
+    EXPECT_NEAR(restarted.elevator_left_rate, -8.0, 1e-9);
+}
+
+TEST_F(ControlSurfaceDeflectionTest, EnablingRateLimitsUsesLastCommandAfterSurfaceUpdate) {
+    RecordProperty("requirements", "FR-FCC-07 FCC-SURF-3.1");
+    AircraftState state;
+    state.airspeed = 150.0;
+    ControlCommands commands;
+    commands.elevator = 0.5;
+    ControlSurfaceConfig surface;
+    surface.type = ControlSurfaceType::ELEVATOR_LEFT;
+    surface.pitch_coefficient = 25.0;
+    surface.limits.rate_limiting_enabled = false;
+    ASSERT_EQ(mixer_->addSurface(surface), StatusCode::OK);
+    const auto first = mixer_->mix(commands, state, 0.02);
+    EXPECT_DOUBLE_EQ(first.elevator_left, 12.5);
+    EXPECT_NEAR(first.elevator_right, 0.3, 1e-9);
+
+    surface.limits.rate_limiting_enabled = true;
+    surface.limits.max_rate_deg_per_sec = 10.0;
+    ASSERT_EQ(mixer_->addSurface(surface), StatusCode::OK);
+    EXPECT_NEAR(mixer_->mix({}, state, 0.02).elevator_left, 12.3, 1e-9);
+    mixer_->reset();
+    mixer_->setRateLimitingEnabled(false);
+    commands.elevator = -2.0;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, -25.0);
+    mixer_->setRateLimitingEnabled(true);
+    EXPECT_NEAR(mixer_->mix({}, state, 0.02).elevator_left, -24.8, 1e-9);
+}
+
+TEST_F(ControlSurfaceDeflectionTest, InvalidSurfaceLimitsCannotReplaceThePositionReference) {
+    RecordProperty("requirements", "FR-FCC-07 FCC-SURF-3.1");
+    ControlSurfaceConfig surface;
+    surface.type = ControlSurfaceType::ELEVATOR_LEFT;
+    surface.limits.neutral_position = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(mixer_->addSurface(surface), StatusCode::INVALID_PARAMETER);
+    surface.limits.neutral_position = 0.0;
+    surface.limits.max_rate_deg_per_sec = -1.0;
+    EXPECT_EQ(mixer_->addSurface(surface), StatusCode::INVALID_PARAMETER);
+    surface.limits.max_rate_deg_per_sec = 15.0;
+    surface.pitch_coefficient = std::numeric_limits<double>::infinity();
+    EXPECT_EQ(mixer_->addSurface(surface), StatusCode::INVALID_PARAMETER);
+    surface.pitch_coefficient = 25.0;
+    surface.use_speed_scheduling = true;
+    surface.max_effectiveness_speed = surface.min_effectiveness_speed;
+    EXPECT_EQ(mixer_->addSurface(surface), StatusCode::INVALID_PARAMETER);
+    surface.use_speed_scheduling = false;
+    EXPECT_EQ(mixer_->setTrim(surface.type, std::numeric_limits<double>::quiet_NaN()),
+              StatusCode::INVALID_PARAMETER);
+
+    ControlCommands commands;
+    commands.elevator = 1.0;
+    ASSERT_NEAR(mixer_->mix(commands, {}, 0.02).elevator_left, 0.3, 1e-9);
+    surface.limits.max_deflection_up = 0.1;
+    EXPECT_EQ(mixer_->addSurface(surface), StatusCode::INVALID_PARAMETER);
+    EXPECT_NEAR(mixer_->mix(commands, {}, 0.02).elevator_left, 0.6, 1e-9);
+}
+
+TEST_F(ControlSurfaceDeflectionTest, RateUsesBoundedElapsedTimeFromTheLatestFrame) {
+    RecordProperty("requirements", "FR-FCC-07 FCC-SURF-3.1");
+    ControlCommands commands;
+    commands.elevator = 1.0;
+    const auto first = mixer_->mix(commands, {}, 0.0005);
+    EXPECT_NEAR(first.elevator_left, 0.0075, 1e-9);
+    auto prior = mixer_->mix(commands, {}, 1.0);
+    EXPECT_NEAR(prior.elevator_left - first.elevator_left, 1.5, 1e-9);
+    for (double dt : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                      std::numeric_limits<double>::infinity()}) {
+        const auto current = mixer_->mix(commands, {}, dt);
+        const auto elapsed = std::chrono::duration<double>(current.timestamp - prior.timestamp);
+        const double expected_step = 15.0 * std::clamp(elapsed.count(), 0.001, 0.1);
+        EXPECT_NEAR(current.elevator_left - prior.elevator_left, expected_step, 1e-9);
+        EXPECT_NEAR(current.elevator_left_rate, 15.0, 1e-9);
+        prior = current;
+    }
 }
 
 /**
@@ -199,11 +398,7 @@ TEST_F(ControlSurfaceDeflectionTest, PositionLimitsEnforcement) {
     commands.aileron = -2.0;
     commands.rudder = 1.5;
 
-    // Mix multiple times to allow rate limiting to settle
-    ControlSurfaceDeflections deflections;
-    for (int i = 0; i < 100; i++) {
-        deflections = mixer_->mix(commands, state, 0.02);
-    }
+    const auto deflections = settle(*mixer_, commands, state);
 
     // Verify deflections are within physical limits
     // Elevator limits: ±25 degrees
@@ -240,19 +435,16 @@ TEST_F(ControlSurfaceDeflectionTest, GainSchedulingWithAirspeed) {
     AircraftState low_speed_state;
     low_speed_state.airspeed = 60.0;
 
-    ControlSurfaceDeflections low_speed_deflections = mixer_->mix(commands, low_speed_state, 0.02);
+    const auto low_speed_deflections = settle(*mixer_, commands, low_speed_state);
 
     // High airspeed
     AircraftState high_speed_state;
     high_speed_state.airspeed = 250.0;
 
-    ControlSurfaceDeflections high_speed_deflections = mixer_->mix(commands, high_speed_state, 0.02);
+    const auto high_speed_deflections = settle(*mixer_, commands, high_speed_state);
 
-    // At high speed, surfaces are more effective, so deflections might be reduced
-    // or at low speed, effectiveness is reduced, so we get reduced response
-    // The exact behavior depends on gain scheduling implementation
-    EXPECT_GT(high_speed_deflections.elevator_left, 0.0);
-    EXPECT_GT(low_speed_deflections.elevator_left, 0.0);
+    EXPECT_NEAR(high_speed_deflections.elevator_left, 12.5, 1e-9);
+    EXPECT_NEAR(low_speed_deflections.elevator_left, 10.25, 1e-9);
 }
 
 /**
@@ -275,7 +467,7 @@ TEST_F(ControlSurfaceDeflectionTest, TrimBiasApplication) {
     AircraftState state;
     state.airspeed = 150.0;
 
-    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+    const auto deflections = settle(*mixer_, commands, state);
 
     // With 2 degree trim, neutral command should result in ~2 degree deflection
     EXPECT_NEAR(deflections.elevator_left, 2.0, 0.5);
@@ -295,7 +487,7 @@ TEST_F(ControlSurfaceDeflectionTest, CombinedAxisCommands) {
     AircraftState state;
     state.airspeed = 150.0;
 
-    ControlSurfaceDeflections deflections = mixer_->mix(commands, state, 0.02);
+    const auto deflections = settle(*mixer_, commands, state);
 
     // All surfaces should have non-zero deflections
     EXPECT_NE(deflections.elevator_left, 0.0);
@@ -324,11 +516,7 @@ TEST_F(ControlSurfaceDeflectionTest, SaturationDetection) {
     AircraftState state;
     state.airspeed = 150.0;
 
-    // Mix multiple times to reach saturation
-    ControlSurfaceDeflections deflections;
-    for (int i = 0; i < 100; i++) {
-        deflections = mixer_->mix(commands, state, 0.02);
-    }
+    const auto deflections = settle(*mixer_, commands, state);
 
     // Check if saturation is detected
     EXPECT_TRUE(mixer_->isSaturated());
@@ -391,7 +579,10 @@ TEST_F(ControlSurfaceDeflectionTest, ElevonMixing) {
     AircraftState state;
     state.airspeed = 150.0;
 
-    ControlSurfaceDeflections deflections = flying_wing_mixer->mix(commands, state, 0.02);
+    const auto first = flying_wing_mixer->mix(commands, state, 0.02);
+    EXPECT_NEAR(first.elevon_left, 0.4, 1e-9);
+    EXPECT_NEAR(first.elevon_right, 0.4, 1e-9);
+    const auto deflections = settle(*flying_wing_mixer, commands, state);
 
     // Both elevons should deflect, but differently due to mixing
     EXPECT_NE(deflections.elevon_left, 0.0);

@@ -5,6 +5,7 @@
 #include <numeric>
 #include <sstream>
 #include <iomanip>
+#include <limits>
 #include <cmath>
 #include <set>
 #include <utility>
@@ -40,22 +41,28 @@ using Frame = ControlSurfaceDeflections;
 struct SurfaceFields {
     Degrees Frame::*position;
     Degrees Frame::*rate = nullptr;
+    DegreesPerSecond ControlSurfaceRateLimits::*limit = nullptr;
+
+    std::optional<DegreesPerSecond> rateLimit(const Frame& frame) const noexcept {
+        if (!frame.rate_limits || !limit) return std::nullopt;
+        return (*frame.rate_limits).*limit;
+    }
 };
 
 constexpr SurfaceFields surfaceFields(ControlSurfaceType type) {
     switch (type) {
         case ControlSurfaceType::ELEVATOR_LEFT:
-            return {&Frame::elevator_left, &Frame::elevator_left_rate};
+            return {&Frame::elevator_left, &Frame::elevator_left_rate, &ControlSurfaceRateLimits::elevator};
         case ControlSurfaceType::ELEVATOR_RIGHT:
-            return {&Frame::elevator_right, &Frame::elevator_right_rate};
+            return {&Frame::elevator_right, &Frame::elevator_right_rate, &ControlSurfaceRateLimits::elevator};
         case ControlSurfaceType::HORIZONTAL_STABILIZER:
             return {&Frame::horizontal_stabilizer};
         case ControlSurfaceType::AILERON_LEFT:
-            return {&Frame::aileron_left, &Frame::aileron_left_rate};
+            return {&Frame::aileron_left, &Frame::aileron_left_rate, &ControlSurfaceRateLimits::aileron};
         case ControlSurfaceType::AILERON_RIGHT:
-            return {&Frame::aileron_right, &Frame::aileron_right_rate};
+            return {&Frame::aileron_right, &Frame::aileron_right_rate, &ControlSurfaceRateLimits::aileron};
         case ControlSurfaceType::RUDDER_UPPER:
-            return {&Frame::rudder_upper, &Frame::rudder_rate};
+            return {&Frame::rudder_upper, &Frame::rudder_rate, &ControlSurfaceRateLimits::rudder};
         case ControlSurfaceType::RUDDER_LOWER:
             return {&Frame::rudder_lower};
         case ControlSurfaceType::SPOILER_LEFT:
@@ -597,9 +604,11 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
     }
     // Reject malformed frames before writing any part of a command to a driver.
     for (const auto& binding : actuator_map_) {
-        const auto position = surfaceFields(binding.first).position;
-        if (!position || !std::isfinite((deflections.*position) * kCommandScale) ||
-            (last_accepted && !validReference(last_accepted->*position))) {
+        const auto fields = surfaceFields(binding.first);
+        const auto limit = fields.rateLimit(deflections);
+        if (!fields.position || !std::isfinite((deflections.*fields.position) * kCommandScale) ||
+            (limit && (!std::isfinite(*limit) || *limit <= 0.0 || !std::isfinite(deflections.*fields.rate))) ||
+            (last_accepted && !validReference(last_accepted->*fields.position))) {
             invalidateCommands();
             return StatusCode::INVALID_PARAMETER;
         }
@@ -610,6 +619,7 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
     }
     ControlSurfaceDeflections reference;
     reference.timestamp = TimePoint{};
+    reference.rate_limits = deflections.rate_limits;
     reference.elevator_saturated = deflections.elevator_saturated;
     reference.aileron_saturated = deflections.aileron_saturated;
     reference.rudder_saturated = deflections.rudder_saturated;
@@ -634,10 +644,19 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
             ? limitFailoverDeflection(requested, history.position, constrained)
             : requested;
         auto command = createActuatorCommand(history, target, command_start);
+        // Position rounding can increase the apparent rate between accepted commands.
+        auto max_rate = std::numeric_limits<DegreesPerSecond>::max();
         for (const auto& actuator : actuators) {
-            const auto max_rate = actuator->getConfig().max_rate;
-            command.rate = std::clamp(command.rate, -max_rate, max_rate);
+            max_rate = std::min(max_rate, actuator->getConfig().max_rate);
         }
+        if (const auto limit = fields.rateLimit(deflections)) {
+            max_rate = std::min(max_rate, *limit);
+            command.rate_limit = max_rate;
+            if (history.timestamp == TimePoint{} && command.position != history.position) {
+                command.rate = deflections.*fields.rate;
+            }
+        }
+        command.rate = std::clamp(command.rate, -max_rate, max_rate);
 
         const size_t surface_begin = path_index;
         size_t accepted_paths = 0;

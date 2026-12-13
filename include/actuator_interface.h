@@ -6,6 +6,7 @@
 #include "actuator_type.h"
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <functional>
 #include <map>
@@ -48,6 +49,7 @@ enum class ActuatorHealth {
 struct ActuatorCommand {
     double position;                  // Commanded position (-1.0 to 1.0 or degrees)
     double rate;                      // Commanded rate (units/second)
+    std::optional<double> rate_limit;  // Aircraft limit in the same units as rate
     double force;                     // Normalized force command for actuators using normalized force control
     bool engage;                      // Engage/disengage command
     std::chrono::steady_clock::time_point timestamp;

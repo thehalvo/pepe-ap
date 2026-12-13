@@ -9,6 +9,7 @@
 #include <map>
 #include <chrono>
 #include <mutex>
+#include <optional>
 
 namespace ap {
 
@@ -56,6 +57,12 @@ struct ControlSurfaceConfig {
     ControlSurfaceConfig() : type(ControlSurfaceType::CUSTOM), name("UNKNOWN") {}
 };
 
+struct ControlSurfaceRateLimits {
+    DegreesPerSecond elevator;
+    DegreesPerSecond aileron;
+    DegreesPerSecond rudder;
+};
+
 /**
  * @brief Output structure containing actual control surface deflection angles
  */
@@ -87,6 +94,8 @@ struct ControlSurfaceDeflections {
     Degrees aileron_left_rate = 0.0;
     Degrees aileron_right_rate = 0.0;
     Degrees rudder_rate = 0.0;
+    // Keep the profile limits with the frame through actuator position rounding.
+    std::optional<ControlSurfaceRateLimits> rate_limits;
 
     // Saturation flags for certification evidence
     bool elevator_saturated = false;
@@ -138,7 +147,7 @@ public:
      * @brief Convert control commands to actual surface deflections
      * @param commands Normalized control commands from control laws
      * @param state Current aircraft state (for gain scheduling)
-     * @param dt Time delta since last execution
+     * @param dt Elapsed seconds. Nonpositive or nonfinite values use the steady clock.
      * @return Control surface deflections in degrees
      */
     ControlSurfaceDeflections mix(const ControlCommands& commands,
@@ -238,15 +247,13 @@ private:
 
     /**
      * @brief Apply rate limiting to deflection command
-     * @param surface_type Surface type
      * @param commanded_deflection Desired deflection
      * @param previous_deflection Previous deflection
      * @param max_rate Maximum rate (deg/s)
      * @param dt Time delta
      * @return Rate-limited deflection
      */
-    Degrees applyRateLimiting(ControlSurfaceType surface_type,
-                              Degrees commanded_deflection,
+    Degrees applyRateLimiting(Degrees commanded_deflection,
                               Degrees previous_deflection,
                               Degrees max_rate,
                               double dt) const;
@@ -285,24 +292,20 @@ private:
      * @param type Surface type
      * @param deflections Output structure
      * @param value Deflection value
+     * @param rate Signed change in degrees per second
      */
     void mapToOutput(ControlSurfaceType type,
                      ControlSurfaceDeflections& deflections,
-                     Degrees value) const;
+                     Degrees value, Degrees rate) const;
 
     /**
      * @brief Get previous deflection for rate limiting
      * @param type Surface type
-     * @return Previous deflection value
+     * @return Last command or the configured neutral before the first command
      */
     Degrees getPreviousDeflection(ControlSurfaceType type) const;
 
-    /**
-     * @brief Store current deflection for next iteration
-     * @param type Surface type
-     * @param value Current deflection value
-     */
-    void storePreviousDeflection(ControlSurfaceType type, Degrees value);
+    void resetState();
 
     // Aircraft configuration
     AircraftConfiguration aircraft_config_;
@@ -313,8 +316,7 @@ private:
     std::map<ControlSurfaceType, ControlSurfaceConfig> surface_configs_;
 
     // Previous deflections for rate limiting
-    std::map<ControlSurfaceType, Degrees> previous_deflections_;
-    std::map<ControlSurfaceType, bool> has_previous_deflection_;
+    std::map<ControlSurfaceType, std::optional<Degrees>> previous_deflections_;
 
     // Previous timestamp for dt calculation
     TimePoint last_update_time_;

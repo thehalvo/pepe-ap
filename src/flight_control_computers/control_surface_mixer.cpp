@@ -57,34 +57,17 @@ ControlSurfaceMixer::ControlSurfaceMixer(const AircraftConfiguration& config)
       initialized_(false),
       total_mix_calls_(0),
       saturation_events_(0),
-      rate_limit_events_(0) {
-    last_update_time_ = std::chrono::steady_clock::now();
-}
+      rate_limit_events_(0) {}
 
 // Initialize the mixer
 StatusCode ControlSurfaceMixer::initialize() {
     AP_REQUIREMENT_TRACE("FCC-SURF-1.1", "Initialize control surface mixer with aircraft-specific configuration");
-    AP_REQUIREMENT_TRACE("FCC-SURF-1.2", "Configure rate limiting per DO-178C requirements (10-20 deg/s)");
+    AP_REQUIREMENT_TRACE("FCC-SURF-1.2", "Apply the configured surface rates from the first command");
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing Control Surface Mixer");
     std::unique_lock<std::mutex> lock(configuration_mutex_);
 
-    // Reset all tracking structures
-    previous_deflections_.clear();
-    has_previous_deflection_.clear();
-    saturation_status_.clear();
-
-    for (const auto& [surface_type, config] : surface_configs_) {
-        previous_deflections_[surface_type] = config.limits.neutral_position;
-        has_previous_deflection_[surface_type] = false;
-        saturation_status_[surface_type] = false;
-    }
-
-    // Initialize metrics
-    total_mix_calls_ = 0;
-    saturation_events_ = 0;
-    rate_limit_events_ = 0;
-
+    resetState();
     initialized_ = true;
     lock.unlock();
 
@@ -112,7 +95,7 @@ StatusCode ControlSurfaceMixer::setAircraftConfiguration(const AircraftConfigura
         for (auto& surface : surfaces) {
             auto [current, inserted] = surface_configs_.try_emplace(surface.type);
             if (inserted && initialized_) {
-                previous_deflections_[surface.type] = surface.limits.neutral_position;
+                previous_deflections_[surface.type].reset();
                 saturation_status_[surface.type] = false;
             }
             surface.trim_bias = current->second.trim_bias;
@@ -192,6 +175,7 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
     AP_REQUIREMENT_TRACE("FCC-SURF-2.1", "Convert normalized control commands to surface deflection angles");
     AP_REQUIREMENT_TRACE("FCC-SURF-2.2", "Apply rate limiting to all control surface commands");
     AP_REQUIREMENT_TRACE("FCC-SURF-2.3", "Enforce physical position limits for all surfaces");
+    AP_REQUIREMENT_TRACE("FR-FCC-07", "Limit motion from neutral on the first command and from each subsequent position");
 
     std::unique_lock<std::mutex> lock(configuration_mutex_);
     if (!initialized_) {
@@ -202,101 +186,66 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
 
     total_mix_calls_++;
 
-    // Create output structure
     ControlSurfaceDeflections deflections;
-    deflections.timestamp = std::chrono::steady_clock::now();
-
-    // Calculate time delta if not provided
-    if (dt <= 0.0) {
-        auto now = std::chrono::steady_clock::now();
-        dt = std::chrono::duration<double>(now - last_update_time_).count();
-        last_update_time_ = now;
+    if (conventional_) {
+        const auto& profile = aircraft_config_.control_surfaces;
+        deflections.rate_limits = ControlSurfaceRateLimits{
+            profile.elevator.max_rate_deg_per_sec,
+            profile.aileron.max_rate_deg_per_sec,
+            profile.rudder.max_rate_deg_per_sec};
     }
-
-    // Limit dt to reasonable values (prevent issues on first call or timing glitches)
-    dt = std::clamp(dt, 0.001, 0.1);  // 1ms to 100ms
+    if (!std::isfinite(dt) || dt <= 0.0) {
+        const auto elapsed = deflections.timestamp - last_update_time_;
+        dt = std::max(0.001, std::chrono::duration<double>(elapsed).count());
+    }
+    last_update_time_ = deflections.timestamp;
+    dt = std::min(dt, 0.1);
 
     // Process each configured surface
     for (const auto& [surface_type, config] : surface_configs_) {
-        // Step 1: Compute base deflection from mixing coefficients
-        Degrees base_deflection = computeBaseDeflection(config, commands);
-
-        // Step 2: Apply gain scheduling based on airspeed
+        const Degrees base_deflection = computeBaseDeflection(config, commands);
         const auto speed = state_available ? state.airspeed : config.min_effectiveness_speed;
-        Degrees scheduled_deflection = applyGainScheduling(config, base_deflection, speed);
+        const Degrees scheduled_deflection = applyGainScheduling(config, base_deflection, speed);
 
-        // Step 3: Add trim bias
-        Degrees trimmed_deflection = scheduled_deflection + config.trim_bias;
-        // Without a current observation, use the configured conservative target
-        // and retain the slew limit from the previous surface position.
-        if (!state_available && load_factor_limiting_enabled_ &&
-            config.limits.load_factor_limiting_enabled) {
-            trimmed_deflection = applyLoadFactorLimits(
-                trimmed_deflection, config.limits, config.limits.max_load_factor);
+        // Apply trim and load protection to the target so neither can bypass the rate limit.
+        Degrees target = scheduled_deflection + config.trim_bias;
+        if (load_factor_limiting_enabled_ && config.limits.load_factor_limiting_enabled) {
+            const double load = state_available ? 1.0 + state.nz : config.limits.max_load_factor;
+            target = applyLoadFactorLimits(target, config.limits, load);
         }
 
-        // Step 4: Get previous deflection for rate limiting
-        Degrees previous_deflection = getPreviousDeflection(surface_type);
-        const bool has_previous_deflection =
-            has_previous_deflection_[surface_type];
-
-        // Step 5: Apply rate limiting if enabled
-        Degrees rate_limited_deflection = trimmed_deflection;
-        if (has_previous_deflection && rate_limiting_enabled_ &&
-            config.limits.rate_limiting_enabled) {
+        const Degrees previous_deflection = getPreviousDeflection(surface_type);
+        Degrees rate_limited_deflection = target;
+        if (rate_limiting_enabled_ && config.limits.rate_limiting_enabled) {
             rate_limited_deflection = applyRateLimiting(
-                surface_type,
-                trimmed_deflection,
-                previous_deflection,
-                config.limits.max_rate_deg_per_sec,
-                dt);
-
-            if (std::abs(rate_limited_deflection - trimmed_deflection) > 0.01) {
+                target, previous_deflection, config.limits.max_rate_deg_per_sec, dt);
+            if (rate_limited_deflection != target) {
                 rate_limit_events_++;
             }
         }
 
-        // Step 6: Apply load factor limits if enabled
-        Degrees load_limited_deflection = rate_limited_deflection;
-        if (state_available && load_factor_limiting_enabled_ &&
-            config.limits.load_factor_limiting_enabled) {
-            load_limited_deflection = applyLoadFactorLimits(
-                rate_limited_deflection,
-                config.limits,
-                1.0 + state.nz);
-        }
-
-        // Step 7: Apply position limits
-        Degrees final_deflection = applyPositionLimits(load_limited_deflection, config.limits);
-
-        // Step 8: Check for saturation
-        bool saturated = checkSaturation(final_deflection, config.limits);
+        const Degrees final_deflection = applyPositionLimits(rate_limited_deflection, config.limits);
+        const bool saturated = checkSaturation(final_deflection, config.limits);
         saturation_status_[surface_type] = saturated;
         if (saturated) {
             saturation_events_++;
         }
 
-        // Step 9: Calculate rate for output
-        Degrees rate = (final_deflection - previous_deflection) / dt;
-
-        // Step 10: Store for next iteration
-        storePreviousDeflection(surface_type, final_deflection);
-        has_previous_deflection_[surface_type] = true;
-
-        // Step 11: Map to output structure
-        mapToOutput(surface_type, deflections, final_deflection);
+        const Degrees rate = (final_deflection - previous_deflection) / dt;
+        previous_deflections_.at(surface_type) = final_deflection;
+        mapToOutput(surface_type, deflections, final_deflection, rate);
     }
 
-    // Set saturation flags in output
+    const auto saturated = [this](ControlSurfaceType type) {
+        const auto entry = saturation_status_.find(type);
+        return entry != saturation_status_.end() && entry->second;
+    };
     deflections.elevator_saturated =
-        saturation_status_[ControlSurfaceType::ELEVATOR_LEFT] ||
-        saturation_status_[ControlSurfaceType::ELEVATOR_RIGHT];
+        saturated(ControlSurfaceType::ELEVATOR_LEFT) || saturated(ControlSurfaceType::ELEVATOR_RIGHT);
     deflections.aileron_saturated =
-        saturation_status_[ControlSurfaceType::AILERON_LEFT] ||
-        saturation_status_[ControlSurfaceType::AILERON_RIGHT];
+        saturated(ControlSurfaceType::AILERON_LEFT) || saturated(ControlSurfaceType::AILERON_RIGHT);
     deflections.rudder_saturated =
-        saturation_status_[ControlSurfaceType::RUDDER_UPPER] ||
-        saturation_status_[ControlSurfaceType::RUDDER_LOWER];
+        saturated(ControlSurfaceType::RUDDER_UPPER) || saturated(ControlSurfaceType::RUDDER_LOWER);
 
     return deflections;
 }
@@ -364,24 +313,15 @@ Degrees ControlSurfaceMixer::applyGainScheduling(const ControlSurfaceConfig& con
 }
 
 // Apply rate limiting
-Degrees ControlSurfaceMixer::applyRateLimiting(ControlSurfaceType surface_type,
-                                                Degrees commanded_deflection,
+Degrees ControlSurfaceMixer::applyRateLimiting(Degrees commanded_deflection,
                                                 Degrees previous_deflection,
                                                 Degrees max_rate,
                                                 double dt) const {
     AP_REQUIREMENT_TRACE("FCC-SURF-3.1", "Enforce control surface rate limits per DO-178C");
 
-    // Calculate maximum change allowed in this time step
-    Degrees max_change = max_rate * dt;
-
-    // Calculate desired change
-    Degrees desired_change = commanded_deflection - previous_deflection;
-
-    // Limit the change
-    Degrees limited_change = std::clamp(desired_change, -max_change, max_change);
-
-    // Return rate-limited deflection
-    return previous_deflection + limited_change;
+    const Degrees max_change = max_rate * dt;
+    return std::clamp(commanded_deflection, previous_deflection - max_change,
+                      previous_deflection + max_change);
 }
 
 // Apply position limits
@@ -421,25 +361,30 @@ bool ControlSurfaceMixer::checkSaturation(Degrees deflection,
 // Map surface type to output structure
 void ControlSurfaceMixer::mapToOutput(ControlSurfaceType type,
                                       ControlSurfaceDeflections& deflections,
-                                      Degrees value) const {
+                                      Degrees value, Degrees rate) const {
     switch (type) {
         case ControlSurfaceType::ELEVATOR_LEFT:
             deflections.elevator_left = value;
+            deflections.elevator_left_rate = rate;
             break;
         case ControlSurfaceType::ELEVATOR_RIGHT:
             deflections.elevator_right = value;
+            deflections.elevator_right_rate = rate;
             break;
         case ControlSurfaceType::HORIZONTAL_STABILIZER:
             deflections.horizontal_stabilizer = value;
             break;
         case ControlSurfaceType::AILERON_LEFT:
             deflections.aileron_left = value;
+            deflections.aileron_left_rate = rate;
             break;
         case ControlSurfaceType::AILERON_RIGHT:
             deflections.aileron_right = value;
+            deflections.aileron_right_rate = rate;
             break;
         case ControlSurfaceType::RUDDER_UPPER:
             deflections.rudder_upper = value;
+            deflections.rudder_rate = rate;
             break;
         case ControlSurfaceType::RUDDER_LOWER:
             deflections.rudder_lower = value;
@@ -469,30 +414,47 @@ void ControlSurfaceMixer::mapToOutput(ControlSurfaceType type,
 
 // Get previous deflection
 Degrees ControlSurfaceMixer::getPreviousDeflection(ControlSurfaceType type) const {
-    auto it = previous_deflections_.find(type);
-    if (it != previous_deflections_.end()) {
-        return it->second;
+    const auto previous = previous_deflections_.find(type);
+    if (previous != previous_deflections_.end() && previous->second) {
+        return *previous->second;
     }
-    return 0.0;  // Default to neutral if no previous value
-}
-
-// Store previous deflection
-void ControlSurfaceMixer::storePreviousDeflection(ControlSurfaceType type, Degrees value) {
-    previous_deflections_[type] = value;
+    const auto surface = surface_configs_.find(type);
+    return surface == surface_configs_.end() ? 0.0 : surface->second.limits.neutral_position;
 }
 
 // Add surface configuration
 StatusCode ControlSurfaceMixer::addSurface(const ControlSurfaceConfig& config) {
     std::unique_lock<std::mutex> lock(configuration_mutex_);
-    if (config.limits.load_factor_limiting_enabled &&
-        (!std::isfinite(config.limits.max_deflection_at_max_load) ||
-         config.limits.max_deflection_at_max_load <= 0.0 ||
-         !std::isfinite(config.limits.max_load_factor) || config.limits.max_load_factor <= 0.0)) {
+    const auto& limits = config.limits;
+    const auto in_range = [&limits](Degrees position) {
+        return std::isfinite(position) && position >= limits.max_deflection_down &&
+               position <= limits.max_deflection_up;
+    };
+    const auto prior = previous_deflections_.find(config.type);
+    if (!std::isfinite(limits.max_deflection_down) || !std::isfinite(limits.max_deflection_up) ||
+        limits.max_deflection_down >= limits.max_deflection_up ||
+        !in_range(limits.neutral_position) || !std::isfinite(limits.max_rate_deg_per_sec) ||
+        limits.max_rate_deg_per_sec < 0.0 ||
+        (prior != previous_deflections_.end() && prior->second && !in_range(*prior->second))) {
         return StatusCode::INVALID_PARAMETER;
     }
+    if (limits.load_factor_limiting_enabled &&
+        (!std::isfinite(limits.max_deflection_at_max_load) ||
+         limits.max_deflection_at_max_load <= 0.0 ||
+         !std::isfinite(limits.max_load_factor) || limits.max_load_factor <= 0.0)) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    if (!std::isfinite(config.trim_bias) || !std::isfinite(config.pitch_coefficient) ||
+        !std::isfinite(config.roll_coefficient) || !std::isfinite(config.yaw_coefficient) ||
+        !std::isfinite(config.roll_pitch_coupling) || !std::isfinite(config.pitch_roll_coupling) ||
+        (config.use_speed_scheduling &&
+         (!std::isfinite(config.min_effectiveness_speed) || !std::isfinite(config.max_effectiveness_speed) ||
+          config.min_effectiveness_speed >= config.max_effectiveness_speed))) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+
     surface_configs_[config.type] = config;
-    previous_deflections_[config.type] = config.limits.neutral_position;
-    has_previous_deflection_[config.type] = false;
+    previous_deflections_.try_emplace(config.type);
     saturation_status_[config.type] = false;
     lock.unlock();
 
@@ -507,13 +469,13 @@ StatusCode ControlSurfaceMixer::removeSurface(ControlSurfaceType type) {
     std::lock_guard<std::mutex> lock(configuration_mutex_);
     surface_configs_.erase(type);
     previous_deflections_.erase(type);
-    has_previous_deflection_.erase(type);
     saturation_status_.erase(type);
     return StatusCode::OK;
 }
 
 // Set trim
 StatusCode ControlSurfaceMixer::setTrim(ControlSurfaceType type, Degrees trim_degrees) {
+    if (!std::isfinite(trim_degrees)) return StatusCode::INVALID_PARAMETER;
     std::lock_guard<std::mutex> lock(configuration_mutex_);
     auto it = surface_configs_.find(type);
     if (it == surface_configs_.end()) {
@@ -537,12 +499,16 @@ Degrees ControlSurfaceMixer::getTrim(ControlSurfaceType type) const {
 // Reset all surfaces
 void ControlSurfaceMixer::reset() {
     std::lock_guard<std::mutex> lock(configuration_mutex_);
-    for (auto& [type, config] : surface_configs_) {
-        previous_deflections_[type] = config.limits.neutral_position;
-        has_previous_deflection_[type] = false;
+    resetState();
+}
+
+void ControlSurfaceMixer::resetState() {
+    for (const auto& [type, config] : surface_configs_) {
+        previous_deflections_[type].reset();
         saturation_status_[type] = false;
     }
 
+    last_update_time_ = std::chrono::steady_clock::now();
     total_mix_calls_ = 0;
     saturation_events_ = 0;
     rate_limit_events_ = 0;
