@@ -2,7 +2,9 @@
 #include "gmock/gmock.h"
 #include "dual_redundant_fcc_architecture.h"
 #include "input_data_mismatch_detector.h"
+#include "enhanced_channel_voting_mechanism.h"
 #include "test_utils.h"
+#include <limits>
 #include <thread>
 #include <chrono>
 
@@ -25,7 +27,7 @@ protected:
         config_.transient_suppression_ms = 50.0;
         config_.require_independent_physical_channels = true;
         config_.physical_channels =
-            TestUtils::createDualPhysicalChannelConfigurations();
+            ap::test::TestUtils::createDualPhysicalChannelConfigurations();
 
         // Create architecture
         fcc_architecture_ = std::make_unique<DualRedundantFCCArchitecture>(config_);
@@ -226,7 +228,9 @@ TEST_F(DualRedundantFCCArchitectureTest, TransientSuppressionDuringFailover) {
     AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
 
     // Get baseline commands
+    RecordProperty("requirements", "FR-FCC-03 SR-FCC-05 SR-FCC-07 VR-FCC-04");
     ControlCommands baseline = fcc_architecture_->processSensorData(sensor_data, mode);
+    ASSERT_TRUE(baseline.valid);
 
     // Force switchover
     bool success = fcc_architecture_->forceManualSwitchover();
@@ -235,7 +239,9 @@ TEST_F(DualRedundantFCCArchitectureTest, TransientSuppressionDuringFailover) {
     // Commands during switchover should be smoothly transitioned
     std::vector<ControlCommands> transient_commands;
     for (int i = 0; i < 10; i++) {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
         ControlCommands cmd = fcc_architecture_->processSensorData(sensor_data, mode);
+        EXPECT_TRUE(cmd.valid) << "Transfer sample " << i;
         transient_commands.push_back(cmd);
         std::this_thread::sleep_for(10ms);
     }
@@ -250,6 +256,67 @@ TEST_F(DualRedundantFCCArchitectureTest, TransientSuppressionDuringFailover) {
         EXPECT_LT(elevator_change, 2.0) << "Large elevator jump during transient";
         EXPECT_LT(aileron_change, 2.0) << "Large aileron jump during transient";
     }
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, RetainsGuidanceAndRevokesInvalidInputDuringTransfer) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-04 SR-FCC-05 SR-FCC-09 VR-FCC-04");
+    ASSERT_EQ(fcc_architecture_->initialize(), StatusCode::OK);
+    auto sensor = createTestSensorData();
+    const auto sample = [&] {
+        sensor.timestamp = std::chrono::steady_clock::now();
+        return fcc_architecture_->processSensorData(sensor, AutopilotMode::GO_AROUND);
+    };
+    const auto before = sample();
+    ASSERT_TRUE(before.valid);
+    ASSERT_GT(before.pitch_angle_command, 0.0);
+    ASSERT_TRUE(fcc_architecture_->forceManualSwitchover());
+    const auto transfer = sample();
+    EXPECT_TRUE(transfer.valid);
+    EXPECT_DOUBLE_EQ(transfer.pitch_angle_command, before.pitch_angle_command);
+
+    sensor.airspeed_knots = sensor.state.airspeed = 0.0;
+    const auto invalid = sample();
+    EXPECT_FALSE(invalid.valid);
+    EXPECT_DOUBLE_EQ(invalid.elevator, 0.0);
+    sensor.airspeed_knots = sensor.state.airspeed = 250.0;
+    EXPECT_TRUE(sample().valid);
+}
+
+TEST_F(DualRedundantFCCArchitectureTest, RejectsInvalidTransferIntervals) {
+    RecordProperty("requirements", "FR-FCC-03 SR-FCC-05 SR-FCC-07");
+    for (const double interval : {-1.0, std::numeric_limits<double>::infinity(),
+                                  std::numeric_limits<double>::quiet_NaN()}) {
+        config_.transient_suppression_ms = interval;
+        DualRedundantFCCArchitecture invalid(config_);
+        EXPECT_EQ(invalid.initialize(), StatusCode::ERROR_INVALID_PARAMETER);
+    }
+}
+
+TEST(FCCChannelVoteTest, TransfersOnlyThePitchSelectedByEveryContributor) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-03 FR-FCC-04 IR-FCC-05 SR-FCC-02");
+    FCCChannelVote vote;
+    vote.commands.valid = true;
+    vote.contributors = 3U;
+    std::vector<ControlCommands> channels(2);
+    for (auto& output : channels) {
+        output.valid = true;
+        output.pitch = output.pitch_angle_command = 15.0;
+    }
+    EXPECT_TRUE(vote.retainGoAroundReference(channels, {0, 1}));
+    EXPECT_DOUBLE_EQ(vote.commands.pitch_angle_command, 15.0);
+    EXPECT_DOUBLE_EQ(vote.commands.pitch, 15.0);
+    EXPECT_FALSE(vote.retainGoAroundReference(channels, {0}));
+    EXPECT_FALSE(vote.retainGoAroundReference(channels, {0, 0}));
+    EXPECT_FALSE(vote.retainGoAroundReference(channels, {0, 2}));
+    channels[0].pitch = channels[0].pitch_angle_command = 10.0;
+    EXPECT_FALSE(vote.retainGoAroundReference(channels, {0, 1}));
+    vote.contributors = 2U;
+    EXPECT_TRUE(vote.retainGoAroundReference(channels, {0, 1}));
+    EXPECT_DOUBLE_EQ(vote.commands.pitch, 15.0);
+    channels[1].pitch = 10.0;
+    EXPECT_FALSE(vote.retainGoAroundReference(channels, {0, 1}));
+    channels[1].pitch = channels[1].pitch_angle_command = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(vote.retainGoAroundReference(channels, {0, 1}));
 }
 
 TEST_F(DualRedundantFCCArchitectureTest, PerformanceUnderLoad) {
@@ -389,13 +456,13 @@ TEST_F(InputDataMismatchDetectorTest, SensorHealthAssessment) {
 
 TEST_F(InputDataMismatchDetectorTest, AdaptiveThresholdUpdate) {
     // Update thresholds for different flight phases
-    EnvironmentalConditions conditions;
-    conditions.turbulence_level = 0.0;
+    ap::sensors::validation::EnvironmentalConditions conditions{};
+    conditions.turbulence_intensity = 0.0;
 
     detector_->updateAdaptiveThresholds(FlightPhase::CRUISE, conditions);
 
     // Turbulent conditions should increase thresholds
-    conditions.turbulence_level = 0.8;
+    conditions.turbulence_intensity = 0.8;
     detector_->updateAdaptiveThresholds(FlightPhase::CLIMB, conditions);
 
     // Verify detection is less sensitive in turbulence
@@ -423,18 +490,30 @@ protected:
         ASSERT_EQ(voter_->initialize(3), StatusCode::OK);  // 3 channels
     }
 
-    std::vector<ControlCommands> createCommands(
+    std::vector<ControlCommands> commandsFromPercent(
         std::vector<std::tuple<double, double, double, double>> values) {
         std::vector<ControlCommands> commands;
         for (const auto& [elev, ail, rud, thr] : values) {
             ControlCommands cmd;
-            cmd.elevator = elev;
-            cmd.aileron = ail;
-            cmd.rudder = rud;
-            cmd.throttle = thr;
+            cmd.elevator = elev / 100.0;
+            cmd.aileron = ail / 100.0;
+            cmd.rudder = rud / 100.0;
+            cmd.throttle = thr / 100.0;
+            cmd.valid = true;
             commands.push_back(cmd);
         }
         return commands;
+    }
+
+    static std::vector<CrossChannelData> snapshots(const std::vector<ControlCommands>& commands) {
+        std::vector<CrossChannelData> result(commands.size());
+        for (size_t i = 0; i < commands.size(); ++i) {
+            result[i].valid = true;
+            result[i].input_sequence = 4;
+            result[i].commands = commands[i];
+            result[i].timestamp = std::chrono::steady_clock::now();
+        }
+        return result;
     }
 
 protected:
@@ -442,38 +521,90 @@ protected:
 };
 
 TEST_F(EnhancedChannelVotingMechanismTest, UnanimousVotingHighConfidence) {
-    auto commands = createCommands({
+    auto commands = commandsFromPercent({
         {5.0, 0.0, 0.0, 50.0},
         {5.0, 0.0, 0.0, 50.0},
         {5.0, 0.0, 0.0, 50.0}
     });
 
-    std::vector<CrossChannelData> channel_data(3);
+    auto channel_data = snapshots(commands);
     std::vector<int> active_channels = {0, 1, 2};
     std::vector<InputDataMismatch> mismatches;  // No mismatches
 
     auto result = voter_->voteOnCommands(commands, channel_data,
                                        active_channels, mismatches);
+    ASSERT_TRUE(result.voted_commands.valid);
 
     EXPECT_EQ(result.confidence, VotingConfidence::HIGH);
     EXPECT_NEAR(result.consensus_score, 1.0, 0.1);
-    EXPECT_NEAR(result.voted_commands.elevator, 5.0, 0.01);
-    EXPECT_NEAR(result.voted_commands.aileron, 0.0, 0.01);
+    EXPECT_NEAR(result.voted_commands.elevator, 0.05, 0.0001);
+    EXPECT_NEAR(result.voted_commands.aileron, 0.0, 0.0001);
+}
+
+TEST_F(EnhancedChannelVotingMechanismTest, RejectsInvalidOrUnrelatedPeerRecords) {
+    RecordProperty("requirements", "FR-FCC-03 SR-FCC-02 IR-FCC-05 SR-FCC-09 VR-FCC-04");
+    auto commands = commandsFromPercent({{4, 2, 0, 55}, {4, 2, 0, 55}, {4, 2, 0, 55}});
+    auto peers = snapshots(commands);
+    std::vector<int> ids{0, 1, 2};
+    const auto vote = [&] { return voter_->voteOnCommands(commands, peers, ids, {}); };
+    ASSERT_TRUE(vote().voted_commands.valid);
+    ids.back() = 1;
+    EXPECT_FALSE(vote().voted_commands.valid);
+    ids.back() = 3;
+    EXPECT_FALSE(vote().voted_commands.valid);
+    ids.back() = 2;
+    peers[0].valid = false;
+    EXPECT_FALSE(vote().voted_commands.valid);
+    peers[0].valid = true;
+    ++peers[0].input_sequence;
+    EXPECT_FALSE(vote().voted_commands.valid);
+    peers = snapshots(commands);
+    peers[1].commands.elevator = 0.7;
+    EXPECT_FALSE(vote().voted_commands.valid);
+    peers = snapshots(commands);
+    peers.pop_back();
+    EXPECT_FALSE(vote().voted_commands.valid);
+    for (const double value : {-1.1, 1.1, std::numeric_limits<double>::quiet_NaN()}) {
+        commands[2].rudder = value;
+        peers = snapshots(commands);
+        EXPECT_FALSE(vote().voted_commands.valid);
+    }
+}
+
+TEST_F(EnhancedChannelVotingMechanismTest, RequiresAgreementOnAllFourPrimaryCommands) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-05 SR-FCC-02 SR-FCC-05 VR-FCC-04");
+    ASSERT_EQ(voter_->initialize(4), StatusCode::OK);
+    voter_->forceVotingStrategy(VotingStrategy::BYZANTINE_TOLERANT);
+    auto commands = commandsFromPercent(
+        {{4, 2, 0, 55}, {4, 2, 0, 55}, {4, 2, 0, 55}, {4, 2, 0, 95}});
+    const auto vote = [&] {
+        return voter_->voteOnCommands(commands, snapshots(commands), {0, 1, 2, 3}, {});
+    };
+    auto decision = vote();
+    ASSERT_TRUE(decision.voted_commands.valid);
+    EXPECT_DOUBLE_EQ(decision.voted_commands.throttle, 0.55);
+    EXPECT_EQ(voter_->getStatistics().byzantine_detections, 1U);
+    commands[2].throttle = 0.95;
+    decision = vote();
+    EXPECT_FALSE(decision.voted_commands.valid);
+    EXPECT_EQ(decision.confidence, VotingConfidence::CRITICAL);
+    EXPECT_TRUE(decision.participating_channels.empty());
 }
 
 TEST_F(EnhancedChannelVotingMechanismTest, OutlierDetection) {
-    auto commands = createCommands({
+    auto commands = commandsFromPercent({
         {5.0, 0.0, 0.0, 50.0},
         {5.1, 0.1, 0.0, 51.0},
         {15.0, 10.0, 5.0, 80.0}  // Outlier
     });
 
-    std::vector<CrossChannelData> channel_data(3);
+    auto channel_data = snapshots(commands);
     std::vector<int> active_channels = {0, 1, 2};
     std::vector<InputDataMismatch> mismatches;
 
     auto result = voter_->voteOnCommands(commands, channel_data,
                                        active_channels, mismatches);
+    ASSERT_TRUE(result.voted_commands.valid);
 
     EXPECT_FALSE(result.excluded_channels.empty());
     EXPECT_TRUE(std::find(result.excluded_channels.begin(),
@@ -481,62 +612,65 @@ TEST_F(EnhancedChannelVotingMechanismTest, OutlierDetection) {
                result.excluded_channels.end());
 
     // Voted command should be close to channels 0 and 1
-    EXPECT_NEAR(result.voted_commands.elevator, 5.05, 1.0);
+    EXPECT_NEAR(result.voted_commands.elevator, 0.0505, 0.0001);
 }
 
 TEST_F(EnhancedChannelVotingMechanismTest, MedianVoting) {
     voter_->forceVotingStrategy(VotingStrategy::MEDIAN_VOTING);
 
-    auto commands = createCommands({
+    auto commands = commandsFromPercent({
         {4.0, -1.0, 0.0, 48.0},
         {5.0, 0.0, 0.0, 50.0},
         {6.0, 1.0, 0.0, 52.0}
     });
 
-    std::vector<CrossChannelData> channel_data(3);
+    auto channel_data = snapshots(commands);
     std::vector<int> active_channels = {0, 1, 2};
     std::vector<InputDataMismatch> mismatches;
 
     auto result = voter_->voteOnCommands(commands, channel_data,
                                        active_channels, mismatches);
+    ASSERT_TRUE(result.voted_commands.valid);
 
     EXPECT_EQ(result.strategy_used, VotingStrategy::MEDIAN_VOTING);
-    EXPECT_NEAR(result.voted_commands.elevator, 5.0, 0.01);
-    EXPECT_NEAR(result.voted_commands.aileron, 0.0, 0.01);
-    EXPECT_NEAR(result.voted_commands.throttle, 50.0, 0.01);
+    EXPECT_NEAR(result.voted_commands.elevator, 0.05, 0.0001);
+    EXPECT_NEAR(result.voted_commands.aileron, 0.0, 0.0001);
+    EXPECT_NEAR(result.voted_commands.throttle, 0.50, 0.0001);
 }
 
 TEST_F(EnhancedChannelVotingMechanismTest, SafetyBiasApplication) {
     voter_->forceVotingStrategy(VotingStrategy::SAFETY_BIASED);
 
-    auto commands = createCommands({
+    auto commands = commandsFromPercent({
         {20.0, 35.0, 10.0, 90.0},  // Aggressive commands
         {18.0, 32.0, 8.0, 85.0},
         {22.0, 38.0, 12.0, 95.0}
     });
 
-    std::vector<CrossChannelData> channel_data(3);
+    auto channel_data = snapshots(commands);
     std::vector<int> active_channels = {0, 1, 2};
     std::vector<InputDataMismatch> mismatches;
 
     auto result = voter_->voteOnCommands(commands, channel_data,
                                        active_channels, mismatches);
 
-    // Safety bias should limit commands
-    EXPECT_LE(std::abs(result.voted_commands.elevator), 15.0);
-    EXPECT_LE(std::abs(result.voted_commands.aileron), 30.0);
+    ASSERT_TRUE(result.voted_commands.valid);
+    EXPECT_DOUBLE_EQ(result.voted_commands.elevator, 0.18);
+    EXPECT_DOUBLE_EQ(result.voted_commands.aileron, 0.32);
+    EXPECT_DOUBLE_EQ(result.voted_commands.rudder, 0.08);
+    EXPECT_DOUBLE_EQ(result.voted_commands.throttle, 0.90);
 }
 
 TEST_F(EnhancedChannelVotingMechanismTest, PerformanceStatistics) {
     // Run multiple voting cycles
     for (int i = 0; i < 100; i++) {
-        auto commands = createCommands({
+        auto commands = commandsFromPercent({
             {5.0 + i * 0.1, 0.0, 0.0, 50.0},
             {5.0 + i * 0.1, 0.1, 0.0, 50.5},
             {5.0 + i * 0.1, -0.1, 0.0, 49.5}
         });
 
-        std::vector<CrossChannelData> channel_data(3);
+        auto channel_data = snapshots(commands);
         std::vector<int> active_channels = {0, 1, 2};
         std::vector<InputDataMismatch> mismatches;
 
@@ -675,7 +809,9 @@ TEST_F(DualRedundantFCCArchitectureTest, SynchronizationMaintainedDuringOperatio
     for (int i = 0; i < 100; i++) {
         sensor_data.timestamp = std::chrono::steady_clock::now();
         sensor_data.altitude_ft = 10000.0 + std::sin(i * 0.1) * 100.0;
-        sensor_data.indicated_airspeed_kt = 250.0 + std::cos(i * 0.1) * 10.0;
+        sensor_data.airspeed_knots = 250.0 + std::cos(i * 0.1) * 10.0;
+        sensor_data.state.airspeed = sensor_data.airspeed_knots;
+        sensor_data.state.altitude = sensor_data.altitude_ft;
 
         fcc_architecture_->processSensorData(sensor_data, mode);
 

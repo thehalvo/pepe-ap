@@ -8,6 +8,7 @@
 #include <sstream>
 #include <iomanip>
 #include <thread>
+#include <utility>
 
 namespace ap {
 
@@ -70,7 +71,53 @@ StatusCode ActuatorDeepBIT::initialize() {
 
 void ActuatorDeepBIT::setActuatorManager(
     std::shared_ptr<ControlSurfaceActuatorManager> actuator_manager) {
-    actuator_manager_ = actuator_manager;
+    setActuatorManagers({std::move(actuator_manager)});
+}
+
+void ActuatorDeepBIT::setActuatorManagers(
+    std::vector<std::shared_ptr<ControlSurfaceActuatorManager>> managers) {
+    actuator_managers_ = std::move(managers);
+}
+
+void ActuatorDeepBIT::checkActivePaths() {
+    // Installed paths are monitored without driving surfaces or invoking bench tests.
+    std::vector<ActuatorPathStatus> paths;
+    std::map<ControlSurfaceType, bool> available;
+    for (size_t i = 0; i < actuator_managers_.size(); ++i) {
+        const auto& manager = actuator_managers_[i];
+        if (!manager) continue;
+        for (auto& path : manager->inspectActuatorPaths()) {
+            if (actuator_managers_.size() > 1) {
+                path.actuator_id = "FCC" + std::to_string(i) + "/" + path.actuator_id;
+            }
+            bool& active = available[path.surface];
+            active = active || path.operational;
+            paths.push_back(std::move(path));
+        }
+    }
+    for (const auto& path : paths) {
+        ActuatorTestResult result;
+        result.test_category = "Operational feedback";
+        result.test_name = "Active actuator path";
+        result.requirement_trace = "DR-FCC-06 IR-FCC-02 SR-FCC-05";
+        result.timestamp = std::chrono::steady_clock::now();
+        result.actuator_id = path.actuator_id;
+        result.measured_value = path.operational ? 1.0 : 0.0;
+        result.expected_value = 1.0;
+        result.within_tolerance = path.operational;
+        if (path.operational) {
+            result.status = ActuatorBITStatus::PASS;
+            ++last_report_.actuators_passed;
+        } else {
+            result.status = available.at(path.surface)
+                ? ActuatorBITStatus::DEGRADED : ActuatorBITStatus::FAIL;
+            result.failure_detail = "Path disabled or feedback invalid";
+            ++last_report_.actuators_failed;
+        }
+        last_report_.actuator_status_summary[path.actuator_id] = result.status;
+        ++last_report_.actuators_tested;
+        recordTestResult(result);
+    }
 }
 
 void ActuatorDeepBIT::addActuatorInterface(
@@ -1017,6 +1064,14 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
 
     auto actuator_ids = getRegisteredActuatorIds();
     last_report_.actuators_tested = actuator_ids.size();
+    checkActivePaths();
+    const auto unavailable_paths = last_report_.actuators_failed;
+    if (last_report_.actuators_tested == 0) {
+        last_report_.overall_status = ActuatorBITStatus::FAIL;
+        last_report_.certification_summary = "No actuator paths available for testing";
+        if (completion_callback_) completion_callback_(last_report_);
+        return last_report_;
+    }
 
     for (const auto& id : actuator_ids) {
         bool actuator_passed = true;
@@ -1075,15 +1130,18 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
     last_report_.execution_time_ms =
         std::chrono::duration<double, std::milli>(end_time - start_time).count();
 
-    if (last_report_.failed_tests > 0 || last_report_.actuators_failed > 0) {
+    if (last_report_.failed_tests > 0 || last_report_.actuators_failed > unavailable_paths) {
         last_report_.overall_status = ActuatorBITStatus::FAIL;
+    } else if (last_report_.actuators_failed > 0) {
+        last_report_.overall_status = ActuatorBITStatus::DEGRADED;
     } else if (last_report_.warning_tests > 0) {
         last_report_.overall_status = ActuatorBITStatus::WARNING;
     } else {
         last_report_.overall_status = ActuatorBITStatus::PASS;
     }
 
-    last_report_.meets_dal_requirements = (last_report_.overall_status != ActuatorBITStatus::FAIL);
+    last_report_.meets_dal_requirements = !actuator_ids.empty() &&
+        last_report_.overall_status == ActuatorBITStatus::PASS;
 
     for (const auto& result : last_report_.all_results) {
         if (result.status == ActuatorBITStatus::FAIL) {
@@ -1094,8 +1152,10 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
     last_report_.certification_summary = generateCertificationReport(last_report_);
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "Actuator Deep BIT completed in " + std::to_string(last_report_.execution_time_ms) +
-                " ms. Status: " + (last_report_.overall_status == ActuatorBITStatus::PASS ? "PASS" : "FAIL"));
+                "Actuator BIT checked " + std::to_string(last_report_.actuators_tested) +
+                " paths in " + std::to_string(last_report_.execution_time_ms) +
+                " ms with " + std::to_string(last_report_.failed_tests) + " failures and " +
+                std::to_string(last_report_.warning_tests) + " warnings");
 
     AP_RECORD_METRIC(MetricType::EXECUTION_TIME, last_report_.execution_time_ms,
                      MetricUnit::MILLISECONDS, "ActuatorDeepBIT", "fullBIT");

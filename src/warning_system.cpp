@@ -1,6 +1,8 @@
 #include "warning_system.h"
+#include "fcc_control_warning.h"
 #include "logger.h"
 #include "error_management.h"
+#include "subsystem_errors.h"
 #include "visualization.h"
 #include <algorithm>
 #include <iostream>
@@ -124,6 +126,15 @@ StatusCode StandardWarningSystem::initialize() {
                 return;
             }
 
+            // The application observes delivery through recovery. Retain the
+            // critical error in history without starting a second alert.
+            if (error.source == Subsystem::FLIGHT_CONTROL &&
+                error.code == FCCErrors::SAFE_STATE_ENTRY_TRIGGERED &&
+                manages_fcc_control_.load(std::memory_order_acquire)) {
+                endErrorCallback();
+                return;
+            }
+
             try {
             // Create a warning context with error information
             std::unordered_map<std::string, std::string> context;
@@ -162,7 +173,12 @@ StatusCode StandardWarningSystem::initialize() {
             // Only activate warnings for errors above a certain severity
             if (error.severity >= ErrorSeverity::WARNING) {
                 // Check if we already have a config for this warning
-                if (warning_configs_.find(warning_id) == warning_configs_.end()) {
+                bool registered;
+                {
+                    std::lock_guard<std::mutex> guard(mutex_);
+                    registered = warning_configs_.count(warning_id) != 0;
+                }
+                if (!registered) {
                     // Create a dynamic warning configuration
                     WarningConfig config;
                     config.id = warning_id;
@@ -225,6 +241,11 @@ StatusCode StandardWarningSystem::registerWarning(const WarningConfig& config) {
     
     // Add the warning configuration
     warning_configs_[config.id] = config;
+    if (config.id == FCCControlWarning::id && config.source == Subsystem::FLIGHT_CONTROL &&
+        config.priority == WarningPriority::EMERGENCY && config.type == WarningType::COMBINED &&
+        !config.auto_reset && !config.repeatable) {
+        manages_fcc_control_.store(true, std::memory_order_release);
+    }
     
     AP_LOG_INFO(Subsystem::GENERAL, "Registered warning: " + config.id + 
                " (" + warningPriorityToString(config.priority) + ", " + 
@@ -236,7 +257,7 @@ StatusCode StandardWarningSystem::registerWarning(const WarningConfig& config) {
 StatusCode StandardWarningSystem::activateWarning(
     const std::string& warning_id,
     const std::unordered_map<std::string, std::string>& context) {
-    
+    const auto requested = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
     
     // Check if the warning system is initialized
@@ -261,6 +282,8 @@ StatusCode StandardWarningSystem::activateWarning(
             if (config_it->second.repeatable) {
                 active_it->second.state = WarningState::ACTIVE;
                 active_it->second.last_repeat_time = std::chrono::steady_clock::now();
+                active_it->second.timing.requested_time = requested;
+                active_it->second.timing.aural_requested_time = requested;
                 active_it->second.repeat_count++;
                 
                 // Notify about the warning state change
@@ -291,7 +314,7 @@ StatusCode StandardWarningSystem::activateWarning(
     }
     
     // Create a new active warning
-    ActiveWarning active_warning;
+    auto& active_warning = active_warnings_[warning_id];
     active_warning.config = config_it->second;
     active_warning.state = WarningState::ACTIVE;
     active_warning.activation_time = std::chrono::steady_clock::now();
@@ -300,15 +323,13 @@ StatusCode StandardWarningSystem::activateWarning(
     active_warning.suppressed_by_master = false;
     
     // Initialize timing metrics for DO-178C compliance
-    active_warning.timing.requested_time = active_warning.activation_time;
+    active_warning.timing.requested_time = requested;
+    active_warning.timing.aural_requested_time = requested;
     active_warning.timing.visual_display_time = TimePoint{};
     active_warning.timing.aural_play_time = TimePoint{};
     active_warning.timing.visual_latency = std::chrono::milliseconds(0);
     active_warning.timing.aural_latency = std::chrono::milliseconds(0);
     active_warning.timing.timing_compliant = true;
-    
-    // Add to active warnings
-    active_warnings_[warning_id] = active_warning;
     
     // Notify about the warning activation
     notifyCallbacks(active_warning);
@@ -347,6 +368,10 @@ StatusCode StandardWarningSystem::activateWarning(
 
 StatusCode StandardWarningSystem::deactivateWarning(const std::string& warning_id) {
     std::lock_guard<std::mutex> lock(mutex_);
+    return deactivateWarningLocked(warning_id);
+}
+
+StatusCode StandardWarningSystem::deactivateWarningLocked(const std::string& warning_id) {
     
     // Check if the warning system is initialized
     if (!initialized_) {
@@ -479,7 +504,10 @@ StatusCode StandardWarningSystem::update(double dt) {
                 now - warning.last_repeat_time);
             
             if (elapsed >= warning.config.repeat_interval) {
-                // Time to repeat the warning
+                // Count scheduling delay after the due time, including slow
+                // callbacks. The quiet interval is intentional.
+                warning.timing.aural_requested_time =
+                    warning.last_repeat_time + warning.config.repeat_interval;
                 warning.last_repeat_time = now;
                 warning.repeat_count++;
                 
@@ -491,8 +519,8 @@ StatusCode StandardWarningSystem::update(double dt) {
                 // Play aural warning if needed
                 if (warning.config.type == WarningType::AURAL || 
                     warning.config.type == WarningType::COMBINED) {
-                    playAuralWarning(warning);
                     notifyCallbacks(warning);
+                    playAuralWarning(warning);
                 }
             }
         }
@@ -500,7 +528,7 @@ StatusCode StandardWarningSystem::update(double dt) {
     
     // Deactivate warnings that should be auto-reset
     for (const auto& warning_id : warnings_to_deactivate) {
-        deactivateWarning(warning_id);
+        deactivateWarningLocked(warning_id);
     }
     
     return StatusCode::OK;
@@ -568,9 +596,7 @@ void StandardWarningSystem::setVisualizationManager(VisualizationManager* viz_ma
     viz_manager_ = viz_manager;
 }
 
-StatusCode StandardWarningSystem::playAuralWarning(const ActiveWarning& warning) {
-    auto aural_start = std::chrono::steady_clock::now();
-    
+StatusCode StandardWarningSystem::playAuralWarning(ActiveWarning& warning) {
     // In a real implementation, this would play the aural warning
     // through the aircraft's audio system
     
@@ -587,25 +613,26 @@ StatusCode StandardWarningSystem::playAuralWarning(const ActiveWarning& warning)
     auto aural_end = std::chrono::steady_clock::now();
     
     // Update timing metrics for DO-178C compliance
-    auto* mutable_warning = const_cast<ActiveWarning*>(&warning);
-    mutable_warning->timing.aural_play_time = aural_end;
-    mutable_warning->timing.aural_latency = std::chrono::duration_cast<std::chrono::milliseconds>(
-        aural_end - warning.timing.requested_time);
+    const auto latency = aural_end - warning.timing.aural_requested_time;
+    warning.timing.aural_play_time = aural_end;
+    warning.timing.aural_latency = std::chrono::duration_cast<std::chrono::milliseconds>(latency);
     
     // Check aural timing requirement (≤200ms for critical warnings per DO-178C)
     auto max_aural_delay = (warning.config.priority >= WarningPriority::HIGH) ? 
                           std::chrono::milliseconds(200) : std::chrono::milliseconds(500);
     
-    bool timing_ok = mutable_warning->timing.aural_latency <= max_aural_delay;
-    if (!timing_ok) {
-        mutable_warning->timing.timing_compliant = false;
+    if (warning.config.aural_delay.count() > 0) {
+        max_aural_delay = std::min(max_aural_delay, warning.config.aural_delay);
+    }
+    if (latency > max_aural_delay) {
+        warning.timing.timing_compliant = false;
         AP_LOG_ERROR(warning.config.source, 
                     "Aural warning exceeded timing requirement (" + 
                     std::to_string(max_aural_delay.count()) + "ms): " + 
-                    std::to_string(mutable_warning->timing.aural_latency.count()) + "ms");
+                    std::to_string(warning.timing.aural_latency.count()) + "ms");
     }
     
-    ss << " (Latency: " << mutable_warning->timing.aural_latency.count() << "ms)";
+    ss << " (Latency: " << warning.timing.aural_latency.count() << "ms)";
     
     std::cout << ss.str() << std::endl;
     AP_LOG_WARNING(warning.config.source, ss.str());
@@ -613,9 +640,7 @@ StatusCode StandardWarningSystem::playAuralWarning(const ActiveWarning& warning)
     return StatusCode::OK;
 }
 
-StatusCode StandardWarningSystem::displayVisualWarning(const ActiveWarning& warning) {
-    auto display_start = std::chrono::steady_clock::now();
-    
+StatusCode StandardWarningSystem::displayVisualWarning(ActiveWarning& warning) {
     // Check if visualization manager is available
     if (!viz_manager_) {
         AP_LOG_WARNING(Subsystem::GENERAL, 
@@ -638,18 +663,20 @@ StatusCode StandardWarningSystem::displayVisualWarning(const ActiveWarning& warn
     auto display_end = std::chrono::steady_clock::now();
     
     // Update timing metrics for DO-178C compliance
-    auto* mutable_warning = const_cast<ActiveWarning*>(&warning);
-    mutable_warning->timing.visual_display_time = display_end;
-    mutable_warning->timing.visual_latency = std::chrono::duration_cast<std::chrono::milliseconds>(
-        display_end - warning.timing.requested_time);
+    const auto latency = display_end - warning.timing.requested_time;
+    warning.timing.visual_display_time = display_end;
+    warning.timing.visual_latency = std::chrono::duration_cast<std::chrono::milliseconds>(latency);
     
     // Check visual display timing requirement (≤500ms per DO-178C)
-    bool timing_ok = mutable_warning->timing.visual_latency <= std::chrono::milliseconds(500);
-    if (!timing_ok) {
-        mutable_warning->timing.timing_compliant = false;
+    auto limit = std::chrono::milliseconds(500);
+    if (warning.config.display_delay.count() > 0) {
+        limit = std::min(limit, warning.config.display_delay);
+    }
+    if (latency > limit) {
+        warning.timing.timing_compliant = false;
         AP_LOG_ERROR(warning.config.source, 
-                    "Visual warning display exceeded 500ms timing requirement: " + 
-                    std::to_string(mutable_warning->timing.visual_latency.count()) + "ms");
+                    "Visual warning display exceeded " + std::to_string(limit.count()) +
+                    "ms timing requirement " + std::to_string(warning.timing.visual_latency.count()) + "ms");
     }
     
     // Log the visual warning
@@ -657,7 +684,7 @@ StatusCode StandardWarningSystem::displayVisualWarning(const ActiveWarning& warn
                   "VISUAL WARNING: " + warning.config.message + 
                   " (Color: " + warning.config.visual_color + 
                   ", Intensity: " + std::to_string(warning.config.visual_intensity) + 
-                  ", Latency: " + std::to_string(mutable_warning->timing.visual_latency.count()) + "ms)");
+                  ", Latency: " + std::to_string(warning.timing.visual_latency.count()) + "ms)");
     
     return StatusCode::OK;
 }
@@ -783,7 +810,7 @@ bool StandardWarningSystem::checkTimingCompliance(ActiveWarning& warning) {
         }
     }
     
-    warning.timing.timing_compliant = visual_ok && aural_ok;
+    warning.timing.timing_compliant = warning.timing.timing_compliant && visual_ok && aural_ok;
     
     if (!warning.timing.timing_compliant) {
         AP_LOG_ERROR(warning.config.source, 

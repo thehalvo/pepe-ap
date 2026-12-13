@@ -2,10 +2,12 @@
 #include "fcc_control_law_bit.h"
 #include "actuator_deep_bit.h"
 #include "flight_control_computer.h"
+#include "fcc_memory_protection_test_support.h"
 #include "control_laws.h"
 #include "actuator_interface.h"
 #include "control_surface_actuator_manager.h"
 #include <memory>
+#include <cmath>
 #include <chrono>
 #include <thread>
 
@@ -15,11 +17,6 @@ namespace test {
 class FCCDeepBITTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        aircraft_config_.type = AircraftType::FIXED_WING;
-        aircraft_config_.control_authority.max_elevator_deflection = 25.0;
-        aircraft_config_.control_authority.max_aileron_deflection = 20.0;
-        aircraft_config_.control_authority.max_rudder_deflection = 25.0;
-
         control_law_manager_ = std::make_shared<ControlLawManager>(aircraft_config_);
 
         control_law_bit_ = std::make_unique<FCCControlLawBIT>(
@@ -52,6 +49,70 @@ TEST_F(FCCDeepBITTest, ControlLawGainVerification) {
         EXPECT_FALSE(result.gain_name.empty());
         EXPECT_GE(result.configured_value, 0.0);
     }
+}
+
+TEST_F(FCCDeepBITTest, DetectsInstalledGainMismatchWithoutChangingTheController) {
+    RecordProperty("requirements", "FR-FCC-01 DR-FCC-06 VR-FCC-04");
+    auto expected = aircraft_config_;
+    auto& params = expected.control_law_params;
+    const auto phase = static_cast<size_t>(ControlLawFlightPhase::CRUISE);
+    if (!params.phase_gains_valid) {
+        for (auto& schedule : params.phase_gains) {
+            schedule.pitch_attitude = params.pitch_attitude;
+            schedule.roll_attitude = params.roll_attitude;
+            schedule.yaw_damper = params.yaw_damper;
+            schedule.heading_hold = params.heading_hold;
+            schedule.altitude_hold = params.altitude_hold;
+        }
+        params.phase_gains_valid = true;
+    }
+    params.phase_gains[phase].roll_attitude.feed_forward = 0.0;
+    control_law_manager_->setAircraftConfiguration(expected);
+    control_law_bit_->setAircraftConfiguration(expected);
+    control_law_manager_->setFlightPhase(ControlLawFlightPhase::APPROACH);
+    control_law_manager_->getPitchControlLaw().setTargetVerticalSpeed(607.0);
+    const auto normal = control_law_bit_->executeFullBIT();
+    ASSERT_EQ(normal.overall_status, ControlLawBITStatus::PASS);
+    EXPECT_EQ(normal.gain_results.size(), 7U * 3U * 5U);
+    ASSERT_EQ(normal.linearity_results.size(), 3U);
+    for (const auto& result : normal.linearity_results) {
+        EXPECT_TRUE(result.meets_linearity_spec);
+        EXPECT_GT(std::abs(result.correlation_coefficient), 0.98);
+    }
+    EXPECT_EQ(control_law_manager_->getFlightPhase(), ControlLawFlightPhase::APPROACH);
+    EXPECT_DOUBLE_EQ(control_law_manager_->getPitchControlLaw().getTargetVerticalSpeed(), 607.0);
+
+    auto changed = expected;
+    changed.control_law_params.phase_gains[phase].roll_attitude.feed_forward = 0.01;
+    changed.control_law_params.phase_gains[phase].pitch_attitude.p_gain *= 1.01;
+    control_law_manager_->setAircraftConfiguration(changed);
+    const auto fault = control_law_bit_->executeFullBIT();
+    EXPECT_EQ(fault.overall_status, ControlLawBITStatus::FAIL);
+    EXPECT_EQ(fault.failed_tests, 2U);
+    size_t failures = 0;
+    for (const auto& result : fault.gain_results) {
+        if (result.within_bounds) continue;
+        EXPECT_EQ(result.phase, FlightPhase::CRUISE);
+        EXPECT_TRUE(result.gain_name == "roll_feed_forward" ||
+                    result.gain_name == "pitch_proportional");
+        ++failures;
+    }
+    EXPECT_EQ(failures, 2U);
+    control_law_manager_->setAircraftConfiguration(expected);
+    EXPECT_EQ(control_law_bit_->executeFullBIT().overall_status, ControlLawBITStatus::PASS);
+}
+
+TEST_F(FCCDeepBITTest, AFlatResponseFailsLinearity) {
+    RecordProperty("requirements", "FR-FCC-01 DR-FCC-06 VR-FCC-04");
+    auto inactive = aircraft_config_;
+    auto& params = inactive.control_law_params;
+    params.phase_gains_valid = false;
+    params.pitch_attitude = PIDGains{0.0, 0.0, 0.0, 0.0, 10.0};
+    control_law_manager_->setAircraftConfiguration(inactive);
+    control_law_bit_->setAircraftConfiguration(inactive);
+    const auto result = control_law_bit_->testLinearity("pitch");
+    EXPECT_FALSE(result.meets_linearity_spec);
+    EXPECT_DOUBLE_EQ(result.linearity_error_percent, 100.0);
 }
 
 TEST_F(FCCDeepBITTest, ControlLawStabilityAnalysis) {
@@ -183,8 +244,9 @@ protected:
             ActuatorBITConfig::getDefaultConfig());
         actuator_bit_->initialize();
 
-        actuator_manager_ = std::make_shared<ControlSurfaceActuatorManager>();
-        actuator_manager_->initialize();
+        actuator_manager_ = ControlSurfaceActuatorManagerFactory::createSimulatedConfiguration();
+        ASSERT_NE(actuator_manager_, nullptr);
+        ASSERT_EQ(actuator_manager_->initialize(), StatusCode::OK);
         actuator_bit_->setActuatorManager(actuator_manager_);
     }
 
@@ -220,10 +282,42 @@ TEST_F(ActuatorDeepBITTest, ActuatorBITPOSTConfig) {
 }
 
 TEST_F(ActuatorDeepBITTest, ActuatorBITWithNoActuators) {
+    RecordProperty("requirements", "DR-FCC-06 IR-FCC-02");
+    actuator_bit_->setActuatorManagers({});
     auto report = actuator_bit_->executeFullBIT();
 
     EXPECT_EQ(report.actuators_tested, 0);
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::FAIL);
     EXPECT_GE(report.execution_time_ms, 0.0);
+}
+
+TEST_F(ActuatorDeepBITTest, ObservesDeliveryPathsWithoutMovingSurfaces) {
+    RecordProperty("requirements", "FR-FCC-03 DR-FCC-06 IR-FCC-02 SR-FCC-05 VR-FCC-04");
+    std::shared_ptr<ControlSurfaceActuatorManager> second =
+        ControlSurfaceActuatorManagerFactory::createSimulatedConfiguration();
+    ASSERT_NE(second, nullptr);
+    ASSERT_EQ(second->initialize(), StatusCode::OK);
+    actuator_bit_->setActuatorManagers({actuator_manager_, second});
+    const auto normal = actuator_bit_->executeContinuousBIT();
+    EXPECT_EQ(normal.overall_status, ActuatorBITStatus::PASS);
+    EXPECT_EQ(normal.actuators_tested, 10U);
+    EXPECT_EQ(normal.actuators_passed, 10U);
+    EXPECT_EQ(normal.actuator_status_summary.size(), 10U);
+    ASSERT_EQ(actuator_manager_->setActuatorEnabled("SIM_ELEVATOR_LEFT_PRIMARY", false),
+              StatusCode::OK);
+    const auto degraded = actuator_bit_->executeContinuousBIT();
+    EXPECT_EQ(degraded.overall_status, ActuatorBITStatus::DEGRADED);
+    EXPECT_EQ(degraded.actuators_failed, 1U);
+    EXPECT_EQ(degraded.warning_tests, 1U);
+    ASSERT_EQ(second->setActuatorEnabled("SIM_ELEVATOR_LEFT_PRIMARY", false), StatusCode::OK);
+    const auto lost = actuator_bit_->executeContinuousBIT();
+    EXPECT_EQ(lost.overall_status, ActuatorBITStatus::FAIL);
+    EXPECT_EQ(lost.actuators_failed, 2U);
+    EXPECT_EQ(lost.actuators_passed, 8U);
+    EXPECT_EQ(lost.failed_tests, 2U);
+    EXPECT_FALSE(lost.meets_dal_requirements);
+    EXPECT_TRUE(actuator_manager_->getCurrentCommands().empty());
+    EXPECT_TRUE(second->getCurrentCommands().empty());
 }
 
 TEST_F(ActuatorDeepBITTest, ActuatorBITPowerOnBIT) {
@@ -281,7 +375,8 @@ class FCCIntegratedBITTest : public ::testing::Test {
 protected:
     void SetUp() override {
         fcc_ = std::make_unique<FlightControlComputer>(50.0);
-        fcc_->initialize();
+        ASSERT_TRUE(connectSimulationMemoryProtection(*fcc_));
+        ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
     }
 
     std::unique_ptr<FlightControlComputer> fcc_;
@@ -300,15 +395,22 @@ TEST_F(FCCIntegratedBITTest, FCCActuatorBITAvailable) {
 }
 
 TEST_F(FCCIntegratedBITTest, FCCExecuteControlLawDeepBIT) {
+    RecordProperty("requirements", "FR-FCC-01 DR-FCC-06");
     auto report = fcc_->executeControlLawDeepBIT();
 
+    EXPECT_EQ(report.overall_status, ControlLawBITStatus::PASS);
+    EXPECT_EQ(report.total_tests, report.passed_tests);
     EXPECT_GT(report.total_tests, 0);
     EXPECT_FALSE(report.report_id.empty());
 }
 
 TEST_F(FCCIntegratedBITTest, FCCExecuteActuatorDeepBIT) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 DR-FCC-06");
     auto report = fcc_->executeActuatorDeepBIT();
 
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::PASS);
+    EXPECT_EQ(report.actuators_tested, 10U);
+    EXPECT_EQ(report.actuators_passed, report.actuators_tested);
     EXPECT_FALSE(report.report_id.empty());
 }
 
@@ -337,9 +439,8 @@ TEST_F(FCCIntegratedBITTest, FCCGenerateBITComplianceReport) {
 }
 
 TEST_F(FCCIntegratedBITTest, FCCBuiltInTestsIncludeDeepBIT) {
-    BITResult result = fcc_->executeBuiltInTests();
-
-    EXPECT_TRUE(result == BITResult::PASS || result == BITResult::FAIL);
+    RecordProperty("requirements", "DR-FCC-06");
+    EXPECT_TRUE(fcc_->runBuiltInTest());
 }
 
 class ControlLawBITConfigTest : public ::testing::Test {};
@@ -375,7 +476,7 @@ TEST_F(ControlLawBITConfigTest, TestPhasesIncludeAllPhases) {
 
     bool has_takeoff = false, has_cruise = false, has_landing = false;
     for (const auto& phase : config.test_phases) {
-        if (phase == FlightPhase::TAKEOFF) has_takeoff = true;
+        if (phase == FlightPhase::TAKEOFF_ROLL) has_takeoff = true;
         if (phase == FlightPhase::CRUISE) has_cruise = true;
         if (phase == FlightPhase::LANDING) has_landing = true;
     }

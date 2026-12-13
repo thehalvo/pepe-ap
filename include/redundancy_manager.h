@@ -23,6 +23,21 @@
 
 namespace ap {
 
+// A vote and its contributors are produced under the same channel lock.
+struct FCCChannelVote {
+    ControlCommands commands;
+    uint64_t input_sequence = 0;
+    uint32_t contributors = 0;
+    int failover_count = 0;
+
+    static constexpr uint32_t channelBit(int channel) noexcept {
+        return channel >= 0 && channel < 32 ? uint32_t{1} << channel : 0U;
+    }
+
+    bool retainGoAroundReference(const std::vector<ControlCommands>& outputs,
+                                 const std::vector<int>& channels) noexcept;
+};
+
 /**
  * @brief Channel status for redundant channels
  */
@@ -623,6 +638,12 @@ public:
     bool generateCommonCauseCertificationReport(const std::string& output_path);
 
 private:
+    friend class FlightControlComputer;
+    FCCChannelVote processControlVote(const SensorData& sensor_data,
+                                      AutopilotMode mode,
+                                      const FMSGuidanceTargets& guidance,
+                                      uint32_t allowed_channels);
+
     /**
      * @brief Cross-check control commands from different channels
      * @param commands Vector of control commands from each channel
@@ -667,7 +688,8 @@ private:
      * @return Selected control commands based on voting algorithm
      */
     ControlCommands voteOnCommands(const std::vector<ControlCommands>& commands,
-                                 const std::vector<int>& active_channels);
+                                   const std::vector<int>& active_channels,
+                                   uint32_t& contributors);
     
     /**
      * @brief Detects channel failures based on command comparison
@@ -707,7 +729,8 @@ private:
      */
     ControlCommands performDualRedundantFaultIsolation(
         const std::vector<ControlCommands>& commands,
-        const std::vector<int>& active_channels);
+        const std::vector<int>& active_channels,
+        uint32_t& contributors);
     
     /**
      * @brief Select command from the healthiest channel (fallback method)
@@ -824,6 +847,7 @@ private:
     
     // System status
     bool normal_operation_;
+    int last_reported_active_count_ = -1;
     int active_channel_id_;
     
     // Channel failover state and metrics

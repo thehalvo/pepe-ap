@@ -495,22 +495,12 @@ private:
      */
     void recordTestResult(const ControlLawTestResult& result);
 
-    /**
-     * @brief Initialize expected gain tables
-     */
-    void initializeExpectedGains();
-
-    // Configuration
     ControlLawBITConfig config_;
 
-    // Control law manager under test
-    std::shared_ptr<ControlLawManager> control_law_manager_;
-
-    // Aircraft configuration
+    // Read the installed gains but keep test vectors out of the live controller.
+    std::shared_ptr<ControlLawManager> installed_laws_;
+    std::unique_ptr<ControlLawManager> control_law_manager_;
     AircraftConfiguration aircraft_config_;
-
-    // Expected gain tables for verification
-    std::map<std::string, std::map<FlightPhase, ControlGains>> expected_gains_;
 
     // Last BIT report
     ControlLawBITReport last_report_;

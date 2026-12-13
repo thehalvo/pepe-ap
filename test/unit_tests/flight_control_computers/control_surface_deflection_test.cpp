@@ -1,6 +1,5 @@
 #include <gtest/gtest.h>
 #include "control_surface_mixer.h"
-#include "control_surface_actuator_manager.h"
 #include "aircraft_configuration.h"
 #include <cmath>
 
@@ -15,19 +14,15 @@ protected:
         // Create mixer
         mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(config_);
 
-        // Create actuator manager
-        actuator_manager_ = std::make_unique<ControlSurfaceActuatorManager>();
-        actuator_manager_->initialize();
+        ASSERT_NE(mixer_, nullptr);
     }
 
     void TearDown() override {
         mixer_.reset();
-        actuator_manager_.reset();
     }
 
     AircraftConfiguration config_;
     std::unique_ptr<ControlSurfaceMixer> mixer_;
-    std::unique_ptr<ControlSurfaceActuatorManager> actuator_manager_;
 };
 
 /**

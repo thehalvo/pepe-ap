@@ -4,6 +4,7 @@
 #include "test_utils.h"
 #include <gtest/gtest.h>
 #include <chrono>
+#include <limits>
 #include <vector>
 
 namespace ap {
@@ -43,6 +44,33 @@ SensorData makeValidSensorData() {
     data.rates_valid = true;
     data.timestamp = std::chrono::steady_clock::now();
     return data;
+}
+
+TEST(FCCPhysicalChannelsTest, ProcessorMustAcknowledgeThisChannelSequenceAndSample) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-02 IR-FCC-05 SR-FCC-05 VR-FCC-04");
+    const auto sample = std::chrono::steady_clock::now();
+    FCCControlProcessorResponse response;
+    EXPECT_FALSE(response.matches(0, 1, sample));
+    response.channel_id = 1;
+    response.input_sequence = 9;
+    response.sample_time = sample;
+    response.commands.valid = true;
+    response.commands.elevator = 0.2;
+    EXPECT_TRUE(response.matches(1, 9, sample));
+    EXPECT_FALSE(response.matches(0, 9, sample));
+    EXPECT_FALSE(response.matches(1, 10, sample));
+    EXPECT_FALSE(response.matches(1, 9, sample + std::chrono::milliseconds(20)));
+    response.input_sequence = 0;
+    EXPECT_FALSE(response.matches(1, 0, sample));
+    response.input_sequence = 9;
+    response.commands.valid = false;
+    EXPECT_FALSE(response.matches(1, 9, sample));
+    response.commands.valid = true;
+    response.commands.rudder = 1.01;
+    EXPECT_FALSE(response.matches(1, 9, sample));
+    response.commands.rudder = 0.0;
+    response.commands.aileron_trim = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(response.matches(1, 9, sample));
 }
 
 TEST(FCCPhysicalChannelsTest, DualArchitectureDoesNotInferPhysicalResources) {
@@ -119,6 +147,66 @@ TEST(FCCPhysicalChannelsTest, SimulationProviderCreatesTwoDistinctChannels) {
     ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
     EXPECT_FALSE(architecture.isPhysicalRedundancyEstablished());
     architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, FailedStartupRevokesEveryInstanceAndTheClock) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-05 DR-FCC-06 SR-FCC-09 VR-FCC-04");
+    auto provider = createSimulationFCCHardwareConfigurationProvider();
+    ASSERT_TRUE(provider);
+    std::vector<FCCHardwareConfig> configs;
+    ASSERT_EQ(provider->createChannels(AircraftConfiguration{}, 50.0,
+                                       {"primary", "secondary"}, configs), StatusCode::OK);
+    for (const bool clock_conflict : {false, true}) {
+        SCOPED_TRACE(clock_conflict);
+        MultiFCCHardwareArchitecture architecture(2, FCCHardwareExecutionMode::SIMULATION);
+        EXPECT_EQ(architecture.startAll(), StatusCode::ERROR_NOT_INITIALIZED);
+        ASSERT_EQ(architecture.initialize(configs), StatusCode::OK);
+        auto clock = architecture.getChannelSync();
+        ASSERT_TRUE(clock);
+        if (clock_conflict) {
+            ASSERT_EQ(clock->startSync(), StatusCode::OK);
+        } else {
+            ASSERT_EQ(architecture.getInstance(1)->stop(), StatusCode::OK);
+        }
+        EXPECT_NE(architecture.startAll(), StatusCode::OK);
+        EXPECT_FALSE(clock->isActive());
+        EXPECT_FALSE(architecture.meetsRedundancyRequirements());
+        EXPECT_EQ(architecture.getHealthyInstanceCount(), 0);
+        EXPECT_FALSE(architecture.getInstance(0)->isHardwareHealthy());
+        EXPECT_FALSE(architecture.getInstance(1)->isHardwareHealthy());
+        EXPECT_FALSE(architecture.process(makeValidSensorData(), AutopilotMode::HEADING_HOLD).valid);
+        EXPECT_EQ(architecture.stopAll(), StatusCode::OK);
+    }
+}
+
+TEST(FCCPhysicalChannelsTest, AnInactiveClockCannotQualifyAnActivePair) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-05 SR-FCC-02 SR-FCC-05 VR-FCC-04");
+    auto provider = createSimulationFCCHardwareConfigurationProvider();
+    ASSERT_TRUE(provider);
+    std::vector<FCCHardwareConfig> configs;
+    ASSERT_EQ(provider->createChannels(AircraftConfiguration{}, 50.0,
+                                       {"primary", "secondary"}, configs), StatusCode::OK);
+    MultiFCCHardwareArchitecture architecture(2, FCCHardwareExecutionMode::SIMULATION);
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::OK);
+    ASSERT_EQ(architecture.startAll(), StatusCode::OK);
+    EXPECT_EQ(architecture.startAll(), StatusCode::ALREADY_ACTIVE);
+    const auto vote = [&] {
+        return architecture.process(makeValidSensorData(), AutopilotMode::ALTITUDE_HOLD);
+    };
+    ASSERT_TRUE(vote().valid);
+    ASSERT_TRUE(architecture.meetsRedundancyRequirements());
+    const auto clock = architecture.getChannelSync();
+    ASSERT_EQ(clock->stopSync(), StatusCode::OK);
+    EXPECT_EQ(architecture.synchronizeAllInstances(), StatusCode::NOT_ACTIVE);
+    EXPECT_FALSE(vote().valid);
+    EXPECT_FALSE(architecture.meetsRedundancyRequirements());
+    ASSERT_EQ(clock->startSync(), StatusCode::OK);
+    EXPECT_TRUE(vote().valid);
+    EXPECT_TRUE(architecture.meetsRedundancyRequirements());
+    EXPECT_EQ(architecture.stopAll(), StatusCode::OK);
+    EXPECT_FALSE(clock->isActive());
+    EXPECT_FALSE(architecture.meetsRedundancyRequirements());
+    EXPECT_FALSE(vote().valid);
 }
 
 TEST(FCCPhysicalChannelsTest, DualChannelsReceiveOneInputSnapshot) {

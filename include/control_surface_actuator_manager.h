@@ -6,6 +6,8 @@
 #include "control_surface_mixer.h"
 #include <memory>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <vector>
 
 namespace ap {
@@ -18,6 +20,15 @@ struct ActuatorBinding {
     std::vector<std::shared_ptr<ActuatorInterface>> actuators;
     bool redundant = false;  // true if multiple actuators control same surface
     bool cross_channel = false;  // true if actuators are from different FCC channels
+};
+
+struct ActuatorPathStatus {
+    ControlSurfaceType surface;
+    std::string actuator_id;
+    bool operational = false;
+    ActuatorStatus feedback;
+    ActuatorHealth health = ActuatorHealth::UNKNOWN;
+    Degrees commanded_position = 0.0;
 };
 
 /**
@@ -202,6 +213,27 @@ public:
 
     StatusCode sendFailoverCommands(const ControlSurfaceDeflections& deflections);
 
+    StatusCode sendFailoverCommands(const ControlSurfaceDeflections& deflections,
+                                    const ControlSurfaceDeflections& last_accepted);
+
+    // The last complete frame accepted on at least one path per configured surface.
+    std::optional<ControlSurfaceDeflections> getLastAcceptedDeflections() const;
+
+    // Includes partial deliveries for limiting the next transfer of authority only.
+    std::optional<ControlSurfaceDeflections> getFailoverReference() const;
+
+    // Borrow the predicate only for this call. A revoked command cannot resume mid frame.
+    template<class Permit>
+    StatusCode trySendCommands(const ControlSurfaceDeflections& deflections,
+                               bool failover,
+                               const ControlSurfaceDeflections* last_accepted,
+                               const Permit& permit) {
+        SendPermit guard{&permit, [](const void* context) {
+            return static_cast<bool>((*static_cast<const Permit*>(context))());
+        }};
+        return sendCommandsInternal(deflections, failover, last_accepted, &guard);
+    }
+
     /**
      * @brief Get actuator feedback for a specific surface
      * @param surface_type Control surface type
@@ -220,6 +252,9 @@ public:
      * @return true if all actuators are operational
      */
     bool areAllActuatorsHealthy() const;
+
+    bool hasOperationalPathToEachSurface() const;
+    std::vector<ActuatorPathStatus> inspectActuatorPaths() const;
 
     /**
      * @brief Get list of failed actuators
@@ -269,7 +304,7 @@ public:
      * @brief Get resolution metrics for PR-FCC-07 compliance verification
      * @return Resolution enforcement metrics
      */
-    const ActuatorResolutionMetrics& getResolutionMetrics() const;
+    ActuatorResolutionMetrics getResolutionMetrics() const;
 
     /**
      * @brief Reset resolution metrics (for testing or new certification period)
@@ -286,7 +321,7 @@ public:
         return PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG;
     }
 
-    const PhysicalFailoverTransientMetrics& getFailoverTransientMetrics() const;
+    PhysicalFailoverTransientMetrics getFailoverTransientMetrics() const;
 
     void resetFailoverTransientMetrics();
 
@@ -303,24 +338,47 @@ public:
     StatusCode emergencyShutdown();
 
 private:
-    StatusCode sendCommandsInternal(const ControlSurfaceDeflections& deflections,
-                                    bool failover_command);
+    struct SurfaceHistory {
+        Degrees position = 0.0;
+        TimePoint timestamp{};
+        bool recovering = false;
+    };
 
-    Degrees limitFailoverDeflection(ControlSurfaceType surface_type,
-                                    Degrees requested_deflection,
-                                    Degrees& reference_position,
+    struct SendPermit {
+        const void* context;
+        bool (*predicate)(const void*);
+        bool revoked = false;
+
+        bool check() {
+            if (!revoked) revoked = !predicate(context);
+            return !revoked;
+        }
+    };
+
+    bool independentPathsLocked(ControlSurfaceType surface_type) const;
+    void invalidateCommands(const std::string* actuator_id = nullptr);
+
+    StatusCode sendCommandsInternal(const ControlSurfaceDeflections& deflections,
+                                    bool failover_command,
+                                    const ControlSurfaceDeflections* last_accepted = nullptr,
+                                    SendPermit* permit = nullptr);
+
+    Degrees limitFailoverDeflection(Degrees requested_deflection,
+                                    Degrees reference_position,
                                     bool& constrained);
 
     /**
      * @brief Convert surface deflection angle to actuator command
-     * @param surface_type Surface type
+     * @param history Accepted reference for this surface
      * @param deflection_deg Deflection angle in degrees
+     * @param timestamp Common time of the command frame
      * @return Actuator command structure
      *
      * PR-FCC-07: Commands are quantized to 0.1 degree resolution
      */
-    ActuatorCommand createActuatorCommand(ControlSurfaceType surface_type,
-                                         Degrees deflection_deg);
+    ActuatorCommand createActuatorCommand(const SurfaceHistory& history,
+                                         Degrees deflection_deg,
+                                         TimePoint timestamp);
 
     /**
      * @brief Quantize deflection angle to command resolution per PR-FCC-07
@@ -329,8 +387,7 @@ private:
      *
      * This method ensures all actuator position commands maintain the
      * minimum resolution of 0.1 degrees as required by PR-FCC-07.
-     * Uses banker's rounding (round half to even) to minimize cumulative
-     * bias in quantization.
+     * Ties are rounded away from zero.
      */
     Degrees quantizeToResolution(Degrees deflection_deg);
 
@@ -338,34 +395,20 @@ private:
      * @brief Send command to a single actuator with error handling
      * @param actuator Actuator interface
      * @param command Actuator command
-     * @param surface_type Surface type for logging
+     * @param path Feedback sampled at the command boundary
+     * @param permit Optional authority check before the driver call
      * @return Status code
      */
-    StatusCode sendCommandToActuator(std::shared_ptr<ActuatorInterface> actuator,
-                                     const ActuatorCommand& command,
-                                     ControlSurfaceType surface_type);
+    StatusCode sendCommandToActuator(ActuatorInterface& actuator,
+                                    const ActuatorCommand& command,
+                                    ActuatorPathStatus& path,
+                                    SendPermit* permit);
 
-    /**
-     * @brief Handle redundant actuator voting
-     * @param bindings Actuator bindings for a surface
-     * @return Consolidated feedback
-     */
-    AggregatedActuatorFeedback consolidateFeedback(
-        const std::vector<std::shared_ptr<ActuatorInterface>>& actuators,
-        ControlSurfaceType surface_type) const;
+    void clearFeedbackSnapshot();
+    static bool availableForEachSurface(const std::vector<ActuatorPathStatus>& paths);
+    static void includeFeedback(AggregatedActuatorFeedback& feedback,
+                                const ActuatorPathStatus& path);
 
-    /**
-     * @brief Check actuator health and update status
-     * @param actuator Actuator to check
-     * @return true if actuator is healthy
-     */
-    bool checkActuatorHealth(std::shared_ptr<ActuatorInterface> actuator);
-
-    /**
-     * @brief Convert surface type to string for logging
-     * @param type Surface type
-     * @return String representation
-     */
     std::string surfaceTypeToString(ControlSurfaceType type) const;
 
     /**
@@ -378,39 +421,50 @@ private:
     // Actuator bindings
     std::map<ControlSurfaceType, std::vector<std::shared_ptr<ActuatorInterface>>> actuator_map_;
 
-    // Last commanded positions for each surface
-    std::map<ControlSurfaceType, Degrees> last_commanded_positions_;
+    mutable std::mutex topology_mutex_;
+    mutable std::mutex operation_mutex_;
+    std::map<ControlSurfaceType, SurfaceHistory> delivery_history_;
+    std::vector<ExtendedActuatorCommand> pending_commands_;
+    std::vector<ActuatorPathStatus> pending_feedback_;
 
-    bool failover_transient_active_ = false;
+    // Readers can inspect the completed frame while drivers process the next one.
+    mutable std::mutex snapshot_mutex_;
+    std::vector<ExtendedActuatorCommand> current_commands_;
+    std::vector<ActuatorPathStatus> current_feedback_;
+    TimePoint feedback_time_{};
+    struct TransmissionMetrics {
+        ActuatorResolutionMetrics resolution;
+        PhysicalFailoverTransientMetrics failover;
+        size_t total = 0;
+        size_t failed = 0;
+        size_t actuator_failures = 0;
+        size_t degraded_surfaces = 0;
+        double duration_ms = 0.0;
 
-    // Current commands for logging
-    mutable std::vector<ExtendedActuatorCommand> current_commands_;
+        std::map<std::string, double> asMap() const;
+    };
+    TransmissionMetrics published_metrics_;
+    std::optional<ControlSurfaceDeflections> last_accepted_;
+    std::optional<ControlSurfaceDeflections> failover_reference_;
 
     // Actuator health tracking
     std::map<std::string, ActuatorHealth> actuator_health_;
 
-    // Last health poll for each actuator path
-    std::map<std::string, TimePoint> last_health_check_times_;
-
     // Registration metadata used to preserve path redundancy during initialization
     std::map<const ActuatorInterface*, bool> actuator_redundancy_flags_;
-
-    // Timing metrics
-    mutable std::map<std::string, double> timing_metrics_;
 
     // Initialization flag
     bool initialized_;
 
     // Certification metrics
-    mutable size_t total_commands_sent_;
-    mutable size_t failed_commands_;
-    mutable size_t actuator_failures_;
-    mutable TimePoint last_command_time_;
+    size_t total_commands_sent_;
+    size_t failed_commands_;
+    size_t actuator_failures_;
 
     // PR-FCC-07: Resolution enforcement metrics
-    mutable ActuatorResolutionMetrics resolution_metrics_;
+    ActuatorResolutionMetrics resolution_metrics_;
 
-    mutable PhysicalFailoverTransientMetrics failover_transient_metrics_;
+    PhysicalFailoverTransientMetrics failover_transient_metrics_;
 };
 
 /**

@@ -1,5 +1,6 @@
 #include "periodic_release.h"
 #include "flight_control_computer.h"
+#include "fcc_control_warning.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "fcc_certification_manager.h"
 #include "multi_fcc_hardware_architecture.h"
@@ -391,6 +392,7 @@ int main(int argc, char** argv) {
     // Create flight control computer (50Hz nominal update rate)
     auto fcc = std::make_shared<FlightControlComputer>(
         aircraft_config, runtime_config.fcc_update_rate_hz);
+    fcc->setWatchdogMonitor(WatchdogMonitorFactory::createSoftwareWatchdog());
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal =
         simulation_mode
             ? std::make_shared<autopilot::hal::platform::SimulationHAL>()
@@ -613,9 +615,15 @@ int main(int argc, char** argv) {
         return 1;
     }
     
+    if (warning_system->registerWarning(FCCControlWarning::configuration()) != StatusCode::OK) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL, "Failed to register the FCC crew alert");
+        return 1;
+    }
+
     // Register for warnings
     warning_system->registerWarningCallback(
         [](const ActiveWarning& warning) {
+            if (warning.state != WarningState::ACTIVE) return;
             std::cout << "WARNING: [" << warningPriorityToString(warning.config.priority) << "] " 
                      << warning.config.message << std::endl;
         }
@@ -1156,6 +1164,10 @@ int main(int argc, char** argv) {
             AP_LOG_ERROR(Subsystem::RTOS, "RTOS runtime did not stop cleanly");
             stopped = false;
         }
+        if (multi_fcc_architecture->stopAll() != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC channels did not stop cleanly");
+            stopped = false;
+        }
         if (!rtos_scheduler.unregisterTaskFunction("data_fusion")) {
             AP_LOG_ERROR(Subsystem::RTOS, "Unable to release the data fusion task");
             stopped = false;
@@ -1207,12 +1219,13 @@ int main(int argc, char** argv) {
     PilotControlInputAdapter pilot_control_input_adapter;
 
     int exit_status = 0;
+    bool fcc_alert_active = false;
+    FCCControlWarning fcc_warning(next_integration_time);
     while (shutdown_requested == 0) {
-        if (simulation_mode && !simulation_source.running.load()) {
+        if (simulation_mode && !simulation_source.running.load() && exit_status == 0) {
             exit_status = 1;
             AP_LOG_CRITICAL(Subsystem::GENERAL,
                             "Simulation sensor source stopped unexpectedly");
-            break;
         }
 
         const auto cycle_start_time = std::chrono::steady_clock::now();
@@ -1248,15 +1261,26 @@ int main(int argc, char** argv) {
         }
         
         const auto state_snapshot = fcc->getPublishedAircraftState();
-        if (!state_snapshot) {
-            exit_status = 1;
-            AP_LOG_CRITICAL(Subsystem::GENERAL,
-                            "No fresh authoritative aircraft state is available");
-            afdm->disengageAutopilot();
-            break;
+        const auto delivery = fcc->getActuatorDelivery();
+        // Keep the scheduler, crew alerts and pilot input alive during a loss of data.
+        const bool control_unavailable = fcc_warning.update(
+            state_snapshot.has_value(), fcc->isInSafeState(), delivery,
+            std::chrono::steady_clock::now());
+        if (control_unavailable != fcc_alert_active) {
+            if (control_unavailable) {
+                AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                                "Fresh aircraft state or acknowledged FCC control is unavailable");
+                afdm->disengageAutopilot();
+            }
+            const auto alert_status = control_unavailable
+                ? warning_system->activateWarning(fcc_warning.id)
+                : warning_system->deactivateWarning(fcc_warning.id);
+            if (alert_status == StatusCode::OK) {
+                fcc_alert_active = control_unavailable;
+            } else {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC crew alert update failed");
+            }
         }
-
-        const AircraftState& fused_state = *state_snapshot;
 
         for (const ReceivedDisplayMessage& message :
              cockpit_display_driver->receiveMessages(std::chrono::milliseconds(0))) {
@@ -1288,20 +1312,18 @@ int main(int argc, char** argv) {
 
         const auto display_update_now = std::chrono::steady_clock::now();
         if (display_update_now >= next_display_update_time) {
-            if (fms->getFMSStatus().flight_plan_active &&
-                afdm->updateFMSGuidance(fused_state) != StatusCode::OK) {
+            if (state_snapshot && !control_unavailable && fms->getFMSStatus().flight_plan_active &&
+                afdm->updateFMSGuidance(*state_snapshot) != StatusCode::OK) {
                 AP_LOG_WARNING(Subsystem::GENERAL, "FMS guidance update failed");
             }
             const double display_update_period_seconds =
                 std::chrono::duration<double>(
                     display_update_now - last_display_update_time).count();
             cockpit_display.update(display_update_period_seconds);
-            viz_manager.update(
-                fused_state,
-                fcc->getControlCommands(),
-                fcc.get(),
-                fep.get(),
-                sensor_interface.get());
+            if (state_snapshot) {
+                viz_manager.update(*state_snapshot, fcc->getControlCommands(), fcc.get(),
+                                   fep.get(), sensor_interface.get());
+            }
             last_display_update_time = display_update_now;
             next_display_update_time =
                 display_update_now + runtime_config.display_status_interval;
@@ -1314,7 +1336,8 @@ int main(int argc, char** argv) {
             afdm->isPilotOverrideActive() ? 1.0 : (afdm->isGracefulTransitionInProgress() ? 0.5 : 0.0)
         );
 
-        if (std::chrono::steady_clock::now() >= next_status_report_time) {
+        if (state_snapshot && std::chrono::steady_clock::now() >= next_status_report_time) {
+            const auto& fused_state = *state_snapshot;
             const ControlCommands commands = fcc->getControlCommands();
             std::cout << "Airspeed: " << fused_state.airspeed << " knots" << std::endl;
             std::cout << "Altitude: " << fused_state.altitude << " feet" << std::endl;
@@ -1366,6 +1389,9 @@ int main(int argc, char** argv) {
             std::cout << "  Throttle: " << commands.throttle << std::endl;
             next_status_report_time = std::chrono::steady_clock::now() +
                                       std::chrono::seconds(5);
+        } else if (!state_snapshot && cycle_start_time >= next_status_report_time) {
+            std::cout << "Aircraft state unavailable" << std::endl;
+            next_status_report_time = cycle_start_time + std::chrono::seconds(5);
         }
         
         ++integration_cycle;

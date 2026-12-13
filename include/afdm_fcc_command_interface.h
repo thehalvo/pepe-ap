@@ -4,6 +4,7 @@
 #include "ap_types.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -192,6 +193,8 @@ private:
     TimePoint last_received_at_{};
     const AutopilotFlightDirector* mode_authority_owner_ = nullptr;
     uint64_t authority_generation_ = 0U;
+    // The actuator permit reads the owner generation without taking the queue mutex.
+    std::atomic<uint64_t> active_authority_{0U};
     Degrees emergency_bank_ = 0.0;
     TimePoint emergency_bank_selected_at_{};
     uint64_t first_emergency_bank_sequence_ = 0U;

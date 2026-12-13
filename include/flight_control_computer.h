@@ -44,6 +44,22 @@ class ActiveHealthMonitor;
 namespace ap {
 
 class MultiFCCHardwareArchitecture;
+struct FCCChannelVote;
+
+enum class FCCActuatorSource : uint8_t { NONE, CHANNEL_VOTE, SAFE_STATE };
+
+// Set only after at least one actuator path accepted each required surface.
+struct FCCActuatorDelivery {
+    FCCActuatorSource source = FCCActuatorSource::NONE;
+    uint32_t channel_mask = 0;  // Each set bit identifies a contributor to the accepted vote.
+    int actuator_channel = -1;
+    uint64_t cycle_id = 0;
+    uint64_t input_sequence = 0;
+    TimePoint sample_time{};
+    TimePoint command_time{};
+    TimePoint accepted_at{};
+    TimePoint valid_until{};
+};
 
 static_assert(std::atomic<double>::is_always_lock_free,
               "FCC real time metrics require lock free double atomics");
@@ -341,6 +357,7 @@ public:
      * @return Current control commands
      */
     ControlCommands getControlCommands() const;
+    FCCActuatorDelivery getActuatorDelivery() const;
 
     // The last FCC vote before pilot integration and protection.
     ControlCommands getAutopilotCommands() const;
@@ -1397,12 +1414,16 @@ private:
     uint64_t synchronizeDirectorAuthorityUnlocked();
     void capturePendingTargetsUnlocked();
     FMSGuidanceTargets selectedGuidanceUnlocked() const;
-    ControlCommands computeVotedCommands(
+    FCCChannelVote computeVotedCommands(
         const SensorData& sensor_data,
         const std::vector<SensorData>& channel_sensor_data,
         MultiFCCHardwareArchitecture* architecture,
         AutopilotMode mode,
-        const FMSGuidanceTargets& guidance);
+        const FMSGuidanceTargets& guidance,
+        uint32_t allowed_channels = UINT32_MAX);
+    bool deliveryCurrentUnlocked() const;
+    TimePoint controlInputDeadline(const SensorData& input) const;
+    bool controlInputFresh(const SensorData& input, TimePoint now) const;
     
     /**
      * @brief Process sensor data and update internal state
@@ -1411,12 +1432,21 @@ private:
      */
     StatusCode processSensorData(const SensorData& sensor_data);
 
-    StatusCode updateProtectionSystems(const AircraftState& state);
+    struct CycleProtection {
+        std::shared_ptr<FlightEnvelopeProtection> fep;
+        std::shared_ptr<StallProtectionSystem> sps;
+        std::shared_ptr<FCCFEPCoordinationModule> coordinator;
+        bool complete = false;
+    };
+
+    CycleProtection updateProtectionSystems(const AircraftState& state, uint32_t cycle_id);
 
     ControlCommands applyProtectionCommands(
         const ControlCommands& commands,
         const AircraftState& state,
-        bool protection_state_valid);
+        CycleProtection& protection, uint32_t cycle_id);
+    ControlCommands safeActuatorCommands(
+        const AircraftState& state, CycleProtection& protection, uint32_t cycle_id);
 
     static SensorData normalizeSensorData(const SensorData& sensor_data);
 
@@ -1434,7 +1464,7 @@ private:
     /**
      * @brief Check for failures and update health status
      */
-    void performHealthCheck(uint32_t cycle_id);
+    void performHealthCheck(uint32_t cycle_id, uint32_t available_channels);
     bool hasHealthyControlStateUnlocked() const;
     bool healthSampleFreshUnlocked(TimePoint now) const;
     
@@ -1473,7 +1503,7 @@ private:
      * @brief Execute built-in tests for FCC components
      * @return BIT result enumeration
      */
-    BITResult executeBuiltInTests();
+    BITResult executeBuiltInTests(bool startup = false);
     
     /**
      * @brief Validate timing requirements are met
@@ -1558,6 +1588,7 @@ private:
     
     // Control commands and sensor data
     ControlCommands control_commands_;
+    FCCActuatorDelivery actuator_delivery_;
     SensorData current_sensor_data_;
     std::vector<SensorData> channel_sensor_data_;
     std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture_;
@@ -1572,6 +1603,7 @@ private:
     PilotInputState pilot_input_state_;
     ControlCommands autopilot_commands_;
     std::shared_ptr<AFDMFCCCommandInterface> afdm_command_interface_;
+    std::atomic<uint64_t> afdm_binding_generation_{0};
     uint64_t afdm_authority_generation_{0};
     uint64_t last_afdm_command_sequence_{0};
     Degrees emergency_descent_bank_{0.0};
@@ -1611,13 +1643,15 @@ private:
     std::atomic<bool> sensor_timing_event_latched_{false};
     uint32_t recorded_health_failures_{0};
     int recorded_active_channels_{0};
-    std::atomic<bool> fault_detection_event_latched_{false};
+    uint64_t recorded_fault_flags_{0};
     std::atomic<bool> fault_detector_timing_event_latched_{false};
     std::atomic<int64_t> timing_violation_time_ms_{0};
     FCCSafetyEventRecorder safety_event_recorder_;
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;
+    struct ActuatorDispatcher;
+    std::unique_ptr<ActuatorDispatcher> actuator_dispatcher_;
     bool rtos_task_managed_{false};
     mutable std::mutex data_mutex_;
     
@@ -1636,6 +1670,8 @@ private:
     // Control surface deflection components
     std::unique_ptr<ControlSurfaceMixer> control_surface_mixer_;
     std::shared_ptr<ControlSurfaceActuatorManager> control_surface_actuator_manager_;
+    std::array<std::shared_ptr<ControlSurfaceActuatorManager>, 2> physical_actuators_{};
+    std::atomic<int> active_actuator_channel_{0};
     std::atomic<bool> control_surface_actuator_manager_initialized_{false};
 
     // Last execution timestamp
@@ -1749,7 +1785,8 @@ private:
      * @requirement [SR-FCC-05] Automatic safe state entry on channel failure
      * @requirement [SR-FCC-09] Enter safe state upon multiple channel failures
      */
-    void checkAndEnterSafeState();
+    void checkAndEnterSafeState(
+        SafeStateEntryCondition requested = SafeStateEntryCondition::NONE);
 
     /**
      * @brief Update safe state monitor with current channel status [SR-FCC-05]
@@ -1759,7 +1796,7 @@ private:
      *
      * @requirement [SR-FCC-05] Safe state monitoring
      */
-    void updateSafeStateMonitorFromChannels();
+    uint32_t updateSafeStateMonitorFromChannels();
 
     /**
      * @brief Attempt automatic recovery when conditions allow [SR-FCC-05]
@@ -1868,6 +1905,7 @@ private:
     SafeStateBehavior safe_state_behavior_;
     std::chrono::steady_clock::time_point last_safe_state_check_;
     std::atomic<bool> safe_state_initialized_{false};
+    std::atomic<bool> control_recovery_ready_{false};
     mutable std::atomic<uint64_t> safe_state_entry_count_{0};
     mutable std::atomic<uint64_t> safe_state_recovery_count_{0};
     std::shared_ptr<ARINC653HealthIntegrationState> arinc653_health_integration_state_;

@@ -7,6 +7,7 @@
 #include "cross_channel_data_link.h"
 #include "channel_synchronization.h"
 #include "certification.h"
+#include <condition_variable>
 #include <memory>
 #include <vector>
 #include <atomic>
@@ -45,6 +46,15 @@ struct VotingResult {
     double confidence = 0.0;
 };
 
+struct FCCControlProcessorResponse {
+    ControlCommands commands;
+    int channel_id = -1;
+    uint64_t input_sequence = 0;
+    TimePoint sample_time{};
+
+    bool matches(int channel, uint64_t sequence, TimePoint sample) const;
+};
+
 class FCCControlProcessorHandle {
 public:
     virtual ~FCCControlProcessorHandle() = default;
@@ -57,6 +67,12 @@ public:
         AutopilotMode mode,
         const FMSGuidanceTargets& guidance,
         uint64_t input_sequence) = 0;
+    // A legacy command alone cannot prove which request the processor completed.
+    virtual bool supportsVerifiedResponses() const { return false; }
+    virtual FCCControlProcessorResponse processVerifiedInput(
+        const SensorData&, AutopilotMode, const FMSGuidanceTargets&, uint64_t) {
+        return {};
+    }
     virtual StatusCode setTargets(
         Feet altitude, Degrees heading, double vertical_speed) = 0;
     virtual bool isHealthy() const = 0;
@@ -303,6 +319,8 @@ private:
     std::atomic<bool> software_fault_latched_{false};
     
     // Hardware monitoring thread
+    std::mutex lifecycle_mutex_;
+    std::condition_variable monitor_wakeup_;
     std::unique_ptr<std::thread> monitor_thread_;
     std::atomic<bool> monitoring_;
     std::atomic<bool> initialized_;
@@ -449,10 +467,11 @@ public:
 
 private:
     friend class FlightControlComputer;
-    ControlCommands processChannelInputs(const std::vector<SensorData>& channel_data,
-                                         AutopilotMode mode,
-                                         const FMSGuidanceTargets& guidance,
-                                         const SensorData* publication);
+    FCCChannelVote processChannelInputs(const std::vector<SensorData>& channel_data,
+                                       AutopilotMode mode,
+                                       const FMSGuidanceTargets& guidance,
+                                       const SensorData* publication,
+                                       uint32_t allowed_channels);
 
     /**
      * @brief Perform voting on control commands from all instances
@@ -460,7 +479,8 @@ private:
      * @return Voted control commands
      */
     ControlCommands performVoting(const std::vector<ControlCommands>& commands,
-                                  const std::vector<int>& channel_ids);
+                                  const std::vector<int>& channel_ids,
+                                  uint32_t& contributors);
     
     /**
      * @brief Detect and isolate faulty instances
@@ -487,6 +507,10 @@ private:
 
     StatusCode synchronizeAllInstancesUnlocked(
         const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances);
+    StatusCode shutDownChannels();
+
+    enum class RunState { UNINITIALIZED, READY, STARTING, ACTIVE, STOPPING, STOPPED };
+    RunState run_state_ = RunState::UNINITIALIZED;
 
     // FCC hardware instances
     std::vector<std::shared_ptr<FCCHardwareInstance>> fcc_instances_;

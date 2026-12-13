@@ -46,16 +46,16 @@ target_link_libraries(hal
     pthread  # For threading support in simulation
 )
 
-# Set HAL-specific compile options
-target_compile_options(hal
-    PRIVATE
-    $<$<CXX_COMPILER_ID:GNU>:-fno-rtti>  # Disable RTTI for embedded targets
-    $<$<CXX_COMPILER_ID:Clang>:-fno-rtti>
-)
-
-# Sensor adapters use checked casts for air data and inertial devices.
-set_property(SOURCE sensor_hal_interface.cpp APPEND PROPERTY COMPILE_OPTIONS
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-frtti>)
+# Host builds need consistent type information across HAL and its callers.
+# Embedded builds still need it for checked casts and derived motor drivers.
+if(CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    target_compile_options(hal PRIVATE -fno-rtti)
+    set_property(SOURCE
+        sensor_hal_interface.cpp
+        platform/simulation_hal.cpp
+        stick_pusher_motor_hal.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -frtti)
+endif()
 
 # Add subdirectories for platform-specific implementations
 # add_subdirectory(platform)

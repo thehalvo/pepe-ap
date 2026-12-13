@@ -625,13 +625,29 @@ TEST_F(AFDMFCCCommandInterfaceTest, SoftwareChannelsVoteBeforePilotBlendingOnEve
     ASSERT_EQ(afd.publishCommandToFCC(direct, state.current_mode, state), StatusCode::OK);
     ASSERT_EQ(fcc.start(), StatusCode::OK);
 
+    CrossChannelData primary;
+    CrossChannelData secondary;
+    ControlCommands voted;
+    ControlCommands output;
+    bool observed = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (std::chrono::steady_clock::now() < deadline) {
         const auto stats = interface->getStatistics();
         if (stats.received_messages >= 8U) {
-            break;
-        }
-        if (stats.queue_depth == 0U) {
+            // Receiving the selection precedes both the vote and actuator acceptance.
+            const auto receipt = fcc.getActuatorDelivery();
+            if (receipt.source == FCCActuatorSource::CHANNEL_VOTE &&
+                receipt.input_sequence >= 8U && receipt.channel_mask == 3U) {
+                ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(0, primary));
+                ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(1, secondary));
+                voted = fcc.getAutopilotCommands();
+                output = fcc.getControlCommands();
+                observed = primary.input_sequence == receipt.input_sequence &&
+                           secondary.input_sequence == receipt.input_sequence &&
+                           fcc.getActuatorDelivery().cycle_id == receipt.cycle_id;
+                if (observed) break;
+            }
+        } else if (stats.queue_depth == 0U) {
             direct.elevator = -direct.elevator;
             ASSERT_EQ(afd.publishCommandToFCC(direct, state.current_mode, state), StatusCode::OK);
         }
@@ -643,14 +659,10 @@ TEST_F(AFDMFCCCommandInterfaceTest, SoftwareChannelsVoteBeforePilotBlendingOnEve
     }
     ASSERT_EQ(fcc.stop(), StatusCode::OK);
     ASSERT_GE(interface->getStatistics().received_messages, 8U);
-
-    CrossChannelData primary;
-    CrossChannelData secondary;
-    ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(0, primary));
-    ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(1, secondary));
+    ASSERT_TRUE(observed);
+    EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
     EXPECT_GE(primary.input_sequence, 8U);
     EXPECT_EQ(primary.input_sequence, secondary.input_sequence);
-    const auto voted = fcc.getAutopilotCommands();
     ASSERT_TRUE(voted.valid);
     EXPECT_LT(voted.elevator, 0.0);
     EXPECT_GT(voted.aileron, 0.0);
@@ -659,7 +671,6 @@ TEST_F(AFDMFCCCommandInterfaceTest, SoftwareChannelsVoteBeforePilotBlendingOnEve
     EXPECT_DOUBLE_EQ(voted.aileron, (primary.commands.aileron + secondary.commands.aileron) / 2.0);
     EXPECT_DOUBLE_EQ(voted.rudder, (primary.commands.rudder + secondary.commands.rudder) / 2.0);
     EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 3.5);
-    const auto output = fcc.getControlCommands();
     ASSERT_TRUE(output.valid);
     EXPECT_DOUBLE_EQ(output.elevator, 0.75 * voted.elevator + 0.25 * pilot.elevator);
     EXPECT_DOUBLE_EQ(output.aileron, 0.75 * voted.aileron + 0.25 * pilot.aileron);
@@ -722,9 +733,27 @@ TEST_F(AFDMFCCCommandInterfaceTest, HardwareChannelsVoteDuringTrafficAndDirector
                   direct_commands, AutopilotMode::ALTITUDE_HOLD, state),
               StatusCode::OK);
 
+    CrossChannelData primary;
+    CrossChannelData secondary;
+    ControlCommands voted;
+    const auto observeVote = [&](uint64_t minimum_sequence) {
+        const auto receipt = fcc.getActuatorDelivery();
+        if (receipt.source != FCCActuatorSource::CHANNEL_VOTE ||
+            receipt.input_sequence < minimum_sequence || receipt.channel_mask != 3U) {
+            return false;
+        }
+        primary = architecture->getInstance(0)->getCrossChannelData();
+        secondary = architecture->getInstance(1)->getCrossChannelData();
+        voted = fcc.getAutopilotCommands();
+        return primary.input_sequence == receipt.input_sequence &&
+               secondary.input_sequence == receipt.input_sequence &&
+               fcc.getActuatorDelivery().cycle_id == receipt.cycle_id;
+    };
+
     ASSERT_EQ(fcc.start(), StatusCode::OK);
     const auto receive_deadline = std::chrono::steady_clock::now() +
         std::chrono::seconds(1);
+    bool observed = false;
     while (std::chrono::steady_clock::now() < receive_deadline) {
         for (size_t index = 0; index < channel_data.size(); ++index) {
             channel_data[index] = sampleForChannel(index);
@@ -737,19 +766,19 @@ TEST_F(AFDMFCCCommandInterfaceTest, HardwareChannelsVoteDuringTrafficAndDirector
         EXPECT_NE(output.rudder, direct_commands.rudder);
         EXPECT_NE(output.throttle, direct_commands.throttle);
         if (stats.received_messages >= 8U) {
-            break;
-        }
-        if (stats.queue_depth == 0U) {
+            observed = observeVote(8U);
+            if (observed) break;
+        } else if (stats.queue_depth == 0U) {
             ASSERT_EQ(afd.publishCommandToFCC(
                 direct_commands, AutopilotMode::ALTITUDE_HOLD, state), StatusCode::OK);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     ASSERT_GE(interface->getStatistics().received_messages, 8U);
-    for (int channel = 0; channel < 2; ++channel) {
-        const auto snapshot = architecture->getInstance(channel)->getCrossChannelData();
+    ASSERT_TRUE(observed);
+    for (const auto& snapshot : {primary, secondary}) {
         ASSERT_TRUE(snapshot.valid);
-        EXPECT_GE(snapshot.input_sequence, 7U);
+        EXPECT_GE(snapshot.input_sequence, 8U);
         EXPECT_TRUE(snapshot.commands.valid);
         EXPECT_EQ(snapshot.mode_commands.active_mode, AutopilotMode::ALTITUDE_HOLD);
         EXPECT_DOUBLE_EQ(snapshot.mode_commands.target_altitude_ft, state.target_altitude);
@@ -802,12 +831,20 @@ TEST_F(AFDMFCCCommandInterfaceTest, HardwareChannelsVoteDuringTrafficAndDirector
     EXPECT_DOUBLE_EQ(display_status.target_altitude, state.target_altitude);
     EXPECT_DOUBLE_EQ(display_status.target_heading, state.target_heading);
 
+    // A shutdown may cancel a later processor result before it reaches the actuators.
+    const auto next_sequence = primary.input_sequence + 1;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (!(observed = observeVote(next_sequence)) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(observed) << "Channel sequences " << primary.input_sequence << " and "
+                          << secondary.input_sequence << " expected at least " << next_sequence;
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
-    const auto primary = architecture->getInstance(0)->getCrossChannelData();
-    const auto secondary = architecture->getInstance(1)->getCrossChannelData();
+    EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+    EXPECT_TRUE(primary.valid);
+    EXPECT_TRUE(secondary.valid);
     EXPECT_EQ(primary.input_sequence, secondary.input_sequence);
     EXPECT_GT(primary.input_sequence, 8U);
-    const auto voted = fcc.getAutopilotCommands();
     ASSERT_TRUE(voted.valid);
     EXPECT_NE(primary.commands.rudder, secondary.commands.rudder);
     EXPECT_DOUBLE_EQ(voted.elevator, (primary.commands.elevator + secondary.commands.elevator) / 2.0);
@@ -1162,7 +1199,12 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundVotesTrackTrafficAndSilenceOnBothArc
             ASSERT_EQ(refresh(1000.0), StatusCode::OK);
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        ASSERT_EQ(fcc.stop(), StatusCode::OK);
+        const auto receipt = fcc.getActuatorDelivery();
+        ASSERT_EQ(receipt.source, FCCActuatorSource::CHANNEL_VOTE)
+            << "Safe state condition " << static_cast<int>(fcc.getSafeStateEntryCondition())
+            << " execution overruns " << fcc.getExecutionBudgetOverrunCount()
+            << " maximum overrun in ms " << fcc.getMaximumExecutionBudgetOverrun();
+        EXPECT_EQ(receipt.channel_mask, 3U);
         EXPECT_EQ(fcc.getMode(), AutopilotMode::GO_AROUND);
         EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 15.0);
         const auto voted = fcc.getAutopilotCommands();
@@ -1185,6 +1227,10 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundVotesTrackTrafficAndSilenceOnBothArc
             EXPECT_DOUBLE_EQ(votes[i].commands.elevator, voted.elevator);
         }
         EXPECT_EQ(votes[0].input_sequence, votes[1].input_sequence);
+        EXPECT_GE(votes[0].input_sequence, receipt.input_sequence);
+        ASSERT_EQ(fcc.stop(), StatusCode::OK);
+        EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+        EXPECT_EQ(fcc.getAutopilotCommands().valid, voted.valid);
         if (architecture) {
             architecture->stopAll();
         }

@@ -19,6 +19,14 @@
 
 namespace ap {
 
+bool FCCControlProcessorResponse::matches(
+    int channel, uint64_t sequence, TimePoint sample) const {
+    return channel >= 0 && channel_id == channel &&
+           sequence != 0 && input_sequence == sequence &&
+           sample != TimePoint{} && sample_time == sample &&
+           ProtectionCommandArbiter::validChannelCommand(commands);
+}
+
 namespace {
 
 FCCPhysicalChannelConfiguration makePhysicalChannelConfiguration(
@@ -199,82 +207,22 @@ VotingResult ByzantineFaultTolerantVoter::performMedianVoting(
 VotingResult ByzantineFaultTolerantVoter::performPBFT(
     const std::vector<VotingData>& voting_data) {
 
-    VotingResult result;
-    if (voting_data.size() < 3) {
-        return performMajorityVoting(voting_data);
-    }
-
-    const double tolerance = 0.1;
-    size_t n = voting_data.size();
-    size_t f = (n - 1) / 3;
-    size_t required_agreement = 2 * f + 1;
-
-    std::vector<std::vector<size_t>> agreement_groups;
-    std::vector<bool> assigned(n, false);
-
-    for (size_t i = 0; i < n; ++i) {
-        if (assigned[i]) continue;
-
-        std::vector<size_t> group;
-        group.push_back(i);
-        assigned[i] = true;
-
-        for (size_t j = i + 1; j < n; ++j) {
-            if (assigned[j]) continue;
-
-            double elevator_diff = std::abs(voting_data[i].control_commands.elevator -
-                                           voting_data[j].control_commands.elevator);
-            double aileron_diff = std::abs(voting_data[i].control_commands.aileron -
-                                          voting_data[j].control_commands.aileron);
-            double rudder_diff = std::abs(voting_data[i].control_commands.rudder -
-                                         voting_data[j].control_commands.rudder);
-
-            if (elevator_diff <= tolerance && aileron_diff <= tolerance && rudder_diff <= tolerance) {
-                group.push_back(j);
-                assigned[j] = true;
-            }
-        }
-
-        agreement_groups.push_back(group);
-    }
-
-    for (const auto& group : agreement_groups) {
-        if (group.size() >= required_agreement) {
-            double sum_elevator = 0.0, sum_aileron = 0.0, sum_rudder = 0.0, sum_throttle = 0.0;
-
-            for (size_t idx : group) {
-                sum_elevator += voting_data[idx].control_commands.elevator;
-                sum_aileron += voting_data[idx].control_commands.aileron;
-                sum_rudder += voting_data[idx].control_commands.rudder;
-                sum_throttle += voting_data[idx].control_commands.throttle;
-                result.agreeing_channels.push_back(voting_data[idx].channel_id);
-            }
-
-            result.voted_commands.elevator = sum_elevator / group.size();
-            result.voted_commands.aileron = sum_aileron / group.size();
-            result.voted_commands.rudder = sum_rudder / group.size();
-            result.voted_commands.throttle = sum_throttle / group.size();
-            result.consensus_reached = true;
-            result.confidence = static_cast<double>(group.size()) / n;
-
-            for (size_t i = 0; i < n; ++i) {
-                bool in_group = false;
-                for (size_t idx : group) {
-                    if (voting_data[i].channel_id == voting_data[idx].channel_id) {
-                        in_group = true;
-                        break;
-                    }
-                }
-                if (!in_group) {
-                    result.disagreeing_channels.push_back(voting_data[i].channel_id);
-                }
-            }
-
-            return result;
+    const size_t count = voting_data.size();
+    if (count < 2) return {};
+    for (size_t i = 0; i < count; ++i) {
+        const auto& ballot = voting_data[i];
+        if (!ballot.is_valid || !ballot.control_commands.valid) return {};
+        for (size_t j = 0; j < i; ++j) {
+            if (voting_data[j].channel_id == ballot.channel_id) return {};
         }
     }
 
-    return performMajorityVoting(voting_data);
+    // Require agreement from the full set less the tolerated faulty peers.
+    // A reduced set of finite inputs must not lower the required quorum.
+    const size_t tolerated = (count - 1) / 3;
+    auto decision = performMajorityVoting(voting_data);
+    if (decision.agreeing_channels.size() < count - tolerated) return {};
+    return decision;
 }
 
 FCCHardwareInstance::FCCHardwareInstance(
@@ -333,6 +281,7 @@ FCCHardwareInstance::~FCCHardwareInstance() {
 }
 
 StatusCode FCCHardwareInstance::initialize() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (initialized_) {
@@ -346,6 +295,7 @@ StatusCode FCCHardwareInstance::initialize() {
     if (require_physical_hardware_ &&
         (!config_.board_support_package || !config_.platform_hal ||
          !config_.actuator_manager || !config_.control_processor ||
+         !config_.control_processor->supportsVerifiedResponses() ||
          config_.platform_hal->get_platform() ==
              autopilot::hal::HardwarePlatform::SIMULATION)) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
@@ -423,6 +373,7 @@ StatusCode FCCHardwareInstance::initialize() {
 }
 
 StatusCode FCCHardwareInstance::start() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -445,25 +396,25 @@ StatusCode FCCHardwareInstance::start() {
 }
 
 StatusCode FCCHardwareInstance::stop() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!initialized_) {
-        return StatusCode::SUCCESS;
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_) return StatusCode::SUCCESS;
+        // Remove this instance from voting before waiting for its monitor.
+        initialized_ = false;
+        monitoring_ = false;
+        started_ = false;
     }
-    
-    // Stop monitoring
-    monitoring_ = false;
+    monitor_wakeup_.notify_all();
     if (monitor_thread_ && monitor_thread_->joinable()) {
         monitor_thread_->join();
     }
-    
-    started_ = false;
+
     StatusCode processor_status = StatusCode::SUCCESS;
     if (require_physical_hardware_ && config_.control_processor) {
         processor_status = config_.control_processor->shutdown();
     }
     const StatusCode status = fcc_->stop();
-    initialized_ = false;
     const StatusCode fcc_status =
         status == StatusCode::ERROR_NOT_INITIALIZED ? StatusCode::SUCCESS : status;
     return processor_status != StatusCode::SUCCESS ? processor_status : fcc_status;
@@ -471,8 +422,10 @@ StatusCode FCCHardwareInstance::stop() {
 
 bool FCCHardwareInstance::isHardwareHealthy() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_ || software_fault_latched_.load(std::memory_order_acquire)) return false;
     const bool processor_healthy = require_physical_hardware_
-        ? config_.control_processor && config_.control_processor->isHealthy()
+        ? config_.control_processor && config_.control_processor->supportsVerifiedResponses() &&
+              config_.control_processor->isHealthy()
         : control_channel_ &&
               control_channel_->getStatus() != ChannelStatus::FAILED;
     const bool software_channel_healthy = require_physical_hardware_ ||
@@ -612,8 +565,13 @@ ControlCommands FCCHardwareInstance::processChannelInput(
     uint64_t input_sequence,
     const SensorData* publication) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_ || (!control_channel_ && !require_physical_hardware_)) {
+    if (!initialized_ || (require_physical_hardware_ && !started_) ||
+        (!control_channel_ && !require_physical_hardware_)) {
         return ControlCommands{};
+    }
+    if (require_physical_hardware_) {
+        has_input_snapshot_ = false;
+        last_cross_channel_data_.valid = false;
     }
 
     if (fcc_) {
@@ -637,13 +595,15 @@ ControlCommands FCCHardwareInstance::processChannelInput(
             return ControlCommands{};
         }
 
-        ControlCommands commands = config_.control_processor->processSensorData(
+        const auto response = config_.control_processor->processVerifiedInput(
             sensor_data, mode, guidance, input_sequence);
-        if (!commands.valid) {
+        if (!response.matches(config_.instance_id, input_sequence, sensor_data.timestamp) ||
+            !config_.control_processor->isHealthy()) {
             reportHardwareFault();
             return ControlCommands{};
         }
 
+        const auto& commands = response.commands;
         last_sensor_data_ = sensor_data;
         last_commands_ = commands;
         has_input_snapshot_ = true;
@@ -675,6 +635,7 @@ ControlCommands FCCHardwareInstance::processChannelInput(
 void FCCHardwareInstance::setTargets(
     Feet altitude, Degrees heading, double vertical_speed) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_ || software_fault_latched_.load(std::memory_order_acquire)) return;
     if (require_physical_hardware_ && config_.control_processor &&
         config_.control_processor->setTargets(altitude, heading, vertical_speed) !=
             StatusCode::SUCCESS) {
@@ -774,7 +735,9 @@ void FCCHardwareInstance::monitorHardwareHealth() {
                           processor_healthy && io_healthy &&
                           temperature_healthy && channel_healthy;
         
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::unique_lock<std::mutex> lock(mutex_);
+        monitor_wakeup_.wait_for(lock, std::chrono::milliseconds(100),
+                                 [this] { return !monitoring_.load(); });
     }
 }
 
@@ -823,9 +786,7 @@ bool FCCHardwareInstance::checkIOInterfaces() {
     }
 
     auto actuator_manager = fcc_->getControlSurfaceActuatorManager();
-    if (!actuator_manager ||
-        actuator_manager->getConfiguredActuatorCount() == 0 ||
-        !actuator_manager->areAllActuatorsHealthy()) {
+    if (!actuator_manager || !actuator_manager->hasOperationalPathToEachSurface()) {
         return false;
     }
 
@@ -917,7 +878,7 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    if (!fcc_instances_.empty()) {
+    if (run_state_ != RunState::UNINITIALIZED || !fcc_instances_.empty()) {
         return StatusCode::ALREADY_INITIALIZED;
     }
 
@@ -975,6 +936,7 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
                 !config.actuator_manager ||
                 !config.control_processor ||
                 !config.control_processor->isPhysicalProcessor() ||
+                !config.control_processor->supportsVerifiedResponses() ||
                 config.control_processor->getProcessorIdentity() !=
                     physical_config.processor.processor_id ||
                 !execution_processor_handles.insert(
@@ -1113,42 +1075,69 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     system_healthy_ = true;
     healthy_instance_count_ = num_instances_;
     physical_redundancy_established_ = require_physical_hardware;
+    run_state_ = RunState::READY;
     
     return StatusCode::SUCCESS;
 }
 
 StatusCode MultiFCCHardwareArchitecture::startAll() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (execution_mode_ == FCCHardwareExecutionMode::PHYSICAL &&
-        !physical_redundancy_established_) {
-        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (run_state_ == RunState::ACTIVE) return StatusCode::ALREADY_ACTIVE;
+        if (run_state_ != RunState::READY) return StatusCode::ERROR_NOT_INITIALIZED;
+        if (execution_mode_ == FCCHardwareExecutionMode::PHYSICAL &&
+            !physical_redundancy_established_) {
+            return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+        }
+        run_state_ = RunState::STARTING;
     }
-    
-    for (auto& instance : fcc_instances_) {
-        StatusCode status = instance->start();
-        if (status != StatusCode::SUCCESS) {
-            return status;
+
+    // Startup and shutdown may join workers or invoke a diagnostic handler.
+    // The state transition keeps the instance list stable without holding its lock.
+    StatusCode status = channel_sync_->startSync();
+    if (status == StatusCode::SUCCESS) {
+        for (const auto& instance : fcc_instances_) {
+            status = instance->start();
+            if (status != StatusCode::SUCCESS) break;
         }
     }
-    
-    // Start channel synchronization
-    channel_sync_->startSync();
-    
+    if (status != StatusCode::SUCCESS || !channel_sync_->isActive()) {
+        const auto cleanup = shutDownChannels();
+        if (cleanup != StatusCode::SUCCESS) return cleanup;
+        return status == StatusCode::SUCCESS ? StatusCode::NOT_ACTIVE : status;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    run_state_ = RunState::ACTIVE;
     return StatusCode::SUCCESS;
 }
 
 StatusCode MultiFCCHardwareArchitecture::stopAll() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Stop channel synchronization
-    channel_sync_->stopSync();
-    
-    for (auto& instance : fcc_instances_) {
-        instance->stop();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (run_state_ == RunState::STARTING || run_state_ == RunState::STOPPING) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        if (run_state_ == RunState::UNINITIALIZED && fcc_instances_.empty()) {
+            return StatusCode::SUCCESS;
+        }
+        run_state_ = RunState::STOPPING;
     }
-    
-    return StatusCode::SUCCESS;
+    return shutDownChannels();
+}
+
+StatusCode MultiFCCHardwareArchitecture::shutDownChannels() {
+    system_healthy_ = false;
+    healthy_instance_count_ = 0;
+    physical_redundancy_established_ = false;
+    const auto stopped = channel_sync_->stopSync();
+    auto status = stopped == StatusCode::NOT_ACTIVE ? StatusCode::SUCCESS : stopped;
+    for (const auto& instance : fcc_instances_) {
+        const auto result = instance->stop();
+        if (status == StatusCode::SUCCESS) status = result;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    run_state_ = RunState::STOPPED;
+    return status;
 }
 
 ControlCommands MultiFCCHardwareArchitecture::process(
@@ -1199,16 +1188,22 @@ ControlCommands MultiFCCHardwareArchitecture::process(
     const std::vector<SensorData>& channel_sensor_data,
     AutopilotMode mode,
     const FMSGuidanceTargets& guidance) {
-    return processChannelInputs(channel_sensor_data, mode, guidance, nullptr);
+    return processChannelInputs(channel_sensor_data, mode, guidance, nullptr, UINT32_MAX).commands;
 }
 
-ControlCommands MultiFCCHardwareArchitecture::processChannelInputs(
+FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     const std::vector<SensorData>& channel_sensor_data,
     AutopilotMode mode,
     const FMSGuidanceTargets& guidance,
-    const SensorData* publication) {
+    const SensorData* publication,
+    uint32_t allowed_channels) {
 
     std::lock_guard<std::mutex> lock(mutex_);
+
+    // A simulation can be driven directly by a synchronous test scheduler.
+    const bool externally_driven = run_state_ == RunState::READY &&
+        execution_mode_ == FCCHardwareExecutionMode::SIMULATION;
+    if (!externally_driven && run_state_ != RunState::ACTIVE) return {};
 
     if (channel_sensor_data.size() != static_cast<size_t>(num_instances_) ||
         fcc_instances_.size() != static_cast<size_t>(num_instances_)) {
@@ -1216,7 +1211,7 @@ ControlCommands MultiFCCHardwareArchitecture::processChannelInputs(
         healthy_instance_count_ = 0;
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "FCC channel input count does not match configured hardware count");
-        return ControlCommands{};
+        return {};
     }
 
     std::set<std::string> source_ids;
@@ -1228,7 +1223,7 @@ ControlCommands MultiFCCHardwareArchitecture::processChannelInputs(
             healthy_instance_count_ = 0;
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "FCC channel inputs do not come from independent sensor sources");
-            return ControlCommands{};
+            return {};
         }
     }
     
@@ -1242,7 +1237,8 @@ ControlCommands MultiFCCHardwareArchitecture::processChannelInputs(
     
     for (const auto& instance : fcc_instances_) {
         const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
-        if (instance->isHardwareHealthy()) {
+        if ((allowed_channels & FCCChannelVote::channelBit(instance->getInstanceId())) != 0U &&
+            instance->isHardwareHealthy()) {
             const SensorData& channel_input = channel_sensor_data[channel_id];
             const std::string& expected_source_id =
                 instance->getConfig().sensor_source_id;
@@ -1288,7 +1284,8 @@ ControlCommands MultiFCCHardwareArchitecture::processChannelInputs(
 
             ControlCommands channel_commands = instance->processChannelInput(
                 channel_input, mode, guidance, input_sequence, publication);
-            if (!channel_commands.valid) {
+            if (!ProtectionCommandArbiter::validChannelCommand(channel_commands) ||
+                !instance->isHardwareHealthy()) {
                 continue;
             }
             commands.push_back(channel_commands);
@@ -1313,13 +1310,22 @@ ControlCommands MultiFCCHardwareArchitecture::processChannelInputs(
     if (commands.empty()) {
         system_healthy_ = false;
         healthy_instance_count_ = 0;
-        return ControlCommands(); // Return safe defaults
+        return {};
     }
 
     system_healthy_ = healthy_ids.size() >= 2 &&
                       exchange_status == StatusCode::SUCCESS &&
                       synchronization_status == StatusCode::SUCCESS;
-    return performVoting(commands, healthy_ids);
+    if (healthy_ids.size() >= 2 && !system_healthy_) return {};
+    FCCChannelVote vote;
+    vote.input_sequence = input_sequence;
+    vote.commands = performVoting(commands, healthy_ids, vote.contributors);
+    if (mode == AutopilotMode::GO_AROUND &&
+        !vote.retainGoAroundReference(commands, healthy_ids)) {
+        system_healthy_ = false;
+        return {};
+    }
+    return vote;
 }
 
 void MultiFCCHardwareArchitecture::setTargets(
@@ -1364,7 +1370,7 @@ int MultiFCCHardwareArchitecture::getHealthyInstanceCount() const {
 }
 
 bool MultiFCCHardwareArchitecture::meetsRedundancyRequirements() const {
-    return getHealthyInstanceCount() >= 2 &&
+    return system_healthy_ && getHealthyInstanceCount() >= 2 &&
         (execution_mode_ == FCCHardwareExecutionMode::SIMULATION ||
          isPhysicalRedundancyEstablished());
 }
@@ -1430,18 +1436,24 @@ StatusCode MultiFCCHardwareArchitecture::performCrossChannelDataExchangeUnlocked
 
 StatusCode MultiFCCHardwareArchitecture::synchronizeAllInstancesUnlocked(
     const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy) {
+    if (run_state_ == RunState::ACTIVE && !channel_sync_->isActive()) {
+        return StatusCode::NOT_ACTIVE;
+    }
     if (healthy.size() < 2) {
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
     
     // Update synchronization data for each instance
     for (auto& instance : healthy) {
-        ChannelSyncData sync_data;
+        ChannelSyncData sync_data{};
         sync_data.channel_id = instance->getInstanceId();
-        sync_data.local_time = std::chrono::steady_clock::now();
+        const auto frame = instance->getCrossChannelData();
+        sync_data.local_time = frame.valid ? frame.timestamp : std::chrono::steady_clock::now();
+        sync_data.frame_counter = frame.input_sequence;
+        sync_data.cycle_counter = static_cast<uint32_t>(frame.input_sequence);
         sync_data.sync_state = SyncState::SYNCHRONIZED;
-        
-        channel_sync_->updateChannelSync(sync_data);
+        const auto status = channel_sync_->updateChannelSync(sync_data);
+        if (status != StatusCode::SUCCESS) return status;
     }
     
     return StatusCode::SUCCESS;
@@ -1531,9 +1543,11 @@ bool MultiFCCHardwareArchitecture::runSystemTest() {
 
 ControlCommands MultiFCCHardwareArchitecture::performVoting(
     const std::vector<ControlCommands>& commands,
-    const std::vector<int>& channel_ids) {
+    const std::vector<int>& channel_ids,
+    uint32_t& contributors) {
     
     if (commands.size() == 1) {
+        contributors = FCCChannelVote::channelBit(channel_ids.front());
         return commands[0];
     }
     
@@ -1554,6 +1568,9 @@ ControlCommands MultiFCCHardwareArchitecture::performVoting(
     if (!result.consensus_reached) {
         system_healthy_ = false;
         return ControlCommands{};
+    }
+    for (const auto channel : result.agreeing_channels) {
+        contributors |= FCCChannelVote::channelBit(static_cast<int>(channel));
     }
     return result.voted_commands;
 }

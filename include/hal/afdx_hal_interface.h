@@ -92,6 +92,7 @@ struct AFDXPortConfig {
     uint32_t refresh_period_usec{10000};  // For sampling ports
     uint16_t queue_depth{1};              // For queuing ports
     std::vector<uint16_t> vl_ids{};       // Associated Virtual Links
+    bool transmit_only{false};           // No local receive queue for this output
 };
 
 // AFDX frame structure

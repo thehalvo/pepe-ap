@@ -93,55 +93,37 @@ protected:
 
 // Test 1: Tracking Accuracy Validation
 TEST_F(FCCEnhancedTest, TrackingAccuracyValidation) {
-    // Set altitude and heading targets
-    fcc_->setTargets(10050.0, 92.0, 0.0);  // 10,050 ft, 92°, 0 ft/min
-    
-    // Set altitude hold mode
+    RecordProperty("requirements", "FR-FCC-03 PR-FCC-03 PR-FCC-04");
+    test_sensor_data_.state.altitude = 10030.0;
+    test_sensor_data_.state.heading = 93.5;
+    test_sensor_data_.state.attitude.yaw = test_sensor_data_.state.heading;
+    fcc_->setTargets(10050.0, 92.0, 0.0);
     ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
-    
-    // Update sensor data to simulate tracking error
-    test_sensor_data_.state.altitude = 10030.0;  // 20 ft error (within ±50 ft)
-    test_sensor_data_.state.heading = 93.5;      // 1.5° error (within ±2°)
-    
-    ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
-    
-    // Start FCC control loop
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
-    
-    // Let the control loop run for a few cycles
-    std::this_thread::sleep_for(milliseconds(100));
-    
-    // Validate altitude accuracy
+
+    // Wait for the vote that used each observation before checking its error.
+    FCCTimingValidation::FCCTimingBreakdown timing{};
+    ASSERT_NO_FATAL_FAILURE(deliverSample(timing));
+    EXPECT_DOUBLE_EQ(fcc_->getAltitudeTrackingError(), -20.0);
     EXPECT_TRUE(fcc_->validateAltitudeAccuracy());
-    EXPECT_LE(std::abs(fcc_->getAltitudeTrackingError()), 50.0);
-    
-    // Set heading hold mode
+
     ASSERT_EQ(fcc_->setMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
-    std::this_thread::sleep_for(milliseconds(100));
-    
-    // Validate heading accuracy
+    ASSERT_NO_FATAL_FAILURE(deliverSample(timing));
+    EXPECT_DOUBLE_EQ(fcc_->getHeadingTrackingError(), 1.5);
     EXPECT_TRUE(fcc_->validateHeadingAccuracy());
-    EXPECT_LE(std::abs(fcc_->getHeadingTrackingError()), 2.0);
-    
-    // Test accuracy violation
-    test_sensor_data_.state.altitude = 10120.0;  // 70 ft error (exceeds ±50 ft)
-    ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
-    
-    // Set altitude hold mode
+
+    // Change the selections while the simulated aircraft remains in steady flight.
+    fcc_->setTargets(9960.0, 90.0, 0.0);
     ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
-    std::this_thread::sleep_for(milliseconds(100));
-    
+    ASSERT_NO_FATAL_FAILURE(deliverSample(timing));
+    EXPECT_DOUBLE_EQ(fcc_->getAltitudeTrackingError(), 70.0);
     EXPECT_FALSE(fcc_->validateAltitudeAccuracy());
-    
-    // Test heading accuracy violation
-    test_sensor_data_.state.heading = 95.5;  // 3.5° error (exceeds ±2°)
-    ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
-    
-    // Set heading hold mode
+
     ASSERT_EQ(fcc_->setMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
-    std::this_thread::sleep_for(milliseconds(100));
-    
+    ASSERT_NO_FATAL_FAILURE(deliverSample(timing));
+    EXPECT_DOUBLE_EQ(fcc_->getHeadingTrackingError(), 3.5);
     EXPECT_FALSE(fcc_->validateHeadingAccuracy());
+    EXPECT_FALSE(fcc_->isInSafeState());
 }
 
 // Test 2: Channel Voting Mechanism

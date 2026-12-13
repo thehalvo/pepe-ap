@@ -234,19 +234,7 @@ private:
      */
     std::string formatLogMessage(const LogMessage& message) const;
     
-    /**
-     * @brief Write a log message to the console
-     * 
-     * @param message Log message to write
-     */
-    void writeToConsole(const LogMessage& message);
-    
-    /**
-     * @brief Write a log message to the log file
-     * 
-     * @param message Log message to write
-     */
-    void writeToFile(const LogMessage& message);
+    void writeToDestinations(const LogMessage& message);
     
     /**
      * @brief Notify all handlers about a new log message
@@ -260,7 +248,8 @@ private:
     std::atomic<bool> console_enabled_;
     std::atomic<bool> file_enabled_;
     
-    std::string log_file_path_;
+    // Stream operations must never hold the history lock or invoke a handler.
+    std::mutex output_mutex_;
     std::ofstream log_file_;
     
     static constexpr size_t HISTORY_CAPACITY = 1000;

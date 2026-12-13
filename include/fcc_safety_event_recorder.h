@@ -35,7 +35,9 @@ enum class FCCSafetyEventCode : uint16_t {
     CPU_UTILIZATION_LIMIT_EXCEEDED,
     INPUT_OUTPUT_LATENCY_LIMIT_EXCEEDED,
     ALTITUDE_ACCURACY_LIMIT_EXCEEDED,
-    HEADING_ACCURACY_LIMIT_EXCEEDED
+    HEADING_ACCURACY_LIMIT_EXCEEDED,
+    // Elapsed milliseconds to the deadline claim and to confirmed fallback delivery.
+    ACTUATOR_DEADLINE_TRANSFER
 };
 
 // A health failure records this mask in value and the active channel count in auxiliary_value.

@@ -64,6 +64,7 @@ public:
         uint64_t fault_flags = 0;
         FaultSeverity highest_severity = FaultSeverity::NONE;
         Milliseconds detection_time_ms = 0.0;
+        bool critical_control_fault = false;
 
         bool hasFaults() const noexcept {
             return fault_flags != 0;

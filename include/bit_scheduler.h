@@ -136,6 +136,7 @@ public:
      * @return Overall test result
      */
     BITResult executePeriodicTests();
+    BITResult executeStartupChecks(FlightControlComputer& starting);
     
     /**
      * @brief Execute maintenance-initiated tests
@@ -193,7 +194,8 @@ private:
 
     BITResult executeScheduledPeriodicTests();
 
-    BITResult executePeriodicTestsInternal(bool active_only);
+    BITResult executePeriodicTestsInternal(
+        bool active_only, const FlightControlComputer* starting = nullptr);
     
     /**
      * @brief Check if it's time to run periodic tests

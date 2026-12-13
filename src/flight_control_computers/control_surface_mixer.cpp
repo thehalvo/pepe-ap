@@ -118,7 +118,8 @@ ControlCommands ControlSurfaceMixer::convertSafeStateCommands(
 // Main mixing function - converts normalized commands to deflection angles
 ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& commands,
                                                      const AircraftState& state,
-                                                     double dt) {
+                                                     double dt,
+                                                     bool state_available) {
     AP_REQUIREMENT_TRACE("FCC-SURF-2.1", "Convert normalized control commands to surface deflection angles");
     AP_REQUIREMENT_TRACE("FCC-SURF-2.2", "Apply rate limiting to all control surface commands");
     AP_REQUIREMENT_TRACE("FCC-SURF-2.3", "Enforce physical position limits for all surfaces");
@@ -150,10 +151,18 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
         Degrees base_deflection = computeBaseDeflection(config, commands);
 
         // Step 2: Apply gain scheduling based on airspeed
-        Degrees scheduled_deflection = applyGainScheduling(config, base_deflection, state);
+        const auto speed = state_available ? state.airspeed : config.min_effectiveness_speed;
+        Degrees scheduled_deflection = applyGainScheduling(config, base_deflection, speed);
 
         // Step 3: Add trim bias
         Degrees trimmed_deflection = scheduled_deflection + config.trim_bias;
+        // Without a current observation, use the configured conservative target
+        // and retain the slew limit from the previous surface position.
+        if (!state_available && load_factor_limiting_enabled_ &&
+            config.limits.load_factor_limiting_enabled) {
+            trimmed_deflection = applyLoadFactorLimits(
+                trimmed_deflection, config.limits, config.limits.max_load_factor);
+        }
 
         // Step 4: Get previous deflection for rate limiting
         Degrees previous_deflection = getPreviousDeflection(surface_type);
@@ -178,11 +187,12 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
 
         // Step 6: Apply load factor limits if enabled
         Degrees load_limited_deflection = rate_limited_deflection;
-        if (load_factor_limiting_enabled_ && config.limits.load_factor_limiting_enabled) {
+        if (state_available && load_factor_limiting_enabled_ &&
+            config.limits.load_factor_limiting_enabled) {
             load_limited_deflection = applyLoadFactorLimits(
                 rate_limited_deflection,
                 config.limits,
-                state);
+                1.0 + state.nz);
         }
 
         // Step 7: Apply position limits
@@ -254,7 +264,7 @@ Degrees ControlSurfaceMixer::computeBaseDeflection(const ControlSurfaceConfig& c
 // Apply gain scheduling based on airspeed
 Degrees ControlSurfaceMixer::applyGainScheduling(const ControlSurfaceConfig& config,
                                                    Degrees deflection,
-                                                   const AircraftState& state) const {
+                                                   Knots airspeed) const {
     if (!config.use_speed_scheduling) {
         return deflection;
     }
@@ -263,8 +273,6 @@ Degrees ControlSurfaceMixer::applyGainScheduling(const ControlSurfaceConfig& con
     // At low speeds, surfaces are less effective, so we may need larger deflections
     // However, for safety, we typically reduce commanded deflection at low speed
     // to avoid stall due to excessive control surface deflection
-
-    Knots airspeed = state.airspeed;
 
     // Clamp airspeed to valid range
     airspeed = std::clamp(airspeed,
@@ -316,10 +324,7 @@ Degrees ControlSurfaceMixer::applyPositionLimits(Degrees deflection,
 // Apply load factor dependent limits
 Degrees ControlSurfaceMixer::applyLoadFactorLimits(Degrees deflection,
                                                      const ControlSurfaceLimits& limits,
-                                                     const AircraftState& state) const {
-    // Calculate current load factor from normal acceleration
-    double current_load_factor = 1.0 + state.nz;  // nz is incremental load factor in g
-
+                                                     double current_load_factor) const {
     // If below max load factor, no limiting needed
     if (std::abs(current_load_factor) < limits.max_load_factor) {
         return deflection;

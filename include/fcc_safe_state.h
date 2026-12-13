@@ -30,7 +30,9 @@ enum class SafeStateEntryCondition {
     ACTUATOR_COMPLETE_FAILURE,      // All actuator paths unavailable
     POWER_CRITICAL_FAILURE,         // Critical power loss to FCC
     MANUAL_ACTIVATION,              // Pilot/system commanded safe state
-    TIMING_VIOLATION                // FCC control cycle exceeded its deadline
+    TIMING_VIOLATION,               // FCC control cycle exceeded its deadline
+    CONTROL_PATH_FAILURE,
+    PROTECTION_FAILURE
 };
 
 /**

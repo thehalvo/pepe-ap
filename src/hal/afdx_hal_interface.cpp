@@ -319,7 +319,7 @@ public:
             return HALStatus{HALStatusCode::NOT_READY, "Network not active"};
         }
         
-        std::lock_guard<std::mutex> lock(data_mutex_);
+        std::unique_lock<std::mutex> lock(data_mutex_);
         
         auto port_it = ports_.find(port_id);
         if (port_it == ports_.end()) {
@@ -335,20 +335,40 @@ public:
                            "Message exceeds maximum size"};
         }
         
-        // Check queue depth
-        auto& queue = port_data_[port_id].queuing_data;
-        if (queue.size() >= port_it->second.queue_depth) {
-            return HALStatus{HALStatusCode::RESOURCE_BUSY, "Queue full"};
+        // Only a local receiver consumes the simulated FIFO. A completed
+        // external transmission must not occupy a receive slot indefinitely.
+        const bool output = port_it->second.transmit_only;
+        if (!output) {
+            auto& queue = port_data_[port_id].queuing_data;
+            if (queue.size() >= port_it->second.queue_depth) {
+                return HALStatus{HALStatusCode::RESOURCE_BUSY, "Queue full"};
+            }
+            queue.push(data);
         }
-        
-        queue.push(data);
+
+        bool eligible = false;
+        bool sent = false;
+        std::vector<std::pair<FrameCallback, AFDXFrame>> notifications;
+        const auto transmit = [&](const AFDXFrame& frame) {
+            if (output) {
+                record_transmission(frame);
+                auto callback = frame_callbacks_.find(frame.vl_id);
+                if (callback != frame_callbacks_.end()) {
+                    notifications.emplace_back(callback->second, frame);
+                }
+            } else {
+                process_transmitted_frame(frame);
+            }
+            sent = true;
+        };
         
         // Send on all associated VLs
         for (uint16_t vl_id : port_it->second.vl_ids) {
             if (!check_bag_timing(vl_id)) {
                 continue;
             }
-            
+            eligible = true;
+
             AFDXFrame frame;
             frame.vl_id = vl_id;
             frame.sequence_number = sequence_numbers_[vl_id]++;
@@ -358,15 +378,22 @@ public:
             
             if (network_a_enabled_ && !simulate_frame_loss(vl_id)) {
                 frame.network_a = true;
-                process_transmitted_frame(frame);
+                transmit(frame);
             }
             
             if (network_b_enabled_ && !simulate_frame_loss(vl_id)) {
                 frame.network_a = false;
-                process_transmitted_frame(frame);
+                transmit(frame);
             }
         }
-        
+
+        lock.unlock();
+        if (output && !sent) {
+            return eligible
+                ? HALStatus{HALStatusCode::NETWORK_ERROR, "No network transmitted the output"}
+                : HALStatus{HALStatusCode::BAG_VIOLATION, "No virtual link ready for output"};
+        }
+        for (const auto& [callback, frame] : notifications) callback(frame);
         return HALStatus{HALStatusCode::SUCCESS, "Queuing message sent"};
     }
     
@@ -796,10 +823,13 @@ public:
     }
 
 private:
-    void process_transmitted_frame(const AFDXFrame& frame) {
-        // Update statistics
+    void record_transmission(const AFDXFrame& frame) {
         vl_statistics_[frame.vl_id].frames_transmitted++;
         vl_statistics_[frame.vl_id].last_transmission = current_time();
+    }
+
+    void process_transmitted_frame(const AFDXFrame& frame) {
+        record_transmission(frame);
         
         // Check for injected errors
         if (inject_seq_error_[frame.vl_id]) {

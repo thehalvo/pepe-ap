@@ -68,8 +68,8 @@ struct FlightScenarioPoint {
     SensorData sensor_data;
     AutopilotMode expected_mode;
     double duration_seconds;
-    bool inject_fault;
-    int fault_channel;
+    bool request_transfer;
+    int source_channel;
     std::string description;
 };
 
@@ -228,7 +228,7 @@ protected:
             createSensorDataForPhase(FlightScenarioPhase::CRUISE),
             AutopilotMode::HEADING_HOLD,
             5.0,
-            true, 0, "Cruise with primary channel fault injection"
+            true, 0, "Cruise with transfer from the first channel"
         });
 
         scenario.push_back({
@@ -260,7 +260,7 @@ protected:
             createSensorDataForPhase(FlightScenarioPhase::APPROACH),
             AutopilotMode::APPROACH,
             5.0,
-            true, 1, "Second approach with secondary channel fault"
+            true, 1, "Second approach with transfer from the second channel"
         });
 
         scenario.push_back({
@@ -330,8 +330,12 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, DualChannelInitializationAndSynchr
 }
 
 TEST_F(DualRedundantFCCSystemIntegrationTest, CompleteFlightScenarioWithBothChannels) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-04 SR-FCC-05 IR-FCC-05 VR-FCC-04");
     auto scenario = createCompleteFlightScenario();
 
+    int airborne_deliveries = 0;
+    int ground_rejections = 0;
+    int transfers = 0;
     int total_cycles = 0;
     int failed_cycles = 0;
     double max_cycle_time_ms = 0.0;
@@ -341,6 +345,15 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, CompleteFlightScenarioWithBothChan
         int cycles_for_phase = static_cast<int>(point.duration_seconds * 50.0);
 
         for (int i = 0; i < cycles_for_phase; i++) {
+            if (point.request_transfer && i == cycles_for_phase / 2) {
+                const auto before = fcc_architecture_->getChannelState();
+                ASSERT_EQ(before.primary_channel_id, point.source_channel);
+                ASSERT_TRUE(fcc_architecture_->forceManualSwitchover());
+                const auto after = fcc_architecture_->getChannelState();
+                ASSERT_EQ(after.primary_channel_id, before.secondary_channel_id);
+                ASSERT_EQ(after.secondary_channel_id, before.primary_channel_id);
+                ++transfers;
+            }
             auto cycle_start = std::chrono::steady_clock::now();
 
             SensorData data = point.sensor_data;
@@ -364,15 +377,23 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, CompleteFlightScenarioWithBothChan
                 failed_cycles++;
             }
 
-            EXPECT_FALSE(std::isnan(commands.elevator)) << "NaN elevator at phase: " << point.description;
-            EXPECT_FALSE(std::isnan(commands.aileron)) << "NaN aileron at phase: " << point.description;
-            EXPECT_FALSE(std::isnan(commands.rudder)) << "NaN rudder at phase: " << point.description;
-
-            EXPECT_LE(std::abs(commands.elevator), 30.0);
-            EXPECT_LE(std::abs(commands.aileron), 30.0);
-            EXPECT_LE(std::abs(commands.rudder), 30.0);
+            if (point.phase == FlightScenarioPhase::PREFLIGHT) {
+                // The stationary sample is below the flight control law speed range.
+                EXPECT_FALSE(commands.valid);
+                EXPECT_DOUBLE_EQ(commands.elevator, 0.0);
+                EXPECT_DOUBLE_EQ(commands.aileron, 0.0);
+                EXPECT_DOUBLE_EQ(commands.rudder, 0.0);
+                EXPECT_DOUBLE_EQ(commands.throttle, 0.0);
+                ground_rejections += !commands.valid;
+            } else {
+                EXPECT_TRUE(commands.valid) << point.description << " cycle " << i;
+                airborne_deliveries += commands.valid;
+            }
+            EXPECT_LE(std::abs(commands.elevator), 1.0);
+            EXPECT_LE(std::abs(commands.aileron), 1.0);
+            EXPECT_LE(std::abs(commands.rudder), 1.0);
             EXPECT_GE(commands.throttle, 0.0);
-            EXPECT_LE(commands.throttle, 100.0);
+            EXPECT_LE(commands.throttle, 1.0);
 
             total_cycles++;
 
@@ -383,6 +404,13 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, CompleteFlightScenarioWithBothChan
         EXPECT_GE(state.command_agreement, 0.95) << "Channel agreement low at: " << point.description;
     }
 
+    EXPECT_EQ(transfers, 2);
+    EXPECT_EQ(ground_rejections, 100);
+    EXPECT_EQ(airborne_deliveries, total_cycles - ground_rejections);
+    RecordProperty("airborne_valid_votes", airborne_deliveries);
+    RecordProperty("stationary_rejections", ground_rejections);
+    RecordProperty("channel_transfers", transfers);
+    RecordProperty("max_cycle_ms", std::to_string(max_cycle_time_ms));
     EXPECT_LT(max_cycle_time_ms, 20.0) << "Max cycle time exceeded 20ms requirement";
     EXPECT_EQ(failed_cycles, 0) << "Some cycles exceeded timing requirement";
 
@@ -395,6 +423,7 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, CompleteFlightScenarioWithBothChan
 }
 
 TEST_F(DualRedundantFCCSystemIntegrationTest, ChannelFailoverWithContinuousOperation) {
+    RecordProperty("requirements", "FR-FCC-03 SR-FCC-05 SR-FCC-07 VR-FCC-04");
     SensorData cruise_data = createSensorDataForPhase(FlightScenarioPhase::CRUISE);
     AutopilotMode mode = AutopilotMode::ALTITUDE_HOLD;
 
@@ -404,7 +433,9 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, ChannelFailoverWithContinuousOpera
         std::this_thread::sleep_for(20ms);
     }
 
+    cruise_data.timestamp = std::chrono::steady_clock::now();
     ControlCommands pre_failover_commands = fcc_architecture_->processSensorData(cruise_data, mode);
+    ASSERT_TRUE(pre_failover_commands.valid);
 
     auto failover_start = std::chrono::steady_clock::now();
     bool failover_success = fcc_architecture_->forceManualSwitchover();
@@ -419,6 +450,7 @@ TEST_F(DualRedundantFCCSystemIntegrationTest, ChannelFailoverWithContinuousOpera
     for (int i = 0; i < 10; i++) {
         cruise_data.timestamp = std::chrono::steady_clock::now();
         ControlCommands commands = fcc_architecture_->processSensorData(cruise_data, mode);
+        EXPECT_TRUE(commands.valid) << "Transfer sample " << i;
         post_failover_samples.push_back(commands);
         std::this_thread::sleep_for(20ms);
     }

@@ -16,6 +16,9 @@
 
 #include "gtest/gtest.h"
 #include "channel_synchronization.h"
+#include "logger.h"
+#include <atomic>
+#include <cmath>
 #include <thread>
 #include <chrono>
 
@@ -64,6 +67,18 @@ TEST_F(ChannelSynchronizationTest, InitializationSucceeds) {
 TEST_F(ChannelSynchronizationTest, DoubleInitializationFails) {
     ASSERT_EQ(channel_sync_->initialize(), StatusCode::OK);
     EXPECT_EQ(channel_sync_->initialize(), StatusCode::ALREADY_INITIALIZED);
+}
+
+TEST_F(ChannelSynchronizationTest, StartRequiresInitializedChannels) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-05 SR-FCC-01");
+    EXPECT_EQ(channel_sync_->startSync(), StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_EQ(channel_sync_->updateChannelSync(ChannelSyncData{}), StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_EQ(channel_sync_->forceResync(), StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_EQ(channel_sync_->stopSync(), StatusCode::NOT_ACTIVE);
+    EXPECT_EQ(channel_sync_->getFrameSyncData().minor_frame_number, 0U);
+    ASSERT_EQ(channel_sync_->initialize(), StatusCode::OK);
+    ASSERT_EQ(channel_sync_->startSync(), StatusCode::OK);
+    EXPECT_EQ(channel_sync_->stopSync(), StatusCode::OK);
 }
 
 /**
@@ -119,6 +134,151 @@ TEST_F(ChannelSynchronizationTest, GetChannelTimeOffset) {
 
     EXPECT_LT(std::abs(offset_ch0), config_.max_allowed_skew_us * 10);
     EXPECT_LT(std::abs(offset_ch1), config_.max_allowed_skew_us * 10);
+}
+
+TEST_F(ChannelSynchronizationTest, DriftCorrectionSharesFramesWithChannelUpdatesAndObservers) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-05 SR-FCC-02 SR-FCC-05 PR-FCC-01");
+    ASSERT_EQ(channel_sync_->initialize(), StatusCode::OK);
+    const auto update = [&](int channel) {
+        ChannelSyncData data{};
+        data.channel_id = channel;
+        data.local_time = data.global_time = std::chrono::steady_clock::now();
+        data.sync_state = SyncState::SYNCHRONIZED;
+        data.clock_drift_ppm = channel == 0 ? 15.0 : -15.0;
+        return channel_sync_->updateChannelSync(data);
+    };
+    ASSERT_EQ(update(0), StatusCode::OK);
+    ASSERT_EQ(update(1), StatusCode::OK);
+    ASSERT_EQ(channel_sync_->startSync(), StatusCode::OK);
+
+    std::atomic<bool> finished{false};
+    unsigned observations = 0;
+    bool consistent = true;
+    std::thread observer([&] {
+        do {
+            const auto first = channel_sync_->getChannelTimeOffset(0);
+            const auto second = channel_sync_->getChannelTimeOffset(1);
+            const auto metrics = channel_sync_->getSyncQualityMetrics();
+            consistent = consistent && std::isfinite(first) && first <= 0.0 &&
+                std::isfinite(second) && second >= 0.0 && metrics.drift_rate_ppm == 15.0 &&
+                std::isfinite(metrics.max_skew_us) && metrics.max_skew_us == metrics.avg_skew_us &&
+                metrics.sync_confidence >= 0.0 && metrics.sync_confidence <= 1.0;
+            ++observations;
+            std::this_thread::sleep_for(100us);
+        } while (!finished.load());
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    while (channel_sync_->getFrameSyncData().minor_frame_number < 5U &&
+           std::chrono::steady_clock::now() < deadline) {
+        EXPECT_EQ(update(0), StatusCode::OK);
+        EXPECT_EQ(update(1), StatusCode::OK);
+        std::this_thread::sleep_for(200us);
+    }
+    finished = true;
+    observer.join();
+    EXPECT_TRUE(consistent);
+    EXPECT_GT(observations, 0U);
+    EXPECT_GE(channel_sync_->getFrameSyncData().minor_frame_number, 5U);
+    EXPECT_EQ(channel_sync_->stopSync(), StatusCode::OK);
+}
+
+TEST_F(ChannelSynchronizationTest, CallbacksCanInspectStateButCannotReplaceStoppingWorker) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-05 SR-FCC-05 DR-FCC-04");
+    ASSERT_EQ(channel_sync_->initialize(), StatusCode::OK);
+    auto& logger = Logger::getInstance();
+    std::atomic<StatusCode> attempted_self_join{StatusCode::ERROR_GENERAL};
+    std::atomic<StatusCode> attempted_restart{StatusCode::ERROR_GENERAL};
+    std::atomic<StatusCode> attempted_final_restart{StatusCode::ERROR_GENERAL};
+    std::atomic<StatusCode> repeated_stop{StatusCode::ERROR_GENERAL};
+    std::atomic<StatusCode> attempted_update{StatusCode::ERROR_GENERAL};
+    std::atomic<StatusCode> attempted_resync{StatusCode::ERROR_GENERAL};
+    std::atomic<bool> stopped_clock{false};
+    std::atomic<bool> inspected{false};
+    const int handler = logger.addLogHandler([&](const LogMessage& message) {
+        if (message.function == "forceResync") {
+            inspected = channel_sync_->getSyncQualityMetrics().sync_recoveries > 0;
+        } else if (message.function == "syncThreadFunction" &&
+                   message.message == "Sync thread started") {
+            attempted_self_join = channel_sync_->stopSync();
+        } else if (message.function == "syncThreadFunction" &&
+                   message.message == "Sync thread stopped") {
+            stopped_clock = !channel_sync_->areChannelsSynchronized() &&
+                !channel_sync_->getFrameSyncData().frame_synchronized &&
+                channel_sync_->getChannelSyncState(0) == SyncState::NOT_SYNCHRONIZED;
+            attempted_update = channel_sync_->updateChannelSync(ChannelSyncData{});
+            attempted_resync = channel_sync_->forceResync();
+            attempted_restart = channel_sync_->startSync();
+        } else if (message.function == "stopSync") {
+            repeated_stop = channel_sync_->stopSync();
+            attempted_final_restart = channel_sync_->startSync();
+        }
+    });
+    ASSERT_GE(handler, 0);
+    EXPECT_EQ(channel_sync_->startSync(), StatusCode::OK);
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    while (channel_sync_->getFrameSyncData().minor_frame_number == 0U &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_EQ(channel_sync_->forceResync(), StatusCode::OK);
+    const auto recovery = std::chrono::steady_clock::now() + 500ms;
+    while (!channel_sync_->areChannelsSynchronized() && std::chrono::steady_clock::now() < recovery) {
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_EQ(channel_sync_->syncToNextMajorFrame(), StatusCode::OK);
+    EXPECT_TRUE(channel_sync_->getFrameSyncData().frame_synchronized);
+    EXPECT_EQ(channel_sync_->stopSync(), StatusCode::OK);
+    EXPECT_TRUE(logger.removeLogHandler(handler));
+    EXPECT_TRUE(inspected.load());
+    EXPECT_TRUE(stopped_clock.load());
+    EXPECT_EQ(attempted_update.load(), StatusCode::NOT_ACTIVE);
+    EXPECT_EQ(attempted_resync.load(), StatusCode::NOT_ACTIVE);
+    EXPECT_EQ(attempted_self_join.load(), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(attempted_restart.load(), StatusCode::ALREADY_ACTIVE);
+    EXPECT_EQ(attempted_final_restart.load(), StatusCode::ALREADY_ACTIVE);
+    EXPECT_EQ(repeated_stop.load(), StatusCode::NOT_ACTIVE);
+    EXPECT_EQ(channel_sync_->getChannelSyncState(0), SyncState::NOT_SYNCHRONIZED);
+    ASSERT_EQ(channel_sync_->startSync(), StatusCode::OK);
+    EXPECT_EQ(channel_sync_->stopSync(), StatusCode::OK);
+}
+
+TEST_F(ChannelSynchronizationTest, EachWorkerMethodCompletesAndRecoversWithoutNestedLocking) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-05 SR-FCC-03 SR-FCC-06 VR-FCC-04");
+    for (const auto method : {SyncMethod::HARDWARE_CLOCK, SyncMethod::SOFTWARE_PTP,
+                              SyncMethod::DISTRIBUTED_ALGO, SyncMethod::MASTER_SLAVE,
+                              SyncMethod::DEMOCRATIC}) {
+        SCOPED_TRACE(static_cast<int>(method));
+        config_.sync_method = method;
+        ChannelSynchronization clock(2, config_);
+        ASSERT_EQ(clock.initialize(), StatusCode::OK);
+        if (method == SyncMethod::DISTRIBUTED_ALGO) {
+            for (int channel : {0, 1}) {
+                ChannelSyncData sample{};
+                sample.channel_id = channel;
+                sample.local_time = sample.global_time = std::chrono::steady_clock::now();
+                sample.phase_offset_us = 4.0 * config_.max_allowed_skew_us;
+                sample.sync_state = SyncState::SYNCHRONIZING;
+                ASSERT_EQ(clock.updateChannelSync(sample), StatusCode::OK);
+            }
+        }
+        for (int run = 0; run < 2; ++run) {
+            const auto before = clock.getFrameSyncData().minor_frame_number;
+            ASSERT_EQ(clock.startSync(), StatusCode::OK);
+            const auto deadline = std::chrono::steady_clock::now() + 200ms;
+            while (clock.getFrameSyncData().minor_frame_number == before &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(1ms);
+            }
+            EXPECT_GT(clock.getFrameSyncData().minor_frame_number, before);
+            EXPECT_EQ(clock.stopSync(), StatusCode::OK);
+            EXPECT_FALSE(clock.areChannelsSynchronized());
+        }
+        if (method == SyncMethod::DISTRIBUTED_ALGO) {
+            const auto metrics = clock.getSyncQualityMetrics();
+            EXPECT_EQ(metrics.sync_losses, 2U);
+            EXPECT_EQ(metrics.sync_recoveries, 2U);
+        }
+    }
 }
 
 /**

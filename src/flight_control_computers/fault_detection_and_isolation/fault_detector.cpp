@@ -535,8 +535,13 @@ FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
     double cpu_utilization) noexcept {
     const auto start_time = std::chrono::steady_clock::now();
     RealtimeFaultReport report;
-    const auto raise = [&report](uint8_t bit, FaultSeverity severity) noexcept {
+    const auto raise = [&report](uint8_t bit, FaultSeverity severity,
+                                 bool envelope_excursion = false) noexcept {
         report.fault_flags |= uint64_t{1} << bit;
+        // An observed envelope excursion calls for protection on a valid control path.
+        if (severity == FaultSeverity::CRITICAL && !envelope_excursion) {
+            report.critical_control_fault = true;
+        }
         if (static_cast<int>(severity) >
             static_cast<int>(report.highest_severity)) {
             report.highest_severity = severity;
@@ -579,7 +584,7 @@ FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
             raise(6, FaultSeverity::MAJOR);
         }
         if (state.airspeed < MIN_AIRSPEED || state.airspeed > MAX_AIRSPEED) {
-            raise(7, FaultSeverity::CRITICAL);
+            raise(7, FaultSeverity::CRITICAL, true);
         }
     }
     if (sensor_data.altitude_valid &&
@@ -593,13 +598,13 @@ FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
             raise(9, FaultSeverity::MAJOR);
         }
         if (absolute_pitch > CRITICAL_PITCH_ANGLE) {
-            raise(10, FaultSeverity::CRITICAL);
+            raise(10, FaultSeverity::CRITICAL, true);
         }
         if (absolute_roll > MAX_ROLL_ANGLE) {
             raise(11, FaultSeverity::MAJOR);
         }
         if (absolute_roll > CRITICAL_ROLL_ANGLE) {
-            raise(12, FaultSeverity::CRITICAL);
+            raise(12, FaultSeverity::CRITICAL, true);
         }
     }
     if (sensor_data.aoa_valid) {
@@ -607,7 +612,7 @@ FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
             raise(13, FaultSeverity::MAJOR);
         }
         if (state.angle_of_attack > CRITICAL_AOA) {
-            raise(14, FaultSeverity::CRITICAL);
+            raise(14, FaultSeverity::CRITICAL, true);
         }
     }
     if (sensor_data.rates_valid) {

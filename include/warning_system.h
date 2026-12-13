@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "error_management.h"
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -64,8 +65,8 @@ struct WarningConfig {
     std::string message;           // Warning message text
     WarningPriority priority;      // Warning priority
     WarningType type;              // Warning type
-    bool repeatable;               // Whether the warning can repeat after silencing
-    bool auto_reset;               // Whether the warning automatically resets
+    bool repeatable = false;       // Whether the warning can repeat after silencing
+    bool auto_reset = false;       // Whether the warning automatically resets
     std::chrono::milliseconds duration{0}; // Duration of the warning (0 = persistent)
     std::chrono::milliseconds repeat_interval{0}; // Repeat interval (0 = no repeat)
     std::chrono::milliseconds display_delay{0}; // Maximum display delay (DO-178C: ≤500ms)
@@ -92,6 +93,7 @@ struct WarningTimingMetrics {
     std::chrono::milliseconds visual_latency{0}; // Visual display latency
     std::chrono::milliseconds aural_latency{0};  // Aural play latency
     bool timing_compliant = true;  // Whether timing requirements are met
+    TimePoint aural_requested_time{}; // Due time of the current aural announcement
 };
 
 /**
@@ -357,20 +359,21 @@ public:
 private:
     bool beginErrorCallback();
     void endErrorCallback();
+    StatusCode deactivateWarningLocked(const std::string& warning_id);
 
     /**
      * @brief Play an aural warning
      * @param warning Active warning to play
      * @return Status code indicating success or failure
      */
-    StatusCode playAuralWarning(const ActiveWarning& warning);
+    StatusCode playAuralWarning(ActiveWarning& warning);
     
     /**
      * @brief Display a visual warning
      * @param warning Active warning to display
      * @return Status code indicating success or failure
      */
-    StatusCode displayVisualWarning(const ActiveWarning& warning);
+    StatusCode displayVisualWarning(ActiveWarning& warning);
     
     /**
      * @brief Stop an aural warning
@@ -422,6 +425,7 @@ private:
     VisualizationManager* viz_manager_;
     bool initialized_;
     bool timing_validation_enabled_;
+    std::atomic<bool> manages_fcc_control_{false};
     bool error_callback_shutting_down_;
     size_t active_error_callbacks_;
     mutable std::mutex mutex_;

@@ -6,6 +6,7 @@
 #include "avionics_bus_manager.h"
 #include "data_fusion.h"
 #include "flight_control_computer.h"
+#include "flight_envelope_protection.h"
 #include "sensor_interface.h"
 #include <thread>
 #include <chrono>
@@ -129,7 +130,13 @@ protected:
     static void deliverValidatedPair(
         ARINC429SensorInputAdapter& adapter,
         const std::shared_ptr<ARINC429Interface>& primary,
-        const std::shared_ptr<ARINC429Interface>& secondary) {
+        const std::shared_ptr<ARINC429Interface>& secondary,
+        const std::shared_ptr<FlightControlComputer>& fcc) {
+        auto protection = std::make_shared<ap::StandardFEP>(fcc->getAircraftConfiguration());
+        ASSERT_EQ(protection->initialize(), StatusCode::OK);
+        protection->setRedundantMonitoringEnabled(true);
+        ASSERT_TRUE(protection->isRedundantMonitoringAvailable());
+        fcc->setFEP(protection);
         const auto transmit = [](const auto& interface, double airspeed) {
             EXPECT_EQ(interface->transmitAirspeed(airspeed), StatusCode::OK);
             EXPECT_EQ(interface->transmitAltitude(12000.0), StatusCode::OK);
@@ -147,7 +154,7 @@ protected:
         // The independent receivers can finish in either order. Establish the
         // preferred input before comparing it with the second complete source.
         bool primary_ready = false;
-        std::optional<uint64_t> updates_with_both_sources;
+        bool connected = false;
         for (int attempt = 0; attempt < 40; ++attempt) {
             transmit(primary, 215.0);
             if (primary_ready) {
@@ -156,14 +163,16 @@ protected:
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             primary_ready = adapter.getValidatedSensorDataForSource("fcc_primary").has_value();
             if (!primary_ready || !adapter.getValidatedSensorDataForSource("fcc_secondary")) {
-                updates_with_both_sources.reset();
                 continue;
             }
-            const auto updates = adapter.getComplianceStatus().total_fcc_updates;
-            if (updates_with_both_sources && updates > *updates_with_both_sources) {
+            // Polling an empty bus reports missing inputs. Start the validated
+            // delivery check only after both independent frames have arrived.
+            if (!connected) {
+                ASSERT_EQ(adapter.connectFCC(fcc), StatusCode::OK);
+                connected = true;
+            } else if (adapter.getComplianceStatus().total_fcc_updates > 0) {
                 return;
             }
-            updates_with_both_sources = updates;
         }
         FAIL() << "Expected delivery after both bus inputs became valid. Primary ready "
                << primary_ready << ", FCC updates " << adapter.getComplianceStatus().total_fcc_updates;
@@ -570,7 +579,6 @@ TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
     ARINC429SensorInputAdapter priority_adapter(adapter_config);
     ASSERT_EQ(priority_adapter.initialize(), StatusCode::OK);
     ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
-    ASSERT_EQ(priority_adapter.connectFCC(fcc_), StatusCode::OK);
 
     ARINC429Interface::Config arinc_config;
     arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
@@ -590,7 +598,7 @@ TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
 
     RecordProperty("requirements", "FR-FCC-02 IR-FCC-01");
     ASSERT_NO_FATAL_FAILURE(deliverValidatedPair(
-        priority_adapter, primary_interface, secondary_interface));
+        priority_adapter, primary_interface, secondary_interface, fcc_));
 
     const auto latest_mapping = priority_adapter.getCurrentSensorData();
     const auto compliance = priority_adapter.getComplianceStatus();
@@ -707,7 +715,6 @@ TEST_F(ARINC429SensorInputAdapterTest, FCCInputContinuesWhenSensorInterfaceRejec
     auto sensor_interface = std::make_shared<ap::SensorInterface>();
     ASSERT_EQ(priority_adapter.initialize(), StatusCode::OK);
     ASSERT_EQ(fcc->initialize(), StatusCode::OK);
-    ASSERT_EQ(priority_adapter.connectFCC(fcc), StatusCode::OK);
     ASSERT_EQ(priority_adapter.connectSensorInterface(sensor_interface), StatusCode::OK);
     ASSERT_EQ(sensor_interface->registerBusSensorSource(
                   "registered_primary", "fcc_primary",
@@ -732,7 +739,7 @@ TEST_F(ARINC429SensorInputAdapterTest, FCCInputContinuesWhenSensorInterfaceRejec
 
     RecordProperty("requirements", "FR-FCC-02 FR-SIF-07");
     ASSERT_NO_FATAL_FAILURE(deliverValidatedPair(
-        priority_adapter, primary_interface, secondary_interface));
+        priority_adapter, primary_interface, secondary_interface, fcc));
 
     EXPECT_GT(priority_adapter.getComplianceStatus().total_fcc_updates, 0U);
     const auto reasonableness_results = fcc->getLastReasonablenessResults();

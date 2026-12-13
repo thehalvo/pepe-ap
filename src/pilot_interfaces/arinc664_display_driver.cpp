@@ -1112,6 +1112,7 @@ StatusCode ARINC664DisplayDriver::createPorts() {
     warning_port.max_message_size = config_.vl_config.max_frame_size;
     warning_port.queue_depth = config_.port_config.queue_depth;
     warning_port.vl_ids = {config_.vl_config.warning_vl_id};
+    warning_port.transmit_only = true;
 
     result = afdx_hal_->create_port(warning_port);
     if (result != autopilot::hal::HALStatusCode::SUCCESS) {

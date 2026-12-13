@@ -24,10 +24,12 @@ struct ProtectionCommandArbitrationResult {
     bool command_valid = true;
     bool protection_active = false;
     bool command_limited = false;
+    ProtectionCommandSource rejected_source = ProtectionCommandSource::CONTROL_LAW;
 };
 
 class ProtectionCommandArbiter {
 public:
+    static bool validChannelCommand(const ControlCommands& commands);
     ProtectionCommandArbitrationResult arbitrate(
         const ControlCommands& control_law_commands,
         const AircraftState& state,

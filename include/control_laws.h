@@ -253,14 +253,15 @@ public:
      */
     bool isVerticalSpeedEstimatorInitialized() const;
 
-private:
-    friend class ControlLawManager;
     /**
      * @brief Get control gains for current flight phase
      * @param phase Current flight phase
      * @return Control gains
      */
     ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
+
+private:
+    friend class ControlLawManager;
 
     ControlGains getAltitudeHoldGainsForPhase(ControlLawFlightPhase phase) const;
     
@@ -417,7 +418,6 @@ public:
     void setFMSGuidance(Degrees roll_steering_command, Degrees track_angle_error);
     void clearFMSGuidance();
 
-private:
     /**
      * @brief Get control gains for current flight phase
      * @param phase Current flight phase
@@ -425,6 +425,7 @@ private:
      */
     ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
 
+private:
     ControlGains getHeadingHoldGainsForPhase(ControlLawFlightPhase phase) const;
     
     /**
@@ -593,13 +594,14 @@ public:
      */
     double getWindCompensationYawCommand() const;
 
-private:
     /**
      * @brief Get control gains for current flight phase
      * @param phase Current flight phase
      * @return Control gains
      */
     ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
+
+private:
     
     /**
      * @brief Apply rate limiting to control command

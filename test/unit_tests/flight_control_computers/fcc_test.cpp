@@ -331,7 +331,7 @@ TEST_F(FlightControlComputerTest, ComprehensiveFaultDetection_TrendAnalysis) {
     // Start the FCC
     EXPECT_EQ(fcc->start(), StatusCode::OK);
     
-    RecordProperty("requirements", "FR-FCC-02 SR-FCC-03 FR-SIF-06 SR-SIF-05");
+    RecordProperty("requirements", "FR-FCC-02 FR-FCC-03 SR-FCC-03 FR-SIF-06 SR-SIF-05");
     ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     fcc->setTargets(10000.0, 45.0);
     // Provide consistent sensor data for several cycles to build history
@@ -355,11 +355,15 @@ TEST_F(FlightControlComputerTest, ComprehensiveFaultDetection_TrendAnalysis) {
     // Let the system detect the trend anomaly
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     
-    // A direct sample rejection blocks command delivery but the previous
-    // observation is still current for the device health check.
+    // The previous observation remains current only for device health.
+    // The accepted control source must be the configured safe target.
     EXPECT_TRUE(fcc->isHealthy());
     EXPECT_FALSE(fcc->getAutopilotCommands().valid);
     EXPECT_FALSE(fcc->getControlCommands().valid);
+    const auto safe_delivery = fcc->getActuatorDelivery();
+    EXPECT_EQ(safe_delivery.source, FCCActuatorSource::SAFE_STATE);
+    EXPECT_EQ(safe_delivery.channel_mask, 0U);
+    EXPECT_EQ(safe_delivery.input_sequence, 0U);
     std::this_thread::sleep_until(consistent_data.timestamp + std::chrono::milliseconds(151));
     EXPECT_FALSE(fcc->isHealthy());
     EXPECT_FALSE(fcc->getControlCommands().valid);

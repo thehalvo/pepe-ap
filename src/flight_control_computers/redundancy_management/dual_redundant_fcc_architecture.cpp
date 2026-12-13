@@ -15,7 +15,6 @@ DualRedundantFCCArchitecture::DualRedundantFCCArchitecture(const DualRedundantCo
       primary_channel_id_(0),
       secondary_channel_id_(1),
       shutdown_requested_(false),
-      switchover_in_progress_(false),
       total_cycles_(0),
       mismatch_count_(0),
       switchover_count_(0) {
@@ -73,6 +72,9 @@ bool DualRedundantFCCArchitecture::getChannelInputSnapshot(
 StatusCode DualRedundantFCCArchitecture::initialize() {
     if (initialized_) {
         return StatusCode::ALREADY_INITIALIZED;
+    }
+    if (!std::isfinite(config_.transient_suppression_ms) || config_.transient_suppression_ms < 0.0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -157,11 +159,12 @@ StatusCode DualRedundantFCCArchitecture::initialize() {
     auto_switching_->setSwitchingCriteria(switch_criteria);
 
     // Initialize channel state
-    channel_state_.primary_mode = ChannelMode::PRIMARY;
-    channel_state_.secondary_mode = ChannelMode::HOT_STANDBY;
-    channel_state_.channels_synchronized = false;
-    channel_state_.sync_latency_ms = 0.0;
-    channel_state_.command_agreement = 1.0;
+    channel_state_ = {};
+    primary_channel_id_ = 0;
+    secondary_channel_id_ = 1;
+    switchover_in_progress_ = false;
+    switchover_pending_ = false;
+    last_valid_commands_ = {};
 
     // Initialize health predictions
     for (auto& prediction : health_predictions_) {
@@ -309,6 +312,13 @@ ControlCommands DualRedundantFCCArchitecture::processSensorData(
     }
 
     // Handle switchover if in progress
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    if (!voted_commands.valid) {
+        // Invalid input cannot continue a transfer from a previous command.
+        switchover_in_progress_ = false;
+        last_valid_commands_ = {};
+        return {};
+    }
     if (switchover_in_progress_) {
         auto elapsed = std::chrono::steady_clock::now() - switchover_start_time_;
         double progress = std::min(1.0,
@@ -392,20 +402,20 @@ InputValidationResult DualRedundantFCCArchitecture::validateInputData(
     checkNaN(sensor_data.attitude.roll, "Roll");
     checkNaN(sensor_data.attitude.yaw, "Yaw");
 
-    // Store validation result
-    last_validation_time_ = result.timestamp;
-    last_validation_result_ = result;
-
     return result;
 }
 
 DualChannelState DualRedundantFCCArchitecture::getChannelState() const {
-    std::lock_guard<std::mutex> lock(health_mutex_);
-
-    // Update synchronization status
-    DualChannelState state = channel_state_;
+    DualChannelState state;
+    {
+        std::lock_guard<std::mutex> lock(health_mutex_);
+        state = channel_state_;
+        state.primary_channel_id = primary_channel_id_;
+        state.secondary_channel_id = secondary_channel_id_;
+    }
+    if (!initialized_) return {};
     state.channels_synchronized = channel_sync_->areChannelsSynchronized();
-    state.sync_latency_ms = channel_sync_->getChannelTimeOffset(1) / 1000.0;  // Convert us to ms
+    state.sync_latency_ms = channel_sync_->getChannelTimeOffset(state.secondary_channel_id) / 1000.0;
 
     // Get command agreement from disagreement stats
     auto stats = redundancy_manager_->getDisagreementStats();
@@ -440,37 +450,36 @@ bool DualRedundantFCCArchitecture::forceManualSwitchover() {
         return false;
     }
 
+    int current_primary;
+    int current_secondary;
+    {
+        std::lock_guard<std::mutex> lock(health_mutex_);
+        if (switchover_pending_) return false;
+        switchover_pending_ = true;
+        current_primary = primary_channel_id_;
+        current_secondary = secondary_channel_id_;
+    }
+
     AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Manual channel switchover requested");
-
-    int current_primary = primary_channel_id_;
-    int current_secondary = secondary_channel_id_;
-
-    // Swap primary and secondary
-    primary_channel_id_ = current_secondary;
-    secondary_channel_id_ = current_primary;
-
-    // Perform switchover through redundancy manager
-    bool success = redundancy_manager_->forceChannelFailover(
-        current_primary, current_secondary);
-
+    const bool success = redundancy_manager_->forceChannelFailover(current_primary, current_secondary);
+    {
+        std::lock_guard<std::mutex> lock(health_mutex_);
+        switchover_pending_ = false;
+        if (success) {
+            primary_channel_id_ = current_secondary;
+            secondary_channel_id_ = current_primary;
+            ++switchover_count_;
+            switchover_start_time_ = std::chrono::steady_clock::now();
+            switchover_in_progress_ = last_valid_commands_.valid &&
+                                     config_.transient_suppression_ms > 0.0;
+        }
+    }
     if (success) {
-        switchover_count_++;
-        switchover_in_progress_ = true;
-        switchover_start_time_ = std::chrono::steady_clock::now();
-
-        // Update channel modes
-        channel_state_.primary_mode = ChannelMode::PRIMARY;
-        channel_state_.secondary_mode = ChannelMode::HOT_STANDBY;
-
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                    "Manual switchover completed: " +
                    std::to_string(current_primary) + " -> " +
                    std::to_string(current_secondary));
     } else {
-        // Revert the swap
-        primary_channel_id_ = current_primary;
-        secondary_channel_id_ = current_secondary;
-
         AP_FCC_ERROR(FCCErrors::CHANNEL_FAILOVER_FAILED,
                     "Manual switchover failed");
     }
@@ -545,8 +554,9 @@ std::string DualRedundantFCCArchitecture::getHealthReport() const {
     report << "=== Dual-Redundant FCC Health Report ===\n";
     report << "System Status: " << (initialized_ ? "Initialized" : "Not Initialized") << "\n";
     report << "Operating Mode: " << (degraded_mode_ ? "DEGRADED" : "NORMAL") << "\n";
-    report << "Primary Channel: " << primary_channel_id_ << "\n";
-    report << "Secondary Channel: " << secondary_channel_id_ << "\n\n";
+    const int primary = primary_channel_id_;
+    report << "Primary Channel: " << primary << "\n";
+    report << "Secondary Channel: " << 1 - primary << "\n\n";
     report << "Independent Physical Channels: "
            << (hasIndependentPhysicalChannels() ? "YES" : "NO") << "\n\n";
 
@@ -632,10 +642,13 @@ void DualRedundantFCCArchitecture::monitorChannelHealth() {
 }
 
 void DualRedundantFCCArchitecture::synchronizeChannels() {
-    // Update channel state
-    channel_state_.channels_synchronized = channel_sync_->areChannelsSynchronized();
-    channel_state_.sync_latency_ms = channel_sync_->getChannelTimeOffset(
-        secondary_channel_id_) / 1000.0;  // Convert us to ms
+    const bool synchronized = channel_sync_->areChannelsSynchronized();
+    const int secondary = secondary_channel_id_;
+    const double offset = channel_sync_->getChannelTimeOffset(secondary) / 1000.0;
+    std::lock_guard<std::mutex> lock(health_mutex_);
+    if (secondary != secondary_channel_id_) return;
+    channel_state_.channels_synchronized = synchronized;
+    channel_state_.sync_latency_ms = offset;
     channel_state_.last_sync_time = std::chrono::steady_clock::now();
 
 }
@@ -714,7 +727,9 @@ ControlCommands DualRedundantFCCArchitecture::applyTransientSuppression(
         alpha = 1.0 + p * p * p / 2.0;
     }
 
-    ControlCommands smoothed;
+    // Only surface demand and thrust are interpolated. Keep the current vote
+    // and its guidance, trim, limit and validity fields together.
+    ControlCommands smoothed = to_cmds;
     smoothed.elevator = from_cmds.elevator + alpha * (to_cmds.elevator - from_cmds.elevator);
     smoothed.aileron = from_cmds.aileron + alpha * (to_cmds.aileron - from_cmds.aileron);
     smoothed.rudder = from_cmds.rudder + alpha * (to_cmds.rudder - from_cmds.rudder);

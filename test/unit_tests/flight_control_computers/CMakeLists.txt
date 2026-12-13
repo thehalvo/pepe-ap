@@ -241,7 +241,13 @@ add_executable(fcc_published_state_test fcc_published_state_test.cpp)
 target_link_libraries(fcc_published_state_test PRIVATE gtest gtest_main fcc autopilot_system)
 add_test(NAME fcc_published_state_test COMMAND fcc_published_state_test)
 set_property(TEST fcc_published_state_test APPEND PROPERTY LABELS
-    FR-FCC-02 IR-FCC-05 SR-FCC-02 IR-SIF-04 FR-SIF-08 IR-AFDM-06)
+    FR-FCC-02 FR-FCC-03 IR-FCC-02 IR-FCC-05 SR-FCC-02 IR-SIF-04 FR-SIF-08 IR-AFDM-06)
+
+add_executable(fcc_delivery_startup_test fcc_delivery_startup_test.cpp)
+target_link_libraries(fcc_delivery_startup_test PRIVATE gtest gtest_main fcc autopilot_system)
+add_test(NAME fcc_delivery_startup_test COMMAND fcc_delivery_startup_test)
+set_property(TEST fcc_delivery_startup_test APPEND PROPERTY LABELS
+    FR-FCC-03 DR-FCC-05 DR-FCC-06 SR-FCC-09)
 
 # FCC sensor reasonableness bounds tests [SR-SIF-05]
 add_executable(fcc_sensor_reasonableness_test
@@ -268,17 +274,15 @@ target_link_libraries(fcc_wcet_analysis_test PRIVATE
 )
 
 # Dual redundant FCC architecture tests [SR-FCC-01 to SR-FCC-07]
-# Temporarily disabled due to missing type definitions
-# add_executable(dual_redundant_fcc_architecture_test
-#     dual_redundant_fcc_architecture_test.cpp
-# )
-# target_link_libraries(dual_redundant_fcc_architecture_test PRIVATE
-#     gtest
-#     gtest_main
-#     gmock
-#     fcc
-#     autopilot_system
-# )
+add_executable(dual_redundant_fcc_architecture_test
+    dual_redundant_fcc_architecture_test.cpp
+)
+target_link_libraries(dual_redundant_fcc_architecture_test PRIVATE
+    gtest
+    gmock
+    fcc
+    autopilot_system
+)
 
 # Channel synchronization timing validation tests [SR-FCC-03, SR-FCC-06, PR-FCC-01]
 add_executable(channel_synchronization_timing_validation_test
@@ -365,7 +369,9 @@ add_test(NAME fcc_protection_actuator_path_test COMMAND fcc_protection_actuator_
 add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)
 add_test(NAME fcc_sensor_reasonableness_test COMMAND fcc_sensor_reasonableness_test)
 add_test(NAME fcc_wcet_analysis_test COMMAND fcc_wcet_analysis_test)
-# add_test(NAME dual_redundant_fcc_architecture_test COMMAND dual_redundant_fcc_architecture_test)  # Disabled temporarily
+add_test(NAME dual_redundant_fcc_architecture_test COMMAND dual_redundant_fcc_architecture_test)
+set_tests_properties(dual_redundant_fcc_architecture_test PROPERTIES
+    LABELS "FR-FCC-03;IR-FCC-05;SR-FCC-02;SR-FCC-05;VR-FCC-04")
 add_test(NAME channel_synchronization_timing_validation_test COMMAND channel_synchronization_timing_validation_test)
 add_test(NAME vertical_speed_estimator_test COMMAND vertical_speed_estimator_test)
 add_test(NAME aircraft_specific_gain_configuration_test COMMAND aircraft_specific_gain_configuration_test)
@@ -386,18 +392,9 @@ target_link_libraries(fcc_channel_failover_test_scenarios_test PRIVATE
 add_test(NAME fcc_channel_failover_test_scenarios_test COMMAND fcc_channel_failover_test_scenarios_test)
 
 # FCC deep BIT tests [DR-FCC-06]
-# Temporarily disabled due to private method access issues
-# add_executable(fcc_deep_bit_test
-#     fcc_deep_bit_test.cpp
-# )
-# target_link_libraries(fcc_deep_bit_test PRIVATE
-#     gtest
-#     gtest_main
-#     gmock
-#     fcc
-#     autopilot_system
-# )
-# add_test(NAME fcc_deep_bit_test COMMAND fcc_deep_bit_test)
+add_executable(fcc_deep_bit_test fcc_deep_bit_test.cpp)
+target_link_libraries(fcc_deep_bit_test PRIVATE gtest gtest_main fcc autopilot_system)
+add_test(NAME fcc_deep_bit_test COMMAND fcc_deep_bit_test)
 
 # Channel synchronization unit tests [SR-FCC-01, SR-FCC-02, SR-FCC-03, IR-FCC-05]
 add_executable(test_channel_synchronization

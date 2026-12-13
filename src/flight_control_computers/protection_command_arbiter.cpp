@@ -157,15 +157,24 @@ bool limitCommands(ControlCommands& commands) {
     return limited;
 }
 
-ProtectionCommandArbitrationResult failSafeResult() {
+ProtectionCommandArbitrationResult failSafeResult(
+    ProtectionCommandSource rejected = ProtectionCommandSource::CONTROL_LAW) {
     ProtectionCommandArbitrationResult result;
     result.commands = ControlCommands{};
     result.source = ProtectionCommandSource::FAIL_SAFE;
     result.command_valid = false;
+    result.rejected_source = rejected;
     return result;
 }
 
 } // namespace
+
+bool ProtectionCommandArbiter::validChannelCommand(const ControlCommands& commands) {
+    return commands.valid && commandsAreFinite(commands) &&
+           std::abs(commands.elevator) <= 1.0 && std::abs(commands.aileron) <= 1.0 &&
+           std::abs(commands.rudder) <= 1.0 &&
+           commands.throttle >= 0.0 && commands.throttle <= 1.0;
+}
 
 ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     const ControlCommands& control_law_commands,
@@ -196,8 +205,8 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         fep_authority = getFEPAuthority(fep, nullptr);
     }
 
-    if (!commandsAreFinite(fep_commands)) {
-        return failSafeResult();
+    if ((control_law_commands.valid && !fep_commands.valid) || !commandsAreFinite(fep_commands)) {
+        return failSafeResult(ProtectionCommandSource::FLIGHT_ENVELOPE);
     }
     const bool fep_changed = commandsDiffer(result.commands, fep_commands);
     if (fep_changed && !fep_authority.status.active) {
@@ -214,8 +223,8 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         sps_authority.reported_active = sps_authority.status.active;
     }
 
-    if (!commandsAreFinite(sps_commands)) {
-        return failSafeResult();
+    if ((control_law_commands.valid && !sps_commands.valid) || !commandsAreFinite(sps_commands)) {
+        return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
     }
     const bool sps_changed = commandsDiffer(result.commands, sps_commands);
     if (sps_changed && !sps_authority.status.active) {

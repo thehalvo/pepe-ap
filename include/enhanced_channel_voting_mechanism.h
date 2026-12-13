@@ -3,7 +3,6 @@
 
 #include "ap_types.h"
 #include "redundancy_manager.h"
-#include "advanced_fault_handling/byzantine_fault_tolerant_voter.h"
 #include "input_data_mismatch_detector.h"
 #include <memory>
 #include <vector>
@@ -54,16 +53,16 @@ struct ChannelWeight {
 /**
  * @brief Voting result with metadata
  */
-struct VotingResult {
+struct ChannelVotingResult {
     ControlCommands voted_commands;
-    VotingStrategy strategy_used;
-    VotingConfidence confidence;
+    VotingStrategy strategy_used = VotingStrategy::SIMPLE_MAJORITY;
+    VotingConfidence confidence = VotingConfidence::CRITICAL;
     std::vector<int> participating_channels;
     std::vector<int> excluded_channels;
     std::unordered_map<int, double> channel_weights;
-    double consensus_score;  // 0.0 to 1.0
+    double consensus_score = 0.0;  // 0.0 to 1.0
     std::chrono::steady_clock::time_point voting_timestamp;
-    Milliseconds voting_duration;
+    Milliseconds voting_duration = 0.0;
     std::vector<std::string> voting_notes;
 };
 
@@ -145,7 +144,7 @@ public:
      * @param mismatch_info Input data mismatch information
      * @return Voting result with selected commands
      */
-    VotingResult voteOnCommands(
+    ChannelVotingResult voteOnCommands(
         const std::vector<ControlCommands>& channel_commands,
         const std::vector<CrossChannelData>& channel_data,
         const std::vector<int>& active_channels,
@@ -184,6 +183,7 @@ public:
      * @param strategy Strategy to use
      */
     void forceVotingStrategy(VotingStrategy strategy) {
+        std::lock_guard<std::mutex> lock(mutex_);
         forced_strategy_ = strategy;
         use_forced_strategy_ = true;
     }
@@ -192,6 +192,7 @@ public:
      * @brief Clear forced voting strategy
      */
     void clearForcedStrategy() {
+        std::lock_guard<std::mutex> lock(mutex_);
         use_forced_strategy_ = false;
     }
 
@@ -267,13 +268,11 @@ private:
     /**
      * @brief Perform Byzantine fault-tolerant voting
      * @param commands Channel commands
-     * @param channel_data Cross-channel data
      * @param active_channels Active channels
      * @return Voted commands
      */
     ControlCommands performByzantineVoting(
         const std::vector<ControlCommands>& commands,
-        const std::vector<CrossChannelData>& channel_data,
         const std::vector<int>& active_channels);
 
     /**
@@ -329,7 +328,7 @@ private:
      * @brief Update voting statistics
      * @param result Voting result
      */
-    void updateStatistics(const VotingResult& result);
+    void updateStatistics(const ChannelVotingResult& result);
 
     // Configuration
     VotingMechanismConfig config_;
@@ -345,18 +344,10 @@ private:
     std::unordered_map<int, ChannelWeight> channel_weights_;
     std::unordered_map<int, ChannelReliabilityMetrics> channel_reliability_;
 
-    // Byzantine voter
-    using FCCByzantineVoter = fault_handling::ByzantineFaultTolerantVoter<ControlCommands>;
-    std::unique_ptr<FCCByzantineVoter> byzantine_voter_;
-
     // Statistics
     VotingStatistics statistics_;
     std::chrono::steady_clock::time_point last_vote_time_;
 
-    // Safety parameters
-    static constexpr double SAFE_PITCH_LIMIT = 15.0;    // degrees
-    static constexpr double SAFE_ROLL_LIMIT = 30.0;     // degrees
-    static constexpr double SAFE_THROTTLE_CHANGE = 10.0; // percent per cycle
 };
 
 /**
@@ -398,7 +389,7 @@ public:
      * @return Trends for each channel
      */
     std::vector<VotingTrend> analyzeVotingTrends(
-        const std::vector<VotingResult>& voting_history);
+        const std::vector<ChannelVotingResult>& voting_history);
 
     /**
      * @brief Predict optimal voting strategy for next cycle
@@ -408,7 +399,7 @@ public:
      */
     VotingStrategy predictOptimalStrategy(
         const SystemConditions& current_conditions,
-        const std::vector<VotingResult>& voting_history);
+        const std::vector<ChannelVotingResult>& voting_history);
 
 private:
     // Trend analysis parameters

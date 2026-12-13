@@ -23,8 +23,11 @@
 #include "subsystem_errors.h"
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <limits>
 #include <numeric>
 #include <thread>
+#include <utility>
 
 namespace ap {
 
@@ -66,13 +69,11 @@ ChannelSynchronization::~ChannelSynchronization() {
 }
 
 StatusCode ChannelSynchronization::initialize() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     if (initialized_) {
         return StatusCode::ALREADY_INITIALIZED;
     }
-
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing channel synchronization");
 
     for (int i = 0; i < num_channels_; i++) {
         ChannelSyncData sync_data;
@@ -92,6 +93,7 @@ StatusCode ChannelSynchronization::initialize() {
 
     sync_quality_.sync_confidence = 0.5;
     initialized_ = true;
+    lock.unlock();
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Channel synchronization initialized");
 
@@ -99,13 +101,16 @@ StatusCode ChannelSynchronization::initialize() {
 }
 
 StatusCode ChannelSynchronization::startSync() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
-    if (sync_active_) {
-        return StatusCode::ALREADY_ACTIVE;
+    if (!initialized_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Starting channel synchronization");
+    // A stop owns the thread through its join and its final notification.
+    if (sync_active_ || sync_thread_) {
+        return StatusCode::ALREADY_ACTIVE;
+    }
 
     sync_active_ = true;
     global_sync_state_ = SyncState::SYNCHRONIZING;
@@ -114,7 +119,20 @@ StatusCode ChannelSynchronization::startSync() {
         data.sync_state = SyncState::SYNCHRONIZING;
     }
 
-    sync_thread_ = std::make_unique<std::thread>(&ChannelSynchronization::syncThreadFunction, this);
+    try {
+        sync_thread_ = std::make_unique<std::thread>(&ChannelSynchronization::syncThreadFunction, this);
+    } catch (const std::exception& error) {
+        sync_active_ = false;
+        global_sync_state_ = SyncState::NOT_SYNCHRONIZED;
+        for (auto& entry : channel_sync_data_) {
+            entry.second.sync_state = SyncState::NOT_SYNCHRONIZED;
+        }
+        lock.unlock();
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Unable to start channel synchronization " + std::string(error.what()));
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
+    lock.unlock();
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Channel synchronization started");
 
@@ -122,40 +140,42 @@ StatusCode ChannelSynchronization::startSync() {
 }
 
 StatusCode ChannelSynchronization::stopSync() {
+    std::thread* worker = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!sync_active_) {
             return StatusCode::NOT_ACTIVE;
         }
 
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Stopping channel synchronization");
+        worker = sync_thread_.get();
+        if (worker && worker->get_id() == std::this_thread::get_id()) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
         sync_active_ = false;
+        global_sync_state_ = SyncState::NOT_SYNCHRONIZED;
+        frame_sync_data_.frame_synchronized = false;
+        for (auto& entry : channel_sync_data_) {
+            entry.second.sync_state = SyncState::NOT_SYNCHRONIZED;
+        }
     }
 
     sync_cv_.notify_all();
 
-    if (sync_thread_ && sync_thread_->joinable()) {
-        sync_thread_->join();
-    }
-
-    sync_thread_.reset();
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        global_sync_state_ = SyncState::NOT_SYNCHRONIZED;
-
-        for (auto& [channel_id, data] : channel_sync_data_) {
-            data.sync_state = SyncState::NOT_SYNCHRONIZED;
-        }
-    }
+    // The worker must be free to finish its current pass before join returns.
+    if (worker && worker->joinable()) worker->join();
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Channel synchronization stopped");
 
+    std::lock_guard<std::mutex> lock(mutex_);
+    sync_thread_.reset();
     return StatusCode::OK;
 }
 
 StatusCode ChannelSynchronization::updateChannelSync(const ChannelSyncData& sync_data) {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (!initialized_) return StatusCode::ERROR_NOT_INITIALIZED;
+    if (sync_thread_ && !sync_active_) return StatusCode::NOT_ACTIVE;
 
     if (sync_data.channel_id < 0 || sync_data.channel_id >= num_channels_) {
         return StatusCode::INVALID_PARAMETER;
@@ -232,11 +252,13 @@ SyncQualityMetrics ChannelSynchronization::getSyncQualityMetrics() const {
 }
 
 StatusCode ChannelSynchronization::forceResync() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
-    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Forcing channel resynchronization");
+    if (!initialized_) return StatusCode::ERROR_NOT_INITIALIZED;
+    if (sync_thread_ && !sync_active_) return StatusCode::NOT_ACTIVE;
 
     global_sync_state_ = SyncState::SYNCHRONIZING;
+    frame_sync_data_.frame_synchronized = false;
 
     for (auto& [channel_id, data] : channel_sync_data_) {
         data.sync_state = SyncState::SYNCHRONIZING;
@@ -245,13 +267,15 @@ StatusCode ChannelSynchronization::forceResync() {
     }
 
     sync_quality_.sync_recoveries++;
+    lock.unlock();
     sync_cv_.notify_all();
+    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Forcing channel resynchronization");
 
     return StatusCode::OK;
 }
 
 StatusCode ChannelSynchronization::adjustChannelClock(int channel_id, double adjustment_us) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     auto it = channel_sync_data_.find(channel_id);
     if (it == channel_sync_data_.end()) {
@@ -259,14 +283,18 @@ StatusCode ChannelSynchronization::adjustChannelClock(int channel_id, double adj
     }
 
     const double MAX_ADJUSTMENT_US = 1000.0;
-    if (std::abs(adjustment_us) > MAX_ADJUSTMENT_US) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Clock adjustment " + std::to_string(adjustment_us) +
-                      " us exceeds maximum " + std::to_string(MAX_ADJUSTMENT_US) + " us");
-        adjustment_us = std::copysign(MAX_ADJUSTMENT_US, adjustment_us);
+    const double request = adjustment_us;
+    if (std::abs(request) > MAX_ADJUSTMENT_US) {
+        adjustment_us = std::copysign(MAX_ADJUSTMENT_US, request);
     }
-
     it->second.phase_offset_us += adjustment_us;
+    lock.unlock();
+
+    if (std::abs(request) > MAX_ADJUSTMENT_US) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                      "Clock adjustment " + std::to_string(request) +
+                      " us exceeds maximum " + std::to_string(MAX_ADJUSTMENT_US) + " us");
+    }
 
     AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
                 "Adjusted channel " + std::to_string(channel_id) +
@@ -320,18 +348,19 @@ bool ChannelSynchronization::isWithinSyncTolerance(int channel_a, int channel_b)
 }
 
 StatusCode ChannelSynchronization::setMasterChannel(int channel_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     if (channel_id < 0 || channel_id >= num_channels_) {
         return StatusCode::INVALID_PARAMETER;
     }
 
+    master_channel_id_ = channel_id;
+    lock.unlock();
+
     if (config_.sync_method != SyncMethod::MASTER_SLAVE) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "Setting master channel has no effect when not in MASTER_SLAVE mode");
     }
-
-    master_channel_id_ = channel_id;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                "Set master channel to " + std::to_string(channel_id));
@@ -342,52 +371,56 @@ StatusCode ChannelSynchronization::setMasterChannel(int channel_id) {
 bool ChannelSynchronization::runSyncTest() {
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Running synchronization self test");
 
-    bool test_passed = true;
-
+    size_t channel_count = 0;
+    SyncQualityMetrics quality{};
+    std::vector<int> failed;
+    std::vector<std::pair<int, int>> skewed;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-
-        if (channel_sync_data_.size() < static_cast<size_t>(config_.min_channels_for_sync)) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                        "Insufficient channels for sync: " +
-                        std::to_string(channel_sync_data_.size()) +
-                        " < " + std::to_string(config_.min_channels_for_sync));
-            test_passed = false;
-        }
-
+        channel_count = channel_sync_data_.size();
+        quality = sync_quality_;
         for (const auto& [channel_id, data] : channel_sync_data_) {
-            if (data.sync_state == SyncState::SYNC_ERROR) {
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                            "Channel " + std::to_string(channel_id) + " in SYNC_ERROR state");
-                test_passed = false;
-            }
+            if (data.sync_state == SyncState::SYNC_ERROR) failed.push_back(channel_id);
         }
-
-        if (sync_quality_.max_skew_us > config_.max_allowed_skew_us * 2.0) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                        "Maximum skew " + std::to_string(sync_quality_.max_skew_us) +
-                        " us exceeds safety margin");
-            test_passed = false;
-        }
-
-        if (sync_quality_.sync_confidence < 0.5) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "Sync confidence " + std::to_string(sync_quality_.sync_confidence) +
-                          " below threshold");
-        }
-    }
-
-    for (int i = 0; i < num_channels_ - 1; i++) {
-        for (int j = i + 1; j < num_channels_; j++) {
-            if (!isWithinSyncTolerance(i, j)) {
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                            "Channels " + std::to_string(i) + " and " +
-                            std::to_string(j) + " not within sync tolerance");
-                test_passed = false;
+        for (int i = 0; i < num_channels_ - 1; ++i) {
+            for (int j = i + 1; j < num_channels_; ++j) {
+                const auto skew = calculateTimeSkew(i, j);
+                if (!std::isfinite(skew) || !(std::abs(skew) <= config_.max_allowed_skew_us)) {
+                    skewed.emplace_back(i, j);
+                }
             }
         }
     }
 
+    // Report a single observation after releasing the clock lock. A diagnostic
+    // handler may itself inspect channel timing.
+    const bool insufficient = channel_count < static_cast<size_t>(config_.min_channels_for_sync);
+    const bool outside_margin = quality.max_skew_us > config_.max_allowed_skew_us * 2.0;
+    if (insufficient) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Insufficient channels for sync " + std::to_string(channel_count) +
+                     " < " + std::to_string(config_.min_channels_for_sync));
+    }
+    for (int channel_id : failed) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Channel " + std::to_string(channel_id) + " in SYNC_ERROR state");
+    }
+    if (outside_margin) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Maximum skew " + std::to_string(quality.max_skew_us) +
+                     " us exceeds safety margin");
+    }
+    if (quality.sync_confidence < 0.5) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "Sync confidence " + std::to_string(quality.sync_confidence) +
+                       " below threshold");
+    }
+    for (const auto& [first, second] : skewed) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Channels " + std::to_string(first) + " and " + std::to_string(second) +
+                     " not within sync tolerance");
+    }
+    const bool test_passed = !insufficient && !outside_margin && failed.empty() && skewed.empty();
     if (test_passed) {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Synchronization self test PASSED");
     } else {
@@ -400,7 +433,15 @@ bool ChannelSynchronization::runSyncTest() {
 void ChannelSynchronization::syncThreadFunction() {
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Sync thread started");
 
+    const auto sleep_duration = std::chrono::milliseconds(
+        static_cast<int>(config_.sync_period_ms));
+    std::vector<int> recovered;
     while (sync_active_) {
+        // All private clock helpers share this lock with public updates and
+        // readers. Compensation, loss recovery and quality form one frame.
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!sync_active_) break;
+        int missing_master = -1;
         switch (config_.sync_method) {
             case SyncMethod::HARDWARE_CLOCK:
                 performHardwareClockSync();
@@ -412,14 +453,18 @@ void ChannelSynchronization::syncThreadFunction() {
                 performDistributedSync();
                 break;
             case SyncMethod::MASTER_SLAVE:
-                performMasterSlaveSync();
+                if (channel_sync_data_.count(master_channel_id_) == 0) {
+                    missing_master = master_channel_id_;
+                } else {
+                    performMasterSlaveSync();
+                }
                 break;
             case SyncMethod::DEMOCRATIC:
                 performDemocraticSync();
                 break;
         }
 
-        global_time_.store(calculateGlobalTime());
+        const auto global_time = calculateGlobalTime();
 
         for (auto& [channel_id, data] : channel_sync_data_) {
             if (config_.enable_drift_compensation) {
@@ -428,19 +473,29 @@ void ChannelSynchronization::syncThreadFunction() {
 
             if (checkSyncLoss(channel_id)) {
                 recoverFromSyncLoss(channel_id);
+                recovered.push_back(channel_id);
             }
         }
 
         updateSyncQualityMetrics();
 
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            frame_sync_data_.minor_frame_number++;
+        frame_sync_data_.minor_frame_number++;
+        global_time_.store(global_time);
+
+        if (!recovered.empty() || missing_master >= 0) {
+            lock.unlock();
+            if (missing_master >= 0) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             "Master channel " + std::to_string(missing_master) + " not found");
+            }
+            for (int channel_id : recovered) {
+                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                               "Recovering channel " + std::to_string(channel_id) + " from sync loss");
+            }
+            recovered.clear();
+            lock.lock();
         }
 
-        std::unique_lock<std::mutex> lock(mutex_);
-        auto sleep_duration = std::chrono::milliseconds(
-            static_cast<int>(config_.sync_period_ms));
         sync_cv_.wait_for(lock, sleep_duration, [this] { return !sync_active_.load(); });
     }
 
@@ -448,8 +503,6 @@ void ChannelSynchronization::syncThreadFunction() {
 }
 
 void ChannelSynchronization::performHardwareClockSync() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     auto reference_time = std::chrono::steady_clock::now();
 
     for (auto& [channel_id, data] : channel_sync_data_) {
@@ -483,8 +536,6 @@ void ChannelSynchronization::performHardwareClockSync() {
 }
 
 void ChannelSynchronization::performSoftwarePTPSync() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     auto now = std::chrono::steady_clock::now();
 
     for (auto& [channel_id, data] : channel_sync_data_) {
@@ -525,8 +576,6 @@ void ChannelSynchronization::performSoftwarePTPSync() {
 }
 
 void ChannelSynchronization::performDistributedSync() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     auto now = std::chrono::steady_clock::now();
 
     std::vector<double> offsets;
@@ -570,18 +619,9 @@ void ChannelSynchronization::performDistributedSync() {
 }
 
 void ChannelSynchronization::performMasterSlaveSync() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     auto now = std::chrono::steady_clock::now();
 
-    auto master_it = channel_sync_data_.find(master_channel_id_);
-    if (master_it == channel_sync_data_.end()) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                    "Master channel " + std::to_string(master_channel_id_) + " not found");
-        return;
-    }
-
-    auto& master_data = master_it->second;
+    auto& master_data = channel_sync_data_.at(master_channel_id_);
     master_data.local_time = now;
     master_data.global_time = now;
     master_data.phase_offset_us = 0.0;
@@ -623,8 +663,6 @@ void ChannelSynchronization::performMasterSlaveSync() {
 }
 
 void ChannelSynchronization::performDemocraticSync() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     auto now = std::chrono::steady_clock::now();
 
     std::vector<std::pair<int, double>> channel_offsets;
@@ -827,17 +865,12 @@ bool ChannelSynchronization::checkSyncLoss(int channel_id) {
 }
 
 void ChannelSynchronization::recoverFromSyncLoss(int channel_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     auto it = channel_sync_data_.find(channel_id);
     if (it == channel_sync_data_.end()) {
         return;
     }
 
     auto& data = it->second;
-
-    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                  "Recovering channel " + std::to_string(channel_id) + " from sync loss");
 
     data.sync_state = SyncState::SYNC_LOST;
     sync_quality_.sync_losses++;
@@ -860,6 +893,7 @@ void ChannelSynchronization::recoverFromSyncLoss(int channel_id) {
 
     if (sync_count < config_.min_channels_for_sync) {
         global_sync_state_ = SyncState::SYNCHRONIZING;
+        frame_sync_data_.frame_synchronized = false;
     }
 }
 
@@ -891,7 +925,7 @@ StateSynchronization::StateSynchronization(int num_channels)
 }
 
 StatusCode StateSynchronization::registerStateVariable(const std::string& name, size_t size) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     if (state_variables_.find(name) != state_variables_.end()) {
         return StatusCode::ALREADY_EXISTS;
@@ -906,6 +940,7 @@ StatusCode StateSynchronization::registerStateVariable(const std::string& name, 
     }
 
     state_variables_[name] = var;
+    lock.unlock();
 
     AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
                 "Registered state variable: " + name + " size=" + std::to_string(size));
@@ -976,7 +1011,7 @@ StatusCode StateSynchronization::getSynchronizedState(const std::string& name,
 }
 
 StatusCode StateSynchronization::synchronizeStates(int source_channel, int target_channel) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
     if (source_channel < 0 || source_channel >= num_channels_ ||
         target_channel < 0 || target_channel >= num_channels_) {
@@ -990,6 +1025,7 @@ StatusCode StateSynchronization::synchronizeStates(int source_channel, int targe
     for (auto& [name, var] : state_variables_) {
         var.channel_data[target_channel] = var.channel_data[source_channel];
     }
+    lock.unlock();
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                "Synchronized states from channel " + std::to_string(source_channel) +

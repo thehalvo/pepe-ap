@@ -143,7 +143,8 @@ public:
      */
     ControlSurfaceDeflections mix(const ControlCommands& commands,
                                   const AircraftState& state,
-                                  double dt);
+                                  double dt,
+                                  bool state_available = true);
 
     ControlCommands convertSafeStateCommands(
         const SafeStateControlCommands& commands) const;
@@ -231,7 +232,7 @@ private:
      */
     Degrees applyGainScheduling(const ControlSurfaceConfig& config,
                                  Degrees deflection,
-                                 const AircraftState& state) const;
+                                 Knots airspeed) const;
 
     /**
      * @brief Apply rate limiting to deflection command
@@ -266,7 +267,7 @@ private:
      */
     Degrees applyLoadFactorLimits(Degrees deflection,
                                    const ControlSurfaceLimits& limits,
-                                   const AircraftState& state) const;
+                                   double current_load_factor) const;
 
     /**
      * @brief Check if surface is saturated

@@ -126,6 +126,7 @@ public:
     }
 
     StatusCode getStatus(ActuatorStatus& status) override {
+        status = ActuatorStatus{};
         status.health = ActuatorHealth::HEALTHY;
         return StatusCode::OK;
     }

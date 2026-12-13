@@ -419,7 +419,7 @@ bool FCCSafeStateManager::enterSafeState(SafeStateEntryCondition condition,
 
     // Report critical error
     reportFCCError(
-        FCCErrors::FCC_CRITICAL_FAULT,
+        FCCErrors::SAFE_STATE_ENTRY_TRIGGERED,
         ErrorSeverity::CRITICAL,
         "FCC entering safe state: " + conditionToString(condition),
         __FILE__, __LINE__, __func__);
@@ -593,6 +593,8 @@ SafeStateCertificationReport FCCSafeStateManager::generateCertificationReport() 
         "SENSOR_COMPLETE_FAILURE: All redundant sensors for critical data have failed",
         "WATCHDOG_TIMEOUT: Watchdog timeout detected on all channels",
         "TIMING_VIOLATION: FCC control cycle exceeded its deadline",
+        "CONTROL_PATH_FAILURE indicates that no trusted control vote is available",
+        "PROTECTION_FAILURE indicates that required protection is unavailable",
         "ACTUATOR_COMPLETE_FAILURE: All actuator paths unavailable",
         "POWER_CRITICAL_FAILURE: Critical power loss to FCC",
         "MANUAL_ACTIVATION: Pilot or system commanded safe state entry"
@@ -792,6 +794,12 @@ void FCCSafeStateManager::executeCrewAlert() {
             case SafeStateEntryCondition::TIMING_VIOLATION:
                 message = "FCC FAIL TIMING VIOLATION";
                 break;
+            case SafeStateEntryCondition::CONTROL_PATH_FAILURE:
+                message = "FCC FAIL CONTROL PATH UNAVAILABLE";
+                break;
+            case SafeStateEntryCondition::PROTECTION_FAILURE:
+                message = "FCC FAIL PROTECTION UNAVAILABLE";
+                break;
             case SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE:
                 message = "FCC FAIL - ACTUATOR FAILURE";
                 break;
@@ -868,6 +876,10 @@ std::string FCCSafeStateManager::conditionToString(SafeStateEntryCondition condi
             return "WATCHDOG_TIMEOUT";
         case SafeStateEntryCondition::TIMING_VIOLATION:
             return "TIMING_VIOLATION";
+        case SafeStateEntryCondition::CONTROL_PATH_FAILURE:
+            return "CONTROL_PATH_FAILURE";
+        case SafeStateEntryCondition::PROTECTION_FAILURE:
+            return "PROTECTION_FAILURE";
         case SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE:
             return "ACTUATOR_COMPLETE_FAILURE";
         case SafeStateEntryCondition::POWER_CRITICAL_FAILURE:

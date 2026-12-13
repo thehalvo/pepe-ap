@@ -124,6 +124,10 @@ public:
      * @return Status code
      */
     StatusCode stopSync();
+
+    bool isActive() const noexcept {
+        return sync_active_.load(std::memory_order_acquire);
+    }
     
     /**
      * @brief Update channel synchronization data

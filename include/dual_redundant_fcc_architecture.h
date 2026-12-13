@@ -76,6 +76,8 @@ struct DualChannelState {
     Milliseconds sync_latency_ms = 0.0;
     double command_agreement = 1.0;  // 0.0 to 1.0
     std::chrono::steady_clock::time_point last_sync_time;
+    int primary_channel_id = 0;
+    int secondary_channel_id = 1;
 };
 
 /**
@@ -304,13 +306,8 @@ private:
     mutable std::mutex health_mutex_;
     std::array<HealthPrediction, 2> health_predictions_;
 
-    // Input validation
-    std::chrono::steady_clock::time_point last_validation_time_;
-    InputValidationResult last_validation_result_;
-
     // Synchronization state
     DualChannelState channel_state_;
-    std::chrono::steady_clock::time_point last_sync_time_;
 
     // Threading
     std::atomic<bool> shutdown_requested_;
@@ -320,7 +317,8 @@ private:
     std::condition_variable sync_cv_;
 
     // Switchover state
-    std::atomic<bool> switchover_in_progress_;
+    bool switchover_pending_ = false;
+    bool switchover_in_progress_ = false;
     std::chrono::steady_clock::time_point switchover_start_time_;
     ControlCommands last_valid_commands_;
 

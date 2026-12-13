@@ -337,6 +337,7 @@ public:
      * @param actuator_manager Actuator manager instance
      */
     void setActuatorManager(std::shared_ptr<ControlSurfaceActuatorManager> actuator_manager);
+    void setActuatorManagers(std::vector<std::shared_ptr<ControlSurfaceActuatorManager>> managers);
 
     /**
      * @brief Add individual actuator interface for direct testing
@@ -548,6 +549,7 @@ private:
      * @param result Test result to record
      */
     void recordTestResult(const ActuatorTestResult& result);
+    void checkActivePaths();
 
     /**
      * @brief Calculate position statistics
@@ -571,7 +573,7 @@ private:
     ActuatorBITConfig config_;
 
     // Actuator manager under test
-    std::shared_ptr<ControlSurfaceActuatorManager> actuator_manager_;
+    std::vector<std::shared_ptr<ControlSurfaceActuatorManager>> actuator_managers_;
 
     // Individual actuator interfaces
     std::map<std::string, std::shared_ptr<ActuatorInterface>> actuator_interfaces_;

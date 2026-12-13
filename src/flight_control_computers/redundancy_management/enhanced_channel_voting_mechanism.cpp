@@ -1,5 +1,6 @@
 #include "enhanced_channel_voting_mechanism.h"
 #include "logger.h"
+#include "multi_fcc_hardware_architecture.h"
 #include "subsystem_errors.h"
 #include <algorithm>
 #include <numeric>
@@ -31,9 +32,14 @@ EnhancedChannelVotingMechanism::EnhancedChannelVotingMechanism(
 }
 
 StatusCode EnhancedChannelVotingMechanism::initialize(int num_channels) {
-    if (num_channels < 2) {
+    if (num_channels < 2 || config_.min_channels_for_voting < 2 ||
+        config_.min_channels_for_voting > num_channels ||
+        !std::isfinite(config_.max_voting_time) || config_.max_voting_time <= 0.0 ||
+        !std::isfinite(config_.outlier_threshold) || config_.outlier_threshold < 0.0 ||
+        config_.outlier_threshold > 1.0 || !std::isfinite(config_.consensus_threshold) ||
+        config_.consensus_threshold < 0.0 || config_.consensus_threshold > 1.0) {
         AP_FCC_ERROR(FCCErrors::INVALID_CONFIGURATION,
-                    "Enhanced voting requires at least 2 channels");
+                    "Invalid channel voting configuration");
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -47,22 +53,6 @@ StatusCode EnhancedChannelVotingMechanism::initialize(int num_channels) {
         channel_reliability_[i] = ChannelReliabilityMetrics{};
     }
 
-    // Initialize Byzantine voter for fault-tolerant voting
-    if (config_.default_strategy == VotingStrategy::BYZANTINE_TOLERANT ||
-        config_.enable_adaptive_strategy) {
-
-        fault_handling::ByzantineFaultTolerantVoter<ControlCommands>::Configuration byzantine_config;
-        byzantine_config.total_channels = num_channels;
-        byzantine_config.min_channels_for_operation = config_.min_channels_for_voting;
-        byzantine_config.algorithm = fault_handling::ByzantineAlgorithm::BYZANTINE_GENERALS;
-        byzantine_config.consensus_timeout = std::chrono::milliseconds(
-            static_cast<int>(config_.max_voting_time));
-        byzantine_config.enable_authentication = false;  // Not needed for internal voting
-        byzantine_config.byzantine_detection_threshold = config_.outlier_threshold;
-
-        byzantine_voter_ = std::make_unique<FCCByzantineVoter>(byzantine_config);
-    }
-
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Enhanced voting mechanism initialized for " +
                 std::to_string(num_channels) + " channels");
@@ -70,41 +60,41 @@ StatusCode EnhancedChannelVotingMechanism::initialize(int num_channels) {
     return StatusCode::OK;
 }
 
-VotingResult EnhancedChannelVotingMechanism::voteOnCommands(
+ChannelVotingResult EnhancedChannelVotingMechanism::voteOnCommands(
     const std::vector<ControlCommands>& channel_commands,
     const std::vector<CrossChannelData>& channel_data,
     const std::vector<int>& active_channels,
     const std::vector<InputDataMismatch>& mismatch_info) {
 
     auto voting_start = std::chrono::steady_clock::now();
-    VotingResult result;
+    ChannelVotingResult result;
 
-    // Validate inputs
-    if (channel_commands.empty() || active_channels.empty()) {
-        AP_FCC_ERROR(FCCErrors::INVALID_VOTING_INPUT,
-                    "No commands or active channels for voting");
-        result.confidence = VotingConfidence::CRITICAL;
-        return result;
-    }
-
-    // Check minimum channels
-    if (active_channels.size() < static_cast<size_t>(config_.min_channels_for_voting)) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Insufficient channels for voting: " +
-                      std::to_string(active_channels.size()));
-        result.confidence = VotingConfidence::CRITICAL;
-
-        if (!channel_commands.empty()) {
-            // Use first available channel in critical situation
-            result.voted_commands = channel_commands[0];
-            result.participating_channels = {active_channels[0]};
-        }
-        return result;
-    }
-
+    const auto usable = [](const ControlCommands& command) {
+        return command.valid && std::abs(command.elevator) <= 1.0 &&
+               std::abs(command.aileron) <= 1.0 && std::abs(command.rudder) <= 1.0 &&
+               command.throttle >= 0.0 && command.throttle <= 1.0;
+    };
     std::lock_guard<std::mutex> lock(mutex_);
+    if (channel_commands.size() != active_channels.size() ||
+        channel_data.size() != active_channels.size() ||
+        active_channels.size() > static_cast<size_t>(num_channels_) ||
+        active_channels.size() < static_cast<size_t>(config_.min_channels_for_voting)) {
+        return result;
+    }
+    for (size_t i = 0; i < active_channels.size(); ++i) {
+        const int id = active_channels[i];
+        const auto& command = channel_commands[i];
+        const auto& peer = channel_data[i];
+        if (id < 0 || id >= num_channels_ ||
+            std::find(active_channels.begin(), active_channels.begin() + i, id) != active_channels.begin() + i ||
+            !usable(command) || !peer.valid || !peer.commands.valid || peer.input_sequence == 0 ||
+            peer.input_sequence != channel_data.front().input_sequence ||
+            command.elevator != peer.commands.elevator || command.aileron != peer.commands.aileron ||
+            command.rudder != peer.commands.rudder || command.throttle != peer.commands.throttle) {
+            return result;
+        }
+    }
 
-    // Select voting strategy
     VotingStrategy strategy = use_forced_strategy_ ?
         forced_strategy_ :
         selectVotingStrategy(channel_commands, active_channels, mismatch_info);
@@ -132,7 +122,7 @@ VotingResult EnhancedChannelVotingMechanism::voteOnCommands(
 
         case VotingStrategy::BYZANTINE_TOLERANT:
             result.voted_commands = performByzantineVoting(
-                channel_commands, channel_data, active_channels);
+                channel_commands, active_channels);
             break;
 
         case VotingStrategy::SAFETY_BIASED:
@@ -147,6 +137,11 @@ VotingResult EnhancedChannelVotingMechanism::voteOnCommands(
     }
 
     // Calculate consensus score
+    if (!usable(result.voted_commands)) {
+        result.voted_commands = {};
+        result.participating_channels.clear();
+        return result;
+    }
     result.consensus_score = calculateConsensusScore(
         channel_commands, result.voted_commands);
 
@@ -179,9 +174,11 @@ VotingResult EnhancedChannelVotingMechanism::voteOnCommands(
     if (config_.enable_safety_bias &&
         (result.confidence == VotingConfidence::LOW ||
          result.confidence == VotingConfidence::CRITICAL)) {
-        auto safe_commands = applySafetyBias({result.voted_commands});
+        auto safe_commands = applySafetyBias(channel_commands);
         if (safe_commands.elevator != result.voted_commands.elevator ||
-            safe_commands.aileron != result.voted_commands.aileron) {
+            safe_commands.aileron != result.voted_commands.aileron ||
+            safe_commands.rudder != result.voted_commands.rudder ||
+            safe_commands.throttle != result.voted_commands.throttle) {
             result.voted_commands = safe_commands;
             result.voting_notes.push_back("Safety bias applied due to low confidence");
         }
@@ -302,6 +299,7 @@ ControlCommands EnhancedChannelVotingMechanism::performSimpleMajorityVoting(
     result.aileron /= m;
     result.rudder /= m;
     result.throttle /= m;
+    result.valid = true;
 
     return result;
 }
@@ -314,10 +312,13 @@ ControlCommands EnhancedChannelVotingMechanism::performWeightedAverageVoting(
 
     ControlCommands result = {};
     double total_weight = 0.0;
+    size_t contributors = 0;
 
     for (size_t i = 0; i < commands.size() && i < active_channels.size(); i++) {
         int channel_id = active_channels[i];
         const auto& cmd = commands[i];
+
+        if (commands.size() > 2 && isOutlier(channel_id, cmd, commands)) continue;
 
         // Get channel weight
         double weight = 1.0;
@@ -334,7 +335,8 @@ ControlCommands EnhancedChannelVotingMechanism::performWeightedAverageVoting(
             }
         }
 
-        // Accumulate weighted commands
+        if (!std::isfinite(weight) || weight <= 0.0) continue;
+        ++contributors;
         result.elevator += cmd.elevator * weight;
         result.aileron += cmd.aileron * weight;
         result.rudder += cmd.rudder * weight;
@@ -344,11 +346,13 @@ ControlCommands EnhancedChannelVotingMechanism::performWeightedAverageVoting(
     }
 
     // Normalize by total weight
-    if (total_weight > 0.0) {
+    if (contributors >= static_cast<size_t>(config_.min_channels_for_voting) &&
+        std::isfinite(total_weight) && total_weight > 0.0) {
         result.elevator /= total_weight;
         result.aileron /= total_weight;
         result.rudder /= total_weight;
         result.throttle /= total_weight;
+        result.valid = true;
     }
 
     return result;
@@ -400,63 +404,26 @@ ControlCommands EnhancedChannelVotingMechanism::performMedianVoting(
         result.rudder = (rudder_values[mid1] + rudder_values[mid2]) / 2.0;
         result.throttle = (throttle_values[mid1] + throttle_values[mid2]) / 2.0;
     }
+    result.valid = true;
 
     return result;
 }
 
 ControlCommands EnhancedChannelVotingMechanism::performByzantineVoting(
     const std::vector<ControlCommands>& commands,
-    const std::vector<CrossChannelData>& channel_data,
     const std::vector<int>& active_channels) {
 
-    AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL, "Performing Byzantine fault-tolerant voting");
-
-    if (!byzantine_voter_) {
-        // Fallback to median voting if Byzantine voter not available
-        return performMedianVoting(commands, active_channels);
+    std::vector<VotingData> ballots;
+    ballots.reserve(active_channels.size());
+    for (size_t i = 0; i < active_channels.size(); ++i) {
+        ballots.push_back({static_cast<size_t>(active_channels[i]), commands[i], 1.0, true});
     }
 
-    // Prepare channel values for Byzantine voting
-    std::vector<fault_handling::ChannelValue<ControlCommands>> channel_values;
-
-    for (size_t i = 0; i < commands.size() && i < active_channels.size(); i++) {
-        fault_handling::ChannelValue<ControlCommands> value;
-        value.channel_id = active_channels[i];
-        value.value = commands[i];
-        value.timestamp = std::chrono::steady_clock::now();
-        value.is_authenticated = true;  // Internal channels are trusted
-
-        channel_values.push_back(value);
-    }
-
-    // Perform Byzantine consensus
-    auto consensus_result = byzantine_voter_->reach_consensus(channel_values);
-
-    if (consensus_result.has_value()) {
-        // Log Byzantine channels if detected
-        if (!consensus_result->byzantine_channels.empty()) {
-            statistics_.byzantine_detections++;
-
-            for (auto byzantine_ch : consensus_result->byzantine_channels) {
-                AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                             "Byzantine behavior detected in channel " +
-                             std::to_string(byzantine_ch));
-
-                // Degrade reliability of Byzantine channel
-                auto reliability_it = channel_reliability_.find(byzantine_ch);
-                if (reliability_it != channel_reliability_.end()) {
-                    reliability_it->second.outlier_votes++;
-                }
-            }
-        }
-
-        return consensus_result->agreed_value;
-    } else {
-        // Byzantine consensus failed, fallback to median
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Byzantine consensus failed, using median voting");
-        return performMedianVoting(commands, active_channels);
-    }
+    ByzantineFaultTolerantVoter voter;
+    const auto decision = voter.vote(ballots, VotingAlgorithm::ANALYTICAL_REDUNDANCY);
+    if (!decision.consensus_reached) return {};
+    if (!decision.disagreeing_channels.empty()) ++statistics_.byzantine_detections;
+    return decision.voted_commands;
 }
 
 ControlCommands EnhancedChannelVotingMechanism::applySafetyBias(
@@ -464,47 +431,20 @@ ControlCommands EnhancedChannelVotingMechanism::applySafetyBias(
 
     AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL, "Applying safety bias to commands");
 
-    ControlCommands safe_cmd = {};
-
-    if (commands.empty()) {
-        return safe_cmd;
+    if (commands.empty()) return {};
+    // The mixer owns physical limits. Select the least surface demand in
+    // normalized units and use the median thrust request across peers.
+    ControlCommands result = performMedianVoting(commands, {});
+    for (const auto& command : commands) {
+        const auto reduce = [](double current, double requested) {
+            if (current * requested < 0.0) return 0.0;
+            return std::abs(requested) < std::abs(current) ? requested : current;
+        };
+        result.elevator = reduce(result.elevator, command.elevator);
+        result.aileron = reduce(result.aileron, command.aileron);
+        result.rudder = reduce(result.rudder, command.rudder);
     }
-
-    // For safety bias, select the most conservative values
-    for (const auto& cmd : commands) {
-        // Elevator - limit to safe pitch range
-        double safe_elevator = std::max(-SAFE_PITCH_LIMIT,
-                                      std::min(SAFE_PITCH_LIMIT, cmd.elevator));
-        if (std::abs(safe_elevator) < std::abs(safe_cmd.elevator) || safe_cmd.elevator == 0.0) {
-            safe_cmd.elevator = safe_elevator;
-        }
-
-        // Aileron - limit to safe roll range
-        double safe_aileron = std::max(-SAFE_ROLL_LIMIT,
-                                     std::min(SAFE_ROLL_LIMIT, cmd.aileron));
-        if (std::abs(safe_aileron) < std::abs(safe_cmd.aileron) || safe_cmd.aileron == 0.0) {
-            safe_cmd.aileron = safe_aileron;
-        }
-
-        // Rudder - minimize yaw inputs
-        if (std::abs(cmd.rudder) < std::abs(safe_cmd.rudder) || safe_cmd.rudder == 0.0) {
-            safe_cmd.rudder = cmd.rudder;
-        }
-
-        // Throttle - avoid rapid changes
-        if (safe_cmd.throttle == 0.0) {
-            safe_cmd.throttle = cmd.throttle;
-        } else {
-            double throttle_change = cmd.throttle - safe_cmd.throttle;
-            if (std::abs(throttle_change) > SAFE_THROTTLE_CHANGE) {
-                safe_cmd.throttle += (throttle_change > 0 ? SAFE_THROTTLE_CHANGE : -SAFE_THROTTLE_CHANGE);
-            } else {
-                safe_cmd.throttle = cmd.throttle;
-            }
-        }
-    }
-
-    return safe_cmd;
+    return result;
 }
 
 double EnhancedChannelVotingMechanism::calculateConsensusScore(
@@ -624,7 +564,7 @@ void EnhancedChannelVotingMechanism::setChannelWeight(
     channel_weights_[channel_id] = weight;
 }
 
-void EnhancedChannelVotingMechanism::updateStatistics(const VotingResult& result) {
+void EnhancedChannelVotingMechanism::updateStatistics(const ChannelVotingResult& result) {
     statistics_.total_votes++;
     statistics_.strategy_usage[result.strategy_used]++;
 
@@ -677,7 +617,7 @@ void EnhancedChannelVotingMechanism::resetStatistics() {
 // PredictiveVotingAnalyzer implementation
 std::vector<PredictiveVotingAnalyzer::VotingTrend>
 PredictiveVotingAnalyzer::analyzeVotingTrends(
-    const std::vector<VotingResult>& voting_history) {
+    const std::vector<ChannelVotingResult>& voting_history) {
 
     std::vector<VotingTrend> trends;
 
@@ -744,7 +684,7 @@ PredictiveVotingAnalyzer::analyzeVotingTrends(
 
 VotingStrategy PredictiveVotingAnalyzer::predictOptimalStrategy(
     const SystemConditions& current_conditions,
-    const std::vector<VotingResult>& voting_history) {
+    const std::vector<ChannelVotingResult>& voting_history) {
 
     // Analyze recent voting performance by strategy
     std::unordered_map<VotingStrategy, double> strategy_performance;

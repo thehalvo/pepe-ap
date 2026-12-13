@@ -22,9 +22,26 @@ using namespace ap;
 class ActuatorCommandResolutionTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        // Create actuator manager
         actuator_manager_ = std::make_unique<ControlSurfaceActuatorManager>();
-        actuator_manager_->initialize();
+        // Exercise all frame fields on accepting simulated paths, including boundary inputs.
+        using Surface = ControlSurfaceType;
+        for (const auto surface : {
+                 Surface::ELEVATOR_LEFT, Surface::ELEVATOR_RIGHT, Surface::HORIZONTAL_STABILIZER,
+                 Surface::AILERON_LEFT, Surface::AILERON_RIGHT, Surface::RUDDER_UPPER,
+                 Surface::RUDDER_LOWER, Surface::SPOILER_LEFT, Surface::SPOILER_RIGHT,
+                 Surface::ELEVON_LEFT, Surface::ELEVON_RIGHT,
+                 Surface::FLAPERON_LEFT, Surface::FLAPERON_RIGHT}) {
+            ActuatorConfig config;
+            config.actuator_id = "resolution_" + std::to_string(static_cast<int>(surface));
+            config.bus_device = "SIMULATED_CONTROL_SURFACE_BUS";
+            config.min_position = -30.0;
+            config.max_position = 30.0;
+            config.max_rate = 30.0;
+            ASSERT_EQ(actuator_manager_->addActuator(
+                          surface, ActuatorInterfaceFactory::createActuator(config)),
+                      StatusCode::OK);
+        }
+        ASSERT_EQ(actuator_manager_->initialize(), StatusCode::OK);
         actuator_manager_->resetResolutionMetrics();
     }
 
@@ -68,7 +85,7 @@ TEST_F(ActuatorCommandResolutionTest, ExactMultiplesUnchanged) {
     ControlSurfaceDeflections deflections;
     for (double value : exact_multiples) {
         deflections.elevator_left = value;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
         auto commands = actuator_manager_->getCurrentCommands();
         ASSERT_FALSE(commands.empty());
@@ -116,7 +133,7 @@ TEST_F(ActuatorCommandResolutionTest, IntermediateValuesQuantized) {
 
         ControlSurfaceDeflections deflections;
         deflections.elevator_left = tc.input;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
         auto commands = actuator_manager_->getCurrentCommands();
         ASSERT_FALSE(commands.empty());
@@ -147,7 +164,7 @@ TEST_F(ActuatorCommandResolutionTest, AllOutputsMultipleOfResolution) {
     for (double input : test_values) {
         ControlSurfaceDeflections deflections;
         deflections.aileron_left = input;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
         auto commands = actuator_manager_->getCurrentCommands();
 
@@ -175,7 +192,7 @@ TEST_F(ActuatorCommandResolutionTest, MaxQuantizationAdjustmentWithinBounds) {
     for (double input : max_adjustment_values) {
         ControlSurfaceDeflections deflections;
         deflections.rudder_upper = input;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
     }
 
     // Maximum adjustment should be at most 0.05 degrees (half of 0.1)
@@ -197,19 +214,19 @@ TEST_F(ActuatorCommandResolutionTest, ResolutionMetricsTracking) {
 
     // First command: exact multiple (no modification)
     deflections.elevator_left = 5.0;
-    actuator_manager_->sendCommands(deflections);
+    ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
     // Second command: requires quantization
     deflections.elevator_left = 5.03;
-    actuator_manager_->sendCommands(deflections);
+    ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
     // Third command: exact multiple (no modification)
     deflections.elevator_left = 5.1;
-    actuator_manager_->sendCommands(deflections);
+    ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
     // Fourth command: requires quantization
     deflections.elevator_left = 5.17;
-    actuator_manager_->sendCommands(deflections);
+    ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
     const auto& metrics = actuator_manager_->getResolutionMetrics();
 
@@ -231,7 +248,7 @@ TEST_F(ActuatorCommandResolutionTest, ResolutionMetricsReset) {
     // Generate some metrics
     ControlSurfaceDeflections deflections;
     deflections.elevator_left = 5.03;
-    actuator_manager_->sendCommands(deflections);
+    ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
     // Verify metrics are non-zero
     const auto& metrics_before = actuator_manager_->getResolutionMetrics();
@@ -258,7 +275,7 @@ TEST_F(ActuatorCommandResolutionTest, CertificationReportIncludesResolutionCompl
     deflections.elevator_left = 5.03;
     deflections.aileron_left = 10.17;
     deflections.rudder_upper = -3.08;
-    actuator_manager_->sendCommands(deflections);
+    ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
     // Get certification report
     std::string report = actuator_manager_->getCertificationReport();
@@ -294,7 +311,7 @@ TEST_F(ActuatorCommandResolutionTest, BoundaryValueAtPositionLimits) {
     for (double input : boundary_values) {
         ControlSurfaceDeflections deflections;
         deflections.elevator_left = input;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
         auto commands = actuator_manager_->getCurrentCommands();
         for (const auto& cmd : commands) {
@@ -333,7 +350,7 @@ TEST_F(ActuatorCommandResolutionTest, SmallDeflectionQuantization) {
     for (const auto& [input, expected] : small_values) {
         ControlSurfaceDeflections deflections;
         deflections.spoiler_left = input;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
         auto commands = actuator_manager_->getCurrentCommands();
         for (const auto& cmd : commands) {
@@ -359,7 +376,7 @@ TEST_F(ActuatorCommandResolutionTest, QuantizationConsistency) {
     for (int i = 0; i < 100; i++) {
         ControlSurfaceDeflections deflections;
         deflections.elevator_left = test_value;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
         auto commands = actuator_manager_->getCurrentCommands();
         for (const auto& cmd : commands) {
@@ -384,6 +401,7 @@ TEST_F(ActuatorCommandResolutionTest, QuantizationConsistency) {
  * Requirement: PR-FCC-07
  */
 TEST_F(ActuatorCommandResolutionTest, AllSurfaceTypesQuantized) {
+    RecordProperty("requirements", "FR-FCC-03 PR-FCC-07");
     // Set arbitrary non-quantized values for all surfaces
     ControlSurfaceDeflections deflections;
     deflections.elevator_left = 5.03;
@@ -400,12 +418,13 @@ TEST_F(ActuatorCommandResolutionTest, AllSurfaceTypesQuantized) {
     deflections.flaperon_left = 12.01;
     deflections.flaperon_right = 12.09;
 
-    actuator_manager_->sendCommands(deflections);
+    ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
     auto commands = actuator_manager_->getCurrentCommands();
 
-    // All commands should be quantized to 0.1 degree resolution
+    ASSERT_EQ(commands.size(), 13U);
     for (const auto& cmd : commands) {
+        ASSERT_TRUE(cmd.command_valid);
         EXPECT_TRUE(isQuantizedToResolution(cmd.command.position))
             << "Surface type " << static_cast<int>(cmd.surface_type)
             << " has non-quantized position " << cmd.command.position;
@@ -425,7 +444,7 @@ TEST_F(ActuatorCommandResolutionTest, HighFrequencyCommandUpdates) {
     for (int i = 0; i < num_iterations; i++) {
         ControlSurfaceDeflections deflections;
         deflections.elevator_left = deflection;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
 
         auto commands = actuator_manager_->getCurrentCommands();
         for (const auto& cmd : commands) {
@@ -464,7 +483,7 @@ TEST_F(ActuatorCommandResolutionTest, NoCumulativeDrift) {
 
         ControlSurfaceDeflections deflections;
         deflections.elevator_left = current_deflection;
-        actuator_manager_->sendCommands(deflections);
+        ASSERT_EQ(actuator_manager_->sendCommands(deflections), StatusCode::OK);
     }
 
     // Final value should be properly quantized

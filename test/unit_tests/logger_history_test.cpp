@@ -3,6 +3,14 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <random>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -97,6 +105,83 @@ TEST_F(LoggerHistoryTest, ConcurrentWritesPreserveOrderWithinEachChannel) {
         EXPECT_GT(entry.line, last[index]);
         last[index] = entry.line;
     }
+}
+
+TEST_F(LoggerHistoryTest, CapturesEachChannelOnceAcrossConcurrentFlushAndFileChanges) {
+    RecordProperty("requirements", "FR-FCC-03 DR-FCC-06 VR-FCC-04");
+    namespace fs = std::filesystem;
+    const auto folder = fs::temp_directory_path() /
+        ("fcc_logger_" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(fs::create_directory(folder));
+    const std::array<fs::path, 2> paths{folder / "primary.log", folder / "secondary.log"};
+    ASSERT_EQ(logger.setLogFile(paths.front().string()), StatusCode::OK);
+    logger.setFileLogging(true);
+    logger.setMinLogLevel(LogDestination::CONSOLE, LogLevel::INFO);
+    std::ostringstream console;
+    auto* original = std::cout.rdbuf(console.rdbuf());
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    constexpr int count = 120;
+    const auto writer = [&](const std::string& channel) {
+        ready.wait();
+        for (int i = 0; i < count; ++i) {
+            logger.log(LogLevel::INFO, Subsystem::FLIGHT_CONTROL, channel + std::to_string(i));
+        }
+    };
+    std::thread first(writer, "primary");
+    std::thread second(writer, "secondary");
+    std::atomic<int> flush_count{0};
+    const int handler = logger.addLogHandler([&](const LogMessage&) {
+        logger.flush();
+        ++flush_count;
+    });
+    start.set_value();
+    bool rotated = true;
+    for (size_t i = 0; i < 20; ++i) {
+        if (logger.setLogFile(paths[i % paths.size()].string()) != StatusCode::OK) rotated = false;
+    }
+    first.join();
+    second.join();
+    std::cout.rdbuf(original);
+    logger.setMinLogLevel(LogDestination::CONSOLE, LogLevel::ERROR);
+    EXPECT_TRUE(logger.removeLogHandler(handler));
+    EXPECT_EQ(flush_count.load(), count * 2);
+    EXPECT_TRUE(rotated);
+    EXPECT_EQ(logger.setLogFile((folder / "missing" / "events.log").string()),
+              StatusCode::ERROR_GENERAL);
+    logger.log(LogLevel::INFO, Subsystem::FLIGHT_CONTROL, "final");
+    logger.setFileLogging(false);
+    EXPECT_EQ(logger.setLogFile(""), StatusCode::OK);
+
+    const auto read_lines = [](std::istream& input, std::multiset<std::string>& messages) {
+        const std::string prefix = " [INFO] [FLIGHT_CONTROL] ";
+        std::string line;
+        while (std::getline(input, line)) {
+            const auto offset = line.find(prefix);
+            EXPECT_EQ(offset, 19U) << line;
+            if (offset != std::string::npos) messages.insert(line.substr(offset + prefix.size()));
+        }
+    };
+    std::multiset<std::string> expected;
+    for (int i = 0; i < count; ++i) {
+        expected.insert("primary" + std::to_string(i));
+        expected.insert("secondary" + std::to_string(i));
+    }
+    std::istringstream captured(console.str());
+    std::multiset<std::string> console_events;
+    read_lines(captured, console_events);
+    EXPECT_EQ(console_events, expected);
+    std::multiset<std::string> file_events;
+    for (const auto& path : paths) {
+        std::ifstream input(path);
+        EXPECT_TRUE(input.is_open());
+        read_lines(input, file_events);
+        input.close();
+        EXPECT_TRUE(fs::remove(path));
+    }
+    EXPECT_TRUE(fs::remove(folder));
+    expected.insert("final");
+    EXPECT_EQ(file_events, expected);
 }
 
 } // namespace

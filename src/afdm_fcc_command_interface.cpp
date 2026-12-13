@@ -140,6 +140,8 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     }
     initialized_ = true;
     statistics_.active = true;
+    active_authority_.store(mode_authority_owner_ ? authority_generation_ : 0U,
+                            std::memory_order_release);
     return StatusCode::OK;
 }
 
@@ -150,6 +152,7 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
             return StatusCode::OK;
         }
 
+        active_authority_.store(0U, std::memory_order_release);
         initialized_ = false;
         emergency_bank_ = 0.0;
         emergency_bank_selected_at_ = TimePoint{};
@@ -191,6 +194,7 @@ StatusCode AFDMFCCCommandInterface::claimModeAuthority(
         ++authority_generation_;
         last_received_at_ = TimePoint{};
         mode_authority_owner_ = owner;
+        if (initialized_) active_authority_.store(authority_generation_, std::memory_order_release);
     }
     return StatusCode::OK;
 }
@@ -206,6 +210,7 @@ StatusCode AFDMFCCCommandInterface::releaseModeAuthority(
         return StatusCode::ERROR_ACCESS_DENIED;
     }
 
+    active_authority_.store(0U, std::memory_order_release);
     discardQueuedMessages();
     emergency_bank_ = 0.0;
     mode_authority_owner_ = nullptr;
@@ -387,8 +392,7 @@ StatusCode AFDMFCCCommandInterface::receiveLatestForFCC(
 }
 
 uint64_t AFDMFCCCommandInterface::currentAuthority() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return initialized_ && mode_authority_owner_ ? authority_generation_ : 0U;
+    return active_authority_.load(std::memory_order_acquire);
 }
 
 StatusCode AFDMFCCCommandInterface::peek(AFDMFCCCommandMessage& message) const {

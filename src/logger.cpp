@@ -1,8 +1,8 @@
 #include "logger.h"
+#include "local_timestamp.h"
 #include <algorithm>
-#include <ctime>
-#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <utility>
 
 namespace ap {
@@ -124,13 +124,7 @@ Logger::Logger()
     recent_logs_.reserve(HISTORY_CAPACITY);
 }
 
-// Logger destructor
-Logger::~Logger() {
-    // Close log file if open
-    if (log_file_.is_open()) {
-        log_file_.close();
-    }
-}
+Logger::~Logger() = default;
 
 // Initialize the logger
 StatusCode Logger::initialize(
@@ -148,15 +142,10 @@ StatusCode Logger::initialize(
         oldest_log_ = 0;
     }
     
-    // Setup file logging if path is provided
-    if (!log_file_path.empty()) {
-        if (setLogFile(log_file_path) != StatusCode::OK) {
-            return StatusCode::ERROR_GENERAL;
-        }
-        file_enabled_ = true;
-    } else {
-        file_enabled_ = false;
+    if (setLogFile(log_file_path) != StatusCode::OK) {
+        return StatusCode::ERROR_GENERAL;
     }
+    file_enabled_ = !log_file_path.empty();
     
     // Log initialization message
     log(LogLevel::INFO, Subsystem::GENERAL, "Logging system initialized");
@@ -199,15 +188,7 @@ void Logger::log(
         }
     }
     
-    // Write to console if level is high enough
-    if (console_enabled_ && level >= console_min_level_) {
-        writeToConsole(log_msg);
-    }
-    
-    // Write to file if level is high enough and file is enabled
-    if (file_enabled_ && level >= file_min_level_ && log_file_.is_open()) {
-        writeToFile(log_msg);
-    }
+    writeToDestinations(log_msg);
     
     // Notify handlers
     notifyHandlers(log_msg);
@@ -287,22 +268,16 @@ bool Logger::removeLogHandler(int handler_id) {
 
 // Set the log file path
 StatusCode Logger::setLogFile(const std::string& file_path) {
-    // Close current file if open
-    if (log_file_.is_open()) {
-        log_file_.close();
-    }
-    
-    log_file_path_ = file_path;
-    
-    // Open new file if path is not empty
+    std::ofstream replacement;
     if (!file_path.empty()) {
-        log_file_.open(file_path, std::ios::out | std::ios::app);
-        
-        if (!log_file_.is_open()) {
+        replacement.open(file_path, std::ios::out | std::ios::app);
+        if (!replacement.is_open()) {
             return StatusCode::ERROR_GENERAL;
         }
     }
-    
+
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    log_file_.swap(replacement);
     return StatusCode::OK;
 }
 
@@ -336,6 +311,7 @@ std::vector<LogMessage> Logger::getRecentLogs(size_t max_count) const {
 
 // Flush log buffers
 void Logger::flush() {
+    std::lock_guard<std::mutex> lock(output_mutex_);
     if (log_file_.is_open()) {
         log_file_.flush();
     }
@@ -345,18 +321,7 @@ void Logger::flush() {
 std::string Logger::formatLogMessage(const LogMessage& message) const {
     std::ostringstream oss;
     
-    // Add timestamp
-    auto now = std::chrono::system_clock::now();
-    auto now_time_t = std::chrono::system_clock::to_time_t(now);
-    auto now_tm = std::localtime(&now_time_t);
-    
-    oss << std::setfill('0') 
-        << std::setw(4) << (now_tm->tm_year + 1900) << "-"
-        << std::setw(2) << (now_tm->tm_mon + 1) << "-"
-        << std::setw(2) << now_tm->tm_mday << " "
-        << std::setw(2) << now_tm->tm_hour << ":"
-        << std::setw(2) << now_tm->tm_min << ":"
-        << std::setw(2) << now_tm->tm_sec << " ";
+    oss << detail::localTimestamp() << ' ';
     
     // Add level and subsystem
     oss << "[" << logLevelToString(message.level) << "] "
@@ -384,26 +349,20 @@ std::string Logger::formatLogMessage(const LogMessage& message) const {
     return oss.str();
 }
 
-// Write a log message to the console
-void Logger::writeToConsole(const LogMessage& message) {
-    std::string formatted = formatLogMessage(message);
-    
-    // Use appropriate output stream based on level
-    if (message.level >= LogLevel::WARNING) {
-        std::cerr << formatted << std::endl;
-    } else {
-        std::cout << formatted << std::endl;
-    }
-}
+void Logger::writeToDestinations(const LogMessage& message) {
+    const bool console = console_enabled_ && message.level >= console_min_level_;
+    const bool file = file_enabled_ && message.level >= file_min_level_;
+    if (!console && !file) return;
 
-// Write a log message to the log file
-void Logger::writeToFile(const LogMessage& message) {
-    if (!log_file_.is_open()) {
-        return;
+    const auto formatted = formatLogMessage(message);
+    std::lock_guard<std::mutex> lock(output_mutex_);
+    if (console) {
+        auto& stream = message.level >= LogLevel::WARNING ? std::cerr : std::cout;
+        stream << formatted << std::endl;
     }
-    
-    std::string formatted = formatLogMessage(message);
-    log_file_ << formatted << std::endl;
+    if (file && log_file_.is_open()) {
+        log_file_ << formatted << std::endl;
+    }
 }
 
 // Notify all handlers about a new log message
@@ -426,6 +385,7 @@ void Logger::notifyHandlers(const LogMessage& message) {
                 handler(message);
             } catch (const std::exception& e) {
                 // Log callback failure but continue with other handlers
+                std::lock_guard<std::mutex> lock(output_mutex_);
                 std::cerr << "Error in log handler: " << e.what() << std::endl;
             }
         }

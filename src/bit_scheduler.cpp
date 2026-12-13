@@ -370,11 +370,16 @@ BITResult BITScheduler::executePeriodicTests() {
     return executePeriodicTestsInternal(false);
 }
 
+BITResult BITScheduler::executeStartupChecks(FlightControlComputer& starting) {
+    return executePeriodicTestsInternal(true, &starting);
+}
+
 BITResult BITScheduler::executeScheduledPeriodicTests() {
     return executePeriodicTestsInternal(true);
 }
 
-BITResult BITScheduler::executePeriodicTestsInternal(bool active_only) {
+BITResult BITScheduler::executePeriodicTestsInternal(
+    bool active_only, const FlightControlComputer* starting) {
     std::lock_guard<std::recursive_mutex> execution_lock(execution_mutex_);
     AP_LOG_INFO(Subsystem::SENSOR_INTERFACE, "Executing periodic continuous tests");
     
@@ -387,11 +392,18 @@ BITResult BITScheduler::executePeriodicTestsInternal(bool active_only) {
         std::lock_guard<std::mutex> lock(scheduler_mutex_);
         sensor_interfaces = sensor_interfaces_;
         if (active_only) {
+            // An externally scheduled channel retains its last publication
+            // while the owning FCC is stopped. Check the live hardware from
+            // that owner, and test all running FCCs and registered sensors.
+            bool registered = starting == nullptr;
             for (const auto& fcc : flight_control_computers_) {
-                if (fcc && active_flight_control_computers_.count(fcc.get()) > 0) {
+                if (fcc && (fcc.get() == starting ||
+                            active_flight_control_computers_.count(fcc.get()) > 0)) {
+                    if (fcc.get() == starting) registered = true;
                     flight_control_computers.push_back(fcc);
                 }
             }
+            if (!registered) all_tests_passed = false;
         } else {
             flight_control_computers = flight_control_computers_;
         }
@@ -405,6 +417,9 @@ BITResult BITScheduler::executePeriodicTestsInternal(bool active_only) {
     for (const auto& fcc : flight_control_computers) {
         BITResult result = executeFCCBIT(fcc, BITScheduleType::PERIODIC_CONTINUOUS);
         if (result != BITResult::PASS) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         fcc.get() == starting ? "Starting FCC failed its health check"
+                                               : "Registered FCC failed its health check");
             all_tests_passed = false;
         }
     }

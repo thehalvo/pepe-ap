@@ -529,6 +529,110 @@ TEST_F(ARINC664DisplayDriverTest, TransmitWarningAlert) {
     EXPECT_GT(mock_hal_->getMessagesSent(), 0);
 }
 
+TEST_F(ARINC664DisplayDriverTest, FCCWarningAndClearRemainDeliverableBeyondQueueDepth) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-04 SR-FCC-09 VR-FCC-04");
+    std::shared_ptr<AFDXHAL> simulation(create_afdx_hal(""));
+    ASSERT_TRUE(simulation && simulation->is_simulated());
+    ASSERT_EQ(simulation->initialize().code, HALStatusCode::SUCCESS);
+    ASSERT_EQ(driver_->initialize(config_, simulation), StatusCode::SUCCESS);
+    const auto port = simulation->get_port_config(config_.port_config.warning_tx_port);
+    const auto link = simulation->get_virtual_link_config(config_.vl_config.warning_vl_id);
+    ASSERT_TRUE(port && port->transmit_only);
+    ASSERT_TRUE(link);
+    auto frames = std::make_shared<std::vector<AFDXFrame>>();
+    ASSERT_EQ(simulation->register_frame_callback(link->vl_id, [frames](const AFDXFrame& frame) {
+        frames->push_back(frame);
+    }).code, HALStatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+    const size_t messages = 2U * (port->queue_depth + 1U);
+    for (size_t i = 0; i < messages; ++i) {
+        SCOPED_TRACE(i);
+        const bool active = (i % 2U) == 0;
+        if (i != 0) std::this_thread::sleep_for(std::chrono::microseconds(link->bag_usec));
+        const auto start = std::chrono::steady_clock::now();
+        ASSERT_EQ(driver_->transmitWarningAlert(1, 0, "FCC FAIL", active), StatusCode::SUCCESS);
+        EXPECT_LE(std::chrono::steady_clock::now() - start, 500ms);
+        ASSERT_EQ(frames->size(), (i + 1U) * 2U);
+        const auto& first = frames->at(i * 2U);
+        const auto& second = frames->at(i * 2U + 1U);
+        EXPECT_TRUE(first.network_a);
+        EXPECT_FALSE(second.network_a);
+        EXPECT_EQ(first.sequence_number, second.sequence_number);
+        EXPECT_EQ(first.payload, second.payload);
+        constexpr auto body = DisplayMessageHeader::HEADER_SIZE;
+        ASSERT_GE(first.payload.size(), body + 8U + sizeof("FCC FAIL"));
+        EXPECT_EQ(first.payload[0], static_cast<uint8_t>(DisplayMessageType::WARNING_ALERT));
+        EXPECT_EQ(first.payload[body + 2U], active);
+        EXPECT_EQ(first.payload[body + 3U], active);
+        EXPECT_EQ(std::memcmp(first.payload.data() + body + 8U, "FCC FAIL", sizeof("FCC FAIL")), 0);
+    }
+    EXPECT_EQ(simulation->get_vl_statistics(link->vl_id).frames_transmitted, messages * 2U);
+    EXPECT_FALSE(simulation->receive_queuing_message(port->port_id, 1ms));
+    ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
+    ASSERT_EQ(simulation->unregister_frame_callback(link->vl_id).code, HALStatusCode::SUCCESS);
+}
+
+TEST_F(ARINC664DisplayDriverTest, FailedWarningTransmissionRequiresAWorkingNetwork) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-04 SR-FCC-09 VR-FCC-04");
+    std::shared_ptr<AFDXHAL> simulation(create_afdx_hal(""));
+    ASSERT_TRUE(simulation && simulation->is_simulated());
+    ASSERT_EQ(simulation->initialize().code, HALStatusCode::SUCCESS);
+    ASSERT_EQ(driver_->initialize(config_, simulation), StatusCode::SUCCESS);
+    const auto link = simulation->get_virtual_link_config(config_.vl_config.warning_vl_id);
+    ASSERT_TRUE(link);
+    auto receipts = std::make_shared<std::vector<bool>>();
+    const auto observer = driver_->registerTransmissionCallback(
+        [receipts](DisplayMessageType type, bool delivered) {
+            if (type == DisplayMessageType::WARNING_ALERT) receipts->push_back(delivered);
+        });
+    ASSERT_EQ(simulation->inject_frame_loss(link->vl_id, 1.0F).code, HALStatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+    EXPECT_EQ(driver_->transmitWarningAlert(1, 0, "FCC FAIL"), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(simulation->get_vl_statistics(link->vl_id).frames_transmitted, 0U);
+    ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
+
+    ASSERT_EQ(simulation->inject_frame_loss(link->vl_id, 0.0F).code, HALStatusCode::SUCCESS);
+    ASSERT_EQ(simulation->enable_network(true, false).code, HALStatusCode::SUCCESS);
+    std::this_thread::sleep_for(std::chrono::microseconds(link->bag_usec));
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+    EXPECT_EQ(driver_->transmitWarningAlert(1, 0, "FCC FAIL"), StatusCode::SUCCESS);
+    EXPECT_EQ(simulation->get_vl_statistics(link->vl_id).frames_transmitted, 1U);
+    ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
+    EXPECT_TRUE(driver_->unregisterTransmissionCallback(observer));
+    EXPECT_EQ(*receipts, (std::vector<bool>{false, true}));
+}
+
+TEST_F(ARINC664DisplayDriverTest, LocalReceivePortsKeepQueueLimitsAndLoopback) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-04 VR-FCC-04");
+    auto simulation = create_afdx_hal("");
+    ASSERT_TRUE(simulation && simulation->is_simulated());
+    ASSERT_EQ(simulation->initialize().code, HALStatusCode::SUCCESS);
+    VirtualLinkConfig link{};
+    link.vl_id = config_.vl_config.mcp_input_vl_id;
+    ASSERT_EQ(simulation->create_virtual_link(link).code, HALStatusCode::SUCCESS);
+    AFDXPortConfig port{};
+    port.port_id = config_.port_config.mcp_rx_port;
+    port.port_type = AFDXPortType::QUEUING;
+    port.vl_ids = {link.vl_id};
+    port.queue_depth = 1;
+    ASSERT_EQ(simulation->create_port(port).code, HALStatusCode::SUCCESS);
+    ASSERT_EQ(simulation->start_network().code, HALStatusCode::SUCCESS);
+    const std::vector<uint8_t> payload{11, 22, 33};
+    ASSERT_EQ(simulation->send_queuing_message(port.port_id, payload).code, HALStatusCode::SUCCESS);
+    EXPECT_EQ(simulation->send_queuing_message(port.port_id, {44}).code, HALStatusCode::RESOURCE_BUSY);
+    const auto message = simulation->receive_queuing_message(port.port_id, 10ms);
+    ASSERT_TRUE(message);
+    EXPECT_EQ(*message, payload);
+    const auto first = simulation->receive_frame(link.vl_id, 10ms);
+    const auto second = simulation->receive_frame(link.vl_id, 10ms);
+    ASSERT_TRUE(first && second);
+    EXPECT_TRUE(first->network_a);
+    EXPECT_FALSE(second->network_a);
+    EXPECT_EQ(first->payload, payload);
+    EXPECT_EQ(second->payload, payload);
+    ASSERT_EQ(simulation->stop_network().code, HALStatusCode::SUCCESS);
+}
+
 /**
  * @test Verify heartbeat transmission
  */

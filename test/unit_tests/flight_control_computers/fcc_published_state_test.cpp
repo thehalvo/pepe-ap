@@ -6,6 +6,10 @@
 #include "arinc_629_interface.h"
 #include "autopilot_flight_director.h"
 #include "data_fusion.h"
+#include "control_surface_actuator_manager.h"
+#include "fault_detector.h"
+#include "fcc_actuator_timing.h"
+#include "fcc_fms_navigation_interface.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "fcc_memory_protection_test_support.h"
 #include "flight_control_computer.h"
@@ -15,10 +19,13 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <map>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace ap::test {
 namespace {
@@ -127,6 +134,532 @@ protected:
     std::shared_ptr<MultiFCCHardwareArchitecture> architecture;
 };
 
+class DeliveryProtection final : public StandardFEP {
+public:
+    explicit DeliveryProtection(const AircraftConfiguration& config) : StandardFEP(config) {}
+
+    StatusCode update(const AircraftState& state) override {
+        if (hold_update.load()) {
+            entered = std::chrono::steady_clock::now();
+            blocked = true;
+            while (hold_update.load() && std::chrono::steady_clock::now() < entered + 500ms) {
+                std::this_thread::sleep_for(1ms);
+            }
+            blocked = false;
+        }
+        if (fail_update.load()) {
+            ++failed_updates;
+            return StatusCode::ERROR_SENSOR_FAILURE;
+        }
+        airspeed = state.airspeed;
+        return StatusCode::OK;
+    }
+
+    ControlCommands protectCommands(const ControlCommands& request) override {
+        ++applications;
+        auto protected_commands = request;
+        if (nonfinite.load()) {
+            protected_commands.elevator = std::numeric_limits<double>::quiet_NaN();
+        } else if (airspeed < 50.0) {
+            protected_commands.elevator = -0.25;
+            ++low_speed_applications;
+        }
+        return protected_commands;
+    }
+
+    std::atomic<bool> fail_update{false};
+    std::atomic<bool> nonfinite{false};
+    std::atomic<bool> hold_update{false};
+    std::atomic<bool> blocked{false};
+    TimePoint entered{};
+    std::atomic<unsigned> failed_updates{0};
+    std::atomic<unsigned> applications{0};
+    std::atomic<unsigned> low_speed_applications{0};
+
+private:
+    Knots airspeed = 0.0;
+};
+
+class FCCDeliveryTest : public FCCPublishedStateTest, public ::testing::WithParamInterface<bool> {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(FCCPublishedStateTest::SetUp());
+        if (GetParam()) {
+            ASSERT_NO_FATAL_FAILURE(configureArchitecture(fcc));
+            ASSERT_EQ(architecture->startAll(), StatusCode::OK);
+        }
+        ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+        SafeStateBehavior behavior;
+        behavior.min_stable_time_for_recovery = 60.0;
+        behavior.commands.elevator_deg = 3.0;
+        fcc.configureSafeStateBehavior(behavior);
+        fcc.setFEP(protection);
+        ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+        ASSERT_EQ(fcc.setMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+        fcc.setTargets(1352.0, 115.0);
+        actuators = fcc.getControlSurfaceActuatorManager();
+        ASSERT_NE(actuators, nullptr);
+    }
+
+    void TearDown() override {
+        protection->hold_update = false;
+        EXPECT_EQ(fcc.stop(), StatusCode::OK);
+        if (architecture) EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
+    }
+
+    void submit() {
+        ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+        ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    }
+
+    void start() {
+        ASSERT_NO_FATAL_FAILURE(submit());
+        ASSERT_EQ(fcc.start(), StatusCode::OK);
+        ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    }
+
+    void awaitFrame(FCCActuatorSource source, uint32_t mask, bool refresh = true,
+                    TimePoint required_sample = {}) {
+        const auto deadline = std::chrono::steady_clock::now() + 200ms;
+        auto next_input = std::chrono::steady_clock::now() + 15ms;
+        FCCActuatorDelivery frame;
+        TimePoint observed_command{};
+        uint64_t superseded_cycle = 0;
+        do {
+            frame = fcc.getActuatorDelivery();
+            if (frame.cycle_id > std::max(last.cycle_id, superseded_cycle) &&
+                frame.source == source && frame.channel_mask == mask &&
+                (required_sample == TimePoint{} || frame.sample_time == required_sample)) {
+                auto batch = actuators->getCurrentCommands();
+                ASSERT_EQ(batch.size(), 10U) << "FCC cycle " << frame.cycle_id;
+                observed_command = batch.front().command.timestamp;
+                for (const auto& path : batch) {
+                    ASSERT_EQ(path.command.timestamp, observed_command)
+                        << "Mixed actuator frame on " << path.actuator_id
+                        << " in FCC cycle " << frame.cycle_id
+                        << " first path " << observed_command.time_since_epoch().count()
+                        << " observed " << path.command.timestamp.time_since_epoch().count();
+                }
+                ASSERT_GE(observed_command, frame.command_time)
+                    << "Driver snapshot predates accepted cycle " << frame.cycle_id
+                    << " by " << (frame.command_time - observed_command).count() << " clock ticks";
+                if (observed_command > frame.command_time) {
+                    // The next frame reached every driver between the two reads.
+                    // Require its own receipt before considering it for verification.
+                    superseded_cycle = frame.cycle_id;
+                    continue;
+                }
+                EXPECT_GT(frame.accepted_at, last.accepted_at);
+                EXPECT_GT(frame.command_time, last.command_time);
+                EXPECT_LE(frame.command_time, frame.accepted_at);
+                if (source == FCCActuatorSource::CHANNEL_VOTE) {
+                    EXPECT_GT(frame.input_sequence, last.input_sequence);
+                    EXPECT_LE(frame.sample_time, frame.accepted_at);
+                    EXPECT_LT(frame.accepted_at - frame.sample_time, FlightControlComputer::maximum_publication_age);
+                    EXPECT_TRUE(fcc.getAutopilotCommands().valid);
+                } else {
+                    EXPECT_EQ(frame.input_sequence, 0U);
+                    EXPECT_FALSE(fcc.getAutopilotCommands().valid);
+                }
+                accepted_paths = std::move(batch);
+                last = frame;
+                return;
+            }
+            if (refresh && std::chrono::steady_clock::now() >= next_input) {
+                ASSERT_NO_FATAL_FAILURE(submit());
+                next_input = std::chrono::steady_clock::now() + 20ms;
+            }
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        FAIL() << "Expected source " << static_cast<int>(source) << " mask " << mask
+               << " after cycle " << last.cycle_id << " observed source " << static_cast<int>(frame.source)
+               << " mask " << frame.channel_mask << " cycle " << frame.cycle_id
+               << " superseded cycle " << superseded_cycle
+               << " driver time " << observed_command.time_since_epoch().count()
+               << " accepted command time " << frame.command_time.time_since_epoch().count()
+               << " required sample " << required_sample.time_since_epoch().count()
+               << " received sample " << frame.sample_time.time_since_epoch().count()
+               << " safe state condition " << static_cast<int>(fcc.getSafeStateEntryCondition())
+               << " overruns " << fcc.getExecutionBudgetOverrunCount();
+    }
+
+    void verifyLinks() {
+        const auto& batch = accepted_paths;
+        ASSERT_EQ(batch.size(), 10U);
+        std::map<ControlSurfaceType, unsigned> links;
+        std::map<ControlSurfaceType, std::pair<uint32_t, uint32_t>> channel_numbers;
+        for (const auto& output : batch) {
+            EXPECT_TRUE(output.command_valid) << output.actuator_id;
+            EXPECT_EQ(output.command.timestamp, last.command_time);
+            EXPECT_TRUE(output.actuator_healthy) << output.actuator_id;
+            EXPECT_TRUE(std::isfinite(output.command.position));
+            auto& previous = positions[output.actuator_id];
+            if (previous.timestamp != TimePoint{} && previous_frame) {
+                EXPECT_GT(output.command.timestamp, previous.timestamp);
+                EXPECT_LE(std::abs(output.command.position - previous.position), 2.0);
+            }
+            previous = output.command;
+            links[output.surface_type] |= output.redundant_path ? 2U : 1U;
+            EXPECT_EQ(output.bus_device, output.redundant_path
+                ? "FCC_SECONDARY_CONTROL_SURFACE_BUS" : "FCC_PRIMARY_CONTROL_SURFACE_BUS");
+            auto& pair = channel_numbers[output.surface_type];
+            (output.redundant_path ? pair.second : pair.first) = output.channel_number;
+        }
+        EXPECT_EQ(links.size(), 5U);
+        for (const auto& entry : links) EXPECT_EQ(entry.second, 3U);
+        for (const auto& entry : channel_numbers) {
+            EXPECT_NE(entry.second.first, 0U);
+            EXPECT_NE(entry.second.second, 0U);
+            EXPECT_NE(entry.second.first, entry.second.second);
+        }
+        previous_frame = true;
+    }
+
+    void failChannel(int channel) {
+        if (architecture) {
+            ASSERT_EQ(architecture->getInstance(channel)->stop(), StatusCode::OK);
+        } else {
+            fcc.getRedundancyManager()->reportChannelFailure(channel, "Delivery test");
+        }
+    }
+
+    void holdProtection() {
+        const auto previous = last;
+        const auto sends = actuators->getTimingMetrics().at("total_commands_sent");
+        ASSERT_NO_FATAL_FAILURE(verifyLinks());
+        protection->hold_update = true;
+        ASSERT_NO_FATAL_FAILURE(submit());
+        ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, false));
+        ASSERT_TRUE(protection->blocked.load());
+        EXPECT_EQ(last.cycle_id, previous.cycle_id + 1U);
+        EXPECT_GT(last.accepted_at, protection->entered);
+        EXPECT_LT(last.accepted_at, protection->entered + 20ms);
+        EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::TIMING_VIOLATION);
+        EXPECT_FALSE(fcc.getControlCommands().valid);
+        EXPECT_FALSE(fcc.isHealthy());
+        EXPECT_FALSE(fcc.attemptSafeStateRecovery());
+        EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
+        ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    }
+
+    FlightControlComputer fcc{config};
+    std::shared_ptr<DeliveryProtection> protection = std::make_shared<DeliveryProtection>(config);
+    ControlSurfaceActuatorManager* actuators = nullptr;
+    FCCActuatorDelivery last;
+    std::vector<ExtendedActuatorCommand> accepted_paths;
+    std::map<std::string, ActuatorCommand> positions;
+    bool previous_frame = false;
+};
+
+TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 IR-FCC-05 SR-FCC-05 SR-FCC-06 SR-FCC-07 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    const auto first_aileron = fcc.getAutopilotCommands().aileron;
+    ASSERT_NO_FATAL_FAILURE(failChannel(0));
+    fcc.setTargets(1352.0, 65.0);
+    const auto before = last;
+    for (int i = 0; i < 25; ++i) {
+        const auto previous = last;
+        ASSERT_NO_FATAL_FAILURE(submit());
+        ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 2U));
+        EXPECT_EQ(last.cycle_id, previous.cycle_id + 1);
+        EXPECT_EQ(last.input_sequence, previous.input_sequence + 1);
+        ASSERT_NO_FATAL_FAILURE(verifyLinks());
+        ASSERT_FALSE(fcc.isInSafeState());
+    }
+    EXPECT_LT(first_aileron * fcc.getAutopilotCommands().aileron, 0.0);
+    EXPECT_EQ(last.cycle_id - before.cycle_id, 25U);
+    EXPECT_EQ(fcc.getExecutionBudgetOverrunCount(), 0U);
+    EXPECT_GT(actuators->getFailoverTransientMetrics().failover_events, 0U);
+    ASSERT_NO_FATAL_FAILURE(failChannel(1));
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+    EXPECT_EQ(fcc.getSafeStatePhase(), SafeStatePhase::CREW_ALERTED);
+    EXPECT_FALSE(fcc.isHealthy());
+}
+
+TEST_P(FCCDeliveryTest, SharedProtectionLossDeliversOnlyConfiguredFallback) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-07 IR-FCC-02 IR-FEP-02 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto applications = protection->applications.load();
+    protection->fail_update = true;
+    for (unsigned i = 0; i < 6; ++i) {
+        ASSERT_NO_FATAL_FAILURE(submit());
+        ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+        ASSERT_NO_FATAL_FAILURE(verifyLinks());
+        EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::PROTECTION_FAILURE);
+        EXPECT_FALSE(fcc.isHealthy());
+        EXPECT_FALSE(fcc.attemptSafeStateRecovery());
+    }
+    EXPECT_EQ(protection->applications.load(), applications);
+    EXPECT_GE(protection->failed_updates.load(), 6U);
+    EXPECT_EQ(fcc.getSafeStatePhase(), SafeStatePhase::CREW_ALERTED);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_GT(fcc.getControlCommands().elevator, 0.0);
+    protection->fail_update = false;
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+}
+
+TEST(FCCActuatorTimingTest, ControlAllocationStartsAfterSensorAndHealthProcessing) {
+    RecordProperty("requirements", "FR-FCC-03 PR-FCC-01 DR-FCC-04 CR-PT-01");
+    const auto release = TimePoint{} + 100ms;
+    const auto initial = fcc_actuator_timing::initialDeadline(release, release + 20ms);
+    EXPECT_EQ(initial, release + 15ms);
+    EXPECT_EQ(fcc_actuator_timing::controlDeadline(initial, release), release + 8ms);
+    EXPECT_EQ(fcc_actuator_timing::controlDeadline(initial, release + 4ms), release + 12ms);
+    EXPECT_EQ(fcc_actuator_timing::controlDeadline(initial, release + 7ms), initial);
+    EXPECT_EQ(fcc_actuator_timing::controlDeadline(initial, release + 12ms), initial);
+    EXPECT_EQ(fcc_actuator_timing::controlDeadline(initial, release + 21ms), initial);
+}
+
+TEST(FCCActuatorTimingTest, NeitherPhaseCanExtendAnEarlierWatchdogDeadline) {
+    RecordProperty("requirements", "PR-FCC-01 SR-FCC-08 SR-FCC-09 VR-FCC-04");
+    const auto release = TimePoint{} + 100ms;
+    const auto initial = fcc_actuator_timing::initialDeadline(release, release + 10ms);
+    EXPECT_EQ(initial, release + 9ms);
+    EXPECT_EQ(fcc_actuator_timing::controlDeadline(initial, release + 2ms), initial);
+    EXPECT_EQ(fcc_actuator_timing::initialDeadline(release, release + 1ms), release);
+    EXPECT_EQ(fcc_actuator_timing::initialDeadline(release, release), release);
+    EXPECT_EQ(fcc_actuator_timing::initialDeadline(release, TimePoint{}), release);
+}
+
+TEST_P(FCCDeliveryTest, DeadlineTransfersOnceBeforeBlockedProtectionReturns) {
+    RecordProperty("requirements", "FR-FCC-03 PR-FCC-01 IR-FCC-02 SR-FCC-07 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_NO_FATAL_FAILURE(holdProtection());
+    const auto safe = last;
+    const auto sends = actuators->getTimingMetrics().at("total_commands_sent");
+    std::this_thread::sleep_until(protection->entered + 24ms);
+    EXPECT_EQ(fcc.getActuatorDelivery().cycle_id, safe.cycle_id);
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends);
+    ASSERT_NO_FATAL_FAILURE(submit());
+    protection->hold_update = false;
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    EXPECT_EQ(last.cycle_id, safe.cycle_id + 1U);
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
+    EXPECT_GT(fcc.getExecutionBudgetOverrunCount(), 0U);
+    EXPECT_EQ(fcc.getSafeStatePhase(), SafeStatePhase::CREW_ALERTED);
+    FCCSafetyEvent event;
+    unsigned transfers = 0;
+    while (fcc.tryReadSafetyEvent(event)) {
+        if (event.code != FCCSafetyEventCode::ACTUATOR_DEADLINE_TRANSFER) continue;
+        ++transfers;
+        EXPECT_EQ(event.cycle_id, safe.cycle_id);
+        EXPECT_GT(event.value, 0.0);
+        EXPECT_GE(event.auxiliary_value, event.value);
+        EXPECT_LT(event.auxiliary_value, 20.0);
+    }
+    EXPECT_EQ(transfers, 1U);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_GT(last.sample_time, safe.accepted_at);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+}
+
+TEST_P(FCCDeliveryTest, DeadlineTransfersBeforeBlockedNavigationReturns) {
+    RecordProperty("requirements", "FR-FCC-03 PR-FCC-01 IR-FCC-02 IR-FCC-06 SR-FCC-07 VR-FCC-04");
+    struct NavigationDelay {
+        std::atomic<bool> hold{false};
+        std::atomic<bool> blocked{false};
+        TimePoint entered{};
+    };
+    auto delay = std::make_shared<NavigationDelay>();
+    auto navigation = std::make_shared<FCCFMSNavigationInterface>();
+    ASSERT_EQ(navigation->initialize(), StatusCode::OK);
+    navigation->registerDataUpdateCallback([delay](FCCFMSDataStatus) {
+        if (!delay->hold.load()) return;
+        delay->entered = std::chrono::steady_clock::now();
+        delay->blocked = true;
+        while (delay->hold.load() && std::chrono::steady_clock::now() < delay->entered + 500ms) {
+            std::this_thread::sleep_for(1ms);
+        }
+        delay->blocked = false;
+    });
+    fcc.setFMSNavigationInterface(navigation);
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    const auto previous = last;
+    const auto sends = actuators->getTimingMetrics().at("total_commands_sent");
+    delay->hold = true;
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, false));
+    ASSERT_TRUE(delay->blocked.load());
+    EXPECT_EQ(last.cycle_id, previous.cycle_id + 1U);
+    EXPECT_GT(last.command_time, delay->entered);
+    EXPECT_LT(last.accepted_at, delay->entered + 20ms);
+    EXPECT_LT(last.accepted_at, previous.accepted_at + 40ms);
+    EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::TIMING_VIOLATION);
+    EXPECT_FALSE(fcc.getControlCommands().valid);
+    EXPECT_FALSE(fcc.isHealthy());
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    std::this_thread::sleep_until(delay->entered + 24ms);
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
+    ASSERT_NO_FATAL_FAILURE(submit());
+    delay->hold = false;
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    EXPECT_EQ(last.cycle_id, previous.cycle_id + 2U);
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 20.0);
+    EXPECT_GT(fcc.getExecutionBudgetOverrunCount(), 0U);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+}
+
+TEST_P(FCCDeliveryTest, BlockedProtectionCannotResumeAfterWatchdog) {
+    RecordProperty("requirements", "FR-FCC-03 PR-FCC-01 SR-FCC-08 SR-FCC-09 VR-FCC-04");
+    auto watchdog = std::make_shared<SoftwareWatchdogMonitor>();
+    fcc.setWatchdogMonitor(watchdog);
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_NO_FATAL_FAILURE(holdProtection());
+    const auto sends = actuators->getTimingMetrics().at("total_commands_sent");
+    const auto limit = std::chrono::steady_clock::now() + 100ms;
+    while (fcc.getActuatorDelivery().source != FCCActuatorSource::NONE &&
+           std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(watchdog->wasDeadlineMissed());
+    EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+    protection->hold_update = false;
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_NO_FATAL_FAILURE(submit());
+        std::this_thread::sleep_for(20ms);
+        EXPECT_FALSE(fcc.getControlCommands().valid);
+        EXPECT_FALSE(fcc.getAutopilotCommands().valid);
+        EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+    }
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends);
+    EXPECT_TRUE(fcc.isInSafeState());
+    EXPECT_EQ(fcc.getSafeStatePhase(), SafeStatePhase::CREW_ALERTED);
+}
+
+TEST_P(FCCDeliveryTest, ShutdownDisarmsPendingReleaseBeforeRestart) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-08 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    protection->hold_update = true;
+    ASSERT_NO_FATAL_FAILURE(submit());
+    const auto limit = std::chrono::steady_clock::now() + 100ms;
+    while (!protection->blocked && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(protection->blocked);
+    const auto sends = actuators->getTimingMetrics().at("total_commands_sent");
+    std::thread release([source = protection] {
+        std::this_thread::sleep_for(40ms);
+        source->hold_update = false;
+    });
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    release.join();
+    EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends);
+    last = {};
+    ASSERT_NO_FATAL_FAILURE(start());
+    EXPECT_EQ(last.cycle_id, 1U);
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
+    EXPECT_FALSE(fcc.isInSafeState());
+}
+
+TEST_P(FCCDeliveryTest, NonfiniteProtectionOutputCannotEstablishAuthority) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-07 IR-FEP-02 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    protection->nonfinite = true;
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::PROTECTION_FAILURE);
+    EXPECT_FALSE(fcc.isHealthy());
+}
+
+TEST_P(FCCDeliveryTest, CriticalAirspeedKeepsTheCurrentProtectionAndVote) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-02 IR-FCC-02 FR-FEP-01 FR-FEP-05 VR-FCC-04");
+    for (auto& input : channels) input.airspeed_knots = input.state.airspeed = 51.44;
+    ASSERT_NO_FATAL_FAILURE(start());
+    for (int i = 1; i <= 18; ++i) {
+        std::this_thread::sleep_until(channels[1].timestamp + 20ms);
+        for (auto& input : channels) input.airspeed_knots = input.state.airspeed = 51.44 - 0.16 * i;
+        ASSERT_NO_FATAL_FAILURE(submit());
+        ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false,
+                                            publication.state.oldest_contributing_sample));
+        ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    }
+    EXPECT_GT(protection->low_speed_applications.load(), 0U);
+    EXPECT_DOUBLE_EQ(fcc.getControlCommands().elevator, -0.25);
+    EXPECT_FALSE(fcc.isInSafeState());
+    FCCSafetyEvent event;
+    bool observed_critical = false;
+    while (fcc.tryReadSafetyEvent(event)) {
+        if (event.code == FCCSafetyEventCode::FAULT_DETECTED &&
+            event.value == static_cast<double>(FaultSeverity::CRITICAL)) {
+            observed_critical = true;
+        }
+    }
+    EXPECT_TRUE(observed_critical);
+}
+
+TEST_P(FCCDeliveryTest, ExpiryAndRejectedPublicationsCannotRefreshOutput) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-02 FR-SIF-06 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto original = last;
+    std::this_thread::sleep_until(original.valid_until);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, false));
+    EXPECT_FALSE(fcc.getPublishedAircraftState());
+    EXPECT_FALSE(fcc.getControlCommands().valid);
+    EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::SENSOR_COMPLETE_FAILURE);
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_GT(last.sample_time, original.sample_time);
+    EXPECT_GT(last.input_sequence, original.input_sequence);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    publication.state.airspeed += 100.0;
+    EXPECT_NE(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    EXPECT_FALSE(fcc.getAutopilotCommands().valid);
+    EXPECT_NE(fcc.getActuatorDelivery().source, FCCActuatorSource::CHANNEL_VOTE);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, false));
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_FALSE(fcc.isInSafeState());
+}
+
+TEST_P(FCCDeliveryTest, FullSurfaceLossCannotAcknowledgeTransfer) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-05 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(actuators->setActuatorEnabled("FCC_ELEVATOR_LEFT_PRIMARY", false), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    ASSERT_EQ(actuators->setActuatorEnabled("FCC_ELEVATOR_LEFT_SECONDARY", false), StatusCode::OK);
+    // Once both paths are disabled the reference cannot advance between reads.
+    const auto accepted = actuators->getLastAcceptedDeflections();
+    ASSERT_TRUE(accepted);
+    EXPECT_GE(accepted->timestamp, last.command_time);
+    ASSERT_NO_FATAL_FAILURE(failChannel(0));
+    ASSERT_NO_FATAL_FAILURE(submit());
+    const auto deadline = std::chrono::steady_clock::now() + 200ms;
+    while (!fcc.isInSafeState() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(2ms);
+    }
+    EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE);
+    EXPECT_FALSE(fcc.getControlCommands().valid);
+    EXPECT_FALSE(fcc.getAutopilotCommands().valid);
+    EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+    const auto unchanged = actuators->getLastAcceptedDeflections();
+    ASSERT_TRUE(unchanged);
+    EXPECT_EQ(unchanged->timestamp, accepted->timestamp);
+    ASSERT_EQ(actuators->setActuatorEnabled("FCC_ELEVATOR_LEFT_SECONDARY", true), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    EXPECT_FALSE(fcc.isHealthy());
+}
+
+INSTANTIATE_TEST_SUITE_P(Architectures, FCCDeliveryTest, ::testing::Bool(),
+    [](const ::testing::TestParamInfo<bool>& info) {
+        return info.param ? "SimulatedInstances" : "SoftwareChannels";
+    });
+
 TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePublication) {
     RecordProperty("requirements", "FR-FCC-02 FR-FCC-05 IR-FCC-05 FR-SIF-08 IR-SIF-04 IR-AFDM-06");
     for (const bool use_hardware_model : {false, true}) {
@@ -169,31 +702,51 @@ TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePubli
         ASSERT_NO_FATAL_FAILURE(deliver());
         ASSERT_EQ(fcc.start(), StatusCode::OK);
         const auto deadline = std::chrono::steady_clock::now() + 1s;
-        while (link->getStatistics().received_messages < 5U &&
-               std::chrono::steady_clock::now() < deadline) {
+        uint64_t sequences[2]{};
+        SensorData inputs[2];
+        CrossChannelData calculations[2];
+        ControlCommands voted;
+        FCCActuatorDelivery receipt;
+        bool captured = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            receipt = fcc.getActuatorDelivery();
+            if (link->getStatistics().received_messages >= 5U &&
+                receipt.source == FCCActuatorSource::CHANNEL_VOTE &&
+                receipt.channel_mask == 3U && receipt.input_sequence >= 5U) {
+                for (int i = 0; i < 2; ++i) {
+                    if (architecture) {
+                        ASSERT_EQ(architecture->getHealthyInstanceCount(), 2);
+                        auto instance = architecture->getInstance(i);
+                        ASSERT_TRUE(instance->getLastSensorData(inputs[i], sequences[i]));
+                        calculations[i] = instance->getCrossChannelData();
+                    } else {
+                        const auto& manager = fcc.getRedundancyManager();
+                        ASSERT_TRUE(manager->getChannelInputSnapshot(i, inputs[i], sequences[i]));
+                        ASSERT_TRUE(manager->getChannelCrossChannelData(i, calculations[i]));
+                    }
+                }
+                voted = fcc.getAutopilotCommands();
+                captured = sequences[0] == receipt.input_sequence &&
+                           sequences[1] == receipt.input_sequence &&
+                           calculations[0].input_sequence == receipt.input_sequence &&
+                           calculations[1].input_sequence == receipt.input_sequence &&
+                           fcc.getActuatorDelivery().cycle_id == receipt.cycle_id;
+                if (captured) break;
+            }
             std::this_thread::sleep_for(10ms);
             ASSERT_NO_FATAL_FAILURE(deliver());
         }
-        ASSERT_EQ(fcc.stop(), StatusCode::OK);
-        ASSERT_GE(link->getStatistics().received_messages, 5U);
-        const auto voted = fcc.getAutopilotCommands();
+        ASSERT_TRUE(captured) << "Accepted input " << receipt.input_sequence
+                              << " compared with " << sequences[0] << " and " << sequences[1];
         ASSERT_TRUE(voted.valid);
         EXPECT_EQ(fcc.getMode(), AutopilotMode::GO_AROUND);
-        uint64_t sequences[2]{};
-        SensorData inputs[2];
+        ASSERT_EQ(fcc.stop(), StatusCode::OK);
+        EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+        ASSERT_GE(link->getStatistics().received_messages, 5U);
         for (int i = 0; i < 2; ++i) {
-            CrossChannelData computed;
-            if (architecture) {
-                ASSERT_EQ(architecture->getHealthyInstanceCount(), 2);
-                auto instance = architecture->getInstance(i);
-                ASSERT_TRUE(instance->getLastSensorData(inputs[i], sequences[i]));
-                computed = instance->getCrossChannelData();
-            } else {
-                const auto& manager = fcc.getRedundancyManager();
-                ASSERT_TRUE(manager->getChannelInputSnapshot(i, inputs[i], sequences[i]));
-                ASSERT_TRUE(manager->getChannelCrossChannelData(i, computed));
-            }
+            const auto& computed = calculations[i];
             const auto& input = inputs[i];
+            EXPECT_EQ(receipt.sample_time, input.timestamp);
             ASSERT_EQ(delivered.count(input.state.timestamp), 1U);
             const auto& expected = delivered.at(input.state.timestamp);
             EXPECT_EQ(input.timestamp, expected.timestamp - 1ms);

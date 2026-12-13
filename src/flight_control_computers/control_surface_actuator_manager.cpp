@@ -15,6 +15,73 @@ namespace {
 
 constexpr auto kActuatorHealthCheckPeriod = std::chrono::milliseconds(50);
 
+bool readHealthyFeedback(ActuatorInterface& actuator, ActuatorStatus& status) {
+    // A successful driver return must include a measurement and its sample time.
+    status.timestamp = {};
+    status.health = ActuatorHealth::UNKNOWN;
+    status.position_valid = false;
+    status.rate_valid = false;
+    if (!actuator.isEnabled() || actuator.getStatus(status) != StatusCode::OK) {
+        return false;
+    }
+    const auto& config = actuator.getConfig();
+    const auto now = std::chrono::steady_clock::now();
+    return status.timestamp != TimePoint{} && status.timestamp <= now &&
+           status.timestamp > now - kActuatorHealthCheckPeriod &&
+           status.health == ActuatorHealth::HEALTHY && status.fault_code == 0 &&
+           status.position_valid && status.rate_valid &&
+           std::isfinite(status.actual_position) && std::isfinite(status.actual_rate) &&
+           status.actual_position >= config.min_position &&
+           status.actual_position <= config.max_position;
+}
+
+using Frame = ControlSurfaceDeflections;
+
+struct SurfaceFields {
+    Degrees Frame::*position;
+    Degrees Frame::*rate = nullptr;
+};
+
+constexpr SurfaceFields surfaceFields(ControlSurfaceType type) {
+    switch (type) {
+        case ControlSurfaceType::ELEVATOR_LEFT:
+            return {&Frame::elevator_left, &Frame::elevator_left_rate};
+        case ControlSurfaceType::ELEVATOR_RIGHT:
+            return {&Frame::elevator_right, &Frame::elevator_right_rate};
+        case ControlSurfaceType::HORIZONTAL_STABILIZER:
+            return {&Frame::horizontal_stabilizer};
+        case ControlSurfaceType::AILERON_LEFT:
+            return {&Frame::aileron_left, &Frame::aileron_left_rate};
+        case ControlSurfaceType::AILERON_RIGHT:
+            return {&Frame::aileron_right, &Frame::aileron_right_rate};
+        case ControlSurfaceType::RUDDER_UPPER:
+            return {&Frame::rudder_upper, &Frame::rudder_rate};
+        case ControlSurfaceType::RUDDER_LOWER:
+            return {&Frame::rudder_lower};
+        case ControlSurfaceType::SPOILER_LEFT:
+            return {&Frame::spoiler_left};
+        case ControlSurfaceType::SPOILER_RIGHT:
+            return {&Frame::spoiler_right};
+        case ControlSurfaceType::ELEVON_LEFT:
+            return {&Frame::elevon_left};
+        case ControlSurfaceType::ELEVON_RIGHT:
+            return {&Frame::elevon_right};
+        case ControlSurfaceType::FLAPERON_LEFT:
+            return {&Frame::flaperon_left};
+        case ControlSurfaceType::FLAPERON_RIGHT:
+            return {&Frame::flaperon_right};
+        default:
+            return {nullptr};
+    }
+}
+
+constexpr double kCommandScale = 1.0 / ACTUATOR_COMMAND_RESOLUTION_DEG;
+
+bool validReference(Degrees value) {
+    const double scaled = value * kCommandScale;
+    return std::isfinite(scaled) && std::abs(scaled - std::round(scaled)) <= 1e-9;
+}
+
 std::string surfaceIdentifier(ControlSurfaceType type) {
     switch (type) {
         case ControlSurfaceType::ELEVATOR_LEFT: return "ELEVATOR_LEFT";
@@ -148,7 +215,7 @@ std::unique_ptr<ControlSurfaceActuatorManager> createPathConfiguration(
 
         auto primary = makeSharedActuator(primary_config);
         if (!primary ||
-            manager->addActuator(surface, primary, redundant) != StatusCode::OK) {
+            manager->addActuator(surface, primary, false) != StatusCode::OK) {
             return nullptr;
         }
 
@@ -179,12 +246,11 @@ ControlSurfaceActuatorManager::ControlSurfaceActuatorManager()
     : initialized_(false),
       total_commands_sent_(0),
       failed_commands_(0),
-      actuator_failures_(0) {
-    last_command_time_ = std::chrono::steady_clock::now();
-}
+      actuator_failures_(0) {}
 
 // Initialize
 StatusCode ControlSurfaceActuatorManager::initialize() {
+    std::scoped_lock lock(operation_mutex_, topology_mutex_);
     AP_REQUIREMENT_TRACE("FCC-ACT-1.1", "Initialize actuator manager for control surface command distribution");
     AP_REQUIREMENT_TRACE("FCC-ACT-1.2", "Configure actuator health monitoring and fault detection");
 
@@ -194,10 +260,13 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
         return StatusCode::OK;
     }
 
+    if (actuator_map_.empty()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "No actuator paths configured");
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    }
+
     actuator_health_.clear();
-    last_health_check_times_.clear();
-    last_commanded_positions_.clear();
-    failover_transient_active_ = false;
+    delivery_history_.clear();
     bool initialization_failed = false;
     std::map<std::string, bool> configured_ids;
 
@@ -252,13 +321,20 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
                 continue;
             }
 
-            // Initialize health status
             const ActuatorConfig& act_config = actuator->getConfig();
+            if (act_config.actuator_id != config.actuator_id || !actuator->isEnabled() ||
+                !std::isfinite(act_config.min_position) ||
+                !std::isfinite(act_config.max_position) ||
+                act_config.min_position >= act_config.max_position ||
+                !std::isfinite(act_config.max_rate) || act_config.max_rate <= 0.0) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Invalid active actuator configuration");
+                initialization_failed = true;
+                continue;
+            }
             actuator_health_[act_config.actuator_id] = ActuatorHealth::HEALTHY;
         }
 
-        // Initialize last commanded position to neutral
-        last_commanded_positions_[surface_type] = 0.0;
+        delivery_history_.try_emplace(surface_type);
     }
 
     if (initialization_failed) {
@@ -270,9 +346,7 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
             }
         }
         actuator_health_.clear();
-        last_health_check_times_.clear();
-        last_commanded_positions_.clear();
-        failover_transient_active_ = false;
+        delivery_history_.clear();
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -285,6 +359,13 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
     resolution_metrics_.reset();
     failover_transient_metrics_.reset();
 
+    pending_commands_.reserve(configured_ids.size());
+    pending_feedback_.reserve(configured_ids.size());
+    {
+        std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex_);
+        current_commands_.reserve(configured_ids.size());
+        current_feedback_.reserve(configured_ids.size());
+    }
     initialized_ = true;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Control Surface Actuator Manager initialized successfully");
@@ -296,8 +377,9 @@ StatusCode ControlSurfaceActuatorManager::addActuator(
     ControlSurfaceType surface_type,
     std::shared_ptr<ActuatorInterface> actuator,
     bool redundant) {
+    std::scoped_lock lock(operation_mutex_, topology_mutex_);
 
-    if (!actuator) {
+    if (!actuator || !surfaceFields(surface_type).position) {
         return StatusCode::INVALID_PARAMETER;
     }
 
@@ -333,6 +415,10 @@ StatusCode ControlSurfaceActuatorManager::addActuator(
 StatusCode ControlSurfaceActuatorManager::removeActuator(
     ControlSurfaceType surface_type,
     const std::string& actuator_id) {
+    std::scoped_lock lock(operation_mutex_, topology_mutex_);
+    if (initialized_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
 
     auto it = actuator_map_.find(surface_type);
     if (it == actuator_map_.end()) {
@@ -340,7 +426,7 @@ StatusCode ControlSurfaceActuatorManager::removeActuator(
     }
 
     auto& actuators = it->second;
-    auto actuator_it = std::remove_if(actuators.begin(), actuators.end(),
+    auto actuator_it = std::find_if(actuators.begin(), actuators.end(),
         [&actuator_id](const std::shared_ptr<ActuatorInterface>& act) {
             return act->getConfig().actuator_id == actuator_id;
         });
@@ -349,19 +435,17 @@ StatusCode ControlSurfaceActuatorManager::removeActuator(
         return StatusCode::NOT_FOUND;
     }
 
-    for (auto erased_it = actuator_it; erased_it != actuators.end(); ++erased_it) {
-        actuator_redundancy_flags_.erase(erased_it->get());
+    actuator_redundancy_flags_.erase(actuator_it->get());
+    actuators.erase(actuator_it);
+    if (actuators.empty()) {
+        actuator_map_.erase(it);
     }
-    actuators.erase(actuator_it, actuators.end());
-
-    // Remove from health map
-    actuator_health_.erase(actuator_id);
-    last_health_check_times_.erase(actuator_id);
 
     return StatusCode::OK;
 }
 
 size_t ControlSurfaceActuatorManager::getConfiguredActuatorCount() const {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     size_t count = 0;
     for (const auto& [surface_type, actuators] : actuator_map_) {
         (void)surface_type;
@@ -372,6 +456,7 @@ size_t ControlSurfaceActuatorManager::getConfiguredActuatorCount() const {
 
 std::vector<ControlSurfaceType>
 ControlSurfaceActuatorManager::getConfiguredSurfaces() const {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     std::vector<ControlSurfaceType> surfaces;
     surfaces.reserve(actuator_map_.size());
     for (const auto& [surface_type, actuators] : actuator_map_) {
@@ -384,11 +469,18 @@ ControlSurfaceActuatorManager::getConfiguredSurfaces() const {
 
 bool ControlSurfaceActuatorManager::hasRedundantPath(
     ControlSurfaceType surface_type) const {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     const auto it = actuator_map_.find(surface_type);
     return it != actuator_map_.end() && it->second.size() >= 2;
 }
 
 bool ControlSurfaceActuatorManager::hasIndependentPhysicalPaths(
+    ControlSurfaceType surface_type) const {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
+    return independentPathsLocked(surface_type);
+}
+
+bool ControlSurfaceActuatorManager::independentPathsLocked(
     ControlSurfaceType surface_type) const {
     const auto paths = actuator_map_.find(surface_type);
     if (paths == actuator_map_.end() || paths->second.size() < 2) {
@@ -426,6 +518,7 @@ bool ControlSurfaceActuatorManager::hasIndependentPhysicalPaths(
 }
 
 bool ControlSurfaceActuatorManager::hasIndependentPhysicalPaths() const {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     if (actuator_map_.empty()) {
         return false;
     }
@@ -433,12 +526,13 @@ bool ControlSurfaceActuatorManager::hasIndependentPhysicalPaths() const {
     return std::all_of(
         actuator_map_.begin(), actuator_map_.end(),
         [this](const auto& binding) {
-            return hasIndependentPhysicalPaths(binding.first);
+            return independentPathsLocked(binding.first);
         });
 }
 
 std::vector<ActuatorHardwareIdentity>
 ControlSurfaceActuatorManager::getHardwareIdentities() const {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     std::vector<ActuatorHardwareIdentity> identities;
     for (const auto& [surface_type, actuators] : actuator_map_) {
         (void)surface_type;
@@ -461,215 +555,198 @@ StatusCode ControlSurfaceActuatorManager::sendFailoverCommands(
     return sendCommandsInternal(deflections, true);
 }
 
+StatusCode ControlSurfaceActuatorManager::sendFailoverCommands(
+    const ControlSurfaceDeflections& deflections,
+    const ControlSurfaceDeflections& last_accepted) {
+    return sendCommandsInternal(deflections, true, &last_accepted);
+}
+
+void ControlSurfaceActuatorManager::invalidateCommands(const std::string* actuator_id) {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    for (auto& path : current_commands_) {
+        if (!actuator_id || path.actuator_id == *actuator_id) {
+            path.command_valid = false;
+            path.actuator_healthy = false;
+        }
+    }
+}
+
 StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
     const ControlSurfaceDeflections& deflections,
-    bool failover_command) {
-    AP_REQUIREMENT_TRACE("FCC-ACT-2.1", "Convert surface deflections to actuator commands");
-    AP_REQUIREMENT_TRACE("FCC-ACT-2.2", "Distribute commands to all configured actuators");
+    bool failover_command,
+    const ControlSurfaceDeflections* last_accepted,
+    SendPermit* permit) {
+    std::unique_lock<std::mutex> lock(operation_mutex_, std::defer_lock);
+    if (permit) {
+        if (!lock.try_lock()) return StatusCode::ERROR_TIMEOUT;
+        if (!permit->check()) return StatusCode::ERROR_TIMING_VIOLATION;
+    } else {
+        lock.lock();
+    }
+    AP_REQUIREMENT_TRACE("FR-FCC-03", "Track acceptance on each configured actuator path");
+    AP_REQUIREMENT_TRACE("IR-FCC-02", "Distribute commands to all configured actuators");
+    AP_REQUIREMENT_TRACE("SR-FCC-07", "Bound transfer from the last accepted surface positions");
 
     if (!initialized_) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                     "Actuator manager not initialized");
         return StatusCode::NOT_INITIALIZED;
     }
-
-    auto command_start = std::chrono::steady_clock::now();
-    current_commands_.clear();
+    const auto command_start = std::chrono::steady_clock::now();
+    if (last_accepted && (!failover_command || last_accepted->timestamp <= TimePoint{} ||
+                          last_accepted->timestamp > command_start)) {
+        invalidateCommands();
+        return StatusCode::INVALID_PARAMETER;
+    }
+    // Reject malformed frames before writing any part of a command to a driver.
+    for (const auto& binding : actuator_map_) {
+        const auto position = surfaceFields(binding.first).position;
+        if (!position || !std::isfinite((deflections.*position) * kCommandScale) ||
+            (last_accepted && !validReference(last_accepted->*position))) {
+            invalidateCommands();
+            return StatusCode::INVALID_PARAMETER;
+        }
+    }
 
     if (failover_command) {
-        failover_transient_active_ = true;
         ++failover_transient_metrics_.failover_events;
     }
-    const bool failover_path_active = failover_command || failover_transient_active_;
-    bool failover_target_reached = failover_path_active;
-
-    StatusCode overall_status = StatusCode::OK;
+    ControlSurfaceDeflections reference;
+    reference.timestamp = TimePoint{};
+    reference.elevator_saturated = deflections.elevator_saturated;
+    reference.aileron_saturated = deflections.aileron_saturated;
+    reference.rudder_saturated = deflections.rudder_saturated;
     bool any_command_failed = false;
-
-    // Map deflections to actuator commands for each surface
-    std::map<ControlSurfaceType, Degrees> deflection_map = {
-        {ControlSurfaceType::ELEVATOR_LEFT, deflections.elevator_left},
-        {ControlSurfaceType::ELEVATOR_RIGHT, deflections.elevator_right},
-        {ControlSurfaceType::HORIZONTAL_STABILIZER, deflections.horizontal_stabilizer},
-        {ControlSurfaceType::AILERON_LEFT, deflections.aileron_left},
-        {ControlSurfaceType::AILERON_RIGHT, deflections.aileron_right},
-        {ControlSurfaceType::RUDDER_UPPER, deflections.rudder_upper},
-        {ControlSurfaceType::RUDDER_LOWER, deflections.rudder_lower},
-        {ControlSurfaceType::SPOILER_LEFT, deflections.spoiler_left},
-        {ControlSurfaceType::SPOILER_RIGHT, deflections.spoiler_right},
-        {ControlSurfaceType::ELEVON_LEFT, deflections.elevon_left},
-        {ControlSurfaceType::ELEVON_RIGHT, deflections.elevon_right},
-        {ControlSurfaceType::FLAPERON_LEFT, deflections.flaperon_left},
-        {ControlSurfaceType::FLAPERON_RIGHT, deflections.flaperon_right}
-    };
-
-    std::vector<ControlSurfaceType> command_surfaces;
-    if (actuator_map_.empty()) {
-        for (const auto& [surface_type, deflection] : deflection_map) {
-            (void)deflection;
-            command_surfaces.push_back(surface_type);
-        }
-    } else {
-        command_surfaces = getConfiguredSurfaces();
-    }
-
     size_t degraded_surface_count = 0;
-    for (const ControlSurfaceType surface_type : command_surfaces) {
-        const auto deflection_it = deflection_map.find(surface_type);
-        const Degrees deflection = deflection_it == deflection_map.end()
-            ? 0.0
-            : deflection_it->second;
-        Degrees reference_position = 0.0;
-        bool failover_constrained = false;
-        const Degrees command_deflection = failover_path_active
-            ? limitFailoverDeflection(
-                surface_type,
-                deflection,
-                reference_position,
-                failover_constrained)
-            : deflection;
-        if (failover_path_active && failover_constrained) {
-            failover_target_reached = false;
+    TimePoint oldest_feedback = command_start;
+    size_t path_index = 0;
+    pending_commands_.resize(actuator_health_.size());
+    pending_feedback_.resize(actuator_health_.size());
+
+    for (const auto& [surface_type, actuators] : actuator_map_) {
+        const auto fields = surfaceFields(surface_type);
+        auto& history = delivery_history_.at(surface_type);
+        if (last_accepted && last_accepted->timestamp > history.timestamp) {
+            history.position = last_accepted->*fields.position;
+            history.timestamp = last_accepted->timestamp;
+        }
+        const bool limit_step = failover_command || history.recovering;
+        const Degrees requested = deflections.*fields.position;
+        bool constrained = false;
+        const Degrees target = limit_step
+            ? limitFailoverDeflection(requested, history.position, constrained)
+            : requested;
+        auto command = createActuatorCommand(history, target, command_start);
+        for (const auto& actuator : actuators) {
+            const auto max_rate = actuator->getConfig().max_rate;
+            command.rate = std::clamp(command.rate, -max_rate, max_rate);
         }
 
-        ActuatorCommand command = createActuatorCommand(surface_type, command_deflection);
-        auto actuator_it = actuator_map_.find(surface_type);
-
-        if (actuator_it == actuator_map_.end() || actuator_it->second.empty()) {
-            ExtendedActuatorCommand ext_cmd;
-            ext_cmd.command = command;
-            ext_cmd.surface_type = surface_type;
-            ext_cmd.failover_transient_constrained = failover_constrained;
-            ext_cmd.requested_position = deflection;
-            ext_cmd.failover_reference_position = reference_position;
-            ext_cmd.actuator_id = "unconfigured_" + surfaceTypeToString(surface_type);
-            ext_cmd.command_valid = false;
-            ext_cmd.actuator_healthy = false;
-            ext_cmd.fault_description = "No actuator configured";
-            current_commands_.push_back(ext_cmd);
-            last_commanded_positions_[surface_type] =
-                failover_path_active && !actuator_map_.empty()
-                    ? reference_position
-                    : command.position;
-            if (!actuator_map_.empty()) {
-                any_command_failed = true;
+        const size_t surface_begin = path_index;
+        size_t accepted_paths = 0;
+        for (const auto& actuator : actuators) {
+            auto& observation = pending_feedback_[path_index];
+            auto& path = pending_commands_[path_index++];
+            const auto& config = actuator->getConfig();
+            path.actuator_id = config.actuator_id;
+            path.bus_device = config.bus_device;
+            path.channel_number = config.channel_number;
+            path.redundant_path = actuator_redundancy_flags_.at(actuator.get());
+            path.surface_type = surface_type;
+            path.command = command;
+            path.requested_position = requested;
+            path.failover_reference_position = history.position;
+            path.failover_transient_constrained = constrained;
+            observation.actuator_id = path.actuator_id;
+            observation.surface = surface_type;
+            observation.operational = false;
+            observation.health = ActuatorHealth::UNKNOWN;
+            const auto status = sendCommandToActuator(*actuator, command, observation, permit);
+            if (observation.operational) {
+                oldest_feedback = std::min(oldest_feedback, observation.feedback.timestamp);
             }
-            continue;
-        }
-
-        bool delivered = false;
-        size_t failed_paths = 0;
-        for (auto& actuator : actuator_it->second) {
-            ExtendedActuatorCommand ext_cmd;
-            ext_cmd.command = command;
-            ext_cmd.surface_type = surface_type;
-            ext_cmd.failover_transient_constrained = failover_constrained;
-            ext_cmd.requested_position = deflection;
-            ext_cmd.failover_reference_position = reference_position;
-
-            StatusCode status = StatusCode::ERROR_GENERAL;
-            if (actuator) {
-                const ActuatorConfig& config = actuator->getConfig();
-                ext_cmd.actuator_id = config.actuator_id;
-                ext_cmd.bus_device = config.bus_device;
-                ext_cmd.channel_number = config.channel_number;
-                ext_cmd.redundant_path = config.redundant_channel;
-                status = sendCommandToActuator(actuator, command, surface_type);
-            } else {
-                ext_cmd.actuator_id = "null_" + surfaceTypeToString(surface_type);
-                ext_cmd.fault_description = "Null actuator interface";
+            if (permit && permit->revoked) {
+                path.actuator_healthy = false;
+                path.command_valid = false;
+                path.fault_description = "Delivery authority expired";
+                continue;
             }
-
-            const auto health_it = actuator_health_.find(ext_cmd.actuator_id);
-            const bool healthy = health_it != actuator_health_.end() &&
-                                 health_it->second == ActuatorHealth::HEALTHY;
-            ext_cmd.command_valid = status == StatusCode::OK;
-            ext_cmd.actuator_healthy = status == StatusCode::OK &&
-                                      actuator && actuator->isEnabled() && healthy;
-
-            if (status == StatusCode::OK) {
-                delivered = true;
+            auto& health = actuator_health_.at(path.actuator_id);
+            path.actuator_healthy = status == StatusCode::OK &&
+                actuator->isEnabled() && health == ActuatorHealth::HEALTHY;
+            path.command_valid = path.actuator_healthy;
+            if (path.command_valid) {
+                ++accepted_paths;
+                path.fault_description.clear();
             } else {
-                ext_cmd.command_valid = false;
-                if (ext_cmd.fault_description.empty()) {
-                    ext_cmd.fault_description = "Command send failed";
-                }
-                ++failed_paths;
+                path.fault_description = "Command send failed";
                 ++failed_commands_;
-                if (health_it != actuator_health_.end() &&
-                    health_it->second == ActuatorHealth::HEALTHY) {
-                    actuator_health_[ext_cmd.actuator_id] = ActuatorHealth::DEGRADED;
+                if (health == ActuatorHealth::HEALTHY) {
+                    health = ActuatorHealth::DEGRADED;
                 }
             }
-
-            current_commands_.push_back(ext_cmd);
+            observation.health = health;
             ++total_commands_sent_;
         }
 
-        if (!delivered) {
+        // A failed send cannot advance a surface reference, even on the normal path.
+        history.recovering = accepted_paths == 0 || constrained;
+        if (accepted_paths == 0) {
             any_command_failed = true;
-        } else if (failed_paths > 0) {
-            ++degraded_surface_count;
+        } else {
+            if (accepted_paths < actuators.size()) {
+                ++degraded_surface_count;
+            }
+            if (limit_step) {
+                const double step = std::abs(command.position - history.position);
+                auto& metrics = failover_transient_metrics_;
+                metrics.max_applied_step_deg = std::max(metrics.max_applied_step_deg, step);
+                if (step > PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + 1e-9) {
+                    metrics.all_steps_within_limit = false;
+                }
+            }
+            history.position = command.position;
+            history.timestamp = command.timestamp;
+            if (fields.rate) {
+                reference.*fields.rate = command.rate;
+            }
         }
-
-        last_commanded_positions_[surface_type] =
-            failover_path_active && !delivered
-                ? reference_position
-                : command.position;
+        for (size_t i = surface_begin; i < path_index; ++i) {
+            pending_feedback_[i].commanded_position = history.position;
+        }
+        reference.*fields.position = history.position;
+        reference.timestamp = std::max(reference.timestamp, history.timestamp);
     }
 
-    // Update timing metrics
-    auto command_end = std::chrono::steady_clock::now();
-    double command_time_ms = std::chrono::duration<double, std::milli>(command_end - command_start).count();
-    timing_metrics_["last_command_time_ms"] = command_time_ms;
-    timing_metrics_["total_commands_sent"] = static_cast<double>(total_commands_sent_);
-    timing_metrics_["failed_commands"] = static_cast<double>(failed_commands_);
-    timing_metrics_["degraded_surface_count"] = static_cast<double>(degraded_surface_count);
-    timing_metrics_["failover_transient_events"] =
-        static_cast<double>(failover_transient_metrics_.failover_events);
-    timing_metrics_["failover_transient_surfaces_checked"] =
-        static_cast<double>(failover_transient_metrics_.surfaces_checked);
-    timing_metrics_["failover_transient_commands_constrained"] =
-        static_cast<double>(failover_transient_metrics_.constrained_commands);
-    timing_metrics_["failover_transient_max_applied_step_deg"] =
-        failover_transient_metrics_.max_applied_step_deg;
-
-    if (failover_path_active && failover_target_reached && !any_command_failed) {
-        failover_transient_active_ = false;
+    const bool expired = permit && !permit->check();
+    {
+        std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex_);
+        current_commands_.swap(pending_commands_);
+        current_feedback_.swap(pending_feedback_);
+        feedback_time_ = availableForEachSurface(current_feedback_) ? oldest_feedback : TimePoint{};
+        published_metrics_.resolution = resolution_metrics_;
+        published_metrics_.failover = failover_transient_metrics_;
+        published_metrics_.total = total_commands_sent_;
+        published_metrics_.failed = failed_commands_;
+        published_metrics_.actuator_failures = actuator_failures_;
+        published_metrics_.degraded_surfaces = degraded_surface_count;
+        published_metrics_.duration_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - command_start).count();
+        if (reference.timestamp != TimePoint{}) {
+            failover_reference_ = reference;
+        }
+        if (!any_command_failed && !expired) {
+            last_accepted_ = reference;
+        }
     }
 
-    last_command_time_ = command_end;
-
-    if (any_command_failed) {
-        overall_status = StatusCode::ERROR_GENERAL;
-    }
-
-    return overall_status;
+    if (expired) return StatusCode::ERROR_TIMING_VIOLATION;
+    return any_command_failed ? StatusCode::ERROR_GENERAL : StatusCode::OK;
 }
 
 Degrees ControlSurfaceActuatorManager::limitFailoverDeflection(
-    ControlSurfaceType surface_type,
     Degrees requested_deflection,
-    Degrees& reference_position,
+    Degrees reference_position,
     bool& constrained) {
-    const auto previous_position_it = last_commanded_positions_.find(surface_type);
-    reference_position = previous_position_it == last_commanded_positions_.end()
-        ? 0.0
-        : previous_position_it->second;
-
-    if (!std::isfinite(reference_position)) {
-        reference_position = 0.0;
-    }
-
     ++failover_transient_metrics_.surfaces_checked;
-    constrained = false;
-
-    if (!std::isfinite(requested_deflection)) {
-        constrained = true;
-        ++failover_transient_metrics_.constrained_commands;
-        return reference_position;
-    }
-
     const double requested_step = std::abs(requested_deflection - reference_position);
     failover_transient_metrics_.max_requested_step_deg = std::max(
         failover_transient_metrics_.max_requested_step_deg,
@@ -688,19 +765,6 @@ Degrees ControlSurfaceActuatorManager::limitFailoverDeflection(
         failover_transient_metrics_.max_excess_step_deg = std::max(
             failover_transient_metrics_.max_excess_step_deg,
             std::max(0.0, requested_step - PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG));
-        AP_LOG_WARNING(
-            Subsystem::FLIGHT_CONTROL,
-            "Physical failover transient limit applied to " +
-            surfaceTypeToString(surface_type) + ": requested step " +
-            std::to_string(requested_step) + " degrees");
-    }
-
-    const double applied_step = std::abs(limited_deflection - reference_position);
-    failover_transient_metrics_.max_applied_step_deg = std::max(
-        failover_transient_metrics_.max_applied_step_deg,
-        applied_step);
-    if (applied_step > PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + 1e-9) {
-        failover_transient_metrics_.all_steps_within_limit = false;
     }
 
     return limited_deflection;
@@ -715,7 +779,7 @@ Degrees ControlSurfaceActuatorManager::quantizeToResolution(Degrees deflection_d
 
     // Quantize to ACTUATOR_COMMAND_RESOLUTION_DEG (0.1 degrees)
     // Using round-to-nearest with banker's rounding to minimize cumulative bias
-    const double scale = 1.0 / ACTUATOR_COMMAND_RESOLUTION_DEG;
+    const double scale = kCommandScale;
     const double scaled = deflection_deg * scale;
 
     // Round to nearest integer (standard rounding)
@@ -747,47 +811,19 @@ Degrees ControlSurfaceActuatorManager::quantizeToResolution(Degrees deflection_d
 
 // Create actuator command from deflection angle
 ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
-    ControlSurfaceType surface_type,
-    Degrees deflection_deg) {
-
+    const SurfaceHistory& history,
+    Degrees deflection_deg,
+    TimePoint timestamp) {
     AP_REQUIREMENT_TRACE("FCC-ACT-2.4", "Convert deflection angle to quantized actuator command");
     AP_REQUIREMENT_TRACE("PR-FCC-07", "Apply 0.1 degree resolution to actuator position commands");
 
     ActuatorCommand command;
-    command.timestamp = std::chrono::steady_clock::now();
-
-    // PR-FCC-07: Quantize deflection angle to 0.1 degree resolution
-    // This ensures all actuator commands maintain the minimum required resolution
-    Degrees quantized_deflection = quantizeToResolution(deflection_deg);
-
-    // Map quantized deflection angle to actuator position
-    // Actuator position is normalized to range [min_position, max_position]
-    // which is typically [-1.0, 1.0] or actual angle range in degrees
-
-    // For this implementation, assume actuator accepts position in degrees
-    command.position = quantized_deflection;
-
-    // Calculate rate based on last commanded position
-    auto it = last_commanded_positions_.find(surface_type);
-    if (it != last_commanded_positions_.end()) {
-        Degrees last_position = it->second;
-        double dt = std::chrono::duration<double>(
-            command.timestamp - last_command_time_).count();
-
-        if (dt > 0.0 && dt < 1.0) {  // Sanity check on dt
-            // Rate is calculated from quantized positions for consistency
-            command.rate = (quantized_deflection - last_position) / dt;
-        } else {
-            command.rate = 0.0;
-        }
-    } else {
-        command.rate = 0.0;
+    command.timestamp = timestamp;
+    command.position = quantizeToResolution(deflection_deg);
+    if (history.timestamp != TimePoint{} && timestamp > history.timestamp) {
+        const double dt = std::chrono::duration<double>(timestamp - history.timestamp).count();
+        command.rate = (command.position - history.position) / dt;
     }
-
-    // Set force to default (not used for position-controlled actuators)
-    command.force = 0.0;
-
-    // Enable the command
     command.engage = true;
 
     return command;
@@ -795,147 +831,156 @@ ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
 
 // Send command to a single actuator
 StatusCode ControlSurfaceActuatorManager::sendCommandToActuator(
-    std::shared_ptr<ActuatorInterface> actuator,
+    ActuatorInterface& actuator,
     const ActuatorCommand& command,
-    ControlSurfaceType surface_type) {
-
+    ActuatorPathStatus& path,
+    SendPermit* permit) {
     AP_REQUIREMENT_TRACE("FCC-ACT-2.3", "Send actuator commands with error handling");
-
-    if (!actuator || !actuator->isEnabled()) {
-        return StatusCode::ERROR_GENERAL;
+    if (permit && !permit->check()) return StatusCode::ERROR_TIMING_VIOLATION;
+    auto& health = actuator_health_.at(path.actuator_id);
+    const bool was_healthy = health == ActuatorHealth::HEALTHY;
+    path.feedback = ActuatorStatus{};
+    path.operational = readHealthyFeedback(actuator, path.feedback);
+    health = path.operational ? ActuatorHealth::HEALTHY : ActuatorHealth::FAILED;
+    const auto& config = actuator.getConfig();
+    if (!std::isfinite(command.rate) || !std::isfinite(command.position) ||
+        command.position < config.min_position || command.position > config.max_position) {
+        return StatusCode::INVALID_PARAMETER;
     }
-
-    // Check actuator health before sending
-    if (!checkActuatorHealth(actuator)) {
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                     "Actuator health check failed for surface: " + surfaceTypeToString(surface_type));
-        return StatusCode::ERROR_HARDWARE_FAILURE;
+    StatusCode status = StatusCode::ERROR_HARDWARE_FAILURE;
+    if (path.operational) {
+        if (permit && !permit->check()) return StatusCode::ERROR_TIMING_VIOLATION;
+        status = actuator.sendCommand(command);
+        path.operational = actuator.isEnabled();
     }
-
-    // Send the command
-    StatusCode status = actuator->sendCommand(command);
-
-    if (status != StatusCode::OK) {
+    if (status != StatusCode::OK && was_healthy) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                   "Failed to send command to actuator for surface: " + surfaceTypeToString(surface_type));
+                     "Actuator path rejected command for " + surfaceTypeToString(path.surface) +
+                     " on " + config.actuator_id);
     }
-
     return status;
 }
 
-// Get feedback for a specific surface
+void ControlSurfaceActuatorManager::clearFeedbackSnapshot() {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    feedback_time_ = {};
+    published_metrics_.actuator_failures = actuator_failures_;
+}
+
+std::vector<ActuatorPathStatus> ControlSurfaceActuatorManager::inspectActuatorPaths() const {
+    // A live dispatcher samples every path. Readers of that frame do no driver I/O
+    // and never own the writer lock. Idle managers still need live standby checks.
+    {
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        if (feedback_time_ != TimePoint{} &&
+            std::chrono::steady_clock::now() - feedback_time_ < kActuatorHealthCheckPeriod) {
+            return current_feedback_;
+        }
+    }
+    std::unique_lock<std::mutex> lock(operation_mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !initialized_) return {};
+    std::vector<ActuatorPathStatus> paths;
+    paths.reserve(actuator_health_.size());
+    for (const auto& [surface, actuators] : actuator_map_) {
+        for (const auto& actuator : actuators) {
+            auto& path = paths.emplace_back();
+            path.surface = surface;
+            path.actuator_id = actuator->getConfig().actuator_id;
+            path.operational = readHealthyFeedback(*actuator, path.feedback);
+            path.health = path.operational ? actuator_health_.at(path.actuator_id) : ActuatorHealth::FAILED;
+            path.commanded_position = delivery_history_.at(surface).position;
+        }
+    }
+    return paths;
+}
+
+void ControlSurfaceActuatorManager::includeFeedback(
+    AggregatedActuatorFeedback& summary, const ActuatorPathStatus& path) {
+    summary.surface_type = path.surface;
+    summary.commanded_position = path.commanded_position;
+    ++summary.total_actuators;
+    if (path.operational) {
+        summary.timestamp = std::min(summary.timestamp, path.feedback.timestamp);
+        const double n = ++summary.num_healthy_actuators;
+        summary.actual_position += (path.feedback.actual_position - summary.actual_position) / n;
+        summary.actual_rate += (path.feedback.actual_rate - summary.actual_rate) / n;
+        summary.position_error = summary.actual_position - summary.commanded_position;
+    } else {
+        summary.any_actuator_failed = true;
+    }
+    summary.position_valid = summary.num_healthy_actuators > 0;
+}
+
 AggregatedActuatorFeedback ControlSurfaceActuatorManager::getFeedback(
     ControlSurfaceType surface_type) const {
-
-    auto it = actuator_map_.find(surface_type);
-    if (it == actuator_map_.end()) {
-        return AggregatedActuatorFeedback();
+    AggregatedActuatorFeedback summary;
+    summary.surface_type = surface_type;
+    summary.position_valid = false;
+    for (const auto& path : inspectActuatorPaths()) {
+        if (path.surface == surface_type) includeFeedback(summary, path);
     }
-
-    return consolidateFeedback(it->second, surface_type);
+    return summary;
 }
 
-// Get feedback for all surfaces
 std::map<ControlSurfaceType, AggregatedActuatorFeedback>
 ControlSurfaceActuatorManager::getAllFeedback() const {
-
-    std::map<ControlSurfaceType, AggregatedActuatorFeedback> feedback_map;
-
-    for (const auto& [surface_type, actuators] : actuator_map_) {
-        feedback_map[surface_type] = consolidateFeedback(actuators, surface_type);
+    std::map<ControlSurfaceType, AggregatedActuatorFeedback> feedback;
+    for (const auto& path : inspectActuatorPaths()) {
+        includeFeedback(feedback[path.surface], path);
     }
-
-    return feedback_map;
-}
-
-// Consolidate feedback from multiple actuators
-AggregatedActuatorFeedback ControlSurfaceActuatorManager::consolidateFeedback(
-    const std::vector<std::shared_ptr<ActuatorInterface>>& actuators,
-    ControlSurfaceType surface_type) const {
-
-    AggregatedActuatorFeedback feedback;
-    feedback.surface_type = surface_type;
-    feedback.total_actuators = static_cast<int>(actuators.size());
-    feedback.num_healthy_actuators = 0;
-
-    if (actuators.empty()) {
-        feedback.position_valid = false;
-        return feedback;
-    }
-
-    // Collect feedback from all actuators
-    std::vector<double> positions;
-    std::vector<double> rates;
-    bool any_failed = false;
-
-    for (const auto& actuator : actuators) {
-        if (!actuator) {
-            any_failed = true;
-            continue;
-        }
-
-        ActuatorStatus status;
-        StatusCode result = actuator->getStatus(status);
-
-        if (result == StatusCode::OK && status.position_valid &&
-            status.health == ActuatorHealth::HEALTHY) {
-            positions.push_back(status.actual_position);
-            rates.push_back(status.actual_rate);
-            feedback.num_healthy_actuators++;
-        } else {
-            any_failed = true;
-        }
-    }
-
-    feedback.any_actuator_failed = any_failed;
-
-    // Calculate average position and rate if valid data available
-    if (!positions.empty()) {
-        feedback.actual_position = std::accumulate(positions.begin(), positions.end(), 0.0) / positions.size();
-        feedback.actual_rate = std::accumulate(rates.begin(), rates.end(), 0.0) / rates.size();
-        feedback.position_valid = true;
-
-        // Get commanded position
-        auto cmd_it = last_commanded_positions_.find(surface_type);
-        if (cmd_it != last_commanded_positions_.end()) {
-            feedback.commanded_position = cmd_it->second;
-            feedback.position_error = feedback.actual_position - feedback.commanded_position;
-        }
-    } else {
-        feedback.position_valid = false;
-    }
-
     return feedback;
 }
 
-// Check if all actuators are healthy
-bool ControlSurfaceActuatorManager::areAllActuatorsHealthy() const {
-    for (const auto& [id, health] : actuator_health_) {
-        if (health != ActuatorHealth::HEALTHY) {
-            return false;
+bool ControlSurfaceActuatorManager::availableForEachSurface(
+    const std::vector<ActuatorPathStatus>& paths) {
+    // Both live and idle samples follow the surface map order.
+    if (paths.empty()) return false;
+    auto surface = paths.front().surface;
+    bool available = false;
+    for (const auto& path : paths) {
+        if (surface != path.surface) {
+            if (!available) return false;
+            surface = path.surface;
+            available = false;
         }
+        available = available || path.operational;
     }
-    return true;
+    return available;
 }
 
-// Get failed actuators
-std::vector<std::string> ControlSurfaceActuatorManager::getFailedActuators() const {
-    std::vector<std::string> failed;
-
-    for (const auto& [id, health] : actuator_health_) {
-        if (health == ActuatorHealth::FAILED) {
-            failed.push_back(id);
+bool ControlSurfaceActuatorManager::hasOperationalPathToEachSurface() const {
+    {
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        if (feedback_time_ != TimePoint{} &&
+            std::chrono::steady_clock::now() - feedback_time_ < kActuatorHealthCheckPeriod) {
+            return availableForEachSurface(current_feedback_);
         }
     }
+    return availableForEachSurface(inspectActuatorPaths());
+}
 
+bool ControlSurfaceActuatorManager::areAllActuatorsHealthy() const {
+    const auto paths = inspectActuatorPaths();
+    return !paths.empty() && std::all_of(paths.begin(), paths.end(), [](const auto& path) {
+        return path.operational && path.health == ActuatorHealth::HEALTHY;
+    });
+}
+
+std::vector<std::string> ControlSurfaceActuatorManager::getFailedActuators() const {
+    std::vector<std::string> failed;
+    for (const auto& path : inspectActuatorPaths()) {
+        if (path.health == ActuatorHealth::FAILED) failed.push_back(path.actuator_id);
+    }
     return failed;
 }
 
-// Perform self-test
 StatusCode ControlSurfaceActuatorManager::performSelfTest() {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
     AP_REQUIREMENT_TRACE("FCC-ACT-3.1", "Perform actuator self-tests for fault detection");
 
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Performing actuator self-tests");
+    if (!initialized_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
 
     bool all_passed = true;
 
@@ -949,7 +994,8 @@ StatusCode ControlSurfaceActuatorManager::performSelfTest() {
 
             StatusCode status = actuator->performSelfTest();
 
-            if (status != StatusCode::OK) {
+            if (status != StatusCode::OK || !actuator->isEnabled()) {
+                invalidateCommands(&actuator->getConfig().actuator_id);
                 AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                            "Self-test failed for actuator on surface: " + surfaceTypeToString(surface_type));
                 actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::FAILED;
@@ -961,45 +1007,17 @@ StatusCode ControlSurfaceActuatorManager::performSelfTest() {
         }
     }
 
+    clearFeedbackSnapshot();
     return all_passed ? StatusCode::OK : StatusCode::FAILURE;
 }
 
-// Check actuator health
-bool ControlSurfaceActuatorManager::checkActuatorHealth(std::shared_ptr<ActuatorInterface> actuator) {
-    if (!actuator) {
-        return false;
-    }
-
-    const std::string actuator_id = actuator->getConfig().actuator_id;
-    const auto now = std::chrono::steady_clock::now();
-    const auto last_check_it = last_health_check_times_.find(actuator_id);
-    const auto health_it = actuator_health_.find(actuator_id);
-    if (last_check_it != last_health_check_times_.end() &&
-        health_it != actuator_health_.end() &&
-        health_it->second == ActuatorHealth::HEALTHY &&
-        now - last_check_it->second < kActuatorHealthCheckPeriod) {
-        return true;
-    }
-
-    ActuatorStatus status;
-    StatusCode result = actuator->getStatus(status);
-    last_health_check_times_[actuator_id] = now;
-
-    if (result != StatusCode::OK) {
-        actuator_health_[actuator_id] = ActuatorHealth::FAILED;
-        return false;
-    }
-
-    // Update health status
-    actuator_health_[actuator_id] = status.health;
-
-    return (status.health == ActuatorHealth::HEALTHY);
-}
-
-// Set actuator enabled
 StatusCode ControlSurfaceActuatorManager::setActuatorEnabled(
     const std::string& actuator_id,
     bool enable) {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    if (!initialized_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
 
     // Find the actuator
     for (auto& [surface_type, actuators] : actuator_map_) {
@@ -1008,9 +1026,12 @@ StatusCode ControlSurfaceActuatorManager::setActuatorEnabled(
                 const StatusCode status = actuator->setEnabled(enable);
                 if (status == StatusCode::OK) {
                     actuator_health_[actuator_id] = enable
-                        ? ActuatorHealth::HEALTHY
+                        ? ActuatorHealth::UNKNOWN
                         : ActuatorHealth::DEGRADED;
-                    last_health_check_times_.erase(actuator_id);
+                    clearFeedbackSnapshot();
+                    if (!enable) {
+                        invalidateCommands(&actuator_id);
+                    }
                 }
                 return status;
             }
@@ -1022,36 +1043,79 @@ StatusCode ControlSurfaceActuatorManager::setActuatorEnabled(
 
 // Get current commands
 std::vector<ExtendedActuatorCommand> ControlSurfaceActuatorManager::getCurrentCommands() const {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
     return current_commands_;
+}
+
+std::optional<ControlSurfaceDeflections>
+ControlSurfaceActuatorManager::getLastAcceptedDeflections() const {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    return last_accepted_;
+}
+
+std::optional<ControlSurfaceDeflections>
+ControlSurfaceActuatorManager::getFailoverReference() const {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    return failover_reference_;
 }
 
 // Get actuator health status
 std::map<std::string, ActuatorHealth> ControlSurfaceActuatorManager::getActuatorHealthStatus() const {
-    return actuator_health_;
+    std::map<std::string, ActuatorHealth> health;
+    for (const auto& path : inspectActuatorPaths()) {
+        health.emplace(path.actuator_id, path.health);
+    }
+    return health;
 }
 
 // Get timing metrics
-std::map<std::string, double> ControlSurfaceActuatorManager::getTimingMetrics() const {
-    return timing_metrics_;
+std::map<std::string, double> ControlSurfaceActuatorManager::TransmissionMetrics::asMap() const {
+    if (total == 0) return {};
+    return {
+        {"last_command_time_ms", duration_ms},
+        {"total_commands_sent", static_cast<double>(total)},
+        {"failed_commands", static_cast<double>(failed)},
+        {"degraded_surface_count", static_cast<double>(degraded_surfaces)},
+        {"failover_transient_events", static_cast<double>(failover.failover_events)},
+        {"failover_transient_surfaces_checked", static_cast<double>(failover.surfaces_checked)},
+        {"failover_transient_commands_constrained", static_cast<double>(failover.constrained_commands)},
+        {"failover_transient_max_applied_step_deg", failover.max_applied_step_deg}
+    };
 }
 
-// Get resolution metrics for PR-FCC-07 compliance
-const ActuatorResolutionMetrics& ControlSurfaceActuatorManager::getResolutionMetrics() const {
-    return resolution_metrics_;
+std::map<std::string, double> ControlSurfaceActuatorManager::getTimingMetrics() const {
+    TransmissionMetrics metrics;
+    {
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        metrics = published_metrics_;
+    }
+    return metrics.asMap();
+}
+
+ActuatorResolutionMetrics ControlSurfaceActuatorManager::getResolutionMetrics() const {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    return published_metrics_.resolution;
 }
 
 // Reset resolution metrics
 void ControlSurfaceActuatorManager::resetResolutionMetrics() {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex_);
+    published_metrics_.resolution.reset();
     resolution_metrics_.reset();
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Resolution metrics reset for new certification period");
 }
 
-const PhysicalFailoverTransientMetrics&
+PhysicalFailoverTransientMetrics
 ControlSurfaceActuatorManager::getFailoverTransientMetrics() const {
-    return failover_transient_metrics_;
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    return published_metrics_.failover;
 }
 
 void ControlSurfaceActuatorManager::resetFailoverTransientMetrics() {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex_);
+    published_metrics_.failover.reset();
     failover_transient_metrics_.reset();
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Physical failover transient metrics reset for new certification period");
@@ -1059,17 +1123,26 @@ void ControlSurfaceActuatorManager::resetFailoverTransientMetrics() {
 
 // Get certification report
 std::string ControlSurfaceActuatorManager::getCertificationReport() const {
+    TransmissionMetrics metrics;
+    {
+        std::lock_guard<std::mutex> lock(snapshot_mutex_);
+        metrics = published_metrics_;
+    }
+    const auto health_by_id = getActuatorHealthStatus();
+    const auto& resolution = metrics.resolution;
+    const auto& failover = metrics.failover;
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     std::ostringstream report;
 
     report << "Control Surface Actuator Manager Certification Report\n";
     report << "=====================================================\n\n";
 
-    report << "Total Commands Sent: " << total_commands_sent_ << "\n";
-    report << "Failed Commands: " << failed_commands_ << "\n";
-    report << "Actuator Failures: " << actuator_failures_ << "\n";
+    report << "Total Commands Sent: " << metrics.total << "\n";
+    report << "Failed Commands: " << metrics.failed << "\n";
+    report << "Actuator Failures: " << metrics.actuator_failures << "\n";
 
-    if (total_commands_sent_ > 0) {
-        double failure_rate = (100.0 * failed_commands_) / total_commands_sent_;
+    if (metrics.total > 0) {
+        double failure_rate = (100.0 * metrics.failed) / metrics.total;
         report << "Command Failure Rate: " << std::fixed << std::setprecision(2)
                << failure_rate << "%\n\n";
     }
@@ -1079,41 +1152,41 @@ std::string ControlSurfaceActuatorManager::getCertificationReport() const {
     report << "------------------------------------------------\n";
     report << "Required Resolution: " << std::fixed << std::setprecision(1)
            << ACTUATOR_COMMAND_RESOLUTION_DEG << " degrees\n";
-    report << "Total Commands Quantized: " << resolution_metrics_.total_commands_quantized << "\n";
-    report << "Commands Modified by Quantization: " << resolution_metrics_.commands_modified_by_quantization << "\n";
+    report << "Total Commands Quantized: " << resolution.total_commands_quantized << "\n";
+    report << "Commands Modified by Quantization: " << resolution.commands_modified_by_quantization << "\n";
 
-    if (resolution_metrics_.total_commands_quantized > 0) {
-        double modification_rate = (100.0 * resolution_metrics_.commands_modified_by_quantization) /
-                                   resolution_metrics_.total_commands_quantized;
+    if (resolution.total_commands_quantized > 0) {
+        double modification_rate = (100.0 * resolution.commands_modified_by_quantization) /
+                                   resolution.total_commands_quantized;
         report << "Quantization Modification Rate: " << std::fixed << std::setprecision(2)
                << modification_rate << "%\n";
     }
 
     report << "Maximum Quantization Adjustment: " << std::fixed << std::setprecision(4)
-           << resolution_metrics_.max_quantization_adjustment_deg << " degrees\n";
+           << resolution.max_quantization_adjustment_deg << " degrees\n";
     report << "Accumulated Quantization Error: " << std::fixed << std::setprecision(4)
-           << resolution_metrics_.accumulated_quantization_error_deg << " degrees\n";
+           << resolution.accumulated_quantization_error_deg << " degrees\n";
 
     // Compliance status
-    bool resolution_compliant = (resolution_metrics_.max_quantization_adjustment_deg <=
+    bool resolution_compliant = (resolution.max_quantization_adjustment_deg <=
                                  ACTUATOR_COMMAND_RESOLUTION_DEG / 2.0 + 1e-9);
     report << "PR-FCC-07 Compliance Status: " << (resolution_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
 
     report << "Physical Failover Transient Compliance\n";
     report << "Required Step Limit: " << std::fixed << std::setprecision(1)
            << PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG << " degrees\n";
-    report << "Failover Events: " << failover_transient_metrics_.failover_events << "\n";
-    report << "Surfaces Checked: " << failover_transient_metrics_.surfaces_checked << "\n";
-    report << "Commands Constrained: " << failover_transient_metrics_.constrained_commands << "\n";
+    report << "Failover Events: " << failover.failover_events << "\n";
+    report << "Surfaces Checked: " << failover.surfaces_checked << "\n";
+    report << "Commands Constrained: " << failover.constrained_commands << "\n";
     report << "Maximum Requested Step: " << std::fixed << std::setprecision(4)
-           << failover_transient_metrics_.max_requested_step_deg << " degrees\n";
+           << failover.max_requested_step_deg << " degrees\n";
     report << "Maximum Applied Step: " << std::fixed << std::setprecision(4)
-           << failover_transient_metrics_.max_applied_step_deg << " degrees\n";
+           << failover.max_applied_step_deg << " degrees\n";
     report << "Maximum Excess Step: " << std::fixed << std::setprecision(4)
-           << failover_transient_metrics_.max_excess_step_deg << " degrees\n";
+           << failover.max_excess_step_deg << " degrees\n";
     const bool physical_failover_compliant =
-        failover_transient_metrics_.all_steps_within_limit &&
-        failover_transient_metrics_.max_applied_step_deg <=
+        failover.all_steps_within_limit &&
+        failover.max_applied_step_deg <=
             PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + 1e-9;
     report << "Physical Failover Compliance Status: "
            << (physical_failover_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
@@ -1127,8 +1200,8 @@ std::string ControlSurfaceActuatorManager::getCertificationReport() const {
             report << "      Type: " << static_cast<int>(config.type) << "\n";
             report << "      Enabled: " << (actuator->isEnabled() ? "Yes" : "No") << "\n";
 
-            auto health_it = actuator_health_.find(config.actuator_id);
-            if (health_it != actuator_health_.end()) {
+            auto health_it = health_by_id.find(config.actuator_id);
+            if (health_it != health_by_id.end()) {
                 report << "      Health: ";
                 switch (health_it->second) {
                     case ActuatorHealth::HEALTHY:
@@ -1149,7 +1222,7 @@ std::string ControlSurfaceActuatorManager::getCertificationReport() const {
     }
 
     report << "\nTiming Metrics:\n";
-    for (const auto& [metric, value] : timing_metrics_) {
+    for (const auto& [metric, value] : metrics.asMap()) {
         report << "  " << metric << ": " << value << "\n";
     }
 
@@ -1166,8 +1239,16 @@ StatusCode ControlSurfaceActuatorManager::resetToNeutral() {
 
 // Emergency shutdown
 StatusCode ControlSurfaceActuatorManager::emergencyShutdown() {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
     AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "Emergency shutdown of all actuators");
 
+    if (!initialized_) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    invalidateCommands();
+    for (auto& entry : delivery_history_) {
+        entry.second.recovering = true;
+    }
     bool all_disabled = true;
 
     for (auto& [surface_type, actuators] : actuator_map_) {
@@ -1179,6 +1260,7 @@ StatusCode ControlSurfaceActuatorManager::emergencyShutdown() {
 
             StatusCode status = actuator->setEnabled(false);
             if (status != StatusCode::OK) {
+                actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::FAILED;
                 all_disabled = false;
             } else {
                 actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::DEGRADED;
@@ -1186,6 +1268,7 @@ StatusCode ControlSurfaceActuatorManager::emergencyShutdown() {
         }
     }
 
+    clearFeedbackSnapshot();
     return all_disabled ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
 

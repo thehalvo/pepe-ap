@@ -10,6 +10,28 @@
 
 namespace ap {
 
+bool FCCChannelVote::retainGoAroundReference(
+    const std::vector<ControlCommands>& outputs, const std::vector<int>& channels) noexcept {
+    if (!commands.valid || !contributors || outputs.size() != channels.size()) return false;
+    uint32_t observed = 0;
+    Degrees selected = 0.0;
+    for (size_t i = 0; i < channels.size(); ++i) {
+        const auto bit = channelBit(channels[i]);
+        if (!(contributors & bit)) continue;
+        const auto& output = outputs[i];
+        const GoAroundReference reference{output.pitch_angle_command};
+        if ((observed & bit) || !output.valid || !reference.valid() ||
+            output.pitch != reference.pitch_deg || (observed && reference.pitch_deg != selected)) {
+            return false;
+        }
+        selected = reference.pitch_deg;
+        observed |= bit;
+    }
+    if (observed != contributors) return false;
+    commands.pitch = commands.pitch_angle_command = selected;
+    return true;
+}
+
 RedundancyManager::RedundancyManager()
     : RedundancyManager(AircraftConfiguration{}) {
 }
@@ -172,6 +194,7 @@ StatusCode RedundancyManager::initialize(
 
     num_channels_ = 0;
     normal_operation_ = false;
+    last_reported_active_count_ = -1;
     channels_.clear();
     physical_channel_configs_ = resolved_physical_channels;
     channel_separation_ = std::move(channel_separation);
@@ -323,6 +346,12 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
 ControlCommands RedundancyManager::process(const SensorData& sensor_data,
                                             AutopilotMode mode,
                                             const FMSGuidanceTargets& guidance) {
+    return processControlVote(sensor_data, mode, guidance, UINT32_MAX).commands;
+}
+
+FCCChannelVote RedundancyManager::processControlVote(
+    const SensorData& sensor_data, AutopilotMode mode,
+    const FMSGuidanceTargets& guidance, uint32_t allowed_channels) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL, 
@@ -332,7 +361,7 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
     if (num_channels_ < 2 || channels_.size() != static_cast<size_t>(num_channels_)) {
         AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_NOT_INITIALIZED,
                     "No channels available for processing");
-        return ControlCommands{};
+        return {};
     }
     
     // Process in all channels and collect results
@@ -347,6 +376,9 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
     
     for (size_t i = 0; i < channels_.size(); i++) {
         auto& channel = channels_[i];
+        if ((allowed_channels & FCCChannelVote::channelBit(channel->getChannelId())) == 0U) {
+            continue;
+        }
         
         // Check if channel is available for processing
         if (channel->getStatus() == ChannelStatus::ACTIVE || 
@@ -381,7 +413,7 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
         AP_FCC_CRITICAL(FCCErrors::NO_ACTIVE_CHANNELS_REMAINING,
                        "No channel produced a valid command for this cycle");
         updateNormalOperationStatus();
-        return ControlCommands{};
+        return {};
     }
     
     // Record fault detection start time for timing validation
@@ -411,19 +443,24 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
     timing_monitor_.endTiming(timing_handle);
     
     // Apply the command produced by failover before normal voting
-    ControlCommands selected_commands;
+    FCCChannelVote vote;
+    vote.input_sequence = input_sequence;
+    vote.failover_count = failover_state_.failover_count;
     if (failover_commands_available) {
-        selected_commands = failover_commands;
+        vote.commands = failover_commands;
+        vote.contributors = FCCChannelVote::channelBit(failover_state_.active_channel_id);
         AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
                      "Applied failover command from the selected healthy channel");
     } else {
-        selected_commands = voteOnCommands(channel_commands, active_channels);
+        vote.commands = voteOnCommands(channel_commands, active_channels, vote.contributors);
     }
     
     // Update normal operation flag
     updateNormalOperationStatus();
+    if (mode == AutopilotMode::GO_AROUND &&
+        !vote.retainGoAroundReference(channel_commands, active_channels)) return {};
     
-    return selected_commands;
+    return vote;
 }
 
 void RedundancyManager::setTargets(Feet altitude, Degrees heading, double vertical_speed) {
@@ -547,9 +584,15 @@ bool RedundancyManager::crossCheckCommands(
 
 ControlCommands RedundancyManager::voteOnCommands(
     const std::vector<ControlCommands>& commands,
-    const std::vector<int>& active_channels) {
+    const std::vector<int>& active_channels,
+    uint32_t& contributors) {
     
     AP_REQUIREMENT_TRACE("FCC-1.3.2", "Implement formal channel voting mechanism");
+
+    contributors = 0U;
+    for (int channel : active_channels) {
+        contributors |= FCCChannelVote::channelBit(channel);
+    }
     
     // If only one channel is available, use its commands
     if (commands.size() == 1) {
@@ -652,7 +695,7 @@ ControlCommands RedundancyManager::voteOnCommands(
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                       "Commands do not match, performing dual-redundant fault isolation");
         
-        return performDualRedundantFaultIsolation(commands, active_channels);
+        return performDualRedundantFaultIsolation(commands, active_channels, contributors);
     }
 }
 
@@ -736,6 +779,10 @@ void RedundancyManager::updateNormalOperationStatus() {
         }
     }
     
+    // Repeated critical logging must not occupy the surviving channel on every release.
+    if (last_reported_active_count_ == active_count) return;
+    last_reported_active_count_ = active_count;
+
     // For a triplex system:
     // - Normal: All 3 channels active
     // - Degraded but acceptable: 2 active, 1 degraded or failed
@@ -1081,7 +1128,8 @@ ControlCommands RedundancyManager::performDualRedundantSelection(
 
 ControlCommands RedundancyManager::performDualRedundantFaultIsolation(
     const std::vector<ControlCommands>& commands,
-    const std::vector<int>& active_channels) {
+    const std::vector<int>& active_channels,
+    uint32_t& contributors) {
     
     AP_REQUIREMENT_VERIFY("FCC-1.3.4", certification::VerificationStatus::VERIFIED,
         "Dual redundant fault isolation and healthy channel selection");
@@ -1121,12 +1169,14 @@ ControlCommands RedundancyManager::performDualRedundantFaultIsolation(
     
     // Select command from the healthier channel
     if (health_a > health_b) {
+        contributors = FCCChannelVote::channelBit(active_channels[0]);
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                    "Dual-redundant fault isolation: Selected Channel " + 
                    std::to_string(active_channels[0]) + " (health: " + 
                    std::to_string(health_a) + "% vs " + std::to_string(health_b) + "%)");
         return commands[0];
     } else {
+        contributors = FCCChannelVote::channelBit(active_channels[1]);
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                    "Dual-redundant fault isolation: Selected Channel " + 
                    std::to_string(active_channels[1]) + " (health: " + 

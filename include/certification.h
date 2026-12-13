@@ -7,6 +7,7 @@
 #include <functional>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include "ap_types.h"
 #include "reliability_compliance_validator.h"
 
@@ -150,6 +151,8 @@ struct RequirementTrace {
 class BasicRequirementsTraceabilityMatrix {
 public:
     BasicRequirementsTraceabilityMatrix();
+    BasicRequirementsTraceabilityMatrix(const BasicRequirementsTraceabilityMatrix& other);
+    BasicRequirementsTraceabilityMatrix& operator=(const BasicRequirementsTraceabilityMatrix& other);
     ~BasicRequirementsTraceabilityMatrix();
     
     /**
@@ -212,6 +215,11 @@ public:
                                  const std::string& evidence);
 
 private:
+    void addTraceLocked(const RequirementTrace& trace);
+    std::string formatTraceabilityReport() const;
+    std::string formatGapAnalysisReport() const;
+
+    mutable std::mutex trace_mutex_;
     std::vector<RequirementTrace> m_traces;
     std::vector<std::string> m_expected_requirements;
 };

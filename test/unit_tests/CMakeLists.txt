@@ -20,6 +20,16 @@ add_executable(logger_history_test logger_history_test.cpp)
 target_link_libraries(logger_history_test PRIVATE GTest::gtest_main autopilot_system)
 add_test(NAME LoggerHistoryTest COMMAND logger_history_test)
 
+add_executable(fcc_control_warning_test warning_system/fcc_control_warning_test.cpp)
+target_link_libraries(fcc_control_warning_test PRIVATE GTest::gtest_main fcc autopilot_system)
+add_test(NAME FCCControlWarningTest COMMAND fcc_control_warning_test)
+set_tests_properties(FCCControlWarningTest PROPERTIES LABELS "FR-FCC-03;IR-FCC-04;SR-FCC-09;VR-FCC-04")
+
+add_executable(flight_trace_concurrency_test flight_trace_concurrency_test.cpp)
+target_link_libraries(flight_trace_concurrency_test PRIVATE GTest::gtest_main autopilot_system)
+add_test(NAME FlightTraceConcurrencyTest COMMAND flight_trace_concurrency_test)
+set_tests_properties(FlightTraceConcurrencyTest PROPERTIES LABELS "VR-FCC-05;CR-SW-03;CR-SW-08")
+
 # Add subdirectories for each component's unit tests
 
 # Flight Control Computers

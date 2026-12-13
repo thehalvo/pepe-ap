@@ -7,6 +7,8 @@
 #include <cmath>
 #include <sstream>
 #include <iomanip>
+#include <limits>
+#include <utility>
 
 namespace ap {
 
@@ -28,6 +30,7 @@ ControlLawFlightPhase toControlLawPhase(FlightPhase phase) {
         case FlightPhase::ROLLOUT:
             return ControlLawFlightPhase::LANDING;
         case FlightPhase::EMERGENCY:
+        case FlightPhase::GO_AROUND:
             return ControlLawFlightPhase::GO_AROUND;
         default:
             return ControlLawFlightPhase::CRUISE;
@@ -66,7 +69,6 @@ StatusCode FCCControlLawBIT::initialize() {
     AP_REQUIREMENT_TRACE("DR-FCC-06", "Initialize control law BIT system for deep verification");
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Initializing FCC Control Law BIT system");
 
-    initializeExpectedGains();
     initialized_ = true;
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "FCC Control Law BIT system initialized successfully");
@@ -74,81 +76,39 @@ StatusCode FCCControlLawBIT::initialize() {
 }
 
 void FCCControlLawBIT::setControlLawManager(std::shared_ptr<ControlLawManager> control_law_manager) {
-    control_law_manager_ = control_law_manager;
+    installed_laws_ = std::move(control_law_manager);
+    control_law_manager_ = installed_laws_
+        ? std::make_unique<ControlLawManager>(installed_laws_->getAircraftConfiguration())
+        : nullptr;
 }
 
 void FCCControlLawBIT::setAircraftConfiguration(const AircraftConfiguration& config) {
     aircraft_config_ = config;
-}
-
-void FCCControlLawBIT::initializeExpectedGains() {
-    for (int phase_int = static_cast<int>(FlightPhase::TAKEOFF_ROLL);
-         phase_int <= static_cast<int>(FlightPhase::EMERGENCY); ++phase_int) {
-        FlightPhase phase = static_cast<FlightPhase>(phase_int);
-
-        ControlGains pitch_gains;
-        ControlGains roll_gains;
-        ControlGains yaw_gains;
-
-        switch (phase) {
-            case FlightPhase::TAKEOFF_ROLL:
-                pitch_gains = {1.2, 0.15, 0.6, 0.1};
-                roll_gains = {1.5, 0.1, 0.4, 0.0};
-                yaw_gains = {0.8, 0.05, 0.3, 0.0};
-                break;
-            case FlightPhase::CLIMB:
-                pitch_gains = {1.0, 0.12, 0.5, 0.05};
-                roll_gains = {1.3, 0.1, 0.35, 0.0};
-                yaw_gains = {0.7, 0.05, 0.25, 0.0};
-                break;
-            case FlightPhase::CRUISE:
-                pitch_gains = {0.8, 0.1, 0.4, 0.0};
-                roll_gains = {1.0, 0.08, 0.3, 0.0};
-                yaw_gains = {0.6, 0.04, 0.2, 0.0};
-                break;
-            case FlightPhase::DESCENT:
-                pitch_gains = {0.9, 0.11, 0.45, 0.02};
-                roll_gains = {1.1, 0.09, 0.32, 0.0};
-                yaw_gains = {0.65, 0.045, 0.22, 0.0};
-                break;
-            case FlightPhase::APPROACH:
-                pitch_gains = {1.1, 0.13, 0.55, 0.08};
-                roll_gains = {1.4, 0.11, 0.38, 0.0};
-                yaw_gains = {0.75, 0.05, 0.28, 0.0};
-                break;
-            case FlightPhase::LANDING:
-                pitch_gains = {1.3, 0.15, 0.65, 0.12};
-                roll_gains = {1.6, 0.12, 0.42, 0.0};
-                yaw_gains = {0.85, 0.055, 0.32, 0.0};
-                break;
-            case FlightPhase::EMERGENCY:
-                pitch_gains = {1.4, 0.16, 0.7, 0.15};
-                roll_gains = {1.7, 0.13, 0.45, 0.0};
-                yaw_gains = {0.9, 0.06, 0.35, 0.0};
-                break;
-        }
-
-        expected_gains_["pitch"][phase] = pitch_gains;
-        expected_gains_["roll"][phase] = roll_gains;
-        expected_gains_["yaw"][phase] = yaw_gains;
+    if (installed_laws_) {
+        control_law_manager_->setAircraftConfiguration(installed_laws_->getAircraftConfiguration());
     }
 }
 
 ControlGains FCCControlLawBIT::getExpectedGains(const std::string& axis, FlightPhase phase) const {
-    auto axis_it = expected_gains_.find(axis);
-    if (axis_it != expected_gains_.end()) {
-        auto phase_it = axis_it->second.find(phase);
-        if (phase_it != axis_it->second.end()) {
-            return phase_it->second;
-        }
+    const auto& params = aircraft_config_.control_law_params;
+    const auto& scheduled = params.phase_gains[static_cast<size_t>(toControlLawPhase(phase))];
+    if (axis == "pitch") {
+        return makeControlGains(params.phase_gains_valid ? scheduled.pitch_attitude : params.pitch_attitude);
     }
-    return ControlGains{};
+    if (axis == "roll") {
+        return makeControlGains(params.phase_gains_valid ? scheduled.roll_attitude : params.roll_attitude);
+    }
+    if (axis == "yaw") {
+        return makeControlGains(params.phase_gains_valid ? scheduled.yaw_damper : params.yaw_damper);
+    }
+    return {};
 }
 
 AircraftState FCCControlLawBIT::createTestState(FlightPhase phase) const {
     AircraftState state;
 
     switch (phase) {
+        case FlightPhase::INITIAL_CLIMB:
         case FlightPhase::TAKEOFF_ROLL:
             state.airspeed = 120.0;
             state.altitude = 500.0;
@@ -161,6 +121,7 @@ AircraftState FCCControlLawBIT::createTestState(FlightPhase phase) const {
             state.attitude = {8.0, 0.0, 90.0};
             state.vertical_speed = 2000.0;
             break;
+        case FlightPhase::MANUAL:
         case FlightPhase::CRUISE:
             state.airspeed = 250.0;
             state.altitude = 35000.0;
@@ -179,6 +140,8 @@ AircraftState FCCControlLawBIT::createTestState(FlightPhase phase) const {
             state.attitude = {-3.0, 0.0, 270.0};
             state.vertical_speed = -700.0;
             break;
+        case FlightPhase::TAXI:
+        case FlightPhase::ROLLOUT:
         case FlightPhase::LANDING:
             state.airspeed = 140.0;
             state.altitude = 500.0;
@@ -186,6 +149,7 @@ AircraftState FCCControlLawBIT::createTestState(FlightPhase phase) const {
             state.vertical_speed = -600.0;
             break;
         case FlightPhase::EMERGENCY:
+        case FlightPhase::GO_AROUND:
             state.airspeed = 150.0;
             state.altitude = 1000.0;
             state.attitude = {10.0, 0.0, 270.0};
@@ -208,7 +172,7 @@ AircraftState FCCControlLawBIT::createTestState(FlightPhase phase) const {
 
 std::vector<double> FCCControlLawBIT::generateStepInput(double amplitude, size_t samples) const {
     std::vector<double> input(samples, amplitude);
-    input[0] = 0.0;
+    if (!input.empty()) input[0] = 0.0;
     return input;
 }
 
@@ -403,8 +367,8 @@ double FCCControlLawBIT::calculateLinearityError(
         ss_tot += std::pow(outputs[i] - mean_y, 2);
     }
 
-    if (ss_tot < 1e-10) {
-        return 0.0;
+    if (!std::isfinite(ss_tot) || !std::isfinite(ss_res) || ss_tot < 1e-10) {
+        return 100.0;
     }
 
     double r_squared = 1.0 - (ss_res / ss_tot);
@@ -440,58 +404,55 @@ std::vector<GainVerificationResult> FCCControlLawBIT::verifyGainTables() {
         return results;
     }
 
-    std::vector<std::string> axes = {"pitch", "roll", "yaw"};
+    struct GainField {
+        const char* name;
+        double ControlGains::*member;
+    };
+    constexpr GainField fields[] = {
+        {"proportional", &ControlGains::proportional},
+        {"integral", &ControlGains::integral},
+        {"derivative", &ControlGains::derivative},
+        {"feed_forward", &ControlGains::feed_forward},
+        {"max_integral", &ControlGains::max_integral}
+    };
+    for (const auto phase : config_.test_phases) {
+        const auto law_phase = toControlLawPhase(phase);
+        const auto verify_axis = [&](const std::string& axis, const ControlGains& loaded) {
+            const auto expected = getExpectedGains(axis, phase);
+            for (const auto& field : fields) {
+                GainVerificationResult result;
+                result.gain_name = axis + "_" + field.name;
+                result.phase = phase;
+                result.expected_value = expected.*field.member;
+                result.configured_value = loaded.*field.member;
+                const double difference = std::abs(result.configured_value - result.expected_value);
+                const double magnitude = std::abs(result.expected_value);
+                const double tolerance = config_.gain_tolerance_percent * magnitude / 100.0;
+                if (difference != 0.0) {
+                    result.deviation_percent = magnitude > 0.0
+                        ? difference / magnitude * 100.0 : std::numeric_limits<double>::infinity();
+                }
+                result.within_bounds = std::isfinite(difference) && std::isfinite(tolerance) &&
+                                       difference <= tolerance;
+                result.requirement = "FR-FCC-01";
+                results.push_back(result);
 
-    for (const auto& phase : config_.test_phases) {
-        for (const auto& axis : axes) {
-            ControlGains expected = getExpectedGains(axis, phase);
-            ControlGains actual;
-
-            AircraftState test_state = createTestState(phase);
-            control_law_manager_->setFlightPhase(toControlLawPhase(phase));
-
-            auto step_input = generateStepInput(1.0, 10);
-            std::vector<double> response;
-
-            if (axis == "pitch") {
-                response = executePitchTest(test_state, AutopilotMode::ALTITUDE_HOLD, phase, step_input);
-            } else if (axis == "roll") {
-                response = executeRollTest(test_state, AutopilotMode::HEADING_HOLD, phase, step_input);
-            } else {
-                response = executeYawTest(test_state, AutopilotMode::HEADING_HOLD, phase, step_input);
+                ControlLawTestResult test;
+                test.test_name = result.gain_name + "_" + std::to_string(static_cast<int>(phase));
+                test.test_category = "GainVerification";
+                test.status = result.within_bounds ? ControlLawBITStatus::PASS : ControlLawBITStatus::FAIL;
+                test.measured_value = result.configured_value;
+                test.expected_value = result.expected_value;
+                test.tolerance = tolerance;
+                test.within_tolerance = result.within_bounds;
+                test.timestamp = std::chrono::steady_clock::now();
+                test.requirement_trace = result.requirement;
+                recordTestResult(test);
             }
-
-            if (response.size() >= 2) {
-                actual.proportional = std::abs(response[1]) / 1.0;
-            }
-
-            GainVerificationResult result;
-            result.gain_name = axis + "_proportional";
-            result.phase = phase;
-            result.expected_value = expected.proportional;
-            result.configured_value = actual.proportional;
-
-            if (expected.proportional > 1e-6) {
-                result.deviation_percent =
-                    std::abs(actual.proportional - expected.proportional) / expected.proportional * 100.0;
-            }
-            result.within_bounds = result.deviation_percent <= config_.gain_tolerance_percent * 100.0;
-            result.requirement = "FR-FCC-01";
-
-            results.push_back(result);
-
-            ControlLawTestResult test_result;
-            test_result.test_name = axis + "_gain_" + std::to_string(static_cast<int>(phase));
-            test_result.test_category = "GainVerification";
-            test_result.status = result.within_bounds ? ControlLawBITStatus::PASS : ControlLawBITStatus::FAIL;
-            test_result.measured_value = actual.proportional;
-            test_result.expected_value = expected.proportional;
-            test_result.tolerance = config_.gain_tolerance_percent;
-            test_result.within_tolerance = result.within_bounds;
-            test_result.timestamp = std::chrono::steady_clock::now();
-            test_result.requirement_trace = "FR-FCC-01";
-            recordTestResult(test_result);
-        }
+        };
+        verify_axis("pitch", installed_laws_->getPitchControlLaw().getGainsForPhase(law_phase));
+        verify_axis("roll", installed_laws_->getRollControlLaw().getGainsForPhase(law_phase));
+        verify_axis("yaw", installed_laws_->getYawControlLaw().getGainsForPhase(law_phase));
     }
 
     last_report_.gain_results = results;
@@ -838,41 +799,42 @@ LinearityTestResult FCCControlLawBIT::testLinearity(const std::string& axis) {
         return result;
     }
 
-    size_t num_points = config_.test_points_per_axis;
-    for (size_t i = 0; i < num_points; ++i) {
-        double input = -10.0 + (20.0 * i / (num_points - 1));
-        result.input_values.push_back(input);
-    }
-
-    AircraftState test_state = createTestState(FlightPhase::CRUISE);
-    control_law_manager_->setFlightPhase(toControlLawPhase(FlightPhase::CRUISE));
-
-    if (axis == "pitch") {
-        control_law_manager_->getPitchControlLaw().reset();
-    } else if (axis == "roll") {
-        control_law_manager_->getRollControlLaw().reset();
-    } else {
-        control_law_manager_->getYawControlLaw().reset();
-    }
-
-    for (double input : result.input_values) {
-        if (axis == "pitch") {
-            test_state.attitude.pitch = input;
-        } else if (axis == "roll") {
-            test_state.attitude.roll = input;
-        } else {
-            test_state.sideslip_angle = input;
-        }
-
-        ControlCommands commands = control_law_manager_->executeAll(
-            test_state, AutopilotMode::ALTITUDE_HOLD, toControlLawPhase(FlightPhase::CRUISE), config_.test_dt);
-
-        if (axis == "pitch") {
-            result.output_values.push_back(commands.elevator);
-        } else if (axis == "roll") {
-            result.output_values.push_back(commands.aileron);
-        } else {
-            result.output_values.push_back(commands.rudder);
+    // Use the same initial state and dwell for every point. Sweeping one step per
+    // cycle would measure the slew limiter and the previous point's integral.
+    const auto phase = ControlLawFlightPhase::CRUISE;
+    auto state = createTestState(FlightPhase::CRUISE);
+    auto& pitch = control_law_manager_->getPitchControlLaw();
+    auto& roll = control_law_manager_->getRollControlLaw();
+    auto& yaw = control_law_manager_->getYawControlLaw();
+    roll.setTargetBankAngle(0.0);
+    yaw.setTargetSideslip(0.0);
+    const auto points = config_.test_points_per_axis;
+    const bool valid = (axis == "pitch" || axis == "roll" || axis == "yaw") &&
+                       points >= 2 && config_.test_dt >= 0.001 && config_.test_dt <= 0.1 &&
+                       std::isfinite(config_.max_settling_time_sec) &&
+                       config_.max_settling_time_sec >= config_.test_dt &&
+                       config_.max_settling_time_sec / config_.test_dt <= config_.stability_test_samples;
+    if (valid) {
+        const auto steps = static_cast<size_t>(
+            std::ceil(config_.max_settling_time_sec / config_.test_dt));
+        for (size_t i = 0; i < points; ++i) {
+            control_law_manager_->resetAll();
+            const double input = -10.0 + 20.0 * i / (points - 1);
+            result.input_values.push_back(input);
+            double output = 0.0;
+            for (size_t sample = 0; sample < steps; ++sample) {
+                if (axis == "pitch") {
+                    state.attitude.pitch = input;
+                    output = pitch.execute(state, AutopilotMode::NONE, phase, config_.test_dt).elevator;
+                } else if (axis == "roll") {
+                    state.attitude.roll = input;
+                    output = roll.execute(state, AutopilotMode::NONE, phase, config_.test_dt).aileron;
+                } else {
+                    state.sideslip_angle = input;
+                    output = yaw.execute(state, AutopilotMode::NONE, phase, config_.test_dt).rudder;
+                }
+            }
+            result.output_values.push_back(output);
         }
     }
 
@@ -893,7 +855,7 @@ LinearityTestResult FCCControlLawBIT::testLinearity(const std::string& axis) {
         result.correlation_coefficient = (n * sum_xy - sum_x * sum_y) / denom;
     }
 
-    result.meets_linearity_spec = result.linearity_error_percent <= config_.max_linearity_error_percent;
+    result.meets_linearity_spec = valid && result.linearity_error_percent <= config_.max_linearity_error_percent;
 
     last_report_.linearity_results.push_back(result);
 

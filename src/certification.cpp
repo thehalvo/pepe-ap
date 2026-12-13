@@ -1,25 +1,16 @@
 #include "certification.h"
+#include "local_timestamp.h"
 #include "logger.h"
 #include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
-#include <ctime>
 #include <numeric>
+#include <utility>
 
 namespace ap {
 namespace certification {
-
-namespace {
-std::string getCurrentDateTime() {
-    auto now = std::chrono::system_clock::now();
-    auto time = std::chrono::system_clock::to_time_t(now);
-    std::stringstream ss;
-    ss << std::put_time(std::localtime(&time), "%Y-%m-%d %H:%M:%S");
-    return ss.str();
-}
-}
 
 // Static members initialization
 std::vector<TimingRequirement> TimingVerifier::s_requirements;
@@ -233,7 +224,7 @@ std::string CertificationVerifier::generateComplianceReport() const {
     std::stringstream ss;
     ss << "DO-178C Compliance Report\n";
     ss << "=======================\n\n";
-    ss << "Generated: " << getCurrentDateTime() << "\n\n";
+    ss << "Generated: " << detail::localTimestamp() << "\n\n";
     
     // Timing Requirements
     ss << "1. Timing Requirements\n";
@@ -893,7 +884,7 @@ bool CertificationManager::generateCertificationReport(const std::string& output
     
     report_file << "DO-178C Certification Report\n";
     report_file << "============================\n\n";
-    report_file << "Generated: " << getCurrentDateTime() << "\n\n";
+    report_file << "Generated: " << detail::localTimestamp() << "\n\n";
     
     // Add compliance report
     report_file << m_verifier.generateComplianceReport() << "\n\n";
@@ -913,13 +904,33 @@ bool CertificationManager::generateCertificationReport(const std::string& output
 }
 
 // BasicRequirementsTraceabilityMatrix implementation
-BasicRequirementsTraceabilityMatrix::BasicRequirementsTraceabilityMatrix() {
+BasicRequirementsTraceabilityMatrix::BasicRequirementsTraceabilityMatrix() = default;
+BasicRequirementsTraceabilityMatrix::~BasicRequirementsTraceabilityMatrix() = default;
+
+BasicRequirementsTraceabilityMatrix::BasicRequirementsTraceabilityMatrix(
+    const BasicRequirementsTraceabilityMatrix& other) {
+    std::lock_guard<std::mutex> lock(other.trace_mutex_);
+    m_traces = other.m_traces;
+    m_expected_requirements = other.m_expected_requirements;
 }
 
-BasicRequirementsTraceabilityMatrix::~BasicRequirementsTraceabilityMatrix() {
+BasicRequirementsTraceabilityMatrix& BasicRequirementsTraceabilityMatrix::operator=(
+    const BasicRequirementsTraceabilityMatrix& other) {
+    if (this != &other) {
+        BasicRequirementsTraceabilityMatrix snapshot(other);
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        m_traces.swap(snapshot.m_traces);
+        m_expected_requirements.swap(snapshot.m_expected_requirements);
+    }
+    return *this;
 }
 
 void BasicRequirementsTraceabilityMatrix::addTrace(const RequirementTrace& trace) {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
+    addTraceLocked(trace);
+}
+
+void BasicRequirementsTraceabilityMatrix::addTraceLocked(const RequirementTrace& trace) {
     // Check if trace already exists
     auto it = std::find_if(m_traces.begin(), m_traces.end(),
                           [&](const RequirementTrace& existing) {
@@ -938,12 +949,14 @@ void BasicRequirementsTraceabilityMatrix::addTrace(const RequirementTrace& trace
 }
 
 void BasicRequirementsTraceabilityMatrix::addTraces(const std::vector<RequirementTrace>& traces) {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
     for (const auto& trace : traces) {
-        addTrace(trace);
+        addTraceLocked(trace);
     }
 }
 
 std::vector<RequirementTrace> BasicRequirementsTraceabilityMatrix::getTracesForRequirement(const std::string& requirement_id) const {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
     std::vector<RequirementTrace> traces;
     for (const auto& trace : m_traces) {
         if (trace.requirement_id == requirement_id) {
@@ -954,6 +967,7 @@ std::vector<RequirementTrace> BasicRequirementsTraceabilityMatrix::getTracesForR
 }
 
 std::vector<RequirementTrace> BasicRequirementsTraceabilityMatrix::getTracesInFile(const std::string& source_file) const {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
     std::vector<RequirementTrace> traces;
     for (const auto& trace : m_traces) {
         if (trace.source_file == source_file) {
@@ -964,6 +978,7 @@ std::vector<RequirementTrace> BasicRequirementsTraceabilityMatrix::getTracesInFi
 }
 
 std::vector<std::string> BasicRequirementsTraceabilityMatrix::getUntracedRequirements() const {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
     std::vector<std::string> untraced;
     
     for (const auto& req_id : m_expected_requirements) {
@@ -983,6 +998,7 @@ std::vector<std::string> BasicRequirementsTraceabilityMatrix::getUntracedRequire
 }
 
 std::vector<std::string> BasicRequirementsTraceabilityMatrix::getOrphanedImplementations() const {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
     std::vector<std::string> orphaned;
     
     for (const auto& trace : m_traces) {
@@ -1001,10 +1017,15 @@ bool BasicRequirementsTraceabilityMatrix::verifyTraceabilityCoverage() const {
 }
 
 std::string BasicRequirementsTraceabilityMatrix::generateTraceabilityReport() const {
+    // Keep report formatting outside the lock used by flight tasks.
+    return BasicRequirementsTraceabilityMatrix(*this).formatTraceabilityReport();
+}
+
+std::string BasicRequirementsTraceabilityMatrix::formatTraceabilityReport() const {
     std::stringstream ss;
     ss << "Requirements Traceability Matrix Report\n";
     ss << "======================================\n\n";
-    ss << "Generated: " << getCurrentDateTime() << "\n\n";
+    ss << "Generated: " << detail::localTimestamp() << "\n\n";
     
     ss << std::setw(15) << "Requirement ID" << " | ";
     ss << std::setw(30) << "Source File" << " | ";
@@ -1077,10 +1098,14 @@ std::string BasicRequirementsTraceabilityMatrix::generateTraceabilityReport() co
 }
 
 std::string BasicRequirementsTraceabilityMatrix::generateGapAnalysisReport() const {
+    return BasicRequirementsTraceabilityMatrix(*this).formatGapAnalysisReport();
+}
+
+std::string BasicRequirementsTraceabilityMatrix::formatGapAnalysisReport() const {
     std::stringstream ss;
     ss << "Requirements Traceability Gap Analysis\n";
     ss << "=====================================\n\n";
-    ss << "Generated: " << getCurrentDateTime() << "\n\n";
+    ss << "Generated: " << detail::localTimestamp() << "\n\n";
     
     auto untraced = getUntracedRequirements();
     auto orphaned = getOrphanedImplementations();
@@ -1141,6 +1166,7 @@ std::string BasicRequirementsTraceabilityMatrix::generateGapAnalysisReport() con
 }
 
 void BasicRequirementsTraceabilityMatrix::setExpectedRequirements(const std::vector<std::string>& requirement_ids) {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
     m_expected_requirements = requirement_ids;
 }
 
@@ -1149,6 +1175,7 @@ void BasicRequirementsTraceabilityMatrix::updateVerificationStatus(const std::st
                                                              int source_line,
                                                              VerificationStatus status,
                                                              const std::string& evidence) {
+    std::lock_guard<std::mutex> lock(trace_mutex_);
     for (auto& trace : m_traces) {
         if (trace.requirement_id == requirement_id &&
             trace.source_file == source_file &&
@@ -1168,17 +1195,7 @@ void BasicRequirementsTraceabilityMatrix::updateVerificationStatus(const std::st
     trace.description = "Verified via test";
     trace.status = status;
     trace.test_evidence = evidence;
-    addTrace(trace);
-}
-
-// Helper function to get current date and time
-std::string getCurrentDateTime() {
-    auto now = std::chrono::system_clock::now();
-    auto in_time_t = std::chrono::system_clock::to_time_t(now);
-    
-    std::stringstream ss;
-    ss << std::put_time(std::localtime(&in_time_t), "%Y-%m-%d %H:%M:%S");
-    return ss.str();
+    m_traces.push_back(std::move(trace));
 }
 
 } // namespace certification
