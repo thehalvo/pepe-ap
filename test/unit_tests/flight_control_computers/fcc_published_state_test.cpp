@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <thread>
@@ -216,6 +217,8 @@ protected:
         ASSERT_NO_FATAL_FAILURE(submit());
         ASSERT_EQ(fcc.start(), StatusCode::OK);
         ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+        EXPECT_TRUE(std::isfinite(fcc.getInputToOutputLatency()));
+        EXPECT_TRUE(fcc.validateLatencyRequirement());
     }
 
     void awaitFrame(FCCActuatorSource source, uint32_t mask, bool refresh = true,
@@ -352,8 +355,14 @@ protected:
 };
 
 TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
-    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 IR-FCC-05 SR-FCC-05 SR-FCC-06 SR-FCC-07 SR-FCC-09 VR-FCC-04");
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 IR-FCC-05 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-07 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
+    const auto first_sample = last.sample_time;
+    std::this_thread::sleep_for(1ms);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false));
+    EXPECT_EQ(last.sample_time, first_sample);
+    EXPECT_TRUE(std::isfinite(fcc.getInputToOutputLatency()));
+    EXPECT_TRUE(fcc.validateLatencyRequirement());
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     const auto first_aileron = fcc.getAutopilotCommands().aileron;
     ASSERT_NO_FATAL_FAILURE(failChannel(0));
@@ -382,7 +391,7 @@ TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
 }
 
 TEST_P(FCCDeliveryTest, SharedProtectionLossDeliversOnlyConfiguredFallback) {
-    RecordProperty("requirements", "FR-FCC-03 FR-FCC-07 IR-FCC-02 IR-FEP-02 SR-FCC-09 VR-FCC-04");
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-07 IR-FCC-02 IR-FEP-02 PR-FCC-02 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
     const auto applications = protection->applications.load();
     protection->fail_update = true;
@@ -403,6 +412,8 @@ TEST_P(FCCDeliveryTest, SharedProtectionLossDeliversOnlyConfiguredFallback) {
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
     EXPECT_FALSE(fcc.isInSafeState());
     EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_TRUE(std::isfinite(fcc.getInputToOutputLatency()));
+    EXPECT_TRUE(fcc.validateLatencyRequirement());
 }
 
 TEST(FCCActuatorTimingTest, ControlAllocationStartsAfterSensorAndHealthProcessing) {
@@ -538,7 +549,7 @@ TEST_P(FCCDeliveryTest, BlockedProtectionCannotResumeAfterWatchdog) {
 }
 
 TEST_P(FCCDeliveryTest, ShutdownDisarmsPendingReleaseBeforeRestart) {
-    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-08 VR-FCC-04");
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 PR-FCC-02 SR-FCC-08 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
     protection->hold_update = true;
     ASSERT_NO_FATAL_FAILURE(submit());
@@ -555,6 +566,8 @@ TEST_P(FCCDeliveryTest, ShutdownDisarmsPendingReleaseBeforeRestart) {
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
     release.join();
     EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+    EXPECT_TRUE(std::isnan(fcc.getInputToOutputLatency()));
+    EXPECT_FALSE(fcc.validateLatencyRequirement());
     EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends);
     last = {};
     ASSERT_NO_FATAL_FAILURE(start());
@@ -601,7 +614,7 @@ TEST_P(FCCDeliveryTest, CriticalAirspeedKeepsTheCurrentProtectionAndVote) {
 }
 
 TEST_P(FCCDeliveryTest, ExpiryAndRejectedPublicationsCannotRefreshOutput) {
-    RecordProperty("requirements", "FR-FCC-03 FR-FCC-02 FR-SIF-06 SR-FCC-09 VR-FCC-04");
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-02 FR-SIF-06 PR-FCC-02 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
     const auto original = last;
     std::this_thread::sleep_until(original.valid_until);
@@ -609,24 +622,32 @@ TEST_P(FCCDeliveryTest, ExpiryAndRejectedPublicationsCannotRefreshOutput) {
     EXPECT_FALSE(fcc.getPublishedAircraftState());
     EXPECT_FALSE(fcc.getControlCommands().valid);
     EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::SENSOR_COMPLETE_FAILURE);
+    EXPECT_TRUE(std::isnan(fcc.getInputToOutputLatency()));
+    EXPECT_FALSE(fcc.validateLatencyRequirement());
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     ASSERT_NO_FATAL_FAILURE(submit());
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
     EXPECT_GT(last.sample_time, original.sample_time);
     EXPECT_GT(last.input_sequence, original.input_sequence);
+    EXPECT_TRUE(std::isfinite(fcc.getInputToOutputLatency()));
+    EXPECT_TRUE(fcc.validateLatencyRequirement());
     ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
     publication.state.airspeed += 100.0;
     EXPECT_NE(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
     EXPECT_FALSE(fcc.getAutopilotCommands().valid);
     EXPECT_NE(fcc.getActuatorDelivery().source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_TRUE(std::isnan(fcc.getInputToOutputLatency()));
+    EXPECT_FALSE(fcc.validateLatencyRequirement());
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, false));
     ASSERT_NO_FATAL_FAILURE(submit());
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
     EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_TRUE(std::isfinite(fcc.getInputToOutputLatency()));
+    EXPECT_TRUE(fcc.validateLatencyRequirement());
 }
 
 TEST_P(FCCDeliveryTest, FullSurfaceLossCannotAcknowledgeTransfer) {
-    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-05 SR-FCC-09 VR-FCC-04");
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 PR-FCC-02 SR-FCC-05 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
     ASSERT_EQ(actuators->setActuatorEnabled("FCC_ELEVATOR_LEFT_PRIMARY", false), StatusCode::OK);
     ASSERT_NO_FATAL_FAILURE(submit());
@@ -646,6 +667,8 @@ TEST_P(FCCDeliveryTest, FullSurfaceLossCannotAcknowledgeTransfer) {
     EXPECT_FALSE(fcc.getControlCommands().valid);
     EXPECT_FALSE(fcc.getAutopilotCommands().valid);
     EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
+    EXPECT_TRUE(std::isnan(fcc.getInputToOutputLatency()));
+    EXPECT_FALSE(fcc.validateLatencyRequirement());
     const auto unchanged = actuators->getLastAcceptedDeflections();
     ASSERT_TRUE(unchanged);
     EXPECT_EQ(unchanged->timestamp, accepted->timestamp);
@@ -653,6 +676,8 @@ TEST_P(FCCDeliveryTest, FullSurfaceLossCannotAcknowledgeTransfer) {
     ASSERT_NO_FATAL_FAILURE(submit());
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
     EXPECT_FALSE(fcc.isHealthy());
+    EXPECT_TRUE(std::isnan(fcc.getInputToOutputLatency()));
+    EXPECT_FALSE(fcc.validateLatencyRequirement());
 }
 
 INSTANTIATE_TEST_SUITE_P(Architectures, FCCDeliveryTest, ::testing::Bool(),

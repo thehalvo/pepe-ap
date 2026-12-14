@@ -108,6 +108,26 @@ void ProcessorUtilizationMeter::reset() {
     previous_snapshot_.reset();
 }
 
+std::optional<ProcessorUtilizationSample> ProcessorUtilizationMeter::makeSample(
+    double process_cpu_time_seconds,
+    double wall_time_seconds,
+    uint32_t available_processors) {
+    if (!std::isfinite(wall_time_seconds) || wall_time_seconds <= 0.0 ||
+        !std::isfinite(process_cpu_time_seconds) || process_cpu_time_seconds < 0.0) {
+        return std::nullopt;
+    }
+
+    const double raw_utilization = process_cpu_time_seconds / wall_time_seconds * 100.0;
+    const double utilization_percent = std::clamp(raw_utilization, 0.0, 100.0);
+
+    return ProcessorUtilizationSample{
+        utilization_percent,
+        process_cpu_time_seconds,
+        wall_time_seconds,
+        std::max(1U, available_processors)
+    };
+}
+
 std::optional<ProcessorUtilizationSample> ProcessorUtilizationMeter::sample() {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = std::chrono::steady_clock::now();
@@ -130,24 +150,10 @@ std::optional<ProcessorUtilizationSample> ProcessorUtilizationMeter::sample() {
         previous_snapshot_->process_cpu_time_seconds;
     previous_snapshot_ = current_snapshot;
 
-    if (!std::isfinite(wall_time_seconds) || wall_time_seconds <= 0.0 ||
-        !std::isfinite(cpu_time_seconds) || cpu_time_seconds < 0.0) {
-        return std::nullopt;
-    }
-
-    const uint32_t available_processors = getAvailableProcessorCount();
-    const double processor_capacity = static_cast<double>(
-        std::max(1U, available_processors));
-    const double raw_utilization = cpu_time_seconds / wall_time_seconds *
-        100.0 / processor_capacity;
-    const double utilization_percent = std::clamp(raw_utilization, 0.0, 100.0);
-
-    return ProcessorUtilizationSample{
-        utilization_percent,
+    return makeSample(
         cpu_time_seconds,
         wall_time_seconds,
-        available_processors
-    };
+        getAvailableProcessorCount());
 }
 
 }

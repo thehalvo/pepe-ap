@@ -341,6 +341,7 @@ private:
     std::vector<uint8_t> encryption_key_;
     
     // Synchronization
+    mutable std::mutex topology_mutex_;
     mutable std::mutex queue_mutex_;
     mutable std::mutex metrics_mutex_;
     std::condition_variable queue_cv_;

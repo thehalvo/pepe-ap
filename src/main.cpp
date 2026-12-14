@@ -1268,14 +1268,45 @@ int main(int argc, char** argv) {
         
         const auto state_snapshot = fcc->getPublishedAircraftState();
         const auto delivery = fcc->getActuatorDelivery();
+        const bool safe_state_active = fcc->isInSafeState();
+        const auto warning_update_time = std::chrono::steady_clock::now();
+        const bool current_delivery =
+            FCCControlWarning::hasCurrentDelivery(delivery, warning_update_time);
         // Keep the scheduler, crew alerts and pilot input alive during a loss of data.
         const bool control_unavailable = fcc_warning.update(
-            state_snapshot.has_value(), fcc->isInSafeState(), delivery,
-            std::chrono::steady_clock::now());
+            state_snapshot.has_value(), safe_state_active, delivery,
+            warning_update_time);
         if (control_unavailable != fcc_alert_active) {
             if (control_unavailable) {
+                const auto safe_state_condition = fcc->getSafeStateEntryCondition();
+                const auto execution_budget_overruns =
+                    fcc->getExecutionBudgetOverrunCount();
+                const auto elapsed_ms = [warning_update_time](TimePoint timestamp) {
+                    return timestamp == TimePoint{}
+                        ? -1.0
+                        : std::chrono::duration<double, std::milli>(
+                              warning_update_time - timestamp).count();
+                };
+                const double valid_remaining_ms = delivery.valid_until == TimePoint{}
+                    ? -1.0
+                    : std::chrono::duration<double, std::milli>(
+                          delivery.valid_until - warning_update_time).count();
                 AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
-                                "Fresh aircraft state or acknowledged FCC control is unavailable");
+                    "Fresh aircraft state or acknowledged FCC control is unavailable: published=" +
+                    std::string(state_snapshot ? "true" : "false") +
+                    ", safe_state=" + (safe_state_active ? "true" : "false") +
+                    ", current_delivery=" + (current_delivery ? "true" : "false") +
+                    ", delivery_source=" + std::to_string(static_cast<int>(delivery.source)) +
+                    ", channel_mask=" + std::to_string(delivery.channel_mask) +
+                    ", input_sequence=" + std::to_string(delivery.input_sequence) +
+                    ", safe_state_condition=" +
+                        std::to_string(static_cast<int>(safe_state_condition)) +
+                    ", execution_budget_overruns=" +
+                        std::to_string(execution_budget_overruns) +
+                    ", sample_age_ms=" + std::to_string(elapsed_ms(delivery.sample_time)) +
+                    ", command_age_ms=" + std::to_string(elapsed_ms(delivery.command_time)) +
+                    ", accepted_age_ms=" + std::to_string(elapsed_ms(delivery.accepted_at)) +
+                    ", valid_remaining_ms=" + std::to_string(valid_remaining_ms));
                 afdm->disengageAutopilot();
             }
             const auto alert_status = control_unavailable

@@ -807,6 +807,8 @@ TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
 
 // Test 5: Long duration stability tests for drift and accuracy degradation
 TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
+    RecordProperty("requirements", "PR-FCC-05");
+
     // Start systems
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     allowIndependentScenarioTransitions();
@@ -832,6 +834,66 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     };
 
     DriftMetrics drift_metrics;
+
+    constexpr auto nominal_cycle_period = milliseconds(20);
+    constexpr int cpu_settling_cycles = 25;
+    constexpr int cpu_measurement_cycles = 250;
+    constexpr auto input_freshness_limit = milliseconds(40);
+    auto next_nominal_release = steady_clock::now();
+    uint64_t previous_delivery_cycle_id = 0;
+    TimePoint previous_delivery_sample_time{};
+    const auto cpu_settling_start = steady_clock::now();
+    TimePoint cpu_measurement_start{};
+    size_t settling_delivery_cycles = 0;
+    size_t accepted_cpu_delivery_cycles = 0;
+
+    for (int cycle = 0; cycle < cpu_settling_cycles + cpu_measurement_cycles; ++cycle) {
+        std::this_thread::sleep_until(next_nominal_release);
+        if (cycle == cpu_settling_cycles) {
+            cpu_measurement_start = steady_clock::now();
+        }
+
+        const auto sensor_timestamp = steady_clock::now();
+        cruise_data.timestamp = sensor_timestamp;
+        cruise_data.state.timestamp = sensor_timestamp;
+        ASSERT_EQ(fcc_->updateSensorData(cruise_data), StatusCode::OK);
+
+        const auto cycle_deadline = next_nominal_release + nominal_cycle_period;
+        while (steady_clock::now() < cycle_deadline) {
+            const auto delivery = fcc_->getActuatorDelivery();
+            const auto now = steady_clock::now();
+            if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+                delivery.cycle_id > previous_delivery_cycle_id &&
+                delivery.sample_time > previous_delivery_sample_time &&
+                delivery.sample_time <= now &&
+                now - delivery.sample_time <= input_freshness_limit) {
+                previous_delivery_cycle_id = delivery.cycle_id;
+                previous_delivery_sample_time = delivery.sample_time;
+                if (cycle < cpu_settling_cycles) {
+                    ++settling_delivery_cycles;
+                } else {
+                    ++accepted_cpu_delivery_cycles;
+                }
+            }
+            std::this_thread::sleep_until(std::min(
+                steady_clock::now() + milliseconds(5), cycle_deadline));
+        }
+        if (cycle >= cpu_settling_cycles) {
+            drift_metrics.cpu_utilization.push_back(fcc_->getCpuUtilization());
+        }
+        next_nominal_release = cycle_deadline;
+    }
+    EXPECT_GT(settling_delivery_cycles, 0U)
+        << "FCC did not accept fresh sensor input during the CPU settling period";
+    const double cpu_measurement_duration_seconds = duration<double>(
+        steady_clock::now() - cpu_measurement_start).count();
+    const size_t cpu_sample_count = drift_metrics.cpu_utilization.size();
+    EXPECT_EQ(cpu_sample_count, static_cast<size_t>(cpu_measurement_cycles));
+    ASSERT_GE(accepted_cpu_delivery_cycles,
+              static_cast<size_t>(cpu_measurement_cycles * 0.8))
+        << "Too few fresh FCC delivery cycles were sampled in the CPU measurement window";
+    const double cpu_settling_duration_seconds = duration<double>(
+        cpu_measurement_start - cpu_settling_start).count();
 
     // Test duration: 2 hours simulated (accelerated)
     // Run at 10x speed: 12 minutes real time = 2 hours simulated
@@ -870,7 +932,6 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
                 static_cast<double>(i) * simulated_seconds_per_cycle);
             drift_metrics.altitude_readings.push_back(cruise_data.state.altitude);
             drift_metrics.heading_readings.push_back(cruise_data.state.attitude.yaw);
-            drift_metrics.cpu_utilization.push_back(fcc_->getCpuUtilization());
             drift_metrics.cycle_times.push_back(fcc_->getLastExecutionDuration());
         }
 
@@ -941,6 +1002,11 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
 
     std::cout << "  CPU Utilization - Average: " << avg_cpu
               << "%, Maximum: " << max_cpu << "%" << std::endl;
+    std::cout << "  CPU Measurement Window: " << cpu_measurement_duration_seconds
+              << " seconds, " << cpu_sample_count << " CPU samples and "
+              << accepted_cpu_delivery_cycles << " accepted fresh deliveries after "
+              << cpu_settling_duration_seconds << " seconds of settling at 50 Hz"
+              << std::endl;
 
     EXPECT_LT(avg_cpu, 60.0) << "Average CPU utilization too high";
     EXPECT_LT(max_cpu, 70.0) << "Peak CPU utilization exceeds limit";

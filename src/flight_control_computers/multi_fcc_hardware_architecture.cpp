@@ -517,7 +517,7 @@ StatusCode FCCHardwareInstance::sendCrossChannelData(const CrossChannelData& dat
 
 StatusCode FCCHardwareInstance::receiveCrossChannelData(int source_instance, 
                                                        CrossChannelData& data) {
-    return cross_channel_link_->receiveCrossChannelData(source_instance, data, 100.0);
+    return cross_channel_link_->receiveCrossChannelData(source_instance, data, 0.0);
 }
 
 StatusCode FCCHardwareInstance::synchronize(const ChannelSyncData& sync_data) {

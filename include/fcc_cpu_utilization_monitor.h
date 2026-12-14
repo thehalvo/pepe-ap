@@ -20,7 +20,7 @@ namespace ap {
  */
 struct CpuUtilizationSample {
     TimePoint timestamp;
-    double utilization_percent;     // 0-100%
+    double utilization_percent;     // Percent of one execution processor, capped at 100.
     double core_utilizations[8];    // Per-core utilization (up to 8 cores)
     size_t active_cores;
     double memory_usage_percent;

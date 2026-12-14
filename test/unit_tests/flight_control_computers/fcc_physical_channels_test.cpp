@@ -3,8 +3,10 @@
 #include "multi_fcc_hardware_architecture.h"
 #include "test_utils.h"
 #include <gtest/gtest.h>
+#include <atomic>
 #include <chrono>
 #include <limits>
+#include <thread>
 #include <vector>
 
 namespace ap {
@@ -447,6 +449,160 @@ TEST(FCCPhysicalChannelsTest, CrossChannelLinkTransfersChannelData) {
     EXPECT_TRUE(received.valid);
 
     architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, MissingCrossChannelFrameReturnsWithinCycleDeadline) {
+    RecordProperty("requirements", "PR-FCC-01 IR-FCC-05 VR-FCC-04");
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    CrossChannelData received;
+    const auto receive_start = std::chrono::steady_clock::now();
+    const StatusCode receive_status =
+        architecture.getInstance(1)->receiveCrossChannelData(0, received);
+    const auto receive_duration = std::chrono::steady_clock::now() - receive_start;
+
+    EXPECT_EQ(receive_status, StatusCode::ERROR_TIMEOUT);
+    EXPECT_LT(receive_duration, std::chrono::milliseconds(20));
+
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, WrongSourceFrameRemainsAvailableForExpectedPeer) {
+    RecordProperty("requirements", "PR-FCC-01 IR-FCC-05 SR-FCC-02 VR-FCC-04");
+    MultiFCCHardwareArchitecture architecture(
+        3, FCCHardwareExecutionMode::SIMULATION);
+    std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1), makeHardwareConfig(2)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    CrossChannelData sent;
+    sent.input_sequence = 42;
+    sent.commands.valid = true;
+    sent.valid = true;
+    ASSERT_EQ(architecture.getInstance(0)->sendCrossChannelData(sent),
+              StatusCode::SUCCESS);
+
+    CrossChannelData received;
+    const auto receive_start = std::chrono::steady_clock::now();
+    const StatusCode wrong_source_status =
+        architecture.getInstance(1)->receiveCrossChannelData(2, received);
+    const auto receive_duration = std::chrono::steady_clock::now() - receive_start;
+
+    EXPECT_EQ(wrong_source_status, StatusCode::ERROR_TIMEOUT);
+    EXPECT_LT(receive_duration, std::chrono::milliseconds(20));
+    const auto valid_receive_start = std::chrono::steady_clock::now();
+    const StatusCode valid_source_status =
+        architecture.getInstance(1)->receiveCrossChannelData(0, received);
+    const auto valid_receive_duration =
+        std::chrono::steady_clock::now() - valid_receive_start;
+    EXPECT_EQ(valid_source_status, StatusCode::SUCCESS);
+    EXPECT_LT(valid_receive_duration, std::chrono::milliseconds(20));
+    EXPECT_EQ(received.input_sequence, sent.input_sequence);
+    EXPECT_TRUE(received.commands.valid);
+    EXPECT_TRUE(received.valid);
+
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, CrossChannelFrameValidationRemainsEnforced) {
+    RecordProperty("requirements", "IR-FCC-05 SR-FCC-02 VR-FCC-04");
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    CrossChannelData invalid;
+    invalid.mode_commands.active_mode =
+        static_cast<AutopilotMode>(std::numeric_limits<int>::max());
+    ASSERT_EQ(architecture.getInstance(0)->sendCrossChannelData(invalid),
+              StatusCode::SUCCESS);
+
+    CrossChannelData received;
+    EXPECT_EQ(architecture.getInstance(1)->receiveCrossChannelData(0, received),
+              StatusCode::ERROR_INVALID_STATE);
+
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, ConcurrentLinkHealthReadsDoNotHideQueuedFrames) {
+    RecordProperty("requirements", "PR-FCC-01 IR-FCC-05 VR-FCC-04");
+    constexpr int sender_id = 12000;
+    constexpr int receiver_id = 12001;
+    constexpr int health_peer_count = 32;
+
+    CrossChannelLinkConfig link_config;
+    CrossChannelDataLink sender(sender_id, link_config);
+    CrossChannelDataLink receiver(receiver_id, link_config);
+    ASSERT_EQ(sender.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.connect(receiver_id), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.connect(sender_id), StatusCode::SUCCESS);
+
+    std::vector<std::unique_ptr<CrossChannelDataLink>> health_peers;
+    health_peers.reserve(health_peer_count);
+    for (int peer_index = 0; peer_index < health_peer_count; ++peer_index) {
+        const int peer_id = receiver_id + peer_index + 1;
+        auto peer = std::make_unique<CrossChannelDataLink>(
+            peer_id, link_config);
+        ASSERT_EQ(peer->initialize(), StatusCode::SUCCESS);
+        ASSERT_EQ(receiver.connect(peer_id), StatusCode::SUCCESS);
+        health_peers.push_back(std::move(peer));
+    }
+
+    std::atomic<bool> run_health_reads{true};
+    std::atomic<bool> topology_valid{true};
+    std::atomic<uint64_t> health_read_count{0};
+    std::thread health_reader([&] {
+        while (run_health_reads.load(std::memory_order_acquire)) {
+            const auto connected_channels = receiver.getConnectedChannels();
+            if (connected_channels.size() !=
+                static_cast<size_t>(health_peer_count + 1)) {
+                topology_valid.store(false, std::memory_order_release);
+            }
+            for (const int remote_id : connected_channels) {
+                if (!receiver.isLinkHealthy(remote_id)) {
+                    topology_valid.store(false, std::memory_order_release);
+                }
+            }
+            health_read_count.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    while (health_read_count.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
+
+    bool all_frames_received = true;
+    for (uint64_t sequence = 1; sequence <= 2000; ++sequence) {
+        CrossChannelData sent;
+        sent.input_sequence = sequence;
+        sent.commands.valid = true;
+        sent.valid = true;
+        if (sender.sendCrossChannelData(sent, receiver_id) != StatusCode::SUCCESS) {
+            all_frames_received = false;
+            break;
+        }
+
+        CrossChannelData received;
+        if (receiver.receiveCrossChannelData(sender_id, received, 0.0) !=
+                StatusCode::SUCCESS ||
+            received.input_sequence != sequence) {
+            all_frames_received = false;
+            break;
+        }
+    }
+
+    run_health_reads.store(false, std::memory_order_release);
+    health_reader.join();
+
+    EXPECT_TRUE(topology_valid.load(std::memory_order_acquire));
+    EXPECT_TRUE(all_frames_received);
+    EXPECT_GT(health_read_count.load(std::memory_order_acquire), 0U);
 }
 
 }

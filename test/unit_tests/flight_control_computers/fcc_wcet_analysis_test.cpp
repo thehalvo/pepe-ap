@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 #include <chrono>
+#include <cmath>
 #include <thread>
 #include <sstream>
 
@@ -389,7 +390,7 @@ TEST_F(FCCWCETAnalysisTest, CompliancePercentageCalculation) {
 }
 
 TEST_F(FCCWCETAnalysisTest, MeasuresCompletedCyclesAndResetsBetweenRuns) {
-    RecordProperty("requirements", "PR-FCC-01 DR-FCC-04 VR-FCC-03 CR-PT-05");
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 DR-FCC-04 VR-FCC-03 CR-PT-05");
     ASSERT_EQ(fcc_->enableWCETAnalysis(), StatusCode::OK);
     // A one nanosecond analysis limit exercises reporting without delaying control.
     fcc_->registerWCETRequirement("FCC_ControlLoop", 1.0, DAL::A);
@@ -420,7 +421,11 @@ TEST_F(FCCWCETAnalysisTest, MeasuresCompletedCyclesAndResetsBetweenRuns) {
     const auto observation = delays->getWorstCaseDelay();
     EXPECT_EQ(observation.sensor_input_time, input.timestamp);
     EXPECT_GT(observation.actuator_output_time, input.timestamp);
-    EXPECT_EQ(observation.total_delay, fcc_->getInputToOutputLatency());
+    EXPECT_TRUE(std::isfinite(observation.total_delay));
+    const double expected_delay = std::chrono::duration<double, std::milli>(
+        observation.actuator_output_time - observation.sensor_input_time).count();
+    EXPECT_EQ(observation.total_delay, expected_delay);
+    EXPECT_TRUE(std::isnan(fcc_->getInputToOutputLatency()));
     EXPECT_EQ(monitors->getPerformanceMonitor()->getLostObservationCount(), 0U);
     const auto stats = fcc_->getWCETStatistics();
     EXPECT_GE(stats.at("total_samples"), 3.0);

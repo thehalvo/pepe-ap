@@ -519,7 +519,7 @@ public:
 
     /**
      * @brief Get the current CPU utilization
-     * @return Measured process CPU time as a percentage of available processor capacity
+     * @return Process CPU time as a percentage of one execution processor, capped at 100 percent
      */
     double getCpuUtilization() const;
     
@@ -568,8 +568,8 @@ public:
     Degrees getHeadingTrackingError() const;
     
     /**
-     * @brief Get input-to-output latency
-     * @return Latency in milliseconds
+     * @brief Get sensor to actuator latency
+     * @return Latency in milliseconds, or NaN when no current accepted measurement exists
      */
     Milliseconds getInputToOutputLatency() const;
     

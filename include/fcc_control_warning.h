@@ -26,14 +26,20 @@ public:
         return config;
     }
 
-    bool update(bool published, bool in_safe_state, const FCCActuatorDelivery& delivery,
-                TimePoint now) {
+    static bool hasCurrentDelivery(const FCCActuatorDelivery& delivery,
+                                   TimePoint now) {
         constexpr auto timeout = std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS);
-        const bool current = delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+        return delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
             delivery.channel_mask != 0 && delivery.input_sequence != 0 &&
             delivery.sample_time != TimePoint{} && delivery.sample_time <= delivery.command_time &&
             delivery.command_time <= delivery.accepted_at && delivery.accepted_at <= now &&
             now < delivery.valid_until && now - delivery.accepted_at < timeout;
+    }
+
+    bool update(bool published, bool in_safe_state, const FCCActuatorDelivery& delivery,
+                TimePoint now) {
+        constexpr auto timeout = std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS);
+        const bool current = hasCurrentDelivery(delivery, now);
 
         // The watchdog interval tolerates an ordinary gap between releases.
         // Only a fresh vote accepted after the failure can end an alert.

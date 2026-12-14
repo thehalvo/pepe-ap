@@ -277,6 +277,7 @@ private:
         fcc.autopilot_commands_ = {};
         fcc.control_commands_ = {};
         fcc.actuator_delivery_ = {};
+        fcc.latency_measurement_valid_.store(false, std::memory_order_release);
         if (result.accepted_at == TimePoint{} || !permit()) return;
         FCCActuatorDelivery accepted;
         accepted.source = FCCActuatorSource::SAFE_STATE;
@@ -1373,6 +1374,7 @@ StatusCode FlightControlComputer::rejectSensorInput(StatusCode status) {
     sensor_input_rejected_ = true;
     autopilot_commands_ = {};
     control_commands_ = {};
+    latency_measurement_valid_.store(false, std::memory_order_release);
     if (actuator_delivery_.source != FCCActuatorSource::SAFE_STATE) {
         actuator_delivery_ = {};
     }
@@ -2003,7 +2005,8 @@ bool FlightControlComputer::isHealthy() const {
     }
     
     // Check timing requirements
-    if (latency_measurement_valid_ && !validateLatencyRequirement()) {
+    const Milliseconds latency = getInputToOutputLatency();
+    if (std::isfinite(latency) && latency > LOOP_DELAY_REQUIREMENT) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, "FCC timing warning: Loop delay exceeds 40ms requirement");
     }
     
@@ -2158,6 +2161,7 @@ void FlightControlComputer::controlLoop() {
             getAutopilotRTOSScheduler().areTasksRunning())) {
         steady_clock::duration execution_time{};
         double execution_time_ms = 0.0;
+        bool new_sensor_sample = false;
         {
         // Record timing breakdown
         FCCTimingValidation::FCCTimingBreakdown timing_breakdown{};
@@ -2534,6 +2538,10 @@ void FlightControlComputer::controlLoop() {
         };
         const bool owns_release = actuator_dispatcher_->takeControl();
         if (!owns_release) {
+            {
+                std::lock_guard<std::mutex> lock(data_mutex_);
+                latency_measurement_valid_.store(false, std::memory_order_release);
+            }
             if (running_) checkAndEnterSafeState(SafeStateEntryCondition::TIMING_VIOLATION);
         } else {
             ActuatorDispatcher::Result result;
@@ -2554,6 +2562,26 @@ void FlightControlComputer::controlLoop() {
             std::lock_guard<std::mutex> lock(data_mutex_);
             if (result.accepted_at != TimePoint{} && commit_permitted()) {
                 actuator_sent = result.accepted_at;
+                const bool current_sensor_delivery = !safe_request &&
+                    sensor_data_available && !sensor_input_rejected &&
+                    sensor_processing_status == StatusCode::OK && trusted_state &&
+                    sensor_data_timestamp <= actuator_sent;
+                new_sensor_sample = current_sensor_delivery &&
+                    sensor_data_timestamp > last_latency_sensor_timestamp;
+                if (new_sensor_sample) {
+                    const double total_delay = duration<double, std::milli>(
+                        actuator_sent - sensor_data_timestamp).count();
+                    current_input_output_latency_.store(
+                        static_cast<Milliseconds>(total_delay), std::memory_order_relaxed);
+                    timing_breakdown.totalLoopDelay = total_delay;
+                    timing_breakdown.sensorInputTime = sensor_data_timestamp;
+                    timing_breakdown.loopDelayMeasured = true;
+                    last_latency_sensor_timestamp = sensor_data_timestamp;
+                }
+                latency_measurement_valid_.store(
+                    current_sensor_delivery &&
+                    sensor_data_timestamp == last_latency_sensor_timestamp,
+                    std::memory_order_release);
                 FCCActuatorDelivery accepted;
                 accepted.source = source;
                 accepted.channel_mask = channel_mask;
@@ -2575,6 +2603,7 @@ void FlightControlComputer::controlLoop() {
                 // An orderly stop revokes delivery and preserves the last completed
                 // command for diagnostics. A cancelled release cannot replace it.
                 actuator_delivery_ = {};
+                latency_measurement_valid_.store(false, std::memory_order_release);
                 autopilot_commands_ = {};
                 control_commands_ = {};
             }
@@ -2660,21 +2689,7 @@ void FlightControlComputer::controlLoop() {
         }
         cpu_utilization_measurement_valid_ = processor_sample.has_value();
 
-        // Calculate end-to-end loop delay (sensor timestamp to actuator command)
-        const bool new_sensor_sample = !safe_request && sensor_data_available && !sensor_input_rejected &&
-            sensor_processing_status == StatusCode::OK && actuator_sent != TimePoint{} &&
-            sensor_data_timestamp > last_latency_sensor_timestamp && sensor_data_timestamp <= actuator_sent;
-        timing_breakdown.loopDelayMeasured = new_sensor_sample;
-        if (new_sensor_sample) {
-            const double total_delay = duration<double, std::milli>(
-                actuator_sent - sensor_data_timestamp).count();
-            current_input_output_latency_ = static_cast<Milliseconds>(total_delay);
-            latency_measurement_valid_.store(true, std::memory_order_release);
-            timing_breakdown.totalLoopDelay = total_delay;
-            timing_breakdown.sensorInputTime = sensor_data_timestamp;
-            last_latency_sensor_timestamp = sensor_data_timestamp;
-        }
-        
+        // Historical delay samples are recorded once when their delivery is accepted.
         if (cpu_utilization_measurement_valid_ &&
             cpu_utilization_.load(std::memory_order_relaxed) > CPU_UTILIZATION_THRESHOLD &&
             !cpu_utilization_event_latched_.exchange(true, std::memory_order_relaxed)) {
@@ -2687,14 +2702,14 @@ void FlightControlComputer::controlLoop() {
                    cpu_utilization_.load(std::memory_order_relaxed) <= CPU_UTILIZATION_THRESHOLD) {
             cpu_utilization_event_latched_.store(false, std::memory_order_relaxed);
         }
-        if (sensor_data_timestamp != TimePoint() &&
+        if (latency_measurement_valid_.load(std::memory_order_acquire) &&
             current_input_output_latency_.load(std::memory_order_relaxed) > 40.0 &&
             !input_output_latency_event_latched_.exchange(true, std::memory_order_relaxed)) {
             safety_event_recorder_.tryRecord({
                 FCCSafetyEventCode::INPUT_OUTPUT_LATENCY_LIMIT_EXCEEDED,
                 static_cast<uint32_t>(cycle_id),
                 current_input_output_latency_.load(std::memory_order_relaxed), 40.0});
-        } else if (sensor_data_timestamp == TimePoint() ||
+        } else if (!latency_measurement_valid_.load(std::memory_order_acquire) ||
                    current_input_output_latency_.load(std::memory_order_relaxed) <= 40.0) {
             input_output_latency_event_latched_.store(false, std::memory_order_relaxed);
         }
@@ -3197,7 +3212,21 @@ Degrees FlightControlComputer::getHeadingTrackingError() const {
 
 // Get input-to-output latency
 Milliseconds FlightControlComputer::getInputToOutputLatency() const {
-    return current_input_output_latency_.load();
+    const Milliseconds unavailable = std::numeric_limits<Milliseconds>::quiet_NaN();
+    if (!running_.load(std::memory_order_acquire) ||
+        !latency_measurement_valid_.load(std::memory_order_acquire)) {
+        return unavailable;
+    }
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (!running_.load(std::memory_order_acquire) ||
+        !latency_measurement_valid_.load(std::memory_order_acquire) ||
+        !deliveryCurrentUnlocked() ||
+        actuator_delivery_.source != FCCActuatorSource::CHANNEL_VOTE ||
+        actuator_delivery_.sample_time == TimePoint{}) {
+        return unavailable;
+    }
+    return current_input_output_latency_.load(std::memory_order_relaxed);
 }
 
 // Validate altitude hold accuracy meets ±50 ft requirement
@@ -3251,11 +3280,7 @@ bool FlightControlComputer::validateHeadingAccuracy() const {
 bool FlightControlComputer::validateLatencyRequirement() const {
     AP_REQUIREMENT_TRACE("FCC-1.2.1", "Validate total loop delay ≤ 40ms");
     
-    // The cycle writer reports each delay once. Reading status must not count it again.
-    if (!latency_measurement_valid_.load(std::memory_order_acquire)) {
-        return false;
-    }
-    const Milliseconds latency = current_input_output_latency_.load();
+    const Milliseconds latency = getInputToOutputLatency();
     return std::isfinite(latency) && latency >= 0.0 && latency <= LOOP_DELAY_REQUIREMENT;
 }
 
@@ -3349,7 +3374,8 @@ void FlightControlComputer::checkComplianceThresholds() {
                       "Performance degradation may be required due to high CPU utilization");
     }
     
-    if (latency_measurement_valid_ && !validateLatencyRequirement()) {
+    const Milliseconds latency = getInputToOutputLatency();
+    if (std::isfinite(latency) && latency > LOOP_DELAY_REQUIREMENT) {
         AP_FCC_WARNING(FCCErrors::TIMING_REQUIREMENT_VIOLATION,
                       "Measured sensor to actuator delay exceeds the permitted limit");
     }
@@ -4589,7 +4615,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     // Performance metrics
     status.cpu_utilization = cpu_utilization_.load();
     status.last_cycle_time = last_cycle_time_.load();
-    status.input_output_latency = current_input_output_latency_.load();
+    status.input_output_latency = getInputToOutputLatency();
 
     // Protection status
     status.envelope_protection_active = (fep_ && fep_->isProtectionActive());

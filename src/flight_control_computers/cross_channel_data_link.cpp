@@ -101,7 +101,7 @@ StatusCode CrossChannelDataLink::connect(int remote_channel_id) {
         }
     }
 
-    std::lock_guard<std::mutex> lock(queue_mutex_);
+    std::scoped_lock lock(topology_mutex_, metrics_mutex_);
     if (std::find(connected_channels_.begin(), connected_channels_.end(),
                   remote_channel_id) == connected_channels_.end()) {
         connected_channels_.push_back(remote_channel_id);
@@ -112,7 +112,7 @@ StatusCode CrossChannelDataLink::connect(int remote_channel_id) {
 }
 
 StatusCode CrossChannelDataLink::disconnect(int remote_channel_id) {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
+    std::scoped_lock lock(topology_mutex_, metrics_mutex_);
     auto it = std::find(connected_channels_.begin(), connected_channels_.end(),
                         remote_channel_id);
     if (it == connected_channels_.end()) {
@@ -157,13 +157,26 @@ StatusCode CrossChannelDataLink::receiveCrossChannelData(
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    std::unique_lock<std::mutex> lock(queue_mutex_);
+    const bool poll_only = timeout_ms <= 0.0;
+    std::unique_lock<std::mutex> lock(queue_mutex_, std::defer_lock);
+    if (poll_only) {
+        if (!lock.try_lock()) {
+            return running_ ? StatusCode::ERROR_TIMEOUT
+                            : StatusCode::ERROR_NOT_INITIALIZED;
+        }
+    } else {
+        lock.lock();
+    }
     const auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::duration<double, std::milli>(std::max(0.0, timeout_ms)));
     const auto deadline = std::chrono::steady_clock::now() + timeout;
 
     while (true) {
         if (incoming_queue_.empty()) {
+            if (poll_only) {
+                return running_ ? StatusCode::ERROR_TIMEOUT
+                                : StatusCode::ERROR_NOT_INITIALIZED;
+            }
             if (queue_cv_.wait_until(lock, deadline, [this] {
                     return !incoming_queue_.empty() || !running_.load();
                 }) == false) {
@@ -203,7 +216,7 @@ StatusCode CrossChannelDataLink::receiveCrossChannelData(
             return decoded ? StatusCode::SUCCESS : StatusCode::ERROR_INVALID_STATE;
         }
 
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (poll_only || std::chrono::steady_clock::now() >= deadline) {
             return StatusCode::ERROR_TIMEOUT;
         }
 
@@ -315,13 +328,13 @@ bool CrossChannelDataLink::isLinkHealthy(int remote_channel_id) const {
     if (!running_) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(queue_mutex_);
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     return std::find(connected_channels_.begin(), connected_channels_.end(),
                      remote_channel_id) != connected_channels_.end();
 }
 
 std::vector<int> CrossChannelDataLink::getConnectedChannels() const {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
+    std::lock_guard<std::mutex> lock(topology_mutex_);
     return connected_channels_;
 }
 
