@@ -9,6 +9,9 @@ namespace ap {
 StatusCode FMSInterface::insertWaypoint(const Waypoint& waypoint, uint32_t insert_index) {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (routeControlledExternallyUnlocked()) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
     if (!active_flight_plan_.is_active) {
         return StatusCode::ERROR_INVALID_STATE;
     }
@@ -35,6 +38,9 @@ StatusCode FMSInterface::insertWaypoint(const Waypoint& waypoint, uint32_t inser
 StatusCode FMSInterface::deleteWaypoint(uint32_t waypoint_index) {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (routeControlledExternallyUnlocked()) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
     if (!active_flight_plan_.is_active) {
         return StatusCode::ERROR_INVALID_STATE;
     }
@@ -163,6 +169,9 @@ StatusCode FMSInterface::activateEmergencyNavigation(const std::string& emergenc
 StatusCode FMSInterface::activateDirectToNavigation(const Waypoint& target_waypoint) {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (routeControlledExternallyUnlocked()) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
     if (!active_flight_plan_.is_active ||
         active_flight_plan_.active_waypoint_index >= active_flight_plan_.waypoints.size()) {
         return StatusCode::ERROR_INVALID_STATE;

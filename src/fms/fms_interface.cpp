@@ -84,6 +84,9 @@ StatusCode FMSInterface::initialize() {
 
 StatusCode FMSInterface::loadFlightPlan(const FlightPlan& flight_plan) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (routeControlledExternallyUnlocked()) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
     return loadFlightPlanUnlocked(flight_plan, 0);
 }
 
@@ -94,6 +97,13 @@ StatusCode FMSInterface::loadExternalFlightPlan(
         return StatusCode::INVALID_PARAMETER;
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    if (active_plan_is_external_) {
+        const uint16_t revision_delta = static_cast<uint16_t>(
+            revision - active_external_plan_revision_);
+        if (revision_delta == 0 || revision_delta >= 0x8000U) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+    }
     return loadFlightPlanUnlocked(flight_plan, revision);
 }
 
@@ -608,7 +618,7 @@ StatusCode FMSInterface::proceedToNextWaypointUnlocked() {
     if (!system_status_.flight_plan_active) {
         return StatusCode::ERROR_NOT_FOUND;
     }
-    if (external_navigation_guidance_enabled_ && active_plan_is_external_) {
+    if (routeControlledExternallyUnlocked()) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
 
@@ -679,7 +689,7 @@ StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
     updateWaypointEstimates(current_state);
     
     // Check for waypoint sequencing
-    if (!(external_navigation_guidance_enabled_ && active_plan_is_external_) &&
+    if (!routeControlledExternallyUnlocked() &&
         current_position_.position_valid && checkWaypointSequencing(current_position_)) {
         proceedToNextWaypointUnlocked();
     }

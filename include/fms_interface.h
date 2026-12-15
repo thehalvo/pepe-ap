@@ -478,6 +478,10 @@ private:
     StatusCode loadFlightPlanUnlocked(
         const FlightPlan& flight_plan,
         uint16_t external_revision);
+
+    bool routeControlledExternallyUnlocked() const {
+        return external_navigation_guidance_enabled_ && active_plan_is_external_;
+    }
     
     /**
      * @brief Validate flight plan waypoint sequence

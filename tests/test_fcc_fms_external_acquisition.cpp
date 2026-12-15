@@ -351,6 +351,20 @@ TEST_F(FCCFMSExternalAcquisitionTest, ExternalGuidanceSequencesOnlyTheNextLeg) {
     EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 0U);
     EXPECT_EQ(fms_->proceedToNextWaypoint(), StatusCode::ERROR_ACCESS_DENIED);
 
+    Waypoint local_waypoint = plan.waypoints[1];
+    local_waypoint.identifier = "LOCAL";
+    local_waypoint.position.latitude_degrees = 38.0;
+    local_waypoint.position.longitude_degrees = -115.0;
+    EXPECT_EQ(fms_->insertWaypoint(local_waypoint, 1), StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fms_->deleteWaypoint(2), StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fms_->activateDirectToNavigation(local_waypoint),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fms_->loadFlightPlan(makeFlightPlan("LOCAL01")),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(fms_->loadExternalFlightPlan(plan, 1), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(fms_->getActiveFlightPlan().waypoints.size(), plan.waypoints.size());
+    EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 0U);
+
     sendGuidance(makeLateralGuidance(3.0), makeVerticalGuidance(), 2, 1, 2);
     EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 0U);
     sendGuidance(makeLateralGuidance(4.0), makeVerticalGuidance(), 3, 1, 1);
