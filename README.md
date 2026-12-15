@@ -218,7 +218,7 @@ flowchart TD
     R -->|No| X["No acknowledgement for this attempt"]
 ```
 
-One healthy channel can still contribute a valid vote. For a delivery issue, inspect [`FCCActuatorDelivery`](include/flight_control_computer.h). Its `source` distinguishes `CHANNEL_VOTE` from `SAFE_STATE`, `channel_mask` identifies contributors and `accepted_at` records actuator acceptance. The printed command alone cannot tell you whether delivery succeeded. [`FCCControlWarning`](include/fcc_control_warning.h) uses the receipt, state availability and safe state status to raise or clear `FCC FAIL`.
+One healthy channel can still contribute a valid vote. The parent FCC sends the final deflections to both physical actuator managers. For a delivery issue, inspect [`FCCActuatorDelivery`](include/flight_control_computer.h). Its `channel_mask` identifies the voting channels. The independent `actuator_path_mask` and `actuator_fault_mask` identify which managers accepted or missed the complete frame. Bit zero represents the primary manager and bit one represents the secondary manager. The `source` distinguishes `CHANNEL_VOTE` from `SAFE_STATE`, and `accepted_at` records the last acceptance. [`FCCControlWarning`](include/fcc_control_warning.h) uses the receipt, state availability and safe state status to raise or clear `FCC FAIL`.
 
 ### Timing
 

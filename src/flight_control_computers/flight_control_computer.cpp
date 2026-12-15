@@ -96,6 +96,8 @@ struct FlightControlComputer::ActuatorDispatcher {
     struct Result {
         TimePoint command_time{};
         TimePoint accepted_at{};
+        uint32_t actuator_path_mask = 0;
+        uint32_t actuator_fault_mask = 0;
         int channel = -1;
         bool failed = false;
     };
@@ -104,6 +106,9 @@ struct FlightControlComputer::ActuatorDispatcher {
         stopping = false;
         armed = false;
         claimed = false;
+        if (last_source != FCCActuatorSource::NONE) {
+            path_requires_transfer_.fill(true);
+        }
         // A restart does not reset accepted surface positions or their owner.
         timer = std::thread(&ActuatorDispatcher::monitor, this);
     }
@@ -180,45 +185,62 @@ struct FlightControlComputer::ActuatorDispatcher {
             ? channels != 3U
             : last_source != source || (!safe && (last_channels != channels ||
                 failover_count != fcc.last_physical_failover_count_));
-        const bool physical = fcc.physical_actuators_.front() != nullptr;
-        const int preferred = fcc.active_actuator_channel_.load();
-        for (int attempt = 0; attempt < (physical ? 2 : 1); ++attempt) {
+        const bool physical = fcc.physical_actuators_[0] != nullptr ||
+                              fcc.physical_actuators_[1] != nullptr;
+        const int preferred = fcc.active_actuator_channel_.load() == 1 ? 1 : 0;
+        const int attempt_count = physical ? 2 : 1;
+        for (int attempt = 0; attempt < attempt_count; ++attempt) {
             const int channel = attempt == 0 ? preferred : 1 - preferred;
-            if (physical && !safe && !(channels & FCCChannelVote::channelBit(channel))) continue;
-            auto* manager = physical ? fcc.physical_actuators_[channel].get()
-                                    : fcc.control_surface_actuator_manager_.get();
-            if (!manager || !permit()) break;
-            const bool switching = physical && (channel != preferred ||
-                (reference_channel >= 0 && reference_channel != channel));
-            const auto started = std::chrono::steady_clock::now();
-            const auto status = manager->trySendCommands(frame, transfer || switching,
-                switching && reference ? &*reference : nullptr, permit);
-            const auto accepted = std::chrono::steady_clock::now();
-            if (physical) {
-                // A partial batch affects the position reference only.
-                if (const auto latest = manager->getFailoverReference();
-                    latest && (!reference || latest->timestamp > reference->timestamp)) {
-                    reference = latest;
-                    reference_channel = channel;
+            const uint32_t path_bit = physical ? FCCChannelVote::channelBit(channel) : 1U;
+            auto* manager = physical
+                ? fcc.physical_actuators_[channel].get()
+                : fcc.control_surface_actuator_manager_.get();
+            if (!manager || !permit()) {
+                result.actuator_fault_mask |= path_bit;
+                if (physical) path_requires_transfer_[channel] = true;
+                continue;
+            }
+
+            std::optional<ControlSurfaceDeflections> accepted_reference;
+            if (physical && path_requires_transfer_[channel]) {
+                const auto& peer = fcc.physical_actuators_[1 - channel];
+                if (peer) accepted_reference = peer->getLastAcceptedDeflections();
+                const auto now = std::chrono::steady_clock::now();
+                if (accepted_reference &&
+                    (accepted_reference->timestamp == TimePoint{} ||
+                     accepted_reference->timestamp > now ||
+                     now - accepted_reference->timestamp >=
+                         std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS))) {
+                    accepted_reference.reset();
                 }
             }
+
+            const auto started = std::chrono::steady_clock::now();
+            const auto status = manager->trySendCommands(
+                frame, transfer || (physical && path_requires_transfer_[channel]),
+                accepted_reference ? &*accepted_reference : nullptr, permit);
+            const auto accepted = std::chrono::steady_clock::now();
             const auto receipt = status == StatusCode::OK
                 ? manager->getLastAcceptedDeflections() : std::nullopt;
             if (!receipt || receipt->timestamp < started || receipt->timestamp > accepted) {
-                result.failed = permit();
+                result.actuator_fault_mask |= path_bit;
+                if (physical) path_requires_transfer_[channel] = true;
                 fcc.safety_event_recorder_.tryRecord({
                     FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE, event_cycle,
-                    static_cast<double>(static_cast<int>(status)), physical ? channel : -1.0});
-                if (!result.failed) break;
+                    static_cast<double>(static_cast<int>(status)),
+                    physical ? static_cast<double>(channel) : -1.0});
                 continue;
             }
-            result.failed = false;
-            if (!permit()) break;
-            result.command_time = receipt->timestamp;
-            result.accepted_at = accepted;
-            if (physical) result.channel = channel;
-            break;
+
+            result.actuator_path_mask |= path_bit;
+            if (physical) path_requires_transfer_[channel] = false;
+            result.accepted_at = std::max(result.accepted_at, accepted);
+            if (result.command_time == TimePoint{}) {
+                result.command_time = receipt->timestamp;
+                if (physical) result.channel = channel;
+            }
         }
+        result.failed = result.actuator_path_mask == 0U && permit();
         return result;
     }
 
@@ -282,6 +304,8 @@ private:
         FCCActuatorDelivery accepted;
         accepted.source = FCCActuatorSource::SAFE_STATE;
         accepted.cycle_id = cycle;
+        accepted.actuator_path_mask = result.actuator_path_mask;
+        accepted.actuator_fault_mask = result.actuator_fault_mask;
         accepted.actuator_channel = result.channel;
         accepted.command_time = result.command_time;
         accepted.accepted_at = result.accepted_at;
@@ -302,8 +326,7 @@ private:
     TimePoint expires{};
     uint32_t last_channels = 0;
     FCCActuatorSource last_source = FCCActuatorSource::NONE;
-    std::optional<ControlSurfaceDeflections> reference;
-    int reference_channel = -1;
+    std::array<bool, 2> path_requires_transfer_{};
 };
 
 namespace {
@@ -732,15 +755,24 @@ StatusCode FlightControlComputer::initialize() {
         ControlSurfaceType::RUDDER_UPPER
     };
 
-    const bool actuator_configuration_valid =
-        control_surface_actuator_manager_ &&
-        control_surface_actuator_manager_->getConfiguredActuatorCount() >=
-            active_surface_types.size() * 2 &&
-        std::all_of(
-            active_surface_types.begin(), active_surface_types.end(),
-            [this](ControlSurfaceType surface_type) {
-                return control_surface_actuator_manager_->hasRedundantPath(surface_type);
-            });
+    const auto hasActiveSurfaceConfiguration = [&](
+        const std::shared_ptr<ControlSurfaceActuatorManager>& manager) {
+        return manager &&
+            manager->getConfiguredActuatorCount() >= active_surface_types.size() * 2 &&
+            std::all_of(
+                active_surface_types.begin(), active_surface_types.end(),
+                [&](ControlSurfaceType surface_type) {
+                    return manager->hasRedundantPath(surface_type);
+                });
+    };
+    const bool physical_output_configured =
+        physical_actuators_[0] != nullptr || physical_actuators_[1] != nullptr;
+    const bool actuator_configuration_valid = physical_output_configured
+        ? physical_actuators_[0] && physical_actuators_[1] &&
+              physical_actuators_[0] != physical_actuators_[1] &&
+              hasActiveSurfaceConfiguration(physical_actuators_[0]) &&
+              hasActiveSurfaceConfiguration(physical_actuators_[1])
+        : hasActiveSurfaceConfiguration(control_surface_actuator_manager_);
 
     if (!actuator_configuration_valid) {
         AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
@@ -748,11 +780,22 @@ StatusCode FlightControlComputer::initialize() {
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
 
-    status = control_surface_actuator_manager_->initialize();
-    if (status != StatusCode::OK) {
-        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                    "Failed to initialize control surface actuator manager");
-        return status;
+    if (physical_output_configured) {
+        for (const auto& manager : physical_actuators_) {
+            status = manager->initialize();
+            if (status != StatusCode::OK) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                            "Failed to initialize a physical actuator manager");
+                return status;
+            }
+        }
+    } else {
+        status = control_surface_actuator_manager_->initialize();
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                        "Failed to initialize control surface actuator manager");
+            return status;
+        }
     }
 
     bool physical_actuators_required = false;
@@ -760,11 +803,24 @@ StatusCode FlightControlComputer::initialize() {
         std::lock_guard<std::mutex> lock(hardware_mutex_);
         physical_actuators_required = hardware_required_at_startup_;
     }
-    if (physical_actuators_required &&
-        !control_surface_actuator_manager_->hasIndependentPhysicalPaths()) {
+    const bool physical_paths_verified = physical_output_configured
+        ? physical_actuators_[0] && physical_actuators_[1] &&
+              physical_actuators_[0]->hasIndependentPhysicalPaths() &&
+              physical_actuators_[1]->hasIndependentPhysicalPaths() &&
+              physical_actuators_[0]->hasOperationalPathToEachSurface() &&
+              physical_actuators_[1]->hasOperationalPathToEachSurface()
+        : control_surface_actuator_manager_->hasIndependentPhysicalPaths() &&
+              control_surface_actuator_manager_->hasOperationalPathToEachSurface();
+    if (physical_actuators_required && !physical_paths_verified) {
         AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
                         "Required redundant physical control surface paths are not verified");
-        control_surface_actuator_manager_->emergencyShutdown();
+        if (physical_output_configured) {
+            for (const auto& manager : physical_actuators_) {
+                if (manager) manager->emergencyShutdown();
+            }
+        } else if (control_surface_actuator_manager_) {
+            control_surface_actuator_manager_->emergencyShutdown();
+        }
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
@@ -1591,9 +1647,9 @@ StatusCode FlightControlComputer::setMultiFCCHardwareArchitecture(
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
     std::lock_guard<std::mutex> lock(data_mutex_);
-    if (running_) {
+    if (running_ || control_surface_actuator_manager_initialized_.load()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                     "Cannot replace FCC hardware architecture while running");
+                     "Cannot replace FCC hardware after binding the actuator paths");
         return StatusCode::ALREADY_INITIALIZED;
     }
     multi_fcc_architecture_ = std::move(architecture);
@@ -2585,6 +2641,8 @@ void FlightControlComputer::controlLoop() {
                 FCCActuatorDelivery accepted;
                 accepted.source = source;
                 accepted.channel_mask = channel_mask;
+                accepted.actuator_path_mask = result.actuator_path_mask;
+                accepted.actuator_fault_mask = result.actuator_fault_mask;
                 accepted.actuator_channel = result.channel;
                 accepted.cycle_id = cycle_id;
                 accepted.command_time = result.command_time;
@@ -3444,6 +3502,33 @@ bool FlightControlComputer::validateCurrentSensorData() {
     return healthSampleFreshUnlocked(now);
 }
 
+// The voter does not own a third set of sensor connectors or power rails.
+// Read the board results from the channels that configured those devices.
+static bool channelBoardsReady(MultiFCCHardwareArchitecture& architecture,
+                               bool continuous_test, bool require_both) {
+    if (!architecture.isPhysicalRedundancyEstablished()) return false;
+    int ready = 0;
+    for (int id = 0; id < 2; ++id) {
+        const auto instance = architecture.getInstance(id);
+        if (!instance || !instance->isHardwareHealthy()) continue;
+        const auto& board = instance->getConfig().board_support_package;
+        if (!board || board->get_configuration().board_type ==
+                          autopilot::hal::BoardType::SIMULATION_BOARD) continue;
+        if (continuous_test && board->perform_continuous_built_in_test() !=
+                                   autopilot::hal::HALResult::SUCCESS) {
+            instance->reportHardwareFault();
+            continue;
+        }
+        const auto health = instance->getFCC()->getHardwareHealth();
+        if (health.board_test_passed && health.hardware_status == HardwareStatus::NORMAL &&
+            health.power_measurement_valid && health.temperature_measurement_valid &&
+            health.communication_measurement_valid) {
+            ++ready;
+        }
+    }
+    return require_both ? ready == 2 : ready > 0;
+}
+
 StatusCode FlightControlComputer::initializeHardwareInterfaces() {
     std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
@@ -3467,6 +3552,11 @@ StatusCode FlightControlComputer::initializeHardwareInterfaces() {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     };
 
+    if (hardware_required && (!platform_hal ||
+        platform_hal->get_platform() == autopilot::hal::HardwarePlatform::SIMULATION)) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Physical FCC startup requires a physical platform");
+        return mark_failure();
+    }
     if (platform_hal) {
         const auto platform_state = platform_hal->get_state();
         if (platform_state == autopilot::hal::HALState::ERROR ||
@@ -3494,13 +3584,28 @@ StatusCode FlightControlComputer::initializeHardwareInterfaces() {
         }
     }
 
+    if (hardware_required &&
+        (!multi_fcc_architecture_ || !channelBoardsReady(*multi_fcc_architecture_, false, true))) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Both physical FCC boards must pass startup checks");
+        return mark_failure();
+    }
     if (!bsp) {
         if (hardware_required) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "FCC hardware is required but no board support package is configured");
-            return mark_failure();
+            std::lock_guard<std::mutex> lock(hardware_mutex_);
+            hardware_health_.board_test_passed = true;
+            hardware_interfaces_initialized_ = true;
         }
         return StatusCode::OK;
+    }
+
+    if (hardware_required) {
+        for (int id = 0; id < 2; ++id) {
+            const auto channel = multi_fcc_architecture_->getInstance(id);
+            if (channel && channel->getConfig().board_support_package == bsp) {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC board is already owned by a channel");
+                return mark_failure();
+            }
+        }
     }
 
     const auto bsp_result = bsp->initialize();
@@ -3644,9 +3749,10 @@ HardwareStatus FlightControlComputer::checkHardwareStatus() {
     const bool communication_healthy = checkCommunicationInterfaces();
     snapshot.communication_measurement_valid = bsp && interfaces_initialized;
 
-    const bool memory_failure = bsp && !memory_valid;
+    const bool memory_failure = (bsp || hardware_required) && !memory_valid;
     const bool required_hardware_missing =
-        hardware_required && (!bsp || !interfaces_initialized);
+        hardware_required && (!interfaces_initialized || !multi_fcc_architecture_ ||
+                              !multi_fcc_architecture_->isPhysicalRedundancyEstablished());
     const bool memory_high = memory_valid && memory_usage > 85.0;
     const bool temperature_failure = bsp && !temperature_valid;
     const bool overheating = temperature_valid &&
@@ -3701,9 +3807,11 @@ BITResult FlightControlComputer::executeBuiltInTests(bool startup) {
     bool all_tests_passed = true;
 
     std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
+    bool hardware_required = false;
     {
         std::lock_guard<std::mutex> lock(hardware_mutex_);
         bsp = board_support_package_;
+        hardware_required = hardware_required_at_startup_;
     }
 
     bool board_test_passed = false;
@@ -3713,6 +3821,17 @@ BITResult FlightControlComputer::executeBuiltInTests(bool startup) {
         if (!board_test_passed) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "FCC board continuous built in test failed");
+            all_tests_passed = false;
+        }
+    }
+
+    if (hardware_required) {
+        const bool channels_ready = multi_fcc_architecture_ &&
+            (!startup || multi_fcc_architecture_->getChannelSync()->isActive()) &&
+            channelBoardsReady(*multi_fcc_architecture_, true, startup);
+        board_test_passed = (!bsp || board_test_passed) && channels_ready;
+        if (!channels_ready) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Physical FCC channel board checks failed");
             all_tests_passed = false;
         }
     }

@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    fcc->setHardwareRequiredAtStartup(false);
+    fcc->setHardwareRequiredAtStartup(!simulation_mode);
 
     auto afdm_fcc_command_interface =
         std::make_shared<AFDMFCCCommandInterface>();

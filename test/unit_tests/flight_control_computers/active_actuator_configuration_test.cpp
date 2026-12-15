@@ -1,5 +1,8 @@
 #include "control_surface_actuator_manager.h"
+#include "fcc_memory_protection_controller.h"
 #include "flight_control_computer.h"
+#include "multi_fcc_hardware_architecture.h"
+#include "test_utils.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <atomic>
@@ -7,7 +10,9 @@
 #include <functional>
 #include <future>
 #include <limits>
+#include <map>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,11 +62,11 @@ public:
         if (on_send) {
             on_send();
         }
-        return result;
+        return result.load();
     }
 
     std::function<void()> on_send;
-    StatusCode result = StatusCode::OK;
+    std::atomic<StatusCode> result{StatusCode::OK};
     size_t calls = 0;
     Degrees position = 0.0;
     std::optional<TimePoint> sample_time;
@@ -602,6 +607,266 @@ TEST(ActiveActuatorConfigurationTest, ObserversCannotPreemptActiveDelivery) {
     finished.store(true);
     EXPECT_TRUE(observer.get());
     EXPECT_EQ(rejected, 0);
+}
+
+namespace {
+namespace hal = autopilot::hal;
+using hal::HALResult;
+
+class TestPlatform final : public hal::platform::SimulationHAL {
+public:
+    explicit TestPlatform(uint32_t id) : id_(id) {}
+    hal::HardwarePlatform get_platform() const override { return hal::HardwarePlatform::X86_64; }
+    uint32_t get_unique_device_id() const override { return id_; }
+private:
+    uint32_t id_;
+};
+
+// Exercise the real board startup contract with isolated simulated devices.
+class TestBoard final : public hal::BoardSupportPackage {
+public:
+    explicit TestBoard(std::string serial) : serial_(std::move(serial)) {}
+    BoardConfiguration get_configuration() const override {
+        auto config = devices_->get_configuration();
+        config.board_type = hal::BoardType::AVIONICS_FCC;
+        config.serial_number = serial_;
+        return config;
+    }
+    HALResult initialize() override { ++starts; return devices_->initialize(); }
+    HALResult shutdown() override { return devices_->shutdown(); }
+    HALResult reset() override { return devices_->reset(); }
+    HALResult perform_power_on_self_test() override { return devices_->perform_power_on_self_test(); }
+    HALResult perform_continuous_built_in_test() override {
+        ++checks;
+        return fail_check ? HALResult::ERROR_SELF_TEST_FAILED : devices_->perform_continuous_built_in_test();
+    }
+    std::shared_ptr<hal::SensorConnector> get_sensor_connector(uint32_t id) override {
+        return devices_->get_sensor_connector(id);
+    }
+    std::shared_ptr<hal::PowerSupply> get_power_supply() override { return devices_->get_power_supply(); }
+    std::shared_ptr<hal::TemperatureMonitor> get_temperature_monitor() override {
+        return devices_->get_temperature_monitor();
+    }
+    HALResult configure_redundancy(uint32_t a, uint32_t b) override {
+        return devices_->configure_redundancy(a, b);
+    }
+    HALResult switch_to_backup_channel(uint32_t id) override { return devices_->switch_to_backup_channel(id); }
+    HALResult enable_hardware_watchdog(uint32_t ms) override { return devices_->enable_hardware_watchdog(ms); }
+    HALResult kick_hardware_watchdog() override { return devices_->kick_hardware_watchdog(); }
+    HALResult disable_hardware_watchdog() override { return devices_->disable_hardware_watchdog(); }
+    HALResult get_unique_id(uint8_t* buffer, size_t size) const override { return devices_->get_unique_id(buffer, size); }
+    HALResult get_boot_reason() const override { return devices_->get_boot_reason(); }
+    uint32_t get_reset_count() const override { return devices_->get_reset_count(); }
+    uint32_t get_operating_hours() const override { return devices_->get_operating_hours(); }
+    int starts = 0;
+    int checks = 0;
+    bool fail_check = false;
+private:
+    std::string serial_;
+    std::unique_ptr<hal::BoardSupportPackage> devices_ =
+        hal::BSPFactory::create_bsp(hal::BoardType::SIMULATION_BOARD);
+};
+
+class TestProcessor final : public FCCControlProcessorHandle {
+public:
+    explicit TestProcessor(const FCCPhysicalChannelConfiguration& channel)
+        : channel_(channel.channel_id), name_(channel.processor.processor_id) {}
+    StatusCode initialize() override { return StatusCode::OK; }
+    StatusCode performBuiltInTest() override { return StatusCode::OK; }
+    StatusCode start() override { return StatusCode::OK; }
+    StatusCode shutdown() override { return StatusCode::OK; }
+    StatusCode setTargets(Feet, Degrees, double) override { return StatusCode::OK; }
+    bool isHealthy() const override { return true; }
+    bool isPhysicalProcessor() const override { return true; }
+    bool supportsVerifiedResponses() const override { return true; }
+    std::string getProcessorIdentity() const override { return name_; }
+    double getUtilizationPercent() const override { return 10.0; }
+    ControlCommands processSensorData(const SensorData&, AutopilotMode,
+                                      const FMSGuidanceTargets&, uint64_t) override {
+        ADD_FAILURE() << "Unverified processor path was selected";
+        return {};
+    }
+    FCCControlProcessorResponse processVerifiedInput(const SensorData& input, AutopilotMode,
+            const FMSGuidanceTargets&, uint64_t sequence) override {
+        ControlCommands commands;
+        commands.valid = true;
+        commands.elevator = 0.1;
+        return {commands, channel_, sequence, input.timestamp};
+    }
+private:
+    int channel_;
+    std::string name_;
+};
+}
+
+TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBothManagers) {
+    RecordProperty("requirements", "IR-FCC-02 IR-FCC-05 DR-FCC-06 SR-FCC-01");
+    const auto resources = TestUtils::createDualPhysicalChannelConfigurations();
+    std::vector<FCCHardwareConfig> configs(2);
+    std::array<std::shared_ptr<TestBoard>, 2> boards;
+    std::array<std::vector<std::shared_ptr<HardwareIdentityActuator>>, 2> actuators;
+    std::vector<SensorData> inputs(2);
+    for (size_t i = 0; i < configs.size(); ++i) {
+        auto& config = configs[i];
+        const auto& hardware = resources[i];
+        config.instance_id = hardware.channel_id;
+        config.physical_resources = hardware;
+        config.processor_type = hardware.processor.processor_type;
+        config.physical_location = hardware.physical_location.location_id;
+        config.power_supply_id = hardware.power_supply.supply_id;
+        config.io_board_id = hardware.io_board.board_id;
+        config.max_power_watts = 100.0;
+        config.operating_temperature_c = 85.0;
+        config.independent_power_supply = config.independent_cooling = true;
+        config.network_interface_id = "network" + std::to_string(i);
+        config.sensor_source_id = "sensor" + std::to_string(i);
+        config.externally_scheduled_control = true;
+        config.expected_processor_device_id = i + 1;
+        config.platform_hal = std::make_shared<TestPlatform>(config.expected_processor_device_id);
+        config.control_processor = std::make_shared<TestProcessor>(hardware);
+        config.expected_board_serial_number = "board" + std::to_string(i);
+        boards[i] = std::make_shared<TestBoard>(config.expected_board_serial_number);
+        config.board_support_package = boards[i];
+        config.actuator_manager = std::make_shared<ControlSurfaceActuatorManager>();
+        for (const auto surface : kConventionalSurfaces) {
+            const auto prefix = config.io_board_id + "_" + std::to_string(static_cast<int>(surface));
+            for (const auto suffix : {"A", "B"}) {
+                auto actuator = makeTestActuator(prefix + suffix);
+                ASSERT_EQ(config.actuator_manager->addActuator(
+                    surface, actuator, true), StatusCode::OK);
+                actuators[i].push_back(std::move(actuator));
+            }
+        }
+        auto& sample = inputs[i];
+        sample.state = TestUtils::createTestAircraftState();
+        sample.origin = sample.state.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+        sample.fusion_metadata.origin = sample.origin;
+        sample.fusion_metadata.source_id = config.sensor_source_id;
+        sample.fusion_metadata.valid = true;
+        sample.airspeed_knots = sample.state.airspeed;
+        sample.altitude_ft = sample.state.altitude;
+        sample.aoa_deg = sample.state.angle_of_attack;
+        sample.attitude = sample.state.attitude;
+        sample.airspeed_valid = sample.altitude_valid = sample.attitude_valid = true;
+        sample.aoa_valid = sample.rates_valid = true;
+    }
+    auto architecture = std::make_shared<MultiFCCHardwareArchitecture>(2);
+    ASSERT_EQ(architecture->initialize(configs), StatusCode::OK);
+    FlightControlComputer voter(50.0);
+    voter.setHardwareRequiredAtStartup(true);
+    voter.setPlatformHAL(std::make_shared<TestPlatform>(3));
+    voter.setMemoryProtectionController(std::make_shared<FCCMemoryProtectionController>());
+    ASSERT_EQ(voter.setMultiFCCHardwareArchitecture(architecture), StatusCode::OK);
+    ASSERT_EQ(voter.setPhysicalChannelConfigurations(resources), StatusCode::OK);
+    ASSERT_EQ(voter.initialize(), StatusCode::OK);
+    ASSERT_EQ(architecture->startAll(), StatusCode::OK);
+    const auto submit = [&] {
+        for (auto& input : inputs) input.timestamp = input.state.timestamp = std::chrono::steady_clock::now();
+        return voter.updateRedundantSensorData(inputs);
+    };
+    ASSERT_EQ(submit(), StatusCode::OK);
+    ASSERT_EQ(voter.start(), StatusCode::OK);
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 200ms;
+    auto frame = voter.getActuatorDelivery();
+    while (frame.source != FCCActuatorSource::CHANNEL_VOTE && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+        ASSERT_EQ(submit(), StatusCode::OK);
+        frame = voter.getActuatorDelivery();
+    }
+    ASSERT_EQ(frame.source, FCCActuatorSource::CHANNEL_VOTE)
+        << "Safe state " << static_cast<int>(voter.getSafeStateEntryCondition());
+    EXPECT_EQ(frame.channel_mask, 3U);
+    EXPECT_EQ(frame.actuator_path_mask, 3U);
+    EXPECT_EQ(frame.actuator_fault_mask, 0U);
+
+    const auto output_positions = [](const std::vector<ExtendedActuatorCommand>& batch) {
+        std::map<ControlSurfaceType, Degrees> positions;
+        for (const auto& path : batch) positions[path.surface_type] = path.command.position;
+        return positions;
+    };
+    const auto first_manager = configs[0].actuator_manager;
+    const auto second_manager = configs[1].actuator_manager;
+    ASSERT_EQ(first_manager->getCurrentCommands().size(), 10U);
+    ASSERT_EQ(second_manager->getCurrentCommands().size(), 10U);
+    EXPECT_EQ(output_positions(first_manager->getCurrentCommands()),
+              output_positions(second_manager->getCurrentCommands()));
+
+    const auto await_paths = [&](uint64_t after_cycle, uint32_t accepted_mask,
+                                 uint32_t fault_mask) {
+        const auto deadline = std::chrono::steady_clock::now() + 250ms;
+        auto next_sample = std::chrono::steady_clock::now();
+        auto observed = voter.getActuatorDelivery();
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_sample) {
+                EXPECT_EQ(submit(), StatusCode::OK);
+                next_sample = now + 15ms;
+            }
+            observed = voter.getActuatorDelivery();
+            if (observed.cycle_id > after_cycle &&
+                observed.source == FCCActuatorSource::CHANNEL_VOTE &&
+                observed.actuator_path_mask == accepted_mask &&
+                observed.actuator_fault_mask == fault_mask) {
+                return observed;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        ADD_FAILURE() << "Expected actuator paths " << accepted_mask
+                      << " with faults " << fault_mask
+                      << " after cycle " << after_cycle
+                      << ", observed cycle " << observed.cycle_id
+                      << " with paths " << observed.actuator_path_mask
+                      << " and faults " << observed.actuator_fault_mask;
+        return observed;
+    };
+
+    for (const auto& actuator : actuators[0]) {
+        actuator->result = StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+    auto one_path = await_paths(frame.cycle_id, 2U, 1U);
+    EXPECT_EQ(one_path.channel_mask, 3U);
+    EXPECT_EQ(one_path.actuator_channel, 1);
+    const auto surviving_batch = second_manager->getCurrentCommands();
+    ASSERT_EQ(surviving_batch.size(), 10U);
+    for (const auto& path : surviving_batch) {
+        EXPECT_TRUE(path.command_valid) << path.actuator_id;
+    }
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        const auto previous = one_path;
+        one_path = await_paths(previous.cycle_id, 2U, 1U);
+        EXPECT_EQ(one_path.channel_mask, 3U);
+    }
+
+    for (const auto& actuator : actuators[0]) {
+        actuator->result = StatusCode::OK;
+    }
+    const auto restored = await_paths(one_path.cycle_id, 3U, 0U);
+    const auto restored_primary_positions =
+        output_positions(first_manager->getCurrentCommands());
+    const auto restored_secondary_positions =
+        output_positions(second_manager->getCurrentCommands());
+    ASSERT_EQ(restored_primary_positions.size(), 5U);
+    ASSERT_EQ(restored_secondary_positions.size(), 5U);
+    for (const auto& [surface, position] : restored_primary_positions) {
+        EXPECT_NEAR(position, restored_secondary_positions.at(surface), 2.0);
+    }
+    EXPECT_EQ(restored.actuator_channel, 1);
+
+    ASSERT_EQ(voter.stop(), StatusCode::OK);
+    for (size_t i = 0; i < configs.size(); ++i) {
+        EXPECT_EQ(boards[i]->starts, 1);
+        EXPECT_GT(boards[i]->checks, 0);
+        const auto batch = configs[i].actuator_manager->getCurrentCommands();
+        ASSERT_EQ(batch.size(), 10U);
+        for (const auto& path : batch) EXPECT_TRUE(path.command_valid) << path.actuator_id;
+    }
+    boards[1]->fail_check = true;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_EQ(voter.start(), StatusCode::ERROR_BIT_FAILURE);
+    EXPECT_FALSE(voter.getHardwareHealth().board_test_passed);
+    EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
 }
 
 TEST(ActiveActuatorConfigurationTest, FlightControlComputerUsesConfiguredManager) {

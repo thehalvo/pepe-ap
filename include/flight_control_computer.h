@@ -53,6 +53,8 @@ enum class FCCActuatorSource : uint8_t { NONE, CHANNEL_VOTE, SAFE_STATE };
 struct FCCActuatorDelivery {
     FCCActuatorSource source = FCCActuatorSource::NONE;
     uint32_t channel_mask = 0;  // Each set bit identifies a contributor to the accepted vote.
+    uint32_t actuator_path_mask = 0;  // Each set bit identifies a manager that accepted the frame.
+    uint32_t actuator_fault_mask = 0;  // Each set bit identifies a manager that missed the frame.
     int actuator_channel = -1;
     uint64_t cycle_id = 0;
     uint64_t input_sequence = 0;
