@@ -95,6 +95,9 @@ ApplicationRuntimeConfiguration ApplicationRuntimeConfiguration::fromEnvironment
     config.secondary_sensor_bus = environmentValue(
         "AP_SENSOR_ARINC429_SECONDARY",
         simulation ? "simulation_sensor_bus_secondary" : "");
+    config.fms_bus = environmentValue(
+        "AP_FMS_ARINC429",
+        simulation ? "simulation_fms_bus" : "");
     config.primary_aoa_sensor_id = environmentValue(
         "AP_SENSOR_AOA_PRIMARY_ID", simulation ? "SIM_AOA_PRIMARY" : "");
     config.secondary_aoa_sensor_id = environmentValue(
@@ -119,25 +122,33 @@ bool ApplicationRuntimeConfiguration::validate(std::string& error) const {
         return false;
     }
     if (primary_sensor_bus.empty() || secondary_sensor_bus.empty() ||
-        display_status_bus.empty() ||
+        fms_bus.empty() || display_status_bus.empty() ||
         primary_sensor_bus == secondary_sensor_bus ||
+        primary_sensor_bus == fms_bus ||
         primary_sensor_bus == display_status_bus ||
-        secondary_sensor_bus == display_status_bus) {
-        error = "Sensor and display buses require distinct nonempty names";
+        secondary_sensor_bus == fms_bus ||
+        secondary_sensor_bus == display_status_bus ||
+        fms_bus == display_status_bus) {
+        error = "Sensor, FMS and display buses require distinct nonempty names";
         return false;
     }
 
     if (hardware_mode == RuntimeHardwareMode::PRODUCTION) {
         const uintptr_t primary_address = arinc429HardwareAddress(primary_sensor_bus);
         const uintptr_t secondary_address = arinc429HardwareAddress(secondary_sensor_bus);
+        const uintptr_t fms_address = arinc429HardwareAddress(fms_bus);
         const uintptr_t display_address = arinc429HardwareAddress(display_status_bus);
-        if (primary_address == 0 || secondary_address == 0 || display_address == 0) {
-            error = "Production mode requires physical ARINC 429 transceivers for both sensor buses and the display bus";
+        if (primary_address == 0 || secondary_address == 0 ||
+            fms_address == 0 || display_address == 0) {
+            error = "Production mode requires physical ARINC 429 transceivers for both sensor buses, the FMS bus and the display bus";
             return false;
         }
         if (primary_address == secondary_address ||
+            primary_address == fms_address ||
             primary_address == display_address ||
-            secondary_address == display_address) {
+            secondary_address == fms_address ||
+            secondary_address == display_address ||
+            fms_address == display_address) {
             error = "Production ARINC 429 buses require distinct hardware addresses";
             return false;
         }
@@ -153,6 +164,7 @@ bool ApplicationRuntimeConfiguration::validate(std::string& error) const {
     } else {
         if (arinc429HardwareAddress(primary_sensor_bus) != 0 ||
             arinc429HardwareAddress(secondary_sensor_bus) != 0 ||
+            arinc429HardwareAddress(fms_bus) != 0 ||
             arinc429HardwareAddress(display_status_bus) != 0 ||
             !afdx_device.empty()) {
             error = "Simulation mode cannot configure physical avionics devices";

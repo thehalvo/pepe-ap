@@ -346,7 +346,7 @@ StatusCode FMSAutopilotIntegration::processLateralGuidance(
             target_mode,
             target_heading,
             ModeTargetSource::FMS,
-            state.timestamp);
+            lateral_cmd.external_source ? lateral_cmd.timestamp : state.timestamp);
         if (target_status != StatusCode::OK) {
             std::lock_guard<std::mutex> lock(metrics_mutex_);
             current_lateral_cmd_.reset();
@@ -400,7 +400,7 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
             target_mode,
             target_altitude,
             ModeTargetSource::FMS,
-            state.timestamp);
+            vertical_cmd.external_source ? vertical_cmd.timestamp : state.timestamp);
         if (target_status != StatusCode::OK) {
             std::lock_guard<std::mutex> lock(metrics_mutex_);
             current_vertical_cmd_.reset();

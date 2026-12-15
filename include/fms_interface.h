@@ -121,9 +121,14 @@ struct LateralGuidanceCommand {
     double cross_track_error_nm = 0.0; // Cross-track error in nautical miles
     double track_angle_error_deg = 0.0; // Track angle error in degrees
     bool guidance_valid = false;       // True if guidance is valid
+    bool capture_mode = false;
     FMSNavigationMode active_mode;     // Currently active navigation mode
     std::string active_waypoint_id;    // ID of waypoint being navigated to
     double distance_to_waypoint_nm = 0.0; // Distance to active waypoint
+    double waypoint_bearing_deg = 0.0;
+    double roll_steering_command_deg = 0.0;
+    bool external_source = false;
+    std::chrono::steady_clock::time_point timestamp{};
 };
 
 /**
@@ -138,6 +143,12 @@ struct VerticalGuidanceCommand {
     FMSNavigationMode active_mode;     // Currently active vertical navigation mode
     bool top_of_descent_reached = false; // True if at or past top of descent
     double distance_to_tod_nm = 0.0;   // Distance to top of descent
+    double flight_path_angle_deg = 0.0;
+    double pitch_steering_command_deg = 0.0;
+    bool vnav_path_mode = false;
+    bool vnav_altitude_mode = false;
+    bool external_source = false;
+    std::chrono::steady_clock::time_point timestamp{};
 };
 
 /**
@@ -231,6 +242,25 @@ public:
      * @return Status code indicating success or failure
      */
     virtual StatusCode loadFlightPlan(const FlightPlan& flight_plan);
+
+    virtual StatusCode loadExternalFlightPlan(
+        const FlightPlan& flight_plan,
+        uint16_t revision);
+
+    virtual StatusCode configureExternalNavigationGuidance(
+        bool enabled,
+        std::chrono::milliseconds maximum_age = std::chrono::milliseconds(100));
+
+    virtual StatusCode publishExternalNavigationGuidance(
+        const LateralGuidanceCommand& lateral,
+        const VerticalGuidanceCommand& vertical,
+        uint16_t plan_revision,
+        uint8_t active_waypoint_index,
+        std::chrono::steady_clock::time_point received_at);
+
+    virtual StatusCode invalidateExternalNavigationGuidance();
+
+    bool isExternalNavigationGuidanceEnabled() const;
     
     /**
      * @brief Get the currently active flight plan
@@ -444,6 +474,10 @@ private:
      * @brief Initialize navigation database validation
      */
     void initializeNavigationDatabase();
+
+    StatusCode loadFlightPlanUnlocked(
+        const FlightPlan& flight_plan,
+        uint16_t external_revision);
     
     /**
      * @brief Validate flight plan waypoint sequence
@@ -516,6 +550,18 @@ private:
     // Performance optimization
     double cost_index_;
     bool performance_optimization_enabled_;
+
+    bool external_navigation_guidance_enabled_{false};
+    std::chrono::milliseconds external_navigation_guidance_max_age_{100};
+    bool external_lateral_guidance_received_{false};
+    bool external_vertical_guidance_received_{false};
+    bool active_plan_is_external_{false};
+    uint16_t active_external_plan_revision_{0};
+    uint16_t external_guidance_plan_revision_{0};
+    uint8_t external_guidance_waypoint_index_{0};
+    LateralGuidanceCommand external_lateral_guidance_;
+    VerticalGuidanceCommand external_vertical_guidance_;
+    std::chrono::steady_clock::time_point external_guidance_received_at_{};
 };
 
 /**

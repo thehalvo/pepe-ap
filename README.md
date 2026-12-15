@@ -81,7 +81,7 @@ This builds `build/local/bin/autopilot_app` and writes compiler settings for edi
   cd build/local || exit 1
   unset AP_SENSOR_ARINC429_PRIMARY AP_SENSOR_ARINC429_SECONDARY
   unset AP_SENSOR_AOA_PRIMARY_ID AP_SENSOR_AOA_SECONDARY_ID
-  unset AP_DISPLAY_ARINC429 AP_AFDX_DEVICE
+  unset AP_DISPLAY_ARINC429 AP_FMS_ARINC429 AP_AFDX_DEVICE
   AP_HARDWARE_MODE=simulation AP_AUDIO_BACKEND=simulator \
     SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy \
     ./bin/autopilot_app narrow_body
@@ -113,7 +113,9 @@ flowchart TD
     G -->|Yes| H["Start scheduled tasks and the application loop"]
 ```
 
-Production requires separate ARINC 429 devices for the two sensor buses and the display, two angle of attack sensor identifiers and an AFDX network device. Startup also looks up a platform provider and an FCC hardware provider. This checkout does not register either provider, so setting device names alone cannot start that path.
+Production requires separate ARINC 429 devices for the two sensor buses, the FMS and the display, two angle of attack sensor identifiers and an AFDX network device. Startup also looks up a platform provider and an FCC hardware provider. This checkout does not register either provider, so setting device names alone cannot start that path.
+
+Set `AP_FMS_ARINC429` to the dedicated FMS transceiver. Its sender must use the [project flight plan and guidance format](include/fcc_fms_arinc429_protocol.h). Send a complete plan with a new revision before sending guidance for that revision and its active waypoint. A partial revision leaves the current plan in place. Guidance expires after 100 ms, and a new plan requires fresh guidance. The simulator uses the local FMS by default.
 
 ## Architecture
 

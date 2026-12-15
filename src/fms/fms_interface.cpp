@@ -84,7 +84,22 @@ StatusCode FMSInterface::initialize() {
 
 StatusCode FMSInterface::loadFlightPlan(const FlightPlan& flight_plan) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    return loadFlightPlanUnlocked(flight_plan, 0);
+}
+
+StatusCode FMSInterface::loadExternalFlightPlan(
+    const FlightPlan& flight_plan,
+    uint16_t revision) {
+    if (revision == 0) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return loadFlightPlanUnlocked(flight_plan, revision);
+}
+
+StatusCode FMSInterface::loadFlightPlanUnlocked(
+    const FlightPlan& flight_plan,
+    uint16_t external_revision) {
     auto start_time = std::chrono::steady_clock::now();
     
     // Validate flight plan
@@ -101,6 +116,16 @@ StatusCode FMSInterface::loadFlightPlan(const FlightPlan& flight_plan) {
     active_flight_plan_.is_valid = true;
     active_flight_plan_.validation_errors.clear();
     active_flight_plan_.modification_time = std::chrono::steady_clock::now();
+
+    active_plan_is_external_ = external_revision != 0;
+    active_external_plan_revision_ = external_revision;
+    external_lateral_guidance_received_ = false;
+    external_vertical_guidance_received_ = false;
+    external_guidance_plan_revision_ = 0;
+    external_guidance_waypoint_index_ = 0;
+    external_guidance_received_at_ = {};
+    external_lateral_guidance_ = LateralGuidanceCommand{};
+    external_vertical_guidance_ = VerticalGuidanceCommand{};
     
     // Compute vertical profile for the flight plan
     computeVerticalProfile(active_flight_plan_);
@@ -120,6 +145,114 @@ StatusCode FMSInterface::loadFlightPlan(const FlightPlan& flight_plan) {
     
     logFMSOperation("LOAD_FLIGHT_PLAN", StatusCode::OK, log_data.str());
     return StatusCode::OK;
+}
+
+StatusCode FMSInterface::configureExternalNavigationGuidance(
+    bool enabled,
+    std::chrono::milliseconds maximum_age) {
+    if (enabled && maximum_age.count() <= 0) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    external_navigation_guidance_enabled_ = enabled;
+    external_navigation_guidance_max_age_ = maximum_age;
+    external_lateral_guidance_received_ = false;
+    external_vertical_guidance_received_ = false;
+    external_guidance_plan_revision_ = 0;
+    external_guidance_waypoint_index_ = 0;
+    external_guidance_received_at_ = {};
+    external_lateral_guidance_ = LateralGuidanceCommand{};
+    external_vertical_guidance_ = VerticalGuidanceCommand{};
+    return StatusCode::OK;
+}
+
+StatusCode FMSInterface::publishExternalNavigationGuidance(
+    const LateralGuidanceCommand& lateral,
+    const VerticalGuidanceCommand& vertical,
+    uint16_t plan_revision,
+    uint8_t active_waypoint_index,
+    std::chrono::steady_clock::time_point received_at) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!external_navigation_guidance_enabled_ || !active_plan_is_external_ ||
+        plan_revision == 0 || plan_revision != active_external_plan_revision_ ||
+        active_waypoint_index >= active_flight_plan_.waypoints.size() ||
+        active_waypoint_index != active_flight_plan_.active_waypoint_index ||
+        (!lateral.guidance_valid && !vertical.guidance_valid)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (received_at == std::chrono::steady_clock::time_point{} ||
+        received_at > now + std::chrono::milliseconds(10) ||
+        now - received_at > external_navigation_guidance_max_age_) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+
+    if (lateral.guidance_valid &&
+        (!std::isfinite(lateral.target_heading) ||
+         !std::isfinite(lateral.target_track) ||
+         !std::isfinite(lateral.cross_track_error_nm) ||
+         !std::isfinite(lateral.track_angle_error_deg) ||
+         !std::isfinite(lateral.roll_steering_command_deg) ||
+         !std::isfinite(lateral.distance_to_waypoint_nm) ||
+         lateral.target_heading < 0.0 || lateral.target_heading >= 360.0 ||
+         lateral.target_track < 0.0 || lateral.target_track >= 360.0 ||
+         std::abs(lateral.cross_track_error_nm) > 5.0 ||
+         std::abs(lateral.track_angle_error_deg) > 45.0 ||
+         std::abs(lateral.roll_steering_command_deg) > 30.0 ||
+         lateral.distance_to_waypoint_nm < 0.0 ||
+         lateral.distance_to_waypoint_nm > 10000.0)) {
+        return StatusCode::INVALID_DATA;
+    }
+
+    if (vertical.guidance_valid &&
+        (!std::isfinite(vertical.target_altitude) ||
+         !std::isfinite(vertical.target_vertical_speed) ||
+         !std::isfinite(vertical.vertical_deviation_ft) ||
+         !std::isfinite(vertical.flight_path_angle_deg) ||
+         !std::isfinite(vertical.pitch_steering_command_deg) ||
+         !std::isfinite(vertical.distance_to_tod_nm) ||
+         vertical.target_altitude < -1000.0 ||
+         vertical.target_altitude > 60000.0 ||
+         std::abs(vertical.target_vertical_speed) > 6000.0 ||
+         std::abs(vertical.vertical_deviation_ft) > 500.0 ||
+         std::abs(vertical.flight_path_angle_deg) > 6.0 ||
+         std::abs(vertical.pitch_steering_command_deg) > 15.0 ||
+         vertical.distance_to_tod_nm < 0.0 ||
+         vertical.distance_to_tod_nm > 10000.0)) {
+        return StatusCode::INVALID_DATA;
+    }
+
+    external_lateral_guidance_ = lateral;
+    external_vertical_guidance_ = vertical;
+    external_lateral_guidance_.external_source = true;
+    external_vertical_guidance_.external_source = true;
+    external_lateral_guidance_.timestamp = received_at;
+    external_vertical_guidance_.timestamp = received_at;
+    external_lateral_guidance_received_ = lateral.guidance_valid;
+    external_vertical_guidance_received_ = vertical.guidance_valid;
+    external_guidance_plan_revision_ = plan_revision;
+    external_guidance_waypoint_index_ = active_waypoint_index;
+    external_guidance_received_at_ = received_at;
+    return StatusCode::OK;
+}
+
+StatusCode FMSInterface::invalidateExternalNavigationGuidance() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!external_navigation_guidance_enabled_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    external_lateral_guidance_received_ = false;
+    external_vertical_guidance_received_ = false;
+    external_lateral_guidance_.guidance_valid = false;
+    external_vertical_guidance_.guidance_valid = false;
+    external_guidance_received_at_ = {};
+    return StatusCode::OK;
+}
+
+bool FMSInterface::isExternalNavigationGuidanceEnabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return external_navigation_guidance_enabled_;
 }
 
 FlightPlan FMSInterface::getActiveFlightPlan() const {
@@ -172,6 +305,34 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
                                ? FMSNavigationMode::LNAV
                                : active_nav_mode_;
     guidance.guidance_valid = false;
+    guidance.timestamp = start_time;
+
+    if (external_navigation_guidance_enabled_) {
+        const bool matching_plan = active_plan_is_external_ &&
+            external_guidance_plan_revision_ == active_external_plan_revision_ &&
+            external_guidance_waypoint_index_ ==
+                active_flight_plan_.active_waypoint_index;
+        const auto guidance_age = start_time - external_guidance_received_at_;
+        const bool fresh = matching_plan && external_lateral_guidance_received_ &&
+            external_guidance_received_at_ !=
+                std::chrono::steady_clock::time_point{} &&
+            guidance_age <= external_navigation_guidance_max_age_;
+        guidance.external_source = true;
+        guidance.timestamp = external_guidance_received_at_;
+        if (fresh) {
+            guidance = external_lateral_guidance_;
+            guidance.active_mode = active_nav_mode_ == FMSNavigationMode::NONE
+                ? FMSNavigationMode::LNAV
+                : active_nav_mode_;
+            if (active_flight_plan_.active_waypoint_index <
+                active_flight_plan_.waypoints.size()) {
+                guidance.active_waypoint_id = active_flight_plan_
+                    .waypoints[active_flight_plan_.active_waypoint_index].identifier;
+            }
+        }
+        current_lateral_guidance_ = guidance;
+        return guidance;
+    }
 
     const bool lateral_mode_available =
         active_nav_mode_ == FMSNavigationMode::NONE ||
@@ -288,6 +449,29 @@ VerticalGuidanceCommand FMSInterface::computeVerticalGuidance(const AircraftStat
                                ? FMSNavigationMode::VNAV
                                : active_nav_mode_;
     guidance.guidance_valid = false;
+    guidance.timestamp = start_time;
+
+    if (external_navigation_guidance_enabled_) {
+        const bool matching_plan = active_plan_is_external_ &&
+            external_guidance_plan_revision_ == active_external_plan_revision_ &&
+            external_guidance_waypoint_index_ ==
+                active_flight_plan_.active_waypoint_index;
+        const auto guidance_age = start_time - external_guidance_received_at_;
+        const bool fresh = matching_plan && external_vertical_guidance_received_ &&
+            external_guidance_received_at_ !=
+                std::chrono::steady_clock::time_point{} &&
+            guidance_age <= external_navigation_guidance_max_age_;
+        guidance.external_source = true;
+        guidance.timestamp = external_guidance_received_at_;
+        if (fresh) {
+            guidance = external_vertical_guidance_;
+            guidance.active_mode = active_nav_mode_ == FMSNavigationMode::NONE
+                ? FMSNavigationMode::VNAV
+                : active_nav_mode_;
+        }
+        current_vertical_guidance_ = guidance;
+        return guidance;
+    }
 
     const bool vertical_mode_available =
         active_nav_mode_ == FMSNavigationMode::NONE ||

@@ -269,11 +269,11 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
 
         fms_lateral_guidance_timestamp_ =
             lateral_guidance.has_value() && lateral_guidance->guidance_valid
-                ? state.timestamp
+                ? (lateral_guidance->external_source ? lateral_guidance->timestamp : state.timestamp)
                 : TimePoint{};
         fms_vertical_guidance_timestamp_ =
             vertical_guidance.has_value() && vertical_guidance->guidance_valid
-                ? state.timestamp
+                ? (vertical_guidance->external_source ? vertical_guidance->timestamp : state.timestamp)
                 : TimePoint{};
 
         const bool lateral_available =

@@ -1,4 +1,5 @@
 #include "fcc_fms_navigation_interface.h"
+#include "fcc_fms_arinc429_protocol.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include "certification.h"
@@ -9,6 +10,14 @@
 #include <sstream>
 
 namespace ap {
+namespace {
+
+bool isNewerSequence(uint16_t candidate, uint16_t previous) {
+    const uint16_t difference = static_cast<uint16_t>(candidate - previous);
+    return difference != 0 && difference < 0x8000U;
+}
+
+}
 
 // Default constructor
 FCCFMSNavigationInterface::FCCFMSNavigationInterface()
@@ -20,6 +29,9 @@ FCCFMSNavigationInterface::FCCFMSNavigationInterface(const Config& config)
     : config_(config) {
     // Initialize reception statistics
     reception_stats_.stats_reset_time = std::chrono::steady_clock::now();
+    external_plan_assembly_.reserve(fcc_fms_arinc429::MAX_PLAN_TRANSFER_WORDS);
+    external_guidance_assembly_.reserve(
+        fcc_fms_arinc429::GUIDANCE_TRANSFER_WORD_COUNT);
 }
 
 // Destructor
@@ -38,6 +50,15 @@ StatusCode FCCFMSNavigationInterface::initialize() {
         return StatusCode::OK;
     }
 
+    if ((config_.external_guidance_required && !config_.enable_arinc429_interface) ||
+        config_.max_data_age.count() <= 0 ||
+        config_.guidance_update_timeout.count() <= 0 ||
+        config_.max_plan_transfer_duration.count() <= 0 ||
+        config_.max_waypoints_cached == 0 ||
+        config_.max_waypoints_cached > FMSValidationCriteria::MAX_WAYPOINTS_PER_PLAN) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Initializing FCC-FMS Navigation Interface");
 
@@ -49,8 +70,17 @@ StatusCode FCCFMSNavigationInterface::initialize() {
         flight_plan_data_ = FCCFlightPlanData{};
         waypoint_cache_.clear();
     }
+    {
+        std::lock_guard<std::mutex> lock(external_guidance_mutex_);
+        external_guidance_assembly_.clear();
+        last_external_guidance_sequence_ = 0;
+        last_external_guidance_revision_ = 0;
+    }
+    external_guidance_seen_ = false;
+    external_guidance_fault_ = false;
+    external_plan_fault_ = false;
 
-    // Reset statistics
+    last_external_plan_revision_ = 0;
     resetReceptionStats();
 
     // Record initialization timing
@@ -63,7 +93,8 @@ StatusCode FCCFMSNavigationInterface::initialize() {
         if (status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                           "Failed to register ARINC 429 handlers for FMS data");
-            // Continue - may use direct FMS interface instead
+            unregisterARINC429Handlers();
+            return status;
         }
     }
 
@@ -74,6 +105,12 @@ StatusCode FCCFMSNavigationInterface::initialize() {
     initialized_ = true;
     data_status_ = FCCFMSDataStatus::INITIALIZING;
 
+    const auto worker_status = startExternalPlanWorker();
+    if (worker_status != StatusCode::OK) {
+        shutdown();
+        return worker_status;
+    }
+
     logOperation("initialize", StatusCode::OK, "FCC-FMS interface initialized");
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "FCC-FMS Navigation Interface initialized successfully");
@@ -83,18 +120,43 @@ StatusCode FCCFMSNavigationInterface::initialize() {
 
 // Shutdown the FMS navigation interface
 StatusCode FCCFMSNavigationInterface::shutdown() {
-    if (!initialized_) {
+    if (!initialized_ && !external_plan_worker_.joinable()) {
         return StatusCode::OK;
     }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Shutting down FCC-FMS Navigation Interface");
 
+    unregisterARINC429Handlers();
+
+    {
+        std::lock_guard<std::mutex> lock(external_plan_queue_mutex_);
+        external_plan_worker_stopping_ = true;
+        external_plan_queue_size_ = 0;
+        external_plan_queue_head_ = external_plan_queue_tail_;
+    }
+    external_plan_queue_cv_.notify_all();
+    if (external_plan_worker_.joinable()) {
+        external_plan_worker_.join();
+    }
+    external_plan_assembly_.clear();
+    if (config_.external_guidance_required && fms_interface_) {
+        fms_interface_->invalidateExternalNavigationGuidance();
+    }
+    if (fms_interface_ &&
+        fms_interface_->isExternalNavigationGuidanceEnabled()) {
+        fms_interface_->invalidateExternalNavigationGuidance();
+    }
+    external_guidance_seen_ = false;
+    external_guidance_fault_ = false;
+    external_plan_fault_ = false;
+
     // Clear data
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         lateral_guidance_ = FCCLateralGuidance{};
         vertical_guidance_ = FCCVerticalGuidance{};
+        last_external_guidance_reception_ = {};
         flight_plan_data_ = FCCFlightPlanData{};
         waypoint_cache_.clear();
     }
@@ -131,12 +193,18 @@ StatusCode FCCFMSNavigationInterface::connectARINC429(
         return StatusCode::ERROR_INVALID_STATE;
     }
 
+    if (arinc429_interface_) {
+        return arinc429_interface_ == arinc429_interface
+            ? StatusCode::OK : StatusCode::ALREADY_INITIALIZED;
+    }
     arinc429_interface_ = arinc429_interface;
 
     // Register handlers if already initialized
     if (initialized_ && config_.enable_arinc429_interface) {
         StatusCode status = registerARINC429Handlers();
         if (status != StatusCode::OK) {
+            unregisterARINC429Handlers();
+            arinc429_interface_.reset();
             return status;
         }
     }
@@ -161,8 +229,18 @@ StatusCode FCCFMSNavigationInterface::connectFMSInterface(
         return StatusCode::INVALID_PARAMETER;
     }
 
+    if (config_.external_guidance_required &&
+        !fms_interface->isExternalNavigationGuidanceEnabled()) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    if (fms_interface_ && fms_interface_ != fms_interface && external_plan_worker_.joinable()) {
+        return StatusCode::ALREADY_INITIALIZED;
+    }
     fms_interface_ = fms_interface;
-    operational_ = true;
+    const auto worker_status = startExternalPlanWorker();
+    if (worker_status != StatusCode::OK) return worker_status;
+    operational_ = !config_.external_guidance_required;
 
     logOperation("connectFMSInterface", StatusCode::OK, "FMS interface connected");
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -186,8 +264,10 @@ StatusCode FCCFMSNavigationInterface::processNavigationData(
 
     StatusCode overall_status = StatusCode::OK;
 
-    // Update from FMS interface if available
-    if (fms_interface_) {
+    // A plan or guidance commit owns both caches until the revision is consistent.
+    // A busy receiver leaves the last complete snapshot subject to its normal age limit.
+    std::unique_lock<std::mutex> reception(external_guidance_mutex_, std::defer_lock);
+    if (fms_interface_ && (!config_.external_guidance_required || reception.try_lock())) {
         Position current_position(
             current_state.position.latitude,
             current_state.position.longitude,
@@ -227,6 +307,8 @@ StatusCode FCCFMSNavigationInterface::processNavigationData(
             overall_status = wp_status;
         }
     }
+
+    if (reception.owns_lock()) reception.unlock();
 
     // Validate navigation data if enabled
     if (config_.enable_validation) {
@@ -284,7 +366,8 @@ StatusCode FCCFMSNavigationInterface::processNavigationData(
 std::optional<FCCLateralGuidance> FCCFMSNavigationInterface::getLateralGuidance() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
 
-    if (!lateral_guidance_.guidance_valid) {
+    if ((config_.external_guidance_required && external_guidance_fault_) ||
+        !lateral_guidance_.guidance_valid) {
         return std::nullopt;
     }
 
@@ -299,7 +382,8 @@ std::optional<FCCLateralGuidance> FCCFMSNavigationInterface::getLateralGuidance(
 std::optional<FCCVerticalGuidance> FCCFMSNavigationInterface::getVerticalGuidance() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
 
-    if (!vertical_guidance_.guidance_valid) {
+    if ((config_.external_guidance_required && external_guidance_fault_) ||
+        !vertical_guidance_.guidance_valid) {
         return std::nullopt;
     }
 
@@ -365,14 +449,16 @@ FCCFMSDataStatus FCCFMSNavigationInterface::getDataStatus() const {
 // Check if lateral guidance is valid and current
 bool FCCFMSNavigationInterface::isLateralGuidanceValid() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return lateral_guidance_.guidance_valid &&
+    return (!config_.external_guidance_required || !external_guidance_fault_) &&
+           lateral_guidance_.guidance_valid &&
            isDataFresh(lateral_guidance_.timestamp);
 }
 
 // Check if vertical guidance is valid and current
 bool FCCFMSNavigationInterface::isVerticalGuidanceValid() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return vertical_guidance_.guidance_valid &&
+    return (!config_.external_guidance_required || !external_guidance_fault_) &&
+           vertical_guidance_.guidance_valid &&
            isDataFresh(vertical_guidance_.timestamp);
 }
 
@@ -380,6 +466,19 @@ bool FCCFMSNavigationInterface::isVerticalGuidanceValid() const {
 bool FCCFMSNavigationInterface::isFlightPlanValid() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
     return flight_plan_data_.plan_valid && flight_plan_data_.plan_active;
+}
+
+bool FCCFMSNavigationInterface::isExternalGuidanceRequired() const noexcept {
+    return config_.external_guidance_required;
+}
+
+bool FCCFMSNavigationInterface::hasFreshExternalGuidance() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return external_guidance_seen_ &&
+           !external_guidance_fault_ &&
+           last_external_guidance_reception_ !=
+               std::chrono::steady_clock::time_point{} &&
+           isDataFresh(last_external_guidance_reception_);
 }
 
 // Get reception statistics
@@ -674,97 +773,462 @@ bool FCCFMSNavigationInterface::isWaypointSequencingImminent(
 }
 
 // Register ARINC 429 label handlers for FMS data
+StatusCode FCCFMSNavigationInterface::startExternalPlanWorker() {
+    if (!config_.external_guidance_required || !initialized_ || !fms_interface_ ||
+        external_plan_worker_.joinable()) return StatusCode::OK;
+    {
+        std::lock_guard<std::mutex> lock(external_plan_queue_mutex_);
+        external_plan_worker_stopping_ = false;
+    }
+    try {
+        external_plan_worker_ =
+            std::thread(&FCCFMSNavigationInterface::externalPlanWorkerFunction, this);
+    } catch (const std::system_error& error) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     std::string("FMS plan receiver could not start: ") + error.what());
+        return StatusCode::ERROR_GENERAL;
+    }
+    return StatusCode::OK;
+}
+
+void FCCFMSNavigationInterface::unregisterARINC429Handlers() {
+    if (!arinc429_interface_ || !config_.enable_arinc429_interface) return;
+    using avionics::ARINC429Label;
+    if (!config_.external_guidance_required) {
+        for (const auto label : {
+                 ARINC429Label::DESIRED_TRACK,
+                 ARINC429Label::CROSS_TRACK_DEVIATION,
+                 ARINC429Label::TRACK_ANGLE_ERROR,
+                 ARINC429Label::ALONG_TRACK_DISTANCE,
+                 ARINC429Label::WAYPOINT_BEARING,
+                 ARINC429Label::WAYPOINT_DISTANCE,
+                 ARINC429Label::SELECTED_ALTITUDE,
+                 ARINC429Label::SELECTED_HEADING}) {
+            arinc429_interface_->unregisterLabelHandler(label);
+        }
+        return;
+    }
+    const auto remove_range = [this](ARINC429Label first, ARINC429Label last) {
+        for (uint16_t value = static_cast<uint16_t>(first);
+             value <= static_cast<uint16_t>(last); ++value) {
+            arinc429_interface_->unregisterLabelHandler(static_cast<ARINC429Label>(value));
+        }
+    };
+    remove_range(ARINC429Label::FMS_PLAN_START, ARINC429Label::FMS_PLAN_ABORT);
+    remove_range(ARINC429Label::FMS_GUIDANCE_START, ARINC429Label::FMS_GUIDANCE_PLAN_REVISION);
+}
+
 StatusCode FCCFMSNavigationInterface::registerARINC429Handlers() {
-    if (!arinc429_interface_) {
-        return StatusCode::ERROR_INVALID_STATE;
+    if (!arinc429_interface_) return StatusCode::ERROR_INVALID_STATE;
+    using namespace avionics;
+    // Standalone labels must never modify a verified external guidance frame.
+    if (!config_.external_guidance_required) {
+        struct Field {
+            ARINC429Label label;
+            void (FCCFMSNavigationInterface::*handler)(const ARINC429Word&);
+            bool critical;
+        };
+        using Receiver = FCCFMSNavigationInterface;
+        static constexpr Field fields[] = {
+            {ARINC429Label::DESIRED_TRACK, &Receiver::handleDesiredTrack, true},
+            {ARINC429Label::CROSS_TRACK_DEVIATION, &Receiver::handleCrossTrackDeviation, true},
+            {ARINC429Label::TRACK_ANGLE_ERROR, &Receiver::handleTrackAngleError, true},
+            {ARINC429Label::ALONG_TRACK_DISTANCE, &Receiver::handleAlongTrackDistance, false},
+            {ARINC429Label::WAYPOINT_BEARING, &Receiver::handleWaypointBearing, false},
+            {ARINC429Label::WAYPOINT_DISTANCE, &Receiver::handleWaypointDistance, true},
+            {ARINC429Label::SELECTED_ALTITUDE, &Receiver::handleSelectedAltitude, false},
+            {ARINC429Label::SELECTED_HEADING, &Receiver::handleSelectedHeading, false}
+        };
+        for (const auto& field : fields) {
+            const auto status = arinc429_interface_->registerLabelHandler(
+                field.label, ARINC429LabelHandler(
+                    [this, handler = field.handler](const ARINC429Word& word) {
+                        (this->*handler)(word);
+                    },
+                    std::chrono::milliseconds(field.critical ? 200 : 500), field.critical));
+            if (status != StatusCode::OK) return status;
+        }
+        return StatusCode::OK;
     }
 
-    using namespace avionics;
+    for (uint16_t value = static_cast<uint16_t>(ARINC429Label::FMS_PLAN_START);
+         value <= static_cast<uint16_t>(ARINC429Label::FMS_PLAN_ABORT);
+         ++value) {
+        const auto status = arinc429_interface_->registerLabelHandler(
+            static_cast<ARINC429Label>(value),
+            ARINC429LabelHandler(
+                [this](const ARINC429Word& word) {
+                    enqueueExternalPlanWord(word);
+                },
+                config_.max_plan_transfer_duration,
+                false));
+        if (status != StatusCode::OK) return status;
+    }
 
-    // Register handler for desired track (label 050)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::DESIRED_TRACK,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleDesiredTrack(word); },
-            std::chrono::milliseconds(200),
-            true  // critical
-        )
-    );
-
-    // Register handler for cross-track deviation (label 051)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::CROSS_TRACK_DEVIATION,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleCrossTrackDeviation(word); },
-            std::chrono::milliseconds(200),
-            true
-        )
-    );
-
-    // Register handler for track angle error (label 052)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::TRACK_ANGLE_ERROR,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleTrackAngleError(word); },
-            std::chrono::milliseconds(200),
-            true
-        )
-    );
-
-    // Register handler for along-track distance (label 053)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::ALONG_TRACK_DISTANCE,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleAlongTrackDistance(word); },
-            std::chrono::milliseconds(500),
-            false
-        )
-    );
-
-    // Register handler for waypoint bearing (label 054)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::WAYPOINT_BEARING,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleWaypointBearing(word); },
-            std::chrono::milliseconds(500),
-            false
-        )
-    );
-
-    // Register handler for waypoint distance (label 055)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::WAYPOINT_DISTANCE,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleWaypointDistance(word); },
-            std::chrono::milliseconds(200),
-            true
-        )
-    );
-
-    // Register handler for selected altitude (label 074)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::SELECTED_ALTITUDE,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleSelectedAltitude(word); },
-            std::chrono::milliseconds(500),
-            false
-        )
-    );
-
-    // Register handler for selected heading (label 075)
-    arinc429_interface_->registerLabelHandler(
-        ARINC429Label::SELECTED_HEADING,
-        ARINC429LabelHandler(
-            [this](const ARINC429Word& word) { handleSelectedHeading(word); },
-            std::chrono::milliseconds(500),
-            false
-        )
-    );
+    for (uint16_t value = static_cast<uint16_t>(ARINC429Label::FMS_GUIDANCE_START);
+         value <= static_cast<uint16_t>(ARINC429Label::FMS_GUIDANCE_PLAN_REVISION);
+         ++value) {
+        const auto status = arinc429_interface_->registerLabelHandler(
+            static_cast<ARINC429Label>(value),
+            ARINC429LabelHandler(
+                [this](const ARINC429Word& word) {
+                    handleExternalGuidanceWord(word);
+                },
+                config_.guidance_update_timeout,
+                value != static_cast<uint16_t>(ARINC429Label::FMS_GUIDANCE_ABORT)));
+        if (status != StatusCode::OK) return status;
+    }
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Registered ARINC 429 handlers for FMS navigation labels");
 
     return StatusCode::OK;
+}
+
+void FCCFMSNavigationInterface::enqueueExternalPlanWord(
+    const avionics::ARINC429Word& word) {
+    std::lock_guard<std::mutex> lock(external_plan_queue_mutex_);
+    if (external_plan_worker_stopping_) return;
+    if (external_plan_queue_size_ == EXTERNAL_PLAN_WORD_QUEUE_CAPACITY) {
+        external_plan_fault_ = true;
+        external_plan_queue_head_ = 0;
+        external_plan_queue_tail_ = 0;
+        external_plan_queue_size_ = 0;
+        updateReceptionStats(false, 0.0);
+        return;
+    }
+    external_plan_word_queue_[external_plan_queue_tail_] = word;
+    external_plan_queue_tail_ =
+        (external_plan_queue_tail_ + 1) % EXTERNAL_PLAN_WORD_QUEUE_CAPACITY;
+    ++external_plan_queue_size_;
+    external_plan_queue_cv_.notify_one();
+}
+
+void FCCFMSNavigationInterface::externalPlanWorkerFunction() {
+    while (true) {
+        avionics::ARINC429Word word;
+        bool have_word = false;
+        {
+            std::unique_lock<std::mutex> lock(external_plan_queue_mutex_);
+            external_plan_queue_cv_.wait_for(
+                lock,
+                std::chrono::milliseconds(50),
+                [this] {
+                    return external_plan_queue_size_ != 0 ||
+                           external_plan_worker_stopping_;
+                });
+            if (external_plan_worker_stopping_ && external_plan_queue_size_ == 0) {
+                break;
+            }
+            if (external_plan_queue_size_ != 0) {
+                word = external_plan_word_queue_[external_plan_queue_head_];
+                external_plan_queue_head_ =
+                    (external_plan_queue_head_ + 1) %
+                    EXTERNAL_PLAN_WORD_QUEUE_CAPACITY;
+                --external_plan_queue_size_;
+                have_word = true;
+            }
+        }
+
+        if (have_word) {
+            processExternalPlanWord(word);
+        } else if (!external_plan_assembly_.empty() &&
+                   std::chrono::steady_clock::now() > external_plan_deadline_) {
+            external_plan_assembly_.clear();
+            external_plan_deadline_ = {};
+            external_plan_fault_ = true;
+            updateReceptionStats(false, 0.0);
+        }
+    }
+}
+
+void FCCFMSNavigationInterface::processExternalPlanWord(
+    const avionics::ARINC429Word& word) {
+    using avionics::ARINC429Label;
+    const auto start_label =
+        static_cast<uint8_t>(ARINC429Label::FMS_PLAN_START);
+    const auto commit_label =
+        static_cast<uint8_t>(ARINC429Label::FMS_PLAN_COMMIT);
+    const auto abort_label =
+        static_cast<uint8_t>(ARINC429Label::FMS_PLAN_ABORT);
+    const auto is_normal_word = [&word] {
+        return word.isValid() &&
+            word.getSSM() == static_cast<uint8_t>(
+                avionics::ARINC429SSM::NORMAL_OPERATION);
+    };
+
+    if (word.getLabel() == start_label) {
+        external_plan_assembly_.clear();
+        external_plan_deadline_ = {};
+        if (!is_normal_word() ||
+            ((word.getData() >> 16U) & 0x7U) !=
+                fcc_fms_arinc429::PROTOCOL_VERSION ||
+            (word.getData() & 0xFFFFU) == 0) {
+            external_plan_fault_ = true;
+            updateReceptionStats(false, 0.0);
+            return;
+        }
+        external_plan_assembly_.push_back(word);
+        external_plan_deadline_ =
+            std::chrono::steady_clock::now() + config_.max_plan_transfer_duration;
+        return;
+    }
+
+    if (word.getLabel() == abort_label) {
+        external_plan_assembly_.clear();
+        external_plan_deadline_ = {};
+        external_plan_fault_ = true;
+        updateReceptionStats(false, 0.0);
+        return;
+    }
+
+    if (external_plan_assembly_.empty()) return;
+    if (std::chrono::steady_clock::now() > external_plan_deadline_ ||
+        !is_normal_word() ||
+        external_plan_assembly_.size() >= fcc_fms_arinc429::MAX_PLAN_TRANSFER_WORDS) {
+        external_plan_assembly_.clear();
+        external_plan_deadline_ = {};
+        external_plan_fault_ = true;
+        updateReceptionStats(false, 0.0);
+        return;
+    }
+
+    external_plan_assembly_.push_back(word);
+    if (word.getLabel() != commit_label) return;
+
+    const auto assembly_time = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() -
+        (external_plan_deadline_ - config_.max_plan_transfer_duration)).count();
+    const auto plan_revision =
+        fcc_fms_arinc429::decodeFlightPlan(external_plan_assembly_);
+    external_plan_assembly_.clear();
+    external_plan_deadline_ = {};
+    if (!plan_revision) {
+        external_plan_fault_ = true;
+        updateReceptionStats(false, assembly_time);
+        return;
+    }
+
+    if (last_external_plan_revision_ != 0 &&
+        !isNewerSequence(plan_revision->revision, last_external_plan_revision_)) {
+        external_plan_fault_ = true;
+        {
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            ++reception_stats_.sequence_errors;
+        }
+        updateReceptionStats(false, assembly_time);
+        return;
+    }
+
+    if (!fms_interface_) {
+        external_plan_fault_ = true;
+        updateReceptionStats(false, assembly_time);
+        return;
+    }
+
+    std::unique_lock<std::mutex> guidance_commit_lock(external_guidance_mutex_);
+    const StatusCode load_status = fms_interface_->loadExternalFlightPlan(
+        plan_revision->flight_plan, plan_revision->revision);
+    if (load_status != StatusCode::OK) {
+        external_plan_fault_ = true;
+        updateReceptionStats(false, assembly_time);
+        return;
+    }
+
+    last_external_plan_revision_ = plan_revision->revision;
+    external_plan_fault_ = false;
+    external_guidance_assembly_.clear();
+    last_external_guidance_sequence_ = 0;
+    last_external_guidance_revision_ = 0;
+    external_guidance_seen_ = false;
+    external_guidance_fault_ = false;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        lateral_guidance_ = FCCLateralGuidance{};
+        vertical_guidance_ = FCCVerticalGuidance{};
+        last_external_guidance_reception_ = {};
+        flight_plan_data_.flight_plan_id = plan_revision->flight_plan.flight_plan_id;
+        flight_plan_data_.departure_airport =
+            plan_revision->flight_plan.departure_airport;
+        flight_plan_data_.arrival_airport =
+            plan_revision->flight_plan.arrival_airport;
+        flight_plan_data_.total_waypoints = static_cast<uint32_t>(
+            plan_revision->flight_plan.waypoints.size());
+        flight_plan_data_.active_waypoint_index =
+            plan_revision->flight_plan.active_waypoint_index;
+        flight_plan_data_.total_distance_nm =
+            plan_revision->flight_plan.total_distance_nm;
+        flight_plan_data_.remaining_distance_nm =
+            plan_revision->flight_plan.total_distance_nm;
+        flight_plan_data_.estimated_time_remaining =
+            plan_revision->flight_plan.total_flight_time;
+        flight_plan_data_.plan_active = true;
+        flight_plan_data_.plan_valid = true;
+        flight_plan_data_.timestamp = std::chrono::steady_clock::now();
+        waypoint_cache_.clear();
+    }
+    guidance_commit_lock.unlock();
+    updateReceptionStats(true, assembly_time);
+}
+
+void FCCFMSNavigationInterface::handleExternalGuidanceWord(
+    const avionics::ARINC429Word& word) {
+    using avionics::ARINC429Label;
+    const auto start_label =
+        static_cast<uint8_t>(ARINC429Label::FMS_GUIDANCE_START);
+    const auto abort_label =
+        static_cast<uint8_t>(ARINC429Label::FMS_GUIDANCE_ABORT);
+    std::vector<avionics::ARINC429Word> complete_frame;
+    bool invalidate_source = false;
+
+    {
+        std::lock_guard<std::mutex> lock(external_guidance_mutex_);
+        if (word.getLabel() == start_label) {
+            external_guidance_assembly_.clear();
+            const uint32_t header = word.getData();
+            if (!word.isValid() ||
+                word.getSSM() != static_cast<uint8_t>(
+                    avionics::ARINC429SSM::NORMAL_OPERATION) ||
+                ((header >> 16U) & 0x7U) !=
+                    fcc_fms_arinc429::PROTOCOL_VERSION ||
+                (header & 0xFFFFU) == 0) {
+                external_guidance_fault_ = true;
+                invalidate_source = true;
+            } else {
+                external_guidance_assembly_.push_back(word);
+            }
+        } else if (word.getLabel() == abort_label) {
+            external_guidance_assembly_.clear();
+            external_guidance_fault_ = true;
+            invalidate_source = true;
+        } else if (!external_guidance_assembly_.empty()) {
+            const auto frame_start = external_guidance_assembly_.front().timestamp;
+            const auto now = std::chrono::steady_clock::now();
+            if (!word.isValid() ||
+                word.getSSM() != static_cast<uint8_t>(
+                    avionics::ARINC429SSM::NORMAL_OPERATION) ||
+                frame_start == std::chrono::steady_clock::time_point{} ||
+                now < frame_start || now - frame_start > config_.guidance_update_timeout ||
+                external_guidance_assembly_.size() >=
+                    fcc_fms_arinc429::GUIDANCE_TRANSFER_WORD_COUNT) {
+                external_guidance_assembly_.clear();
+                external_guidance_fault_ = true;
+                invalidate_source = true;
+            } else {
+                external_guidance_assembly_.push_back(word);
+                if (external_guidance_assembly_.size() ==
+                    fcc_fms_arinc429::GUIDANCE_TRANSFER_WORD_COUNT) {
+                    complete_frame = external_guidance_assembly_;
+                    external_guidance_assembly_.clear();
+                }
+            }
+        }
+    }
+
+    if (invalidate_source && fms_interface_ &&
+        fms_interface_->isExternalNavigationGuidanceEnabled()) {
+        fms_interface_->invalidateExternalNavigationGuidance();
+    }
+    if (!complete_frame.empty()) commitExternalGuidance(complete_frame);
+}
+
+void FCCFMSNavigationInterface::commitExternalGuidance(
+    const std::vector<avionics::ARINC429Word>& words) {
+    const double frame_time_ms = std::chrono::duration<double, std::milli>(
+        words.back().timestamp - words.front().timestamp).count();
+    const auto snapshot = fcc_fms_arinc429::decodeGuidance(words);
+    if (!snapshot || frame_time_ms < 0.0 ||
+        frame_time_ms > config_.guidance_update_timeout.count()) {
+        external_guidance_fault_ = true;
+        if (fms_interface_ &&
+            fms_interface_->isExternalNavigationGuidanceEnabled()) {
+            fms_interface_->invalidateExternalNavigationGuidance();
+        }
+        updateReceptionStats(false, frame_time_ms);
+        return;
+    }
+
+    if (!fms_interface_ ||
+        !fms_interface_->isExternalNavigationGuidanceEnabled()) {
+        if (config_.external_guidance_required) {
+            external_guidance_fault_ = true;
+        }
+        updateReceptionStats(false, frame_time_ms);
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(external_guidance_mutex_);
+    if (snapshot->plan_revision == last_external_guidance_revision_ &&
+        last_external_guidance_sequence_ != 0 &&
+        !isNewerSequence(snapshot->sequence, last_external_guidance_sequence_)) {
+        {
+            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+            ++reception_stats_.sequence_errors;
+        }
+        updateReceptionStats(false, frame_time_ms);
+        return;
+    }
+
+    LateralGuidanceCommand lateral;
+    lateral.target_heading = snapshot->lateral.target_heading;
+    lateral.target_track = snapshot->lateral.desired_track;
+    lateral.cross_track_error_nm = snapshot->lateral.cross_track_error_nm;
+    lateral.track_angle_error_deg = snapshot->lateral.track_angle_error_deg;
+    lateral.capture_mode = snapshot->lateral.capture_mode;
+    lateral.guidance_valid = snapshot->lateral.guidance_valid;
+    lateral.distance_to_waypoint_nm = snapshot->lateral.waypoint_distance_nm;
+    lateral.waypoint_bearing_deg = snapshot->lateral.waypoint_bearing;
+    lateral.roll_steering_command_deg =
+        snapshot->lateral.roll_steering_command_deg;
+
+    VerticalGuidanceCommand vertical;
+    vertical.target_altitude = snapshot->vertical.target_altitude;
+    vertical.target_vertical_speed =
+        snapshot->vertical.target_vertical_speed_fpm;
+    vertical.vertical_deviation_ft = snapshot->vertical.vertical_deviation_ft;
+    vertical.guidance_valid = snapshot->vertical.guidance_valid;
+    vertical.top_of_descent_reached =
+        snapshot->vertical.top_of_descent_reached;
+    vertical.distance_to_tod_nm = snapshot->vertical.distance_to_tod_nm;
+    vertical.flight_path_angle_deg =
+        snapshot->vertical.flight_path_angle_deg;
+    vertical.pitch_steering_command_deg =
+        snapshot->vertical.pitch_steering_command_deg;
+    vertical.vnav_path_mode = snapshot->vertical.vnav_path_mode;
+    vertical.vnav_altitude_mode = snapshot->vertical.vnav_altitude_mode;
+
+    const StatusCode publish_status =
+        fms_interface_->publishExternalNavigationGuidance(
+            lateral,
+            vertical,
+            snapshot->plan_revision,
+            snapshot->active_waypoint_index,
+            snapshot->lateral.timestamp);
+    if (publish_status != StatusCode::OK) {
+        if (publish_status == StatusCode::INVALID_DATA ||
+            publish_status == StatusCode::ERROR_TIMING_VIOLATION) {
+            external_guidance_fault_ = true;
+            fms_interface_->invalidateExternalNavigationGuidance();
+        }
+        {
+            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+            ++reception_stats_.sequence_errors;
+        }
+        updateReceptionStats(false, frame_time_ms);
+        return;
+    }
+
+    last_external_guidance_sequence_ = snapshot->sequence;
+    last_external_guidance_revision_ = snapshot->plan_revision;
+    external_guidance_seen_ = true;
+    external_guidance_fault_ = false;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        lateral_guidance_ = snapshot->lateral;
+        vertical_guidance_ = snapshot->vertical;
+        last_external_guidance_reception_ = snapshot->lateral.timestamp;
+    }
+    updateReceptionStats(true, frame_time_ms);
 }
 
 // ARINC 429 handlers
@@ -885,20 +1349,31 @@ StatusCode FCCFMSNavigationInterface::updateLateralGuidanceFromFMS(
     lateral_guidance_.cross_track_error_nm = fms_lateral.cross_track_error_nm;
     lateral_guidance_.track_angle_error_deg = fms_lateral.track_angle_error_deg;
     lateral_guidance_.waypoint_distance_nm = fms_lateral.distance_to_waypoint_nm;
+    lateral_guidance_.waypoint_bearing = fms_lateral.waypoint_bearing_deg;
     lateral_guidance_.guidance_valid = fms_lateral.guidance_valid;
-    lateral_guidance_.timestamp = std::chrono::steady_clock::now();
+    lateral_guidance_.timestamp = fms_lateral.timestamp ==
+            std::chrono::steady_clock::time_point{}
+        ? std::chrono::steady_clock::now()
+        : fms_lateral.timestamp;
 
-    // Calculate roll steering command based on cross-track error
-    // Simple proportional command for demonstration
-    const double XTE_GAIN = 10.0;  // deg per NM
-    const double MAX_ROLL_CMD = 25.0;  // deg
-    double roll_cmd = -lateral_guidance_.cross_track_error_nm * XTE_GAIN;
-    roll_cmd = std::max(-MAX_ROLL_CMD, std::min(MAX_ROLL_CMD, roll_cmd));
-    lateral_guidance_.roll_steering_command_deg = roll_cmd;
+    if (fms_lateral.external_source) {
+        lateral_guidance_.roll_steering_command_deg =
+            fms_lateral.roll_steering_command_deg;
+    } else {
+        const double xte_gain = 10.0;
+        const double max_roll_command = 25.0;
+        double roll_command = -lateral_guidance_.cross_track_error_nm * xte_gain;
+        roll_command = std::max(-max_roll_command,
+                                std::min(max_roll_command, roll_command));
+        lateral_guidance_.roll_steering_command_deg = roll_command;
+    }
 
-    // Determine if in capture mode
-    lateral_guidance_.capture_mode =
-        (std::abs(lateral_guidance_.track_angle_error_deg) > 5.0);
+    if (fms_lateral.external_source) {
+        lateral_guidance_.capture_mode = fms_lateral.capture_mode;
+    } else {
+        lateral_guidance_.capture_mode =
+            std::abs(lateral_guidance_.track_angle_error_deg) > 5.0;
+    }
 
     return StatusCode::OK;
 }
@@ -923,27 +1398,41 @@ StatusCode FCCFMSNavigationInterface::updateVerticalGuidanceFromFMS(
     vertical_guidance_.top_of_descent_reached = fms_vertical.top_of_descent_reached;
     vertical_guidance_.distance_to_tod_nm = fms_vertical.distance_to_tod_nm;
     vertical_guidance_.guidance_valid = fms_vertical.guidance_valid;
-    vertical_guidance_.timestamp = std::chrono::steady_clock::now();
+    vertical_guidance_.timestamp = fms_vertical.timestamp ==
+            std::chrono::steady_clock::time_point{}
+        ? std::chrono::steady_clock::now()
+        : fms_vertical.timestamp;
 
-    // Calculate flight path angle from vertical speed and ground speed
-    if (state.airspeed > 50.0) {  // Avoid division by zero
-        double ground_speed_fps = state.airspeed * 1.68781;  // knots to fps
-        double vs_fps = vertical_guidance_.target_vertical_speed_fpm / 60.0;
+    if (fms_vertical.external_source) {
         vertical_guidance_.flight_path_angle_deg =
-            std::atan2(vs_fps, ground_speed_fps) * 180.0 / M_PI;
+            fms_vertical.flight_path_angle_deg;
+        vertical_guidance_.pitch_steering_command_deg =
+            fms_vertical.pitch_steering_command_deg;
+        vertical_guidance_.vnav_path_mode = fms_vertical.vnav_path_mode;
+        vertical_guidance_.vnav_altitude_mode = fms_vertical.vnav_altitude_mode;
+    } else {
+        if (state.airspeed > 50.0) {
+            const double ground_speed_fps = state.airspeed * 1.68781;
+            const double vertical_speed_fps =
+                vertical_guidance_.target_vertical_speed_fpm / 60.0;
+            vertical_guidance_.flight_path_angle_deg =
+                std::atan2(vertical_speed_fps, ground_speed_fps) * 180.0 / M_PI;
+        }
+
+        const double vertical_deviation_gain = 0.02;
+        const double max_pitch_command = 15.0;
+        double pitch_command =
+            -vertical_guidance_.vertical_deviation_ft * vertical_deviation_gain;
+        pitch_command = std::max(-max_pitch_command,
+                                 std::min(max_pitch_command, pitch_command));
+        vertical_guidance_.pitch_steering_command_deg = pitch_command;
+
+        const double altitude_error =
+            std::abs(vertical_guidance_.target_altitude - state.altitude);
+        vertical_guidance_.vnav_altitude_mode = altitude_error < 200.0;
+        vertical_guidance_.vnav_path_mode =
+            !vertical_guidance_.vnav_altitude_mode;
     }
-
-    // Calculate pitch steering command
-    const double VDEV_GAIN = 0.02;  // deg per ft
-    const double MAX_PITCH_CMD = 15.0;  // deg
-    double pitch_cmd = -vertical_guidance_.vertical_deviation_ft * VDEV_GAIN;
-    pitch_cmd = std::max(-MAX_PITCH_CMD, std::min(MAX_PITCH_CMD, pitch_cmd));
-    vertical_guidance_.pitch_steering_command_deg = pitch_cmd;
-
-    // Determine VNAV mode
-    double alt_error = std::abs(vertical_guidance_.target_altitude - state.altitude);
-    vertical_guidance_.vnav_altitude_mode = (alt_error < 200.0);
-    vertical_guidance_.vnav_path_mode = !vertical_guidance_.vnav_altitude_mode;
 
     return StatusCode::OK;
 }
@@ -1081,11 +1570,11 @@ bool FCCFMSNavigationInterface::validateNavigationData(
 // Check data freshness against configured timeout
 bool FCCFMSNavigationInterface::isDataFresh(
     const std::chrono::steady_clock::time_point& timestamp) const {
-
     auto now = std::chrono::steady_clock::now();
     auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - timestamp);
-
-    return age <= config_.max_data_age;
+    return timestamp != std::chrono::steady_clock::time_point{} &&
+           age >= std::chrono::milliseconds(-10) &&
+           age <= config_.max_data_age;
 }
 
 // Update data status based on current state
@@ -1097,6 +1586,31 @@ void FCCFMSNavigationInterface::updateDataStatus() {
     bool vertical_valid = vertical_guidance_.guidance_valid &&
                          isDataFresh(vertical_guidance_.timestamp);
     bool plan_valid = flight_plan_data_.plan_valid;
+
+    if (config_.external_guidance_required) {
+        if (external_guidance_fault_) {
+            data_status_ = FCCFMSDataStatus::INVALID;
+            operational_ = false;
+        } else if (lateral_valid && vertical_valid && plan_valid) {
+            data_status_ = FCCFMSDataStatus::VALID;
+            operational_ = true;
+        } else if (plan_valid && (lateral_valid || vertical_valid)) {
+            data_status_ = FCCFMSDataStatus::PARTIAL;
+            operational_ = true;
+        } else if (last_external_guidance_reception_ !=
+                       std::chrono::steady_clock::time_point{} &&
+                   !isDataFresh(last_external_guidance_reception_)) {
+            data_status_ = FCCFMSDataStatus::STALE;
+            operational_ = false;
+        } else if (external_plan_fault_ && !plan_valid) {
+            data_status_ = FCCFMSDataStatus::INVALID;
+            operational_ = false;
+        } else {
+            data_status_ = FCCFMSDataStatus::NO_DATA;
+            operational_ = false;
+        }
+        return;
+    }
 
     if (lateral_valid && vertical_valid && plan_valid) {
         data_status_ = FCCFMSDataStatus::VALID;

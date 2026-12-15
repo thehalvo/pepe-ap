@@ -21,6 +21,7 @@ struct ApplicationRuntimeConfiguration {
     double fcc_update_rate_hz = 50.0;
     std::string primary_sensor_bus;
     std::string secondary_sensor_bus;
+    std::string fms_bus;
     std::string primary_aoa_sensor_id;
     std::string secondary_aoa_sensor_id;
     std::string display_status_bus;

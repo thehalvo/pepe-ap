@@ -383,7 +383,20 @@ int main(int argc, char** argv) {
     auto fms = std::make_shared<FMSInterface>(aircraft_config);
     auto navigation_database =
         std::make_shared<NavigationDatabaseManager>(aircraft_config);
-    auto fcc_fms_navigation = std::make_shared<FCCFMSNavigationInterface>();
+    FCCFMSNavigationInterface::Config fcc_fms_config;
+    fcc_fms_config.external_guidance_required = !simulation_mode;
+    fcc_fms_config.max_data_age = std::chrono::milliseconds(100);
+    fcc_fms_config.guidance_update_timeout = std::chrono::milliseconds(100);
+    auto fcc_fms_navigation =
+        std::make_shared<FCCFMSNavigationInterface>(fcc_fms_config);
+
+    if (fms->configureExternalNavigationGuidance(
+            !simulation_mode, fcc_fms_config.max_data_age) != StatusCode::OK) {
+        std::cerr << "Failed to configure external FMS guidance authority" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to configure external FMS guidance authority");
+        return 1;
+    }
 
     if (afdm->setWarningSystem(warning_system) != StatusCode::OK ||
         afdm->initializeFMSIntegration(fms, navigation_database) != StatusCode::OK) {
@@ -564,6 +577,12 @@ int main(int argc, char** argv) {
     secondary_sensor_bus_config.port_name = runtime_config.secondary_sensor_bus;
     auto secondary_sensor_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(secondary_sensor_bus_config));
+
+    avionics::ARINC429Interface::Config fms_bus_config;
+    fms_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
+    fms_bus_config.port_name = runtime_config.fms_bus;
+    auto fms_bus = std::shared_ptr<avionics::ARINC429Interface>(
+        avionics::createARINC429Interface(fms_bus_config));
 
     if (registerApplicationBusSensors(
             *sensor_interface,
@@ -778,8 +797,10 @@ int main(int argc, char** argv) {
     }
 
     if (!arinc_sensor_adapter || !primary_sensor_bus || !secondary_sensor_bus ||
+        !fms_bus ||
         primary_sensor_bus->initialize() != StatusCode::OK ||
         secondary_sensor_bus->initialize() != StatusCode::OK ||
+        fms_bus->initialize() != StatusCode::OK ||
         arinc_sensor_adapter->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize ARINC sensor input path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize ARINC sensor input path");
@@ -790,11 +811,15 @@ int main(int argc, char** argv) {
         primary_sensor_bus->usesSimulationBackend();
     const bool secondary_bus_simulated =
         secondary_sensor_bus->usesSimulationBackend();
+    const bool fms_bus_simulated = fms_bus->usesSimulationBackend();
     if (primary_bus_simulated != simulation_mode ||
         secondary_bus_simulated != simulation_mode ||
+        fms_bus_simulated != simulation_mode ||
         primary_sensor_bus->runBuiltInTest() != StatusCode::OK ||
         secondary_sensor_bus->runBuiltInTest() != StatusCode::OK ||
-        !primary_sensor_bus->isHealthy() || !secondary_sensor_bus->isHealthy()) {
+        fms_bus->runBuiltInTest() != StatusCode::OK ||
+        !primary_sensor_bus->isHealthy() || !secondary_sensor_bus->isHealthy() ||
+        !fms_bus->isHealthy()) {
         std::cerr << "ARINC sensor bus hardware mode or health check failed" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
                         "ARINC sensor bus hardware mode or health check failed");
@@ -803,7 +828,8 @@ int main(int argc, char** argv) {
 
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Connecting configured primary and secondary sensor buses");
-    if (arinc_sensor_adapter->connectARINC429Interface(
+    if (fcc_fms_navigation->connectARINC429(fms_bus) != StatusCode::OK ||
+        arinc_sensor_adapter->connectARINC429Interface(
             runtime_config.primary_sensor_bus, primary_sensor_bus) != StatusCode::OK ||
         arinc_sensor_adapter->connectARINC429Interface(
             runtime_config.secondary_sensor_bus, secondary_sensor_bus) != StatusCode::OK ||
@@ -1436,6 +1462,16 @@ int main(int argc, char** argv) {
     }
 
     if (!stop_control_runtime()) {
+        exit_status = 1;
+    }
+    if (fcc_fms_navigation->shutdown() != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "FCC FMS input did not shut down cleanly");
+        exit_status = 1;
+    }
+    if (fms_bus->shutdown() != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "FMS ARINC 429 bus did not shut down cleanly");
         exit_status = 1;
     }
     if (simulation_mode) {

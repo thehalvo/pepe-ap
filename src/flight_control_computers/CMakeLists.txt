@@ -29,6 +29,7 @@ add_library(fcc STATIC
     cross_channel_data_link.cpp
     physical_channel_separation.cpp
     fcc_fms_navigation_interface.cpp
+    fcc_fms_arinc429_protocol.cpp
     fcc_memory_protection_controller.cpp
 )
 

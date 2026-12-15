@@ -14,6 +14,7 @@ ApplicationRuntimeConfiguration simulationConfiguration(
     config.hardware_mode = RuntimeHardwareMode::SIMULATION;
     config.primary_sensor_bus = "simulation_sensor_bus_primary";
     config.secondary_sensor_bus = "simulation_sensor_bus_secondary";
+    config.fms_bus = "simulation_fms_bus";
     config.display_status_bus = "simulation_display_status_bus";
     return config;
 }
@@ -36,6 +37,9 @@ TEST(ApplicationRuntimeConfigurationTest, RejectsSharedOrMissingBusPaths) {
     EXPECT_FALSE(config.validate(error));
 
     config.secondary_sensor_bus = "secondary";
+    config.fms_bus = config.display_status_bus;
+    EXPECT_FALSE(config.validate(error));
+    config.fms_bus = "simulation_fms_bus";
     config.display_status_bus.clear();
     EXPECT_FALSE(config.validate(error));
 }

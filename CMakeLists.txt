@@ -147,6 +147,26 @@ set_tests_properties(
   PROPERTIES TIMEOUT 60 LABELS "unit"
 )
 
+add_executable(test_fcc_fms_external_acquisition
+  tests/test_fcc_fms_external_acquisition.cpp
+)
+target_link_libraries(test_fcc_fms_external_acquisition
+  PRIVATE
+  autopilot_system
+  fcc
+  autopilot_flight_director
+  fms_interface
+  navigation_database
+  GTest::gtest_main
+  pthread
+)
+add_test(NAME FCCFMSExternalAcquisitionTests
+  COMMAND test_fcc_fms_external_acquisition)
+set_tests_properties(
+  FCCFMSExternalAcquisitionTests
+  PROPERTIES TIMEOUT 60 LABELS "unit"
+)
+
 # Certification and ARP4754A compliance
 option(BUILD_CERTIFICATION "Build certification infrastructure" ON)
 option(BUILD_ARP4754A_TOOLS "Build ARP4754A compliance tools" ON)

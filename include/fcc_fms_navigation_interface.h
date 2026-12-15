@@ -4,14 +4,17 @@
 #include "ap_types.h"
 #include "fms_interface.h"
 #include "arinc_429_interface.h"
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ap {
@@ -153,19 +156,23 @@ public:
     struct Config {
         std::chrono::milliseconds max_data_age;
         std::chrono::milliseconds guidance_update_timeout;
+        std::chrono::milliseconds max_plan_transfer_duration;
         double max_cross_track_error_nm;
         double max_vertical_deviation_ft;
         bool enable_arinc429_interface;
+        bool external_guidance_required;
         bool enable_validation;
         bool enable_logging;
         uint32_t max_waypoints_cached;
 
         Config()
-            : max_data_age(500)
-            , guidance_update_timeout(200)
+            : max_data_age(100)
+            , guidance_update_timeout(100)
+            , max_plan_transfer_duration(10000)
             , max_cross_track_error_nm(2.0)
             , max_vertical_deviation_ft(500.0)
             , enable_arinc429_interface(true)
+            , external_guidance_required(false)
             , enable_validation(true)
             , enable_logging(true)
             , max_waypoints_cached(20) {}
@@ -290,6 +297,10 @@ public:
      */
     bool isFlightPlanValid() const;
 
+    bool isExternalGuidanceRequired() const noexcept;
+
+    bool hasFreshExternalGuidance() const;
+
     /**
      * @brief Get reception statistics for certification
      * @return Reception statistics
@@ -363,6 +374,19 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode registerARINC429Handlers();
+    void unregisterARINC429Handlers();
+    StatusCode startExternalPlanWorker();
+
+    void enqueueExternalPlanWord(const avionics::ARINC429Word& word);
+
+    void externalPlanWorkerFunction();
+
+    void processExternalPlanWord(const avionics::ARINC429Word& word);
+
+    void handleExternalGuidanceWord(const avionics::ARINC429Word& word);
+
+    void commitExternalGuidance(
+        const std::vector<avionics::ARINC429Word>& words);
 
     /**
      * @brief Handle received ARINC 429 word for desired track
@@ -489,6 +513,29 @@ private:
     // Connected interfaces
     std::shared_ptr<avionics::ARINC429Interface> arinc429_interface_;
     std::shared_ptr<FMSInterface> fms_interface_;
+
+    static constexpr size_t EXTERNAL_PLAN_WORD_QUEUE_CAPACITY = 4096;
+    std::array<avionics::ARINC429Word,
+               EXTERNAL_PLAN_WORD_QUEUE_CAPACITY> external_plan_word_queue_{};
+    size_t external_plan_queue_head_{0};
+    size_t external_plan_queue_tail_{0};
+    size_t external_plan_queue_size_{0};
+    std::mutex external_plan_queue_mutex_;
+    std::condition_variable external_plan_queue_cv_;
+    std::thread external_plan_worker_;
+    bool external_plan_worker_stopping_{false};
+    std::vector<avionics::ARINC429Word> external_plan_assembly_;
+    std::chrono::steady_clock::time_point external_plan_deadline_{};
+    uint16_t last_external_plan_revision_{0};
+    std::atomic<bool> external_plan_fault_{false};
+
+    std::mutex external_guidance_mutex_;
+    std::vector<avionics::ARINC429Word> external_guidance_assembly_;
+    uint16_t last_external_guidance_sequence_{0};
+    uint16_t last_external_guidance_revision_{0};
+    std::chrono::steady_clock::time_point last_external_guidance_reception_{};
+    std::atomic<bool> external_guidance_seen_{false};
+    std::atomic<bool> external_guidance_fault_{false};
 
     // Cached navigation data
     FCCLateralGuidance lateral_guidance_;
