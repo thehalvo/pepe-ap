@@ -340,7 +340,8 @@ public:
      */
     StatusCode updateSensorData(const SensorData& data);
     StatusCode updateRedundantSensorData(
-        const std::vector<SensorData>& channel_data);
+        const std::vector<SensorData>& channel_data,
+        SensorData* accepted_sample = nullptr);
 
     // Independent sources must be in configured channel order.
     static constexpr auto maximum_publication_age = AircraftStatePublisher::maximum_control_state_age;

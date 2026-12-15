@@ -171,7 +171,8 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
 bool waitForSensorInputReady(
     const avionics::ARINC429SensorInputAdapter& adapter,
     const SensorInterface& sensors,
-    const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>& buses) {
+    const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>& buses,
+    const std::array<std::string, 2>& source_ids) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(2);
     do {
@@ -193,8 +194,19 @@ bool waitForSensorInputReady(
             mapping.attitude_from_arinc && mapping.aoa_from_arinc &&
             mapping.rates_from_arinc && mapping.heading_from_arinc;
 
-        if (buses_healthy && compliance.ir_fcc_01_compliant &&
-            compliance.redundant_sources_available && critical_data_valid &&
+        const auto now = std::chrono::steady_clock::now();
+        const auto source_ready = [now](const auto& sample) {
+            return sample && sample->timestamp != TimePoint() &&
+                   now >= sample->timestamp &&
+                   now - sample->timestamp < FlightControlComputer::maximum_publication_age;
+        };
+        const bool independent_sources_ready =
+            source_ready(adapter.getValidatedSensorDataForSource(source_ids[0])) &&
+            source_ready(adapter.getValidatedSensorDataForSource(source_ids[1]));
+
+        if (buses_healthy && compliance.all_labels_receiving &&
+            compliance.data_valid && compliance.redundant_sources_available &&
+            critical_data_valid && independent_sources_ready &&
             sensors.isRuntimeBusSensorRedundancyCompliant()) {
             return true;
         }
@@ -1030,7 +1042,11 @@ int main(int argc, char** argv) {
 
     const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>
         active_sensor_buses = {primary_sensor_bus, secondary_sensor_bus};
-    if (!waitForSensorInputReady(*arinc_sensor_adapter, *sensor_interface, active_sensor_buses) ||
+    const std::array<std::string, 2> fusion_source_ids = {
+        runtime_config.primary_sensor_bus,
+        runtime_config.secondary_sensor_bus};
+    if (!waitForSensorInputReady(*arinc_sensor_adapter, *sensor_interface,
+                                 active_sensor_buses, fusion_source_ids) ||
         !sensor_interface->executePowerOnSelfTest().overall_pass) {
         std::cerr << "Required redundant sensor data is not ready" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
@@ -1042,9 +1058,6 @@ int main(int argc, char** argv) {
     }
 
     constexpr auto maximum_fusion_pipeline_age = FlightControlComputer::maximum_publication_age;
-    const std::array<std::string, 2> fusion_source_ids = {
-        runtime_config.primary_sensor_bus,
-        runtime_config.secondary_sensor_bus};
     const auto collect_independent_fusion_inputs = [&]() {
         std::vector<DataFusionManager::SensorChannelInput> source_inputs;
         source_inputs.reserve(fusion_source_ids.size());
@@ -1084,7 +1097,7 @@ int main(int argc, char** argv) {
         for (const auto& input : inputs) {
             channels.push_back(input.sensor_data);
         }
-        return fcc->updatePublishedAircraftState(*publication, channels);
+        return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, channels);
     };
     const std::vector<DataFusionManager::SensorChannelInput>
         initial_fusion_inputs = collect_independent_fusion_inputs();
@@ -1487,6 +1500,8 @@ int main(int argc, char** argv) {
         const auto latest = data_fusion->getLatestPublishedState();
         const auto validation = afdm->getSensorValidationStatistics();
         const auto delays = monitors->getLoopDelayValidator()->getStatistics();
+        std::cout << "FCC accepted " << arinc_sensor_adapter->getComplianceStatus().total_fcc_updates
+                  << " fresh sensor measurements." << std::endl;
         std::ostringstream report;
         report << "Simulation recorded " << integration_cycle << " application cycles, "
                << (latest ? latest->sequence_number : 0) << " state publications, "

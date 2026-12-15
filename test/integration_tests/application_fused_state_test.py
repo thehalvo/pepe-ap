@@ -60,6 +60,10 @@ def verify(text):
         raise RuntimeError("Application did not finish reporting control measurements")
     print(report.group())
     cycles, states, accepted, rejected, outputs, violations, delay, lost = map(float, report.groups())
+    measurements = re.search(r"FCC accepted (\d+) fresh sensor measurements\.", text)
+    if not measurements or not MINIMUM_CYCLES <= int(measurements[1]) <= states:
+        raise RuntimeError("FCC acceptance did not match the stream of published sensor measurements")
+    print(measurements.group())
     if min(cycles, states, outputs) < MINIMUM_CYCLES or accepted < 40:
         raise RuntimeError("Application control or guidance stopped processing new samples")
     commands = re.search(r"FCC received (\d+) director commands and rejected (\d+) frames\.", text)

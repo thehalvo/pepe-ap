@@ -17,6 +17,7 @@ namespace ap {
 class FlightControlComputer;
 class SensorInterface;
 class SensorVotingAlgorithms;
+struct AircraftStatePublication;
 }
 
 namespace avionics {
@@ -244,6 +245,10 @@ public:
         std::shared_ptr<ap::FlightControlComputer> fcc,
         FCCConnection connection = FCCConnection::DIRECT_INPUT);
 
+    StatusCode updateFCCWithPublishedState(
+        const ap::AircraftStatePublication& publication,
+        const std::vector<ap::SensorData>& channel_data);
+
     /**
      * Connect the adapter to the sensor interface.
      *
@@ -411,6 +416,7 @@ private:
     std::unordered_map<std::string, SensorDataMapping> source_sensor_data_;
     std::unique_ptr<ap::SensorVotingAlgorithms> sensor_voting_algorithms_;
     std::chrono::steady_clock::time_point last_fcc_update_;
+    std::chrono::steady_clock::time_point first_fcc_update_;
 
     mutable std::mutex stats_mutex_;
     std::unordered_map<uint8_t, LabelStatistics> label_statistics_;
@@ -418,11 +424,11 @@ private:
     std::atomic<uint64_t> total_fcc_updates_{0};
     std::atomic<uint64_t> missed_updates_{0};
 
-    std::atomic<double> current_update_rate_hz_{0.0};
     std::atomic<double> minimum_observed_rate_hz_{1000.0};
     std::atomic<double> maximum_observed_rate_hz_{0.0};
 
     std::vector<std::chrono::steady_clock::time_point> update_history_;
+    ap::TimePoint last_accepted_measurement_time_{};
     mutable std::mutex history_mutex_;
 
     std::thread update_thread_;
@@ -440,6 +446,16 @@ private:
         const ARINC429Word& word);
     void deliverSensorDataToFCC(bool& awaiting_first_frame);
     void calculateUpdateRate();
+    bool recordAcceptedSensorSample(const ap::SensorData& sample);
+    bool recordAcceptedPublishedState(
+        const ap::AircraftStatePublication& publication,
+        const std::vector<ap::SensorData>& channel_data);
+    bool recordAcceptedMeasurement(
+        const std::string& source_id,
+        ap::TimePoint measurement_time);
+    bool isCompleteFreshSensorSample(const ap::SensorData& sample,
+                                     ap::TimePoint now) const;
+    double getCurrentUpdateRateHzLocked(ap::TimePoint now) const;
     void checkComplianceStatus();
     bool isWordValid(const ARINC429Word& word) const;
     ap::SensorData assembleSensorData() const;

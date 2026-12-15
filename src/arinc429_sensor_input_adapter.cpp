@@ -6,6 +6,7 @@
 #include "sensor_voting_algorithms.h"
 #include "sensor_fusion_metadata.h"
 #include "sensor_coordinate_transform.h"
+#include "aircraft_state_publisher.h"
 #include "logger.h"
 #include <algorithm>
 #include <array>
@@ -62,6 +63,19 @@ void updateEcefPosition(ap::SensorData& sensor_data) {
 
 using SourceMapping = ARINC429SensorInputAdapter::SensorDataMapping;
 
+ARINC429SensorInputAdapter::Config normalizeAdapterConfig(
+    ARINC429SensorInputAdapter::Config config) {
+    if (!std::isfinite(config.minimum_update_rate_hz) ||
+        config.minimum_update_rate_hz <= 0.0) {
+        config.minimum_update_rate_hz = ARINC429SensorInputAdapter::MINIMUM_UPDATE_RATE_HZ;
+    }
+    const auto required_history = static_cast<size_t>(
+        std::ceil(config.minimum_update_rate_hz)) + 1;
+    config.max_rate_history_samples =
+        std::max(config.max_rate_history_samples, required_history);
+    return config;
+}
+
 bool freshVelocity(bool supplied, double value, ap::TimePoint timestamp,
                    ap::TimePoint now, std::chrono::milliseconds maximum_age) {
     return supplied && timestamp != ap::TimePoint{} && timestamp <= now &&
@@ -96,13 +110,13 @@ void updateInertialVelocityValidity(ap::SensorData& data, const SourceMapping& s
 }
 
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter()
-    : config_()
+    : config_(normalizeAdapterConfig(Config{}))
     , sensor_voting_algorithms_(std::make_unique<ap::SensorVotingAlgorithms>()) {
     last_fcc_update_ = std::chrono::steady_clock::now();
 }
 
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter(const Config& config)
-    : config_(config)
+    : config_(normalizeAdapterConfig(config))
     , sensor_voting_algorithms_(std::make_unique<ap::SensorVotingAlgorithms>()) {
     last_fcc_update_ = std::chrono::steady_clock::now();
 }
@@ -169,6 +183,9 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         std::lock_guard<std::mutex> lock(history_mutex_);
         update_history_.clear();
         update_history_.reserve(config_.max_rate_history_samples);
+        last_fcc_update_ = {};
+        first_fcc_update_ = {};
+        last_accepted_measurement_time_ = {};
     }
 
     {
@@ -288,6 +305,28 @@ StatusCode ARINC429SensorInputAdapter::connectFCC(
     return StatusCode::OK;
 }
 
+StatusCode ARINC429SensorInputAdapter::updateFCCWithPublishedState(
+    const ap::AircraftStatePublication& publication,
+    const std::vector<ap::SensorData>& channel_data) {
+    std::shared_ptr<ap::FlightControlComputer> fcc;
+    {
+        std::lock_guard<std::mutex> lock(fcc_mutex_);
+        fcc = fcc_.lock();
+        if (fcc_connection_ != FCCConnection::MONITORING_ONLY) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+    }
+    if (!fcc) {
+        return StatusCode::NOT_CONFIGURED;
+    }
+
+    const StatusCode status = fcc->updatePublishedAircraftState(publication, channel_data);
+    if (status == StatusCode::OK) {
+        recordAcceptedPublishedState(publication, channel_data);
+    }
+    return status;
+}
+
 StatusCode ARINC429SensorInputAdapter::connectSensorInterface(
     std::shared_ptr<ap::SensorInterface> sensor_interface) {
 
@@ -334,6 +373,12 @@ StatusCode ARINC429SensorInputAdapter::startReception() {
         }
     }
 
+    {
+        std::lock_guard<std::mutex> lock(history_mutex_);
+        update_history_.clear();
+        last_fcc_update_ = {};
+        first_fcc_update_ = {};
+    }
     shutdown_requested_.store(false);
     receiving_.store(true);
 
@@ -537,7 +582,7 @@ ARINC429SensorInputAdapter::ComplianceStatus
 ARINC429SensorInputAdapter::getComplianceStatus() const {
     ComplianceStatus status;
 
-    double current_rate = current_update_rate_hz_.load();
+    const double current_rate = getCurrentUpdateRateHz();
     status.current_update_rate_hz = current_rate;
     status.minimum_observed_rate_hz = minimum_observed_rate_hz_.load();
     status.maximum_observed_rate_hz = maximum_observed_rate_hz_.load();
@@ -559,7 +604,11 @@ ARINC429SensorInputAdapter::getComplianceStatus() const {
         const SensorDataMapping fused = fuseSensorMappingsLocked();
         status.data_valid = fused.airspeed_from_arinc &&
                             fused.altitude_from_arinc &&
-                            fused.attitude_from_arinc;
+                            fused.attitude_from_arinc &&
+                            fused.aoa_from_arinc &&
+                            fused.rates_from_arinc &&
+                            fused.sensor_data.aoa_valid &&
+                            fused.sensor_data.rates_valid;
         status.redundant_sources_available =
             hasRedundantSourcesLocked(status.active_source_count);
         status.degraded_redundancy = config_.require_redundant_sources &&
@@ -598,7 +647,7 @@ ARINC429SensorInputAdapter::getComplianceStatus() const {
 }
 
 bool ARINC429SensorInputAdapter::isIRFCC01Compliant() const {
-    double rate = current_update_rate_hz_.load();
+    const double rate = getCurrentUpdateRateHz();
     if (rate < config_.minimum_update_rate_hz) {
         return false;
     }
@@ -612,7 +661,11 @@ bool ARINC429SensorInputAdapter::isIRFCC01Compliant() const {
         const SensorDataMapping fused = fuseSensorMappingsLocked();
         if (!fused.airspeed_from_arinc ||
             !fused.altitude_from_arinc ||
-            !fused.attitude_from_arinc) {
+            !fused.attitude_from_arinc ||
+            !fused.aoa_from_arinc ||
+            !fused.rates_from_arinc ||
+            !fused.sensor_data.aoa_valid ||
+            !fused.sensor_data.rates_valid) {
             return false;
         }
         if (config_.require_redundant_sources) {
@@ -643,7 +696,42 @@ ARINC429SensorInputAdapter::getAllLabelStatistics() const {
 }
 
 double ARINC429SensorInputAdapter::getCurrentUpdateRateHz() const {
-    return current_update_rate_hz_.load();
+    if (!config_.enable_rate_monitoring) {
+        return 0.0;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(history_mutex_);
+    return getCurrentUpdateRateHzLocked(now);
+}
+
+double ARINC429SensorInputAdapter::getCurrentUpdateRateHzLocked(
+    ap::TimePoint now) const {
+    if (!config_.enable_rate_monitoring) {
+        return 0.0;
+    }
+
+    if (first_fcc_update_ == std::chrono::steady_clock::time_point{} ||
+        now - first_fcc_update_ < std::chrono::seconds(1)) {
+        return 0.0;
+    }
+    if (update_history_.empty()) {
+        return 0.0;
+    }
+    const auto cutoff = now - std::chrono::seconds(1);
+    const auto first = std::upper_bound(update_history_.begin(), update_history_.end(), cutoff);
+    const auto accepted_in_window = std::distance(first, update_history_.end());
+    const double rate = static_cast<double>(accepted_in_window);
+    const auto age = now - last_fcc_update_;
+    const auto maximum_idle_age = std::min(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            ap::FlightControlComputer::maximum_publication_age),
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            config_.stale_data_timeout));
+    if (age >= maximum_idle_age) {
+        return 0.0;
+    }
+    return rate;
 }
 
 std::string ARINC429SensorInputAdapter::generateComplianceReport() const {
@@ -840,15 +928,16 @@ void ARINC429SensorInputAdapter::resetStatistics() {
     }
 
     total_words_received_.store(0);
-    total_fcc_updates_.store(0);
     missed_updates_.store(0);
-    current_update_rate_hz_.store(0.0);
-    minimum_observed_rate_hz_.store(1000.0);
-    maximum_observed_rate_hz_.store(0.0);
 
     {
         std::lock_guard<std::mutex> lock(history_mutex_);
         update_history_.clear();
+        last_fcc_update_ = {};
+        first_fcc_update_ = {};
+        total_fcc_updates_.store(0);
+        minimum_observed_rate_hz_.store(1000.0);
+        maximum_observed_rate_hz_.store(0.0);
     }
 }
 
@@ -860,33 +949,27 @@ size_t ARINC429SensorInputAdapter::getConnectedInterfaceCount() const {
 bool ARINC429SensorInputAdapter::areAllRequiredLabelsReceiving() const {
     std::lock_guard<std::mutex> lock(stats_mutex_);
 
-    auto now = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const auto received_recently = [this, now](ARINC429Label label) {
+        const auto entry = label_statistics_.find(static_cast<uint8_t>(label));
+        return entry != label_statistics_.end() &&
+               entry->second.last_reception != std::chrono::steady_clock::time_point{} &&
+               now >= entry->second.last_reception &&
+               now - entry->second.last_reception <= config_.stale_data_timeout;
+    };
 
-    auto airspeed_it = label_statistics_.find(static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED));
-    if (airspeed_it == label_statistics_.end() ||
-        (now - airspeed_it->second.last_reception) > config_.stale_data_timeout) {
-        return false;
-    }
-
-    auto altitude_it = label_statistics_.find(static_cast<uint8_t>(ARINC429Label::BAROMETRIC_ALTITUDE));
-    if (altitude_it == label_statistics_.end() ||
-        (now - altitude_it->second.last_reception) > config_.stale_data_timeout) {
-        return false;
-    }
-
-    auto pitch_it = label_statistics_.find(static_cast<uint8_t>(ARINC429Label::PITCH_ANGLE));
-    if (pitch_it == label_statistics_.end() ||
-        (now - pitch_it->second.last_reception) > config_.stale_data_timeout) {
-        return false;
-    }
-
-    auto roll_it = label_statistics_.find(static_cast<uint8_t>(ARINC429Label::ROLL_ANGLE));
-    if (roll_it == label_statistics_.end() ||
-        (now - roll_it->second.last_reception) > config_.stale_data_timeout) {
-        return false;
-    }
-
-    return true;
+    const bool heading_received =
+        received_recently(ARINC429Label::MAGNETIC_HEADING) ||
+        received_recently(ARINC429Label::TRUE_HEADING);
+    return received_recently(ARINC429Label::COMPUTED_AIRSPEED) &&
+           received_recently(ARINC429Label::BAROMETRIC_ALTITUDE) &&
+           received_recently(ARINC429Label::PITCH_ANGLE) &&
+           received_recently(ARINC429Label::ROLL_ANGLE) &&
+           heading_received &&
+           received_recently(ARINC429Label::ANGLE_OF_ATTACK) &&
+           received_recently(ARINC429Label::PITCH_RATE) &&
+           received_recently(ARINC429Label::ROLL_RATE) &&
+           received_recently(ARINC429Label::YAW_RATE);
 }
 
 void ARINC429SensorInputAdapter::updateThreadFunction() {
@@ -899,10 +982,19 @@ void ARINC429SensorInputAdapter::updateThreadFunction() {
         static_cast<int>(1000.0 / config_.minimum_update_rate_hz));
 
     bool awaiting_first_frame = true;
+    bool has_completed_cycle = false;
+    uint64_t previous_accepted_updates = total_fcc_updates_.load();
     while (!shutdown_requested_.load() && receiving_.load()) {
         deliverSensorDataToFCC(awaiting_first_frame);
         calculateUpdateRate();
         checkComplianceStatus();
+
+        const uint64_t accepted_updates = total_fcc_updates_.load();
+        if (has_completed_cycle && accepted_updates == previous_accepted_updates) {
+            missed_updates_.fetch_add(1);
+        }
+        previous_accepted_updates = accepted_updates;
+        has_completed_cycle = true;
 
         next_update += update_period;
         auto now = std::chrono::steady_clock::now();
@@ -2778,19 +2870,14 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
             const ap::StatusCode result =
                 fcc->updateSensorData(selected_samples.front());
             if (result == ap::StatusCode::OK) {
-                total_fcc_updates_.fetch_add(1);
-                last_fcc_update_ = std::chrono::steady_clock::now();
-            } else {
-                missed_updates_.fetch_add(1);
+                recordAcceptedSensorSample(selected_samples.front());
             }
         } else if (selected_samples.size() == 2) {
+            ap::SensorData accepted_sample;
             const ap::StatusCode result =
-                fcc->updateRedundantSensorData(selected_samples);
+                fcc->updateRedundantSensorData(selected_samples, &accepted_sample);
             if (result == ap::StatusCode::OK) {
-                total_fcc_updates_.fetch_add(1);
-                last_fcc_update_ = std::chrono::steady_clock::now();
-            } else {
-                missed_updates_.fetch_add(1);
+                recordAcceptedSensorSample(accepted_sample);
             }
         }
     }
@@ -2804,35 +2891,136 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
 }
 
 void ARINC429SensorInputAdapter::calculateUpdateRate() {
-    auto now = std::chrono::steady_clock::now();
+    if (!config_.enable_rate_monitoring) {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(history_mutex_);
+    const double rate = getCurrentUpdateRateHzLocked(now);
+    if (rate > 0.0) {
+        const double minimum_rate = minimum_observed_rate_hz_.load();
+        if (rate < minimum_rate) {
+            minimum_observed_rate_hz_.store(rate);
+        }
+
+        const double maximum_rate = maximum_observed_rate_hz_.load();
+        if (rate > maximum_rate) {
+            maximum_observed_rate_hz_.store(rate);
+        }
+    }
+}
+
+bool ARINC429SensorInputAdapter::isCompleteFreshSensorSample(
+    const ap::SensorData& sample,
+    ap::TimePoint now) const {
+    const auto& metadata = sample.fusion_metadata;
+    if (sample.origin != ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION ||
+        sample.state.origin != sample.origin || metadata.origin != sample.origin ||
+        !metadata.valid || metadata.source_id.empty() ||
+        metadata.contributing_sources.size() != 1 ||
+        metadata.contributing_sources.front() != metadata.source_id ||
+        metadata.fusion_time != sample.timestamp ||
+        sample.timestamp == ap::TimePoint{} || sample.timestamp > now ||
+        sample.timestamp <= now - ap::FlightControlComputer::maximum_publication_age ||
+        !sample.airspeed_valid || !sample.altitude_valid ||
+        !sample.attitude_valid || !sample.aoa_valid || !sample.rates_valid) {
+        return false;
+    }
+
+    const auto finite = [](double value) { return std::isfinite(value); };
+    return finite(sample.state.airspeed) && finite(sample.airspeed_knots) &&
+           finite(sample.state.altitude) && finite(sample.altitude_ft) &&
+           finite(sample.state.angle_of_attack) && finite(sample.aoa_deg) &&
+           finite(sample.state.attitude.pitch) &&
+           finite(sample.state.attitude.roll) &&
+           finite(sample.state.attitude.yaw) && finite(sample.state.heading) &&
+           finite(sample.attitude.pitch) && finite(sample.attitude.roll) &&
+           finite(sample.attitude.yaw) && finite(sample.state.pitch_rate) &&
+           finite(sample.state.roll_rate) && finite(sample.state.yaw_rate) &&
+           finite(sample.state.nx) && finite(sample.state.ny) &&
+           finite(sample.state.nz) &&
+           (!sample.sideslip_valid || finite(sample.state.sideslip_angle)) &&
+           (!sample.gps_valid || (finite(sample.gps_latitude_deg) &&
+                                  finite(sample.gps_longitude_deg)));
+}
+
+bool ARINC429SensorInputAdapter::recordAcceptedSensorSample(
+    const ap::SensorData& sample) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!isCompleteFreshSensorSample(sample, now)) {
+        return false;
+    }
+    return recordAcceptedMeasurement(sample.fusion_metadata.source_id, sample.timestamp);
+}
+
+bool ARINC429SensorInputAdapter::recordAcceptedPublishedState(
+    const ap::AircraftStatePublication& publication,
+    const std::vector<ap::SensorData>& channel_data) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto& state = publication.state;
+    const auto& metadata = publication.metadata;
+    if (publication.sequence_number == 0 || publication.published_at < state.timestamp ||
+        publication.published_at > now || metadata.fusion_time != state.timestamp ||
+        metadata.contributing_sources.empty() ||
+        !ap::AircraftStatePublisher::isFreshForControl(state, now) ||
+        !ap::AircraftStatePublisher::isValidPublication(state, metadata) ||
+        metadata.quality_factor <= 0.0 || metadata.confidence <= 0.0 ||
+        !ap::AircraftStatePublisher::hasValidCriticalSensors(state)) {
+        return false;
+    }
+
+    for (const auto& source_id : metadata.contributing_sources) {
+        const auto source = std::find_if(channel_data.begin(), channel_data.end(),
+            [&source_id](const ap::SensorData& sample) {
+                return sample.fusion_metadata.source_id == source_id;
+            });
+        if (source == channel_data.end() ||
+            ap::AircraftStatePublisher::validateControlSource(*source, source_id, now) !=
+                StatusCode::OK) {
+            return false;
+        }
+    }
+
+    return recordAcceptedMeasurement("FUSED_PUBLICATION", state.timestamp);
+}
+
+bool ARINC429SensorInputAdapter::recordAcceptedMeasurement(
+    const std::string& source_id,
+    ap::TimePoint measurement_time) {
+    if (source_id.empty() || measurement_time == ap::TimePoint{}) {
+        return false;
+    }
+
+    const auto accepted_at = std::chrono::steady_clock::now();
+    if (measurement_time > accepted_at ||
+        measurement_time <= accepted_at - ap::FlightControlComputer::maximum_publication_age) {
+        return false;
+    }
 
     {
         std::lock_guard<std::mutex> lock(history_mutex_);
-        update_history_.push_back(now);
-
-        while (update_history_.size() > config_.max_rate_history_samples) {
-            update_history_.erase(update_history_.begin());
+        if (last_accepted_measurement_time_ != ap::TimePoint{} &&
+            measurement_time <= last_accepted_measurement_time_) {
+            return false;
         }
 
-        if (update_history_.size() >= 2) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                update_history_.back() - update_history_.front());
-            if (elapsed.count() > 0) {
-                double rate = static_cast<double>(update_history_.size() - 1) * 1000.0 / elapsed.count();
-                current_update_rate_hz_.store(rate);
-
-                double min_rate = minimum_observed_rate_hz_.load();
-                if (rate < min_rate && rate > 0.0) {
-                    minimum_observed_rate_hz_.store(rate);
-                }
-
-                double max_rate = maximum_observed_rate_hz_.load();
-                if (rate > max_rate) {
-                    maximum_observed_rate_hz_.store(rate);
-                }
+        last_accepted_measurement_time_ = measurement_time;
+        if (first_fcc_update_ == std::chrono::steady_clock::time_point{}) {
+            first_fcc_update_ = accepted_at;
+        }
+        last_fcc_update_ = accepted_at;
+        if (config_.max_rate_history_samples > 0) {
+            if (update_history_.size() >= config_.max_rate_history_samples) {
+                update_history_.erase(update_history_.begin());
             }
+            update_history_.push_back(accepted_at);
         }
+        total_fcc_updates_.fetch_add(1);
     }
+
+    calculateUpdateRate();
+    return true;
 }
 
 void ARINC429SensorInputAdapter::checkComplianceStatus() {

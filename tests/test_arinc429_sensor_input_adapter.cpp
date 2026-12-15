@@ -817,6 +817,112 @@ TEST_F(ARINC429SensorInputAdapterTest, StopsSendingStaleSensorFieldsToFCC) {
     fcc->stop();
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, FCCDeliveryRateFallsForMissingAoAAndRecovers) {
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = std::chrono::milliseconds(100);
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    auto fep = std::make_shared<ap::StandardFEP>(fcc->getAircraftConfiguration());
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    fep->setRedundantMonitoringEnabled(true);
+    fcc->setFEP(fep);
+    ASSERT_EQ(adapter.connectFCC(fcc), StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    bus_config.port_name = "fcc_delivery_rate_source";
+    auto bus = std::make_shared<ARINC429Interface>(bus_config);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface(bus_config.port_name, bus), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto transmit_sample = [&](bool include_aoa) {
+        EXPECT_EQ(bus->transmitAirspeed(215.0), StatusCode::OK);
+        EXPECT_EQ(bus->transmitAltitude(12000.0), StatusCode::OK);
+        EXPECT_EQ(bus->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+        if (include_aoa) {
+            EXPECT_EQ(bus->transmitAngleOfAttack(5.0), StatusCode::OK);
+        }
+        for (const auto label : {ARINC429Label::PITCH_RATE,
+                                 ARINC429Label::ROLL_RATE,
+                                 ARINC429Label::YAW_RATE}) {
+            EXPECT_EQ(bus->transmitLabel(
+                          label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
+                      StatusCode::OK);
+        }
+    };
+    const auto transmit_for = [&](std::chrono::milliseconds duration, bool include_aoa) {
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < deadline) {
+            transmit_sample(include_aoa);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    };
+
+    transmit_sample(true);
+    const auto first_delivery_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(200);
+    while (adapter.getComplianceStatus().total_fcc_updates < 1U &&
+           std::chrono::steady_clock::now() < first_delivery_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_GE(adapter.getComplianceStatus().total_fcc_updates, 1U);
+    transmit_sample(true);
+    const auto second_delivery_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(200);
+    while (adapter.getComplianceStatus().total_fcc_updates < 2U &&
+           std::chrono::steady_clock::now() < second_delivery_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto brief_burst = adapter.getComplianceStatus();
+    ASSERT_GE(brief_burst.total_fcc_updates, 2U);
+    EXPECT_LT(brief_burst.current_update_rate_hz, 50.0);
+    EXPECT_FALSE(brief_burst.minimum_rate_met);
+
+    transmit_for(std::chrono::milliseconds(1100), true);
+    auto stable = adapter.getComplianceStatus();
+    ASSERT_GT(stable.total_fcc_updates, 30U);
+    EXPECT_GE(stable.current_update_rate_hz, 50.0);
+    EXPECT_TRUE(stable.minimum_rate_met);
+    EXPECT_TRUE(stable.ir_fcc_01_compliant);
+
+    const uint64_t accepted_before_aoa_stall = stable.total_fcc_updates;
+    transmit_for(std::chrono::milliseconds(140), false);
+    const auto settled_stall = adapter.getComplianceStatus();
+    EXPECT_GE(settled_stall.total_fcc_updates, accepted_before_aoa_stall);
+    transmit_for(std::chrono::milliseconds(120), false);
+    auto aoa_stalled = adapter.getComplianceStatus();
+    EXPECT_EQ(aoa_stalled.total_fcc_updates, settled_stall.total_fcc_updates);
+    EXPECT_LT(aoa_stalled.current_update_rate_hz, 50.0);
+    EXPECT_FALSE(aoa_stalled.all_labels_receiving);
+    EXPECT_FALSE(aoa_stalled.ir_fcc_01_compliant);
+
+    transmit_for(std::chrono::milliseconds(1100), true);
+    auto recovered = adapter.getComplianceStatus();
+    const auto recovery_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(400);
+    while (recovered.current_update_rate_hz < 50.0 &&
+           std::chrono::steady_clock::now() < recovery_deadline) {
+        transmit_sample(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        recovered = adapter.getComplianceStatus();
+    }
+    EXPECT_GT(recovered.total_fcc_updates, accepted_before_aoa_stall);
+    EXPECT_GE(recovered.current_update_rate_hz, 50.0);
+    EXPECT_TRUE(recovered.minimum_rate_met);
+    EXPECT_TRUE(recovered.ir_fcc_01_compliant);
+
+    ASSERT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(adapter.startReception(), StatusCode::OK);
+    EXPECT_EQ(adapter.getCurrentUpdateRateHz(), 0.0);
+    ASSERT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(adapter.shutdown(), StatusCode::OK);
+    EXPECT_EQ(bus->shutdown(), StatusCode::OK);
+    fcc->stop();
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, VotedFusionRejectsStaleMeasurementsAfterUnrelatedUpdates) {
     ARINC429SensorInputAdapter::Config adapter_config;
     adapter_config.stale_data_timeout = std::chrono::milliseconds(100);

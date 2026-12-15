@@ -141,6 +141,8 @@ flowchart TD
     S --> R["Channel B control laws"]
 ```
 
+The adapter counts a measurement only after the FCC accepts a complete, fresh input. A repeated measurement timestamp does not add another delivery. The reported rate counts deliveries over the preceding second, stays at zero during the first second and returns to zero if deliveries go stale. Startup checks both sources before the first publication.
+
 The channels check their own measurements, then compute commands from the same accepted estimate. If both channels agree on an unexpected command, inspect the shared estimate and guidance as well as the individual control laws.
 
 Compare these timestamps when debugging [`AircraftStatePublication`](include/ap_types.h).
@@ -266,7 +268,7 @@ After building `autopilot_app`, run the following from the repository root.
 ctest --test-dir build/local -R '^ApplicationFusedStateTest$' --output-on-failure
 ```
 
-The [Python harness](test/integration_tests/application_fused_state_test.py) starts the simulator in a temporary directory and stops it automatically. It requires at least 450 application cycles, 450 state publications, 450 sensor to actuator samples and 40 successful director validations. It checks for faults, rejected inputs, lost observations and delays above 40 ms. It does not check the direction or magnitude of individual surface commands.
+The [Python harness](test/integration_tests/application_fused_state_test.py) starts the simulator in a temporary directory and stops it automatically. It requires at least 450 application cycles, 450 state publications, 450 fresh measurements accepted by the FCC, 450 sensor to actuator samples, 40 successful director validations and 40 director commands received by the FCC. It checks for faults, rejected inputs, lost observations and delays above 40 ms. It does not check the direction or magnitude of individual surface commands.
 
 ### Run focused checks
 

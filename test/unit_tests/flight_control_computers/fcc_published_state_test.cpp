@@ -1511,9 +1511,7 @@ TEST_F(FCCPublishedStateTest, BusMonitoringFeedsIndependentProtectionWithoutRepl
     ASSERT_NO_FATAL_FAILURE(startBuses(*adapter, buses));
     auto* monitoring = fep->getRedundantMonitoring();
     ASSERT_NE(monitoring, nullptr);
-    bool complete = false;
-    const auto deadline = std::chrono::steady_clock::now() + 1s;
-    while (std::chrono::steady_clock::now() < deadline) {
+    const auto transmit_complete_frame = [&] {
         for (std::size_t i = 0; i < buses.size(); ++i) {
             const auto& bus = buses[i];
             ASSERT_EQ(bus->transmitAirspeed(215.0 + 2.0 * i), StatusCode::OK);
@@ -1537,6 +1535,11 @@ TEST_F(FCCPublishedStateTest, BusMonitoringFeedsIndependentProtectionWithoutRepl
                     avionics::ARINC429Interface::encodeFloatToARINC429(0.0F)), StatusCode::OK);
             }
         }
+    };
+    bool complete = false;
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        transmit_complete_frame();
         std::this_thread::sleep_for(10ms);
         const auto primary = adapter->getValidatedSensorDataForSource(sources[0]);
         const auto secondary = adapter->getValidatedSensorDataForSource(sources[1]);
@@ -1565,7 +1568,11 @@ TEST_F(FCCPublishedStateTest, BusMonitoringFeedsIndependentProtectionWithoutRepl
         {sources[1], channels[1], true, "right_vane"}}), StatusCode::OK);
     const auto latest = fusion.getLatestPublishedState();
     ASSERT_TRUE(latest);
-    ASSERT_EQ(fcc->updatePublishedAircraftState(*latest, channels), StatusCode::OK);
+    ASSERT_EQ(adapter->updateFCCWithPublishedState(*latest, channels), StatusCode::OK);
+    const auto initial_delivery = adapter->getComplianceStatus();
+    ASSERT_EQ(initial_delivery.total_fcc_updates, 1U);
+    EXPECT_EQ(initial_delivery.current_update_rate_hz, 0.0);
+    EXPECT_FALSE(initial_delivery.minimum_rate_met);
     const auto snapshot = fcc->getPublishedAircraftState();
     ASSERT_TRUE(snapshot);
     EXPECT_DOUBLE_EQ(snapshot->airspeed, latest->state.airspeed);
@@ -1592,7 +1599,66 @@ TEST_F(FCCPublishedStateTest, BusMonitoringFeedsIndependentProtectionWithoutRepl
     EXPECT_DOUBLE_EQ(snapshot->sensor_status.airspeed_primary_kts, channels[0].state.airspeed);
     EXPECT_DOUBLE_EQ(snapshot->sensor_status.airspeed_secondary_kts, channels[1].state.airspeed);
     EXPECT_FALSE(snapshot->sensor_status.airspeed_standby_valid);
-    EXPECT_EQ(adapter->getComplianceStatus().total_fcc_updates, 0U);
+
+    EXPECT_NE(adapter->updateFCCWithPublishedState(*latest, channels), StatusCode::OK);
+    EXPECT_EQ(adapter->getComplianceStatus().total_fcc_updates, 1U);
+
+    auto last_primary_timestamp = channels[0].timestamp;
+    auto last_secondary_timestamp = channels[1].timestamp;
+    auto last_publication_timestamp = latest->state.timestamp;
+    const auto run_fresh_publications_for = [&](std::chrono::milliseconds duration) {
+        const auto run_deadline = std::chrono::steady_clock::now() + duration;
+        while (std::chrono::steady_clock::now() < run_deadline) {
+            transmit_complete_frame();
+            std::this_thread::sleep_for(10ms);
+            const auto primary = adapter->getValidatedSensorDataForSource(sources[0]);
+            const auto secondary = adapter->getValidatedSensorDataForSource(sources[1]);
+            if (!primary || !secondary || primary->timestamp <= last_primary_timestamp ||
+                secondary->timestamp <= last_secondary_timestamp) {
+                continue;
+            }
+
+            std::vector<SensorData> fresh_channels{*primary, *secondary};
+            const auto fusion_status = fusion.updateWithIndependentSources({
+                {sources[0], fresh_channels[0], true, "left_vane"},
+                {sources[1], fresh_channels[1], true, "right_vane"}});
+            if (fusion_status != StatusCode::OK) {
+                continue;
+            }
+            const auto fresh_publication = fusion.getLatestPublishedState();
+            if (!fresh_publication ||
+                fresh_publication->state.timestamp <= last_publication_timestamp) {
+                continue;
+            }
+            if (adapter->updateFCCWithPublishedState(*fresh_publication, fresh_channels) ==
+                StatusCode::OK) {
+                last_primary_timestamp = fresh_channels[0].timestamp;
+                last_secondary_timestamp = fresh_channels[1].timestamp;
+                last_publication_timestamp = fresh_publication->state.timestamp;
+                channels = std::move(fresh_channels);
+            }
+        }
+    };
+
+    run_fresh_publications_for(1100ms);
+    const auto sustained = adapter->getComplianceStatus();
+    EXPECT_GT(sustained.total_fcc_updates, 30U);
+    EXPECT_GE(sustained.current_update_rate_hz, 50.0);
+    EXPECT_TRUE(sustained.minimum_rate_met);
+
+    const uint64_t accepted_before_stall = sustained.total_fcc_updates;
+    std::this_thread::sleep_for(130ms);
+    const auto stalled = adapter->getComplianceStatus();
+    EXPECT_EQ(stalled.total_fcc_updates, accepted_before_stall);
+    EXPECT_LT(stalled.current_update_rate_hz, 50.0);
+    EXPECT_FALSE(stalled.minimum_rate_met);
+
+    run_fresh_publications_for(250ms);
+    const auto recovered = adapter->getComplianceStatus();
+    EXPECT_GT(recovered.total_fcc_updates, accepted_before_stall);
+    EXPECT_GE(recovered.current_update_rate_hz, 50.0);
+    EXPECT_TRUE(recovered.minimum_rate_met);
+
     ASSERT_EQ(adapter->stopReception(), StatusCode::OK);
     ASSERT_EQ(adapter->shutdown(), StatusCode::OK);
     for (const auto& bus : buses) {

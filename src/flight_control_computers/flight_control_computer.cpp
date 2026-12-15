@@ -1376,7 +1376,8 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
 }
 
 StatusCode FlightControlComputer::updateRedundantSensorData(
-    const std::vector<SensorData>& channel_data) {
+    const std::vector<SensorData>& channel_data,
+    SensorData* accepted_sample) {
     std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
     if (publication_required_) {
         return StatusCode::ERROR_INVALID_SOURCE;
@@ -1411,6 +1412,9 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
 
         last_status = updateSensorDataInternal(sample, &channel_data);
         if (last_status == StatusCode::OK) {
+            if (accepted_sample) {
+                *accepted_sample = sample;
+            }
             return last_status;
         }
     }

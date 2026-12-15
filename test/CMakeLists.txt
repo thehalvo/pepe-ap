@@ -44,7 +44,7 @@ if(UNIX)
     )
     set_tests_properties(ApplicationFusedStateTest PROPERTIES
         TIMEOUT 40 RUN_SERIAL TRUE
-        LABELS "fr_fcc_02;fr_sif_08;ir_afdm_06"
+        LABELS "fr_fcc_02;fr_sif_08;ir_afdm_06;IR-FCC-01;IR-FCC-03;IR-AFDM-02"
     )
 endif()
 
