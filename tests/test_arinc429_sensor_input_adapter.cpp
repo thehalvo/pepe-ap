@@ -13,6 +13,7 @@
 #include <cmath>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <optional>
 
 using namespace avionics;
@@ -188,6 +189,23 @@ TEST_F(ARINC429SensorInputAdapterTest, InitializationSuccess) {
     StatusCode status = adapter_->initialize();
     EXPECT_EQ(status, StatusCode::OK);
     EXPECT_TRUE(adapter_->isInitialized());
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, RejectsRatesBelowTheFCCMinimumOrWithoutAReleasePeriod) {
+    RecordProperty("requirements", "IR-FCC-01");
+    ARINC429SensorInputAdapter::Config config;
+    for (double rate : {0.0, 40.0, 49.99, 1001.0, std::numeric_limits<double>::infinity(),
+                        std::numeric_limits<double>::quiet_NaN()}) {
+        SCOPED_TRACE(rate);
+        config.minimum_update_rate_hz = rate;
+        ARINC429SensorInputAdapter adapter(config);
+        EXPECT_EQ(adapter.initialize(), StatusCode::INVALID_PARAMETER);
+        EXPECT_FALSE(adapter.isInitialized());
+    }
+    config.minimum_update_rate_hz = 50.0;
+    config.stale_data_timeout = std::chrono::milliseconds(0);
+    ARINC429SensorInputAdapter adapter(config);
+    EXPECT_EQ(adapter.initialize(), StatusCode::INVALID_PARAMETER);
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, DoubleInitializationReturnsAlreadyInitialized) {

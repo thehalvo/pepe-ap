@@ -63,19 +63,6 @@ void updateEcefPosition(ap::SensorData& sensor_data) {
 
 using SourceMapping = ARINC429SensorInputAdapter::SensorDataMapping;
 
-ARINC429SensorInputAdapter::Config normalizeAdapterConfig(
-    ARINC429SensorInputAdapter::Config config) {
-    if (!std::isfinite(config.minimum_update_rate_hz) ||
-        config.minimum_update_rate_hz <= 0.0) {
-        config.minimum_update_rate_hz = ARINC429SensorInputAdapter::MINIMUM_UPDATE_RATE_HZ;
-    }
-    const auto required_history = static_cast<size_t>(
-        std::ceil(config.minimum_update_rate_hz)) + 1;
-    config.max_rate_history_samples =
-        std::max(config.max_rate_history_samples, required_history);
-    return config;
-}
-
 bool freshVelocity(bool supplied, double value, ap::TimePoint timestamp,
                    ap::TimePoint now, std::chrono::milliseconds maximum_age) {
     return supplied && timestamp != ap::TimePoint{} && timestamp <= now &&
@@ -110,13 +97,10 @@ void updateInertialVelocityValidity(ap::SensorData& data, const SourceMapping& s
 }
 
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter()
-    : config_(normalizeAdapterConfig(Config{}))
-    , sensor_voting_algorithms_(std::make_unique<ap::SensorVotingAlgorithms>()) {
-    last_fcc_update_ = std::chrono::steady_clock::now();
-}
+    : ARINC429SensorInputAdapter(Config{}) {}
 
 ARINC429SensorInputAdapter::ARINC429SensorInputAdapter(const Config& config)
-    : config_(normalizeAdapterConfig(config))
+    : config_(config)
     , sensor_voting_algorithms_(std::make_unique<ap::SensorVotingAlgorithms>()) {
     last_fcc_update_ = std::chrono::steady_clock::now();
 }
@@ -130,6 +114,17 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         return StatusCode::ALREADY_INITIALIZED;
     }
 
+    // The adapter schedules releases in whole milliseconds.
+    if (!std::isfinite(config_.minimum_update_rate_hz) ||
+        config_.minimum_update_rate_hz < MINIMUM_UPDATE_RATE_HZ ||
+        config_.minimum_update_rate_hz > 1000.0 ||
+        config_.stale_data_timeout.count() <= 0) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    const auto required_history =
+        static_cast<size_t>(std::ceil(config_.minimum_update_rate_hz)) + 1;
+    config_.max_rate_history_samples =
+        std::max(config_.max_rate_history_samples, required_history);
     shutdown_requested_.store(false);
 
     auto voting_algorithms = std::make_unique<ap::SensorVotingAlgorithms>();
