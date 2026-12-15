@@ -1,4 +1,5 @@
 #include "emergency_descent_system.h"
+#include "afdm_fcc_command_interface.h"
 #include "flight_envelope_protection.h"
 #include "navigation_database.h"
 #include <cmath>
@@ -185,7 +186,7 @@ StatusCode EmergencyDescentSystem::update(const AircraftState& aircraft_state,
             StatusCode command_status;
             if (!link) {
                 command_status = fcc_->setControlCommands(commands);
-            } else if (link != afd_->getFCCCommandInterface()) {
+            } else if (!AFDMFCCCommandInterface::endpointsMatch(afd_->getFCCCommandInterface(), link)) {
                 command_status = StatusCode::ERROR_ACCESS_DENIED;
             } else {
                 const auto state = afd_->getCurrentState();
@@ -264,7 +265,7 @@ StatusCode EmergencyDescentSystem::triggerEmergencyDescent(EmergencyDescentTrigg
     }
     
     const auto link = fcc_->getAFDMCommandInterface();
-    const auto engagement = link && link != afd_->getFCCCommandInterface()
+    const auto engagement = link && !AFDMFCCCommandInterface::endpointsMatch(afd_->getFCCCommandInterface(), link)
         ? StatusCode::ERROR_ACCESS_DENIED
         : afd_->engageMode(AutopilotMode::DESCENT);
     status_.systems_nominal = engagement == StatusCode::OK;
@@ -308,7 +309,7 @@ StatusCode EmergencyDescentSystem::cancelEmergencyDescent(bool pilot_override) {
     
     // Do not engage a mode after the pilot or another director has taken control.
     const auto link = fcc_->getAFDMCommandInterface();
-    if ((!link || link == afd_->getFCCCommandInterface()) &&
+    if ((!link || AFDMFCCCommandInterface::endpointsMatch(afd_->getFCCCommandInterface(), link)) &&
         afd_->getActiveMode() == AutopilotMode::DESCENT) {
         if (link) {
             afd_->setEmergencyDescentBankTarget(0.0);

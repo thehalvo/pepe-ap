@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 namespace ap {
@@ -65,6 +66,7 @@ public:
     static constexpr uint32_t MESSAGE_TYPE_CONTROL = 1U;
     static constexpr uint32_t SOURCE_AFDM = 0x4146444DU;
     static constexpr uint32_t DESTINATION_FCC = 0x46434300U;
+    static constexpr std::size_t TRANSPORT_FRAME_SIZE = 323U;
 
     static constexpr uint32_t FLAG_AUTOPILOT_ENGAGED = 1U << 0U;
     static constexpr uint32_t FLAG_FLIGHT_DIRECTOR_ACTIVE = 1U << 1U;
@@ -73,6 +75,12 @@ public:
     static constexpr uint32_t FLAG_TARGET_VERTICAL_SPEED_VALID = 1U << 4U;
     static constexpr uint32_t FLAG_TARGET_AIRSPEED_VALID = 1U << 5U;
     static constexpr uint32_t FLAG_MODE_STATUS_VALID = 1U << 6U;
+
+    enum class EndpointRole : uint8_t {
+        LOCAL_QUEUE = 0U,
+        DIRECTOR_PUBLISHER = 1U,
+        FCC_RECEIVER = 2U
+    };
 
     struct Config {
         std::size_t queue_capacity = 8U;
@@ -100,11 +108,33 @@ public:
         bool receive_stream_silent = false;
         uint64_t receive_silence_duration_ms = 0U;
         uint64_t max_receive_silence_ms = 0U;
+        uint64_t transport_disconnects = 0U;
+        uint64_t malformed_transport_frames = 0U;
+        uint64_t unauthorized_transport_frames = 0U;
     };
 
     AFDMFCCCommandInterface();
     explicit AFDMFCCCommandInterface(const Config& config);
     ~AFDMFCCCommandInterface();
+
+    static StatusCode createConnectedEndpoints(
+        std::shared_ptr<AFDMFCCCommandInterface>& publisher,
+        std::shared_ptr<AFDMFCCCommandInterface>& receiver,
+        const Config& config);
+    static StatusCode createConnectedEndpoints(
+        std::shared_ptr<AFDMFCCCommandInterface>& publisher,
+        std::shared_ptr<AFDMFCCCommandInterface>& receiver);
+    static StatusCode adoptInheritedEndpoint(
+        int descriptor,
+        EndpointRole role,
+        std::shared_ptr<AFDMFCCCommandInterface>& endpoint,
+        const Config& config);
+    StatusCode duplicateTransportDescriptor(bool inheritable, int& descriptor) const;
+    StatusCode closeTransportDescriptor();
+    EndpointRole getEndpointRole() const;
+    static bool endpointsMatch(
+        const std::shared_ptr<AFDMFCCCommandInterface>& publisher,
+        const std::shared_ptr<AFDMFCCCommandInterface>& receiver);
 
     StatusCode initialize();
     StatusCode shutdown();
@@ -172,6 +202,16 @@ private:
                           std::chrono::milliseconds timeout,
                           bool use_latest,
                           uint64_t* authority = nullptr);
+    StatusCode sendTransportFrame(uint32_t frame_type,
+                                  const AFDMFCCCommandMessage* message,
+                                  uint64_t authority,
+                                  uint64_t bank_first_sequence,
+                                  uint64_t bank_expiration_us,
+                                  Degrees bank);
+    void pollTransportLocked();
+    void markTransportDisconnectedLocked();
+    void expireRemoteAuthorityLocked(TimePoint now);
+    bool isTransportEndpoint() const;
     StatusCode validateMessage(const AFDMFCCCommandMessage& message,
                                uint64_t now_us,
                                bool enforce_age) const;
@@ -181,6 +221,11 @@ private:
     void discardQueuedMessages();
 
     Config config_;
+    // Only used by integrations that own both ends in this process.
+    std::weak_ptr<AFDMFCCCommandInterface> paired_receiver_;
+    EndpointRole endpoint_role_ = EndpointRole::LOCAL_QUEUE;
+    int transport_descriptor_ = -1;
+    bool transport_disconnected_ = false;
     mutable std::mutex mutex_;
     std::condition_variable condition_;
     std::array<AFDMFCCCommandMessage, 64U> messages_{};
@@ -198,6 +243,13 @@ private:
     Degrees emergency_bank_ = 0.0;
     TimePoint emergency_bank_selected_at_{};
     uint64_t first_emergency_bank_sequence_ = 0U;
+    uint64_t remote_authority_generation_ = 0U;
+    uint64_t highest_remote_authority_generation_ = 0U;
+    Degrees remote_emergency_bank_ = 0.0;
+    uint64_t remote_bank_first_sequence_ = 0U;
+    TimePoint remote_bank_expiry_{};
+    TimePoint latest_transport_arrival_at_{};
+    bool remote_silence_expired_ = false;
     Statistics statistics_;
 };
 

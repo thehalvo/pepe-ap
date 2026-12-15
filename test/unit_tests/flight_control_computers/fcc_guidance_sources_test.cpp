@@ -11,6 +11,10 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <poll.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 
 namespace ap {
 namespace test {
@@ -64,6 +68,168 @@ TEST_F(FCCGuidanceSourcesTest, SpeedSelectionRejectsAnUnconnectedDirector) {
     EXPECT_EQ(integration.update(state, 0.02), StatusCode::ERROR_ACCESS_DENIED);
     EXPECT_EQ(link->getStatistics().published_messages, 0U);
     EXPECT_FALSE(fcc->getControlCommands().valid);
+}
+
+TEST_F(FCCGuidanceSourcesTest, IndependentDirectorProcessPublishesModesToTheFCC) {
+    RecordProperty("requirements", "FR-FCC-05 IR-FCC-03 IR-AFDM-02");
+    ASSERT_EQ(director->setFCCCommandInterface(nullptr), StatusCode::OK);
+    fcc->setAFDMCommandInterface(nullptr);
+
+    std::shared_ptr<AFDMFCCCommandInterface> publisher;
+    std::shared_ptr<AFDMFCCCommandInterface> receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(publisher, receiver),
+              StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    fcc->setAFDMCommandInterface(receiver);
+    EXPECT_EQ(publisher->publish({}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::ERROR_ACCESS_DENIED);
+    EXPECT_EQ(receiver->publish({}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::ERROR_ACCESS_DENIED);
+
+    int publisher_descriptor = -1;
+    ASSERT_EQ(publisher->duplicateTransportDescriptor(true, publisher_descriptor),
+              StatusCode::OK);
+    int result_pipe[2] = {-1, -1};
+    int acknowledgement_pipe[2] = {-1, -1};
+    ASSERT_EQ(pipe(result_pipe), 0);
+    ASSERT_EQ(pipe(acknowledgement_pipe), 0);
+
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        close(result_pipe[0]);
+        close(acknowledgement_pipe[1]);
+        receiver->closeTransportDescriptor();
+        publisher->closeTransportDescriptor();
+
+        std::shared_ptr<AFDMFCCCommandInterface> child_publisher;
+        StatusCode child_result = AFDMFCCCommandInterface::adoptInheritedEndpoint(
+            publisher_descriptor,
+            AFDMFCCCommandInterface::EndpointRole::DIRECTOR_PUBLISHER,
+            child_publisher,
+            AFDMFCCCommandInterface::Config{});
+        close(publisher_descriptor);
+        if (child_result == StatusCode::OK) {
+            child_result = child_publisher->initialize();
+        }
+
+        AutopilotFlightDirector child_director(config);
+        if (child_result == StatusCode::OK) child_result = child_director.initialize();
+        if (child_result == StatusCode::OK) {
+            child_result = child_director.setFCCCommandInterface(child_publisher);
+        }
+        if (child_result == StatusCode::OK) {
+            AutopilotState command_state;
+            command_state.current_mode = AutopilotMode::NONE;
+            command_state.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+            command_state.altitude_target_available = true;
+            command_state.target_altitude = 12000.0;
+            command_state.selected_altitude = 12000.0;
+            command_state.engaged = true;
+            ControlCommands commands;
+            commands.pitch = 2.5;
+            child_result = child_director.publishCommandToFCC(
+                commands, AutopilotMode::ALTITUDE_HOLD, command_state);
+        }
+
+        const int result_value = static_cast<int>(child_result);
+        if (write(result_pipe[1], &result_value, sizeof(result_value)) !=
+            static_cast<ssize_t>(sizeof(result_value))) {
+            _exit(2);
+        }
+        if (child_result == StatusCode::OK) {
+            pollfd acknowledgement{};
+            acknowledgement.fd = acknowledgement_pipe[0];
+            acknowledgement.events = POLLIN;
+            if (poll(&acknowledgement, 1U, 2000) <= 0) _exit(3);
+            uint8_t value = 0U;
+            if (read(acknowledgement_pipe[0], &value, sizeof(value)) != 1) _exit(4);
+        }
+        child_director.setFCCCommandInterface(nullptr);
+        if (child_publisher) child_publisher->shutdown();
+        _exit(child_result == StatusCode::OK ? 0 : 1);
+    }
+
+    close(result_pipe[1]);
+    close(acknowledgement_pipe[0]);
+    close(publisher_descriptor);
+    ASSERT_EQ(publisher->closeTransportDescriptor(), StatusCode::OK);
+    int child_result_value = -1;
+    ASSERT_EQ(read(result_pipe[0], &child_result_value, sizeof(child_result_value)),
+              static_cast<ssize_t>(sizeof(child_result_value)));
+    ASSERT_EQ(static_cast<StatusCode>(child_result_value), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 2.5);
+
+    const uint8_t acknowledgement = 1U;
+    ASSERT_EQ(write(acknowledgement_pipe[1], &acknowledgement, sizeof(acknowledgement)), 1);
+    close(result_pipe[0]);
+    close(acknowledgement_pipe[1]);
+    int child_status = 0;
+    ASSERT_EQ(waitpid(child, &child_status, 0), child);
+    ASSERT_TRUE(WIFEXITED(child_status));
+    EXPECT_EQ(WEXITSTATUS(child_status), 0);
+    const StatusCode revoked_status = fcc->processAFDMCommandInterface();
+    EXPECT_TRUE(revoked_status == StatusCode::ERROR_ACCESS_DENIED ||
+                revoked_status == StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::NONE);
+}
+
+TEST_F(FCCGuidanceSourcesTest, TransportBankPermitExpiresAtTheDirectorSelectionDeadline) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05 IR-FCC-03");
+    ASSERT_EQ(director->setFCCCommandInterface(nullptr), StatusCode::OK);
+    fcc->setAFDMCommandInterface(nullptr);
+
+    AFDMFCCCommandInterface::Config transport_config;
+    transport_config.max_command_age = std::chrono::milliseconds(50);
+    std::shared_ptr<AFDMFCCCommandInterface> publisher;
+    std::shared_ptr<AFDMFCCCommandInterface> receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(
+                  publisher, receiver, transport_config), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    ASSERT_EQ(director->setFCCCommandInterface(publisher), StatusCode::OK);
+    fcc->setAFDMCommandInterface(receiver);
+
+    SensorData sample;
+    sample.state = state;
+    sample.state.heading = sample.state.attitude.yaw;
+    sample.airspeed_knots = sample.state.airspeed;
+    sample.altitude_ft = sample.state.altitude;
+    sample.attitude = sample.state.attitude;
+    sample.aoa_deg = sample.state.angle_of_attack;
+    sample.airspeed_valid = true;
+    sample.altitude_valid = true;
+    sample.attitude_valid = true;
+    sample.aoa_valid = true;
+    sample.rates_valid = true;
+    sample.timestamp = std::chrono::steady_clock::now();
+    sample.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    sample.fusion_metadata.valid = true;
+    sample.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    sample.fusion_metadata.fusion_time = sample.timestamp;
+    ASSERT_EQ(fcc->updateSensorData(sample), StatusCode::OK);
+
+    ASSERT_EQ(director->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
+    ASSERT_EQ(director->setEmergencyDescentBankTarget(20.0), StatusCode::OK);
+    const AutopilotState command_state = director->getCurrentState();
+    ASSERT_EQ(director->publishCommandToFCC(
+                  {}, AutopilotMode::DESCENT, command_state), StatusCode::OK);
+    AFDMFCCCommandMessage message;
+    ASSERT_EQ(receiver->peek(message), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(message.control_commands.bank_angle_command, 20.0);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    const ControlCommands active_turn = fcc->evaluateSimulationCommands();
+    ASSERT_TRUE(active_turn.valid);
+    EXPECT_NE(active_turn.aileron, 0.0);
+
+    std::this_thread::sleep_for(transport_config.max_command_age +
+                                std::chrono::milliseconds(5));
+    const ControlCommands expired_turn = fcc->evaluateSimulationCommands();
+    ASSERT_TRUE(expired_turn.valid);
+    EXPECT_DOUBLE_EQ(expired_turn.aileron, 0.0);
 }
 
 TEST_F(FCCGuidanceSourcesTest, EmergencyDescentPublishesGuidanceUntilDisengagement) {

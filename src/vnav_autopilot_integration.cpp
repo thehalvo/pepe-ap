@@ -1,4 +1,5 @@
 #include "vnav_autopilot_integration.h"
+#include "afdm_fcc_command_interface.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -130,7 +131,7 @@ StatusCode VNAVAutopilotIntegration::processIntegration(
     
     // Keep lateral guidance intact and let each FCC channel compute the surfaces.
     const auto interface = fcc_->getAFDMCommandInterface();
-    if (interface && interface != autopilot.getFCCCommandInterface()) {
+    if (interface && !AFDMFCCCommandInterface::endpointsMatch(autopilot.getFCCCommandInterface(), interface)) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
     StatusCode target_status = autopilot.setVNAVGuidance(vnav_guidance, state.timestamp);

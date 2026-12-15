@@ -1,4 +1,5 @@
 #include "speed_intervention_autopilot_integration.h"
+#include "afdm_fcc_command_interface.h"
 #include "logger.h"
 #include <algorithm>
 #include <cmath>
@@ -93,7 +94,7 @@ StatusCode SpeedInterventionAutopilotIntegration::update(const AircraftState& st
             return StatusCode::NOT_CONFIGURED;
         }
         const auto interface = fcc_->getAFDMCommandInterface();
-        if (interface && interface != flight_director_->getFCCCommandInterface()) {
+        if (interface && !AFDMFCCCommandInterface::endpointsMatch(flight_director_->getFCCCommandInterface(), interface)) {
             return StatusCode::ERROR_ACCESS_DENIED;
         }
         status = flight_director_->setModeTarget(

@@ -163,23 +163,25 @@ For example, suppose the pilot selects 001° while flying 359° in `HEADING_HOLD
 sequenceDiagram
     participant Panel as Mode panel
     participant Director as Director
-    participant Queue as Command interface
+    participant Link as Command sockets
     participant FCC as FCC
     participant Laws as Channel control laws
     Panel->>Director: Set the selected heading
     Director->>FCC: Request the accepted aircraft state
     FCC-->>Director: Return the current snapshot
     Director->>Director: Validate state and recheck the active mode
-    Director->>Queue: Publish mode and target heading
-    FCC->>Queue: Read the latest selection
-    Queue-->>FCC: Return selection and authority
+    Director->>Link: Publish mode and target heading
+    FCC->>Link: Read the latest selection
+    Link-->>FCC: Return selection and authority
     FCC->>Laws: Supply state, mode and heading target
     Laws-->>FCC: Return commands for voting
 ```
 
 Follow the selection through [`ModeControlPanel::setSelectedHeading`](src/pilot_interfaces/mode_control_panel.cpp), [`runScheduledFlightDirector`](src/autopilot_flight_director_mode_manager/autopilot_flight_director.cpp), [`processAFDMCommandInterface`](src/flight_control_computers/flight_control_computer.cpp) and [`RollControlLaw::execute`](src/flight_control_computers/pitch_roll_yaw_control_laws/roll_control_law.cpp).
 
-The director can skip a publication if the state changes during calculation. When the FCC times out waiting for a message from the same director, it keeps the previous selection. When debugging a disconnect, compare the announced mode with the last selection the FCC accepted.
+The application runs both tasks in one process with separate endpoints of a private Unix datagram socket pair. A process supervisor can call `createConnectedEndpoints`, pass each task only its own descriptor using `duplicateTransportDescriptor`, then release its endpoints with `closeTransportDescriptor` so the inherited sockets stay open. Each task calls `adoptInheritedEndpoint` with the appropriate role, closes the inherited descriptor and initializes its endpoint. Both processes must share a monotonic clock.
+
+The director can skip a publication if the state changes during calculation. The FCC checks the frame, sequence, command age and director authority before applying a selection. It clears socket guidance when the director releases authority or the stream is silent for 500 ms with the default configuration.
 
 ### Pilot input
 

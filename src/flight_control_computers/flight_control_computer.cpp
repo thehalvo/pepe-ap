@@ -5192,6 +5192,13 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         return receive_status;
     }
     if (receive_status != StatusCode::OK) {
+        if (command_interface->isTransportEndpoint() &&
+            (receive_status == StatusCode::ERROR_DATA_STALE ||
+             receive_status == StatusCode::ERROR_SEQUENCE_GAP ||
+             receive_status == StatusCode::ERROR_SEQUENCE_DUPLICATE ||
+             receive_status == StatusCode::ERROR_CHECKSUM_MISMATCH)) {
+            resetDirectorGuidanceUnlocked(current_authority);
+        }
         if (receive_status != StatusCode::ERROR_NOT_INITIALIZED) {
             pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
             pilot_input_metrics_["last_afdm_command_interface_status"] =

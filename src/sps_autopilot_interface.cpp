@@ -26,7 +26,8 @@ bool AFDMFCCSPSAutopilotInterface::isConfigured() const {
 
     const auto afdm_commands = afdm->getFCCCommandInterface();
     const auto fcc_commands = fcc->getAFDMCommandInterface();
-    return afdm_commands && afdm_commands == fcc_commands &&
+    return afdm_commands &&
+           AFDMFCCCommandInterface::endpointsMatch(afdm_commands, fcc_commands) &&
            afdm_commands->isActive() &&
            afdm_commands->isModeAuthorityClaimed() &&
            fcc->getModeAuthorityOwner() == FCCModeAuthorityOwner::AFDM;

@@ -62,6 +62,10 @@ def verify(text):
     cycles, states, accepted, rejected, outputs, violations, delay, lost = map(float, report.groups())
     if min(cycles, states, outputs) < MINIMUM_CYCLES or accepted < 40:
         raise RuntimeError("Application control or guidance stopped processing new samples")
+    commands = re.search(r"FCC received (\d+) director commands and rejected (\d+) frames\.", text)
+    if not commands or int(commands[1]) < 40 or int(commands[2]) != 0:
+        raise RuntimeError("The FCC did not receive a valid stream of director commands")
+    print(commands.group())
     if rejected or lost:
         raise RuntimeError("Director rejected a nominal input or monitoring lost data")
     if re.search(r"\[(?:ERROR|CRITICAL)\]|Primary sensor failure detected|Frozen value detected", text):
@@ -79,6 +83,13 @@ if __name__ == "__main__":
             console = root / "application.log"
             if console.exists():
                 lines = console.read_text(errors="replace").splitlines()
-                faults = [line for line in lines if re.search(r"ERROR|CRITICAL|failed|violation", line)]
-                print("\n".join(faults[:12] + lines[-15:]), file=sys.stderr)
+                diagnostic = re.compile(
+                    r"\[(?:ERROR|CRITICAL)\]|\blate\b.{0,40}\bcycle\b|"
+                    r"\bcycle\b.{0,40}\blate\b|\bcontrol\b.{0,40}\bunavailable\b|"
+                    r"\bunavailable\b.{0,40}\bcontrol\b|Simulation recorded|"
+                    r"FCC (?:accepted|received)|failed|violation",
+                    re.IGNORECASE,
+                )
+                faults = [line for line in lines[:-15] if diagnostic.search(line)]
+                print("\n".join(faults[:20] + faults[20:][-5:] + lines[-15:]), file=sys.stderr)
             raise

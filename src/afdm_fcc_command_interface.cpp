@@ -1,9 +1,15 @@
 #include "afdm_fcc_command_interface.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 namespace ap {
 
@@ -11,6 +17,314 @@ namespace {
 
 constexpr uint32_t CHECKSUM_OFFSET = 2166136261U;
 constexpr uint32_t CHECKSUM_PRIME = 16777619U;
+constexpr uint32_t WIRE_MAGIC = 0x31434641U;
+constexpr uint32_t WIRE_VERSION = 1U;
+constexpr uint32_t WIRE_CLAIM = 1U;
+constexpr uint32_t WIRE_REVOKE = 2U;
+constexpr uint32_t WIRE_COMMAND = 3U;
+constexpr std::size_t WIRE_FRAME_SIZE =
+    AFDMFCCCommandInterface::TRANSPORT_FRAME_SIZE;
+constexpr std::size_t MAX_WIRE_POLL_BUDGET = 132U;
+
+bool isValidConfig(const AFDMFCCCommandInterface::Config& config) {
+    constexpr int64_t maximum_safe_milliseconds =
+        std::numeric_limits<int64_t>::max() / 1000;
+    return config.queue_capacity > 0U && config.queue_capacity <= 64U &&
+           config.max_command_age.count() > 0 &&
+           config.max_command_age.count() <= maximum_safe_milliseconds &&
+           config.max_receive_silence.count() > 0 &&
+           config.max_future_skew.count() >= 0 &&
+           config.max_future_skew.count() <= maximum_safe_milliseconds;
+}
+
+struct WireFrame {
+    uint32_t type = 0U;
+    uint64_t authority = 0U;
+    uint64_t bank_first_sequence = 0U;
+    uint64_t bank_expiration_us = 0U;
+    Degrees bank = 0.0;
+    AFDMFCCCommandMessage message{};
+};
+
+class WireWriter {
+public:
+    explicit WireWriter(std::array<uint8_t, WIRE_FRAME_SIZE>& bytes) : bytes_(bytes) {}
+
+    void byte(uint8_t value) { bytes_[offset_++] = value; }
+
+    void uint32(uint32_t value) {
+        for (unsigned int index = 0U; index < 4U; ++index) {
+            byte(static_cast<uint8_t>(value >> (index * 8U)));
+        }
+    }
+
+    void uint64(uint64_t value) {
+        for (unsigned int index = 0U; index < 8U; ++index) {
+            byte(static_cast<uint8_t>(value >> (index * 8U)));
+        }
+    }
+
+    void real(double value) {
+        uint64_t bits = 0U;
+        static_assert(sizeof(bits) == sizeof(value), "Unexpected double size");
+        std::memcpy(&bits, &value, sizeof(bits));
+        uint64(bits);
+    }
+
+    std::size_t offset() const { return offset_; }
+
+private:
+    std::array<uint8_t, WIRE_FRAME_SIZE>& bytes_;
+    std::size_t offset_ = 0U;
+};
+
+class WireReader {
+public:
+    explicit WireReader(const std::array<uint8_t, WIRE_FRAME_SIZE>& bytes) : bytes_(bytes) {}
+
+    uint8_t byte() { return bytes_[offset_++]; }
+
+    uint32_t uint32() {
+        uint32_t value = 0U;
+        for (unsigned int index = 0U; index < 4U; ++index) {
+            value |= static_cast<uint32_t>(byte()) << (index * 8U);
+        }
+        return value;
+    }
+
+    uint64_t uint64() {
+        uint64_t value = 0U;
+        for (unsigned int index = 0U; index < 8U; ++index) {
+            value |= static_cast<uint64_t>(byte()) << (index * 8U);
+        }
+        return value;
+    }
+
+    double real() {
+        const uint64_t bits = uint64();
+        double value = 0.0;
+        std::memcpy(&value, &bits, sizeof(value));
+        return value;
+    }
+
+    std::size_t offset() const { return offset_; }
+
+private:
+    const std::array<uint8_t, WIRE_FRAME_SIZE>& bytes_;
+    std::size_t offset_ = 0U;
+};
+
+uint32_t calculateWireCrc(const uint8_t* bytes, std::size_t size) {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (std::size_t index = 0U; index < size; ++index) {
+        crc ^= static_cast<uint32_t>(bytes[index]);
+        for (unsigned int bit = 0U; bit < 8U; ++bit) {
+            const uint32_t mask = 0U - (crc & 1U);
+            crc = (crc >> 1U) ^ (0xEDB88320U & mask);
+        }
+    }
+    return ~crc;
+}
+
+void writeControlCommands(WireWriter& writer, const ControlCommands& commands) {
+    writer.real(commands.elevator);
+    writer.real(commands.aileron);
+    writer.real(commands.rudder);
+    writer.real(commands.throttle);
+    writer.real(commands.pitch);
+    writer.real(commands.roll);
+    writer.real(commands.yaw);
+    writer.real(commands.pitch_trim);
+    writer.real(commands.yaw_trim);
+    writer.real(commands.elevator_trim);
+    writer.real(commands.aileron_trim);
+    writer.real(commands.rudder_trim);
+    writer.real(commands.flaps);
+    writer.real(commands.gear);
+    writer.real(commands.speedbrake);
+    writer.real(commands.spoilers);
+    writer.real(commands.pitch_rate_command);
+    writer.real(commands.roll_rate_command);
+    writer.real(commands.yaw_rate_command);
+    writer.real(commands.speed_change_command);
+    writer.real(commands.pitch_angle_command);
+    writer.real(commands.bank_angle_command);
+    writer.byte(commands.valid ? 1U : 0U);
+}
+
+bool readControlCommands(WireReader& reader, ControlCommands& commands) {
+    commands.elevator = reader.real();
+    commands.aileron = reader.real();
+    commands.rudder = reader.real();
+    commands.throttle = reader.real();
+    commands.pitch = reader.real();
+    commands.roll = reader.real();
+    commands.yaw = reader.real();
+    commands.pitch_trim = reader.real();
+    commands.yaw_trim = reader.real();
+    commands.elevator_trim = reader.real();
+    commands.aileron_trim = reader.real();
+    commands.rudder_trim = reader.real();
+    commands.flaps = reader.real();
+    commands.gear = reader.real();
+    commands.speedbrake = reader.real();
+    commands.spoilers = reader.real();
+    commands.pitch_rate_command = reader.real();
+    commands.roll_rate_command = reader.real();
+    commands.yaw_rate_command = reader.real();
+    commands.speed_change_command = reader.real();
+    commands.pitch_angle_command = reader.real();
+    commands.bank_angle_command = reader.real();
+    const uint8_t valid = reader.byte();
+    if (valid > 1U) return false;
+    commands.valid = valid != 0U;
+    return true;
+}
+
+bool encodeWireFrame(uint32_t type,
+                     uint64_t authority,
+                     uint64_t bank_first_sequence,
+                     uint64_t bank_expiration_us,
+                     Degrees bank,
+                     const AFDMFCCCommandMessage* message,
+                     std::array<uint8_t, WIRE_FRAME_SIZE>& bytes) {
+    bytes.fill(0U);
+    WireWriter writer(bytes);
+    writer.uint32(WIRE_MAGIC);
+    writer.uint32(WIRE_VERSION);
+    writer.uint32(type);
+    writer.uint64(authority);
+    writer.uint64(bank_first_sequence);
+    writer.uint64(bank_expiration_us);
+    writer.real(bank);
+    const AFDMFCCCommandMessage empty{};
+    const AFDMFCCCommandMessage& value = message ? *message : empty;
+    writer.uint32(value.protocol_version);
+    writer.uint32(value.message_type);
+    writer.uint32(value.source_id);
+    writer.uint32(value.destination_id);
+    writer.uint64(value.sequence_number);
+    writer.uint64(value.timestamp_us);
+    writer.uint32(value.active_mode);
+    writer.uint32(value.active_vertical_mode);
+    writer.uint32(value.active_lateral_mode);
+    writer.uint32(value.armed_vertical_mode);
+    writer.uint32(value.armed_lateral_mode);
+    writer.uint32(value.current_flight_phase);
+    writer.byte(value.autothrottle_engaged ? 1U : 0U);
+    writer.byte(value.mode_transition_in_progress ? 1U : 0U);
+    writer.uint32(value.flags);
+    writer.real(value.target_altitude_ft);
+    writer.real(value.target_heading_deg);
+    writer.real(value.target_vertical_speed_fpm);
+    writer.real(value.target_airspeed_kts);
+    writeControlCommands(writer, value.control_commands);
+    writer.uint32(value.checksum);
+    if (writer.offset() != WIRE_FRAME_SIZE - sizeof(uint32_t)) return false;
+    writer.uint32(calculateWireCrc(bytes.data(), writer.offset()));
+    return writer.offset() == WIRE_FRAME_SIZE;
+}
+
+bool decodeWireFrame(const std::array<uint8_t, WIRE_FRAME_SIZE>& bytes,
+                     WireFrame& frame) {
+    WireReader reader(bytes);
+    if (reader.uint32() != WIRE_MAGIC || reader.uint32() != WIRE_VERSION) return false;
+    frame.type = reader.uint32();
+    frame.authority = reader.uint64();
+    frame.bank_first_sequence = reader.uint64();
+    frame.bank_expiration_us = reader.uint64();
+    frame.bank = reader.real();
+    AFDMFCCCommandMessage& message = frame.message;
+    message.protocol_version = reader.uint32();
+    message.message_type = reader.uint32();
+    message.source_id = reader.uint32();
+    message.destination_id = reader.uint32();
+    message.sequence_number = reader.uint64();
+    message.timestamp_us = reader.uint64();
+    message.active_mode = reader.uint32();
+    message.active_vertical_mode = reader.uint32();
+    message.active_lateral_mode = reader.uint32();
+    message.armed_vertical_mode = reader.uint32();
+    message.armed_lateral_mode = reader.uint32();
+    message.current_flight_phase = reader.uint32();
+    const uint8_t autothrottle = reader.byte();
+    const uint8_t transition = reader.byte();
+    if (autothrottle > 1U || transition > 1U) return false;
+    message.autothrottle_engaged = autothrottle != 0U;
+    message.mode_transition_in_progress = transition != 0U;
+    message.flags = reader.uint32();
+    message.target_altitude_ft = reader.real();
+    message.target_heading_deg = reader.real();
+    message.target_vertical_speed_fpm = reader.real();
+    message.target_airspeed_kts = reader.real();
+    if (!readControlCommands(reader, message.control_commands)) return false;
+    message.checksum = reader.uint32();
+    const uint32_t received_crc = reader.uint32();
+    if (reader.offset() != WIRE_FRAME_SIZE ||
+        received_crc != calculateWireCrc(bytes.data(), WIRE_FRAME_SIZE - sizeof(uint32_t))) {
+        return false;
+    }
+    return frame.type == WIRE_CLAIM || frame.type == WIRE_REVOKE ||
+           frame.type == WIRE_COMMAND;
+}
+
+bool configureDescriptor(int descriptor) {
+    const int status_flags = fcntl(descriptor, F_GETFL, 0);
+    if (status_flags < 0 || fcntl(descriptor, F_SETFL, status_flags | O_NONBLOCK) < 0) {
+        return false;
+    }
+    const int descriptor_flags = fcntl(descriptor, F_GETFD, 0);
+    if (descriptor_flags < 0 ||
+        fcntl(descriptor, F_SETFD, descriptor_flags | FD_CLOEXEC) < 0) {
+        return false;
+    }
+#ifdef SO_NOSIGPIPE
+    const int no_sigpipe = 1;
+    if (setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE,
+                   &no_sigpipe, sizeof(no_sigpipe)) != 0) {
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool isPrivateUnixDatagramEndpoint(int descriptor) {
+    int socket_type = 0;
+    socklen_t option_size = sizeof(socket_type);
+    if (getsockopt(descriptor, SOL_SOCKET, SO_TYPE,
+                   &socket_type, &option_size) != 0 ||
+        socket_type != SOCK_DGRAM) {
+        return false;
+    }
+
+    sockaddr_un local_address{};
+    sockaddr_un peer_address{};
+    socklen_t local_length = sizeof(local_address);
+    socklen_t peer_length = sizeof(peer_address);
+    if (getsockname(descriptor, reinterpret_cast<sockaddr*>(&local_address),
+                    &local_length) != 0 ||
+        getpeername(descriptor, reinterpret_cast<sockaddr*>(&peer_address),
+                    &peer_length) != 0 ||
+        local_address.sun_family != AF_UNIX || peer_address.sun_family != AF_UNIX) {
+        return false;
+    }
+
+    for (const char value : local_address.sun_path) {
+        if (value != '\0') return false;
+    }
+    for (const char value : peer_address.sun_path) {
+        if (value != '\0') return false;
+    }
+    return true;
+}
+
+bool setSocketBufferSize(int descriptor, int option, std::size_t capacity) {
+    const std::size_t requested = std::max<std::size_t>(
+        WIRE_FRAME_SIZE, capacity * WIRE_FRAME_SIZE);
+    const int size = static_cast<int>(std::min<std::size_t>(
+        requested, static_cast<std::size_t>(std::numeric_limits<int>::max())));
+    return setsockopt(descriptor, SOL_SOCKET, option, &size, sizeof(size)) == 0;
+}
 
 void mixByte(uint32_t& checksum, uint8_t value) {
     checksum ^= static_cast<uint32_t>(value);
@@ -113,18 +427,161 @@ AFDMFCCCommandInterface::~AFDMFCCCommandInterface() {
     shutdown();
 }
 
+StatusCode AFDMFCCCommandInterface::createConnectedEndpoints(
+    std::shared_ptr<AFDMFCCCommandInterface>& publisher,
+    std::shared_ptr<AFDMFCCCommandInterface>& receiver,
+    const Config& config) {
+    if (&publisher == &receiver || !isValidConfig(config)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    int descriptors[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, descriptors) != 0) {
+        return StatusCode::ERROR_NOT_SUPPORTED;
+    }
+
+    bool configured = true;
+    for (const int descriptor : descriptors) {
+        configured = configured && configureDescriptor(descriptor) &&
+            setSocketBufferSize(descriptor, SO_SNDBUF, config.queue_capacity) &&
+            setSocketBufferSize(descriptor, SO_RCVBUF, config.queue_capacity);
+    }
+    if (!configured) {
+        close(descriptors[0]);
+        close(descriptors[1]);
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    try {
+        auto publisher_endpoint = std::make_shared<AFDMFCCCommandInterface>(config);
+        auto receiver_endpoint = std::make_shared<AFDMFCCCommandInterface>(config);
+        publisher_endpoint->endpoint_role_ = EndpointRole::DIRECTOR_PUBLISHER;
+        publisher_endpoint->transport_descriptor_ = descriptors[0];
+        receiver_endpoint->endpoint_role_ = EndpointRole::FCC_RECEIVER;
+        receiver_endpoint->transport_descriptor_ = descriptors[1];
+        publisher_endpoint->paired_receiver_ = receiver_endpoint;
+        publisher = std::move(publisher_endpoint);
+        receiver = std::move(receiver_endpoint);
+    } catch (...) {
+        close(descriptors[0]);
+        close(descriptors[1]);
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
+    return StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::createConnectedEndpoints(
+    std::shared_ptr<AFDMFCCCommandInterface>& publisher,
+    std::shared_ptr<AFDMFCCCommandInterface>& receiver) {
+    return createConnectedEndpoints(publisher, receiver, Config{});
+}
+
+StatusCode AFDMFCCCommandInterface::adoptInheritedEndpoint(
+    int descriptor,
+    EndpointRole role,
+    std::shared_ptr<AFDMFCCCommandInterface>& endpoint,
+    const Config& config) {
+    if (descriptor < 0 || !isPrivateUnixDatagramEndpoint(descriptor) ||
+        (role != EndpointRole::DIRECTOR_PUBLISHER && role != EndpointRole::FCC_RECEIVER) ||
+        !isValidConfig(config)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+#ifdef F_DUPFD_CLOEXEC
+    const int owned_descriptor = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
+#else
+    const int owned_descriptor = dup(descriptor);
+#endif
+    if (owned_descriptor < 0 || !configureDescriptor(owned_descriptor)) {
+        if (owned_descriptor >= 0) close(owned_descriptor);
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    try {
+        auto adopted_endpoint = std::make_shared<AFDMFCCCommandInterface>(config);
+        adopted_endpoint->endpoint_role_ = role;
+        adopted_endpoint->transport_descriptor_ = owned_descriptor;
+        endpoint = std::move(adopted_endpoint);
+    } catch (...) {
+        close(owned_descriptor);
+        return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+    }
+    return StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::duplicateTransportDescriptor(
+    bool inheritable, int& descriptor) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    descriptor = -1;
+    if (!isTransportEndpoint() || transport_descriptor_ < 0 || transport_disconnected_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    const int duplicate = dup(transport_descriptor_);
+    if (duplicate < 0) return StatusCode::ERROR_GENERAL;
+    const int descriptor_flags = fcntl(duplicate, F_GETFD, 0);
+    if (descriptor_flags < 0 ||
+        fcntl(duplicate, F_SETFD,
+              inheritable ? (descriptor_flags & ~FD_CLOEXEC)
+                          : (descriptor_flags | FD_CLOEXEC)) < 0) {
+        close(duplicate);
+        return StatusCode::ERROR_GENERAL;
+    }
+    descriptor = duplicate;
+    return StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::closeTransportDescriptor() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (transport_descriptor_ >= 0) {
+        close(transport_descriptor_);
+        transport_descriptor_ = -1;
+    }
+    if (!transport_disconnected_) ++statistics_.transport_disconnects;
+    transport_disconnected_ = true;
+    active_authority_.store(0U, std::memory_order_release);
+    remote_authority_generation_ = 0U;
+    remote_emergency_bank_ = 0.0;
+    remote_bank_expiry_ = TimePoint{};
+    latest_transport_arrival_at_ = TimePoint{};
+    discardQueuedMessages();
+    return StatusCode::OK;
+}
+
+AFDMFCCCommandInterface::EndpointRole
+AFDMFCCCommandInterface::getEndpointRole() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return endpoint_role_;
+}
+
+bool AFDMFCCCommandInterface::endpointsMatch(
+    const std::shared_ptr<AFDMFCCCommandInterface>& publisher,
+    const std::shared_ptr<AFDMFCCCommandInterface>& receiver) {
+    if (!publisher || !receiver) return !publisher && !receiver;
+    if (publisher->endpoint_role_ == EndpointRole::LOCAL_QUEUE) return publisher == receiver;
+    return publisher->endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER &&
+           receiver->endpoint_role_ == EndpointRole::FCC_RECEIVER &&
+           publisher->paired_receiver_.lock() == receiver &&
+           publisher->isActive() && receiver->isActive();
+}
+
+bool AFDMFCCCommandInterface::isTransportEndpoint() const {
+    return endpoint_role_ != EndpointRole::LOCAL_QUEUE;
+}
+
 StatusCode AFDMFCCCommandInterface::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    if (config_.queue_capacity == 0U || config_.queue_capacity > 64U ||
-        config_.max_command_age.count() <= 0 ||
-        config_.max_receive_silence.count() <= 0 ||
-        config_.max_future_skew.count() < 0) {
+    if (!isValidConfig(config_)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     if (initialized_) {
         return StatusCode::ERROR_ALREADY_EXISTS;
+    }
+
+    if (isTransportEndpoint() &&
+        (transport_descriptor_ < 0 || !configureDescriptor(transport_descriptor_))) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     queue_head_ = 0U;
@@ -134,6 +591,16 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     last_received_sequence_ = 0U;
     last_received_at_ = TimePoint{};
     emergency_bank_ = 0.0;
+    emergency_bank_selected_at_ = TimePoint{};
+    first_emergency_bank_sequence_ = 0U;
+    remote_authority_generation_ = 0U;
+    highest_remote_authority_generation_ = 0U;
+    remote_emergency_bank_ = 0.0;
+    remote_bank_first_sequence_ = 0U;
+    remote_bank_expiry_ = TimePoint{};
+    latest_transport_arrival_at_ = TimePoint{};
+    remote_silence_expired_ = false;
+    transport_disconnected_ = false;
     statistics_ = Statistics{};
     if (mode_authority_owner_) {
         ++authority_generation_;
@@ -142,6 +609,16 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     statistics_.active = true;
     active_authority_.store(mode_authority_owner_ ? authority_generation_ : 0U,
                             std::memory_order_release);
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER && mode_authority_owner_) {
+        const StatusCode claim_status = sendTransportFrame(
+            WIRE_CLAIM, nullptr, authority_generation_, 0U, 0U, 0.0);
+        if (claim_status != StatusCode::OK) {
+            markTransportDisconnectedLocked();
+            initialized_ = false;
+            statistics_.active = false;
+            return claim_status;
+        }
+    }
     return StatusCode::OK;
 }
 
@@ -149,9 +626,22 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!initialized_) {
+            if (transport_descriptor_ >= 0) {
+                if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER &&
+                    mode_authority_owner_ && !transport_disconnected_) {
+                    sendTransportFrame(WIRE_REVOKE, nullptr, authority_generation_, 0U, 0U, 0.0);
+                }
+                ::shutdown(transport_descriptor_, SHUT_RDWR);
+                close(transport_descriptor_);
+                transport_descriptor_ = -1;
+            }
             return StatusCode::OK;
         }
 
+        if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER &&
+            mode_authority_owner_ && !transport_disconnected_) {
+            sendTransportFrame(WIRE_REVOKE, nullptr, authority_generation_, 0U, 0U, 0.0);
+        }
         active_authority_.store(0U, std::memory_order_release);
         initialized_ = false;
         emergency_bank_ = 0.0;
@@ -162,6 +652,15 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
         last_received_at_ = TimePoint{};
         statistics_.active = false;
         statistics_.queue_depth = 0U;
+        remote_authority_generation_ = 0U;
+        remote_emergency_bank_ = 0.0;
+        remote_bank_expiry_ = TimePoint{};
+        if (transport_descriptor_ >= 0) {
+            ::shutdown(transport_descriptor_, SHUT_RDWR);
+            close(transport_descriptor_);
+            transport_descriptor_ = -1;
+        }
+        transport_disconnected_ = true;
     }
 
     condition_.notify_all();
@@ -170,10 +669,13 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
 
 bool AFDMFCCCommandInterface::isActive() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return initialized_;
+    return initialized_ && !transport_disconnected_;
 }
 
 bool AFDMFCCCommandInterface::isModeAuthorityClaimed() const {
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        return currentAuthority() != 0U;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     return mode_authority_owner_ != nullptr;
 }
@@ -185,13 +687,28 @@ StatusCode AFDMFCCCommandInterface::claimModeAuthority(
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
     if (mode_authority_owner_ != nullptr && mode_authority_owner_ != owner) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
 
     if (mode_authority_owner_ == nullptr) {
+        if (authority_generation_ == std::numeric_limits<uint64_t>::max()) {
+            return StatusCode::ERROR_SEQUENCE_GAP;
+        }
+        const uint64_t next_generation = authority_generation_ + 1U;
+        if (initialized_ && endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
+            const StatusCode status = sendTransportFrame(
+                WIRE_CLAIM, nullptr, next_generation, 0U, 0U, 0.0);
+            if (status != StatusCode::OK) {
+                markTransportDisconnectedLocked();
+                return status;
+            }
+        }
         discardQueuedMessages();
-        ++authority_generation_;
+        authority_generation_ = next_generation;
         last_received_at_ = TimePoint{};
         mode_authority_owner_ = owner;
         if (initialized_) active_authority_.store(authority_generation_, std::memory_order_release);
@@ -211,8 +728,16 @@ StatusCode AFDMFCCCommandInterface::releaseModeAuthority(
     }
 
     active_authority_.store(0U, std::memory_order_release);
+    if (initialized_ && endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER &&
+        !transport_disconnected_) {
+        const StatusCode status = sendTransportFrame(
+            WIRE_REVOKE, nullptr, authority_generation_, 0U, 0U, 0.0);
+        if (status != StatusCode::OK) markTransportDisconnectedLocked();
+    }
     discardQueuedMessages();
     emergency_bank_ = 0.0;
+    emergency_bank_selected_at_ = TimePoint{};
+    first_emergency_bank_sequence_ = 0U;
     mode_authority_owner_ = nullptr;
     return StatusCode::OK;
 }
@@ -222,6 +747,9 @@ StatusCode AFDMFCCCommandInterface::selectEmergencyBank(
     std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
     if (!owner || mode_authority_owner_ != owner) {
         return StatusCode::ERROR_ACCESS_DENIED;
@@ -237,6 +765,18 @@ StatusCode AFDMFCCCommandInterface::selectEmergencyBank(
 
 bool AFDMFCCCommandInterface::permitsEmergencyBank(
     uint64_t authority, uint64_t sequence, Degrees bank) const {
+    auto* self = const_cast<AFDMFCCCommandInterface*>(this);
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        self->pollTransportLocked();
+        const TimePoint now = std::chrono::steady_clock::now();
+        self->expireRemoteAuthorityLocked(now);
+        return initialized_ && remote_authority_generation_ == authority &&
+               active_authority_.load(std::memory_order_acquire) == authority &&
+               sequence >= remote_bank_first_sequence_ &&
+               remote_emergency_bank_ == bank && now < remote_bank_expiry_;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     return initialized_ && mode_authority_owner_ && authority_generation_ == authority &&
            sequence >= first_emergency_bank_sequence_ && emergency_bank_ == bank &&
@@ -270,6 +810,12 @@ StatusCode AFDMFCCCommandInterface::publishInternal(
 
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER ||
+        (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER && owner == nullptr)) {
+        ++statistics_.rejected_messages;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
 
     if ((mode_authority_owner_ == nullptr && owner != nullptr) ||
@@ -312,6 +858,28 @@ StatusCode AFDMFCCCommandInterface::publishInternal(
         return StatusCode::ERROR_QUEUE_FULL;
     }
 
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
+        const uint64_t bank_expiration_us = emergency_bank_selected_at_ != TimePoint{}
+            ? timePointToMicroseconds(emergency_bank_selected_at_) +
+                  static_cast<uint64_t>(config_.max_command_age.count()) * 1000U
+            : 0U;
+        const StatusCode send_status = sendTransportFrame(
+            WIRE_COMMAND, &message, authority_generation_,
+            first_emergency_bank_sequence_, bank_expiration_us, emergency_bank_);
+        if (send_status != StatusCode::OK) {
+            ++statistics_.queue_full_events;
+            ++statistics_.rejected_messages;
+            markTransportDisconnectedLocked();
+            return send_status;
+        }
+        last_published_sequence_ = message.sequence_number;
+        ++next_sequence_number_;
+        ++statistics_.published_messages;
+        statistics_.last_published_sequence = message.sequence_number;
+        statistics_.queue_depth = 0U;
+        return StatusCode::OK;
+    }
+
     messages_[(queue_head_ + queue_size_) % messages_.size()] = message;
     ++queue_size_;
     last_published_sequence_ = message.sequence_number;
@@ -329,6 +897,11 @@ StatusCode AFDMFCCCommandInterface::publishFrame(
 
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if (isTransportEndpoint()) {
+        ++statistics_.rejected_messages;
+        return StatusCode::ERROR_ACCESS_DENIED;
     }
 
     if (mode_authority_owner_ != nullptr) {
@@ -392,11 +965,28 @@ StatusCode AFDMFCCCommandInterface::receiveLatestForFCC(
 }
 
 uint64_t AFDMFCCCommandInterface::currentAuthority() const {
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return 0U;
+        if (!initialized_) return 0U;
+        auto* self = const_cast<AFDMFCCCommandInterface*>(this);
+        self->pollTransportLocked();
+        self->expireRemoteAuthorityLocked(std::chrono::steady_clock::now());
+    }
     return active_authority_.load(std::memory_order_acquire);
 }
 
 StatusCode AFDMFCCCommandInterface::peek(AFDMFCCCommandMessage& message) const {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        auto* self = const_cast<AFDMFCCCommandInterface*>(this);
+        self->pollTransportLocked();
+        self->expireRemoteAuthorityLocked(std::chrono::steady_clock::now());
+    }
 
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
@@ -421,22 +1011,25 @@ StatusCode AFDMFCCCommandInterface::peek(AFDMFCCCommandMessage& message) const {
 AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::getStatistics() const {
     std::lock_guard<std::mutex> lock(mutex_);
     Statistics result = statistics_;
-    result.active = initialized_;
+    result.active = initialized_ && !transport_disconnected_;
     result.queue_depth = queue_size_;
     result.last_published_sequence = last_published_sequence_;
     result.last_received_sequence = last_received_sequence_;
     result.has_received_message = statistics_.received_messages != 0U;
     result.max_receive_silence_ms = static_cast<uint64_t>(
         config_.max_receive_silence.count());
-    if (initialized_ && result.has_received_message &&
+    if ((result.has_received_message && transport_disconnected_) ||
+        (remote_silence_expired_ && last_received_at_ == TimePoint{})) {
+        result.receive_stream_silent = true;
+    } else if (initialized_ && result.has_received_message &&
         last_received_at_ != TimePoint{}) {
         const auto silence_duration = std::chrono::duration_cast<
             std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - last_received_at_);
         result.receive_silence_duration_ms = static_cast<uint64_t>(
             std::max<int64_t>(0, silence_duration.count()));
-        result.receive_stream_silent = silence_duration >=
-            config_.max_receive_silence;
+        result.receive_stream_silent = transport_disconnected_ ||
+            silence_duration >= config_.max_receive_silence;
     }
     return result;
 }
@@ -648,22 +1241,46 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    std::unique_lock<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        if (!lock.try_lock()) {
+            if (authority) *authority = 0U;
+            return StatusCode::ERROR_TIMEOUT;
+        }
+    } else {
+        lock.lock();
+    }
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        pollTransportLocked();
+        expireRemoteAuthorityLocked(std::chrono::steady_clock::now());
+    }
     // Bind each FCC read to the owner that supplied its queue.
     if (authority) {
-        *authority = initialized_ && mode_authority_owner_ ? authority_generation_ : 0U;
+        *authority = endpoint_role_ == EndpointRole::FCC_RECEIVER
+            ? active_authority_.load(std::memory_order_acquire)
+            : (initialized_ && mode_authority_owner_ ? authority_generation_ : 0U);
     }
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-    if (authority && mode_authority_owner_ == nullptr) {
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER &&
+        remote_authority_generation_ == 0U) {
+        return transport_disconnected_ ? StatusCode::ERROR_NOT_INITIALIZED
+                                       : StatusCode::ERROR_ACCESS_DENIED;
+    }
+    if (authority && endpoint_role_ != EndpointRole::FCC_RECEIVER &&
+        mode_authority_owner_ == nullptr) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
 
     const auto has_message = [this]() {
         return queue_size_ != 0U || !initialized_;
     };
-    if (queue_size_ == 0U && timeout.count() > 0) {
+    if (endpoint_role_ == EndpointRole::LOCAL_QUEUE &&
+        queue_size_ == 0U && timeout.count() > 0) {
         condition_.wait_for(lock, timeout, has_message);
     }
     if (queue_size_ == 0U) {
@@ -701,7 +1318,230 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
     ++statistics_.received_messages;
     statistics_.last_received_sequence = last_received_sequence_;
     last_received_at_ = std::chrono::steady_clock::now();
+    remote_silence_expired_ = false;
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        active_authority_.store(remote_authority_generation_, std::memory_order_release);
+        if (authority) *authority = remote_authority_generation_;
+    }
     return StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::sendTransportFrame(
+    uint32_t frame_type,
+    const AFDMFCCCommandMessage* message,
+    uint64_t authority,
+    uint64_t bank_first_sequence,
+    uint64_t bank_expiration_us,
+    Degrees bank) {
+    if (endpoint_role_ != EndpointRole::DIRECTOR_PUBLISHER ||
+        transport_descriptor_ < 0 || transport_disconnected_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    std::array<uint8_t, WIRE_FRAME_SIZE> frame{};
+    if (!encodeWireFrame(frame_type, authority, bank_first_sequence,
+                         bank_expiration_us, bank, message, frame)) {
+        return StatusCode::ERROR_DATA_INVALID;
+    }
+
+    int send_flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    send_flags |= MSG_NOSIGNAL;
+#endif
+    const ssize_t sent = send(transport_descriptor_, frame.data(), frame.size(), send_flags);
+    if (sent == static_cast<ssize_t>(frame.size())) return StatusCode::OK;
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return StatusCode::ERROR_QUEUE_FULL;
+    }
+    return StatusCode::ERROR_GENERAL;
+}
+
+void AFDMFCCCommandInterface::pollTransportLocked() {
+    if (endpoint_role_ != EndpointRole::FCC_RECEIVER ||
+        transport_descriptor_ < 0 || transport_disconnected_) {
+        return;
+    }
+
+    const std::size_t poll_budget = MAX_WIRE_POLL_BUDGET;
+    for (std::size_t poll_index = 0U; poll_index < poll_budget; ++poll_index) {
+        std::array<uint8_t, WIRE_FRAME_SIZE> bytes{};
+        iovec vector{};
+        vector.iov_base = bytes.data();
+        vector.iov_len = bytes.size();
+        msghdr header{};
+        header.msg_iov = &vector;
+        header.msg_iovlen = 1U;
+        const ssize_t received = recvmsg(transport_descriptor_, &header, MSG_DONTWAIT);
+        if (received < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
+            markTransportDisconnectedLocked();
+            return;
+        }
+        if (received == 0) {
+            markTransportDisconnectedLocked();
+            return;
+        }
+        if (static_cast<std::size_t>(received) != bytes.size() ||
+            (header.msg_flags & MSG_TRUNC) != 0) {
+            ++statistics_.malformed_transport_frames;
+            ++statistics_.rejected_messages;
+            continue;
+        }
+
+        WireFrame frame;
+        if (!decodeWireFrame(bytes, frame)) {
+            ++statistics_.malformed_transport_frames;
+            ++statistics_.rejected_messages;
+            ++statistics_.checksum_failures;
+            continue;
+        }
+
+        if (frame.type == WIRE_CLAIM) {
+            if (frame.authority == 0U ||
+                frame.authority <= highest_remote_authority_generation_) {
+                ++statistics_.unauthorized_transport_frames;
+                ++statistics_.rejected_messages;
+                ++statistics_.sequence_duplicate_events;
+                continue;
+            }
+            highest_remote_authority_generation_ = frame.authority;
+            remote_authority_generation_ = frame.authority;
+            active_authority_.store(frame.authority, std::memory_order_release);
+            last_received_at_ = TimePoint{};
+            remote_silence_expired_ = false;
+            remote_emergency_bank_ = 0.0;
+            remote_bank_first_sequence_ = 0U;
+            remote_bank_expiry_ = TimePoint{};
+            latest_transport_arrival_at_ = std::chrono::steady_clock::now();
+            discardQueuedMessages();
+            continue;
+        }
+
+        if (frame.type == WIRE_REVOKE) {
+            if (frame.authority == 0U ||
+                frame.authority != remote_authority_generation_) {
+                ++statistics_.unauthorized_transport_frames;
+                ++statistics_.rejected_messages;
+                continue;
+            }
+            remote_authority_generation_ = 0U;
+            active_authority_.store(0U, std::memory_order_release);
+            remote_emergency_bank_ = 0.0;
+            remote_bank_first_sequence_ = 0U;
+            remote_bank_expiry_ = TimePoint{};
+            latest_transport_arrival_at_ = TimePoint{};
+            last_received_at_ = TimePoint{};
+            remote_silence_expired_ = false;
+            discardQueuedMessages();
+            continue;
+        }
+
+        if (frame.authority == 0U ||
+            frame.authority != remote_authority_generation_ ||
+            !std::isfinite(frame.bank) ||
+            (frame.bank != 0.0 &&
+             (frame.bank_first_sequence == 0U || frame.bank_expiration_us == 0U))) {
+            ++statistics_.unauthorized_transport_frames;
+            ++statistics_.rejected_messages;
+            continue;
+        }
+
+        const StatusCode validation_status = validateMessage(
+            frame.message, timePointToMicroseconds(std::chrono::steady_clock::now()), true);
+        if (validation_status != StatusCode::OK) {
+            ++statistics_.rejected_messages;
+            recordValidationFailure(validation_status);
+            continue;
+        }
+
+        const uint64_t now_us = timePointToMicroseconds(std::chrono::steady_clock::now());
+        const uint64_t max_bank_age_us = static_cast<uint64_t>(
+            config_.max_command_age.count()) * 1000U;
+        if (frame.bank != 0.0 &&
+            (frame.bank_expiration_us <= now_us ||
+             frame.bank_expiration_us - now_us > max_bank_age_us)) {
+            ++statistics_.stale_messages;
+            ++statistics_.rejected_messages;
+            continue;
+        }
+
+        uint64_t newest_queued_sequence = last_received_sequence_;
+        if (queue_size_ != 0U) {
+            newest_queued_sequence = messages_[
+                (queue_head_ + queue_size_ - 1U) % messages_.size()].sequence_number;
+        }
+        if (frame.message.sequence_number <= newest_queued_sequence) {
+            ++statistics_.sequence_duplicate_events;
+            ++statistics_.rejected_messages;
+            continue;
+        }
+
+        if (queue_size_ >= config_.queue_capacity) {
+            ++statistics_.queue_full_events;
+            ++statistics_.rejected_messages;
+            markTransportDisconnectedLocked();
+            return;
+        }
+
+        const TimePoint now = std::chrono::steady_clock::now();
+        if (frame.bank_first_sequence != remote_bank_first_sequence_ ||
+            frame.bank != remote_emergency_bank_) {
+            remote_bank_first_sequence_ = frame.bank_first_sequence;
+            remote_emergency_bank_ = frame.bank;
+            remote_bank_expiry_ = frame.bank_expiration_us == 0U
+                ? TimePoint{}
+                : TimePoint(std::chrono::microseconds(frame.bank_expiration_us));
+        } else if (frame.bank_expiration_us != 0U) {
+            const TimePoint candidate_expiry = TimePoint(
+                std::chrono::microseconds(frame.bank_expiration_us));
+            if (remote_bank_expiry_ == TimePoint{} ||
+                candidate_expiry < remote_bank_expiry_) {
+                remote_bank_expiry_ = candidate_expiry;
+            }
+        }
+
+        messages_[(queue_head_ + queue_size_) % messages_.size()] = frame.message;
+        ++queue_size_;
+        statistics_.queue_depth = queue_size_;
+        latest_transport_arrival_at_ = now;
+    }
+}
+
+void AFDMFCCCommandInterface::markTransportDisconnectedLocked() {
+    if (!transport_disconnected_) {
+        ++statistics_.transport_disconnects;
+    }
+    transport_disconnected_ = true;
+    active_authority_.store(0U, std::memory_order_release);
+    remote_authority_generation_ = 0U;
+    remote_emergency_bank_ = 0.0;
+    remote_bank_first_sequence_ = 0U;
+    remote_bank_expiry_ = TimePoint{};
+    latest_transport_arrival_at_ = TimePoint{};
+    discardQueuedMessages();
+    if (transport_descriptor_ >= 0) {
+        ::shutdown(transport_descriptor_, SHUT_RDWR);
+        close(transport_descriptor_);
+        transport_descriptor_ = -1;
+    }
+}
+
+void AFDMFCCCommandInterface::expireRemoteAuthorityLocked(TimePoint now) {
+    if (endpoint_role_ != EndpointRole::FCC_RECEIVER ||
+        remote_authority_generation_ == 0U || remote_silence_expired_ ||
+        (latest_transport_arrival_at_ == TimePoint{} && last_received_at_ == TimePoint{})) {
+        return;
+    }
+    const TimePoint last_activity = latest_transport_arrival_at_ != TimePoint{}
+        ? latest_transport_arrival_at_ : last_received_at_;
+    if (now - last_activity < config_.max_receive_silence) return;
+
+    active_authority_.store(0U, std::memory_order_release);
+    remote_silence_expired_ = true;
+    remote_emergency_bank_ = 0.0;
+    remote_bank_first_sequence_ = 0U;
+    remote_bank_expiry_ = TimePoint{};
+    discardQueuedMessages();
 }
 
 void AFDMFCCCommandInterface::discardQueuedMessages() {

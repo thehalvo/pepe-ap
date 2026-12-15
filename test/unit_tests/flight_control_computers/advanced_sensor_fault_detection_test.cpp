@@ -16,6 +16,7 @@
 #include "fault_detector.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <random>
@@ -174,17 +175,26 @@ TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationDetectsInvalidCommand
     ControlCommands commands;
     commands.elevator = std::numeric_limits<double>::quiet_NaN();
 
-    const auto report = fault_detector_->evaluateRealtime(
-        sensor_data, commands, 20.0, 40.0);
-
-    EXPECT_TRUE(report.hasFaults());
-    EXPECT_EQ(report.highest_severity, FaultSeverity::CRITICAL);
-    EXPECT_GT(report.detection_time_ms, 0.0);
-
+    // An individual evaluation can fit within one tick of the monotonic clock.
+    constexpr uint32_t sample_count = 64;
+    double maximum_ms = 0.0;
+    for (uint32_t sample = 0; sample < sample_count; ++sample) {
+        SCOPED_TRACE(sample);
+        const auto report = fault_detector_->evaluateRealtime(
+            sensor_data, commands, 20.0, 40.0);
+        EXPECT_TRUE(report.hasFaults());
+        EXPECT_TRUE(report.critical_control_fault);
+        EXPECT_EQ(report.highest_severity, FaultSeverity::CRITICAL);
+        EXPECT_GE(report.detection_time_ms, 0.0);
+        EXPECT_LE(report.detection_time_ms, 200.0);
+        maximum_ms = std::max(maximum_ms, report.detection_time_ms);
+    }
+    EXPECT_GT(maximum_ms, 0.0);
     EXPECT_EQ(fault_detector_->getHighestSeverity(), FaultSeverity::CRITICAL);
     const auto statistics = fault_detector_->getStatistics();
-    EXPECT_EQ(statistics.critical_faults, 1U);
+    EXPECT_EQ(statistics.critical_faults, sample_count);
     EXPECT_GT(statistics.max_detection_time, 0.0);
+    EXPECT_NEAR(statistics.max_detection_time, maximum_ms, 0.000001);
     EXPECT_TRUE(statistics.meets_200ms_requirement);
 }
 

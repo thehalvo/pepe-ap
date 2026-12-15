@@ -165,7 +165,7 @@ StatusCode CoupledGoAroundAutopilotIntegration::activateCoupledGoAround(bool pil
 
 StatusCode CoupledGoAroundAutopilotIntegration::publishGuidance() const {
     const auto link = autopilot_->getFCCCommandInterface();
-    if (link != fcc_->getAFDMCommandInterface()) {
+    if (!AFDMFCCCommandInterface::endpointsMatch(link, fcc_->getAFDMCommandInterface())) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
     if (!link) {
@@ -198,7 +198,7 @@ bool CoupledGoAroundAutopilotIntegration::readyForGoAroundUnlocked() const {
         return false;
     }
     const auto link = autopilot_->getFCCCommandInterface();
-    if (link != fcc_->getAFDMCommandInterface() || (link && !link->isActive())) {
+    if (!AFDMFCCCommandInterface::endpointsMatch(link, fcc_->getAFDMCommandInterface()) || (link && !link->isActive())) {
         return false;
     }
     

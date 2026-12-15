@@ -16,6 +16,8 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <thread>
 #include <vector>
 
@@ -208,6 +210,83 @@ TEST_F(AFDMFCCCommandInterfaceTest, DetectsStoppedReceiveStreamIndependentlyOfMe
     EXPECT_LT(statistics.receive_silence_duration_ms, 20U);
 
     EXPECT_EQ(monitored_interface.shutdown(), StatusCode::OK);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, ProtectionRequiresTheCorrectActiveSocketPair) {
+    RecordProperty("requirements", "IR-FCC-03 IR-AFDM-02 FR-FCC-05");
+    using Interface = AFDMFCCCommandInterface;
+    std::shared_ptr<Interface> publisher, receiver, other_publisher, other_receiver;
+    ASSERT_EQ(Interface::createConnectedEndpoints(publisher, receiver), StatusCode::OK);
+    ASSERT_EQ(Interface::createConnectedEndpoints(other_publisher, other_receiver), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    EXPECT_FALSE(Interface::endpointsMatch(publisher, receiver));
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    ASSERT_EQ(other_receiver->initialize(), StatusCode::OK);
+    EXPECT_TRUE(Interface::endpointsMatch(publisher, receiver));
+    EXPECT_FALSE(Interface::endpointsMatch(receiver, publisher));
+    EXPECT_FALSE(Interface::endpointsMatch(publisher, other_receiver));
+    EXPECT_FALSE(Interface::endpointsMatch(publisher, publisher));
+    ASSERT_EQ(receiver->closeTransportDescriptor(), StatusCode::OK);
+    EXPECT_FALSE(Interface::endpointsMatch(publisher, receiver));
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, TransportRejectsMalformedAndStaleFramesAndExpiresSilence) {
+    RecordProperty("requirements", "IR-FCC-03 IR-AFDM-02 FR-FCC-05");
+    AFDMFCCCommandInterface::Config config;
+    config.max_command_age = std::chrono::milliseconds(10);
+    config.max_receive_silence = std::chrono::milliseconds(30);
+    std::shared_ptr<AFDMFCCCommandInterface> publisher;
+    std::shared_ptr<AFDMFCCCommandInterface> receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(
+                  publisher, receiver, config), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+
+    ASSERT_TRUE(receiver->isModeAuthorityClaimed());
+    std::this_thread::sleep_for(config.max_receive_silence + std::chrono::milliseconds(5));
+    EXPECT_FALSE(receiver->isModeAuthorityClaimed());
+    EXPECT_TRUE(receiver->getStatistics().receive_stream_silent);
+
+    int descriptor = -1;
+    ASSERT_EQ(publisher->duplicateTransportDescriptor(true, descriptor), StatusCode::OK);
+    const std::array<uint8_t, AFDMFCCCommandInterface::TRANSPORT_FRAME_SIZE>
+        malformed_frame{};
+    ASSERT_EQ(::send(descriptor, malformed_frame.data(), malformed_frame.size(), MSG_DONTWAIT),
+              static_cast<ssize_t>(sizeof(malformed_frame)));
+    AFDMFCCCommandMessage message;
+    EXPECT_EQ(receiver->receiveLatest(message), StatusCode::ERROR_TIMEOUT);
+    auto statistics = receiver->getStatistics();
+    EXPECT_EQ(statistics.malformed_transport_frames, 1U);
+    EXPECT_EQ(statistics.checksum_failures, 1U);
+
+    AutopilotState state;
+    state.current_mode = AutopilotMode::NONE;
+    state.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    state.altitude_target_available = true;
+    state.target_altitude = 12000.0;
+    state.selected_altitude = 12000.0;
+    ASSERT_EQ(director.publishCommandToFCC(
+                  createCommands(), AutopilotMode::ALTITUDE_HOLD, state), StatusCode::OK);
+    std::this_thread::sleep_for(config.max_command_age + std::chrono::milliseconds(5));
+    EXPECT_EQ(receiver->receiveLatest(message), StatusCode::ERROR_TIMEOUT);
+    statistics = receiver->getStatistics();
+    EXPECT_EQ(statistics.stale_messages, 1U);
+
+    ASSERT_EQ(director.publishCommandToFCC(
+                  createCommands(), AutopilotMode::ALTITUDE_HOLD, state), StatusCode::OK);
+    ASSERT_EQ(receiver->receiveLatest(message), StatusCode::OK);
+    EXPECT_EQ(message.active_mode, static_cast<uint32_t>(AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_TRUE(receiver->isModeAuthorityClaimed());
+    std::this_thread::sleep_for(config.max_receive_silence + std::chrono::milliseconds(5));
+    EXPECT_FALSE(receiver->isModeAuthorityClaimed());
+    EXPECT_TRUE(receiver->getStatistics().receive_stream_silent);
+
+    close(descriptor);
+    EXPECT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, RejectsChecksumAndSequenceErrors) {

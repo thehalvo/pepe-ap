@@ -507,9 +507,12 @@ int main(int argc, char** argv) {
     }
     fcc->setHardwareRequiredAtStartup(!simulation_mode);
 
-    auto afdm_fcc_command_interface =
-        std::make_shared<AFDMFCCCommandInterface>();
-    if (afdm_fcc_command_interface->initialize() != StatusCode::OK) {
+    std::shared_ptr<AFDMFCCCommandInterface> afdm_fcc_command_interface;
+    std::shared_ptr<AFDMFCCCommandInterface> fcc_afdm_command_interface;
+    if (AFDMFCCCommandInterface::createConnectedEndpoints(
+            afdm_fcc_command_interface, fcc_afdm_command_interface) != StatusCode::OK ||
+        afdm_fcc_command_interface->initialize() != StatusCode::OK ||
+        fcc_afdm_command_interface->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize AFDM FCC command interface" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL,
                      "Failed to initialize AFDM FCC command interface");
@@ -522,7 +525,7 @@ int main(int argc, char** argv) {
                      "Failed to assign AFDM mode authority");
         return 1;
     }
-    fcc->setAFDMCommandInterface(afdm_fcc_command_interface);
+    fcc->setAFDMCommandInterface(fcc_afdm_command_interface);
     fcc->setSPS(sps);
 
     auto sps_autopilot_interface =
@@ -1494,6 +1497,10 @@ int main(int argc, char** argv) {
                << delays.max_delay << " ms maximum delay and "
                << performance->getLostObservationCount() << " lost observations.";
         std::cout << report.str() << std::endl;
+        const auto command_stats = fcc_afdm_command_interface->getStatistics();
+        std::cout << "FCC received " << command_stats.received_messages
+                  << " director commands and rejected " << command_stats.rejected_messages
+                  << " frames." << std::endl;
     }
     cockpit_display_driver->stop();
     cockpit_display.disconnectDisplayOutput();
@@ -1503,6 +1510,7 @@ int main(int argc, char** argv) {
     cockpit_display_bus->shutdown();
     cockpit_display_driver->shutdown();
     afdm_fcc_command_interface->shutdown();
+    fcc_afdm_command_interface->shutdown();
 
     sensor_interface->setSensorHealthReportCallback({});
     if (sensor_health_maintenance_interface->shutdown() != StatusCode::SUCCESS) {
