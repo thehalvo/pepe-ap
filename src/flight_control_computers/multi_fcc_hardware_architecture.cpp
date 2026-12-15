@@ -1583,6 +1583,9 @@ StatusCode MultiFCCHardwareArchitecture::performCrossChannelDataExchangeUnlocked
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
 
+    // Reserve at most two milliseconds of the nominal twenty for both directions.
+    const auto exchange_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(2);
     std::vector<CrossChannelData> sent_data;
     std::vector<std::vector<bool>> sent_to_destination(
         healthy_instances.size(),
@@ -1623,8 +1626,11 @@ StatusCode MultiFCCHardwareArchitecture::performCrossChannelDataExchangeUnlocked
                 continue;
             }
             CrossChannelData received;
-            const StatusCode receive_status = destination->receiveCrossChannelData(
-                source->getInstanceId(), received);
+            const StatusCode receive_status = execution_mode_ == FCCHardwareExecutionMode::PHYSICAL
+                ? destination->cross_channel_link_->receiveForVote(
+                      source->getInstanceId(), sent_data[source_index].input_sequence,
+                      exchange_deadline, received)
+                : destination->receiveCrossChannelData(source->getInstanceId(), received);
             if (receive_status != StatusCode::SUCCESS) {
                 aggregate_status = receive_status;
                 continue;

@@ -183,6 +183,10 @@ public:
     StatusCode receiveCrossChannelData(int source_channel, 
                                      CrossChannelData& data,
                                      Milliseconds timeout_ms = 100.0);
+
+    // All peers in a physical vote share one absolute receive deadline.
+    StatusCode receiveForVote(int source_channel, uint64_t input_sequence,
+                              TimePoint deadline, CrossChannelData& data);
     
     /**
      * @brief Send generic message

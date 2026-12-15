@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
@@ -661,6 +662,75 @@ TEST(FCCPhysicalChannelsTest, CrossChannelLinkTransfersAcrossProcesses) {
     ASSERT_EQ(::waitpid(child, &wait_status, 0), child);
     EXPECT_TRUE(WIFEXITED(wait_status));
     EXPECT_EQ(WEXITSTATUS(wait_status), 0);
+}
+
+TEST(FCCPhysicalChannelsTest, PhysicalVoteSkipsLateDataAndWaitsOnlyUntilTheSharedDeadline) {
+    RecordProperty("requirements", "PR-FCC-01 IR-FCC-05 SR-FCC-02 VR-FCC-04");
+    using namespace std::chrono_literals;
+    struct LoopbackPort {
+        int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+        ~LoopbackPort() { release(); }
+        void release() {
+            if (fd >= 0) ::close(fd);
+            fd = -1;
+        }
+        uint16_t reserve() const {
+            sockaddr_in address{};
+            address.sin_family = AF_INET;
+            address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            socklen_t size = sizeof(address);
+            if (::bind(fd, reinterpret_cast<sockaddr*>(&address), size) != 0 ||
+                ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &size) != 0) {
+                return 0;
+            }
+            return ntohs(address.sin_port);
+        }
+    } first, second;
+    CrossChannelLinkConfig source, destination;
+    source.transport = destination.transport = CrossChannelTransport::UDP_DATAGRAM;
+    source.bind_address = destination.bind_address = "127.0.0.1";
+    source.bind_port = first.reserve();
+    destination.bind_port = second.reserve();
+    ASSERT_NE(source.bind_port, 0U);
+    ASSERT_NE(destination.bind_port, 0U);
+    source.peer_endpoints = {{1, destination.bind_address, destination.bind_port, -1}};
+    destination.peer_endpoints = {{0, source.bind_address, source.bind_port, -1}};
+    CrossChannelDataLink sender(0, source);
+    CrossChannelDataLink receiver(1, destination);
+    first.release();
+    ASSERT_EQ(sender.initialize(), StatusCode::SUCCESS);
+    second.release();
+    ASSERT_EQ(receiver.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.connect(1), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.connect(0), StatusCode::SUCCESS);
+    ASSERT_TRUE(sender.runIntegrityTest(receiver));
+
+    CrossChannelData stale;
+    stale.input_sequence = 27;
+    stale.commands.valid = true;
+    stale.valid = true;
+    ASSERT_EQ(sender.sendCrossChannelData(stale, 1), StatusCode::SUCCESS);
+    std::thread transfer([&] {
+        std::this_thread::sleep_for(2ms);
+        auto current = stale;
+        current.input_sequence = 28;
+        current.commands.elevator = 0.14;
+        EXPECT_EQ(sender.sendCrossChannelData(current, 1), StatusCode::SUCCESS);
+    });
+    CrossChannelData received;
+    const auto result = receiver.receiveForVote(
+        0, 28, std::chrono::steady_clock::now() + 100ms, received);
+    transfer.join();
+    ASSERT_EQ(result, StatusCode::SUCCESS);
+    EXPECT_EQ(received.input_sequence, 28U);
+    EXPECT_DOUBLE_EQ(received.commands.elevator, 0.14);
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + 2ms;
+    EXPECT_EQ(receiver.receiveForVote(0, 29, deadline, received), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(receiver.receiveForVote(0, 30, deadline, received), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(received.input_sequence, 28U);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 20ms);
 }
 
 TEST(FCCPhysicalChannelsTest, MalformedAndReplayedFramesAreRejected) {

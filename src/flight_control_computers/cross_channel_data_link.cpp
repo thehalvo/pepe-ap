@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
+#include <poll.h>
 #include <set>
 #include <thread>
 #include <utility>
@@ -616,6 +617,56 @@ StatusCode CrossChannelDataLink::receiveCrossChannelData(
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
 
+    return StatusCode::ERROR_TIMEOUT;
+}
+
+StatusCode CrossChannelDataLink::receiveForVote(
+    int source_channel, uint64_t input_sequence, TimePoint deadline, CrossChannelData& data) {
+    if (source_channel < 0 || input_sequence == 0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    deadline = std::min(deadline, std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(static_cast<int>(MAX_RECEIVE_TIMEOUT_MS)));
+    while (std::chrono::steady_clock::now() < deadline) {
+        CrossChannelData candidate;
+        const auto result = receiveCrossChannelData(source_channel, candidate, 0.0);
+        if (result == StatusCode::SUCCESS) {
+            if (candidate.input_sequence == input_sequence) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return StatusCode::ERROR_TIMEOUT;
+                }
+                data = candidate;
+                return StatusCode::SUCCESS;
+            }
+            if (candidate.input_sequence > input_sequence) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+        } else if (result != StatusCode::ERROR_TIMEOUT) {
+            return result;
+        }
+
+        // A late frame from the previous cycle cannot satisfy this vote.
+        // Keep the descriptor alive while waiting for the current frame.
+        std::lock_guard<std::mutex> receive_lock(transport_receive_mutex_);
+        pollfd descriptor{-1, POLLIN, 0};
+        {
+            std::lock_guard<std::mutex> topology_lock(topology_mutex_);
+            const auto peer = transport_state_->peers.find(source_channel);
+            if (peer == transport_state_->peers.end() || peer->second.faulted) {
+                return StatusCode::ERROR_NOT_FOUND;
+            }
+            descriptor.fd = config_.transport == CrossChannelTransport::UDP_DATAGRAM
+                ? transport_state_->udp_descriptor : peer->second.descriptor;
+        }
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) return StatusCode::ERROR_TIMEOUT;
+        const int ready = ::poll(&descriptor, 1, 1);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (ready > 0 && !(descriptor.revents & POLLIN))) {
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+    }
     return StatusCode::ERROR_TIMEOUT;
 }
 

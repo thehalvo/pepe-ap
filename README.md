@@ -205,7 +205,7 @@ With the autopilot disengaged, the FCC uses each current pilot axis without wait
 
 ### From vote to delivery
 
-The [FCC hardware provider](include/multi_fcc_hardware_architecture.h) supplies a distinct IPv4 address and port pair for each `UDP_DATAGRAM` endpoint, or connected datagram descriptors for `CONNECTED_DATAGRAM`. Production startup checks a round trip on each link. Simulation creates a private socket pair per channel pair. The voter checks the source, sequence and contents of received commands for the current cycle. A missing direction or loss of synchronization prevents a dual vote.
+The [FCC hardware provider](include/multi_fcc_hardware_architecture.h) supplies a distinct IPv4 address and port pair for each `UDP_DATAGRAM` endpoint, or connected datagram descriptors for `CONNECTED_DATAGRAM`. Production startup checks a round trip on each link. The physical channels share a 2 ms deadline for exchanging the current vote. Simulation creates a private socket pair per channel pair and checks it immediately. The voter checks the source, sequence and contents of received commands for the current cycle. A missing direction or loss of synchronization prevents a dual vote.
 
 The FCC updates flight envelope protection (FEP) and the stall protection system (SPS) before voting. It blends eligible pilot inputs with the vote, then the [protection arbiter](src/flight_control_computers/protection_command_arbiter.cpp) resolves the command. The [mixer](src/flight_control_computers/control_surface_mixer.cpp) converts it to deflections for the [actuator manager](src/flight_control_computers/control_surface_actuator_manager.cpp).
 
