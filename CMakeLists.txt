@@ -164,7 +164,7 @@ add_test(NAME FCCFMSExternalAcquisitionTests
   COMMAND test_fcc_fms_external_acquisition)
 set_tests_properties(
   FCCFMSExternalAcquisitionTests
-  PROPERTIES TIMEOUT 60 LABELS "unit"
+  PROPERTIES TIMEOUT 60 LABELS "unit;IR-FCC-06;IR-AFDM-04"
 )
 
 # Certification and ARP4754A compliance

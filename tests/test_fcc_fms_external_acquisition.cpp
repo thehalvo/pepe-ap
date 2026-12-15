@@ -338,6 +338,33 @@ TEST_F(FCCFMSExternalAcquisitionTest, RevisionCommitPreservesBusOrderAndRejectsO
     EXPECT_EQ(unchanged_plan->flight_plan_id, "TEST07");
 }
 
+TEST_F(FCCFMSExternalAcquisitionTest, ExternalGuidanceSequencesOnlyTheNextLeg) {
+    RecordProperty("requirements", "IR-FCC-06 IR-AFDM-04");
+    const auto plan = makeFlightPlan("TEST06");
+    sendPlan(plan, 1);
+    ASSERT_TRUE(waitForPlan("TEST06"));
+    sendGuidance(makeLateralGuidance(2.0), makeVerticalGuidance(), 1, 1);
+    auto state = makeAircraftState();
+    state.position.latitude = plan.waypoints[0].position.latitude_degrees;
+    state.position.longitude = plan.waypoints[0].position.longitude_degrees;
+    ASSERT_EQ(navigation_->processNavigationData(state), StatusCode::OK);
+    EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 0U);
+    EXPECT_EQ(fms_->proceedToNextWaypoint(), StatusCode::ERROR_ACCESS_DENIED);
+
+    sendGuidance(makeLateralGuidance(3.0), makeVerticalGuidance(), 2, 1, 2);
+    EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 0U);
+    sendGuidance(makeLateralGuidance(4.0), makeVerticalGuidance(), 3, 1, 1);
+    ASSERT_EQ(navigation_->processNavigationData(state), StatusCode::OK);
+    const auto active = navigation_->getActiveWaypoint();
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active->identifier, plan.waypoints[1].identifier);
+    sendGuidance(makeLateralGuidance(5.0), makeVerticalGuidance(), 4, 1, 0);
+    EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 1U);
+    const auto guidance = navigation_->getLateralGuidance();
+    ASSERT_TRUE(guidance);
+    EXPECT_NEAR(guidance->roll_steering_command_deg, 4.0, 0.001);
+}
+
 TEST_F(FCCFMSExternalAcquisitionTest, GuidanceFaultAndExpiryInvalidateFCCAndFlightDirector) {
     auto nav_database = std::make_shared<NavigationDatabaseManager>(aircraft_config_);
     AutopilotFlightDirector director(aircraft_config_);

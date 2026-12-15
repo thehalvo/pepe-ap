@@ -176,7 +176,8 @@ StatusCode FMSInterface::publishExternalNavigationGuidance(
     if (!external_navigation_guidance_enabled_ || !active_plan_is_external_ ||
         plan_revision == 0 || plan_revision != active_external_plan_revision_ ||
         active_waypoint_index >= active_flight_plan_.waypoints.size() ||
-        active_waypoint_index != active_flight_plan_.active_waypoint_index ||
+        active_waypoint_index < active_flight_plan_.active_waypoint_index ||
+        active_waypoint_index > active_flight_plan_.active_waypoint_index + 1U ||
         (!lateral.guidance_valid && !vertical.guidance_valid)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
@@ -223,6 +224,8 @@ StatusCode FMSInterface::publishExternalNavigationGuidance(
         return StatusCode::INVALID_DATA;
     }
 
+    // Commit the leg with its validated guidance. A route change needs a new revision.
+    active_flight_plan_.active_waypoint_index = active_waypoint_index;
     external_lateral_guidance_ = lateral;
     external_vertical_guidance_ = vertical;
     external_lateral_guidance_.external_source = true;
@@ -605,7 +608,10 @@ StatusCode FMSInterface::proceedToNextWaypointUnlocked() {
     if (!system_status_.flight_plan_active) {
         return StatusCode::ERROR_NOT_FOUND;
     }
-    
+    if (external_navigation_guidance_enabled_ && active_plan_is_external_) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+
     if (active_flight_plan_.active_waypoint_index + 1 >= active_flight_plan_.waypoints.size()) {
         logFMSOperation("PROCEED_NEXT_WAYPOINT", StatusCode::ERROR_NOT_FOUND,
                        "No more waypoints in flight plan");
@@ -673,7 +679,8 @@ StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
     updateWaypointEstimates(current_state);
     
     // Check for waypoint sequencing
-    if (current_position_.position_valid && checkWaypointSequencing(current_position_)) {
+    if (!(external_navigation_guidance_enabled_ && active_plan_is_external_) &&
+        current_position_.position_valid && checkWaypointSequencing(current_position_)) {
         proceedToNextWaypointUnlocked();
     }
     

@@ -1224,6 +1224,10 @@ void FCCFMSNavigationInterface::commitExternalGuidance(
     external_guidance_fault_ = false;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
+        if (flight_plan_data_.active_waypoint_index != snapshot->active_waypoint_index) {
+            flight_plan_data_.active_waypoint_index = snapshot->active_waypoint_index;
+            waypoint_cache_.clear();
+        }
         lateral_guidance_ = snapshot->lateral;
         vertical_guidance_ = snapshot->vertical;
         last_external_guidance_reception_ = snapshot->lateral.timestamp;
