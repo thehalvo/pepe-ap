@@ -340,21 +340,25 @@ TEST_F(StallProtectionPerformanceTest, RobustnessToNoise) {
     state.airspeed = 120.0;
     state.angle_of_attack = 9.0;  // Five degrees below the configured stall angle
     
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::normal_distribution<> pitch_noise(0.0, 0.5);  // ±0.5°/s noise
-    std::normal_distribution<> aoa_noise(0.0, 0.2);    // ±0.2° noise
+    // Replay the same noise stream on each run and estimate the rate over
+    // enough observations to distinguish a few excursions from a sustained fault.
+    std::mt19937 gen(std::mt19937::default_seed);
+    std::normal_distribution<> pitch_noise(0.0, 0.5);
+    std::normal_distribution<> aoa_noise(0.0, 0.2);
     
     int spurious_warnings = 0;
-    int total_updates = 100;
+    constexpr int total_updates = 1000;
     
     for (int i = 0; i < total_updates; i++) {
         // Add noise to measurements
         state.pitch_rate = 2.0 + pitch_noise(gen);
         state.angle_of_attack = 9.0 + aoa_noise(gen);
-        
-        sps_->update(state);
-        
+
+        ASSERT_EQ(sps_->update(state), StatusCode::OK) << "Sample " << i;
+        ASSERT_FALSE(sps_->getStickPusherStatus().active)
+            << "Pusher activated at sample " << i << " with AoA " << state.angle_of_attack
+            << " and pitch rate " << state.pitch_rate;
+
         if (sps_->getState() >= StallProtectionState::STALL_WARNING) {
             spurious_warnings++;
         }
@@ -363,7 +367,8 @@ TEST_F(StallProtectionPerformanceTest, RobustnessToNoise) {
     double spurious_rate = static_cast<double>(spurious_warnings) / total_updates;
     
     std::cout << "Noise Robustness:" << std::endl;
-    std::cout << "  Spurious warning rate: " << (spurious_rate * 100) << "%" << std::endl;
+    std::cout << "  Spurious warning rate: " << (spurious_rate * 100) << "% ("
+              << spurious_warnings << " of " << total_updates << ")" << std::endl;
     
     // Should have good noise rejection
     EXPECT_LE(spurious_rate, 0.1) << "Spurious warning rate should be less than 10%";
