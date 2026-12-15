@@ -34,6 +34,64 @@ FCCPhysicalChannelConfiguration makePhysicalChannelConfiguration(
     return hardware_config.physical_resources;
 }
 
+bool crossChannelPayloadMatches(const CrossChannelData& expected,
+                                const CrossChannelData& received) {
+    const auto& first = expected.commands;
+    const auto& second = received.commands;
+    const bool commands_match =
+        first.elevator == second.elevator && first.aileron == second.aileron &&
+        first.rudder == second.rudder && first.throttle == second.throttle &&
+        first.pitch == second.pitch && first.roll == second.roll &&
+        first.yaw == second.yaw && first.pitch_trim == second.pitch_trim &&
+        first.yaw_trim == second.yaw_trim &&
+        first.elevator_trim == second.elevator_trim &&
+        first.aileron_trim == second.aileron_trim &&
+        first.rudder_trim == second.rudder_trim && first.flaps == second.flaps &&
+        first.gear == second.gear && first.speedbrake == second.speedbrake &&
+        first.spoilers == second.spoilers &&
+        first.pitch_rate_command == second.pitch_rate_command &&
+        first.roll_rate_command == second.roll_rate_command &&
+        first.yaw_rate_command == second.yaw_rate_command &&
+        first.speed_change_command == second.speed_change_command &&
+        first.pitch_angle_command == second.pitch_angle_command &&
+        first.bank_angle_command == second.bank_angle_command &&
+        first.valid == second.valid;
+    const auto& first_mode = expected.mode_commands;
+    const auto& second_mode = received.mode_commands;
+    return commands_match && expected.input_sequence == received.input_sequence &&
+        expected.pitch_error == received.pitch_error &&
+        expected.roll_error == received.roll_error &&
+        expected.yaw_error == received.yaw_error &&
+        expected.altitude_error == received.altitude_error &&
+        expected.airspeed_error == received.airspeed_error &&
+        expected.integrator_pitch == received.integrator_pitch &&
+        expected.integrator_roll == received.integrator_roll &&
+        expected.integrator_altitude == received.integrator_altitude &&
+        first_mode.active_mode == second_mode.active_mode &&
+        first_mode.target_heading_deg == second_mode.target_heading_deg &&
+        first_mode.target_track_deg == second_mode.target_track_deg &&
+        first_mode.target_bank_angle_deg == second_mode.target_bank_angle_deg &&
+        first_mode.target_altitude_ft == second_mode.target_altitude_ft &&
+        first_mode.target_vertical_speed_fpm == second_mode.target_vertical_speed_fpm &&
+        first_mode.target_flight_path_angle_deg ==
+            second_mode.target_flight_path_angle_deg &&
+        first_mode.target_airspeed_kts == second_mode.target_airspeed_kts &&
+        first_mode.target_mach_number == second_mode.target_mach_number &&
+        first_mode.altitude_capture_armed == second_mode.altitude_capture_armed &&
+        first_mode.approach_armed == second_mode.approach_armed &&
+        first_mode.glideslope_armed == second_mode.glideslope_armed &&
+        first_mode.localizer_armed == second_mode.localizer_armed &&
+        first_mode.vnav_armed == second_mode.vnav_armed &&
+        first_mode.lnav_armed == second_mode.lnav_armed &&
+        first_mode.mode_transition_in_progress ==
+            second_mode.mode_transition_in_progress &&
+        first_mode.previous_mode == second_mode.previous_mode &&
+        first_mode.mode_command_sequence == second_mode.mode_command_sequence &&
+        first_mode.mode_data_valid == second_mode.mode_data_valid &&
+        expected.computation_time == received.computation_time &&
+        expected.cpu_load == received.cpu_load && expected.valid == received.valid;
+}
+
 }
 
 void ByzantineFaultTolerantVoter::initialize() {
@@ -247,20 +305,27 @@ FCCHardwareInstance::FCCHardwareInstance(
     , initialized_(false)
     , started_(false)
     , require_physical_hardware_(require_physical_hardware) {
-    
+
+    CrossChannelLinkConfig link_config;
+    link_config.link_type = "AFDX";
+    link_config.bandwidth_mbps = 100.0;
+    link_config.max_latency_ms = 10.0;
+    link_config.target_ber = 1e-9;
+    link_config.enable_encryption = false;
+    link_config.enable_redundant_paths = true;
+    link_config.retry_count = 0;
+    link_config.timeout_ms = 50.0;
+    link_config.peer_health_timeout_ms = 100.0;
+    link_config.transport = require_physical_hardware
+        ? config.cross_channel_transport
+        : CrossChannelTransport::SIMULATION_SOCKETPAIR;
+    if (require_physical_hardware) {
+        link_config.bind_address = config.cross_channel_bind_address;
+        link_config.bind_port = config.cross_channel_bind_port;
+        link_config.peer_endpoints = config.cross_channel_peer_endpoints;
+    }
     cross_channel_link_ = std::make_shared<CrossChannelDataLink>(
-        config.instance_id,
-        CrossChannelLinkConfig{
-            .link_type = "AFDX",
-            .bandwidth_mbps = 100.0,
-            .max_latency_ms = 10.0,
-            .target_ber = 1e-9,
-            .enable_encryption = true,
-            .enable_redundant_paths = true,
-            .retry_count = 3,
-            .timeout_ms = 50.0
-        }
-    );
+        config.instance_id, link_config);
 
     if (config_.board_support_package) {
         fcc_->setBoardSupportPackage(config_.board_support_package);
@@ -350,6 +415,10 @@ StatusCode FCCHardwareInstance::initialize() {
     // Initialize cross-channel communication
     status = cross_channel_link_->initialize();
     if (status != StatusCode::SUCCESS) {
+        if (require_physical_hardware_ && config_.control_processor) {
+            config_.control_processor->shutdown();
+        }
+        fcc_->stop();
         return status;
     }
     
@@ -491,13 +560,9 @@ BITResult FCCHardwareInstance::executeHardwareBIT() {
         all_pass = false;
     }
     
-    // Check cross-channel link
-    if (!cross_channel_link_->getConnectedChannels().empty()) {
-        for (int remote_id : cross_channel_link_->getConnectedChannels()) {
-            if (!cross_channel_link_->runIntegrityTest(remote_id)) {
-                all_pass = false;
-            }
-        }
+    // The control exchange or the system test supplies the current receive evidence.
+    for (int remote_id : cross_channel_link_->getConnectedChannels()) {
+        if (!cross_channel_link_->isLinkHealthy(remote_id)) all_pass = false;
     }
     
     return all_pass ? BITResult::PASS : BITResult::FAIL;
@@ -505,14 +570,15 @@ BITResult FCCHardwareInstance::executeHardwareBIT() {
 
 StatusCode FCCHardwareInstance::sendCrossChannelData(const CrossChannelData& data) {
     // Broadcast to all connected channels
+    StatusCode aggregate_status = StatusCode::SUCCESS;
     for (int remote_id : cross_channel_link_->getConnectedChannels()) {
         StatusCode status = cross_channel_link_->sendCrossChannelData(
             data, remote_id, MessagePriority::HIGH);
         if (status != StatusCode::SUCCESS) {
-            return status;
+            aggregate_status = status;
         }
     }
-    return StatusCode::SUCCESS;
+    return aggregate_status;
 }
 
 StatusCode FCCHardwareInstance::receiveCrossChannelData(int source_instance, 
@@ -537,6 +603,15 @@ StatusCode FCCHardwareInstance::synchronize(const ChannelSyncData& sync_data) {
 
 StatusCode FCCHardwareInstance::connectToInstance(int remote_instance_id) {
     return cross_channel_link_->connect(remote_instance_id);
+}
+
+StatusCode FCCHardwareInstance::connectToInstance(
+    FCCHardwareInstance& remote_instance) {
+    if (require_physical_hardware_ || remote_instance.require_physical_hardware_) {
+        return cross_channel_link_->connect(remote_instance.getInstanceId());
+    }
+    return cross_channel_link_->connectSimulationPeer(
+        *remote_instance.cross_channel_link_);
 }
 
 ControlCommands FCCHardwareInstance::processSensorData(
@@ -790,14 +865,6 @@ bool FCCHardwareInstance::checkIOInterfaces() {
         return false;
     }
 
-    if (cross_channel_link_) {
-        for (const int remote_id : cross_channel_link_->getConnectedChannels()) {
-            if (!cross_channel_link_->isLinkHealthy(remote_id)) {
-                return false;
-            }
-        }
-    }
-
     if (fcc_->getBoardSupportPackage() != nullptr) {
         const auto health = fcc_->getHardwareHealth();
         return health.communication_measurement_valid &&
@@ -891,6 +958,8 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     std::set<std::string> network_ids;
     std::set<std::string> io_ids;
     std::set<std::string> sensor_source_ids;
+    std::set<std::string> cross_channel_bindings;
+    std::set<int> cross_channel_descriptor_ids;
     std::set<uint32_t> runtime_processor_ids;
     std::set<std::string> runtime_board_serials;
     std::set<std::string> execution_processor_ids;
@@ -920,6 +989,49 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
         }
         if (!sensor_source_ids.insert(config.sensor_source_id).second) {
             return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+
+        if (require_physical_hardware) {
+            if (config.cross_channel_transport ==
+                    CrossChannelTransport::SIMULATION_SOCKETPAIR ||
+                config.cross_channel_peer_endpoints.size() !=
+                    configs.size() - 1U) {
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+            if (config.cross_channel_transport ==
+                    CrossChannelTransport::UDP_DATAGRAM) {
+                if (config.cross_channel_bind_address.empty() ||
+                    config.cross_channel_bind_port == 0 ||
+                    !cross_channel_bindings.insert(
+                        config.cross_channel_bind_address + ":" +
+                        std::to_string(config.cross_channel_bind_port)).second) {
+                    return StatusCode::ERROR_INVALID_PARAMETER;
+                }
+                for (const auto& endpoint : config.cross_channel_peer_endpoints) {
+                    const auto peer_config = std::find_if(
+                        configs.begin(), configs.end(),
+                        [&endpoint](const FCCHardwareConfig& candidate) {
+                            return candidate.instance_id == endpoint.channel_id;
+                        });
+                    if (peer_config == configs.end() ||
+                        endpoint.address != peer_config->cross_channel_bind_address ||
+                        endpoint.port != peer_config->cross_channel_bind_port ||
+                        endpoint.connected_datagram_fd >= 0) {
+                        return StatusCode::ERROR_INVALID_PARAMETER;
+                    }
+                }
+            } else if (config.cross_channel_transport ==
+                       CrossChannelTransport::CONNECTED_DATAGRAM) {
+                for (const auto& endpoint : config.cross_channel_peer_endpoints) {
+                    if (endpoint.connected_datagram_fd < 0 ||
+                        !cross_channel_descriptor_ids.insert(
+                            endpoint.connected_datagram_fd).second) {
+                        return StatusCode::ERROR_INVALID_PARAMETER;
+                    }
+                }
+            } else {
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
         }
 
         const auto physical_config = makePhysicalChannelConfiguration(config);
@@ -1063,10 +1175,19 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     // Establish cross-channel connections
     for (size_t i = 0; i < fcc_instances_.size(); ++i) {
         for (size_t j = i + 1; j < fcc_instances_.size(); ++j) {
-            if (fcc_instances_[i]->connectToInstance(
-                    fcc_instances_[j]->getInstanceId()) != StatusCode::SUCCESS ||
-                fcc_instances_[j]->connectToInstance(
-                    fcc_instances_[i]->getInstanceId()) != StatusCode::SUCCESS) {
+            const StatusCode first_status =
+                fcc_instances_[i]->connectToInstance(*fcc_instances_[j]);
+            const StatusCode second_status =
+                execution_mode_ == FCCHardwareExecutionMode::SIMULATION
+                    ? StatusCode::SUCCESS
+                    : fcc_instances_[j]->connectToInstance(*fcc_instances_[i]);
+            if (first_status != StatusCode::SUCCESS ||
+                second_status != StatusCode::SUCCESS ||
+                (require_physical_hardware &&
+                 !fcc_instances_[i]->cross_channel_link_->runIntegrityTest(
+                     *fcc_instances_[j]->cross_channel_link_))) {
+                for (const auto& instance : fcc_instances_) instance->stop();
+                fcc_instances_.clear();
                 return StatusCode::ERROR_HARDWARE_FAILURE;
             }
         }
@@ -1297,8 +1418,11 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     healthy_instance_count_ = healthy_ids.size();
     
     // Perform cross-channel data exchange
+    std::vector<int> exchanged_channel_ids;
+    std::vector<CrossChannelData> exchanged_channel_data;
     const StatusCode exchange_status =
-        performCrossChannelDataExchangeUnlocked(healthy_instances);
+        performCrossChannelDataExchangeUnlocked(
+            healthy_instances, &exchanged_channel_ids, &exchanged_channel_data);
 
     // Synchronize instances
     const StatusCode synchronization_status =
@@ -1307,21 +1431,73 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     detectAndIsolateFaults(commands, healthy_ids);
 
     // Perform voting
-    if (commands.empty()) {
+    if (commands.empty() || synchronization_status == StatusCode::NOT_ACTIVE ||
+        (healthy_ids.size() >= 2 && synchronization_status != StatusCode::SUCCESS)) {
         system_healthy_ = false;
         healthy_instance_count_ = 0;
         return {};
     }
 
+    uint32_t locally_agreeing_channels = 0;
+    const ControlCommands local_consensus =
+        performVoting(commands, healthy_ids, locally_agreeing_channels);
+    if (!local_consensus.valid) {
+        system_healthy_ = false;
+        return {};
+    }
+
+    std::vector<ControlCommands> vote_commands;
+    std::vector<int> vote_channel_ids;
+    if (healthy_ids.size() == 1U) {
+        vote_commands = commands;
+        vote_channel_ids = healthy_ids;
+    } else if (!exchanged_channel_ids.empty()) {
+        vote_commands.reserve(exchanged_channel_ids.size());
+        for (size_t frame_index = 0; frame_index < exchanged_channel_ids.size();
+             ++frame_index) {
+            const int channel_id = exchanged_channel_ids[frame_index];
+            if ((locally_agreeing_channels &
+                 FCCChannelVote::channelBit(channel_id)) == 0U) {
+                continue;
+            }
+            if (frame_index >= exchanged_channel_data.size() ||
+                !exchanged_channel_data[frame_index].commands.valid ||
+                !exchanged_channel_data[frame_index].valid) {
+                system_healthy_ = false;
+                return {};
+            }
+            vote_commands.push_back(exchanged_channel_data[frame_index].commands);
+            vote_channel_ids.push_back(channel_id);
+        }
+    }
+    if (vote_commands.empty()) {
+        int selected_channel = -1;
+        for (const int channel_id : healthy_ids) {
+            if ((locally_agreeing_channels & FCCChannelVote::channelBit(channel_id)) != 0U) {
+                selected_channel = channel_id;
+                break;
+            }
+        }
+        const auto selected = std::find(healthy_ids.begin(), healthy_ids.end(), selected_channel);
+        if (selected == healthy_ids.end()) {
+            system_healthy_ = false;
+            return {};
+        }
+        const size_t selected_index = static_cast<size_t>(
+            std::distance(healthy_ids.begin(), selected));
+        vote_commands.push_back(commands[selected_index]);
+        vote_channel_ids.push_back(selected_channel);
+    }
+
     system_healthy_ = healthy_ids.size() >= 2 &&
                       exchange_status == StatusCode::SUCCESS &&
+                      exchanged_channel_ids.size() == healthy_ids.size() &&
                       synchronization_status == StatusCode::SUCCESS;
-    if (healthy_ids.size() >= 2 && !system_healthy_) return {};
     FCCChannelVote vote;
     vote.input_sequence = input_sequence;
-    vote.commands = performVoting(commands, healthy_ids, vote.contributors);
+    vote.commands = performVoting(vote_commands, vote_channel_ids, vote.contributors);
     if (mode == AutopilotMode::GO_AROUND &&
-        !vote.retainGoAroundReference(commands, healthy_ids)) {
+        !vote.retainGoAroundReference(vote_commands, vote_channel_ids)) {
         system_healthy_ = false;
         return {};
     }
@@ -1398,40 +1574,77 @@ StatusCode MultiFCCHardwareArchitecture::synchronizeAllInstances() {
 }
 
 StatusCode MultiFCCHardwareArchitecture::performCrossChannelDataExchangeUnlocked(
-    const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances) {
+    const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances,
+    std::vector<int>* verified_channel_ids,
+    std::vector<CrossChannelData>* verified_channel_data) {
+    if (verified_channel_ids) verified_channel_ids->clear();
+    if (verified_channel_data) verified_channel_data->clear();
     if (healthy_instances.size() < 2) {
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
 
     std::vector<CrossChannelData> sent_data;
+    std::vector<std::vector<bool>> sent_to_destination(
+        healthy_instances.size(),
+        std::vector<bool>(healthy_instances.size(), false));
     sent_data.reserve(healthy_instances.size());
-    for (const auto& source : healthy_instances) {
+    StatusCode aggregate_status = StatusCode::SUCCESS;
+    for (size_t source_index = 0; source_index < healthy_instances.size();
+         ++source_index) {
+        const auto& source = healthy_instances[source_index];
         const CrossChannelData data = source->getCrossChannelData();
-        if (source->sendCrossChannelData(data) != StatusCode::SUCCESS) {
-            return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
         sent_data.push_back(data);
+        const auto connected = source->cross_channel_link_->getConnectedChannels();
+        for (size_t destination_index = 0;
+             destination_index < healthy_instances.size(); ++destination_index) {
+            if (destination_index == source_index) continue;
+            const int destination_id =
+                healthy_instances[destination_index]->getInstanceId();
+            if (std::find(connected.begin(), connected.end(), destination_id) ==
+                connected.end()) {
+                aggregate_status = StatusCode::ERROR_NOT_FOUND;
+                continue;
+            }
+            const StatusCode send_status = source->cross_channel_link_->sendCrossChannelData(
+                data, destination_id, MessagePriority::HIGH);
+            sent_to_destination[source_index][destination_index] =
+                send_status == StatusCode::SUCCESS;
+            if (send_status != StatusCode::SUCCESS) aggregate_status = send_status;
+        }
     }
 
-    for (const auto& destination : healthy_instances) {
+    for (size_t destination_index = 0;
+         destination_index < healthy_instances.size(); ++destination_index) {
+        const auto& destination = healthy_instances[destination_index];
         for (size_t source_index = 0; source_index < healthy_instances.size(); ++source_index) {
             const auto& source = healthy_instances[source_index];
-            if (source->getInstanceId() == destination->getInstanceId()) {
+            if (source->getInstanceId() == destination->getInstanceId() ||
+                !sent_to_destination[source_index][destination_index]) {
                 continue;
             }
             CrossChannelData received;
             const StatusCode receive_status = destination->receiveCrossChannelData(
                 source->getInstanceId(), received);
             if (receive_status != StatusCode::SUCCESS) {
-                return receive_status;
+                aggregate_status = receive_status;
+                continue;
             }
-            if (received.input_sequence != sent_data[source_index].input_sequence) {
-                return StatusCode::ERROR_INVALID_STATE;
+            if (received.input_sequence != sent_data[source_index].input_sequence ||
+                !crossChannelPayloadMatches(sent_data[source_index], received) ||
+                !received.valid || !received.commands.valid) {
+                aggregate_status = StatusCode::ERROR_INVALID_STATE;
+                continue;
+            }
+            if (verified_channel_ids && verified_channel_data &&
+                std::find(verified_channel_ids->begin(), verified_channel_ids->end(),
+                          source->getInstanceId()) == verified_channel_ids->end()) {
+                verified_channel_ids->push_back(source->getInstanceId());
+                verified_channel_data->push_back(received);
             }
         }
     }
 
-    return StatusCode::SUCCESS;
+    return aggregate_status;
 }
 
 StatusCode MultiFCCHardwareArchitecture::synchronizeAllInstancesUnlocked(
@@ -1515,8 +1728,17 @@ MultiFCCHardwareArchitecture::generateCertificationEvidence() {
 
 bool MultiFCCHardwareArchitecture::runSystemTest() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    if (fcc_instances_.size() < 2) return false;
     bool all_pass = true;
+
+    for (size_t first = 0; first < fcc_instances_.size(); ++first) {
+        for (size_t second = first + 1; second < fcc_instances_.size(); ++second) {
+            if (!fcc_instances_[first]->cross_channel_link_->runIntegrityTest(
+                    *fcc_instances_[second]->cross_channel_link_)) {
+                all_pass = false;
+            }
+        }
+    }
     
     // Test each instance
     for (auto& instance : fcc_instances_) {
@@ -1534,9 +1756,6 @@ bool MultiFCCHardwareArchitecture::runSystemTest() {
     if (!channel_sync_->runSyncTest()) {
         all_pass = false;
     }
-    
-    // Test cross-channel links
-    // (Implementation would test actual link integrity)
     
     return all_pass;
 }

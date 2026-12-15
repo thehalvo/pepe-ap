@@ -9,10 +9,9 @@
 #include <queue>
 #include <chrono>
 #include <atomic>
-#include <condition_variable>
 #include <map>
 #include <mutex>
-#include <thread>
+#include <string>
 
 namespace ap {
 
@@ -89,6 +88,19 @@ struct LinkQualityMetrics {
     uint64_t errors_corrected = 0;
 };
 
+enum class CrossChannelTransport {
+    SIMULATION_SOCKETPAIR,
+    UDP_DATAGRAM,
+    CONNECTED_DATAGRAM
+};
+
+struct CrossChannelPeerEndpoint {
+    int channel_id = -1;
+    std::string address;
+    uint16_t port = 0;
+    int connected_datagram_fd = -1;
+};
+
 /**
  * @brief Cross-channel data link configuration
  */
@@ -101,6 +113,12 @@ struct CrossChannelLinkConfig {
     bool enable_redundant_paths = false;
     int retry_count = 0;
     Milliseconds timeout_ms = 0.0;
+    CrossChannelTransport transport = CrossChannelTransport::SIMULATION_SOCKETPAIR;
+    std::string bind_address;
+    uint16_t bind_port = 0;
+    std::vector<CrossChannelPeerEndpoint> peer_endpoints;
+    size_t incoming_queue_capacity = 64;
+    Milliseconds peer_health_timeout_ms = 100.0;
 };
 
 /**
@@ -134,6 +152,8 @@ public:
      * @return Status code
      */
     StatusCode connect(int remote_channel_id);
+
+    StatusCode connectSimulationPeer(CrossChannelDataLink& remote_link);
     
     /**
      * @brief Disconnect from a remote channel
@@ -226,6 +246,7 @@ public:
      * @return true if test passes
      */
     bool runIntegrityTest(int remote_channel_id);
+    bool runIntegrityTest(CrossChannelDataLink& peer);
     
     /**
      * @brief Get message queue size
@@ -239,18 +260,15 @@ public:
     void clearMessageQueue();
 
 private:
-    bool enqueueIncomingMessage(const CrossChannelMessage& message);
+    struct TransportState;
+    template<class ServicePeer>
+    bool probePeer(int remote_channel_id, const ServicePeer& service_peer);
 
-    /**
-     * @brief Process incoming messages
-     */
-    void processIncomingMessages();
-    
-    /**
-     * @brief Process outgoing messages
-     */
-    void processOutgoingMessages();
-    
+    bool enqueueIncomingMessage(const CrossChannelMessage& message,
+                                int transport_source_channel);
+    size_t receiveTransportMessages(size_t maximum_messages);
+    bool peerIsConfigured(int remote_channel_id) const;
+
     /**
      * @brief Validate message integrity
      * @param message Message to validate
@@ -318,9 +336,9 @@ private:
     
     // Link configuration
     CrossChannelLinkConfig config_;
+    std::unique_ptr<TransportState> transport_state_;
     
     // Message queues
-    std::priority_queue<CrossChannelMessage> outgoing_queue_;
     std::queue<CrossChannelMessage> incoming_queue_;
     
     // Connected channels
@@ -329,11 +347,6 @@ private:
     
     // Message sequencing
     std::atomic<uint32_t> sequence_number_;
-    std::map<int, uint32_t> expected_sequence_numbers_;
-    
-    // Processing threads
-    std::unique_ptr<std::thread> rx_thread_;
-    std::unique_ptr<std::thread> tx_thread_;
     std::atomic<bool> running_;
     
     // Encryption
@@ -344,7 +357,11 @@ private:
     mutable std::mutex topology_mutex_;
     mutable std::mutex queue_mutex_;
     mutable std::mutex metrics_mutex_;
-    std::condition_variable queue_cv_;
+    mutable std::mutex transport_receive_mutex_;
+    mutable std::mutex transport_send_mutex_;
+    mutable std::mutex encryption_mutex_;
+
+    friend class CrossChannelDataLinkManager;
 };
 
 /**

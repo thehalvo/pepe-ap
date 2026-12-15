@@ -6,7 +6,10 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace ap {
@@ -524,9 +527,226 @@ TEST(FCCPhysicalChannelsTest, CrossChannelFrameValidationRemainsEnforced) {
 
     CrossChannelData received;
     EXPECT_EQ(architecture.getInstance(1)->receiveCrossChannelData(0, received),
-              StatusCode::ERROR_INVALID_STATE);
+              StatusCode::ERROR_TIMEOUT);
 
     architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, LinkTestRequiresRoundTripOnEveryConfiguredPath) {
+    RecordProperty("requirements", "IR-FCC-05 DR-FCC-06");
+    CrossChannelDataLinkManager links(2);
+    ASSERT_EQ(links.initialize(std::vector<CrossChannelLinkConfig>(2)), StatusCode::SUCCESS);
+    EXPECT_FALSE(links.runSystemLinkTest());
+    ASSERT_EQ(links.establishFullMesh(), StatusCode::SUCCESS);
+    ASSERT_TRUE(links.runSystemLinkTest());
+    EXPECT_TRUE(links.getDataLink(0)->isLinkHealthy(1));
+    EXPECT_TRUE(links.getDataLink(1)->isLinkHealthy(0));
+    EXPECT_EQ(links.getDataLink(0)->getMessageQueueSize(), 0U);
+    EXPECT_EQ(links.getDataLink(1)->getMessageQueueSize(), 0U);
+    ASSERT_EQ(links.getDataLink(1)->disconnect(0), StatusCode::SUCCESS);
+    EXPECT_FALSE(links.runSystemLinkTest());
+}
+
+TEST(FCCPhysicalChannelsTest, CrossChannelLinkTransfersAcrossProcesses) {
+    RecordProperty("requirements", "IR-FCC-05 SR-FCC-02 VR-FCC-04");
+    constexpr int sender_id = 14010;
+    constexpr int receiver_id = 14011;
+    int datagram_pair[2] = {-1, -1};
+    int status_pipe[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_DGRAM, 0, datagram_pair), 0);
+    ASSERT_EQ(::pipe(status_pipe), 0);
+
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        ::close(datagram_pair[0]);
+        ::close(status_pipe[0]);
+        CrossChannelLinkConfig config;
+        config.transport = CrossChannelTransport::CONNECTED_DATAGRAM;
+        CrossChannelPeerEndpoint endpoint;
+        endpoint.channel_id = receiver_id;
+        endpoint.connected_datagram_fd = datagram_pair[1];
+        config.peer_endpoints.push_back(endpoint);
+        CrossChannelDataLink sender(sender_id, config);
+        StatusCode status = sender.initialize();
+        if (status == StatusCode::SUCCESS) status = sender.connect(receiver_id);
+        if (status == StatusCode::SUCCESS) {
+            CrossChannelData sent;
+            sent.input_sequence = 77;
+            sent.commands.elevator = 0.11;
+            sent.commands.aileron = 0.12;
+            sent.commands.rudder = 0.13;
+            sent.commands.throttle = 0.74;
+            sent.commands.pitch = 1.1;
+            sent.commands.roll = 1.2;
+            sent.commands.yaw = 1.3;
+            sent.commands.pitch_trim = 0.14;
+            sent.commands.yaw_trim = 0.15;
+            sent.commands.elevator_trim = 0.16;
+            sent.commands.aileron_trim = 0.17;
+            sent.commands.rudder_trim = 0.18;
+            sent.commands.flaps = 0.19;
+            sent.commands.gear = 0.20;
+            sent.commands.speedbrake = 0.21;
+            sent.commands.spoilers = 0.22;
+            sent.commands.pitch_rate_command = 2.1;
+            sent.commands.roll_rate_command = 2.2;
+            sent.commands.yaw_rate_command = 2.3;
+            sent.commands.speed_change_command = 2.4;
+            sent.commands.pitch_angle_command = 3.1;
+            sent.commands.bank_angle_command = 3.2;
+            sent.commands.valid = true;
+            sent.valid = true;
+            status = sender.sendCrossChannelData(sent, receiver_id);
+        }
+        const int status_value = static_cast<int>(status);
+        const ssize_t written = ::write(status_pipe[1], &status_value,
+                                        sizeof(status_value));
+        ::close(status_pipe[1]);
+        ::close(datagram_pair[1]);
+        ::_exit(written == static_cast<ssize_t>(sizeof(status_value)) &&
+                        status == StatusCode::SUCCESS
+                    ? 0
+                    : 1);
+    }
+
+    ::close(datagram_pair[1]);
+    ::close(status_pipe[1]);
+    CrossChannelLinkConfig config;
+    config.transport = CrossChannelTransport::CONNECTED_DATAGRAM;
+    CrossChannelPeerEndpoint endpoint;
+    endpoint.channel_id = sender_id;
+    endpoint.connected_datagram_fd = datagram_pair[0];
+    config.peer_endpoints.push_back(endpoint);
+    CrossChannelDataLink receiver(receiver_id, config);
+    ASSERT_EQ(receiver.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.connect(sender_id), StatusCode::SUCCESS);
+    ::close(datagram_pair[0]);
+
+    int child_status = -1;
+    ASSERT_EQ(::read(status_pipe[0], &child_status, sizeof(child_status)),
+              static_cast<ssize_t>(sizeof(child_status)));
+    ::close(status_pipe[0]);
+    EXPECT_EQ(child_status, static_cast<int>(StatusCode::SUCCESS));
+
+    CrossChannelData received;
+    ASSERT_EQ(receiver.receiveCrossChannelData(sender_id, received, 50.0),
+              StatusCode::SUCCESS);
+    EXPECT_EQ(received.input_sequence, 77U);
+    EXPECT_DOUBLE_EQ(received.commands.elevator, 0.11);
+    EXPECT_DOUBLE_EQ(received.commands.aileron, 0.12);
+    EXPECT_DOUBLE_EQ(received.commands.rudder, 0.13);
+    EXPECT_DOUBLE_EQ(received.commands.throttle, 0.74);
+    EXPECT_DOUBLE_EQ(received.commands.pitch, 1.1);
+    EXPECT_DOUBLE_EQ(received.commands.roll, 1.2);
+    EXPECT_DOUBLE_EQ(received.commands.yaw, 1.3);
+    EXPECT_DOUBLE_EQ(received.commands.pitch_trim, 0.14);
+    EXPECT_DOUBLE_EQ(received.commands.yaw_trim, 0.15);
+    EXPECT_DOUBLE_EQ(received.commands.elevator_trim, 0.16);
+    EXPECT_DOUBLE_EQ(received.commands.aileron_trim, 0.17);
+    EXPECT_DOUBLE_EQ(received.commands.rudder_trim, 0.18);
+    EXPECT_DOUBLE_EQ(received.commands.flaps, 0.19);
+    EXPECT_DOUBLE_EQ(received.commands.gear, 0.20);
+    EXPECT_DOUBLE_EQ(received.commands.speedbrake, 0.21);
+    EXPECT_DOUBLE_EQ(received.commands.spoilers, 0.22);
+    EXPECT_DOUBLE_EQ(received.commands.pitch_rate_command, 2.1);
+    EXPECT_DOUBLE_EQ(received.commands.roll_rate_command, 2.2);
+    EXPECT_DOUBLE_EQ(received.commands.yaw_rate_command, 2.3);
+    EXPECT_DOUBLE_EQ(received.commands.speed_change_command, 2.4);
+    EXPECT_DOUBLE_EQ(received.commands.pitch_angle_command, 3.1);
+    EXPECT_DOUBLE_EQ(received.commands.bank_angle_command, 3.2);
+    EXPECT_TRUE(received.commands.valid);
+
+    int wait_status = 0;
+    ASSERT_EQ(::waitpid(child, &wait_status, 0), child);
+    EXPECT_TRUE(WIFEXITED(wait_status));
+    EXPECT_EQ(WEXITSTATUS(wait_status), 0);
+}
+
+TEST(FCCPhysicalChannelsTest, MalformedAndReplayedFramesAreRejected) {
+    RecordProperty("requirements", "IR-FCC-05 SR-FCC-02 VR-FCC-04");
+    constexpr int sender_id = 14100;
+    constexpr int receiver_id = 14101;
+    CrossChannelLinkConfig config;
+    CrossChannelDataLink sender(sender_id, config);
+    CrossChannelDataLink receiver(receiver_id, config);
+    ASSERT_EQ(sender.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.connectSimulationPeer(receiver), StatusCode::SUCCESS);
+
+    CrossChannelMessage malformed;
+    malformed.header.message_id = 20;
+    malformed.header.destination_channel = receiver_id;
+    malformed.header.message_type = CrossChannelMessageType::CONTROL_COMMANDS;
+    malformed.header.priority = MessagePriority::HIGH;
+    malformed.header.sequence_number = 2;
+    malformed.payload = {0x01};
+    ASSERT_EQ(sender.sendMessage(malformed), StatusCode::SUCCESS);
+    CrossChannelData received;
+    EXPECT_EQ(receiver.receiveCrossChannelData(sender_id, received, 0.0),
+              StatusCode::ERROR_TIMEOUT);
+
+    CrossChannelData first;
+    first.input_sequence = 1;
+    first.commands.valid = true;
+    first.valid = true;
+    ASSERT_EQ(sender.sendCrossChannelData(first, receiver_id), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.receiveCrossChannelData(sender_id, received, 0.0),
+              StatusCode::SUCCESS);
+    EXPECT_EQ(received.input_sequence, 1U);
+
+    ASSERT_EQ(sender.sendCrossChannelData(first, receiver_id), StatusCode::SUCCESS);
+    EXPECT_EQ(receiver.receiveCrossChannelData(sender_id, received, 0.0),
+              StatusCode::ERROR_TIMEOUT);
+
+    CrossChannelData second = first;
+    second.input_sequence = 2;
+    CrossChannelData third = first;
+    third.input_sequence = 3;
+    ASSERT_EQ(sender.sendCrossChannelData(second, receiver_id), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.sendCrossChannelData(third, receiver_id), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.receiveCrossChannelData(sender_id, received, 0.0),
+              StatusCode::SUCCESS);
+    EXPECT_EQ(received.input_sequence, 3U);
+
+    CrossChannelMessage heartbeat;
+    heartbeat.header.message_id = 30;
+    heartbeat.header.destination_channel = receiver_id;
+    heartbeat.header.message_type = CrossChannelMessageType::HEARTBEAT;
+    heartbeat.header.priority = MessagePriority::LOW;
+    heartbeat.header.sequence_number = 100;
+    ASSERT_EQ(sender.sendMessage(heartbeat), StatusCode::SUCCESS);
+    CrossChannelMessage received_message;
+    ASSERT_EQ(receiver.receiveMessage(received_message, 0.0), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.sendMessage(heartbeat), StatusCode::SUCCESS);
+    EXPECT_EQ(receiver.receiveMessage(received_message, 0.0), StatusCode::ERROR_TIMEOUT);
+    EXPECT_GE(receiver.getLinkQuality(sender_id).errors_detected, 3U);
+}
+
+TEST(FCCPhysicalChannelsTest, FailedPeerDoesNotAffectOtherPeerTransport) {
+    RecordProperty("requirements", "IR-FCC-05 SR-FCC-02 VR-FCC-04");
+    CrossChannelLinkConfig config;
+    CrossChannelDataLink source(14200, config);
+    CrossChannelDataLink healthy_peer(14201, config);
+    CrossChannelDataLink failed_peer(14202, config);
+    ASSERT_EQ(source.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(healthy_peer.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(failed_peer.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(source.connectSimulationPeer(healthy_peer), StatusCode::SUCCESS);
+    ASSERT_EQ(source.connectSimulationPeer(failed_peer), StatusCode::SUCCESS);
+    ASSERT_EQ(source.disconnect(14202), StatusCode::SUCCESS);
+
+    CrossChannelData data;
+    data.input_sequence = 1;
+    data.commands.valid = true;
+    data.valid = true;
+    EXPECT_FALSE(source.isLinkHealthy(14202));
+    ASSERT_EQ(source.sendCrossChannelData(data, 14201), StatusCode::SUCCESS);
+    CrossChannelData received;
+    ASSERT_EQ(healthy_peer.receiveCrossChannelData(14200, received, 0.0),
+              StatusCode::SUCCESS);
+    EXPECT_EQ(received.input_sequence, 1U);
+    EXPECT_TRUE(healthy_peer.isLinkHealthy(14200));
 }
 
 TEST(FCCPhysicalChannelsTest, ConcurrentLinkHealthReadsDoNotHideQueuedFrames) {
@@ -536,12 +756,12 @@ TEST(FCCPhysicalChannelsTest, ConcurrentLinkHealthReadsDoNotHideQueuedFrames) {
     constexpr int health_peer_count = 32;
 
     CrossChannelLinkConfig link_config;
+    link_config.peer_health_timeout_ms = 1000.0;
     CrossChannelDataLink sender(sender_id, link_config);
     CrossChannelDataLink receiver(receiver_id, link_config);
     ASSERT_EQ(sender.initialize(), StatusCode::SUCCESS);
     ASSERT_EQ(receiver.initialize(), StatusCode::SUCCESS);
-    ASSERT_EQ(sender.connect(receiver_id), StatusCode::SUCCESS);
-    ASSERT_EQ(receiver.connect(sender_id), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.connectSimulationPeer(receiver), StatusCode::SUCCESS);
 
     std::vector<std::unique_ptr<CrossChannelDataLink>> health_peers;
     health_peers.reserve(health_peer_count);
@@ -550,8 +770,30 @@ TEST(FCCPhysicalChannelsTest, ConcurrentLinkHealthReadsDoNotHideQueuedFrames) {
         auto peer = std::make_unique<CrossChannelDataLink>(
             peer_id, link_config);
         ASSERT_EQ(peer->initialize(), StatusCode::SUCCESS);
-        ASSERT_EQ(receiver.connect(peer_id), StatusCode::SUCCESS);
+        ASSERT_EQ(peer->connectSimulationPeer(receiver), StatusCode::SUCCESS);
         health_peers.push_back(std::move(peer));
+    }
+
+    EXPECT_FALSE(receiver.isLinkHealthy(sender_id));
+    CrossChannelData seed;
+    seed.input_sequence = 1;
+    seed.commands.valid = true;
+    seed.valid = true;
+    ASSERT_EQ(sender.sendCrossChannelData(seed, receiver_id), StatusCode::SUCCESS);
+    CrossChannelData seed_received;
+    ASSERT_EQ(receiver.receiveCrossChannelData(sender_id, seed_received, 0.0),
+              StatusCode::SUCCESS);
+    for (int index = 0; index < health_peer_count; ++index) {
+        const int peer_id = receiver_id + index + 1;
+        const auto& peer = health_peers[index];
+        CrossChannelData peer_seed;
+        peer_seed.input_sequence = static_cast<uint64_t>(peer_id);
+        peer_seed.commands.valid = true;
+        peer_seed.valid = true;
+        ASSERT_EQ(peer->sendCrossChannelData(peer_seed, receiver_id), StatusCode::SUCCESS);
+        CrossChannelData peer_received;
+        ASSERT_EQ(receiver.receiveCrossChannelData(peer_id, peer_received, 0.0),
+                  StatusCode::SUCCESS);
     }
 
     std::atomic<bool> run_health_reads{true};
@@ -565,7 +807,7 @@ TEST(FCCPhysicalChannelsTest, ConcurrentLinkHealthReadsDoNotHideQueuedFrames) {
                 topology_valid.store(false, std::memory_order_release);
             }
             for (const int remote_id : connected_channels) {
-                if (!receiver.isLinkHealthy(remote_id)) {
+                if (remote_id == sender_id && !receiver.isLinkHealthy(remote_id)) {
                     topology_valid.store(false, std::memory_order_release);
                 }
             }
@@ -580,7 +822,7 @@ TEST(FCCPhysicalChannelsTest, ConcurrentLinkHealthReadsDoNotHideQueuedFrames) {
     bool all_frames_received = true;
     for (uint64_t sequence = 1; sequence <= 2000; ++sequence) {
         CrossChannelData sent;
-        sent.input_sequence = sequence;
+        sent.input_sequence = sequence + seed.input_sequence;
         sent.commands.valid = true;
         sent.valid = true;
         if (sender.sendCrossChannelData(sent, receiver_id) != StatusCode::SUCCESS) {
@@ -591,7 +833,7 @@ TEST(FCCPhysicalChannelsTest, ConcurrentLinkHealthReadsDoNotHideQueuedFrames) {
         CrossChannelData received;
         if (receiver.receiveCrossChannelData(sender_id, received, 0.0) !=
                 StatusCode::SUCCESS ||
-            received.input_sequence != sequence) {
+            received.input_sequence != sent.input_sequence) {
             all_frames_received = false;
             break;
         }

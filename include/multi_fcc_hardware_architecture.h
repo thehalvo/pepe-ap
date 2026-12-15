@@ -119,6 +119,10 @@ struct FCCHardwareConfig {
     std::string io_board_id;
     std::string sensor_source_id;
     bool externally_scheduled_control = false;
+    CrossChannelTransport cross_channel_transport = CrossChannelTransport::UDP_DATAGRAM;
+    std::string cross_channel_bind_address;
+    uint16_t cross_channel_bind_port = 0;
+    std::vector<CrossChannelPeerEndpoint> cross_channel_peer_endpoints;
     std::shared_ptr<FCCControlProcessorHandle> control_processor;
     FCCPhysicalChannelConfiguration physical_resources;
     uint32_t expected_processor_device_id = 0;
@@ -241,6 +245,7 @@ public:
     StatusCode synchronize(const ChannelSyncData& sync_data);
 
     StatusCode connectToInstance(int remote_instance_id);
+    StatusCode connectToInstance(FCCHardwareInstance& remote_instance);
 
     ControlCommands processSensorData(const SensorData& sensor_data,
                                       AutopilotMode mode);
@@ -503,7 +508,9 @@ private:
     bool validateHardwareDiversity();
 
     StatusCode performCrossChannelDataExchangeUnlocked(
-        const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances);
+        const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances,
+        std::vector<int>* verified_channel_ids = nullptr,
+        std::vector<CrossChannelData>* verified_channel_data = nullptr);
 
     StatusCode synchronizeAllInstancesUnlocked(
         const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances);

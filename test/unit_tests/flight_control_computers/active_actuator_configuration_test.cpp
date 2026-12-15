@@ -12,7 +12,9 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -702,6 +704,15 @@ private:
 TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBothManagers) {
     RecordProperty("requirements", "IR-FCC-02 IR-FCC-05 DR-FCC-06 SR-FCC-01");
     const auto resources = TestUtils::createDualPhysicalChannelConfigurations();
+    struct PeerSockets {
+        int fds[2]{-1, -1};
+        ~PeerSockets() {
+            for (const int fd : fds) {
+                if (fd >= 0) ::close(fd);
+            }
+        }
+    } peers;
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_DGRAM, 0, peers.fds), 0);
     std::vector<FCCHardwareConfig> configs(2);
     std::array<std::shared_ptr<TestBoard>, 2> boards;
     std::array<std::vector<std::shared_ptr<HardwareIdentityActuator>>, 2> actuators;
@@ -710,6 +721,8 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
         auto& config = configs[i];
         const auto& hardware = resources[i];
         config.instance_id = hardware.channel_id;
+        config.cross_channel_transport = CrossChannelTransport::CONNECTED_DATAGRAM;
+        config.cross_channel_peer_endpoints = {{1 - config.instance_id, {}, 0, peers.fds[i]}};
         config.physical_resources = hardware;
         config.processor_type = hardware.processor.processor_type;
         config.physical_location = hardware.physical_location.location_id;
@@ -853,6 +866,14 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
         EXPECT_NEAR(position, restored_secondary_positions.at(surface), 2.0);
     }
     EXPECT_EQ(restored.actuator_channel, 1);
+
+    // A lost voting link does not disconnect either output manager.
+    ASSERT_EQ(::shutdown(peers.fds[1], SHUT_RDWR), 0);
+    const auto in_flight = await_paths(restored.cycle_id, 3U, 0U);
+    const auto isolated = await_paths(in_flight.cycle_id, 3U, 0U);
+    EXPECT_TRUE(isolated.channel_mask == 1U || isolated.channel_mask == 2U);
+    EXPECT_EQ(isolated.actuator_path_mask, 3U);
+    EXPECT_EQ(isolated.actuator_fault_mask, 0U);
 
     ASSERT_EQ(voter.stop(), StatusCode::OK);
     for (size_t i = 0; i < configs.size(); ++i) {
