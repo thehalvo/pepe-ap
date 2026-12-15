@@ -18,6 +18,7 @@
 #include "arinc664_display_driver.h"
 #include "pilot_control_input_adapter.h"
 #include "cockpit_display_renderer.h"
+#include "primary_flight_display.h"
 #include "hal/afdx_hal_interface.h"
 #include <chrono>
 #include <cstring>
@@ -115,17 +116,13 @@ public:
     // Data transmission
     HALStatus send_sampling_message(uint16_t port_id,
                                    const std::vector<uint8_t>& data) override {
-        messages_sent_++;
-        bytes_sent_ += data.size();
-        last_message_ = data;
+        recordMessage(data);
         return HALStatus::success();
     }
 
     HALStatus send_queuing_message(uint16_t port_id,
                                   const std::vector<uint8_t>& data) override {
-        messages_sent_++;
-        bytes_sent_ += data.size();
-        last_message_ = data;
+        recordMessage(data);
         return HALStatus::success();
     }
 
@@ -286,6 +283,12 @@ public:
     uint64_t getMessagesSent() const { return messages_sent_; }
     uint64_t getBytesSent() const { return bytes_sent_; }
     const std::vector<uint8_t>& getLastMessage() const { return last_message_; }
+    uint8_t getLastAutopilotChannelStatus() const {
+        return last_autopilot_channel_status_.load();
+    }
+    bool lastAutopilotEngaged() const {
+        return last_autopilot_engaged_.load();
+    }
     size_t getVirtualLinkCount() const { return vl_configs_.size(); }
     size_t getPortCount() const { return port_configs_.size(); }
 
@@ -301,6 +304,27 @@ public:
     }
 
 private:
+    void recordMessage(const std::vector<uint8_t>& data) {
+        messages_sent_++;
+        bytes_sent_ += data.size();
+        last_message_ = data;
+        if (data.size() < DisplayMessageHeader::HEADER_SIZE +
+                              sizeof(PFDAutopilotStatusPayload)) {
+            return;
+        }
+        DisplayMessageHeader header{};
+        std::memcpy(&header, data.data(), sizeof(header));
+        if (header.message_type !=
+            static_cast<uint8_t>(DisplayMessageType::PFD_AUTOPILOT_STATUS)) {
+            return;
+        }
+        PFDAutopilotStatusPayload payload{};
+        std::memcpy(&payload, data.data() + DisplayMessageHeader::HEADER_SIZE,
+                    sizeof(payload));
+        last_autopilot_channel_status_.store(payload.channel_status);
+        last_autopilot_engaged_.store(payload.ap_engaged != 0U);
+    }
+
     AFDXEndSystemConfig es_config_;
     std::unordered_map<uint16_t, VirtualLinkConfig> vl_configs_;
     std::unordered_map<uint16_t, AFDXPortConfig> port_configs_;
@@ -310,6 +334,8 @@ private:
     uint64_t messages_sent_ = 0;
     uint64_t bytes_sent_ = 0;
     std::vector<uint8_t> last_message_;
+    std::atomic<uint8_t> last_autopilot_channel_status_{0xFFU};
+    std::atomic<bool> last_autopilot_engaged_{false};
 
     // Receive queue for injected messages (CR-HW-01 testing)
     mutable std::mutex receive_mutex_;
@@ -486,6 +512,54 @@ TEST_F(ARINC664DisplayDriverTest, TransmitFCCStatusSendsMessage) {
     StatusCode result = driver_->transmitFCCStatus(status);
     EXPECT_EQ(result, StatusCode::SUCCESS);
     EXPECT_GT(mock_hal_->getMessagesSent(), 0);
+}
+
+TEST_F(ARINC664DisplayDriverTest, PFDAndFCCStatusPreserveZeroAndSingleChannelIdentity) {
+    RecordProperty("requirements", "IR-FCC-04 SR-AFDM-05");
+    auto status_interface = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(status_interface->initialize(DisplayStatusConfig{}), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    driver_->setCockpitDisplayStatusInterface(status_interface);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    pilot_interfaces::PFDData pfd_data{};
+    pfd_data.status.data_valid = true;
+    pfd_data.autopilot.autopilot_engaged = true;
+    for (const uint8_t channel_mask : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+        DisplayStatusData status{};
+        status.data_valid = true;
+        status.engagement_status.status.bits.ap_engaged = 1;
+        status.health_status.status.bits.data_valid = 1;
+        status.health_status.status.bits.primary_channel_ok = (channel_mask & 0x01U) != 0U;
+        status.health_status.status.bits.secondary_channel_ok = (channel_mask & 0x02U) != 0U;
+        ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+
+        ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+        EXPECT_EQ(mock_hal_->getLastAutopilotChannelStatus(), channel_mask);
+        EXPECT_EQ(mock_hal_->lastAutopilotEngaged(), channel_mask != 0U);
+
+        ASSERT_EQ(driver_->transmitFCCStatus(status), StatusCode::SUCCESS);
+        EXPECT_EQ(mock_hal_->getLastAutopilotChannelStatus(), channel_mask);
+        EXPECT_EQ(mock_hal_->lastAutopilotEngaged(), channel_mask != 0U);
+    }
+
+    auto status = status_interface->getCurrentStatus();
+    status.engagement_status.status.bits.ap_engaged = 0;
+    ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    EXPECT_EQ(mock_hal_->getLastAutopilotChannelStatus(), 3U);
+    EXPECT_FALSE(mock_hal_->lastAutopilotEngaged());
+
+    status.engagement_status.status.bits.ap_engaged = 1;
+    ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    EXPECT_EQ(mock_hal_->getLastAutopilotChannelStatus(), 0U);
+    EXPECT_FALSE(mock_hal_->lastAutopilotEngaged());
+
+    ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->shutdown(), StatusCode::SUCCESS);
+    ASSERT_EQ(status_interface->shutdown(), StatusCode::SUCCESS);
 }
 
 /**

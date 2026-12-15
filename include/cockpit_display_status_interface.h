@@ -988,7 +988,7 @@ private:
     // Status data
     mutable std::mutex status_mutex_;
     DisplayStatusData current_status_;
-    std::atomic<uint32_t> sequence_number_{0};
+    mutable std::atomic<uint32_t> sequence_number_{0};
 
     // ARINC 429 interface
     mutable std::mutex arinc429_mutex_;

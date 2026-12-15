@@ -6,6 +6,24 @@
 
 namespace ap {
 
+namespace {
+
+constexpr auto maximum_status_age = std::chrono::milliseconds(100);
+
+DisplayStatusData unavailableDisplayStatus(TimePoint timestamp, uint32_t sequence_number) {
+    DisplayStatusData status;
+    status.engagement_status.status.bits.fcc_fault = 1;
+    status.engagement_status.status.bits.channel_mismatch = 1;
+    status.health_status.status.bits.degraded_mode = 1;
+    status.health_status.status.bits.data_valid = 0;
+    status.timestamp = timestamp;
+    status.sequence_number = sequence_number;
+    status.data_valid = true;
+    return status;
+}
+
+}
+
 // DisplayStatusMetrics implementation
 
 double DisplayStatusMetrics::getUpdateRate() const {
@@ -76,7 +94,7 @@ StatusCode CockpitDisplayStatusInterface::initialize(const DisplayStatusConfig& 
     }
 
     // Validate configuration - update interval must be 100ms (10 Hz) or faster
-    if (config.update_interval > MAX_UPDATE_INTERVAL) {
+    if (config.update_interval.count() <= 0 || config.update_interval > MAX_UPDATE_INTERVAL) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -159,6 +177,13 @@ StatusCode CockpitDisplayStatusInterface::updateStatusData(const DisplayStatusDa
 
 DisplayStatusData CockpitDisplayStatusInterface::getCurrentStatus() const {
     std::lock_guard<std::mutex> lock(status_mutex_);
+    const TimePoint now = std::chrono::steady_clock::now();
+    if (!current_status_.data_valid || current_status_.timestamp == TimePoint{} ||
+        now < current_status_.timestamp ||
+        now - current_status_.timestamp > maximum_status_age) {
+        return unavailableDisplayStatus(
+            now, sequence_number_.fetch_add(1, std::memory_order_relaxed));
+    }
     return current_status_;
 }
 
@@ -360,15 +385,12 @@ double CockpitDisplayStatusInterface::getActualUpdateRate() const {
 }
 
 void CockpitDisplayStatusInterface::transmissionLoop() {
+    auto next_transmission = std::chrono::steady_clock::now();
     while (!shutdown_requested_.load()) {
         auto loop_start = std::chrono::steady_clock::now();
 
         // Get current status data
-        DisplayStatusData status;
-        {
-            std::lock_guard<std::mutex> lock(status_mutex_);
-            status = current_status_;
-        }
+        const DisplayStatusData status = getCurrentStatus();
 
         // Transmit status words
         auto tx_start = std::chrono::steady_clock::now();
@@ -429,13 +451,14 @@ void CockpitDisplayStatusInterface::transmissionLoop() {
         // Notify callbacks
         notifyCallbacks(status, success);
 
-        // Calculate sleep time to maintain configured rate
-        auto loop_duration = std::chrono::steady_clock::now() - loop_start;
-        auto sleep_time = config_.update_interval - std::chrono::duration_cast<std::chrono::milliseconds>(loop_duration);
-
-        if (sleep_time > std::chrono::milliseconds(0)) {
-            std::this_thread::sleep_for(sleep_time);
+        // Keep the release phase and skip any periods missed during transmission.
+        next_transmission += config_.update_interval;
+        const auto now = std::chrono::steady_clock::now();
+        if (next_transmission <= now) {
+            next_transmission += config_.update_interval *
+                (1 + (now - next_transmission) / config_.update_interval);
         }
+        std::this_thread::sleep_until(next_transmission);
     }
 }
 

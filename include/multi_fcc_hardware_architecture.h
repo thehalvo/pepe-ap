@@ -419,6 +419,8 @@ public:
      * @return Number of healthy FCC instances
      */
     int getHealthyInstanceCount() const;
+
+    uint32_t getHealthyChannelMask() const;
     
     /**
      * @brief Check if the system meets minimum redundancy requirements
@@ -533,7 +535,7 @@ private:
     
     // System status
     std::atomic<bool> system_healthy_;
-    std::atomic<int> healthy_instance_count_;
+    std::atomic<uint32_t> usable_channel_mask_{0};
     std::atomic<bool> physical_redundancy_established_{false};
     uint64_t input_sequence_ = 0;
     

@@ -1473,7 +1473,10 @@ private:
      * @brief Check for failures and update health status
      */
     void performHealthCheck(uint32_t cycle_id, uint32_t available_channels);
-    bool hasHealthyControlStateUnlocked() const;
+    bool hasHealthyControlStateUnlocked(bool allow_stopped = false) const;
+    bool isHealthyForStartupBIT() const;
+    bool isHealthyInternal(bool allow_stopped) const;
+    uint32_t getEligibleControlChannelMask() const;
     bool healthSampleFreshUnlocked(TimePoint now) const;
     
     /**
@@ -1634,6 +1637,7 @@ private:
 
     // Metrics and status
     std::atomic<bool> healthy_;
+    std::atomic<bool> control_stopped_{false};
     std::atomic<bool> running_;
     std::atomic<bool> failsafe_mode_{false};  // VR-FCC-04: fault injection test support
     std::atomic<double> cpu_utilization_;

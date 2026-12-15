@@ -1256,6 +1256,7 @@ int main(int argc, char** argv) {
     const double loop_period_seconds =
         std::chrono::duration<double>(application_integration_period).count();
     auto next_integration_time = std::chrono::steady_clock::now();
+    const auto display_started_at = next_integration_time;
     auto next_display_update_time = next_integration_time;
     auto next_status_report_time = next_integration_time;
     const auto sensor_health_update_interval =
@@ -1333,6 +1334,7 @@ int main(int argc, char** argv) {
                     ? -1.0
                     : std::chrono::duration<double, std::milli>(
                           delivery.valid_until - warning_update_time).count();
+                const auto last_publication = data_fusion->getLatestPublishedState();
                 AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
                     "Fresh aircraft state or acknowledged FCC control is unavailable: published=" +
                     std::string(state_snapshot ? "true" : "false") +
@@ -1340,7 +1342,13 @@ int main(int argc, char** argv) {
                     ", current_delivery=" + (current_delivery ? "true" : "false") +
                     ", delivery_source=" + std::to_string(static_cast<int>(delivery.source)) +
                     ", channel_mask=" + std::to_string(delivery.channel_mask) +
+                    ", actuator_path_mask=" + std::to_string(delivery.actuator_path_mask) +
+                    ", actuator_fault_mask=" + std::to_string(delivery.actuator_fault_mask) +
                     ", input_sequence=" + std::to_string(delivery.input_sequence) +
+                    ", last_publication_age_ms=" + std::to_string(
+                        last_publication ? elapsed_ms(last_publication->state.timestamp) : -1.0) +
+                    ", accepted_sensor_hz=" +
+                        std::to_string(arinc_sensor_adapter->getCurrentUpdateRateHz()) +
                     ", safe_state_condition=" +
                         std::to_string(static_cast<int>(safe_state_condition)) +
                     ", execution_budget_overruns=" +
@@ -1399,8 +1407,9 @@ int main(int argc, char** argv) {
                                    fep.get(), sensor_interface.get());
             }
             last_display_update_time = display_update_now;
-            next_display_update_time =
-                display_update_now + runtime_config.display_status_interval;
+            const auto display_interval = runtime_config.display_status_interval;
+            next_display_update_time += display_interval *
+                (1 + (display_update_now - next_display_update_time) / display_interval);
         }
 
         // Pass override state from AFD to FCC for proper command blending
@@ -1477,6 +1486,17 @@ int main(int argc, char** argv) {
         ap::waitForPeriodicRelease(next_integration_time);
     }
 
+    if (simulation_mode) {
+        const auto sensor_rate = arinc_sensor_adapter->getCurrentUpdateRateHz();
+        std::cout << "FCC accepted " << sensor_rate
+                  << " fresh sensor measurements in the final second." << std::endl;
+        const auto metrics = cockpit_display_status_interface->getMetrics();
+        const auto elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - display_started_at).count();
+        std::cout << "FCC transmitted " << metrics.successful_transmissions.load()
+                  << " cockpit updates in " << elapsed << " seconds with "
+                  << metrics.failed_transmissions.load() << " failures." << std::endl;
+    }
     if (!stop_control_runtime()) {
         exit_status = 1;
     }

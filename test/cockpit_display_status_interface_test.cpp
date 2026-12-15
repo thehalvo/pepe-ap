@@ -20,8 +20,10 @@
 #include "cockpit_display_status_interface.h"
 #include "arinc_429_interface.h"
 #include <chrono>
+#include <condition_variable>
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <vector>
 
 using namespace ap;
@@ -130,7 +132,9 @@ TEST_F(CockpitDisplayStatusInterfaceTest, InitializesWithDefaultConfig) {
  */
 TEST_F(CockpitDisplayStatusInterfaceTest, RejectsUpdateRateBelowMinimum) {
     DisplayStatusConfig config;
-    config.update_interval = milliseconds(250);  // 4 Hz - below minimum
+    config.update_interval = milliseconds(0);
+    EXPECT_EQ(interface_->initialize(config), StatusCode::ERROR_INVALID_PARAMETER);
+    config.update_interval = milliseconds(250);
 
     StatusCode result = interface_->initialize(config);
     // Should either reject or enforce minimum rate
@@ -322,6 +326,63 @@ TEST_F(CockpitDisplayStatusInterfaceTest, UpdatesStatusData) {
     EXPECT_TRUE(retrieved.data_valid);
     EXPECT_DOUBLE_EQ(retrieved.target_altitude, 35000.0);
     EXPECT_DOUBLE_EQ(retrieved.target_heading, 270.0);
+}
+
+TEST_F(CockpitDisplayStatusInterfaceTest, StaleProducerReportsNoHealthyChannels) {
+    DisplayStatusConfig config;
+    ASSERT_EQ(interface_->initialize(config), StatusCode::SUCCESS);
+
+    auto status = createValidStatusData();
+    status.health_status.status.bits.secondary_channel_ok = 1;
+    ASSERT_EQ(interface_->updateStatusData(status), StatusCode::SUCCESS);
+    std::this_thread::sleep_for(milliseconds(120));
+
+    const auto current = interface_->getCurrentStatus();
+    EXPECT_TRUE(current.data_valid);
+    EXPECT_TRUE(current.engagement_status.status.bits.fcc_fault);
+    EXPECT_FALSE(current.engagement_status.status.bits.ap_engaged);
+    EXPECT_FALSE(current.health_status.status.bits.overall_healthy);
+    EXPECT_FALSE(current.health_status.status.bits.primary_channel_ok);
+    EXPECT_FALSE(current.health_status.status.bits.secondary_channel_ok);
+    EXPECT_FALSE(current.health_status.status.bits.data_valid);
+}
+
+TEST_F(CockpitDisplayStatusInterfaceTest, PreservesChannelIdentityInARINC429HealthWord) {
+    DisplayStatusConfig config;
+    config.update_interval = milliseconds(20);
+    ASSERT_EQ(interface_->initialize(config), StatusCode::SUCCESS);
+    interface_->setARINC429Interface(mock_arinc429_);
+
+    std::mutex capture_mutex;
+    std::condition_variable capture_changed;
+    uint64_t health_word_count = 0;
+    uint8_t reported_channels = 0;
+    EXPECT_CALL(*mock_arinc429_, transmitWord(_))
+        .WillRepeatedly([&](const ARINC429Word& word) {
+            if (word.getLabel() == static_cast<uint8_t>(DisplayStatusLabel::FCC_HEALTH_STATUS)) {
+                std::lock_guard<std::mutex> lock(capture_mutex);
+                reported_channels = static_cast<uint8_t>((word.getData() >> 1U) & 0x03U);
+                ++health_word_count;
+                capture_changed.notify_all();
+            }
+            return StatusCode::SUCCESS;
+        });
+
+    ASSERT_EQ(interface_->start(), StatusCode::SUCCESS);
+    for (const uint8_t channel_mask : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+        auto status = createValidStatusData();
+        status.health_status.status.bits.primary_channel_ok = (channel_mask & 0x01U) != 0U;
+        status.health_status.status.bits.secondary_channel_ok = (channel_mask & 0x02U) != 0U;
+        ASSERT_EQ(interface_->updateStatusData(status), StatusCode::SUCCESS);
+
+        std::unique_lock<std::mutex> lock(capture_mutex);
+        const uint64_t previous_count = health_word_count;
+        ASSERT_TRUE(capture_changed.wait_for(lock, milliseconds(250), [&] {
+            return health_word_count > previous_count && reported_channels == channel_mask;
+        }));
+        EXPECT_EQ(reported_channels, channel_mask);
+    }
+    ASSERT_EQ(interface_->stop(), StatusCode::SUCCESS);
 }
 
 /**

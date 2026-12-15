@@ -88,6 +88,52 @@ static constexpr double HEADING_ERROR_FILTER_ALPHA = 0.5;
 static constexpr double PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE = 0.1;
 static constexpr double PILOT_INPUT_NOMINAL_CYCLE_SECONDS = 0.02;
 
+namespace {
+
+void applyFCCDisplayChannelStatus(
+    DisplayStatusData& status,
+    const FCCActuatorDelivery& delivery,
+    uint32_t eligible_channel_mask,
+    bool control_state_healthy,
+    bool status_data_valid,
+    bool autopilot_mode_engaged) {
+    const uint32_t delivered_channel_mask =
+        control_state_healthy && status_data_valid &&
+                delivery.source == FCCActuatorSource::CHANNEL_VOTE
+            ? delivery.channel_mask & eligible_channel_mask
+            : 0U;
+    const bool primary_channel_ok =
+        (delivered_channel_mask & FCCChannelVote::channelBit(0)) != 0U;
+    const bool secondary_channel_ok =
+        (delivered_channel_mask & FCCChannelVote::channelBit(1)) != 0U;
+    const bool dual_control = primary_channel_ok && secondary_channel_ok;
+    const bool any_channel_ok = primary_channel_ok || secondary_channel_ok;
+    const bool actuator_fault = delivery.actuator_fault_mask != 0U;
+
+    const bool fcc_fault = !control_state_healthy || !status_data_valid ||
+                           delivery.source != FCCActuatorSource::CHANNEL_VOTE ||
+                           !any_channel_ok;
+    status.health_status.status.bits.primary_channel_ok =
+        primary_channel_ok;
+    status.health_status.status.bits.secondary_channel_ok =
+        secondary_channel_ok;
+    status.health_status.status.bits.overall_healthy = !fcc_fault && !actuator_fault;
+    status.health_status.status.bits.degraded_mode = !dual_control || actuator_fault;
+    if (actuator_fault) {
+        status.health_status.status.bits.actuator_interface_ok = 0;
+    }
+    status.engagement_status.status.bits.ap_single_channel =
+        primary_channel_ok != secondary_channel_ok;
+    status.engagement_status.status.bits.ap_dual_channel = dual_control;
+    status.engagement_status.status.bits.ap_engaged =
+        autopilot_mode_engaged && any_channel_ok;
+    status.engagement_status.status.bits.channel_mismatch =
+        !dual_control;
+    status.engagement_status.status.bits.fcc_fault = fcc_fault;
+}
+
+}
+
 // One timer owns the outstanding release only until the control thread claims
 // the mixer. The same lock serializes expiry, cancellation and a new release.
 struct FlightControlComputer::ActuatorDispatcher {
@@ -1125,6 +1171,7 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
         autopilot_commands_ = ControlCommands{};
         actuator_delivery_ = {};
         control_recovery_ready_ = false;
+        control_stopped_ = false;
         latency_measurement_valid_ = false;
         current_input_output_latency_ = 0.0;
         input_output_latency_event_latched_ = false;
@@ -1178,6 +1225,7 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
 // Stop the FCC control loop
 StatusCode FlightControlComputer::stop() {
     if (!running_ && !rtos_task_managed_) {
+        control_stopped_.store(true, std::memory_order_release);
         actuator_dispatcher_->stop();
         if (memory_protection_controller_ &&
             memory_protection_controller_->isProtectionEnabled()) {
@@ -1188,10 +1236,12 @@ StatusCode FlightControlComputer::stop() {
             }
         }
         BITScheduler::getInstance().stopForFlightControlComputer(this);
+        updateCockpitDisplayStatus();
         return StatusCode::OK;
     }
 
     running_ = false;
+    control_stopped_.store(true, std::memory_order_release);
     actuator_dispatcher_->stop();
 
     if (control_thread_ && control_thread_->joinable()) {
@@ -1240,6 +1290,7 @@ StatusCode FlightControlComputer::stop() {
                        "FCC BIT scheduler could not be stopped");
     }
 
+    updateCockpitDisplayStatus();
     return scheduler_status;
 }
 
@@ -2043,19 +2094,47 @@ bool FlightControlComputer::healthSampleFreshUnlocked(TimePoint now) const {
     return controlInputFresh(current_sensor_data_, now);
 }
 
-bool FlightControlComputer::hasHealthyControlStateUnlocked() const {
+bool FlightControlComputer::hasHealthyControlStateUnlocked(bool allow_stopped) const {
     // Device health is available before the first direct measurement.
     const bool awaiting_input = !publication_required_ && current_sensor_data_.timestamp == TimePoint{};
-    return healthy_.load(std::memory_order_acquire) && !isInSafeState() &&
+    return (allow_stopped || !control_stopped_.load(std::memory_order_acquire)) &&
+           healthy_.load(std::memory_order_acquire) &&
+           getEligibleControlChannelMask() != 0U && !isInSafeState() &&
            (awaiting_input || healthSampleFreshUnlocked(std::chrono::steady_clock::now()));
 }
 
+uint32_t FlightControlComputer::getEligibleControlChannelMask() const {
+    if (multi_fcc_architecture_) {
+        return multi_fcc_architecture_->getHealthyChannelMask();
+    }
+    if (!redundancy_manager_) {
+        return 0U;
+    }
+
+    uint32_t channel_mask = 0U;
+    const int channel_count = std::min(redundancy_manager_->getChannelCount(), 32);
+    for (int channel_id = 0; channel_id < channel_count; ++channel_id) {
+        if (redundancy_manager_->getChannelHealth(channel_id) == ChannelHealth::HEALTHY) {
+            channel_mask |= FCCChannelVote::channelBit(channel_id);
+        }
+    }
+    return channel_mask;
+}
+
 bool FlightControlComputer::isHealthy() const {
+    return isHealthyInternal(false);
+}
+
+bool FlightControlComputer::isHealthyForStartupBIT() const {
+    return isHealthyInternal(true);
+}
+
+bool FlightControlComputer::isHealthyInternal(bool allow_stopped) const {
     bool base_healthy = false;
     AutopilotMode mode = AutopilotMode::NONE;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        base_healthy = hasHealthyControlStateUnlocked();
+        base_healthy = hasHealthyControlStateUnlocked(allow_stopped);
         mode = current_mode_;
     }
 
@@ -4571,7 +4650,20 @@ DisplayStatusData FlightControlComputer::getCurrentDisplayStatus() const {
         return DisplayStatusData();
     }
 
-    return display_status_interface_->getCurrentStatus();
+    DisplayStatusData status = display_status_interface_->getCurrentStatus();
+    const auto delivery = getActuatorDelivery();
+    const uint32_t eligible_channel_mask = getEligibleControlChannelMask();
+    bool control_state_healthy = false;
+    const bool display_data_healthy = status.health_status.status.bits.data_valid;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        control_state_healthy = hasHealthyControlStateUnlocked();
+    }
+    applyFCCDisplayChannelStatus(
+        status, delivery, eligible_channel_mask, control_state_healthy,
+        display_data_healthy,
+        status.engagement_status.status.bits.ap_engaged);
+    return status;
 }
 
 // Generate cockpit display status compliance report for IR-FCC-04
@@ -4589,7 +4681,7 @@ std::string FlightControlComputer::generateDisplayStatusComplianceReport() const
 
 // Update cockpit display status data [IR-FCC-04]
 void FlightControlComputer::updateCockpitDisplayStatus() {
-    if (!display_status_interface_) {
+    if (!display_status_interface_ || !display_status_interface_->isInitialized()) {
         return;
     }
 
@@ -4599,19 +4691,21 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     std::shared_ptr<FEPDisplayStatusBuilder> fep_status_builder;
     AircraftState display_aircraft_state;
     const auto delivery = getActuatorDelivery();
-    const bool primary_channel_ok = (delivery.channel_mask & FCCChannelVote::channelBit(0)) != 0U;
-    const bool secondary_channel_ok = (delivery.channel_mask & FCCChannelVote::channelBit(1)) != 0U;
-    const bool dual_control = primary_channel_ok && secondary_channel_ok;
+    const uint32_t eligible_channel_mask = getEligibleControlChannelMask();
+    bool autopilot_mode_engaged = false;
+    bool control_state_healthy = false;
 
     // Populate engagement status
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
+        control_state_healthy = hasHealthyControlStateUnlocked();
         fep = fep_;
         fep_status_builder = fep_display_status_builder_;
         display_aircraft_state = current_state_;
 
-        const bool autopilot_engaged = delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
-            (afdm_mode_status_valid_ ? afdm_autopilot_engaged_ : current_mode_ != AutopilotMode::NONE);
+        autopilot_mode_engaged =
+            afdm_mode_status_valid_ ? afdm_autopilot_engaged_ :
+                                      current_mode_ != AutopilotMode::NONE;
         const bool flight_director_active = afdm_mode_status_valid_
             ? afdm_flight_director_active_
             : current_mode_ != AutopilotMode::NONE;
@@ -4631,17 +4725,12 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         }
 
         // Autopilot engagement status
-        status.engagement_status.status.bits.ap_engaged =
-            autopilot_engaged ? 1 : 0;
         status.engagement_status.status.bits.fd_active =
             flight_director_active ? 1 : 0;
         status.engagement_status.status.bits.at_armed =
             afdm_autothrottle_engaged_ ? 1 : 0;
         status.engagement_status.status.bits.at_engaged =
             afdm_autothrottle_engaged_ ? 1 : 0;
-        status.engagement_status.status.bits.ap_single_channel =
-            primary_channel_ok != secondary_channel_ok;
-        status.engagement_status.status.bits.ap_dual_channel = dual_control;
         status.engagement_status.status.bits.ap_land_mode =
             (current_mode_ == AutopilotMode::AUTOLAND ||
              current_mode_ == AutopilotMode::LANDING) ? 1 : 0;
@@ -4653,9 +4742,6 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
             display_vertical_mode != AutopilotMode::NONE ? 1 : 0;
         status.engagement_status.status.bits.mode_transition =
             mode_transition_in_progress ? 1 : 0;
-        status.engagement_status.status.bits.fcc_fault =
-            !hasHealthyControlStateUnlocked() || delivery.source != FCCActuatorSource::CHANNEL_VOTE;
-        status.engagement_status.status.bits.channel_mismatch = !dual_control;
         status.engagement_status.status.bits.envelope_protection =
             (fep_ && fep_->isEnabled()) ? 1 : 0;
         status.engagement_status.status.bits.stall_warning =
@@ -4701,22 +4787,20 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         !watchdog_monitor_->wasDeadlineMissed();
     const bool arinc_tx_ok = display_status_interface_->isARINCTxHealthy();
     const bool arinc_rx_ok = display_status_interface_->isARINCRxHealthy();
+    const bool channel_health_source_available =
+        multi_fcc_architecture_ != nullptr || redundancy_manager_ != nullptr;
     const bool health_data_valid =
-        redundancy_manager_ != nullptr &&
+        channel_health_source_available &&
         control_surface_actuator_manager_ != nullptr &&
         control_law_ != nullptr;
-
     // Health status
-    status.health_status.status.bits.overall_healthy =
-        status.engagement_status.status.bits.fcc_fault ? 0 : 1;
-    status.health_status.status.bits.primary_channel_ok =
-        primary_channel_ok ? 1 : 0;
-    status.health_status.status.bits.secondary_channel_ok =
-        secondary_channel_ok ? 1 : 0;
     status.health_status.status.bits.sensor_interface_ok =
         sensor_interface_ok ? 1 : 0;
     status.health_status.status.bits.actuator_interface_ok =
         actuator_interface_ok ? 1 : 0;
+    applyFCCDisplayChannelStatus(
+        status, delivery, eligible_channel_mask, control_state_healthy,
+        health_data_valid, autopilot_mode_engaged);
     status.health_status.status.bits.control_law_ok =
         control_law_ok ? 1 : 0;
     status.health_status.status.bits.timing_compliant = validateLatencyRequirement() ? 1 : 0;
@@ -4732,7 +4816,6 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         (fep_ && fep_->isEnabled()) ? 1 : 0;
     status.health_status.status.bits.sps_active =
         (sps_ && sps_->isEnabled()) ? 1 : 0;
-    status.health_status.status.bits.degraded_mode = !dual_control;
     status.health_status.status.bits.data_valid = health_data_valid ? 1 : 0;
 
     // Performance metrics

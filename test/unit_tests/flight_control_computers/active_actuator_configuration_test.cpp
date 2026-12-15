@@ -1,3 +1,4 @@
+#include "cockpit_display_status_interface.h"
 #include "control_surface_actuator_manager.h"
 #include "fcc_memory_protection_controller.h"
 #include "flight_control_computer.h"
@@ -702,7 +703,7 @@ private:
 }
 
 TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBothManagers) {
-    RecordProperty("requirements", "IR-FCC-02 IR-FCC-05 DR-FCC-06 SR-FCC-01");
+    RecordProperty("requirements", "IR-FCC-02 IR-FCC-04 IR-FCC-05 DR-FCC-06 SR-FCC-01");
     const auto resources = TestUtils::createDualPhysicalChannelConfigurations();
     struct PeerSockets {
         int fds[2]{-1, -1};
@@ -766,6 +767,9 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
     auto architecture = std::make_shared<MultiFCCHardwareArchitecture>(2);
     ASSERT_EQ(architecture->initialize(configs), StatusCode::OK);
     FlightControlComputer voter(50.0);
+    auto display = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(display->initialize(DisplayStatusConfig{}), StatusCode::OK);
+    voter.setCockpitDisplayStatusInterface(display);
     voter.setHardwareRequiredAtStartup(true);
     voter.setPlatformHAL(std::make_shared<TestPlatform>(3));
     voter.setMemoryProtectionController(std::make_shared<FCCMemoryProtectionController>());
@@ -851,6 +855,13 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
         one_path = await_paths(previous.cycle_id, 2U, 1U);
         EXPECT_EQ(one_path.channel_mask, 3U);
     }
+    const auto degraded = voter.getCurrentDisplayStatus();
+    EXPECT_TRUE(degraded.health_status.status.bits.primary_channel_ok);
+    EXPECT_TRUE(degraded.health_status.status.bits.secondary_channel_ok);
+    EXPECT_TRUE(degraded.health_status.status.bits.degraded_mode);
+    EXPECT_FALSE(degraded.health_status.status.bits.actuator_interface_ok);
+    EXPECT_FALSE(degraded.health_status.status.bits.overall_healthy);
+    EXPECT_FALSE(degraded.engagement_status.status.bits.fcc_fault);
 
     for (const auto& actuator : actuators[0]) {
         actuator->result = StatusCode::OK;
@@ -866,10 +877,15 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
         EXPECT_NEAR(position, restored_secondary_positions.at(surface), 2.0);
     }
     EXPECT_EQ(restored.actuator_channel, 1);
+    const auto confirmed = await_paths(restored.cycle_id, 3U, 0U);
+    const auto recovered = voter.getCurrentDisplayStatus();
+    EXPECT_TRUE(recovered.health_status.status.bits.actuator_interface_ok);
+    EXPECT_TRUE(recovered.health_status.status.bits.overall_healthy);
+    EXPECT_FALSE(recovered.health_status.status.bits.degraded_mode);
 
     // A lost voting link does not disconnect either output manager.
     ASSERT_EQ(::shutdown(peers.fds[1], SHUT_RDWR), 0);
-    const auto in_flight = await_paths(restored.cycle_id, 3U, 0U);
+    const auto in_flight = await_paths(confirmed.cycle_id, 3U, 0U);
     const auto isolated = await_paths(in_flight.cycle_id, 3U, 0U);
     EXPECT_TRUE(isolated.channel_mask == 1U || isolated.channel_mask == 2U);
     EXPECT_EQ(isolated.actuator_path_mask, 3U);
@@ -888,6 +904,7 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
     EXPECT_EQ(voter.start(), StatusCode::ERROR_BIT_FAILURE);
     EXPECT_FALSE(voter.getHardwareHealth().board_test_passed);
     EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
+    EXPECT_EQ(display->shutdown(), StatusCode::OK);
 }
 
 TEST(ActiveActuatorConfigurationTest, FlightControlComputerUsesConfiguredManager) {

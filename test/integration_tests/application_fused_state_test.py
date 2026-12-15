@@ -61,15 +61,27 @@ def verify(text):
     print(report.group())
     cycles, states, accepted, rejected, outputs, violations, delay, lost = map(float, report.groups())
     measurements = re.search(r"FCC accepted (\d+) fresh sensor measurements\.", text)
-    if not measurements or not MINIMUM_CYCLES <= int(measurements[1]) <= states:
+    if not measurements or int(measurements[1]) != states:
         raise RuntimeError("FCC acceptance did not match the stream of published sensor measurements")
     print(measurements.group())
+    rate = re.search(r"FCC accepted (\d+) fresh sensor measurements in the final second\.", text)
+    if not rate or int(rate[1]) < 50:
+        raise RuntimeError("Fresh sensor delivery to the FCC fell below 50 Hz in the final second")
+    print(rate.group())
     if min(cycles, states, outputs) < MINIMUM_CYCLES or accepted < 40:
         raise RuntimeError("Application control or guidance stopped processing new samples")
     commands = re.search(r"FCC received (\d+) director commands and rejected (\d+) frames\.", text)
     if not commands or int(commands[1]) < 40 or int(commands[2]) != 0:
         raise RuntimeError("The FCC did not receive a valid stream of director commands")
     print(commands.group())
+    cockpit = re.search(
+        r"FCC transmitted (\d+) cockpit updates in ([\d.]+) seconds with (\d+) failures\.", text
+    )
+    if not cockpit or float(cockpit[2]) <= 0 or int(cockpit[3]) != 0:
+        raise RuntimeError("Cockpit status transmission did not complete successfully")
+    print(cockpit.group())
+    if int(cockpit[1]) < 10 * float(cockpit[2]):
+        raise RuntimeError("Cockpit status delivery fell below 10 Hz")
     if rejected or lost:
         raise RuntimeError("Director rejected a nominal input or monitoring lost data")
     if re.search(r"\[(?:ERROR|CRITICAL)\]|Primary sensor failure detected|Frozen value detected", text):
@@ -91,7 +103,7 @@ if __name__ == "__main__":
                     r"\[(?:ERROR|CRITICAL)\]|\blate\b.{0,40}\bcycle\b|"
                     r"\bcycle\b.{0,40}\blate\b|\bcontrol\b.{0,40}\bunavailable\b|"
                     r"\bunavailable\b.{0,40}\bcontrol\b|Simulation recorded|"
-                    r"FCC (?:accepted|received)|failed|violation",
+                    r"FCC (?:accepted|received|transmitted)|failed|violation",
                     re.IGNORECASE,
                 )
                 faults = [line for line in lines[:-15] if diagnostic.search(line)]

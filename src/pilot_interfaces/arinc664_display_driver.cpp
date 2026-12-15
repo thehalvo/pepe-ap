@@ -8,6 +8,27 @@
 
 namespace ap {
 
+void ARINC664DisplayDriver::applyFCCChannelStatus(PFDAutopilotStatusPayload& payload,
+                                                  const DisplayStatusData& status,
+                                                  bool engagement_requested) {
+    const auto& health = status.health_status.status.bits;
+    const auto& engagement = status.engagement_status.status.bits;
+    payload.channel_status = 0U;
+    if (status.data_valid && health.data_valid && !engagement.fcc_fault) {
+        payload.channel_status = static_cast<uint8_t>(
+            (health.primary_channel_ok ? 0x01U : 0U) |
+            (health.secondary_channel_ok ? 0x02U : 0U));
+    }
+    payload.ap_engaged =
+        engagement_requested && engagement.ap_engaged && payload.channel_status != 0U;
+    const uint8_t mode_data[] = {
+        payload.lateral_mode, payload.vertical_mode,
+        payload.armed_lateral_mode, payload.armed_vertical_mode,
+        payload.ap_engaged, payload.fd_active
+    };
+    payload.mode_integrity_code = calculateCRC16(mode_data, sizeof(mode_data));
+}
+
 // ARINC664DisplayMetrics implementation
 
 void ARINC664DisplayMetrics::reset() {
@@ -180,7 +201,7 @@ StatusCode ARINC664DisplayDriver::shutdown() {
     }
 
     afdx_hal_.reset();
-    status_interface_.reset();
+    setCockpitDisplayStatusInterface(nullptr);
 
     initialized_ = false;
     return StatusCode::SUCCESS;
@@ -308,7 +329,6 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
 
     // Transmit autopilot status
     PFDAutopilotStatusPayload ap_payload{};
-    ap_payload.ap_engaged = pfd_data.autopilot.autopilot_engaged ? 1 : 0;
     ap_payload.fd_active = pfd_data.autopilot.flight_director_on ? 1 : 0;
     ap_payload.at_armed = pfd_data.autopilot.autothrottle_armed ? 1 : 0;
     ap_payload.at_engaged = 0;  // Not in current PFDData structure
@@ -316,20 +336,13 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     ap_payload.vertical_mode = encodeMode(pfd_data.autopilot.vertical_mode);
     ap_payload.armed_lateral_mode = encodeMode(pfd_data.autopilot.armed_lateral_mode);
     ap_payload.armed_vertical_mode = encodeMode(pfd_data.autopilot.armed_vertical_mode);
-    ap_payload.channel_status = 0x03;  // Dual channel
+    const auto status_interface = std::atomic_load(&status_interface_);
+    const auto display_status = status_interface
+        ? status_interface->getCurrentStatus() : DisplayStatusData{};
+    applyFCCChannelStatus(ap_payload, display_status, pfd_data.autopilot.autopilot_engaged);
     ap_payload.envelope_protection = pfd_data.warnings.envelope_protection_active ? 1 : 0;
     ap_payload.stall_warning = pfd_data.warnings.stall_warning ? 1 : 0;
     ap_payload.overspeed_warning = pfd_data.warnings.overspeed_warning ? 1 : 0;
-
-    // Calculate mode integrity code for SR-AFDM-05 compliance
-    std::vector<uint8_t> mode_data;
-    mode_data.push_back(ap_payload.lateral_mode);
-    mode_data.push_back(ap_payload.vertical_mode);
-    mode_data.push_back(ap_payload.armed_lateral_mode);
-    mode_data.push_back(ap_payload.armed_vertical_mode);
-    mode_data.push_back(ap_payload.ap_engaged);
-    mode_data.push_back(ap_payload.fd_active);
-    ap_payload.mode_integrity_code = calculateCRC16(mode_data.data(), mode_data.size());
 
     buffer.clear();
     encodeMessage(DisplayMessageType::PFD_AUTOPILOT_STATUS,
@@ -458,7 +471,6 @@ StatusCode ARINC664DisplayDriver::transmitFCCStatus(const DisplayStatusData& sta
 
     // Build autopilot status payload
     PFDAutopilotStatusPayload ap_payload{};
-    ap_payload.ap_engaged = status.engagement_status.status.bits.ap_engaged ? 1 : 0;
     ap_payload.fd_active = status.engagement_status.status.bits.fd_active ? 1 : 0;
     ap_payload.at_armed = status.engagement_status.status.bits.at_armed ? 1 : 0;
     ap_payload.at_engaged = status.engagement_status.status.bits.at_engaged ? 1 : 0;
@@ -466,11 +478,10 @@ StatusCode ARINC664DisplayDriver::transmitFCCStatus(const DisplayStatusData& sta
     ap_payload.vertical_mode = encodeMode(status.active_vertical_mode);
     ap_payload.armed_lateral_mode = encodeMode(status.armed_lateral_mode);
     ap_payload.armed_vertical_mode = encodeMode(status.armed_vertical_mode);
-    ap_payload.channel_status = status.engagement_status.status.bits.ap_dual_channel ? 0x03 : 0x01;
+    applyFCCChannelStatus(ap_payload, status, true);
     ap_payload.envelope_protection = status.envelope_protection_active ? 1 : 0;
     ap_payload.stall_warning = status.stall_warning_active ? 1 : 0;
     ap_payload.overspeed_warning = status.overspeed_warning_active ? 1 : 0;
-    ap_payload.mode_integrity_code = status.mode_integrity_code;
 
     std::vector<uint8_t> buffer;
     encodeMessage(DisplayMessageType::PFD_AUTOPILOT_STATUS,
@@ -894,7 +905,7 @@ bool ARINC664DisplayDriver::unregisterTransmissionCallback(int callback_id) {
 
 void ARINC664DisplayDriver::setCockpitDisplayStatusInterface(
     std::shared_ptr<CockpitDisplayStatusInterface> interface) {
-    status_interface_ = std::move(interface);
+    std::atomic_store(&status_interface_, std::move(interface));
 }
 
 StatusCode ARINC664DisplayDriver::configureAFDXEndSystem() {
@@ -1217,8 +1228,9 @@ void ARINC664DisplayDriver::serviceLoop() {
         }
 
         // If we have a status interface, transmit its data
-        if (status_interface_ && status_interface_->isRunning()) {
-            DisplayStatusData status = status_interface_->getCurrentStatus();
+        const auto status_interface = std::atomic_load(&status_interface_);
+        if (status_interface && status_interface->isRunning()) {
+            DisplayStatusData status = status_interface->getCurrentStatus();
             if (status.data_valid) {
                 transmitFCCStatus(status);
             }

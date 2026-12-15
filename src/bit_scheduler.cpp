@@ -415,7 +415,9 @@ BITResult BITScheduler::executePeriodicTestsInternal(
         }
     }
     for (const auto& fcc : flight_control_computers) {
-        BITResult result = executeFCCBIT(fcc, BITScheduleType::PERIODIC_CONTINUOUS);
+        const BITResult result = starting && fcc.get() == starting
+            ? (fcc->isHealthyForStartupBIT() ? BITResult::PASS : BITResult::FAIL)
+            : executeFCCBIT(fcc, BITScheduleType::PERIODIC_CONTINUOUS);
         if (result != BITResult::PASS) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          fcc.get() == starting ? "Starting FCC failed its health check"

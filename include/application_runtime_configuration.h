@@ -27,7 +27,7 @@ struct ApplicationRuntimeConfiguration {
     std::string display_status_bus;
     std::string afdx_device;
 
-    std::chrono::milliseconds display_status_interval{100};
+    std::chrono::milliseconds display_status_interval{80};
     bool redundant_display_status = true;
     bool sensor_anomaly_detection = true;
     bool sensor_cross_reasonableness = false;

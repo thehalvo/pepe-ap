@@ -7,6 +7,7 @@
 #include "autopilot_flight_director.h"
 #include "data_fusion.h"
 #include "control_surface_actuator_manager.h"
+#include "cockpit_display_status_interface.h"
 #include "fault_detector.h"
 #include "fcc_actuator_timing.h"
 #include "fcc_fms_navigation_interface.h"
@@ -680,6 +681,14 @@ TEST_P(FCCDeliveryTest, FullSurfaceLossCannotAcknowledgeTransfer) {
     EXPECT_FALSE(fcc.validateLatencyRequirement());
 }
 
+TEST_P(FCCDeliveryTest, StartupBITRunsAgainAfterStop) {
+    RecordProperty("requirements", "IR-FCC-04 SR-FCC-05");
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_EQ(fcc.stop(), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(start());
+    EXPECT_TRUE(fcc.isHealthy());
+}
+
 INSTANTIATE_TEST_SUITE_P(Architectures, FCCDeliveryTest, ::testing::Bool(),
     [](const ::testing::TestParamInfo<bool>& info) {
         return info.param ? "SimulatedInstances" : "SoftwareChannels";
@@ -1115,6 +1124,9 @@ TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleCha
     FlightControlComputer fcc(config);
     ASSERT_NO_FATAL_FAILURE(configureArchitecture(fcc));
     ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    auto display = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(display->initialize(DisplayStatusConfig{}), StatusCode::OK);
+    fcc.setCockpitDisplayStatusInterface(display);
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     ASSERT_EQ(fcc.setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     fcc.setTargets(1355.0, 90.0);
@@ -1141,9 +1153,31 @@ TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleCha
         ASSERT_NO_FATAL_FAILURE(publish(200ms, false, true));
         ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
     }
+    DisplayStatusData display_status;
+    const auto status_deadline = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < status_deadline) {
+        display_status = fcc.getCurrentDisplayStatus();
+        if (!display_status.health_status.status.bits.primary_channel_ok &&
+            display_status.health_status.status.bits.secondary_channel_ok) {
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+        ASSERT_NO_FATAL_FAILURE(publish(200ms, false, true));
+        ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    }
+    EXPECT_FALSE(display_status.health_status.status.bits.primary_channel_ok);
+    EXPECT_TRUE(display_status.health_status.status.bits.secondary_channel_ok);
+    EXPECT_TRUE(display_status.engagement_status.status.bits.ap_single_channel);
+    EXPECT_FALSE(display_status.engagement_status.status.bits.ap_dual_channel);
+    EXPECT_TRUE(fcc.isHealthy());
     ASSERT_EQ(fcc.stop(), StatusCode::OK);
     EXPECT_TRUE(fcc.getAutopilotCommands().valid);
+    display_status = fcc.getCurrentDisplayStatus();
+    EXPECT_TRUE(display_status.engagement_status.status.bits.fcc_fault);
+    EXPECT_FALSE(display_status.health_status.status.bits.primary_channel_ok);
+    EXPECT_FALSE(display_status.health_status.status.bits.secondary_channel_ok);
     EXPECT_EQ(architecture->getHealthyInstanceCount(), 1);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0x02U);
     EXPECT_FALSE(architecture->meetsRedundancyRequirements());
     SensorData input;
     uint64_t sequence{};
@@ -1153,6 +1187,87 @@ TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleCha
     EXPECT_EQ(input.fusion_metadata.source_id, sources[1]);
     EXPECT_DOUBLE_EQ(input.state.airspeed, channels[1].state.airspeed);
     EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
+    EXPECT_EQ(display->shutdown(), StatusCode::OK);
+}
+
+TEST_F(FCCPublishedStateTest, ZeroHardwareChannelsOverridesHealthyParentVoter) {
+    RecordProperty("requirements", "IR-FCC-04 SR-FCC-05 VR-FCC-04");
+    FlightControlComputer fcc(config);
+    ASSERT_NO_FATAL_FAILURE(configureArchitecture(fcc));
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    auto display = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(display->initialize(DisplayStatusConfig{}), StatusCode::OK);
+    fcc.setCockpitDisplayStatusInterface(display);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc.setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc.setTargets(1350.0, 90.0);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    ASSERT_TRUE(fcc.isHealthy());
+
+    ASSERT_EQ(architecture->startAll(), StatusCode::SUCCESS);
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    const auto first_vote_deadline = std::chrono::steady_clock::now() + 500ms;
+    auto next_input = std::chrono::steady_clock::now() + 20ms;
+    while (fcc.getActuatorDelivery().channel_mask != 0x03U &&
+           std::chrono::steady_clock::now() < first_vote_deadline) {
+        std::this_thread::sleep_until(next_input);
+        ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+        next_input = channels[1].timestamp + 20ms;
+        ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    }
+    ASSERT_EQ(fcc.getActuatorDelivery().channel_mask, 0x03U);
+
+    ASSERT_EQ(architecture->getInstance(0)->stop(), StatusCode::OK);
+    ASSERT_EQ(architecture->getInstance(1)->stop(), StatusCode::OK);
+
+    DisplayStatusData status;
+    status = fcc.getCurrentDisplayStatus();
+    EXPECT_FALSE(status.health_status.status.bits.primary_channel_ok);
+    EXPECT_FALSE(status.health_status.status.bits.secondary_channel_ok);
+    EXPECT_TRUE(status.engagement_status.status.bits.fcc_fault);
+    EXPECT_FALSE(status.engagement_status.status.bits.ap_engaged);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
+    EXPECT_EQ(architecture->getHealthyInstanceCount(), 0);
+    EXPECT_FALSE(fcc.isHealthy());
+    const auto safe_state_deadline = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < safe_state_deadline) {
+        status = fcc.getCurrentDisplayStatus();
+        if (fcc.isInSafeState() && status.engagement_status.status.bits.fcc_fault &&
+            !status.health_status.status.bits.primary_channel_ok &&
+            !status.health_status.status.bits.secondary_channel_ok) {
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+        ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+        ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    }
+    EXPECT_TRUE(fcc.isInSafeState());
+    EXPECT_TRUE(status.engagement_status.status.bits.fcc_fault);
+    EXPECT_FALSE(status.health_status.status.bits.primary_channel_ok);
+    EXPECT_FALSE(status.health_status.status.bits.secondary_channel_ok);
+    EXPECT_FALSE(status.health_status.status.bits.overall_healthy);
+    DisplayStatusData output_status;
+    const auto output_status_deadline = std::chrono::steady_clock::now() + 500ms;
+    while (std::chrono::steady_clock::now() < output_status_deadline) {
+        output_status = display->getCurrentStatus();
+        if (!output_status.health_status.status.bits.primary_channel_ok &&
+            !output_status.health_status.status.bits.secondary_channel_ok &&
+            !output_status.engagement_status.status.bits.ap_engaged) {
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_FALSE(output_status.health_status.status.bits.primary_channel_ok);
+    EXPECT_FALSE(output_status.health_status.status.bits.secondary_channel_ok);
+    EXPECT_FALSE(output_status.engagement_status.status.bits.ap_engaged);
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    EXPECT_FALSE(fcc.isHealthy());
+    status = fcc.getCurrentDisplayStatus();
+    EXPECT_FALSE(status.health_status.status.bits.primary_channel_ok);
+    EXPECT_FALSE(status.health_status.status.bits.secondary_channel_ok);
+    EXPECT_EQ(architecture->stopAll(), StatusCode::SUCCESS);
+    EXPECT_EQ(display->shutdown(), StatusCode::OK);
 }
 
 TEST_F(FCCPublishedStateTest, IsolatesFailedSourceBeforeFilteringAndResumesDualVoting) {

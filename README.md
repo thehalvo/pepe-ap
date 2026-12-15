@@ -228,6 +228,8 @@ flowchart TD
 
 One healthy channel can still contribute a valid vote. The parent FCC sends the final deflections to both physical actuator managers. For a delivery issue, inspect [`FCCActuatorDelivery`](include/flight_control_computer.h). Its `channel_mask` identifies the voting channels. The independent `actuator_path_mask` and `actuator_fault_mask` identify which managers accepted or missed the complete frame. Bit zero represents the primary manager and bit one represents the secondary manager. The `source` distinguishes `CHANNEL_VOTE` from `SAFE_STATE`, and `accepted_at` records the last acceptance. [`FCCControlWarning`](include/fcc_control_warning.h) uses the receipt, state availability and safe state status to raise or clear `FCC FAIL`.
 
+The cockpit reports a channel only when it contributed to the current vote and remains eligible. If neither channel is available, the FCC clears the engagement indicators and reports a fault. A failed actuator path sets the degraded indicator and clears actuator health even when both voting channels remain available. A status snapshot older than 100 ms is unavailable. The display transmitter and application each use an 80 ms interval by default to leave time for scheduling jitter.
+
 ### Timing
 
 These are nominal periods from the [scheduler](src/rtos/autopilot_rtos_scheduler.cpp) and [application configuration](include/application_runtime_configuration.h). Actual timing depends on the host.
@@ -238,7 +240,7 @@ These are nominal periods from the [scheduler](src/rtos/autopilot_rtos_scheduler
 | Main loop for pilot input and warnings | 20 ms | 50 Hz |
 | Director processing of pilot input | 50 ms | 20 Hz |
 | Mode management, flight director and mode transitions | 100 ms | 10 Hz |
-| Display updates | 100 ms | 10 Hz |
+| Display updates | 80 ms | 12.5 Hz |
 
 Fusion and control share a frame clock. The scheduler offsets the first FCC release by 6 ms to allow input transfer and fusion. Several control cycles can use one guidance selection. Each cycle still needs fresh aircraft data.
 
@@ -268,7 +270,7 @@ After building `autopilot_app`, run the following from the repository root.
 ctest --test-dir build/local -R '^ApplicationFusedStateTest$' --output-on-failure
 ```
 
-The [Python harness](test/integration_tests/application_fused_state_test.py) starts the simulator in a temporary directory and stops it automatically. It requires at least 450 application cycles, 450 state publications, 450 fresh measurements accepted by the FCC, 450 sensor to actuator samples, 40 successful director validations and 40 director commands received by the FCC. It checks for faults, rejected inputs, lost observations and delays above 40 ms. It does not check the direction or magnitude of individual surface commands.
+The [Python harness](test/integration_tests/application_fused_state_test.py) starts the simulator in a temporary directory and stops it automatically. It requires at least 450 application cycles, 450 state publications, 450 sensor to actuator samples, 40 successful director validations and 40 director commands received by the FCC. The FCC must accept every publication as a fresh measurement and receive at least 50 in the final second. The harness also checks for at least 10 successful cockpit transmissions per second, faults, rejected inputs, lost observations and delays above 40 ms. It does not check the direction or magnitude of individual surface commands.
 
 ### Run focused checks
 

@@ -801,6 +801,10 @@ public:
         std::shared_ptr<CockpitDisplayStatusInterface> interface);
 
 private:
+    static void applyFCCChannelStatus(PFDAutopilotStatusPayload& payload,
+                                      const DisplayStatusData& status,
+                                      bool engagement_requested);
+
     /**
      * @brief Configure AFDX end system and virtual links
      * @return Status code

@@ -29,6 +29,11 @@ bool FCCControlProcessorResponse::matches(
 
 namespace {
 
+uint32_t usableChannelBit(const FCCHardwareInstance& instance, uint32_t eligible_mask) {
+    const auto bit = FCCChannelVote::channelBit(instance.getInstanceId());
+    return (eligible_mask & bit) != 0U && instance.isHardwareHealthy() ? bit : 0U;
+}
+
 FCCPhysicalChannelConfiguration makePhysicalChannelConfiguration(
     const FCCHardwareConfig& hardware_config) {
     return hardware_config.physical_resources;
@@ -897,8 +902,7 @@ MultiFCCHardwareArchitecture::MultiFCCHardwareArchitecture(
     FCCHardwareExecutionMode execution_mode)
     : num_instances_(num_instances)
     , execution_mode_(execution_mode)
-    , system_healthy_(false)
-    , healthy_instance_count_(0) {
+    , system_healthy_(false) {
     
     channel_separation_ = std::make_shared<PhysicalChannelSeparation>(
         num_instances,
@@ -950,6 +954,7 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     }
 
     input_sequence_ = 0;
+    usable_channel_mask_.store(0U, std::memory_order_release);
 
     std::set<int> instance_ids;
     std::set<std::string> processor_ids;
@@ -1194,7 +1199,12 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
     }
     
     system_healthy_ = true;
-    healthy_instance_count_ = num_instances_;
+    uint32_t initialized_channel_mask = 0U;
+    for (const auto& instance : fcc_instances_) {
+        initialized_channel_mask |=
+            FCCChannelVote::channelBit(instance->getInstanceId());
+    }
+    usable_channel_mask_.store(initialized_channel_mask, std::memory_order_release);
     physical_redundancy_established_ = require_physical_hardware;
     run_state_ = RunState::READY;
     
@@ -1248,7 +1258,7 @@ StatusCode MultiFCCHardwareArchitecture::stopAll() {
 
 StatusCode MultiFCCHardwareArchitecture::shutDownChannels() {
     system_healthy_ = false;
-    healthy_instance_count_ = 0;
+    usable_channel_mask_.store(0U, std::memory_order_release);
     physical_redundancy_established_ = false;
     const auto stopped = channel_sync_->stopSync();
     auto status = stopped == StatusCode::NOT_ACTIVE ? StatusCode::SUCCESS : stopped;
@@ -1268,7 +1278,7 @@ ControlCommands MultiFCCHardwareArchitecture::process(
         sensorDataIsFusedEstimate(sensor_data)) {
         std::lock_guard<std::mutex> lock(mutex_);
         system_healthy_ = false;
-        healthy_instance_count_ = 0;
+        usable_channel_mask_.store(0U, std::memory_order_release);
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "Shared samples cannot establish independent control inputs");
         return ControlCommands{};
@@ -1280,7 +1290,7 @@ ControlCommands MultiFCCHardwareArchitecture::process(
         std::lock_guard<std::mutex> lock(mutex_);
         if (fcc_instances_.size() != channel_sensor_data.size()) {
             system_healthy_ = false;
-            healthy_instance_count_ = 0;
+            usable_channel_mask_.store(0U, std::memory_order_release);
             return ControlCommands{};
         }
         for (const auto& instance : fcc_instances_) {
@@ -1324,12 +1334,16 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     // A simulation can be driven directly by a synchronous test scheduler.
     const bool externally_driven = run_state_ == RunState::READY &&
         execution_mode_ == FCCHardwareExecutionMode::SIMULATION;
-    if (!externally_driven && run_state_ != RunState::ACTIVE) return {};
+    if (!externally_driven && run_state_ != RunState::ACTIVE) {
+        system_healthy_ = false;
+        usable_channel_mask_.store(0U, std::memory_order_release);
+        return {};
+    }
 
     if (channel_sensor_data.size() != static_cast<size_t>(num_instances_) ||
         fcc_instances_.size() != static_cast<size_t>(num_instances_)) {
         system_healthy_ = false;
-        healthy_instance_count_ = 0;
+        usable_channel_mask_.store(0U, std::memory_order_release);
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "FCC channel input count does not match configured hardware count");
         return {};
@@ -1341,7 +1355,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         const std::string& source_id = input.fusion_metadata.source_id;
         if (source_id.empty() || !source_ids.insert(source_id).second) {
             system_healthy_ = false;
-            healthy_instance_count_ = 0;
+            usable_channel_mask_.store(0U, std::memory_order_release);
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "FCC channel inputs do not come from independent sensor sources");
             return {};
@@ -1415,8 +1429,6 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         }
     }
     
-    healthy_instance_count_ = healthy_ids.size();
-    
     // Perform cross-channel data exchange
     std::vector<int> exchanged_channel_ids;
     std::vector<CrossChannelData> exchanged_channel_data;
@@ -1434,7 +1446,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     if (commands.empty() || synchronization_status == StatusCode::NOT_ACTIVE ||
         (healthy_ids.size() >= 2 && synchronization_status != StatusCode::SUCCESS)) {
         system_healthy_ = false;
-        healthy_instance_count_ = 0;
+        usable_channel_mask_.store(0U, std::memory_order_release);
         return {};
     }
 
@@ -1443,6 +1455,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         performVoting(commands, healthy_ids, locally_agreeing_channels);
     if (!local_consensus.valid) {
         system_healthy_ = false;
+        usable_channel_mask_.store(0U, std::memory_order_release);
         return {};
     }
 
@@ -1464,6 +1477,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
                 !exchanged_channel_data[frame_index].commands.valid ||
                 !exchanged_channel_data[frame_index].valid) {
                 system_healthy_ = false;
+                usable_channel_mask_.store(0U, std::memory_order_release);
                 return {};
             }
             vote_commands.push_back(exchanged_channel_data[frame_index].commands);
@@ -1481,6 +1495,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         const auto selected = std::find(healthy_ids.begin(), healthy_ids.end(), selected_channel);
         if (selected == healthy_ids.end()) {
             system_healthy_ = false;
+            usable_channel_mask_.store(0U, std::memory_order_release);
             return {};
         }
         const size_t selected_index = static_cast<size_t>(
@@ -1496,11 +1511,18 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     FCCChannelVote vote;
     vote.input_sequence = input_sequence;
     vote.commands = performVoting(vote_commands, vote_channel_ids, vote.contributors);
+    if (!vote.commands.valid || vote.contributors == 0U) {
+        system_healthy_ = false;
+        usable_channel_mask_.store(0U, std::memory_order_release);
+        return {};
+    }
     if (mode == AutopilotMode::GO_AROUND &&
         !vote.retainGoAroundReference(vote_commands, vote_channel_ids)) {
         system_healthy_ = false;
+        usable_channel_mask_.store(0U, std::memory_order_release);
         return {};
     }
+    usable_channel_mask_.store(vote.contributors, std::memory_order_release);
     return vote;
 }
 
@@ -1531,9 +1553,10 @@ MultiFCCHardwareArchitecture::getHealthyInstances() {
     
     std::lock_guard<std::mutex> lock(mutex_);
     
+    const auto mask = usable_channel_mask_.load(std::memory_order_acquire);
     std::vector<std::shared_ptr<FCCHardwareInstance>> healthy;
-    for (auto& instance : fcc_instances_) {
-        if (instance->isHardwareHealthy()) {
+    for (const auto& instance : fcc_instances_) {
+        if (usableChannelBit(*instance, mask) != 0U) {
             healthy.push_back(instance);
         }
     }
@@ -1542,7 +1565,23 @@ MultiFCCHardwareArchitecture::getHealthyInstances() {
 }
 
 int MultiFCCHardwareArchitecture::getHealthyInstanceCount() const {
-    return healthy_instance_count_.load();
+    uint32_t channel_mask = getHealthyChannelMask();
+    int count = 0;
+    while (channel_mask != 0U) {
+        channel_mask &= channel_mask - 1U;
+        ++count;
+    }
+    return count;
+}
+
+uint32_t MultiFCCHardwareArchitecture::getHealthyChannelMask() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto mask = usable_channel_mask_.load(std::memory_order_acquire);
+    uint32_t current_mask = 0U;
+    for (const auto& instance : fcc_instances_) {
+        current_mask |= usableChannelBit(*instance, mask);
+    }
+    return current_mask;
 }
 
 bool MultiFCCHardwareArchitecture::meetsRedundancyRequirements() const {

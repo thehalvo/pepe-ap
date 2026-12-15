@@ -205,11 +205,18 @@ TEST(FCCPhysicalChannelsTest, AnInactiveClockCannotQualifyAnActivePair) {
     ASSERT_EQ(clock->stopSync(), StatusCode::OK);
     EXPECT_EQ(architecture.synchronizeAllInstances(), StatusCode::NOT_ACTIVE);
     EXPECT_FALSE(vote().valid);
+    EXPECT_EQ(architecture.getHealthyChannelMask(), 0U);
+    EXPECT_EQ(architecture.getHealthyInstanceCount(), 0);
+    EXPECT_TRUE(architecture.getHealthyInstances().empty());
     EXPECT_FALSE(architecture.meetsRedundancyRequirements());
     ASSERT_EQ(clock->startSync(), StatusCode::OK);
     EXPECT_TRUE(vote().valid);
+    EXPECT_EQ(architecture.getHealthyChannelMask(), 0x03U);
+    EXPECT_EQ(architecture.getHealthyInstanceCount(), 2);
+    EXPECT_EQ(architecture.getHealthyInstances().size(), 2U);
     EXPECT_TRUE(architecture.meetsRedundancyRequirements());
     EXPECT_EQ(architecture.stopAll(), StatusCode::OK);
+    EXPECT_EQ(architecture.getHealthyChannelMask(), 0U);
     EXPECT_FALSE(clock->isActive());
     EXPECT_FALSE(architecture.meetsRedundancyRequirements());
     EXPECT_FALSE(vote().valid);
@@ -372,6 +379,9 @@ TEST(FCCPhysicalChannelsTest, HealthyChannelContinuesWhenPeerInputIsStale) {
 
     EXPECT_TRUE(commands.valid);
     EXPECT_EQ(architecture.getHealthyInstanceCount(), 1);
+    const auto healthy = architecture.getHealthyInstances();
+    ASSERT_EQ(healthy.size(), 1U);
+    EXPECT_EQ(healthy.front()->getInstanceId(), 1);
     SensorData snapshot;
     uint64_t input_sequence = 0;
     EXPECT_FALSE(architecture.getInstance(0)->getLastSensorData(
