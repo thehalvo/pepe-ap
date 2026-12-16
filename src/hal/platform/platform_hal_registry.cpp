@@ -1,17 +1,11 @@
 #include "hal/platform/platform_hal.h"
+#include "../../hardware_provider_registry_state.h"
 
-#include <mutex>
 #include <utility>
 
 namespace autopilot {
 namespace hal {
 namespace platform {
-namespace {
-
-std::mutex provider_mutex;
-std::shared_ptr<PlatformHAL> installed_platform_hal;
-
-}
 
 bool PlatformHALProviderRegistry::install(
     std::shared_ptr<PlatformHAL> platform_hal) {
@@ -19,18 +13,20 @@ bool PlatformHALProviderRegistry::install(
         return false;
     }
 
-    std::lock_guard<std::mutex> lock(provider_mutex);
-    if (installed_platform_hal) {
+    auto& registry = ap::detail::hardwareProviderRegistryState();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    if (registry.platform_hal) {
         return false;
     }
 
-    installed_platform_hal = std::move(platform_hal);
+    registry.platform_hal = std::move(platform_hal);
     return true;
 }
 
 std::shared_ptr<PlatformHAL> PlatformHALProviderRegistry::get() {
-    std::lock_guard<std::mutex> lock(provider_mutex);
-    return installed_platform_hal;
+    auto& registry = ap::detail::hardwareProviderRegistryState();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    return registry.platform_hal;
 }
 
 }

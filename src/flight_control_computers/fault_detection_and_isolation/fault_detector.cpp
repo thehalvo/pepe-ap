@@ -5,9 +5,38 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace ap {
+
+namespace {
+
+constexpr uint64_t MAX_UINT64 = std::numeric_limits<uint64_t>::max();
+
+void addSaturated(std::atomic<uint64_t>& target, uint64_t increment) noexcept {
+    uint64_t current = target.load(std::memory_order_relaxed);
+    while (true) {
+        const uint64_t next = current > MAX_UINT64 - increment
+            ? MAX_UINT64 : current + increment;
+        if (target.compare_exchange_weak(current, next,
+                                         std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+void updateMaximum(std::atomic<uint64_t>& target, uint64_t value) noexcept {
+    uint64_t current = target.load(std::memory_order_relaxed);
+    while (value > current &&
+           !target.compare_exchange_weak(current, value,
+                                         std::memory_order_relaxed,
+                                         std::memory_order_relaxed)) {
+    }
+}
+
+} // namespace
 
 FaultDetector::FaultDetector()
     : highest_severity_(FaultSeverity::NONE),
@@ -43,6 +72,12 @@ StatusCode FaultDetector::initialize() {
     realtime_detection_samples_.store(0, std::memory_order_relaxed);
     realtime_detection_time_sum_ns_.store(0, std::memory_order_relaxed);
     realtime_max_detection_time_ns_.store(0, std::memory_order_relaxed);
+    realtime_invalid_detection_samples_.store(0, std::memory_order_relaxed);
+    realtime_evaluation_samples_.store(0, std::memory_order_relaxed);
+    realtime_evaluation_time_sum_ns_.store(0, std::memory_order_relaxed);
+    realtime_max_evaluation_time_ns_.store(0, std::memory_order_relaxed);
+    realtime_active_sensor_fault_flags_.store(0, std::memory_order_relaxed);
+    realtime_input_discrepancy_latched_.store(false, std::memory_order_relaxed);
     realtime_sensor_history_ = RealtimeSensorHistory{};
     
     // Initialize timing variables
@@ -111,10 +146,9 @@ FaultSeverity FaultDetector::getHighestSeverity() const {
         highest_severity_.load(std::memory_order_relaxed);
     const FaultSeverity realtime_severity =
         realtime_highest_severity_.load(std::memory_order_relaxed);
-    return static_cast<int>(diagnostic_severity) >=
-            static_cast<int>(realtime_severity)
-        ? diagnostic_severity
-        : realtime_severity;
+    const auto input_severity = realtime_input_discrepancy_latched_.load(
+        std::memory_order_relaxed) ? FaultSeverity::MAJOR : FaultSeverity::NONE;
+    return std::max({diagnostic_severity, realtime_severity, input_severity});
 }
 
 void FaultDetector::clearFaults() {
@@ -123,6 +157,8 @@ void FaultDetector::clearFaults() {
     faults_.clear();
     highest_severity_ = FaultSeverity::NONE;
     realtime_highest_severity_.store(FaultSeverity::NONE, std::memory_order_relaxed);
+    realtime_active_sensor_fault_flags_.store(0, std::memory_order_relaxed);
+    realtime_input_discrepancy_latched_.store(false, std::memory_order_relaxed);
     
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "All faults cleared");
 }
@@ -532,7 +568,8 @@ FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
     const SensorData& sensor_data,
     const ControlCommands& commands,
     Milliseconds cycle_time,
-    double cpu_utilization) noexcept {
+    double cpu_utilization,
+    TimePoint detection_time) noexcept {
     const auto start_time = std::chrono::steady_clock::now();
     RealtimeFaultReport report;
     const auto raise = [&report](uint8_t bit, FaultSeverity severity,
@@ -708,23 +745,36 @@ FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
         }
     }
 
-    report.detection_time_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start_time).count();
+    const auto evaluation_end = std::chrono::steady_clock::now();
+    report.evaluation_time_ms = std::chrono::duration<double, std::milli>(
+        evaluation_end - start_time).count();
+    const TimePoint recognition_time = detection_time == TimePoint{}
+        ? evaluation_end : detection_time;
+
+    // Time sensor validity, range and statistical checks separately from
+    // command faults, scheduling warnings and valid envelope excursions.
+    constexpr uint64_t sensor_fault_mask = ((uint64_t{1} << 7) - 1U) |
+        (uint64_t{1} << 8) | (uint64_t{1} << 26) | (uint64_t{1} << 27);
+    const uint64_t active_sensor_fault_flags = report.fault_flags & sensor_fault_mask;
+    const uint64_t previous_sensor_fault_flags = realtime_active_sensor_fault_flags_.exchange(
+        active_sensor_fault_flags, std::memory_order_relaxed);
+    const uint64_t newly_detected_sensor_fault_flags =
+        active_sensor_fault_flags & ~previous_sensor_fault_flags;
+
+    if (newly_detected_sensor_fault_flags != 0) {
+        const TimePoint source_time = sensor_data.fault_occurrence_time.value_or(
+            sensor_data.timestamp);
+        recordDetectionLatency(report, source_time, recognition_time);
+    }
+
     realtime_highest_severity_.store(
         report.highest_severity, std::memory_order_relaxed);
 
-    const uint64_t detection_time_ns = static_cast<uint64_t>(
-        std::max(0.0, report.detection_time_ms) * 1000000.0);
-    realtime_detection_samples_.fetch_add(1, std::memory_order_relaxed);
-    realtime_detection_time_sum_ns_.fetch_add(
-        detection_time_ns, std::memory_order_relaxed);
-    uint64_t previous_max_ns = realtime_max_detection_time_ns_.load(
-        std::memory_order_relaxed);
-    while (detection_time_ns > previous_max_ns &&
-           !realtime_max_detection_time_ns_.compare_exchange_weak(
-               previous_max_ns, detection_time_ns,
-               std::memory_order_relaxed, std::memory_order_relaxed)) {
-    }
+    const auto evaluation_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        evaluation_end - start_time).count();
+    realtime_evaluation_samples_.fetch_add(1, std::memory_order_relaxed);
+    addSaturated(realtime_evaluation_time_sum_ns_, evaluation_time_ns);
+    updateMaximum(realtime_max_evaluation_time_ns_, evaluation_time_ns);
 
     if (report.hasFaults()) {
         realtime_fault_cycles_.fetch_add(1, std::memory_order_relaxed);
@@ -735,6 +785,49 @@ FaultDetector::RealtimeFaultReport FaultDetector::evaluateRealtime(
         }
     }
     return report;
+}
+
+FaultDetector::RealtimeFaultReport FaultDetector::recordInputDiscrepancy(
+    TimePoint source_time, TimePoint detection_time) noexcept {
+    RealtimeFaultReport report;
+    report.fault_flags = uint64_t{1} << 63U;
+    report.highest_severity = FaultSeverity::MAJOR;
+
+    if (realtime_input_discrepancy_latched_.exchange(
+            true, std::memory_order_relaxed)) {
+        return report;
+    }
+
+    if (detection_time == TimePoint{}) {
+        detection_time = std::chrono::steady_clock::now();
+    }
+
+    recordDetectionLatency(report, source_time, detection_time);
+    realtime_fault_cycles_.fetch_add(1, std::memory_order_relaxed);
+    realtime_major_cycles_.fetch_add(1, std::memory_order_relaxed);
+    return report;
+}
+
+void FaultDetector::recordDetectionLatency(RealtimeFaultReport& report,
+                                           TimePoint source_time,
+                                           TimePoint detection_time) noexcept {
+    if (source_time <= TimePoint{} || detection_time < source_time) {
+        report.detection_time_valid = false;
+        realtime_invalid_detection_samples_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+
+    const auto elapsed = detection_time - source_time;
+    const auto latency_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    report.detection_time_ms = std::chrono::duration<double, std::milli>(elapsed).count();
+    realtime_detection_samples_.fetch_add(1, std::memory_order_relaxed);
+    addSaturated(realtime_detection_time_sum_ns_, latency_ns);
+    updateMaximum(realtime_max_detection_time_ns_, latency_ns);
+}
+
+void FaultDetector::clearInputDiscrepancy() noexcept {
+    realtime_input_discrepancy_latched_.store(false,
+                                              std::memory_order_relaxed);
 }
 
 bool FaultDetector::detectTimingViolations(Milliseconds cycle_time, double cpu_utilization) {
@@ -1159,14 +1252,13 @@ void FaultDetector::updateStatistics(Milliseconds detection_time, bool fault_det
         }
     }
     
-    // Update timing statistics
-    if (detection_time > statistics_.max_detection_time) {
-        statistics_.max_detection_time = detection_time;
+    if (detection_time > statistics_.max_evaluation_time) {
+        statistics_.max_evaluation_time = detection_time;
     }
     
-    // Simple moving average for detection time
     const double alpha = 0.1;  // Smoothing factor
-    statistics_.avg_detection_time = alpha * detection_time + (1.0 - alpha) * statistics_.avg_detection_time;
+    statistics_.avg_evaluation_time = alpha * detection_time +
+        (1.0 - alpha) * statistics_.avg_evaluation_time;
 }
 
 FaultDetector::FaultStatistics FaultDetector::getStatistics() const {
@@ -1187,23 +1279,42 @@ FaultDetector::FaultStatistics FaultDetector::getStatistics() const {
         result.major_faults,
         realtime_major_cycles_.load(std::memory_order_relaxed));
 
-    const uint64_t maximum_detection_time_ns =
+    const uint64_t maximum_detection_latency_ns =
         realtime_max_detection_time_ns_.load(std::memory_order_relaxed);
-    const double maximum_detection_time_ms =
-        static_cast<double>(maximum_detection_time_ns) / 1000000.0;
-    result.max_detection_time = std::max(
-        result.max_detection_time, maximum_detection_time_ms);
+    result.max_detection_time = static_cast<double>(maximum_detection_latency_ns) /
+        1000000.0;
 
     const uint64_t detection_samples =
         realtime_detection_samples_.load(std::memory_order_relaxed);
+    const uint64_t invalid_detection_samples =
+        realtime_invalid_detection_samples_.load(std::memory_order_relaxed);
+    result.timed_discrepancies = detection_samples;
+    result.untimed_discrepancies = invalid_detection_samples;
     if (detection_samples > 0) {
         const uint64_t total_detection_time_ns =
             realtime_detection_time_sum_ns_.load(std::memory_order_relaxed);
         result.avg_detection_time = static_cast<double>(total_detection_time_ns) /
             static_cast<double>(detection_samples) / 1000000.0;
     }
-    result.meets_200ms_requirement =
+
+    const uint64_t maximum_evaluation_time_ns =
+        realtime_max_evaluation_time_ns_.load(std::memory_order_relaxed);
+    result.max_evaluation_time = std::max(
+        result.max_evaluation_time,
+        static_cast<double>(maximum_evaluation_time_ns) / 1000000.0);
+    const uint64_t evaluation_samples =
+        realtime_evaluation_samples_.load(std::memory_order_relaxed);
+    if (evaluation_samples > 0) {
+        const uint64_t total_evaluation_time_ns =
+            realtime_evaluation_time_sum_ns_.load(std::memory_order_relaxed);
+        result.avg_evaluation_time = static_cast<double>(total_evaluation_time_ns) /
+            static_cast<double>(evaluation_samples) / 1000000.0;
+    }
+    const bool detection_latency_valid = invalid_detection_samples == 0;
+    result.meets_200ms_requirement = detection_latency_valid &&
         result.max_detection_time <= FAULT_DETECTION_TIMEOUT;
+    result.meets_100ms_requirement = detection_latency_valid &&
+        result.max_detection_time <= MAX_SENSOR_DISCREPANCY_DETECTION_TIME_MS;
     return result;
 }
 

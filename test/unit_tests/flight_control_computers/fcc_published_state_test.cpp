@@ -919,6 +919,119 @@ TEST_F(FCCPublishedStateTest, RejectsBadProvenanceStatusQualityAndIndependentMea
     ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
 }
 
+TEST_F(FCCPublishedStateTest, ReportsLatencyWhenPublishedInputMismatchIsRejectedBeforeControlLoop) {
+    RecordProperty("requirements", "SR-FCC-03 FR-FCC-02");
+    FlightControlComputer fcc(config);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(publish());
+
+    FCCSafetyEvent event;
+    while (fcc.tryReadSafetyEvent(event)) {
+    }
+
+    const TimePoint occurrence_time = std::chrono::steady_clock::now() - 120ms;
+    channels[0].fault_occurrence_time = occurrence_time;
+    channels[0].state.airspeed += 20.0;
+    channels[0].airspeed_knots += 20.0;
+    EXPECT_EQ(fcc.updatePublishedAircraftState(publication, channels),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(fcc.getPublishedAircraftState());
+    EXPECT_FALSE(fcc.evaluateSimulationCommands().valid);
+
+    bool timing_violation_recorded = false;
+    while (fcc.tryReadSafetyEvent(event)) {
+        if (event.code == FCCSafetyEventCode::FAULT_DETECTOR_TIMING_VIOLATION) {
+            timing_violation_recorded = true;
+            EXPECT_GT(event.value, 100.0);
+            EXPECT_DOUBLE_EQ(event.auxiliary_value, 100.0);
+        }
+    }
+    EXPECT_TRUE(timing_violation_recorded);
+
+    // Retrying the same rejected publication must not report the same deadline twice.
+    EXPECT_EQ(fcc.updatePublishedAircraftState(publication, channels),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    timing_violation_recorded = false;
+    while (fcc.tryReadSafetyEvent(event)) {
+        if (event.code == FCCSafetyEventCode::FAULT_DETECTOR_TIMING_VIOLATION) {
+            timing_violation_recorded = true;
+        }
+    }
+    EXPECT_FALSE(timing_violation_recorded);
+    const auto timing = fcc.getSensorReasonablenessStatistics();
+    EXPECT_EQ(timing.at("timed_discrepancies"), 1.0);
+    EXPECT_GE(timing.at("max_discrepancy_detection_ms"), 120.0);
+}
+
+TEST_F(FCCPublishedStateTest, DetectsFreshRedundantSensorMismatchBeforeControlLoop) {
+    RecordProperty("requirements", "SR-FCC-03 FR-FCC-02");
+    FlightControlComputer fcc(config);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+
+    FCCSafetyEvent event;
+    while (fcc.tryReadSafetyEvent(event)) {
+    }
+
+    const TimePoint sample_time = std::chrono::steady_clock::now();
+    for (auto& sample : channels) {
+        sample.timestamp = sample_time;
+        sample.state.timestamp = sample_time;
+    }
+    channels[1].fault_occurrence_time = sample_time - 120ms;
+    channels[1].state.airspeed += 20.0;
+    channels[1].airspeed_knots += 20.0;
+
+    EXPECT_EQ(fcc.updateRedundantSensorData(channels),
+              StatusCode::ERROR_SENSOR_FAILURE);
+
+    bool timing_violation_recorded = false;
+    while (fcc.tryReadSafetyEvent(event)) {
+        if (event.code == FCCSafetyEventCode::FAULT_DETECTOR_TIMING_VIOLATION) {
+            timing_violation_recorded = true;
+            EXPECT_GT(event.value, 100.0);
+            EXPECT_DOUBLE_EQ(event.auxiliary_value, 100.0);
+        }
+    }
+    EXPECT_TRUE(timing_violation_recorded);
+    EXPECT_FALSE(fcc.evaluateSimulationCommands().valid);
+}
+
+TEST_F(FCCPublishedStateTest, RecordsRejectedRedundantInputLatencyAndAcceptsHealthyPeer) {
+    RecordProperty("requirements", "SR-FCC-03 FR-FCC-02");
+    for (size_t bad = 0; bad < channels.size(); ++bad) {
+        SCOPED_TRACE(bad);
+        FlightControlComputer fcc(config);
+        ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+        auto samples = channels;
+        const TimePoint sample_time = std::chrono::steady_clock::now();
+        for (auto& sample : samples) {
+            sample.timestamp = sample_time;
+            sample.state.timestamp = sample_time;
+        }
+        samples[bad].fault_occurrence_time = sample_time - 120ms;
+        samples[bad].state.airspeed = std::numeric_limits<double>::quiet_NaN();
+
+        SensorData accepted;
+        for (int retry = 0; retry < 2; ++retry) {
+            ASSERT_EQ(fcc.updateRedundantSensorData(samples, &accepted), StatusCode::OK);
+            EXPECT_EQ(accepted.fusion_metadata.source_id, samples[1 - bad].fusion_metadata.source_id);
+        }
+        FCCSafetyEvent event;
+        int deadline_events = 0;
+        bool rejected = false;
+        while (fcc.tryReadSafetyEvent(event)) {
+            if (event.code == FCCSafetyEventCode::FAULT_DETECTOR_TIMING_VIOLATION) {
+                ++deadline_events;
+                EXPECT_GT(event.value, 100.0);
+            } else if (event.code == FCCSafetyEventCode::SENSOR_DATA_REJECTED) {
+                rejected = true;
+            }
+        }
+        EXPECT_EQ(deadline_events, 1);
+        EXPECT_TRUE(rejected);
+    }
+}
+
 TEST_F(FCCPublishedStateTest, DirectorRechecksOldestSampleBeforeUsingScheduledState) {
     RecordProperty("requirements", "FR-FCC-02 IR-AFDM-06 PR-SIF-04 FR-SIF-06");
     AutopilotFlightDirector director(config);
@@ -1120,7 +1233,7 @@ TEST_F(FCCPublishedStateTest, OldestContributorLimitsAcceptanceAndContinuedUse) 
 }
 
 TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleChannelControl) {
-    RecordProperty("requirements", "FR-FCC-02 IR-FCC-05 SR-FCC-05 FR-SIF-07 IR-SIF-04");
+    RecordProperty("requirements", "FR-FCC-02 IR-FCC-05 SR-FCC-03 SR-FCC-05 FR-SIF-07 IR-SIF-04");
     FlightControlComputer fcc(config);
     ASSERT_NO_FATAL_FAILURE(configureArchitecture(fcc));
     ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
@@ -1146,6 +1259,9 @@ TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleCha
     std::swap(swapped[0], swapped[1]);
     EXPECT_EQ(fcc.updatePublishedAircraftState(publication, swapped), StatusCode::ERROR_INVALID_SOURCE);
     ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    const auto timing = fcc.getSensorReasonablenessStatistics();
+    EXPECT_EQ(timing.at("timed_discrepancies"), 1.0);
+    EXPECT_GE(timing.at("max_discrepancy_detection_ms"), 200.0);
     ASSERT_EQ(fcc.start(), StatusCode::OK);
     const auto deadline = std::chrono::steady_clock::now() + 500ms;
     while (!fcc.getAutopilotCommands().valid && std::chrono::steady_clock::now() < deadline) {

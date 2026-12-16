@@ -412,15 +412,25 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
                               std::sqrt(std::max(0.0, flight_condition_prior_.turbulence_variance_factor)) *
                               2.0;
 
+    // Keep prediction sampling local to this translation unit. Other components can
+    // otherwise replace the optimized distribution with their Debug instantiation.
+    struct PredictionEngine {
+        using result_type = std::mt19937::result_type;
+        static constexpr result_type min() { return std::mt19937::min(); }
+        static constexpr result_type max() { return std::mt19937::max(); }
+        result_type operator()() { return engine(); }
+        std::mt19937& engine;
+    } prediction_rng{rng_};
+
     for (int sample = 0; sample < hyperparams_.monte_carlo_samples; ++sample) {
-        int particle_idx = static_cast<int>(uniform_dist_(rng_) * particles_.size());
+        int particle_idx = static_cast<int>(uniform_dist_(prediction_rng) * particles_.size());
         particle_idx = std::clamp(particle_idx, 0, static_cast<int>(particles_.size()) - 1);
 
         StallStateParticle sim_particle = particles_[particle_idx];
 
         double initial_margin = sim_particle.stall_aoa - sim_particle.aoa;
         if (turbulence_noise > 0.0) {
-            initial_margin += turbulence_noise * normal_dist_(rng_);
+            initial_margin += turbulence_noise * normal_dist_(prediction_rng);
         }
         margin_samples.push_back(initial_margin);
 
@@ -428,17 +438,17 @@ void BayesianStallConfidenceModel::computeStochasticPrediction(double horizon_se
         double time_to_stall = horizon_sec;
 
         for (int step = 0; step < max_steps; ++step) {
-            double aoa_noise = std::sqrt(hyperparams_.process_noise_aoa * dt_sim) * normal_dist_(rng_);
+            double aoa_noise = std::sqrt(hyperparams_.process_noise_aoa * dt_sim) * normal_dist_(prediction_rng);
             double rate_persistence = 0.95;
 
-            sim_particle.aoa += sim_particle.aoa_rate * dt_sim + aoa_noise + turbulence_noise * normal_dist_(rng_) * 0.1;
+            sim_particle.aoa += sim_particle.aoa_rate * dt_sim + aoa_noise + turbulence_noise * normal_dist_(prediction_rng) * 0.1;
             sim_particle.aoa_rate = rate_persistence * sim_particle.aoa_rate +
-                                    std::sqrt(hyperparams_.process_noise_rate * dt_sim) * normal_dist_(rng_);
+                                    std::sqrt(hyperparams_.process_noise_rate * dt_sim) * normal_dist_(prediction_rng);
 
-            double airspeed_noise = std::sqrt(hyperparams_.process_noise_airspeed * dt_sim) * normal_dist_(rng_);
+            double airspeed_noise = std::sqrt(hyperparams_.process_noise_airspeed * dt_sim) * normal_dist_(prediction_rng);
             sim_particle.airspeed += sim_particle.airspeed_rate * dt_sim + airspeed_noise;
             sim_particle.airspeed_rate = rate_persistence * sim_particle.airspeed_rate +
-                                         std::sqrt(hyperparams_.process_noise_rate * dt_sim) * normal_dist_(rng_);
+                                         std::sqrt(hyperparams_.process_noise_rate * dt_sim) * normal_dist_(prediction_rng);
 
             double margin = sim_particle.stall_aoa - sim_particle.aoa;
             if (margin <= 0.0) {

@@ -2,6 +2,7 @@
 #include "flight_control_computer.h"
 #include "fcc_control_warning.h"
 #include "fcc_hardware_configuration_provider.h"
+#include "production_hardware_providers.h"
 #include "fcc_certification_manager.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "afdm_fcc_command_interface.h"
@@ -303,6 +304,14 @@ int main(int argc, char** argv) {
     }
     const bool simulation_mode =
         runtime_config.hardware_mode == RuntimeHardwareMode::SIMULATION;
+    std::string production_hardware_error;
+    if (!simulation_mode && installProductionHardwareProviders(
+            createLinkedProductionFCCBoardPackage, production_hardware_error) !=
+            StatusCode::SUCCESS) {
+        std::cerr << production_hardware_error << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL, production_hardware_error);
+        return 1;
+    }
     std::cout << "Hardware mode: "
               << (simulation_mode ? "simulation" : "production") << std::endl;
     const auto& aircraft_config = runtime_config.aircraft;

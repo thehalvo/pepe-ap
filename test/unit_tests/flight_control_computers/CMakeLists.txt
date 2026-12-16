@@ -33,6 +33,18 @@ target_link_libraries(fcc_physical_channels_test PRIVATE
 )
 add_test(NAME fcc_physical_channels_test COMMAND fcc_physical_channels_test)
 
+add_executable(production_hardware_provider_test
+    production_hardware_provider_test.cpp
+)
+target_link_libraries(production_hardware_provider_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    autopilot_system
+)
+add_test(NAME production_hardware_provider_test
+         COMMAND production_hardware_provider_test)
+
 add_executable(fcc_fms_navigation_interface_test
     fcc_fms_navigation_interface_test.cpp
 )
@@ -234,6 +246,9 @@ target_link_libraries(afdm_fcc_command_interface_test PRIVATE
 )
 add_test(NAME afdm_fcc_command_interface_test
          COMMAND afdm_fcc_command_interface_test)
+# The forked director cannot initialize native audio services on macOS.
+set_tests_properties(afdm_fcc_command_interface_test PROPERTIES
+    ENVIRONMENT "AP_AUDIO_BACKEND=simulator")
 set_property(TEST afdm_fcc_command_interface_test APPEND PROPERTY LABELS
     FR-FCC-01 FR-FCC-04 FR-FCC-05 IR-FCC-03 IR-FCC-05 SR-FCC-02 FR-AFDM-03 FR-AFDM-07 IR-AFDM-02)
 

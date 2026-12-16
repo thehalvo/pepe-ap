@@ -170,6 +170,94 @@ TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationReportsCurrentFaults)
     EXPECT_EQ(recovered_report.highest_severity, FaultSeverity::NONE);
 }
 
+TEST_F(AdvancedSensorFaultDetectionTest, FirstRecognitionUsesSourceTimeAndKeepsEvaluatorCostSeparate) {
+    RecordProperty("requirements", "SR-FCC-03");
+    const TimePoint source_time = std::chrono::steady_clock::now();
+    const TimePoint recognition_time = source_time + std::chrono::milliseconds(120);
+    SensorData sensor_data = createValidSensorData();
+    sensor_data.timestamp = recognition_time;
+    sensor_data.fault_occurrence_time = source_time;
+    sensor_data.airspeed_valid = false;
+    ControlCommands commands;
+
+    const auto first = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0, recognition_time);
+    EXPECT_TRUE(first.hasFaults());
+    EXPECT_TRUE(first.detection_time_valid);
+    EXPECT_NEAR(first.detection_time_ms, 120.0, 0.000001);
+    EXPECT_GE(first.evaluation_time_ms, 0.0);
+    EXPECT_LT(first.evaluation_time_ms, 100.0);
+
+    sensor_data.timestamp = recognition_time + std::chrono::milliseconds(20);
+    const auto repeated = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0,
+        recognition_time + std::chrono::milliseconds(30));
+    EXPECT_TRUE(repeated.hasFaults());
+    EXPECT_EQ(repeated.detection_time_ms, 0.0);
+    EXPECT_GE(repeated.evaluation_time_ms, 0.0);
+
+    const auto statistics = fault_detector_->getStatistics();
+    EXPECT_EQ(statistics.timed_discrepancies, 1U);
+    EXPECT_NEAR(statistics.max_detection_time, 120.0, 0.000001);
+    EXPECT_NEAR(statistics.avg_detection_time, 120.0, 0.000001);
+    EXPECT_FALSE(statistics.meets_100ms_requirement);
+    EXPECT_NEAR(statistics.max_evaluation_time,
+                std::max(first.evaluation_time_ms, repeated.evaluation_time_ms), 0.000001);
+    EXPECT_TRUE(statistics.meets_200ms_requirement);
+}
+
+TEST_F(AdvancedSensorFaultDetectionTest, SampleTimeBoundsRecognitionAcrossRecovery) {
+    RecordProperty("requirements", "SR-FCC-03");
+    using namespace std::chrono_literals;
+    SensorData input = createValidSensorData();
+    const auto onset = std::chrono::steady_clock::now();
+    input.timestamp = onset;
+    input.airspeed_valid = false;
+    const auto first = fault_detector_->evaluateRealtime(input, {}, 20.0, 40.0, onset + 100ms);
+    EXPECT_DOUBLE_EQ(first.detection_time_ms, 100.0);
+    EXPECT_TRUE(fault_detector_->getStatistics().meets_100ms_requirement);
+
+    input.airspeed_valid = true;
+    input.timestamp = onset + 110ms;
+    EXPECT_FALSE(fault_detector_->evaluateRealtime(input, {}, 20.0, 40.0, onset + 120ms).hasFaults());
+    input.airspeed_valid = false;
+    input.timestamp = onset + 130ms;
+    const auto next = fault_detector_->evaluateRealtime(input, {}, 20.0, 40.0, onset + 230ms + 1ns);
+    EXPECT_GT(next.detection_time_ms, 100.0);
+    const auto stats = fault_detector_->getStatistics();
+    EXPECT_EQ(stats.timed_discrepancies, 2U);
+    EXPECT_FALSE(stats.meets_100ms_requirement);
+}
+
+TEST_F(AdvancedSensorFaultDetectionTest, InvalidSourceTimeCannotClaimLatencyCompliance) {
+    RecordProperty("requirements", "SR-FCC-03");
+    SensorData sensor_data = createValidSensorData();
+    sensor_data.airspeed_valid = false;
+    sensor_data.fault_occurrence_time = TimePoint{};
+    const TimePoint detection_time = std::chrono::steady_clock::now();
+    ControlCommands commands;
+
+    const auto missing_time = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0, detection_time);
+    EXPECT_FALSE(missing_time.detection_time_valid);
+    EXPECT_EQ(missing_time.detection_time_ms, 0.0);
+    auto statistics = fault_detector_->getStatistics();
+    EXPECT_EQ(statistics.max_detection_time, 0.0);
+    EXPECT_EQ(statistics.untimed_discrepancies, 1U);
+    EXPECT_FALSE(statistics.meets_100ms_requirement);
+    EXPECT_FALSE(statistics.meets_200ms_requirement);
+
+    ASSERT_EQ(fault_detector_->initialize(), StatusCode::OK);
+    sensor_data.fault_occurrence_time = detection_time + std::chrono::milliseconds(1);
+    const auto future_time = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0, detection_time);
+    EXPECT_FALSE(future_time.detection_time_valid);
+    EXPECT_EQ(future_time.detection_time_ms, 0.0);
+    statistics = fault_detector_->getStatistics();
+    EXPECT_EQ(statistics.max_detection_time, 0.0);
+    EXPECT_FALSE(statistics.meets_100ms_requirement);
+}
+
 TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationDetectsInvalidCommands) {
     SensorData sensor_data = createValidSensorData();
     ControlCommands commands;
@@ -185,16 +273,18 @@ TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationDetectsInvalidCommand
         EXPECT_TRUE(report.hasFaults());
         EXPECT_TRUE(report.critical_control_fault);
         EXPECT_EQ(report.highest_severity, FaultSeverity::CRITICAL);
-        EXPECT_GE(report.detection_time_ms, 0.0);
-        EXPECT_LE(report.detection_time_ms, 200.0);
-        maximum_ms = std::max(maximum_ms, report.detection_time_ms);
+        EXPECT_EQ(report.detection_time_ms, 0.0);
+        EXPECT_GE(report.evaluation_time_ms, 0.0);
+        EXPECT_LE(report.evaluation_time_ms, 200.0);
+        maximum_ms = std::max(maximum_ms, report.evaluation_time_ms);
     }
     EXPECT_GT(maximum_ms, 0.0);
     EXPECT_EQ(fault_detector_->getHighestSeverity(), FaultSeverity::CRITICAL);
     const auto statistics = fault_detector_->getStatistics();
     EXPECT_EQ(statistics.critical_faults, sample_count);
-    EXPECT_GT(statistics.max_detection_time, 0.0);
-    EXPECT_NEAR(statistics.max_detection_time, maximum_ms, 0.000001);
+    EXPECT_EQ(statistics.max_detection_time, 0.0);
+    EXPECT_GT(statistics.max_evaluation_time, 0.0);
+    EXPECT_NEAR(statistics.max_evaluation_time, maximum_ms, 0.000001);
     EXPECT_TRUE(statistics.meets_200ms_requirement);
 }
 

@@ -1,4 +1,5 @@
 #include "fcc_hardware_configuration_provider.h"
+#include "../hardware_provider_registry_state.h"
 #include "control_surface_actuator_manager.h"
 #include <cmath>
 #include <mutex>
@@ -6,9 +7,6 @@
 
 namespace ap {
 namespace {
-
-std::mutex provider_mutex;
-std::shared_ptr<FCCHardwareConfigurationProvider> installed_provider;
 
 class SimulationFCCHardwareConfigurationProvider final
     : public FCCHardwareConfigurationProvider {
@@ -75,18 +73,20 @@ StatusCode FCCHardwareConfigurationProviderRegistry::install(
     if (!provider) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    std::lock_guard<std::mutex> lock(provider_mutex);
-    if (installed_provider) {
+    auto& registry = detail::hardwareProviderRegistryState();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    if (registry.fcc_provider) {
         return StatusCode::ALREADY_INITIALIZED;
     }
-    installed_provider = std::move(provider);
+    registry.fcc_provider = std::move(provider);
     return StatusCode::SUCCESS;
 }
 
 std::shared_ptr<FCCHardwareConfigurationProvider>
 FCCHardwareConfigurationProviderRegistry::get() {
-    std::lock_guard<std::mutex> lock(provider_mutex);
-    return installed_provider;
+    auto& registry = detail::hardwareProviderRegistryState();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    return registry.fcc_provider;
 }
 
 std::shared_ptr<FCCHardwareConfigurationProvider>

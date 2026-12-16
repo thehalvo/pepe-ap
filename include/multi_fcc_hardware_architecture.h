@@ -367,6 +367,10 @@ public:
     
     ~MultiFCCHardwareArchitecture();
     
+    // Check the entire set before registering providers or starting a processor.
+    static StatusCode validateChannelConfigurations(
+        const std::vector<FCCHardwareConfig>& configs, FCCHardwareExecutionMode mode);
+
     /**
      * @brief Initialize all FCC hardware instances
      * @param configs Hardware configurations for each instance
@@ -541,6 +545,11 @@ private:
     
     // Voting and fault detection
     std::unique_ptr<class ByzantineFaultTolerantVoter> voter_;
+
+    // The local control law can corroborate one response but cannot issue a vote.
+    std::unique_ptr<FCCChannel> command_reference_channel_;
+    bool command_reference_stream_trustworthy_ = false;
+    bool disagreement_alert_latched_ = false;
     
     // Synchronization
     mutable std::mutex mutex_;

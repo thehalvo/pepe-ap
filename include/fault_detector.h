@@ -46,7 +46,7 @@ struct FaultStatus {
  * - Control loop health monitoring and anomaly detection  
  * - Timing constraint violation detection
  * - Cross-channel comparison for redundant systems
- * - Input data discrepancy detection within 200ms
+ * - Input data discrepancy detection within 100 ms
  * - Continuous monitoring of flight envelope parameters
  * - Built-in self-tests and sensor redundancy management
  * - Innovation-based fault detection using Kalman filter residuals
@@ -59,11 +59,15 @@ public:
     static constexpr double SENSOR_TOLERANCE_AIRSPEED = 5.0;
     static constexpr double SENSOR_TOLERANCE_ALTITUDE = 100.0;
     static constexpr double SENSOR_TOLERANCE_ATTITUDE = 2.0;
+    static constexpr Milliseconds MAX_SENSOR_DISCREPANCY_DETECTION_TIME_MS = 100.0;
 
     struct RealtimeFaultReport {
         uint64_t fault_flags = 0;
         FaultSeverity highest_severity = FaultSeverity::NONE;
+        // Detection latency is recorded only on the first observation of a discrepancy.
         Milliseconds detection_time_ms = 0.0;
+        Milliseconds evaluation_time_ms = 0.0;
+        bool detection_time_valid = true;
         bool critical_control_fault = false;
 
         bool hasFaults() const noexcept {
@@ -109,7 +113,13 @@ public:
     RealtimeFaultReport evaluateRealtime(const SensorData& sensor_data,
                                          const ControlCommands& commands,
                                          Milliseconds cycle_time,
-                                         double cpu_utilization) noexcept;
+                                         double cpu_utilization,
+                                         TimePoint detection_time = TimePoint{}) noexcept;
+
+    RealtimeFaultReport recordInputDiscrepancy(
+        TimePoint source_time,
+        TimePoint detection_time = TimePoint{}) noexcept;
+    void clearInputDiscrepancy() noexcept;
     
     /**
      * @brief Get all active faults
@@ -158,7 +168,12 @@ public:
         uint32_t isolation_events = 0;
         Milliseconds max_detection_time = 0.0;
         Milliseconds avg_detection_time = 0.0;
+        uint64_t timed_discrepancies = 0;
+        uint64_t untimed_discrepancies = 0;
+        Milliseconds max_evaluation_time = 0.0;
+        Milliseconds avg_evaluation_time = 0.0;
         bool meets_200ms_requirement = true;
+        bool meets_100ms_requirement = true;
     };
     
     FaultStatistics getStatistics() const;
@@ -224,6 +239,10 @@ public:
     StatusCode runBuiltInTests();
 
 private:
+    void recordDetectionLatency(RealtimeFaultReport& report,
+                                TimePoint source_time,
+                                TimePoint detection_time) noexcept;
+
     /**
      * @brief Detect sensor faults
      * @param sensor_data Sensor data to check
@@ -415,6 +434,12 @@ private:
     std::atomic<uint64_t> realtime_detection_samples_{0};
     std::atomic<uint64_t> realtime_detection_time_sum_ns_{0};
     std::atomic<uint64_t> realtime_max_detection_time_ns_{0};
+    std::atomic<uint64_t> realtime_invalid_detection_samples_{0};
+    std::atomic<uint64_t> realtime_evaluation_samples_{0};
+    std::atomic<uint64_t> realtime_evaluation_time_sum_ns_{0};
+    std::atomic<uint64_t> realtime_max_evaluation_time_ns_{0};
+    std::atomic<uint64_t> realtime_active_sensor_fault_flags_{0};
+    std::atomic<bool> realtime_input_discrepancy_latched_{false};
     std::chrono::steady_clock::time_point last_check_time_;
     
     // Sensor data history for trend analysis (circular buffer)

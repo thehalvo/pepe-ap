@@ -26,12 +26,24 @@ add_library(fcc STATIC
     actuator_deep_bit.cpp
     multi_fcc_hardware_architecture.cpp
     fcc_hardware_configuration_provider.cpp
+    production_hardware_providers.cpp
     cross_channel_data_link.cpp
     physical_channel_separation.cpp
     fcc_fms_navigation_interface.cpp
     fcc_fms_arinc429_protocol.cpp
     fcc_memory_protection_controller.cpp
 )
+
+set(AP_FCC_BOARD_PACKAGE_SOURCE "" CACHE FILEPATH
+    "Build time source defining ap::createLinkedProductionFCCBoardPackage")
+if(AP_FCC_BOARD_PACKAGE_SOURCE)
+    if(NOT EXISTS "${AP_FCC_BOARD_PACKAGE_SOURCE}")
+        message(FATAL_ERROR "AP_FCC_BOARD_PACKAGE_SOURCE does not exist")
+    endif()
+    target_sources(fcc PRIVATE "${AP_FCC_BOARD_PACKAGE_SOURCE}")
+else()
+    target_sources(fcc PRIVATE production_fcc_board_package_unavailable.cpp)
+endif()
 
 # Add include path for this component
 target_include_directories(fcc

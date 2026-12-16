@@ -425,6 +425,18 @@ FCCChannelVote RedundancyManager::processControlVote(
     for (int channel_id : active_channels) {
         cross_channel_data.push_back(channels_[channel_id]->getCrossChannelData());
     }
+
+    if (channel_commands.size() == 2 &&
+        !performDualRedundantCrossCheck(channel_commands, active_channels)) {
+        // With no independent reference, neither health scores nor failover can break a tie.
+        performEnhancedCrossChannelComparison(cross_channel_data, active_channels);
+        timing_monitor_.endTiming(timing_handle);
+        normal_operation_ = false;
+        FCCChannelVote unresolved_vote;
+        unresolved_vote.input_sequence = input_sequence;
+        unresolved_vote.failover_count = failover_state_.failover_count;
+        return unresolved_vote;
+    }
     
     // Perform comprehensive fault detection with timing
     performFaultDetectionWithTiming(channel_commands, cross_channel_data, 
@@ -681,22 +693,8 @@ ControlCommands RedundancyManager::voteOnCommands(
         return selected;
     }
     
-    // Dual Redundant System: Enhanced cross-channel comparison and selection
-    bool cross_check_passed = performDualRedundantCrossCheck(commands, active_channels);
-    
-    if (cross_check_passed) {
-        // Commands match, use dual-redundant averaging with health weighting
-        AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
-                    "Commands match within thresholds, using dual-redundant averaging");
-        
-        return performDualRedundantSelection(commands, active_channels);
-    } else {
-        // Commands don't match - perform dual-redundant fault isolation
-        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                      "Commands do not match, performing dual-redundant fault isolation");
-        
-        return performDualRedundantFaultIsolation(commands, active_channels, contributors);
-    }
+    // The pair passed the command comparison before failover processing.
+    return performDualRedundantSelection(commands, active_channels);
 }
 
 void RedundancyManager::detectChannelFailures(
@@ -1126,89 +1124,6 @@ ControlCommands RedundancyManager::performDualRedundantSelection(
     return weighted_avg;
 }
 
-ControlCommands RedundancyManager::performDualRedundantFaultIsolation(
-    const std::vector<ControlCommands>& commands,
-    const std::vector<int>& active_channels,
-    uint32_t& contributors) {
-    
-    AP_REQUIREMENT_VERIFY("FCC-1.3.4", certification::VerificationStatus::VERIFIED,
-        "Dual redundant fault isolation and healthy channel selection");
-    
-    if (commands.size() != 2) {
-        // Fall back to healthiest channel selection
-        return selectHealthiestChannelCommand(commands, active_channels);
-    }
-    
-    // For dual-redundant system, we need additional logic to determine which channel is faulty
-    double health_a = channels_[active_channels[0]]->getHealth();
-    double health_b = channels_[active_channels[1]]->getHealth();
-    
-    // Calculate command deviations to detect outliers
-    double elevator_dev = std::abs(commands[0].elevator - commands[1].elevator);
-    double aileron_dev = std::abs(commands[0].aileron - commands[1].aileron);
-    double rudder_dev = std::abs(commands[0].rudder - commands[1].rudder);
-    double throttle_dev = std::abs(commands[0].throttle - commands[1].throttle);
-    
-    double max_deviation = std::max({elevator_dev, aileron_dev, rudder_dev, throttle_dev});
-    
-    // If deviation is very large, degrade the health of the less healthy channel
-    const double large_deviation_threshold = 0.3;  // 30% deviation
-    if (max_deviation > large_deviation_threshold) {
-        if (health_a < health_b) {
-            channels_[active_channels[0]]->degradeHealth(15.0);
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "Large command deviation detected, degrading Channel " + 
-                          std::to_string(active_channels[0]));
-        } else {
-            channels_[active_channels[1]]->degradeHealth(15.0);
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "Large command deviation detected, degrading Channel " + 
-                          std::to_string(active_channels[1]));
-        }
-    }
-    
-    // Select command from the healthier channel
-    if (health_a > health_b) {
-        contributors = FCCChannelVote::channelBit(active_channels[0]);
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                   "Dual-redundant fault isolation: Selected Channel " + 
-                   std::to_string(active_channels[0]) + " (health: " + 
-                   std::to_string(health_a) + "% vs " + std::to_string(health_b) + "%)");
-        return commands[0];
-    } else {
-        contributors = FCCChannelVote::channelBit(active_channels[1]);
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                   "Dual-redundant fault isolation: Selected Channel " + 
-                   std::to_string(active_channels[1]) + " (health: " + 
-                   std::to_string(health_b) + "% vs " + std::to_string(health_a) + "%)");
-        return commands[1];
-    }
-}
-
-ControlCommands RedundancyManager::selectHealthiestChannelCommand(
-    const std::vector<ControlCommands>& commands,
-    const std::vector<int>& active_channels) {
-    
-    // Find the healthiest channel
-    int healthiest_channel_index = 0;
-    double highest_health = -1.0;
-    
-    for (size_t i = 0; i < active_channels.size(); i++) {
-        double health = channels_[active_channels[i]]->getHealth();
-        if (health > highest_health) {
-            highest_health = health;
-            healthiest_channel_index = i;
-        }
-    }
-    
-    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                  "Selected healthiest channel " + 
-                  std::to_string(active_channels[healthiest_channel_index]) + 
-                  " with health " + std::to_string(highest_health) + "%");
-    
-    return commands[healthiest_channel_index];
-}
-
 bool RedundancyManager::performDualRedundantCrossCheck(
     const std::vector<ControlCommands>& commands,
     const std::vector<int>& active_channels) {
@@ -1293,11 +1208,6 @@ bool RedundancyManager::performFaultDetectionWithTiming(
     // Perform enhanced cross-channel comparison if we have the data
     if (!cross_channel_data.empty() && cross_channel_data.size() == commands.size()) {
         performEnhancedCrossChannelComparison(cross_channel_data, active_channels);
-    }
-    
-    // For dual-redundant systems, use specialized cross-check
-    if (commands.size() == 2) {
-        performDualRedundantCrossCheck(commands, active_channels);
     }
     
     // Verify timing requirement

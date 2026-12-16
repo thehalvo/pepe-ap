@@ -722,27 +722,6 @@ private:
         const std::vector<int>& active_channels);
     
     /**
-     * @brief Perform dual-redundant fault isolation and selection
-     * @param commands Vector of control commands from each channel
-     * @param active_channels Vector of active channel IDs
-     * @return Control commands from the healthier channel
-     */
-    ControlCommands performDualRedundantFaultIsolation(
-        const std::vector<ControlCommands>& commands,
-        const std::vector<int>& active_channels,
-        uint32_t& contributors);
-    
-    /**
-     * @brief Select command from the healthiest channel (fallback method)
-     * @param commands Vector of control commands from each channel
-     * @param active_channels Vector of active channel IDs
-     * @return Control commands from the healthiest channel
-     */
-    ControlCommands selectHealthiestChannelCommand(
-        const std::vector<ControlCommands>& commands,
-        const std::vector<int>& active_channels);
-    
-    /**
      * @brief Perform enhanced dual-redundant cross-check with precise thresholds
      * @param commands Vector of control commands from each channel
      * @param active_channels Vector of active channel IDs

@@ -27,15 +27,33 @@ void reportPartitionFailure(
 }
 
 TEST(ARINC653FCCSafeStateIntegrationTest, PartitionFailuresEnterFCCSafeState) {
+    RecordProperty("requirements", "SR-FCC-01 SR-FCC-09");
     autopilot::arinc653::ActiveHealthMonitor health_monitor(nullptr);
     ASSERT_TRUE(health_monitor.initialize(testHealthMonitorConfig()));
 
     ap::FlightControlComputer fcc(50.0);
     ASSERT_EQ(fcc.initialize(), ap::StatusCode::SUCCESS);
+
+    EXPECT_EQ(
+        fcc.connectARINC653HealthMonitor(
+            health_monitor, {{0, 0}, {1, 1}, {2, 2}}),
+        ap::StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_FALSE(fcc.isARINC653HealthMonitorConnected());
+
     ASSERT_EQ(
         fcc.connectARINC653HealthMonitor(health_monitor, {{0, 0}, {1, 1}}),
         ap::StatusCode::SUCCESS);
     EXPECT_TRUE(fcc.isARINC653HealthMonitorConnected());
+
+    EXPECT_EQ(
+        fcc.connectARINC653HealthMonitor(
+            health_monitor, {{0, 0}, {1, 1}, {2, 2}}),
+        ap::StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_TRUE(fcc.isARINC653HealthMonitorConnected());
+
+    reportPartitionFailure(health_monitor, 2);
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_EQ(fcc.getSafeStateMonitor()->getFailedChannelCount(), 0);
 
     reportPartitionFailure(health_monitor, 0);
     EXPECT_FALSE(fcc.isInSafeState());

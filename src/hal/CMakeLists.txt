@@ -4,6 +4,7 @@ find_package(Eigen3 REQUIRED NO_MODULE)
 # Hardware Abstraction Layer (HAL) library
 add_library(hal STATIC
     hal_base.cpp
+    ../hardware_provider_registry_state.cpp
     board_support_package.cpp
     sensor_hal_interface.cpp
     arinc_hal_interface.cpp

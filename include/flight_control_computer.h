@@ -1502,7 +1502,10 @@ private:
                                     std::size_t index);
     StatusCode updatePublishedChannelInput(const SensorData& published,
                                            const SensorData& channel_data);
-    StatusCode rejectSensorInput(StatusCode status);
+    void recordSensorRejection(StatusCode status, std::optional<TimePoint> discrepancy_occurrence_time);
+    StatusCode rejectSensorInput(
+        StatusCode status,
+        std::optional<TimePoint> discrepancy_occurrence_time = std::nullopt);
     
     /**
      * @brief Check hardware status of FCC components
@@ -1659,7 +1662,6 @@ private:
     uint32_t recorded_health_failures_{0};
     int recorded_active_channels_{0};
     uint64_t recorded_fault_flags_{0};
-    std::atomic<bool> fault_detector_timing_event_latched_{false};
     std::atomic<int64_t> timing_violation_time_ms_{0};
     FCCSafetyEventRecorder safety_event_recorder_;
     

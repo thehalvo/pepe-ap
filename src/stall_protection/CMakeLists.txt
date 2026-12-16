@@ -30,6 +30,13 @@ add_library(stall_protection STATIC
     # enhanced_predictive_stall_detector.cpp  # Temporarily disabled due to missing machine_learning.h
 )
 
+# The FCC runs the full Bayesian prediction within its 8 ms command deadline.
+# Retain debug symbols, assertions and coverage for the timed Debug tests.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE bayesian_stall_confidence_model.cpp
+        APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Debug>:-O2>")
+endif()
+
 # Add include path for this component
 target_include_directories(stall_protection
     PUBLIC
