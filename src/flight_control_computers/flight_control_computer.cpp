@@ -45,7 +45,6 @@
 #include <limits>
 #include <numeric>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -209,11 +208,7 @@ struct FlightControlComputer::ActuatorDispatcher {
     }
 
     bool permitted(TimePoint deadline) const {
-        return fcc.running_.load(std::memory_order_acquire) &&
-               !fcc.watchdog_timeout_latched_->load(std::memory_order_acquire) &&
-               !fcc.memory_protection_failure_handled_.load(std::memory_order_acquire) &&
-               fcc.memory_protection_controller_->isProtectionEnabled() &&
-               std::chrono::steady_clock::now() < deadline;
+        return pathAvailable() && std::chrono::steady_clock::now() < deadline;
     }
 
     // The caller owns this release. The timer holds mutex through expiry.
@@ -221,7 +216,8 @@ struct FlightControlComputer::ActuatorDispatcher {
     template<class Permit>
     Result send(const ControlCommands& commands, const AircraftState& state,
                 bool trusted_state, FCCActuatorSource source, uint32_t channels,
-                int failover_count, uint32_t event_cycle, const Permit& permit) {
+                std::optional<int> software_failover_count, uint32_t event_cycle,
+                const Permit& permit) {
         Result result;
         if (!commands.valid || !permit()) return result;
         const auto frame = fcc.control_surface_mixer_->mix(
@@ -229,8 +225,9 @@ struct FlightControlComputer::ActuatorDispatcher {
         const bool safe = source == FCCActuatorSource::SAFE_STATE;
         const bool transfer = last_source == FCCActuatorSource::NONE
             ? channels != 3U
-            : last_source != source || (!safe && (last_channels != channels ||
-                failover_count != fcc.last_physical_failover_count_));
+            : last_source != source || (!safe &&
+                (last_channels != channels ||
+                 software_failover_count != last_software_failover_count));
         const bool physical = fcc.physical_actuators_[0] != nullptr ||
                               fcc.physical_actuators_[1] != nullptr;
         const int preferred = fcc.active_actuator_channel_.load() == 1 ? 1 : 0;
@@ -290,17 +287,25 @@ struct FlightControlComputer::ActuatorDispatcher {
         return result;
     }
 
-    void acknowledge(const FCCActuatorDelivery& accepted, int failover_count) {
+    void acknowledge(const FCCActuatorDelivery& accepted,
+                     std::optional<int> software_failover_count = std::nullopt) {
         if (accepted.actuator_channel >= 0) fcc.active_actuator_channel_ = accepted.actuator_channel;
         if (accepted.source == FCCActuatorSource::CHANNEL_VOTE) {
             last_channels = accepted.channel_mask;
-            fcc.last_physical_failover_count_ = failover_count;
+            last_software_failover_count = software_failover_count;
         }
         last_source = accepted.source;
         fcc.actuator_delivery_ = accepted;
     }
 
 private:
+    bool pathAvailable() const {
+        return fcc.running_.load(std::memory_order_acquire) &&
+               !fcc.watchdog_timeout_latched_->load(std::memory_order_acquire) &&
+               !fcc.memory_protection_failure_handled_.load(std::memory_order_acquire) &&
+               fcc.memory_protection_controller_->isProtectionEnabled();
+    }
+
     void monitor() {
 #if defined(__APPLE__)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -309,12 +314,13 @@ private:
         while (!stopping) {
             wakeup.wait(lock, [this] { return stopping || armed; });
             if (stopping) break;
-            const auto release = cycle;
-            const auto deadline = due;
-            if (!wakeup.wait_until(lock, deadline, [this, release, deadline] {
-                    return stopping || !armed || cycle != release || due != deadline;
-                })) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= due) {
                 expire();
+            } else {
+                // Bound timer coalescing while a release is outstanding. Recheck
+                // ownership and the current deadline after every wakeup.
+                wakeup.wait_until(lock, std::min(due, now + std::chrono::milliseconds(1)));
             }
         }
     }
@@ -322,7 +328,9 @@ private:
     void expire() {
         armed = false;
         claimed = true;
-        if (!permitted(expires)) return;
+        if (!pathAvailable()) return;
+        // Latch a late wakeup even if the original dispatch budget has elapsed.
+        // The send permit still prevents a command after that deadline.
         const auto now = std::chrono::steady_clock::now();
         fcc.control_recovery_ready_ = false;
         fcc.timing_violation_time_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -335,7 +343,8 @@ private:
         const auto configured_target = fcc.control_surface_mixer_->convertSafeStateCommands(
             fcc.safe_state_behavior_.commands);
         const auto result = send(configured_target, AircraftState{}, false,
-            FCCActuatorSource::SAFE_STATE, 0U, 0, static_cast<uint32_t>(cycle), permit);
+            FCCActuatorSource::SAFE_STATE, 0U, std::nullopt,
+            static_cast<uint32_t>(cycle), permit);
         using Elapsed = std::chrono::duration<double, std::milli>;
         fcc.safety_event_recorder_.tryRecord({
             FCCSafetyEventCode::ACTUATOR_DEADLINE_TRANSFER, static_cast<uint32_t>(cycle),
@@ -356,7 +365,7 @@ private:
         accepted.command_time = result.command_time;
         accepted.accepted_at = result.accepted_at;
         accepted.valid_until = result.accepted_at + std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS);
-        acknowledge(accepted, 0);
+        acknowledge(accepted);
     }
 
     FlightControlComputer& fcc;
@@ -372,6 +381,7 @@ private:
     TimePoint expires{};
     uint32_t last_channels = 0;
     FCCActuatorSource last_source = FCCActuatorSource::NONE;
+    std::optional<int> last_software_failover_count;
     std::array<bool, 2> path_requires_transfer_{};
 };
 
@@ -781,8 +791,6 @@ StatusCode FlightControlComputer::initialize() {
                     "Failed to initialize redundancy manager");
         return status;
     }
-    last_physical_failover_count_ =
-        redundancy_manager_->getFailoverCount();
     
     // Initialize the fault detector
     status = fault_detector_->initialize();
@@ -1443,7 +1451,48 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
 
     std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
 
-    return updateSensorDataInternal(data, nullptr);
+    if (publication_required_) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
+    if (sensorDataIsFusedEstimate(data)) {
+        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
+                     "Fused input requires a publication with independent sources");
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
+                         "FlightControlComputer", "rejectedFusedEstimate");
+        return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+    }
+
+    SensorData data_copy = data;
+    if (data_copy.timestamp == TimePoint()) {
+        data_copy.timestamp = std::chrono::steady_clock::now();
+    }
+
+    const SensorData normalized_data = normalizeSensorData(data_copy);
+    const bool sensor_data_valid = validateSensorReasonableness(
+        normalized_data, previous_sensor_data_);
+
+    if (!sensor_data_valid) {
+        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
+                     "Rejected sensor sample at FCC input; safe fallback remains active");
+        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
+                         "FlightControlComputer", "rejectedSensorSample");
+        return rejectSensorInput(
+            StatusCode::ERROR_SENSOR_FAILURE,
+            data.fault_occurrence_time.value_or(data.timestamp));
+    }
+
+    acceptSensorInput(normalized_data, {});
+    fault_detector_->clearInputDiscrepancy();
+    return StatusCode::OK;
+}
+
+void FlightControlComputer::acceptSensorInput(
+    const SensorData& selected, std::vector<SensorData>&& channels) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    current_sensor_data_ = selected;
+    channel_sensor_data_ = std::move(channels);
+    sensor_input_rejected_ = false;
+    capturePendingTargetsUnlocked();
 }
 
 StatusCode FlightControlComputer::updateRedundantSensorData(
@@ -1457,14 +1506,23 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
         return rejectSensorInput(StatusCode::ERROR_INVALID_PARAMETER);
     }
 
-    std::set<std::string> source_ids;
+    AP_REQUIREMENT_TRACE("SR-FCC-04", "Retain the validated source identity during fallback");
+    const SensorData* primary = &channel_data[0];
+    const SensorData* secondary = &channel_data[1];
+    if (primary->fusion_metadata.source_id == secondary->fusion_metadata.source_id) {
+        return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+    }
     for (const auto& sample : channel_data) {
-        const std::string& source_id = sample.fusion_metadata.source_id;
-        if (source_id.empty() || !source_ids.insert(source_id).second ||
-            sensorDataIsFusedEstimate(sample) ||
+        if (sample.fusion_metadata.source_id.empty() || sensorDataIsFusedEstimate(sample) ||
             sample.origin != SensorDataOrigin::VALIDATED_SENSOR_SELECTION ||
-            sample.fusion_metadata.origin !=
-                SensorDataOrigin::VALIDATED_SENSOR_SELECTION) {
+            sample.fusion_metadata.origin != SensorDataOrigin::VALIDATED_SENSOR_SELECTION) {
+            return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+        }
+    }
+    if (const auto sources = getConfiguredSensorSourceIds()) {
+        if (primary->fusion_metadata.source_id == sources->back()) std::swap(primary, secondary);
+        if (primary->fusion_metadata.source_id != sources->front() ||
+            secondary->fusion_metadata.source_id != sources->back()) {
             return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
         }
     }
@@ -1476,34 +1534,45 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
             sample.timestamp > TimePoint{} && now >= sample.timestamp &&
             now - sample.timestamp <= std::chrono::milliseconds(100);
     };
-    const bool primary_valid = complete_sample(channel_data[0]);
-    const bool secondary_valid = complete_sample(channel_data[1]);
-    if ((!primary_valid && !secondary_valid) ||
-        (primary_valid && secondary_valid &&
-         !criticalMeasurementsAgree(channel_data[0].state, channel_data[1].state))) {
+    std::vector<SensorData> ordered;
+    ordered.reserve(2);
+    ordered.push_back(normalizeSensorData(*primary));
+    ordered.push_back(normalizeSensorData(*secondary));
+    const bool primary_complete = complete_sample(ordered[0]);
+    const bool secondary_complete = complete_sample(ordered[1]);
+    if (primary_complete && secondary_complete &&
+        !criticalMeasurementsAgree(ordered[0].state, ordered[1].state)) {
         return rejectSensorInput(
-            StatusCode::ERROR_SENSOR_FAILURE,
-            discrepancyOccurrenceTime(channel_data[0], channel_data[1]));
+            StatusCode::ERROR_SENSOR_FAILURE, discrepancyOccurrenceTime(*primary, *secondary));
     }
 
-    // Report either rejected source without invalidating a usable peer.
-    if (primary_valid != secondary_valid) {
-        const auto& rejected = channel_data[primary_valid ? 1 : 0];
+    // Keep instrument offsets out of the measured rate when the source changes.
+    const auto validate_channel = [&](size_t index, bool complete) {
+        auto& sample = ordered[index];
+        auto& history = previous_channel_data_[index];
+        if (history.fusion_metadata.source_id != sample.fusion_metadata.source_id) {
+            history = {};
+        }
+        sample.fusion_metadata.valid = complete && validateSensorReasonableness(sample, history);
+        return sample.fusion_metadata.valid;
+    };
+    const bool secondary_valid = validate_channel(1, secondary_complete);
+    const bool primary_valid = validate_channel(0, primary_complete);
+    if (!primary_valid && !secondary_valid) {
+        return rejectSensorInput(
+            StatusCode::ERROR_SENSOR_FAILURE, discrepancyOccurrenceTime(*primary, *secondary));
+    }
+    if (primary_valid && secondary_valid) {
+        fault_detector_->clearInputDiscrepancy();
+    } else {
+        const auto& rejected = ordered[primary_valid ? 1 : 0];
         recordSensorRejection(StatusCode::ERROR_SENSOR_FAILURE,
                               rejected.fault_occurrence_time.value_or(rejected.timestamp));
     }
-    const SensorData* selected = &channel_data[primary_valid ? 0 : 1];
-    auto status = updateSensorDataInternal(*selected, &channel_data);
-    if (primary_valid && secondary_valid) {
-        if (status == StatusCode::OK) {
-            fault_detector_->clearInputDiscrepancy();
-        } else {
-            selected = &channel_data[1];
-            status = updateSensorDataInternal(*selected, &channel_data);
-        }
-    }
-    if (status == StatusCode::OK && accepted_sample) *accepted_sample = *selected;
-    return status;
+    const auto& selected = ordered[primary_valid ? 0 : 1];
+    if (accepted_sample) *accepted_sample = selected;
+    acceptSensorInput(selected, std::move(ordered));
+    return StatusCode::OK;
 }
 
 void FlightControlComputer::recordSensorRejection(
@@ -1731,6 +1800,12 @@ std::optional<AircraftState> FlightControlComputer::getPublishedAircraftState() 
     return snapshot;
 }
 
+std::optional<std::array<std::string, 2>>
+FlightControlComputer::getConfiguredSensorSourceIds() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return configured_sensor_sources_;
+}
+
 bool FlightControlComputer::validatePublicationChannel(
     const SensorData& published, const SensorData& raw, std::size_t index) {
     auto& history = previous_channel_data_[index];
@@ -1778,12 +1853,17 @@ StatusCode FlightControlComputer::setMultiFCCHardwareArchitecture(
         architecture->getHealthyInstanceCount() != 2) {
         return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     }
+    const auto primary = architecture->getInstance(0);
+    const auto secondary = architecture->getInstance(1);
+    if (!primary || !secondary) return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
     std::lock_guard<std::mutex> lock(data_mutex_);
     if (running_ || control_surface_actuator_manager_initialized_.load()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "Cannot replace FCC hardware after binding the actuator paths");
         return StatusCode::ALREADY_INITIALIZED;
     }
+    configured_sensor_sources_ = std::array<std::string, 2>{
+        primary->getConfig().sensor_source_id, secondary->getConfig().sensor_source_id};
     multi_fcc_architecture_ = std::move(architecture);
     return StatusCode::OK;
 }
@@ -1812,54 +1892,6 @@ StatusCode FlightControlComputer::setPhysicalChannelConfigurations(
         return StatusCode::ALREADY_INITIALIZED;
     }
     physical_channel_configurations_ = configurations;
-    return StatusCode::OK;
-}
-
-StatusCode FlightControlComputer::updateSensorDataInternal(
-    const SensorData& data,
-    const std::vector<SensorData>* channel_data) {
-
-    if (publication_required_) {
-        return StatusCode::ERROR_INVALID_SOURCE;
-    }
-    if (sensorDataIsFusedEstimate(data)) {
-        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
-                     "Fused input requires a publication with independent sources");
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
-                         "FlightControlComputer", "rejectedFusedEstimate");
-        return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
-    }
-    
-    SensorData data_copy = data;
-    if (data_copy.timestamp == TimePoint()) {
-        data_copy.timestamp = std::chrono::steady_clock::now();
-    }
-
-    const SensorData normalized_data = normalizeSensorData(data_copy);
-    const bool sensor_data_valid = validateSensorReasonableness(
-        normalized_data, previous_sensor_data_);
-
-    if (!sensor_data_valid) {
-        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
-                     "Rejected sensor sample at FCC input; safe fallback remains active");
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
-                         "FlightControlComputer", "rejectedSensorSample");
-        return rejectSensorInput(
-            StatusCode::ERROR_SENSOR_FAILURE,
-            data.fault_occurrence_time.value_or(data.timestamp));
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        current_sensor_data_ = normalized_data;
-        channel_sensor_data_ = channel_data
-            ? *channel_data
-            : std::vector<SensorData>{};
-        sensor_input_rejected_ = false;
-        capturePendingTargetsUnlocked();
-    }
-
-    if (!channel_data) fault_detector_->clearInputDiscrepancy();
     return StatusCode::OK;
 }
 
@@ -2695,6 +2727,15 @@ void FlightControlComputer::controlLoop() {
             }
         }
 
+        // Confirmed hardware faults still require isolation when no vote was possible.
+        if (multi_fcc_architecture && redundancy_manager_ &&
+            redundancy_manager_->synchronizeHardwareFailures(
+                multi_fcc_architecture->getDuplexFailureTimes(),
+                vote.commands.valid ? vote.contributors : 0U) ==
+                HardwareIsolationResult::DEADLINE_VIOLATION) {
+            checkAndEnterSafeState(SafeStateEntryCondition::CONTROL_PATH_FAILURE);
+        }
+
         if (runtime_checkpoint() && !actuator_dispatcher_->timedOut() && commands.valid && !isInSafeState() &&
             input_current(steady_clock::now())) {
             commands = applyProtectionCommands(commands, sensor_data.state, protection, event_cycle);
@@ -2764,10 +2805,16 @@ void FlightControlComputer::controlLoop() {
             if (running_) checkAndEnterSafeState(SafeStateEntryCondition::TIMING_VIOLATION);
         } else {
             ActuatorDispatcher::Result result;
+            const std::optional<int> software_failover_count =
+                source == FCCActuatorSource::CHANNEL_VOTE &&
+                        multi_fcc_architecture == nullptr
+                    ? std::optional<int>{vote.failover_count}
+                    : std::nullopt;
             if (commands.valid && (safe_request || director_current())) {
                 result = actuator_dispatcher_->send(commands, sensor_data.state,
-                    trusted_state, source, channel_mask, vote.failover_count,
-                    event_cycle, commit_permitted);
+                    trusted_state, source, channel_mask,
+                    software_failover_count, event_cycle,
+                    commit_permitted);
             }
             if (result.failed && runtime_checkpoint()) {
                 healthy_ = false;
@@ -2817,7 +2864,8 @@ void FlightControlComputer::controlLoop() {
                     accepted.valid_until = std::min(
                         accepted.valid_until, controlInputDeadline(sensor_data));
                 }
-                actuator_dispatcher_->acknowledge(accepted, vote.failover_count);
+                actuator_dispatcher_->acknowledge(
+                    accepted, software_failover_count);
                 autopilot_commands_ = safe_request ? ControlCommands{} : vote.commands;
                 control_commands_ = trusted_state ? commands : ControlCommands{};
             } else if (running_) {
@@ -3289,16 +3337,17 @@ void FlightControlComputer::performHealthCheck(uint32_t cycle_id, uint32_t avail
     if (!BITScheduler::getInstance().getBITStatus()) failures |= Failure::BIT;
     if (!control_law_) failures |= Failure::SUBCOMPONENT | Failure::CONTROL_LAW_MISSING;
     if (!fault_detector_) failures |= Failure::SUBCOMPONENT | Failure::FAULT_DETECTOR_MISSING;
+    // The active voter supplies this mask after external partition exclusions.
+    // Loss of redundancy is reportable even when the survivor can still vote.
     const int active_channels = static_cast<int>((available_channels & 1U) != 0U) +
                                 static_cast<int>((available_channels & 2U) != 0U);
-    if (active_channels == 0 || (!multi_fcc_architecture_ && !redundancy_manager_)) {
+    if (active_channels == 0) {
         failures |= Failure::SUBCOMPONENT | Failure::REDUNDANCY_MANAGER_UNHEALTHY;
     }
-    // The surviving channel still has to produce a valid vote and receive acceptance.
     healthy_.store(failures == 0 && !memory_protection_failure_handled_.load(),
                    std::memory_order_release);
-    if (active_channels < 2 ||
-        (!multi_fcc_architecture_ && redundancy_manager_ && !redundancy_manager_->isNormal())) {
+    const auto* software_voter = multi_fcc_architecture_ ? nullptr : redundancy_manager_.get();
+    if (active_channels < 2 || (software_voter && !software_voter->isNormal())) {
         failures |= Failure::REDUNDANCY;
     }
     const bool system_healthy = failures == 0;
@@ -7936,11 +7985,6 @@ bool FlightControlComputer::safeStateRecoveryCheck() {
         memory_protection_failure_handled_.load(std::memory_order_acquire)) {
         return false;
     }
-    // Check if channels have recovered sufficiently for safe recovery
-    if (!redundancy_manager_) {
-        return false;
-    }
-
     if (timing_violation_latched_.load(std::memory_order_acquire)) {
         const int64_t violation_time_ms =
             timing_violation_time_ms_.load(std::memory_order_relaxed);
@@ -7953,16 +7997,6 @@ bool FlightControlComputer::safeStateRecoveryCheck() {
         }
     }
 
-    // System must be in at least degraded health (not failed)
-    SystemHealth sys_health = multi_fcc_architecture_
-        ? (multi_fcc_architecture_->meetsRedundancyRequirements()
-            ? SystemHealth::HEALTHY : SystemHealth::FAILED)
-        : redundancy_manager_->getSystemHealth();
-    if (sys_health == SystemHealth::FAILED) {
-        return false;
-    }
-
-    // Need at least one healthy channel
     if (safe_state_monitor_) {
         int healthy = safe_state_monitor_->getHealthyChannelCount();
         int failed = safe_state_monitor_->getFailedChannelCount();
@@ -7978,9 +8012,15 @@ bool FlightControlComputer::safeStateRecoveryCheck() {
         }
     }
 
-    // Redundancy manager must report normal or degraded operation
-    return (!multi_fcc_architecture_ && redundancy_manager_->isNormal()) ||
-           (sys_health == SystemHealth::HEALTHY || sys_health == SystemHealth::DEGRADED);
+    // Recovery requires both hardware channels even though one can sustain control.
+    if (multi_fcc_architecture_) {
+        return multi_fcc_architecture_->meetsRedundancyRequirements();
+    }
+    if (!redundancy_manager_) return false;
+    const auto health = redundancy_manager_->getSystemHealth();
+    return health != SystemHealth::FAILED &&
+           (health == SystemHealth::HEALTHY || health == SystemHealth::DEGRADED ||
+            redundancy_manager_->isNormal());
 }
 
 StatusCode FlightControlComputer::setVerticalCommand(const FCCVerticalCommand& command) {

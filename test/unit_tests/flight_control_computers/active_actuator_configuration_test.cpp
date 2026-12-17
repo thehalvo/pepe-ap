@@ -729,6 +729,9 @@ public:
         elevator_offset_.store(offset);
         first_fault_sequence_.store(first_sequence);
     }
+    void invalidateResponsesFrom(uint64_t first_sequence) {
+        first_invalid_sequence_.store(first_sequence);
+    }
     ControlCommands processSensorData(const SensorData&, AutopilotMode,
                                       const FMSGuidanceTargets&, uint64_t) override {
         ADD_FAILURE() << "Unverified processor path was selected";
@@ -739,6 +742,9 @@ public:
         const FMSGuidanceTargets& guidance, uint64_t sequence) override {
         ++calls_;
         auto commands = reference_.process(input, mode, guidance, sequence);
+        if (sequence >= first_invalid_sequence_.load()) {
+            return {commands, channel_id_ + 2, sequence, input.timestamp};
+        }
         if (commands.valid && sequence >= first_fault_sequence_.load()) {
             commands.elevator += elevator_offset_.load();
         }
@@ -751,6 +757,7 @@ private:
     FCCChannel reference_;
     std::atomic<size_t> calls_{0};
     std::atomic<uint64_t> first_fault_sequence_{UINT64_MAX};
+    std::atomic<uint64_t> first_invalid_sequence_{UINT64_MAX};
     std::atomic<double> elevator_offset_{0.0};
 };
 
@@ -941,6 +948,14 @@ protected:
         EXPECT_LE(std::chrono::steady_clock::now() - recognition_start, 100ms);
         EXPECT_EQ(frame.channel_mask, healthy_bit);
         EXPECT_EQ(architecture->getHealthyChannelMask(), healthy_bit);
+        const auto* manager = voter.getRedundancyManager();
+        ASSERT_NE(manager, nullptr);
+        EXPECT_EQ(manager->getChannelStatus(static_cast<int>(faulty_channel)),
+                  ChannelStatus::FAILED);
+        EXPECT_EQ(manager->getActiveChannel(), static_cast<int>(healthy_channel));
+        EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 1U);
+        EXPECT_EQ(manager->getIsolationTimingMonitor().getEventsForChannel(
+                      static_cast<int>(faulty_channel)).size(), 1U);
         size_t compared = 0;
         for (size_t index = 0; index < configs.size(); ++index) {
             const auto paths = configs[index].actuator_manager->getCurrentCommands();
@@ -962,6 +977,9 @@ protected:
             EXPECT_EQ(architecture->getHealthyChannelMask(), healthy_bit);
             EXPECT_EQ(processors[faulty_channel]->callCount(), excluded_processor_calls);
         }
+        EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 1U);
+        EXPECT_EQ(manager->getIsolationTimingMonitor().getEventsForChannel(
+                      static_cast<int>(faulty_channel)).size(), 1U);
         EXPECT_GT(processors[healthy_channel]->callCount(), 0U);
     }
 
@@ -1201,6 +1219,90 @@ TEST_F(PhysicalDuplexDisagreementTest, ReferenceIsolatesSecondPhysicalChannelAnd
     ASSERT_NO_FATAL_FAILURE(assertIsolatesChannel(1));
 }
 
+TEST_F(PhysicalDuplexDisagreementTest, InvalidProcessorResponsePropagatesToParentOnce) {
+    RecordProperty("requirements", "IR-FCC-05 SR-FCC-02 SR-FCC-06 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+
+    auto frame = voter.getActuatorDelivery();
+    frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, frame.cycle_id);
+    processors[0]->invalidateResponsesFrom(frame.input_sequence + 1U);
+    frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE,
+                       FCCChannelVote::channelBit(1), frame.cycle_id);
+
+    EXPECT_EQ(architecture->getHealthyChannelMask(), FCCChannelVote::channelBit(1));
+    auto* manager = voter.getRedundancyManager();
+    ASSERT_NE(manager, nullptr);
+    EXPECT_EQ(manager->getChannelStatus(0), ChannelStatus::FAILED);
+    EXPECT_EQ(manager->getActiveChannel(), 1);
+    EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 1U);
+    EXPECT_EQ(manager->getIsolationTimingMonitor().getEventsForChannel(0).size(), 1U);
+    manager->restoreChannel(0);
+    EXPECT_EQ(manager->getChannelStatus(0), ChannelStatus::FAILED);
+    EXPECT_FALSE(architecture->getInstance(0)->isHardwareHealthy());
+
+    const size_t failed_processor_calls = processors[0]->callCount();
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE,
+                           FCCChannelVote::channelBit(1), frame.cycle_id);
+        EXPECT_EQ(processors[0]->callCount(), failed_processor_calls);
+    }
+    EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 1U);
+    EXPECT_EQ(manager->getIsolationTimingMonitor().getEventsForChannel(0).size(), 1U);
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, UnexpectedStopUsesStopTimeAndKeepsPeerDispatching) {
+    RecordProperty("requirements", "IR-FCC-05 SR-FCC-06 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+
+    auto frame = voter.getActuatorDelivery();
+    frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, frame.cycle_id);
+    const auto stop_started = std::chrono::steady_clock::now();
+    ASSERT_EQ(architecture->getInstance(0)->stop(), StatusCode::SUCCESS);
+    frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE,
+                       FCCChannelVote::channelBit(1), frame.cycle_id);
+
+    EXPECT_EQ(architecture->getHealthyChannelMask(), FCCChannelVote::channelBit(1));
+    const auto* manager = voter.getRedundancyManager();
+    ASSERT_NE(manager, nullptr);
+    EXPECT_EQ(manager->getChannelStatus(0), ChannelStatus::FAILED);
+    EXPECT_EQ(manager->getActiveChannel(), 1);
+    const auto events = manager->getIsolationTimingMonitor().getEventsForChannel(0);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_GE(events.front().start_time, stop_started);
+    EXPECT_LE(events.front().duration_ms, 200.0);
+    EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 1U);
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, TwoStoppedChannelsPreserveSafeState) {
+    RecordProperty("requirements", "IR-FCC-05 SR-FCC-06 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+
+    auto frame = voter.getActuatorDelivery();
+    frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, frame.cycle_id);
+    const auto stop_started = std::chrono::steady_clock::now();
+    ASSERT_EQ(architecture->getInstance(0)->stop(), StatusCode::SUCCESS);
+    ASSERT_EQ(architecture->getInstance(1)->stop(), StatusCode::SUCCESS);
+    frame = awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, frame.cycle_id);
+
+    const auto* manager = voter.getRedundancyManager();
+    ASSERT_NE(manager, nullptr);
+    EXPECT_EQ(manager->getChannelStatus(0), ChannelStatus::FAILED);
+    EXPECT_EQ(manager->getChannelStatus(1), ChannelStatus::FAILED);
+    EXPECT_EQ(manager->getActiveChannel(), -1);
+    EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 2U);
+    for (const int channel_id : {0, 1}) {
+        const auto events = manager->getIsolationTimingMonitor().getEventsForChannel(channel_id);
+        ASSERT_EQ(events.size(), 1U);
+        EXPECT_GE(events.front().start_time, stop_started);
+        EXPECT_LE(events.front().duration_ms, 200.0);
+    }
+    EXPECT_EQ(frame.source, FCCActuatorSource::SAFE_STATE);
+    EXPECT_EQ(frame.channel_mask, 0U);
+}
+
 TEST_F(PhysicalDuplexDisagreementTest, NoAttributionWithoutValidatedCommonInput) {
     RecordProperty("requirements", "IR-FCC-05 SR-FCC-02 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(configure());
@@ -1236,6 +1338,11 @@ TEST_F(PhysicalDuplexDisagreementTest, AmbiguousReferenceWithholdsBothCommands) 
     EXPECT_TRUE(first_instance->isHardwareHealthy());
     EXPECT_TRUE(second_instance->isHardwareHealthy());
     EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
+    const auto* manager = voter.getRedundancyManager();
+    ASSERT_NE(manager, nullptr);
+    EXPECT_EQ(manager->getChannelStatus(0), ChannelStatus::ACTIVE);
+    EXPECT_EQ(manager->getChannelStatus(1), ChannelStatus::ACTIVE);
+    EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 0U);
     EXPECT_GT(processors[0]->callCount(), 0U);
     EXPECT_GT(processors[1]->callCount(), 0U);
 

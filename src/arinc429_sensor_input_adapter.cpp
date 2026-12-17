@@ -523,20 +523,6 @@ ARINC429SensorInputAdapter::selectFCCSensorInputs(
         return {};
     }
 
-    std::vector<ap::SensorData> selected_samples;
-    selected_samples.reserve(2);
-    for (const auto& source_id : distinct_candidates) {
-        auto sample = getValidatedSensorDataForSource(source_id);
-        if (!sample) {
-            continue;
-        }
-
-        selected_samples.push_back(std::move(*sample));
-        if (selected_samples.size() == 2) {
-            return selected_samples;
-        }
-    }
-
     const auto make_invalid_sample = [](const std::string& source_id) {
         ap::SensorData sample;
         sample.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
@@ -546,6 +532,21 @@ ARINC429SensorInputAdapter::selectFCCSensorInputs(
         sample.fusion_metadata.source_id = source_id;
         return sample;
     };
+
+    std::vector<ap::SensorData> selected_samples;
+    selected_samples.reserve(2);
+    for (const auto& source_id : distinct_candidates) {
+        auto sample = getValidatedSensorDataForSource(source_id);
+        if (sample) {
+            selected_samples.push_back(std::move(*sample));
+        } else if (distinct_candidates.size() == 2) {
+            // A missing source in a fixed pair still owns its channel slot.
+            selected_samples.push_back(make_invalid_sample(source_id));
+        }
+        if (selected_samples.size() == 2) {
+            return selected_samples;
+        }
+    }
 
     if (distinct_candidates.size() == 1) {
         return selected_samples;
@@ -2854,6 +2855,10 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
     }
 
     if (fcc && connection == FCCConnection::DIRECT_INPUT) {
+        // A disconnected bus must not shift another source into its slot.
+        if (const auto sources = fcc->getConfiguredSensorSourceIds()) {
+            fcc_source_names.assign(sources->begin(), sources->end());
+        }
         const bool enough_sources_for_redundancy =
             !config_.require_redundant_sources || fcc_source_names.size() >= 2;
         const std::vector<ap::SensorData> selected_samples =

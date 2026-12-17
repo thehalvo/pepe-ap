@@ -3,9 +3,94 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+#include <utility>
 
 namespace ap {
 namespace test {
+
+namespace {
+class IsolationTimer final : public RTOSTimerInterface {
+public:
+    bool createTimer(const std::string&, uint32_t period, bool periodic,
+                     std::function<void()> callback) override {
+        EXPECT_FALSE(periodic);
+        EXPECT_TRUE(callback);
+        expire = std::move(callback);
+        ++created;
+        period_ms = period;
+        return true;
+    }
+
+    bool startTimer(const std::string&) override { ++started; return true; }
+    bool stopTimer(const std::string&) override { ++stopped; return true; }
+    bool resetTimer(const std::string&) override { return false; }
+    bool deleteTimer(const std::string&) override { ++deleted; return true; }
+
+    uint32_t period_ms = 0;
+    std::function<void()> expire;
+    unsigned created = 0;
+    unsigned started = 0;
+    unsigned stopped = 0;
+    unsigned deleted = 0;
+};
+}
+
+TEST(HardwareIsolationDeadlineTest, TimerUsesOnlyTheBudgetLeftSinceFailure) {
+    RecordProperty("requirements", "SR-FCC-06 VR-FCC-04");
+    using namespace std::chrono_literals;
+    IsolationTimer timer;
+    FailoverDeadlineEnforcer enforcer;
+    ASSERT_EQ(enforcer.initialize(&timer), StatusCode::OK);
+    unsigned escalations = 0;
+    enforcer.setHardDeadlineCallback([&] { ++escalations; });
+
+    const auto onset = std::chrono::steady_clock::now() - 80500us;
+    const auto handle = enforcer.startEnforcement(0, 1, "Primary processor fault", onset);
+    ASSERT_NE(handle, 0U);
+    EXPECT_EQ(timer.created, 1U);
+    EXPECT_EQ(timer.started, 1U);
+    EXPECT_GT(timer.period_ms, 0U);
+    EXPECT_LE(timer.period_ms, 119U);
+    const auto completed = enforcer.endEnforcement(handle, true);
+    EXPECT_GE(completed.elapsed_ms, 80.5);
+    EXPECT_FALSE(completed.deadline_exceeded);
+    EXPECT_EQ(timer.stopped, 1U);
+    EXPECT_EQ(timer.deleted, 1U);
+    ASSERT_TRUE(timer.expire);
+    timer.expire();
+    EXPECT_EQ(escalations, 0U);
+
+    const auto overdue = enforcer.startEnforcement(
+        1, -1, "Secondary processor fault", std::chrono::steady_clock::now() - 201ms);
+    ASSERT_NE(overdue, 0U);
+    EXPECT_EQ(enforcer.checkDeadline(overdue).action, DeadlineAction::ABORT_AND_ESCALATE);
+    EXPECT_TRUE(enforcer.endEnforcement(overdue, false).deadline_exceeded);
+    EXPECT_EQ(enforcer.getStatistics().deadline_violations, 1U);
+    EXPECT_EQ(enforcer.getActiveSessionCount(), 0U);
+    EXPECT_EQ(escalations, 1U);
+    EXPECT_EQ(timer.created, 1U);
+    EXPECT_EQ(timer.started, 1U);
+    EXPECT_EQ(timer.stopped, 1U);
+    EXPECT_EQ(timer.deleted, 1U);
+}
+
+TEST(HardwareIsolationDeadlineTest, TimerAndSoftwareReportOneViolation) {
+    RecordProperty("requirements", "SR-FCC-06 VR-FCC-04");
+    IsolationTimer timer;
+    FailoverDeadlineEnforcer enforcer;
+    ASSERT_EQ(enforcer.initialize(&timer), StatusCode::OK);
+    unsigned escalations = 0;
+    enforcer.setHardDeadlineCallback([&] { ++escalations; });
+    const auto handle = enforcer.startEnforcement(0, 1);
+    ASSERT_NE(handle, 0U);
+    ASSERT_TRUE(timer.expire);
+    timer.expire();
+    EXPECT_TRUE(enforcer.isDeadlineExceeded(handle));
+    EXPECT_TRUE(enforcer.checkDeadline(handle).deadline_exceeded);
+    EXPECT_TRUE(enforcer.endEnforcement(handle, false).deadline_exceeded);
+    EXPECT_EQ(enforcer.getStatistics().deadline_violations, 1U);
+    EXPECT_EQ(escalations, 1U);
+}
 
 class FailoverDeadlineEnforcerTest : public ::testing::Test {
 protected:

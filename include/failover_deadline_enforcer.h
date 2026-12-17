@@ -144,10 +144,12 @@ public:
      * @param source_channel Channel being failed over from
      * @param target_channel Channel being failed over to
      * @param operation_description Description of the failover for logging
+     * @param occurrence_time Original fault time on the steady clock
      * @return Handle for this enforcement session
      */
     uint64_t startEnforcement(int source_channel, int target_channel,
-                               const std::string& operation_description = "");
+                               const std::string& operation_description = "",
+                               TimePoint occurrence_time = std::chrono::steady_clock::now());
 
     /**
      * @brief Check deadline status and determine required action
@@ -271,10 +273,11 @@ private:
         std::atomic<bool> emergency_triggered{false};
         std::atomic<bool> deadline_exceeded{false};
         std::atomic<bool> completed{false};
+        bool rtos_timer_started = false;
     };
 
     void updateStatistics(Milliseconds completion_time, bool emergency, bool violation);
-    void triggerRTOSTimer(uint64_t handle);
+    bool triggerRTOSTimer(uint64_t handle);
     void cancelRTOSTimer(uint64_t handle);
     void onRTOSTimerExpired(uint64_t handle);
     std::string getTimerName(uint64_t handle) const;

@@ -7,6 +7,7 @@
 #include "cross_channel_data_link.h"
 #include "channel_synchronization.h"
 #include "certification.h"
+#include <array>
 #include <condition_variable>
 #include <memory>
 #include <vector>
@@ -307,6 +308,8 @@ private:
      * @brief Monitor thermal conditions
      */
     void monitorThermalConditions();
+    void checkForConfirmedHardwareFault();
+    StatusCode stopInternal(bool intentional_shutdown);
 
     // Hardware configuration
     FCCHardwareConfig config_;
@@ -321,7 +324,7 @@ private:
     std::atomic<double> processor_utilization_;
     std::atomic<double> temperature_c_;
     std::atomic<bool> hardware_healthy_;
-    std::atomic<bool> software_fault_latched_{false};
+    std::atomic<TimePoint> hardware_fault_time_{TimePoint{}};
     
     // Hardware monitoring thread
     std::mutex lifecycle_mutex_;
@@ -425,6 +428,8 @@ public:
     int getHealthyInstanceCount() const;
 
     uint32_t getHealthyChannelMask() const;
+
+    std::array<TimePoint, 2> getDuplexFailureTimes();
     
     /**
      * @brief Check if the system meets minimum redundancy requirements

@@ -390,7 +390,7 @@ FCCHardwareInstance::FCCHardwareInstance(
 }
 
 FCCHardwareInstance::~FCCHardwareInstance() {
-    stop();
+    stopInternal(true);
 }
 
 StatusCode FCCHardwareInstance::initialize() {
@@ -513,10 +513,15 @@ StatusCode FCCHardwareInstance::start() {
 }
 
 StatusCode FCCHardwareInstance::stop() {
+    return stopInternal(false);
+}
+
+StatusCode FCCHardwareInstance::stopInternal(bool intentional_shutdown) {
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!initialized_) return StatusCode::SUCCESS;
+        if (!intentional_shutdown && (started_ || has_input_snapshot_)) reportHardwareFault();
         // Remove this instance from voting before waiting for its monitor.
         initialized_ = false;
         monitoring_ = false;
@@ -539,7 +544,9 @@ StatusCode FCCHardwareInstance::stop() {
 
 bool FCCHardwareInstance::isHardwareHealthy() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_ || software_fault_latched_.load(std::memory_order_acquire)) return false;
+    if (!initialized_ || hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) {
+        return false;
+    }
     const bool processor_healthy = require_physical_hardware_
         ? config_.control_processor && config_.control_processor->supportsVerifiedResponses() &&
               config_.control_processor->isHealthy()
@@ -702,9 +709,6 @@ ControlCommands FCCHardwareInstance::processChannelInput(
             ? fcc_->updatePublishedChannelInput(*publication, channel_data)
             : fcc_->updateSensorData(channel_data);
         if (sensor_status != StatusCode::OK) {
-            if (sensor_status != StatusCode::ERROR_TIMING_VIOLATION) {
-                reportHardwareFault();
-            }
             return ControlCommands{};
         }
     }
@@ -758,7 +762,7 @@ ControlCommands FCCHardwareInstance::processChannelInput(
 void FCCHardwareInstance::setTargets(
     Feet altitude, Degrees heading, double vertical_speed) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!initialized_ || software_fault_latched_.load(std::memory_order_acquire)) return;
+    if (!initialized_ || hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) return;
     if (require_physical_hardware_ && config_.control_processor &&
         config_.control_processor->setTargets(altitude, heading, vertical_speed) !=
             StatusCode::SUCCESS) {
@@ -793,11 +797,25 @@ CrossChannelData FCCHardwareInstance::getCrossChannelData() const {
 }
 
 void FCCHardwareInstance::reportHardwareFault() {
-    software_fault_latched_.store(true, std::memory_order_release);
+    TimePoint no_failure{};
+    hardware_fault_time_.compare_exchange_strong(
+        no_failure, std::chrono::steady_clock::now(),
+        std::memory_order_release, std::memory_order_relaxed);
     hardware_status_ = HardwareStatus::CRITICAL_FAILURE;
     hardware_healthy_ = false;
     if (control_channel_) {
         control_channel_->setStatus(ChannelStatus::FAILED);
+    }
+}
+
+void FCCHardwareInstance::checkForConfirmedHardwareFault() {
+    if (!initialized_ || hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) return;
+    const bool processor_failed = require_physical_hardware_
+        ? !config_.control_processor || !config_.control_processor->isHealthy()
+        : control_channel_ && control_channel_->getStatus() == ChannelStatus::FAILED;
+    if (processor_failed || hardware_status_ == HardwareStatus::CRITICAL_FAILURE ||
+        power_status_ == PowerStatus::FAILURE) {
+        reportHardwareFault();
     }
 }
 
@@ -830,7 +848,7 @@ void FCCHardwareInstance::monitorHardwareHealth() {
         }
 
         HardwareStatus status = hardware_health.hardware_status;
-        if (software_fault_latched_.load(std::memory_order_acquire)) {
+        if (hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) {
             status = HardwareStatus::CRITICAL_FAILURE;
         }
         if (status == HardwareStatus::NORMAL && !processor_healthy) {
@@ -857,7 +875,8 @@ void FCCHardwareInstance::monitorHardwareHealth() {
                           power_status != PowerStatus::FAILURE &&
                           processor_healthy && io_healthy &&
                           temperature_healthy && channel_healthy;
-        
+        checkForConfirmedHardwareFault();
+
         std::unique_lock<std::mutex> lock(mutex_);
         monitor_wakeup_.wait_for(lock, std::chrono::milliseconds(100),
                                  [this] { return !monitoring_.load(); });
@@ -1340,7 +1359,7 @@ StatusCode MultiFCCHardwareArchitecture::shutDownChannels() {
     const auto stopped = channel_sync_->stopSync();
     auto status = stopped == StatusCode::NOT_ACTIVE ? StatusCode::SUCCESS : stopped;
     for (const auto& instance : fcc_instances_) {
-        const auto result = instance->stop();
+        const auto result = instance->stopInternal(true);
         if (status == StatusCode::SUCCESS) status = result;
     }
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1449,6 +1468,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     
     for (const auto& instance : fcc_instances_) {
         const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
+        instance->checkForConfirmedHardwareFault();
         if ((allowed_channels & FCCChannelVote::channelBit(instance->getInstanceId())) != 0U &&
             instance->isHardwareHealthy()) {
             const SensorData& channel_input = channel_sensor_data[channel_id];
@@ -1722,6 +1742,18 @@ uint32_t MultiFCCHardwareArchitecture::getHealthyChannelMask() const {
         current_mask |= usableChannelBit(*instance, mask);
     }
     return current_mask;
+}
+
+std::array<TimePoint, 2> MultiFCCHardwareArchitecture::getDuplexFailureTimes() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::array<TimePoint, 2> failures{};
+    for (const auto& instance : fcc_instances_) {
+        const auto id = static_cast<size_t>(instance->getInstanceId());
+        if (id >= failures.size()) continue;
+        instance->checkForConfirmedHardwareFault();
+        failures[id] = instance->hardware_fault_time_.load(std::memory_order_acquire);
+    }
+    return failures;
 }
 
 bool MultiFCCHardwareArchitecture::meetsRedundancyRequirements() const {

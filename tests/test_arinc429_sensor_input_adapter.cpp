@@ -5,9 +5,12 @@
 #include "arinc_429_interface.h"
 #include "avionics_bus_manager.h"
 #include "data_fusion.h"
+#include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
 #include "flight_envelope_protection.h"
+#include "multi_fcc_hardware_architecture.h"
 #include "sensor_interface.h"
+#include "../test/fcc_memory_protection_test_support.h"
 #include <thread>
 #include <chrono>
 #include <cmath>
@@ -128,6 +131,20 @@ protected:
         adapter_->shutdown();
     }
 
+    static void transmit(const std::shared_ptr<ARINC429Interface>& interface, double airspeed) {
+        EXPECT_EQ(interface->transmitAirspeed(airspeed), StatusCode::OK);
+        EXPECT_EQ(interface->transmitAltitude(12000.0), StatusCode::OK);
+        EXPECT_EQ(interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+        EXPECT_EQ(interface->transmitAngleOfAttack(5.0), StatusCode::OK);
+        for (const auto label : {ARINC429Label::PITCH_RATE,
+                                 ARINC429Label::ROLL_RATE,
+                                 ARINC429Label::YAW_RATE}) {
+            EXPECT_EQ(interface->transmitLabel(
+                          label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
+                      StatusCode::OK);
+        }
+    }
+
     static void deliverValidatedPair(
         ARINC429SensorInputAdapter& adapter,
         const std::shared_ptr<ARINC429Interface>& primary,
@@ -138,19 +155,6 @@ protected:
         protection->setRedundantMonitoringEnabled(true);
         ASSERT_TRUE(protection->isRedundantMonitoringAvailable());
         fcc->setFEP(protection);
-        const auto transmit = [](const auto& interface, double airspeed) {
-            EXPECT_EQ(interface->transmitAirspeed(airspeed), StatusCode::OK);
-            EXPECT_EQ(interface->transmitAltitude(12000.0), StatusCode::OK);
-            EXPECT_EQ(interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
-            EXPECT_EQ(interface->transmitAngleOfAttack(5.0), StatusCode::OK);
-            for (const auto label : {ARINC429Label::PITCH_RATE,
-                                     ARINC429Label::ROLL_RATE,
-                                     ARINC429Label::YAW_RATE}) {
-                EXPECT_EQ(interface->transmitLabel(
-                              label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
-                          StatusCode::OK);
-            }
-        };
 
         // The independent receivers can finish in either order. Establish the
         // preferred input before comparing it with the second complete source.
@@ -722,6 +726,103 @@ TEST_F(ARINC429SensorInputAdapterTest, SelectsFreshFCCChannelsBeyondStalePreferr
     secondary_interface->shutdown();
     backup_interface->shutdown();
     fcc->stop();
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, KeepsConfiguredSecondaryInputAfterPrimaryDisconnects) {
+    RecordProperty("requirements", "SR-FCC-04 SR-FCC-05 FR-FCC-02");
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.authoritative_source_priority = {
+        "fcc_primary", "fcc_secondary", "fcc_backup"};
+    adapter_ = std::make_unique<ARINC429SensorInputAdapter>(adapter_config);
+    const std::vector<std::string> source_ids = {
+        "fcc_primary", "fcc_secondary"};
+    auto provider = ap::createSimulationFCCHardwareConfigurationProvider();
+    ASSERT_NE(provider, nullptr);
+    std::vector<ap::FCCHardwareConfig> channel_configs;
+    ASSERT_EQ(provider->createChannels(
+                  ap::AircraftConfiguration{}, 50.0, source_ids, channel_configs),
+              StatusCode::OK);
+    auto architecture = std::make_shared<ap::MultiFCCHardwareArchitecture>(
+        2, ap::FCCHardwareExecutionMode::SIMULATION);
+    ASSERT_EQ(architecture->initialize(channel_configs), StatusCode::OK);
+    ASSERT_EQ(fcc_->setMultiFCCHardwareArchitecture(architecture), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->registerBusSensorSource(
+                  "registered_primary", "fcc_primary",
+                  ap::SensorInterface::SensorSourceType::AIR_DATA,
+                  50.0, "FCC_TEST"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->registerBusSensorSource(
+                  "registered_secondary", "fcc_secondary",
+                  ap::SensorInterface::SensorSourceType::AIR_DATA,
+                  50.0, "FCC_TEST"), StatusCode::OK);
+    ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc_));
+    auto protection = std::make_shared<ap::StandardFEP>(ap::AircraftConfiguration{});
+    ASSERT_EQ(protection->initialize(), StatusCode::OK);
+    protection->setRedundantMonitoringEnabled(true);
+    ASSERT_TRUE(protection->isRedundantMonitoringAvailable());
+    fcc_->setFEP(protection);
+    ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc_->setMode(ap::AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc_->setTargets(12000.0, 90.0);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFCC(fcc_), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+
+    ARINC429Interface::Config arinc_config;
+    arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    std::vector<std::shared_ptr<ARINC429Interface>> buses;
+    for (const auto& source : adapter_config.authoritative_source_priority) {
+        arinc_config.port_name = source;
+        auto bus = std::make_shared<ARINC429Interface>(arinc_config);
+        ASSERT_EQ(bus->initialize(), StatusCode::OK);
+        ASSERT_EQ(adapter_->connectARINC429Interface(source, bus), StatusCode::OK);
+        buses.push_back(bus);
+    }
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    ASSERT_EQ(architecture->startAll(), StatusCode::OK);
+    bool started = false;
+    bool disconnected = false;
+    ap::FCCActuatorDelivery delivery;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!disconnected) transmit(buses[0], 215.0);
+        transmit(buses[1], 217.0);
+        transmit(buses[2], 230.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (!started) {
+            if (adapter_->getComplianceStatus().total_fcc_updates == 0U) continue;
+            ASSERT_EQ(fcc_->start(), StatusCode::OK);
+            started = true;
+        }
+        delivery = fcc_->getActuatorDelivery();
+        if (delivery.source != ap::FCCActuatorSource::CHANNEL_VOTE) continue;
+        if (!disconnected && delivery.channel_mask == 3U) {
+            ASSERT_EQ(adapter_->disconnectARINC429Interface("fcc_primary"), StatusCode::OK);
+            disconnected = true;
+        } else if (disconnected && delivery.channel_mask == 2U) {
+            break;
+        }
+    }
+    EXPECT_TRUE(started);
+    EXPECT_TRUE(disconnected);
+    EXPECT_EQ(delivery.source, ap::FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_EQ(delivery.channel_mask, 2U);
+    EXPECT_TRUE(fcc_->getControlCommands().valid);
+    EXPECT_TRUE(fcc_->getAutopilotCommands().valid);
+    EXPECT_FALSE(adapter_->getValidatedSensorDataForSource("fcc_primary"));
+    EXPECT_TRUE(adapter_->getValidatedSensorDataForSource("fcc_secondary"));
+    EXPECT_TRUE(adapter_->getValidatedSensorDataForSource("fcc_backup"));
+    const auto reasonableness_results = fcc_->getLastReasonablenessResults();
+
+    EXPECT_EQ(adapter_->stopReception(), StatusCode::OK);
+    EXPECT_EQ(fcc_->stop(), StatusCode::OK);
+    EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
+    for (const auto& bus : buses) EXPECT_EQ(bus->shutdown(), StatusCode::OK);
+
+    const auto selected_airspeed = reasonableness_results.find("airspeed");
+    ASSERT_NE(selected_airspeed, reasonableness_results.end());
+    EXPECT_TRUE(selected_airspeed->second.overall_reasonable);
+    EXPECT_NEAR(selected_airspeed->second.actual_value, 217.0, 0.5);
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, FCCInputContinuesWhenSensorInterfaceRejectsItsSources) {

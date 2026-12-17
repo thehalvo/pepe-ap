@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 
 namespace ap {
@@ -68,6 +70,38 @@ TEST_F(RedundancyManagerTest, Initialization) {
     EXPECT_EQ(redundancy_manager_->getChannelStatus(0), ChannelStatus::ACTIVE);
     EXPECT_EQ(redundancy_manager_->getChannelStatus(1), ChannelStatus::ACTIVE);
     EXPECT_EQ(redundancy_manager_->getChannelStatus(2), ChannelStatus::ACTIVE);
+}
+
+TEST(RedundancyManagerHardwareIsolationTest, DeadlineUsesFailureOccurrence) {
+    RecordProperty("requirements", "SR-FCC-06 VR-FCC-04");
+    RedundancyManager manager;
+    ASSERT_EQ(manager.initialize(2), StatusCode::OK);
+    const auto occurrence = std::chrono::steady_clock::now() -
+        std::chrono::milliseconds(201);
+    const std::array<TimePoint, 2> failure_times{occurrence, TimePoint{}};
+    const auto result = manager.synchronizeHardwareFailures(
+        failure_times, FCCChannelVote::channelBit(1));
+
+    EXPECT_EQ(result, HardwareIsolationResult::DEADLINE_VIOLATION);
+    EXPECT_EQ(manager.getChannelStatus(0), ChannelStatus::FAILED);
+    EXPECT_EQ(manager.getActiveChannel(), 1);
+    const auto deadline_stats =
+        manager.getDeadlineEnforcer().getStatistics();
+    EXPECT_EQ(deadline_stats.total_failovers, 1U);
+    EXPECT_EQ(deadline_stats.deadline_violations, 1U);
+    const auto events =
+        manager.getIsolationTimingMonitor().getEventsForChannel(0);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events.front().start_time, occurrence);
+
+    manager.restoreChannel(0);
+    EXPECT_EQ(manager.getChannelStatus(0), ChannelStatus::FAILED);
+
+    EXPECT_EQ(manager.synchronizeHardwareFailures(
+                  failure_times, FCCChannelVote::channelBit(1)),
+              HardwareIsolationResult::COMPLETED);
+    EXPECT_EQ(manager.getDeadlineEnforcer().getStatistics().total_failovers, 1U);
+    EXPECT_EQ(manager.getIsolationTimingMonitor().getEventsForChannel(0).size(), 1U);
 }
 
 // Test processing with all channels agreeing

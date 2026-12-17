@@ -13,6 +13,7 @@
 #include "transient_disruption_certification_reporter.h"
 #include "failover_deadline_enforcer.h"
 #include "common_cause_failure_runtime_detector.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -68,6 +69,12 @@ enum class SystemHealth {
     DEGRADED,   // Operating with reduced redundancy
     CRITICAL,   // Minimum redundancy, immediate attention required
     FAILED      // Insufficient channels for safe operation
+};
+
+enum class HardwareIsolationResult {
+    COMPLETED,
+    RETRY,
+    DEADLINE_VIOLATION
 };
 
 /**
@@ -534,6 +541,9 @@ public:
      */
     void reportChannelFailure(int channel_id, const std::string& reason);
 
+    HardwareIsolationResult synchronizeHardwareFailures(
+        const std::array<TimePoint, 2>& failure_times, uint32_t contributors);
+
     /**
      * @brief Get fault detection timing monitor
      * @return Reference to timing monitor
@@ -703,6 +713,7 @@ private:
      * @brief Update the normal operation status based on channel health
      */
     void updateNormalOperationStatus();
+    void reportChannelFailureLocked(int channel_id, const std::string& reason);
     
     /**
      * @brief Convert channel status to string
@@ -822,6 +833,7 @@ private:
     // Managed redundant channels
     AircraftConfiguration aircraft_config_;
     std::vector<std::unique_ptr<FCCChannel>> channels_;
+    std::atomic<uint32_t> isolated_hardware_channels_{0U};
     int num_channels_;
     
     // System status

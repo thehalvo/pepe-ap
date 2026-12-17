@@ -349,6 +349,7 @@ public:
         const AircraftStatePublication& publication,
         const std::vector<SensorData>& channel_data);
     std::optional<AircraftState> getPublishedAircraftState() const;
+    std::optional<std::array<std::string, 2>> getConfiguredSensorSourceIds() const;
     StatusCode setMultiFCCHardwareArchitecture(
         std::shared_ptr<MultiFCCHardwareArchitecture> architecture);
     StatusCode setPhysicalChannelConfigurations(
@@ -1495,9 +1496,7 @@ private:
     bool validateCurrentSensorData();
 
     StatusCode initializeHardwareInterfaces();
-    StatusCode updateSensorDataInternal(
-        const SensorData& data,
-        const std::vector<SensorData>* channel_data);
+    void acceptSensorInput(const SensorData& selected, std::vector<SensorData>&& channels);
     bool validatePublicationChannel(const SensorData& published, const SensorData& raw,
                                     std::size_t index);
     StatusCode updatePublishedChannelInput(const SensorData& published,
@@ -1609,6 +1608,7 @@ private:
     SensorData current_sensor_data_;
     std::vector<SensorData> channel_sensor_data_;
     std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture_;
+    std::optional<std::array<std::string, 2>> configured_sensor_sources_;
     std::vector<FCCPhysicalChannelConfiguration> physical_channel_configurations_;
     mutable std::mutex sensor_update_mutex_;
     bool sensor_input_rejected_{false};
@@ -1675,7 +1675,6 @@ private:
     // Subcomponents
     std::unique_ptr<ControlLawManager> control_law_;
     std::unique_ptr<RedundancyManager> redundancy_manager_;
-    int last_physical_failover_count_{0};
     std::unique_ptr<FaultDetector> fault_detector_;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;

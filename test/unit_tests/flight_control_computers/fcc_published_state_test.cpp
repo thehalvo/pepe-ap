@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <thread>
@@ -275,6 +276,14 @@ protected:
             }
             std::this_thread::sleep_for(1ms);
         } while (std::chrono::steady_clock::now() < deadline);
+        FCCSafetyEvent event;
+        while (fcc.tryReadSafetyEvent(event)) {
+            if (event.code == FCCSafetyEventCode::ACTUATOR_DEADLINE_TRANSFER) {
+                std::cerr << "FCC transfer cycle " << event.cycle_id
+                          << " timer elapsed ms " << event.value
+                          << " delivery elapsed ms " << event.auxiliary_value << std::endl;
+            }
+        }
         FAIL() << "Expected source " << static_cast<int>(source) << " mask " << mask
                << " after cycle " << last.cycle_id << " observed source " << static_cast<int>(frame.source)
                << " mask " << frame.channel_mask << " cycle " << frame.cycle_id
@@ -389,6 +398,112 @@ TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
     EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
     EXPECT_EQ(fcc.getSafeStatePhase(), SafeStatePhase::CREW_ALERTED);
     EXPECT_FALSE(fcc.isHealthy());
+}
+
+TEST_P(FCCDeliveryTest, SelectedChannelAuthorityControlsDispatchAndHealth) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 IR-FCC-05 SR-FCC-05 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto* manager = fcc.getRedundancyManager();
+    ASSERT_NE(manager, nullptr);
+    manager->reportChannelFailure(0, "Independent manager disagreement");
+    manager->reportChannelFailure(1, "Independent manager disagreement");
+    EXPECT_FALSE(manager->isNormal());
+
+    if (!GetParam()) {
+        ASSERT_NO_FATAL_FAILURE(submit());
+        ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+        EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+        EXPECT_FALSE(fcc.isHealthy());
+        EXPECT_TRUE(fcc.isInSafeState());
+        return;
+    }
+
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_TRUE(fcc.isHealthy());
+
+    protection->fail_update = true;
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    protection->fail_update = false;
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_FALSE(manager->isNormal());
+
+    ASSERT_NO_FATAL_FAILURE(failChannel(0));
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 2U));
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_TRUE(fcc.isHealthy());
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+
+    ASSERT_NO_FATAL_FAILURE(failChannel(1));
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+    EXPECT_FALSE(fcc.isHealthy());
+    EXPECT_FALSE(manager->isNormal());
+}
+
+TEST_P(FCCDeliveryTest, FailoverIdentityFollowsTheConfiguredVoter) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-07 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto* manager = fcc.getRedundancyManager();
+    ASSERT_NE(manager, nullptr);
+    const auto failover_events = actuators->getFailoverTransientMetrics().failover_events;
+
+    ASSERT_TRUE(manager->forceChannelFailover(0, 1));
+    EXPECT_EQ(manager->getFailoverCount(), 1);
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+
+    const auto events_after_vote =
+        actuators->getFailoverTransientMetrics().failover_events;
+    if (GetParam()) {
+        EXPECT_EQ(events_after_vote, failover_events);
+    } else {
+        EXPECT_GT(events_after_vote, failover_events);
+    }
+}
+
+TEST_P(FCCDeliveryTest, HardwareVoteTransientSourceLossUsesAcceptedMask) {
+    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-05 SR-FCC-07 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    auto* manager = fcc.getRedundancyManager();
+    ASSERT_NE(manager, nullptr);
+    const int manager_failover_count = manager->getFailoverCount();
+    const auto initial_events =
+        actuators->getFailoverTransientMetrics().failover_events;
+
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, false, true));
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE,
+                                       GetParam() ? 2U : 3U, false));
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    EXPECT_EQ(manager->getFailoverCount(), manager_failover_count);
+    const auto single_channel_events =
+        actuators->getFailoverTransientMetrics().failover_events;
+    if (GetParam()) {
+        EXPECT_GT(single_channel_events, initial_events);
+    } else {
+        EXPECT_EQ(single_channel_events, initial_events);
+    }
+
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false));
+    ASSERT_NO_FATAL_FAILURE(verifyLinks());
+    EXPECT_EQ(manager->getFailoverCount(), manager_failover_count);
+    const auto recovered_events =
+        actuators->getFailoverTransientMetrics().failover_events;
+    EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 0U);
+    if (GetParam()) {
+        EXPECT_GT(recovered_events, single_channel_events);
+    } else {
+        EXPECT_EQ(recovered_events, single_channel_events);
+    }
 }
 
 TEST_P(FCCDeliveryTest, SharedProtectionLossDeliversOnlyConfiguredFallback) {
@@ -1230,6 +1345,38 @@ TEST_F(FCCPublishedStateTest, OldestContributorLimitsAcceptanceAndContinuedUse) 
     EXPECT_FALSE(fcc.getControlCommands().valid);
     ASSERT_EQ(fcc.stop(), StatusCode::OK);
     EXPECT_FALSE(fcc.evaluateSimulationCommands().valid);
+}
+
+TEST_F(FCCPublishedStateTest, RoutesDirectInputsByConfiguredSourceIdentity) {
+    RecordProperty("requirements", "FR-FCC-02 SR-FCC-04 SR-FCC-05");
+    FlightControlComputer fcc(config);
+    ASSERT_NO_FATAL_FAILURE(configureArchitecture(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    channels[1].airspeed_knots = channels[1].state.airspeed = 157.0;
+    const auto now = std::chrono::steady_clock::now() - 20ms;
+    for (auto& sample : channels) {
+        sample.timestamp = sample.state.timestamp = sample.fusion_metadata.fusion_time = now;
+    }
+
+    SensorData accepted;
+    ASSERT_EQ(fcc.updateRedundantSensorData({channels[1], channels[0]}, &accepted), StatusCode::OK);
+    EXPECT_EQ(accepted.fusion_metadata.source_id, sources[0]);
+    channels[0].fusion_metadata.valid = false;
+    channels[0].timestamp = TimePoint{};
+    channels[1].timestamp = channels[1].state.timestamp =
+        channels[1].fusion_metadata.fusion_time = now + 20ms;
+    ASSERT_EQ(fcc.updateRedundantSensorData({channels[1], channels[0]}, &accepted), StatusCode::OK);
+    EXPECT_EQ(accepted.fusion_metadata.source_id, sources[1]);
+    EXPECT_DOUBLE_EQ(accepted.state.airspeed, channels[1].state.airspeed);
+    EXPECT_DOUBLE_EQ(fcc.getLastReasonablenessResults().at("airspeed").actual_rate, 0.0);
+
+    EXPECT_EQ(fcc.updateRedundantSensorData({channels[1], channels[1]}, &accepted),
+              StatusCode::ERROR_INVALID_SOURCE);
+    channels[0].fusion_metadata.source_id = "unknown_bus";
+    EXPECT_EQ(fcc.updateRedundantSensorData(channels, &accepted), StatusCode::ERROR_INVALID_SOURCE);
+    EXPECT_EQ(accepted.fusion_metadata.source_id, sources[1]);
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
 }
 
 TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleChannelControl) {

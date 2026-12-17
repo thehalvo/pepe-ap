@@ -14,14 +14,19 @@ ChannelIsolationTimingMonitor::ChannelIsolationTimingMonitor() {
 uint64_t ChannelIsolationTimingMonitor::startIsolationTiming(
     int source_channel,
     IsolationEventType event_type,
-    const std::string& failure_description) {
+    const std::string& failure_description,
+    TimePoint occurrence_time) {
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (occurrence_time <= TimePoint{} || occurrence_time > std::chrono::steady_clock::now()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Invalid channel failure occurrence time");
+        return 0;
+    }
 
     uint64_t handle = next_handle_++;
 
     ActiveIsolation active;
-    active.start_time = std::chrono::steady_clock::now();
+    active.start_time = occurrence_time;
     active.source_channel = source_channel;
     active.event_type = event_type;
     active.failure_description = failure_description;
@@ -49,8 +54,8 @@ Milliseconds ChannelIsolationTimingMonitor::endIsolationTiming(uint64_t handle, 
     auto end_time = std::chrono::steady_clock::now();
     const ActiveIsolation& active = it->second;
 
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-        end_time - active.start_time).count() / 1000.0;
+    const auto duration = std::chrono::duration<double, std::milli>(
+        end_time - active.start_time).count();
 
     IsolationEventRecord record;
     record.event_id = handle;

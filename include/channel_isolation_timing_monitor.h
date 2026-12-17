@@ -103,11 +103,13 @@ public:
      * @param source_channel Channel being isolated
      * @param event_type Type of isolation event
      * @param failure_description Description of the failure triggering isolation
+     * @param occurrence_time Original fault time on the steady clock
      * @return Handle to identify this timing sequence
      */
     uint64_t startIsolationTiming(int source_channel,
                                    IsolationEventType event_type,
-                                   const std::string& failure_description = "");
+                                   const std::string& failure_description = "",
+                                   TimePoint occurrence_time = std::chrono::steady_clock::now());
 
     /**
      * @brief End timing a channel isolation sequence

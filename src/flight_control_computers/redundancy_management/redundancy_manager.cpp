@@ -196,6 +196,7 @@ StatusCode RedundancyManager::initialize(
     normal_operation_ = false;
     last_reported_active_count_ = -1;
     channels_.clear();
+    isolated_hardware_channels_ = 0U;
     physical_channel_configs_ = resolved_physical_channels;
     channel_separation_ = std::move(channel_separation);
     input_sequence_ = 0;
@@ -1926,6 +1927,12 @@ void RedundancyManager::restoreChannel(int channel_id) {
     }
 
     auto& channel = channels_[channel_id];
+    if ((isolated_hardware_channels_ & FCCChannelVote::channelBit(channel_id)) != 0U) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                    "Cannot restore confirmed failed hardware channel " +
+                        std::to_string(channel_id));
+        return;
+    }
     if (channel->getStatus() == ChannelStatus::ACTIVE) return;
     if (channel->initialize() != StatusCode::OK) {
         AP_FCC_ERROR(FCCErrors::CHANNEL_INITIALIZATION_FAILED,
@@ -1936,7 +1943,10 @@ void RedundancyManager::restoreChannel(int channel_id) {
 
 void RedundancyManager::reportChannelFailure(int channel_id, const std::string& reason) {
     std::lock_guard<std::mutex> lock(mutex_);
+    reportChannelFailureLocked(channel_id, reason);
+}
 
+void RedundancyManager::reportChannelFailureLocked(int channel_id, const std::string& reason) {
     if (channel_id < 0 || channel_id >= num_channels_ ||
         static_cast<size_t>(channel_id) >= channels_.size()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -1954,6 +1964,78 @@ void RedundancyManager::reportChannelFailure(int channel_id, const std::string& 
     common_cause_detector_.reportChannelFailure(channel_id, reason, 1.0, affected_params);
 
     updateNormalOperationStatus();
+}
+
+HardwareIsolationResult RedundancyManager::synchronizeHardwareFailures(
+    const std::array<TimePoint, 2>& failure_times, uint32_t contributors) {
+    const uint32_t failed = (failure_times[0] != TimePoint{} ? 1U : 0U) |
+                            (failure_times[1] != TimePoint{} ? 2U : 0U);
+    if (failed == 0U) return HardwareIsolationResult::COMPLETED;
+
+    // The voter excludes failed hardware immediately. A busy manager can retry
+    // on the next cycle within the original deadline for each pending fault.
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    const auto pending = failed & ~isolated_hardware_channels_.load(std::memory_order_acquire);
+    if (!lock.owns_lock()) {
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t id = 0; id < failure_times.size(); ++id) {
+            if ((pending & (1U << id)) == 0U) continue;
+            const auto age = std::chrono::duration<double, std::milli>(now - failure_times[id]);
+            if (age.count() < 0.0 ||
+                age.count() >= FailoverDeadlineEnforcer::SR_FCC_06_DEADLINE_MS) {
+                return HardwareIsolationResult::DEADLINE_VIOLATION;
+            }
+        }
+        return HardwareIsolationResult::RETRY;
+    }
+    if (channels_.size() != failure_times.size()) {
+        return HardwareIsolationResult::DEADLINE_VIOLATION;
+    }
+
+    const uint32_t surviving = contributors & ~failed;
+    const int target = surviving == 1U ? 0 : surviving == 2U ? 1 : -1;
+    bool deadline_met = true;
+    for (int id = 0; id < num_channels_; ++id) {
+        const auto bit = FCCChannelVote::channelBit(id);
+        if ((pending & bit) == 0U) continue;
+
+        const std::string reason = "Confirmed hardware voter failure";
+        const auto occurrence = failure_times[id];
+        const auto enforcement = deadline_enforcer_.startEnforcement(id, target, reason, occurrence);
+        const auto isolation = isolation_timing_monitor_.startIsolationTiming(
+            id, IsolationEventType::CHANNEL_FAILURE_DETECTED, reason, occurrence);
+
+        reportChannelFailureLocked(id, reason);
+        isolated_hardware_channels_.fetch_or(bit, std::memory_order_release);
+        if (active_channel_id_ == id) {
+            active_channel_id_ = -1;
+            failover_state_.active_channel_id = -1;
+            failover_state_.backup_channel_id = id;
+            failover_state_.failover_in_progress = false;
+        }
+
+        const auto checked = deadline_enforcer_.checkDeadline(enforcement);
+        const auto completed = deadline_enforcer_.endEnforcement(enforcement, true);
+        const auto duration = isolation_timing_monitor_.endIsolationTiming(isolation, target);
+        if (checked.action == DeadlineAction::ABORT_AND_ESCALATE ||
+            completed.action == DeadlineAction::ABORT_AND_ESCALATE || duration < 0.0 ||
+            duration > ChannelIsolationTimingMonitor::MAX_CHANNEL_ISOLATION_TIME_MS) {
+            deadline_met = false;
+            AP_FCC_ERROR(FCCErrors::FAILOVER_TIMING_VIOLATION,
+                         "Hardware channel isolation missed its deadline");
+        }
+    }
+
+    // A valid survivor vote may arrive after the fault was first isolated.
+    if (target >= 0 && active_channel_id_ != target &&
+        channels_[target]->getStatus() != ChannelStatus::FAILED) {
+        active_channel_id_ = target;
+        failover_state_.active_channel_id = target;
+        failover_state_.last_failover_time = std::chrono::steady_clock::now();
+        ++failover_state_.failover_count;
+    }
+    return deadline_met ? HardwareIsolationResult::COMPLETED
+                        : HardwareIsolationResult::DEADLINE_VIOLATION;
 }
 
 StatusCode RedundancyManager::initializeRTOSTimerSupport(RTOSTimerInterface* timer_interface) {
