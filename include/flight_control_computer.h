@@ -66,6 +66,8 @@ struct FCCActuatorDelivery {
 
 static_assert(std::atomic<double>::is_always_lock_free,
               "FCC real time metrics require lock free double atomics");
+static_assert(std::atomic<TimePoint>::is_always_lock_free,
+              "FCC watchdog progress timestamp requires lock free atomics");
 
 enum class FCCModeAuthorityOwner : uint8_t {
     FCC = 0,
@@ -672,11 +674,9 @@ public:
     /**
      * @brief Set watchdog monitor for control loop monitoring
      *
-     * The watchdog monitor is used to detect software lockup conditions
-     * in the FCC control loop per requirement [SR-FCC-08]. It is optional
-     * and must be configured before the FCC starts.
-     *
-     * @param watchdog Watchdog monitor instance
+     * Startup requires an active watchdog with a 50 ms timeout.
+     * Configure a monitor before starting or pass nullptr to restore
+     * the default software watchdog on the next start.
      */
     void setWatchdogMonitor(std::shared_ptr<WatchdogMonitor> watchdog);
 
@@ -1728,8 +1728,8 @@ private:
      * @requirement CR-PT-05 WCET requirement initialization
      */
     void initializeWCETRequirements();
-    void attachWatchdogTimeoutCallback(
-        const std::shared_ptr<WatchdogMonitor>& watchdog);
+    void checkWatchdogProgress() noexcept;
+    void unregisterRTOSCallbacks() noexcept;
 
     void registerWCETRequirementLocked(
         const std::string& function_name,
@@ -1864,11 +1864,11 @@ private:
 
     // Watchdog monitor for control loop lockup detection [SR-FCC-08]
     std::shared_ptr<WatchdogMonitor> watchdog_monitor_;
+    std::atomic<TimePoint> last_watchdog_progress_{TimePoint{}};
     std::shared_ptr<std::atomic<bool>> watchdog_timeout_latched_{
         std::make_shared<std::atomic<bool>>(false)};
     std::atomic<bool> watchdog_failure_handled_{false};
     std::atomic<bool> memory_protection_failure_handled_{false};
-    std::weak_ptr<SoftwareWatchdogMonitor> watchdog_callback_owner_;
 
     // FMS navigation interface for direct FMS-FCC communication [IR-FCC-06]
     std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface_;

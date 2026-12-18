@@ -44,6 +44,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -1070,7 +1071,7 @@ StatusCode FlightControlComputer::start() {
 }
 
 StatusCode FlightControlComputer::startWithRTOS() {
-    if (running_) {
+    if (running_.load(std::memory_order_acquire) || rtos_task_managed_) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                        "FCC is already running and cannot change task ownership");
         return StatusCode::ERROR_GENERAL;
@@ -1082,6 +1083,11 @@ StatusCode FlightControlComputer::startWithRTOS() {
                      "FCC cannot start because the RTOS runtime is not initialized");
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
+    if (rtos_manager.isRunning()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC cannot join an RTOS scheduler that is already running");
+        return StatusCode::ERROR_GENERAL;
+    }
 
     AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
     const TaskRegistrationStatus registration = scheduler.registerTaskFunction(
@@ -1092,9 +1098,19 @@ StatusCode FlightControlComputer::startWithRTOS() {
         return StatusCode::ERROR_GENERAL;
     }
 
-    const StatusCode status = startImpl(true);
-    if (status != StatusCode::OK && scheduler.hasTaskFunction("flight_control_computer")) {
+    const TaskRegistrationStatus watchdog_registration = scheduler.registerTaskFunction(
+        "watchdog_monitor", [this]() { checkWatchdogProgress(); });
+    if (watchdog_registration != TaskRegistrationStatus::SUCCESS) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "FCC watchdog task could not be registered with the RTOS scheduler");
         scheduler.unregisterTaskFunction("flight_control_computer");
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    rtos_task_managed_ = true;
+    const StatusCode status = startImpl(true);
+    if (status != StatusCode::OK && rtos_task_managed_) {
+        unregisterRTOSCallbacks();
     }
     return status;
 }
@@ -1102,6 +1118,10 @@ StatusCode FlightControlComputer::startWithRTOS() {
 StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
     if (!control_surface_mixer_) return StatusCode::INVALID_CONFIGURATION;
     if (running_) {
+        if (!watchdog_monitor_ || !watchdog_monitor_->isEnabled() ||
+            watchdog_timeout_latched_->load(std::memory_order_acquire)) {
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
         const StatusCode scheduler_status =
             BITScheduler::getInstance().startForFlightControlComputer(this);
         if (scheduler_status != StatusCode::OK) {
@@ -1109,6 +1129,16 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
                          "FCC BIT scheduler could not be started while FCC was running");
         }
         return scheduler_status;
+    }
+
+    if (!watchdog_monitor_) {
+        try {
+            setWatchdogMonitor(std::make_shared<SoftwareWatchdogMonitor>());
+        } catch (const std::bad_alloc&) {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "FCC could not allocate its software watchdog monitor");
+            return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+        }
     }
 
     const auto memory_protection_controller = memory_protection_controller_;
@@ -1172,26 +1202,32 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
 
     watchdog_timeout_latched_->store(false, std::memory_order_release);
     watchdog_failure_handled_.store(false, std::memory_order_release);
-    if (watchdog_monitor_) {
-        AP_REQUIREMENT_TRACE("SR-FCC-08",
-                             "Enable injected watchdog monitoring to detect software lockup within 50ms");
-        const WatchdogResult wd_result =
-            watchdog_monitor_->enable(FCC_WATCHDOG_TIMEOUT_MS);
-        if (wd_result != WatchdogResult::SUCCESS) {
+    AP_REQUIREMENT_TRACE("SR-FCC-08",
+                         "Enable watchdog monitoring to detect software lockup within 50ms");
+    const WatchdogResult wd_result = watchdog_monitor_->enable(FCC_WATCHDOG_TIMEOUT_MS);
+    const bool watchdog_ready = wd_result == WatchdogResult::SUCCESS &&
+        watchdog_monitor_->isEnabled() &&
+        watchdog_monitor_->getTimeoutMs() == FCC_WATCHDOG_TIMEOUT_MS;
+    if (!watchdog_ready) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "FCC cannot start because its watchdog monitor is not active with the required timeout");
+        if (wd_result == WatchdogResult::SUCCESS && watchdog_monitor_->isEnabled() &&
+            watchdog_monitor_->disable() != WatchdogResult::SUCCESS) {
             AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
-                            "FCC cannot start because its injected watchdog could not be enabled");
-            if (wcet_analysis_enabled_.load(std::memory_order_acquire)) {
-                disableWCETAnalysis();
-            }
-            return abort_startup(StatusCode::ERROR_GENERAL);
+                            "FCC could not disable its watchdog after startup validation failed");
         }
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                    "Injected watchdog monitor enabled with " +
-                    std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
-    } else {
-        AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL,
-                     "No watchdog monitor is configured; FCC startup continues");
+        if (wcet_analysis_enabled_.load(std::memory_order_acquire)) {
+            disableWCETAnalysis();
+        }
+        const StatusCode reason = wd_result == WatchdogResult::SUCCESS
+            ? StatusCode::ERROR_HARDWARE_FAILURE : StatusCode::ERROR_GENERAL;
+        return abort_startup(reason);
     }
+    watchdog_event_latched_.store(false, std::memory_order_relaxed);
+    last_watchdog_progress_.store(std::chrono::steady_clock::now(), std::memory_order_release);
+    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
+                "Watchdog monitor enabled with " +
+                std::to_string(FCC_WATCHDOG_TIMEOUT_MS) + "ms timeout");
 
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
@@ -1215,9 +1251,7 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
         stop();
         return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
     }
-    if (use_rtos_task) {
-        rtos_task_managed_ = true;
-    } else {
+    if (!use_rtos_task) {
         try {
             control_thread_ = std::make_unique<std::thread>(
                 &FlightControlComputer::controlLoop, this);
@@ -1277,13 +1311,7 @@ StatusCode FlightControlComputer::stop() {
     }
 
     if (rtos_task_managed_) {
-        const bool unregistered = getAutopilotRTOSScheduler().unregisterTaskFunction(
-            "flight_control_computer");
-        if (!unregistered) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                           "FCC control task was not registered during shutdown");
-        }
-        rtos_task_managed_ = false;
+        unregisterRTOSCallbacks();
     }
 
     // Disable watchdog monitoring after control loop has stopped [SR-FCC-08]
@@ -1331,37 +1359,46 @@ void FlightControlComputer::setWatchdogMonitor(std::shared_ptr<WatchdogMonitor> 
         return;
     }
 
+    if (watchdog_monitor_ == watchdog) return;
+
+    // A monitor retained by another owner must never trip a replacement.
+    auto latch = std::make_shared<std::atomic<bool>>(false);
+    if (auto software = std::dynamic_pointer_cast<SoftwareWatchdogMonitor>(watchdog)) {
+        const std::weak_ptr<std::atomic<bool>> timeout_state = latch;
+        software->addTimeoutCallback([timeout_state]() {
+            if (const auto state = timeout_state.lock()) {
+                state->store(true, std::memory_order_release);
+            }
+        });
+    }
+    watchdog_timeout_latched_ = std::move(latch);
     watchdog_monitor_ = std::move(watchdog);
-    attachWatchdogTimeoutCallback(watchdog_monitor_);
-    if (watchdog_monitor_) {
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                    "Watchdog monitor configured for FCC control loop");
-    } else {
-        AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                    "Watchdog monitor removed from FCC control loop");
+}
+
+void FlightControlComputer::checkWatchdogProgress() noexcept {
+    // The independent timer owns the deadline. This task only observes progress.
+    const auto now = std::chrono::steady_clock::now();
+    const auto elapsed = now - last_watchdog_progress_.load(std::memory_order_acquire);
+    if (!running_ || elapsed < std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS)) return;
+
+    watchdog_timeout_latched_->store(true, std::memory_order_release);
+    if (!watchdog_event_latched_.exchange(true, std::memory_order_relaxed)) {
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::WATCHDOG_DEADLINE_MISSED, 0,
+            std::chrono::duration<double, std::milli>(elapsed).count(),
+            static_cast<double>(FCC_WATCHDOG_TIMEOUT_MS)});
     }
 }
 
-void FlightControlComputer::attachWatchdogTimeoutCallback(
-    const std::shared_ptr<WatchdogMonitor>& watchdog) {
-    const auto software_watchdog =
-        std::dynamic_pointer_cast<SoftwareWatchdogMonitor>(watchdog);
-    if (!software_watchdog) {
-        watchdog_callback_owner_.reset();
-        return;
+void FlightControlComputer::unregisterRTOSCallbacks() noexcept {
+    auto& scheduler = getAutopilotRTOSScheduler();
+    const bool watchdog_removed = scheduler.unregisterTaskFunction("watchdog_monitor");
+    const bool control_removed = scheduler.unregisterTaskFunction("flight_control_computer");
+    if (!watchdog_removed || !control_removed) {
+        AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                       "An FCC task was missing during RTOS shutdown");
     }
-
-    if (watchdog_callback_owner_.lock() == software_watchdog) {
-        return;
-    }
-
-    const std::weak_ptr<std::atomic<bool>> timeout_state = watchdog_timeout_latched_;
-    software_watchdog->addTimeoutCallback([timeout_state]() {
-        if (const auto state = timeout_state.lock()) {
-            state->store(true, std::memory_order_release);
-        }
-    });
-    watchdog_callback_owner_ = software_watchdog;
+    rtos_task_managed_ = false;
 }
 
 // Get current watchdog status
@@ -2211,6 +2248,7 @@ bool FlightControlComputer::hasHealthyControlStateUnlocked(bool allow_stopped) c
     const bool awaiting_input = !publication_required_ && current_sensor_data_.timestamp == TimePoint{};
     return (allow_stopped || !control_stopped_.load(std::memory_order_acquire)) &&
            healthy_.load(std::memory_order_acquire) &&
+           (!running_ || !watchdog_timeout_latched_->load(std::memory_order_acquire)) &&
            getEligibleControlChannelMask() != 0U && !isInSafeState() &&
            (awaiting_input || healthSampleFreshUnlocked(std::chrono::steady_clock::now()));
 }
@@ -2448,6 +2486,13 @@ void FlightControlComputer::controlLoop() {
             }
             if (watchdog_missed && safe_state_monitor_) {
                 safe_state_monitor_->notifyWatchdogTimeout(-1);
+                if (watchdog_monitor_->wasDeadlineMissed() &&
+                    !watchdog_event_latched_.exchange(true, std::memory_order_relaxed)) {
+                    safety_event_recorder_.tryRecord({
+                        FCCSafetyEventCode::WATCHDOG_DEADLINE_MISSED,
+                        static_cast<uint32_t>(cycle_id),
+                        static_cast<double>(watchdog_monitor_->getStatus().missed_deadline_count), 0.0});
+                }
             }
             const bool watchdog_already_handled = watchdog_missed &&
                 watchdog_failure_handled_.exchange(true, std::memory_order_acq_rel);
@@ -2907,28 +2952,6 @@ void FlightControlComputer::controlLoop() {
         timing_breakdown.actuatorCommandTime = 
             duration_cast<duration<double, std::milli>>(actuator_end - actuator_start).count();
         
-        if (running_ && watchdog_monitor_ && watchdog_monitor_->isEnabled()) {
-            WatchdogResult wd_result = watchdog_monitor_->kick();
-            if (wd_result != WatchdogResult::SUCCESS) {
-                safety_event_recorder_.tryRecord({
-                    FCCSafetyEventCode::WATCHDOG_KICK_FAILURE,
-                    static_cast<uint32_t>(cycle_id),
-                    static_cast<double>(static_cast<int>(wd_result)), 0.0});
-            }
-
-            if (watchdog_monitor_->wasDeadlineMissed()) {
-                if (!watchdog_event_latched_.exchange(true, std::memory_order_relaxed)) {
-                    const WatchdogStatus wd_status = watchdog_monitor_->getStatus();
-                    safety_event_recorder_.tryRecord({
-                        FCCSafetyEventCode::WATCHDOG_DEADLINE_MISSED,
-                        static_cast<uint32_t>(cycle_id),
-                        static_cast<double>(wd_status.missed_deadline_count), 0.0});
-                }
-            } else {
-                watchdog_event_latched_.store(false, std::memory_order_relaxed);
-            }
-        }
-
         // Calculate execution time
         auto end_time = steady_clock::now();
         execution_time = end_time - start_time;
@@ -3037,11 +3060,28 @@ void FlightControlComputer::controlLoop() {
             recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
         }
 
-        // Include monitoring and reporting in the cycle, excluding the scheduled wait.
+        // Only the control loop can acknowledge progress. A later cycle cannot
+        // clear a timeout or keep feeding a watchdog after a failed kick.
+        if (running_ && !watchdog_timeout_latched_->load(std::memory_order_acquire)) {
+            const auto result = watchdog_monitor_->isEnabled()
+                ? watchdog_monitor_->kick() : WatchdogResult::ERROR_NOT_ENABLED;
+            if (result != WatchdogResult::SUCCESS) {
+                watchdog_timeout_latched_->store(true, std::memory_order_release);
+                safety_event_recorder_.tryRecord({
+                    FCCSafetyEventCode::WATCHDOG_KICK_FAILURE, event_cycle,
+                    static_cast<double>(result), 0.0});
+            } else if (watchdog_monitor_->wasDeadlineMissed()) {
+                watchdog_timeout_latched_->store(true, std::memory_order_release);
+            } else {
+                last_watchdog_progress_.store(steady_clock::now(), std::memory_order_release);
+            }
+        }
+
         const auto cycle_complete = steady_clock::now();
         execution_time = cycle_complete - start_time;
         last_execution_duration_ms_ = duration<double, std::milli>(execution_time).count();
-        if (cycle_budget.expired(cycle_complete)) {
+        if (cycle_budget.expired(cycle_complete) ||
+            watchdog_timeout_latched_->load(std::memory_order_acquire)) {
             report_cycle_budget_overrun(cycle_complete);
         }
         timing_breakdown.totalCycleTime = duration<double, std::milli>(execution_time).count();
@@ -4770,6 +4810,9 @@ DisplayStatusData FlightControlComputer::getCurrentDisplayStatus() const {
     }
 
     DisplayStatusData status = display_status_interface_->getCurrentStatus();
+    if (watchdog_timeout_latched_->load(std::memory_order_acquire)) {
+        status.health_status.status.bits.watchdog_ok = 0;
+    }
     const auto delivery = getActuatorDelivery();
     const uint32_t eligible_channel_mask = getEligibleControlChannelMask();
     bool control_state_healthy = false;
@@ -4909,6 +4952,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
          last_control_law_bit_report_.overall_status == ControlLawBITStatus::WARNING);
     const bool control_law_ok = control_law_ && control_law_bit_ok;
     const bool watchdog_ok =
+        !watchdog_timeout_latched_->load(std::memory_order_acquire) &&
         watchdog_monitor_ && watchdog_monitor_->isEnabled() &&
         !watchdog_monitor_->wasDeadlineMissed();
     const bool arinc_tx_ok = display_status_interface_->isARINCTxHealthy();

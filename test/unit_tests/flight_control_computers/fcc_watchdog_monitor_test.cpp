@@ -2,6 +2,8 @@
 #include "fcc_memory_protection_test_support.h"
 #include "watchdog_monitor.h"
 #include "redundancy_manager.h"
+#include "autopilot_rtos_scheduler.h"
+#include "rtos_integration.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -93,6 +95,78 @@ public:
 
 private:
     std::chrono::milliseconds delay_;
+};
+
+class FailedEnableWatchdogMonitor final : public SoftwareWatchdogMonitor {
+public:
+    WatchdogResult enable(uint32_t) override {
+        return WatchdogResult::ERROR_HARDWARE_FAULT;
+    }
+};
+
+class InactiveWatchdogMonitor final : public SoftwareWatchdogMonitor {
+public:
+    WatchdogResult enable(uint32_t) override {
+        return WatchdogResult::SUCCESS;
+    }
+};
+
+class FailedKickWatchdogMonitor final : public SoftwareWatchdogMonitor {
+public:
+    WatchdogResult kick() override {
+        return WatchdogResult::ERROR_HARDWARE_FAULT;
+    }
+};
+
+// Only the RTOS task can observe a missing heartbeat with this monitor.
+class PassiveWatchdogMonitor final : public WatchdogMonitor {
+public:
+    WatchdogResult enable(uint32_t timeout_ms) override {
+        timeout_ms_.store(timeout_ms, std::memory_order_relaxed);
+        kick_count_.store(0, std::memory_order_relaxed);
+        enabled_.store(true, std::memory_order_release);
+        return WatchdogResult::SUCCESS;
+    }
+
+    WatchdogResult kick() override {
+        if (!enabled_.load(std::memory_order_acquire)) {
+            return WatchdogResult::ERROR_NOT_ENABLED;
+        }
+        kick_count_.fetch_add(1, std::memory_order_relaxed);
+        return WatchdogResult::SUCCESS;
+    }
+
+    WatchdogResult disable() override {
+        if (!enabled_.exchange(false, std::memory_order_acq_rel)) {
+            return WatchdogResult::ERROR_NOT_ENABLED;
+        }
+        return WatchdogResult::SUCCESS;
+    }
+
+    bool isEnabled() const override {
+        return enabled_.load(std::memory_order_acquire);
+    }
+
+    WatchdogStatus getStatus() const override {
+        WatchdogStatus status;
+        status.enabled = isEnabled();
+        status.timeout_ms = timeout_ms_.load(std::memory_order_relaxed);
+        status.kick_count = kick_count_.load(std::memory_order_relaxed);
+        return status;
+    }
+
+    uint32_t getTimeoutMs() const override {
+        return timeout_ms_.load(std::memory_order_relaxed);
+    }
+
+    bool wasDeadlineMissed() const override {
+        return false;
+    }
+
+private:
+    std::atomic<bool> enabled_{false};
+    std::atomic<uint32_t> timeout_ms_{0};
+    std::atomic<uint64_t> kick_count_{0};
 };
 
 // ============================================================================
@@ -316,6 +390,7 @@ TEST_F(FCCWatchdogIntegrationTest, FCCStartsWithWatchdogEnabled) {
 }
 
 TEST(ActiveFCCStartupTest, StartsWithoutInjectedWatchdog) {
+    RecordProperty("requirements", "SR-FCC-08");
     FlightControlComputer fcc(100.0);
     ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
@@ -325,12 +400,57 @@ TEST(ActiveFCCStartupTest, StartsWithoutInjectedWatchdog) {
     EXPECT_EQ(before_start.timeout_ms, 0u);
 
     ASSERT_EQ(fcc.start(), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
     const WatchdogStatus during_start = fcc.getWatchdogStatus();
-    EXPECT_FALSE(during_start.enabled);
-    EXPECT_EQ(during_start.timeout_ms, 0u);
-    EXPECT_EQ(during_start.kick_count, 0u);
+    EXPECT_TRUE(during_start.enabled);
+    EXPECT_EQ(during_start.timeout_ms, FCC_WATCHDOG_TIMEOUT_MS);
+    EXPECT_GT(during_start.kick_count, 0u);
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    EXPECT_FALSE(fcc.getWatchdogStatus().enabled);
+}
+
+TEST(ActiveFCCStartupTest, FailsWhenWatchdogEnableFails) {
+    RecordProperty("requirements", "SR-FCC-08");
+    FlightControlComputer fcc(100.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    auto watchdog = std::make_shared<FailedEnableWatchdogMonitor>();
+    fcc.setWatchdogMonitor(watchdog);
+
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_GENERAL);
+    EXPECT_FALSE(watchdog->isEnabled());
+    EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+}
+
+TEST(ActiveFCCStartupTest, RejectsWatchdogThatDoesNotBecomeEnabled) {
+    RecordProperty("requirements", "SR-FCC-08");
+    FlightControlComputer fcc(100.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    auto watchdog = std::make_shared<InactiveWatchdogMonitor>();
+    fcc.setWatchdogMonitor(watchdog);
+
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(watchdog->isEnabled());
+    EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+}
+
+TEST(ActiveFCCStartupTest, DoesNotDisableAnAlreadyEnabledInjectedMonitor) {
+    RecordProperty("requirements", "SR-FCC-08");
+    FlightControlComputer fcc(100.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    auto watchdog = std::make_shared<SoftwareWatchdogMonitor>();
+    ASSERT_EQ(watchdog->enable(75), WatchdogResult::SUCCESS);
+    fcc.setWatchdogMonitor(watchdog);
+
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_GENERAL);
+    EXPECT_TRUE(watchdog->isEnabled());
+    EXPECT_EQ(watchdog->getTimeoutMs(), 75u);
+    EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
+
+    EXPECT_EQ(watchdog->disable(), WatchdogResult::SUCCESS);
 }
 
 TEST(ActiveFCCStartupTest, FailsWithoutMemoryProtection) {
@@ -401,10 +521,11 @@ TEST_F(FCCWatchdogIntegrationTest, FCCWatchdogStatusRetrieval) {
 }
 
 /**
- * @brief Test FCC continues operating when watchdog not configured
+ * @brief Verify the default watchdog when no monitor is injected
  */
-TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithoutWatchdog) {
-    // Create FCC without watchdog
+TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithDefaultWatchdog) {
+    RecordProperty("requirements", "SR-FCC-08");
+    // Create FCC without an injected watchdog
     auto fcc_no_wd = std::make_unique<FlightControlComputer>(100.0);
     ASSERT_TRUE(connectSimulationMemoryProtection(*fcc_no_wd));
     fcc_no_wd->initialize();
@@ -418,21 +539,128 @@ TEST_F(FCCWatchdogIntegrationTest, FCCOperatesWithoutWatchdog) {
 
     // Verify FCC is healthy
     EXPECT_TRUE(fcc_no_wd->isHealthy());
-    EXPECT_FALSE(fcc_no_wd->getWatchdogStatus().enabled);
+    EXPECT_TRUE(fcc_no_wd->getWatchdogStatus().enabled);
+    EXPECT_EQ(fcc_no_wd->getWatchdogStatus().timeout_ms, FCC_WATCHDOG_TIMEOUT_MS);
 
     fcc_no_wd->stop();
 }
 
 TEST_F(FCCWatchdogIntegrationTest, WatchdogCanBeRemovedBeforeStartup) {
+    RecordProperty("requirements", "SR-FCC-08");
     fcc_->setWatchdogMonitor(nullptr);
 
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
     EXPECT_FALSE(watchdog_->isEnabled());
-    EXPECT_FALSE(fcc_->getWatchdogStatus().enabled);
+    ASSERT_EQ(watchdog_->enable(10), WatchdogResult::SUCCESS);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (!watchdog_->wasDeadlineMissed() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(watchdog_->wasDeadlineMissed());
+    EXPECT_EQ(watchdog_->disable(), WatchdogResult::SUCCESS);
+    EXPECT_TRUE(fcc_->getWatchdogStatus().enabled);
+    EXPECT_EQ(fcc_->getWatchdogStatus().timeout_ms, FCC_WATCHDOG_TIMEOUT_MS);
     EXPECT_TRUE(fcc_->isHealthy());
     EXPECT_EQ(fcc_->stop(), StatusCode::OK);
+}
+
+TEST_F(FCCWatchdogIntegrationTest, FailedKickInhibitsControlAndEntersSafeState) {
+    RecordProperty("requirements", "SR-FCC-08 VR-FCC-04");
+    fcc_->setWatchdogMonitor(std::make_shared<FailedKickWatchdogMonitor>());
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (!fcc_->isInSafeState() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(fcc_->getSafeStateEntryCondition(), SafeStateEntryCondition::WATCHDOG_TIMEOUT);
+    EXPECT_FALSE(fcc_->isHealthy());
+    EXPECT_FALSE(fcc_->getControlCommands().valid);
+    EXPECT_NE(fcc_->getActuatorDelivery().source, FCCActuatorSource::CHANNEL_VOTE);
+}
+
+TEST(ActiveFCCWatchdogProgressTest, DetectsStalledProgressAtLowControlRate) {
+    RecordProperty("requirements", "SR-FCC-08");
+    FlightControlComputer fcc(10.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(100);
+    WatchdogStatus status;
+    while (std::chrono::steady_clock::now() < deadline) {
+        status = fcc.getWatchdogStatus();
+        if (status.missed_deadline_count > 0) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    EXPECT_GE(status.missed_deadline_count, 1u);
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+}
+
+TEST(ActiveFCCRTOSWatchdogTest, RegistersRunsAndUnregistersProgressTask) {
+    RecordProperty("requirements", "SR-FCC-08 DR-FCC-04");
+    auto& manager = getRTOSIntegrationManager();
+    ASSERT_FALSE(manager.isRunning());
+    ASSERT_TRUE(initializeRTOS());
+
+    FlightControlComputer fcc(5.0);
+    struct RuntimeCleanup {
+        FlightControlComputer& fcc;
+        ~RuntimeCleanup() {
+            fcc.stop();
+            if (getRTOSIntegrationManager().isRunning()) {
+                stopRTOS();
+            }
+        }
+    } cleanup{fcc};
+
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    auto watchdog = std::make_shared<PassiveWatchdogMonitor>();
+    fcc.setWatchdogMonitor(watchdog);
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_EQ(scheduler.registerTaskFunction("watchdog_monitor", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+    EXPECT_EQ(fcc.startWithRTOS(), StatusCode::ERROR_GENERAL);
+    EXPECT_FALSE(scheduler.hasTaskFunction("flight_control_computer"));
+    EXPECT_TRUE(scheduler.hasTaskFunction("watchdog_monitor"));
+    ASSERT_TRUE(scheduler.unregisterTaskFunction("watchdog_monitor"));
+
+    ASSERT_EQ(fcc.startWithRTOS(), StatusCode::OK);
+    EXPECT_TRUE(scheduler.hasTaskFunction("watchdog_monitor"));
+    auto* rtos = getRTOSInterface();
+    ASSERT_NE(rtos, nullptr);
+    auto* task_interface = rtos->getTaskInterface();
+    ASSERT_NE(task_interface, nullptr);
+    EXPECT_EQ(task_interface->getTaskStatus("watchdog_monitor"),
+              RTOSTaskStatus::RUNNING);
+
+    FCCSafetyEvent event;
+    bool watchdog_timeout_recorded = false;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(250);
+    while (std::chrono::steady_clock::now() < deadline && !watchdog_timeout_recorded) {
+        while (fcc.tryReadSafetyEvent(event)) {
+            if (event.code == FCCSafetyEventCode::WATCHDOG_DEADLINE_MISSED) {
+                watchdog_timeout_recorded = true;
+            }
+        }
+        if (!watchdog_timeout_recorded) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    EXPECT_TRUE(watchdog_timeout_recorded);
+    EXPECT_GT(watchdog->getStatus().kick_count, 0u);
+
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    EXPECT_FALSE(scheduler.hasTaskFunction("watchdog_monitor"));
+    EXPECT_TRUE(stopRTOS());
+    EXPECT_EQ(task_interface->getTaskStatus("watchdog_monitor"),
+              RTOSTaskStatus::DELETED);
 }
 
 TEST_F(FCCWatchdogIntegrationTest, TimingOverrunEntersSafeStateAndInhibitsAutopilotCommands) {
