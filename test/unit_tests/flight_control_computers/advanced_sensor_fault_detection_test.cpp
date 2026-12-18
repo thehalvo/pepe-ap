@@ -170,6 +170,47 @@ TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationReportsCurrentFaults)
     EXPECT_EQ(recovered_report.highest_severity, FaultSeverity::NONE);
 }
 
+TEST_F(AdvancedSensorFaultDetectionTest, CriticalAoAExcursionDoesNotHideControlPathFaults) {
+    RecordProperty("requirements", "SR-FCC-04 SR-FCC-05");
+    ControlCommands commands;
+
+    SensorData sensor_data = createValidSensorData();
+    sensor_data.state.angle_of_attack = 20.0;
+    const auto boundary_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_TRUE(boundary_report.hasFaults());
+    EXPECT_EQ(boundary_report.highest_severity, FaultSeverity::MAJOR);
+    EXPECT_FALSE(boundary_report.critical_control_fault);
+
+    sensor_data.state.angle_of_attack = 21.0;
+    const auto critical_aoa_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_TRUE(critical_aoa_report.hasFaults());
+    EXPECT_EQ(critical_aoa_report.highest_severity, FaultSeverity::CRITICAL);
+    EXPECT_FALSE(critical_aoa_report.critical_control_fault);
+
+    sensor_data.aoa_valid = false;
+    const auto invalid_aoa_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_EQ(invalid_aoa_report.highest_severity, FaultSeverity::MAJOR);
+    EXPECT_FALSE(invalid_aoa_report.critical_control_fault);
+
+    sensor_data = createValidSensorData();
+    sensor_data.state.angle_of_attack = std::numeric_limits<double>::quiet_NaN();
+    const auto nonfinite_aoa_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_EQ(nonfinite_aoa_report.highest_severity, FaultSeverity::CRITICAL);
+    EXPECT_TRUE(nonfinite_aoa_report.critical_control_fault);
+
+    sensor_data = createValidSensorData();
+    sensor_data.state.angle_of_attack = 21.0;
+    commands.elevator = std::numeric_limits<double>::quiet_NaN();
+    const auto invalid_command_report = fault_detector_->evaluateRealtime(
+        sensor_data, commands, 20.0, 40.0);
+    EXPECT_EQ(invalid_command_report.highest_severity, FaultSeverity::CRITICAL);
+    EXPECT_TRUE(invalid_command_report.critical_control_fault);
+}
+
 TEST_F(AdvancedSensorFaultDetectionTest, FirstRecognitionUsesSourceTimeAndKeepsEvaluatorCostSeparate) {
     RecordProperty("requirements", "SR-FCC-03");
     const TimePoint source_time = std::chrono::steady_clock::now();

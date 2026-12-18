@@ -4808,6 +4808,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     DisplayStatusData status;
     std::shared_ptr<FlightEnvelopeProtection> fep;
     std::shared_ptr<FEPDisplayStatusBuilder> fep_status_builder;
+    std::shared_ptr<StallProtectionSystem> sps;
     AircraftState display_aircraft_state;
     const auto delivery = getActuatorDelivery();
     const uint32_t eligible_channel_mask = getEligibleControlChannelMask();
@@ -4820,6 +4821,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         control_state_healthy = hasHealthyControlStateUnlocked();
         fep = fep_;
         fep_status_builder = fep_display_status_builder_;
+        sps = sps_;
         display_aircraft_state = current_state_;
 
         autopilot_mode_engaged =
@@ -4863,9 +4865,6 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
             mode_transition_in_progress ? 1 : 0;
         status.engagement_status.status.bits.envelope_protection =
             (fep_ && fep_->isEnabled()) ? 1 : 0;
-        status.engagement_status.status.bits.stall_warning =
-            (sps_ && (sps_->getState() == StallProtectionState::STALL_WARNING ||
-                      sps_->getState() == StallProtectionState::STALL_PROTECTION)) ? 1 : 0;
         status.engagement_status.status.bits.overspeed_warning =
             (fep_ && fep_->getProtectionStatus(LimitType::MAX_SPEED).active) ? 1 : 0;
         status.engagement_status.status.bits.data_valid = pending_target_capture_ == 0U;
@@ -4891,6 +4890,14 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         status.altitude_error = current_altitude_error_.load();
         status.heading_error = current_heading_error_.load();
     }
+
+    const StallProtectionState stall_state = sps
+        ? sps->getState()
+        : StallProtectionState::NORMAL;
+    status.stall_warning_active = stall_state == StallProtectionState::STALL_WARNING ||
+                                  stall_state == StallProtectionState::STALL_PROTECTION ||
+                                  stall_state == StallProtectionState::STALLED;
+    status.engagement_status.status.bits.stall_warning = status.stall_warning_active;
 
     const bool sensor_interface_ok = validateCurrentSensorData();
     const auto* active_actuators = getControlSurfaceActuatorManager();
@@ -4934,7 +4941,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     status.health_status.status.bits.fep_active =
         (fep_ && fep_->isEnabled()) ? 1 : 0;
     status.health_status.status.bits.sps_active =
-        (sps_ && sps_->isEnabled()) ? 1 : 0;
+        (sps && sps->isEnabled()) ? 1 : 0;
     status.health_status.status.bits.data_valid = health_data_valid ? 1 : 0;
 
     // Performance metrics
@@ -4944,8 +4951,6 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
 
     // Protection status
     status.envelope_protection_active = (fep_ && fep_->isProtectionActive());
-    status.stall_warning_active = (sps_ && (sps_->getState() == StallProtectionState::STALL_WARNING ||
-                                            sps_->getState() == StallProtectionState::STALL_PROTECTION));
     status.overspeed_warning_active = (fep_ && fep_->getProtectionStatus(LimitType::MAX_SPEED).active);
 
     // Mark data as valid

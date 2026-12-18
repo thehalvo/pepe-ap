@@ -267,6 +267,112 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
                 actuator->lastCommand().position, 1e-9);
 }
 
+TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElevatorPaths) {
+    RecordProperty("requirements", "SR-FCC-04 SR-FCC-05 IR-FCC-02 FR-SP-04 FR-SP-05 FR-SP-07 PR-SP-03");
+    const auto run_at_aoa = [](double angle_of_attack) {
+        SCOPED_TRACE(angle_of_attack);
+        AircraftConfiguration config;
+        auto fcc = std::make_shared<FlightControlComputer>(50.0);
+        ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+        auto fep = std::make_shared<StandardFEP>(config);
+        auto sps = std::make_shared<StandardSPS>(config);
+        ASSERT_EQ(fep->initialize(), StatusCode::OK);
+        ASSERT_EQ(sps->initialize(), StatusCode::OK);
+        fcc->setFEP(fep);
+        fcc->setSPS(sps);
+
+        ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+        ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+        auto display = std::make_shared<CockpitDisplayStatusInterface>();
+        ASSERT_EQ(display->initialize(DisplayStatusConfig{}), StatusCode::OK);
+        fcc->setCockpitDisplayStatusInterface(display);
+
+        auto* actuator_manager = fcc->getControlSurfaceActuatorManager();
+        ASSERT_NE(actuator_manager, nullptr);
+
+        SensorData sensor_data = createValidProtectionSensorData();
+        sensor_data.aoa_deg = angle_of_attack;
+        sensor_data.state.angle_of_attack = angle_of_attack;
+        auto& aoa_status = sensor_data.state.sensor_status;
+        aoa_status.aoa_primary_valid = true;
+        aoa_status.aoa_secondary_valid = true;
+        aoa_status.aoa_tertiary_valid = false;
+        aoa_status.aoa_computed_valid = false;
+        aoa_status.aoa_primary_reading_available = true;
+        aoa_status.aoa_secondary_reading_available = true;
+        aoa_status.aoa_primary_sensor_id = "AOA_LEFT";
+        aoa_status.aoa_secondary_sensor_id = "AOA_RIGHT";
+        aoa_status.aoa_primary_deg = angle_of_attack;
+        aoa_status.aoa_secondary_deg = angle_of_attack;
+        aoa_status.any_aoa_valid = true;
+        aoa_status.all_aoa_invalid = false;
+        aoa_status.any_airspeed_valid = true;
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        sensor_data.state.timestamp = sensor_data.timestamp;
+        ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+        const auto exceedance_time = sensor_data.timestamp;
+        ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+        const auto await_protection = [&](uint32_t expected_channels) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            FCCActuatorDelivery delivery;
+            DisplayStatusData status;
+            do {
+                sensor_data.timestamp = std::chrono::steady_clock::now();
+                sensor_data.state.timestamp = sensor_data.timestamp;
+                ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+                delivery = fcc->getActuatorDelivery();
+                status = fcc->getCurrentDisplayStatus();
+                if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+                    delivery.channel_mask == expected_channels &&
+                    status.stall_warning_active && status.engagement_status.status.bits.stall_warning &&
+                    sps->getStickShakerStatus().active && sps->getStickPusherStatus().active) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            } while (std::chrono::steady_clock::now() < deadline);
+
+            EXPECT_TRUE(fcc->isHealthy());
+            EXPECT_FALSE(fcc->isInSafeState());
+            ASSERT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+            ASSERT_EQ(delivery.channel_mask, expected_channels);
+            EXPECT_NE(delivery.actuator_path_mask, 0U);
+            EXPECT_TRUE(sps->getProtectionStatus().active);
+            EXPECT_TRUE(sps->getStickShakerStatus().active);
+            EXPECT_TRUE(sps->getStickPusherStatus().active);
+            EXPECT_TRUE(status.stall_warning_active);
+            EXPECT_TRUE(status.engagement_status.status.bits.stall_warning);
+            const auto commands = fcc->getControlCommands();
+            ASSERT_TRUE(commands.valid);
+            EXPECT_GT(commands.elevator, 0.0) << "The stick pusher commands positive elevator for pitch down";
+
+            std::map<ControlSurfaceType, unsigned> links;
+            for (const auto& output : actuator_manager->getCurrentCommands()) {
+                if (output.surface_type != ControlSurfaceType::ELEVATOR_LEFT &&
+                    output.surface_type != ControlSurfaceType::ELEVATOR_RIGHT) continue;
+                EXPECT_TRUE(output.command_valid);
+                EXPECT_TRUE(output.actuator_healthy);
+                EXPECT_GT(output.command.position, 0.0);
+                links[output.surface_type] |= output.redundant_path ? 2U : 1U;
+            }
+            EXPECT_EQ(links[ControlSurfaceType::ELEVATOR_LEFT], 3U);
+            EXPECT_EQ(links[ControlSurfaceType::ELEVATOR_RIGHT], 3U);
+        };
+
+        ASSERT_NO_FATAL_FAILURE(await_protection(3U));
+        const auto activation = sps->getStickPusherStatus().start_time;
+        EXPECT_GE(activation, exceedance_time);
+        EXPECT_LE(activation - exceedance_time, std::chrono::seconds(1));
+        fcc->getRedundancyManager()->reportChannelFailure(0, "Primary lost during stall protection");
+        ASSERT_NO_FATAL_FAILURE(await_protection(2U));
+        EXPECT_EQ(fcc->stop(), StatusCode::OK);
+        EXPECT_EQ(display->shutdown(), StatusCode::OK);
+    };
+
+    run_at_aoa(20.0);
+    run_at_aoa(21.0);
+}
+
 TEST(FCCProtectionActuatorPathTest, ResolvesConflictingProtectionByPriority) {
     AircraftConfiguration config;
     RecordingFEP fep(config);
