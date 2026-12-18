@@ -586,14 +586,14 @@ double FCCHardwareInstance::getTemperature() const {
 }
 
 BITResult FCCHardwareInstance::executeHardwareBIT() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    bool all_pass = true;
+    // The scheduler checks the parent FCC, which reads this board's health.
+    // Serialize lifecycle changes without holding the health lock in that call.
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (!initialized_ || !fcc_) return BITResult::FAIL;
+    AP_LOG_DEBUG(Subsystem::FLIGHT_CONTROL, "Checking FCC software before hardware diagnostics");
+    bool all_pass = fcc_->runBuiltInTest();
 
-    if (!fcc_ || !fcc_->runBuiltInTest()) {
-        all_pass = false;
-    }
-    
+    std::lock_guard<std::mutex> lock(mutex_);
     // Check processor
     if (!checkProcessor()) {
         all_pass = false;
@@ -1426,23 +1426,31 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     uint32_t allowed_channels) {
 
     std::lock_guard<std::mutex> lock(mutex_);
+    uint32_t configured_channels = 0U;
+    for (const auto& instance : fcc_instances_) {
+        configured_channels |= FCCChannelVote::channelBit(instance->getInstanceId());
+    }
+    const uint32_t eligible_channels = allowed_channels & configured_channels;
+    const auto reject_vote = [this](uint32_t unavailable_channels) {
+        system_healthy_ = false;
+        usable_channel_mask_.store(0U, std::memory_order_release);
+        FCCChannelVote rejected;
+        rejected.unavailable_channels = unavailable_channels;
+        return rejected;
+    };
 
     // A simulation can be driven directly by a synchronous test scheduler.
     const bool externally_driven = run_state_ == RunState::READY &&
         execution_mode_ == FCCHardwareExecutionMode::SIMULATION;
     if (!externally_driven && run_state_ != RunState::ACTIVE) {
-        system_healthy_ = false;
-        usable_channel_mask_.store(0U, std::memory_order_release);
-        return {};
+        return reject_vote(eligible_channels);
     }
 
     if (channel_sensor_data.size() != static_cast<size_t>(num_instances_) ||
         fcc_instances_.size() != static_cast<size_t>(num_instances_)) {
-        system_healthy_ = false;
-        usable_channel_mask_.store(0U, std::memory_order_release);
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "FCC channel input count does not match configured hardware count");
-        return {};
+        return reject_vote(eligible_channels);
     }
 
     std::set<std::string> source_ids;
@@ -1450,11 +1458,9 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         const SensorData& input = channel_sensor_data[index];
         const std::string& source_id = input.fusion_metadata.source_id;
         if (source_id.empty() || !source_ids.insert(source_id).second) {
-            system_healthy_ = false;
-            usable_channel_mask_.store(0U, std::memory_order_release);
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                          "FCC channel inputs do not come from independent sensor sources");
-            return {};
+            return reject_vote(eligible_channels);
         }
     }
     
@@ -1579,14 +1585,12 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         if (!verified_pair || !command_reference_stream_trustworthy_ || !publication ||
             !AircraftStatePublisher::isFreshForControl(publication->state) ||
             first_matches == second_matches) {
-            system_healthy_ = false;
-            usable_channel_mask_.store(0U, std::memory_order_release);
             if (!disagreement_alert_latched_) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                                "FCC command disagreement could not be attributed to one channel");
                 disagreement_alert_latched_ = true;
             }
-            return {};
+            return reject_vote(0U);
         }
 
         const size_t isolated = first_matches ? 1U : 0U;
@@ -1602,18 +1606,14 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     // Perform voting
     if (commands.empty() || synchronization_status == StatusCode::NOT_ACTIVE ||
         (healthy_ids.size() >= 2 && synchronization_status != StatusCode::SUCCESS)) {
-        system_healthy_ = false;
-        usable_channel_mask_.store(0U, std::memory_order_release);
-        return {};
+        return reject_vote(eligible_channels);
     }
 
     uint32_t locally_agreeing_channels = 0;
     const ControlCommands local_consensus =
         performVoting(commands, healthy_ids, locally_agreeing_channels);
     if (!local_consensus.valid) {
-        system_healthy_ = false;
-        usable_channel_mask_.store(0U, std::memory_order_release);
-        return {};
+        return reject_vote(healthy_ids.size() >= 2U ? 0U : eligible_channels);
     }
 
     std::vector<ControlCommands> vote_commands;
@@ -1633,9 +1633,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
             if (frame_index >= exchanged_channel_data.size() ||
                 !exchanged_channel_data[frame_index].commands.valid ||
                 !exchanged_channel_data[frame_index].valid) {
-                system_healthy_ = false;
-                usable_channel_mask_.store(0U, std::memory_order_release);
-                return {};
+                return reject_vote(eligible_channels);
             }
             vote_commands.push_back(exchanged_channel_data[frame_index].commands);
             vote_channel_ids.push_back(channel_id);
@@ -1651,9 +1649,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         }
         const auto selected = std::find(healthy_ids.begin(), healthy_ids.end(), selected_channel);
         if (selected == healthy_ids.end()) {
-            system_healthy_ = false;
-            usable_channel_mask_.store(0U, std::memory_order_release);
-            return {};
+            return reject_vote(healthy_ids.size() >= 2U ? 0U : eligible_channels);
         }
         const size_t selected_index = static_cast<size_t>(
             std::distance(healthy_ids.begin(), selected));
@@ -1669,16 +1665,13 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     vote.input_sequence = input_sequence;
     vote.commands = performVoting(vote_commands, vote_channel_ids, vote.contributors);
     if (!vote.commands.valid || vote.contributors == 0U) {
-        system_healthy_ = false;
-        usable_channel_mask_.store(0U, std::memory_order_release);
-        return {};
+        return reject_vote(vote_commands.size() >= 2U ? 0U : eligible_channels);
     }
     if (mode == AutopilotMode::GO_AROUND &&
         !vote.retainGoAroundReference(vote_commands, vote_channel_ids)) {
-        system_healthy_ = false;
-        usable_channel_mask_.store(0U, std::memory_order_release);
-        return {};
+        return reject_vote(eligible_channels);
     }
+    vote.unavailable_channels = eligible_channels & ~vote.contributors;
     usable_channel_mask_.store(vote.contributors, std::memory_order_release);
     return vote;
 }
@@ -1944,8 +1937,9 @@ MultiFCCHardwareArchitecture::generateCertificationEvidence() {
 }
 
 bool MultiFCCHardwareArchitecture::runSystemTest() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (fcc_instances_.size() < 2) return false;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (fcc_instances_.size() < 2 ||
+        (run_state_ != RunState::READY && run_state_ != RunState::ACTIVE)) return false;
     bool all_pass = true;
 
     for (size_t first = 0; first < fcc_instances_.size(); ++first) {
@@ -1957,13 +1951,18 @@ bool MultiFCCHardwareArchitecture::runSystemTest() {
         }
     }
     
-    // Test each instance
-    for (auto& instance : fcc_instances_) {
+    // A board test can query this architecture through the registered FCC.
+    const auto instances = fcc_instances_;
+    const auto state = run_state_;
+    lock.unlock();
+    for (const auto& instance : instances) {
         if (instance->executeHardwareBIT() != BITResult::PASS) {
             all_pass = false;
         }
     }
-    
+    lock.lock();
+    if (run_state_ != state || fcc_instances_ != instances) return false;
+
     // Test channel separation
     if (!channel_separation_->runValidationTests()) {
         all_pass = false;

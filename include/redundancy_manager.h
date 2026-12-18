@@ -30,6 +30,9 @@ struct FCCChannelVote {
     uint64_t input_sequence = 0;
     uint32_t contributors = 0;
     int failover_count = 0;
+    // Operational channels excluded by this vote. An inconclusive comparison
+    // cannot attribute a fault to either channel.
+    uint32_t unavailable_channels = 0U;
 
     static constexpr uint32_t channelBit(int channel) noexcept {
         return channel >= 0 && channel < 32 ? uint32_t{1} << channel : 0U;

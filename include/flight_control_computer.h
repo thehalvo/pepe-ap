@@ -1812,7 +1812,8 @@ private:
      *
      * @requirement [SR-FCC-05] Safe state monitoring
      */
-    uint32_t updateSafeStateMonitorFromChannels();
+    uint32_t updateSafeStateMonitorFromChannels(
+        std::optional<uint32_t> voter_exclusions = std::nullopt);
 
     /**
      * @brief Attempt automatic recovery when conditions allow [SR-FCC-05]

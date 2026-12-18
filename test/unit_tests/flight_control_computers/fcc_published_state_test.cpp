@@ -400,6 +400,64 @@ TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
     EXPECT_FALSE(fcc.isHealthy());
 }
 
+TEST(HardwareVoterHealthTest, HardwareCandidatesDoNotPublishRecoveryBeforeTheVote) {
+    RecordProperty("requirements", "SR-FCC-05 SR-FCC-09");
+    FCCSafeStateMonitor monitor;
+    ASSERT_EQ(monitor.initialize(2), StatusCode::OK);
+    EXPECT_EQ(monitor.assessHardwareChannels(3U, 3U), 0U);
+    EXPECT_EQ(monitor.checkEntryConditions(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+
+    EXPECT_EQ(monitor.assessHardwareChannels(3U, std::nullopt), 3U);
+    EXPECT_EQ(monitor.getFailedChannelCount(), 2);
+    monitor.updateExternalPartitionHealth(7U, 0, false, "Primary partition lost");
+    EXPECT_EQ(monitor.assessHardwareChannels(3U, 0U), 2U);
+    EXPECT_EQ(monitor.getFailedChannelCount(), 1);
+    EXPECT_EQ(monitor.assessHardwareChannels(1U, std::nullopt), 0U);
+    EXPECT_EQ(monitor.checkEntryConditions(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+
+    monitor.updateExternalPartitionHealth(7U, 0, true, "");
+    EXPECT_EQ(monitor.assessHardwareChannels(3U, 0U), 3U);
+    EXPECT_EQ(monitor.getFailedChannelCount(), 0);
+}
+
+class FCCHardwareDeliveryTest : public FCCDeliveryTest {};
+INSTANTIATE_TEST_SUITE_P(Hardware, FCCHardwareDeliveryTest, ::testing::Values(true));
+
+TEST_P(FCCHardwareDeliveryTest, ActiveVoterLossEntersSafeStateWhileBoardsRemainHealthy) {
+    RecordProperty("requirements", "SR-FCC-09 VR-FCC-04");
+
+    ASSERT_NO_FATAL_FAILURE(start());
+    ASSERT_NE(architecture, nullptr);
+    ASSERT_EQ(architecture->getHealthyChannelMask(), 3U);
+    ASSERT_TRUE(architecture->getInstance(0)->isHardwareHealthy());
+    ASSERT_TRUE(architecture->getInstance(1)->isHardwareHealthy());
+
+    ASSERT_EQ(architecture->getInstance(0)->executeHardwareBIT(), BITResult::PASS);
+    ASSERT_EQ(architecture->getInstance(1)->executeHardwareBIT(), BITResult::PASS);
+    ASSERT_EQ(architecture->getChannelSync()->stopSync(), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, false));
+
+    EXPECT_TRUE(architecture->getInstance(0)->isHardwareHealthy());
+    EXPECT_TRUE(architecture->getInstance(1)->isHardwareHealthy());
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
+
+    auto* monitor = fcc.getSafeStateMonitor();
+    ASSERT_NE(monitor, nullptr);
+    EXPECT_EQ(monitor->getFailedChannelCount(), 2);
+    EXPECT_EQ(monitor->checkEntryConditions(),
+              SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+    EXPECT_EQ(fcc.getSafeStateEntryCondition(),
+              SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+
+    ASSERT_EQ(architecture->getChannelSync()->startSync(), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(submit());
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U));
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_EQ(monitor->getFailedChannelCount(), 0);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 3U);
+}
+
 TEST_P(FCCDeliveryTest, SelectedChannelAuthorityControlsDispatchAndHealth) {
     RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 IR-FCC-05 SR-FCC-05 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
@@ -483,6 +541,14 @@ TEST_P(FCCDeliveryTest, HardwareVoteTransientSourceLossUsesAcceptedMask) {
                                        GetParam() ? 2U : 3U, false));
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     EXPECT_EQ(manager->getFailoverCount(), manager_failover_count);
+    if (GetParam()) {
+        auto* monitor = fcc.getSafeStateMonitor();
+        ASSERT_NE(monitor, nullptr);
+        EXPECT_FALSE(fcc.isInSafeState());
+        EXPECT_EQ(monitor->getFailedChannelCount(), 1);
+        EXPECT_TRUE(architecture->getInstance(0)->isHardwareHealthy());
+        EXPECT_TRUE(architecture->getInstance(1)->isHardwareHealthy());
+    }
     const auto single_channel_events =
         actuators->getFailoverTransientMetrics().failover_events;
     if (GetParam()) {
@@ -496,6 +562,10 @@ TEST_P(FCCDeliveryTest, HardwareVoteTransientSourceLossUsesAcceptedMask) {
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false));
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     EXPECT_EQ(manager->getFailoverCount(), manager_failover_count);
+    if (GetParam()) {
+        EXPECT_FALSE(fcc.isInSafeState());
+        EXPECT_EQ(fcc.getSafeStateMonitor()->getFailedChannelCount(), 0);
+    }
     const auto recovered_events =
         actuators->getFailoverTransientMetrics().failover_events;
     EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 0U);

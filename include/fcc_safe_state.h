@@ -9,6 +9,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -182,6 +183,11 @@ public:
      * @param status Channel failure status
      */
     void updateChannelStatus(int channel_id, const ChannelFailureStatus& status);
+
+    // Before voting, return eligible boards without clearing the last result.
+    // After voting, publish all channel failures together.
+    uint32_t assessHardwareChannels(uint32_t healthy_boards,
+                                    std::optional<uint32_t> voter_exclusions);
 
     void updateExternalPartitionHealth(uint32_t source_id,
                                        int channel_id,

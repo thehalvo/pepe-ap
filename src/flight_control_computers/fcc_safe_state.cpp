@@ -76,6 +76,37 @@ void FCCSafeStateMonitor::updateChannelStatus(int channel_id, const ChannelFailu
     }
 }
 
+uint32_t FCCSafeStateMonitor::assessHardwareChannels(
+    uint32_t healthy_boards, std::optional<uint32_t> voter_exclusions) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint32_t configured = (uint32_t{1} << num_channels_) - 1U;
+    const uint32_t usable = configured & healthy_boards & ~voter_exclusions.value_or(0U);
+    uint32_t eligible = external_module_failed_ ? 0U : usable;
+    for (const auto& entry : external_partition_health_) {
+        const auto& partition = entry.second;
+        if (partition.status.is_failed || partition.status.is_degraded) {
+            eligible &= ~(uint32_t{1} << partition.channel_id);
+        }
+    }
+
+    // A board may be retried even when its last vote failed. Only the next
+    // result can establish recovery. Loss of every candidate is immediate.
+    if (voter_exclusions || eligible == 0U) {
+        for (auto& status : channel_statuses_) {
+            const bool failed = (usable & (uint32_t{1} << status.channel_id)) == 0U;
+            if (failed && !status.is_failed) {
+                status.failure_time = std::chrono::steady_clock::now();
+            } else if (!failed) {
+                status.failure_time = {};
+            }
+            status.is_failed = failed;
+            status.is_degraded = false;
+            status.health_percentage = failed ? 0.0 : 100.0;
+        }
+    }
+    return eligible;
+}
+
 void FCCSafeStateMonitor::updateExternalPartitionHealth(
     uint32_t source_id,
     int channel_id,

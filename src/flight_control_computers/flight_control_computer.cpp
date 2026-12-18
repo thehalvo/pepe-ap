@@ -963,7 +963,8 @@ StatusCode FlightControlComputer::initialize() {
 
     // SR-FCC-05: Initialize safe state monitoring and recovery system
     safe_state_monitor_ = std::make_unique<FCCSafeStateMonitor>();
-    status = safe_state_monitor_->initialize(redundancy_manager_->getChannelCount());
+    status = safe_state_monitor_->initialize(
+        multi_fcc_architecture_ ? 2 : redundancy_manager_->getChannelCount());
     if (status != StatusCode::OK) {
         AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL, "Failed to initialize safe state monitor");
         return status;
@@ -2192,13 +2193,16 @@ FCCChannelVote FlightControlComputer::computeVotedCommands(
                                         guidance.target_vertical_speed_fpm);
         vote = redundancy_manager_->processControlVote(sensor_data, mode, guidance, allowed_channels);
     }
-    if (!ProtectionCommandArbiter::validChannelCommand(vote.commands) ||
-        !vote.input_sequence || !vote.contributors || (vote.contributors & ~allowed_channels)) {
-        return {};
-    }
-    if (mode == AutopilotMode::GO_AROUND &&
-        vote.commands.pitch_angle_command != guidance.go_around_pitch_deg) {
-        return {};
+    const bool invalid_vote =
+        !ProtectionCommandArbiter::validChannelCommand(vote.commands) ||
+        !vote.input_sequence || !vote.contributors ||
+        (vote.contributors & ~allowed_channels) ||
+        (mode == AutopilotMode::GO_AROUND &&
+         vote.commands.pitch_angle_command != guidance.go_around_pitch_deg);
+    if (invalid_vote) {
+        FCCChannelVote rejected_vote;
+        rejected_vote.unavailable_channels = vote.unavailable_channels;
+        return rejected_vote;
     }
     return vote;
 }
@@ -2792,6 +2796,9 @@ void FlightControlComputer::controlLoop() {
 
         const bool trusted_state = input_current(steady_clock::now());
         if (runtime_checkpoint()) {
+            // Include this release even when the voter could not return a command.
+            const auto delivery_channels = updateSafeStateMonitorFromChannels(vote.unavailable_channels);
+            auto condition = SafeStateEntryCondition::NONE;
             if (!trusted_state) {
                 // A rejected direct observation immediately revokes the vote.
                 // Device health retains its independent observation deadline.
@@ -2800,12 +2807,13 @@ void FlightControlComputer::controlLoop() {
                 if (publication_required_ || (sensor_data_available &&
                     (!controlInputFresh(sensor_data, steady_clock::now()) ||
                      sensor_processing_status != StatusCode::OK))) {
-                    checkAndEnterSafeState(SafeStateEntryCondition::SENSOR_COMPLETE_FAILURE);
+                    condition = SafeStateEntryCondition::SENSOR_COMPLETE_FAILURE;
                 }
             } else if (!healthy_ || !commands.valid || !director_current() ||
-                       (vote.contributors & ~updateSafeStateMonitorFromChannels()) != 0U) {
-                checkAndEnterSafeState(SafeStateEntryCondition::CONTROL_PATH_FAILURE);
+                       (vote.contributors & ~delivery_channels) != 0U) {
+                condition = SafeStateEntryCondition::CONTROL_PATH_FAILURE;
             }
+            checkAndEnterSafeState(condition);
         }
 
         const bool safe_state_active = isInSafeState();
@@ -7884,7 +7892,8 @@ void FlightControlComputer::checkAndEnterSafeState(SafeStateEntryCondition reque
     }
 }
 
-uint32_t FlightControlComputer::updateSafeStateMonitorFromChannels() {
+uint32_t FlightControlComputer::updateSafeStateMonitorFromChannels(
+    std::optional<uint32_t> voter_exclusions) {
     if (!safe_state_monitor_ || (!multi_fcc_architecture_ && !redundancy_manager_)) {
         return 0U;
     }
@@ -7896,18 +7905,30 @@ uint32_t FlightControlComputer::updateSafeStateMonitorFromChannels() {
         return 0U;
     }
 
+    // Check for watchdog timeouts
+    if (watchdog_monitor_) {
+        WatchdogStatus wd_status = getWatchdogStatus();
+        if (wd_status.missed_deadline_count > 0 && !wd_status.enabled) {
+            safe_state_monitor_->notifyWatchdogTimeout(-1);  // All channels
+        }
+    }
+
+    if (multi_fcc_architecture_) {
+        uint32_t healthy_boards = 0U;
+        for (int i = 0; i < num_channels; ++i) {
+            const auto instance = multi_fcc_architecture_->getInstance(i);
+            if (instance && instance->isHardwareHealthy()) {
+                healthy_boards |= FCCChannelVote::channelBit(i);
+            }
+        }
+        return safe_state_monitor_->assessHardwareChannels(healthy_boards, voter_exclusions);
+    }
+
     for (int i = 0; i < num_channels; ++i) {
         ChannelFailureStatus status;
         status.channel_id = i;
 
-        ChannelHealth health;
-        if (multi_fcc_architecture_) {
-            const auto instance = multi_fcc_architecture_->getInstance(i);
-            health = instance && instance->isHardwareHealthy()
-                ? ChannelHealth::HEALTHY : ChannelHealth::FAILED;
-        } else {
-            health = redundancy_manager_->getChannelHealth(i);
-        }
+        const auto health = redundancy_manager_->getChannelHealth(i);
         status.is_failed = health == ChannelHealth::FAILED;
         status.is_degraded = health == ChannelHealth::DEGRADED;
         switch (health) {
@@ -7928,13 +7949,6 @@ uint32_t FlightControlComputer::updateSafeStateMonitorFromChannels() {
         safe_state_monitor_->updateChannelStatus(i, status);
     }
 
-    // Check for watchdog timeouts
-    if (watchdog_monitor_) {
-        WatchdogStatus wd_status = getWatchdogStatus();
-        if (wd_status.missed_deadline_count > 0 && !wd_status.enabled) {
-            safe_state_monitor_->notifyWatchdogTimeout(-1);  // All channels
-        }
-    }
     uint32_t available = 0;
     for (const auto& status : safe_state_monitor_->getChannelStatuses()) {
         if (!status.is_failed && !status.is_degraded) {
