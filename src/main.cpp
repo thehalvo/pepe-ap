@@ -451,8 +451,7 @@ int main(int argc, char** argv) {
     fcc->setMemoryProtectionController(fcc_memory_protection);
     const auto memory_protection_status = fcc->getMemoryProtectionStatus();
     if (!fcc_memory_protection->isInitialized() ||
-        !memory_protection_status.all_regions_configured ||
-        memory_protection_status.active_region_count != 9) {
+        !memory_protection_status.all_regions_configured) {
         std::cerr << "FCC memory protection initialization failed" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
                         "FCC memory protection initialization failed");

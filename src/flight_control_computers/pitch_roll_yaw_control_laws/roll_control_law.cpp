@@ -6,7 +6,7 @@
 namespace ap {
 
 RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
-    : aircraft_config_(config)
+    : aircraft_config_(std::make_shared<const AircraftConfiguration>(config))
     , target_heading_(0.0)
     , target_bank_angle_(0.0)
     , target_track_(0.0)
@@ -23,9 +23,9 @@ RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
     , filtered_bank_angle_(0.0) {
 
     for (size_t index = 0; index < phase_gains_.size(); ++index) {
-        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
-            ? aircraft_config_.control_law_params.phase_gains[index].roll_attitude
-            : aircraft_config_.control_law_params.roll_attitude;
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].roll_attitude
+            : aircraft_config_->control_law_params.roll_attitude;
         phase_gains_[index] = makeControlGains(configured_gains);
     }
 
@@ -36,12 +36,27 @@ RollControlLaw::RollControlLaw(const AircraftConfiguration& config)
 }
 
 void RollControlLaw::setAircraftConfiguration(const AircraftConfiguration& config) {
-    aircraft_config_ = config;
+    aircraft_config_ = std::make_shared<const AircraftConfiguration>(config);
 
     for (size_t index = 0; index < phase_gains_.size(); ++index) {
-        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
-            ? aircraft_config_.control_law_params.phase_gains[index].roll_attitude
-            : aircraft_config_.control_law_params.roll_attitude;
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].roll_attitude
+            : aircraft_config_->control_law_params.roll_attitude;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
+
+    reset();
+}
+
+void RollControlLaw::setAircraftConfigurationShared(
+    std::shared_ptr<const AircraftConfiguration> config) {
+    if (!config) return;
+    aircraft_config_ = std::move(config);
+
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].roll_attitude
+            : aircraft_config_->control_law_params.roll_attitude;
         phase_gains_[index] = makeControlGains(configured_gains);
     }
 
@@ -49,7 +64,7 @@ void RollControlLaw::setAircraftConfiguration(const AircraftConfiguration& confi
 }
 
 AircraftConfiguration RollControlLaw::getAircraftConfiguration() const {
-    return aircraft_config_;
+    return *aircraft_config_;
 }
 
 ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode,
@@ -177,12 +192,12 @@ ControlGains RollControlLaw::getHeadingHoldGainsForPhase(ControlLawFlightPhase p
         idx = static_cast<size_t>(ControlLawFlightPhase::CRUISE);
     }
 
-    if (aircraft_config_.control_law_params.phase_gains_valid) {
+    if (aircraft_config_->control_law_params.phase_gains_valid) {
         return makeControlGains(
-            aircraft_config_.control_law_params.phase_gains[idx].heading_hold);
+            aircraft_config_->control_law_params.phase_gains[idx].heading_hold);
     }
 
-    return makeControlGains(aircraft_config_.control_law_params.heading_hold);
+    return makeControlGains(aircraft_config_->control_law_params.heading_hold);
 }
 
 double RollControlLaw::applyRateLimiting(double command, double dt) {

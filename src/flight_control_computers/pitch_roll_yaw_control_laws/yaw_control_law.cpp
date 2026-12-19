@@ -6,7 +6,7 @@
 namespace ap {
 
 YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
-    : aircraft_config_(config)
+    : aircraft_config_(std::make_shared<const AircraftConfiguration>(config))
     , target_sideslip_(0.0)
     , turn_coordination_enabled_(true)
     , previous_error_(0.0)
@@ -21,9 +21,9 @@ YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
     , wind_compensation_active_(false) {
 
     for (size_t index = 0; index < phase_gains_.size(); ++index) {
-        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
-            ? aircraft_config_.control_law_params.phase_gains[index].yaw_damper
-            : aircraft_config_.control_law_params.yaw_damper;
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].yaw_damper
+            : aircraft_config_->control_law_params.yaw_damper;
         phase_gains_[index] = makeControlGains(configured_gains);
     }
 
@@ -34,12 +34,27 @@ YawControlLaw::YawControlLaw(const AircraftConfiguration& config)
 }
 
 void YawControlLaw::setAircraftConfiguration(const AircraftConfiguration& config) {
-    aircraft_config_ = config;
+    aircraft_config_ = std::make_shared<const AircraftConfiguration>(config);
 
     for (size_t index = 0; index < phase_gains_.size(); ++index) {
-        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
-            ? aircraft_config_.control_law_params.phase_gains[index].yaw_damper
-            : aircraft_config_.control_law_params.yaw_damper;
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].yaw_damper
+            : aircraft_config_->control_law_params.yaw_damper;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
+
+    reset();
+}
+
+void YawControlLaw::setAircraftConfigurationShared(
+    std::shared_ptr<const AircraftConfiguration> config) {
+    if (!config) return;
+    aircraft_config_ = std::move(config);
+
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].yaw_damper
+            : aircraft_config_->control_law_params.yaw_damper;
         phase_gains_[index] = makeControlGains(configured_gains);
     }
 
@@ -47,7 +62,7 @@ void YawControlLaw::setAircraftConfiguration(const AircraftConfiguration& config
 }
 
 AircraftConfiguration YawControlLaw::getAircraftConfiguration() const {
-    return aircraft_config_;
+    return *aircraft_config_;
 }
 
 ControlCommands YawControlLaw::execute(const AircraftState& state, AutopilotMode mode,

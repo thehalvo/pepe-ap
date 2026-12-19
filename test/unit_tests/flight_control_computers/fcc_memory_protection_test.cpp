@@ -15,10 +15,16 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include "control_laws.h"
 #include "fcc_memory_protection_controller.h"
+#include "fcc_safe_state.h"
+#include "redundancy_manager.h"
 #include "flight_control_computer.h"
 #include "hal/memory_protection.h"
 #include "hal/platform/platform_hal.h"
+#include <array>
+#include <limits>
+#include <map>
 #include <memory>
 #include <chrono>
 #include <thread>
@@ -82,7 +88,25 @@ protected:
         mock_mpu_ = std::make_shared<MockMemoryProtectionUnit>();
         controller_ = std::make_unique<FCCMemoryProtectionController>();
 
-        // Set up default mock expectations
+        const auto address = [this](size_t index) {
+            return reinterpret_cast<uintptr_t>(storage_[index].data());
+        };
+        layout_.executable_code = {address(0), page_size};
+        layout_.stack_guard = {address(1), page_size};
+        layout_.peripheral_registers = {address(2), page_size};
+        for (auto type : {FCCMemoryRegionType::CONTROL_LAW_DATA, FCCMemoryRegionType::SENSOR_BUFFER,
+                          FCCMemoryRegionType::ACTUATOR_COMMAND, FCCMemoryRegionType::STATE_ESTIMATION,
+                          FCCMemoryRegionType::CONFIGURATION, FCCMemoryRegionType::FAILSAFE_DATA}) {
+            application_.push_back(createFCCMemoryRegion(type, address(3 + application_.size()), page_size));
+        }
+
+        ON_CALL(*mock_mpu_, configure_region(_))
+            .WillByDefault([this](const MemoryProtectionUnit::RegionConfig& region) {
+                readback_[region.region_number] = region;
+                return HALResult::SUCCESS;
+            });
+        ON_CALL(*mock_mpu_, get_region_config(_))
+            .WillByDefault([this](uint32_t index) { return readback_.at(index); });
         ON_CALL(*mock_mpu_, initialize())
             .WillByDefault(Return(HALResult::SUCCESS));
         ON_CALL(*mock_mpu_, reset())
@@ -107,6 +131,28 @@ protected:
         mock_mpu_.reset();
     }
 
+    void trackMpuState() {
+        ON_CALL(*mock_mpu_, enable_mpu()).WillByDefault([this] {
+            mpu_enabled_ = true;
+            return HALResult::SUCCESS;
+        });
+        ON_CALL(*mock_mpu_, disable_mpu()).WillByDefault([this] {
+            mpu_enabled_ = false;
+            return HALResult::SUCCESS;
+        });
+        ON_CALL(*mock_mpu_, is_mpu_enabled()).WillByDefault([this] { return mpu_enabled_; });
+    }
+
+    StatusCode configureTestRegions() {
+        return controller_->configureRegions(layout_, application_, false);
+    }
+
+    static constexpr size_t page_size = 4096;
+    alignas(page_size) std::array<std::array<unsigned char, page_size>, 9> storage_{};
+    platform::FCCMemoryProtectionLayout layout_;
+    std::vector<FCCMemoryRegionConfig> application_;
+    bool mpu_enabled_ = false;
+    std::map<uint32_t, MemoryProtectionUnit::RegionConfig> readback_;
     std::shared_ptr<MockMemoryProtectionUnit> mock_mpu_;
     std::unique_ptr<FCCMemoryProtectionController> controller_;
 };
@@ -159,24 +205,107 @@ TEST_F(FCCMemoryProtectionTest, InitializeHandlesMPUFailure) {
 // DR-FCC-05: Region Configuration Tests
 // =============================================================================
 
-/**
- * @test Verify default regions are configured correctly
- * @requirement DR-FCC-05
- */
-TEST_F(FCCMemoryProtectionTest, ConfigureDefaultRegions) {
-    EXPECT_CALL(*mock_mpu_, initialize()).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, reset()).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
+TEST_F(FCCMemoryProtectionTest, RequiresExplicitTargetAndApplicationRanges) {
+    RecordProperty("requirements", "DR-FCC-05");
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    EXPECT_NE(controller_->configureDefaultRegions(), StatusCode::OK);
+    EXPECT_FALSE(controller_->getStatus().all_regions_configured);
+    EXPECT_NE(controller_->enable(), StatusCode::OK);
+    EXPECT_NE(controller_->configureRegions(layout_, application_, true), StatusCode::OK);
+    EXPECT_NE(controller_->configureRegions({}, application_, false), StatusCode::OK);
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
+    EXPECT_TRUE(controller_->getStatus().all_regions_configured);
+    EXPECT_EQ(controller_->getStatus().active_region_count, storage_.size());
+    for (const auto& expected : application_) {
+        const auto* actual = controller_->getRegionForAddress(expected.base_address + expected.size - 1);
+        ASSERT_NE(actual, nullptr);
+        EXPECT_EQ(actual->base_address, expected.base_address);
+        EXPECT_EQ(actual->size, expected.size);
+        EXPECT_EQ(actual->type, expected.type);
+        EXPECT_EQ(actual->permission, expected.permission);
+    }
+}
 
-    controller_->initialize(mock_mpu_);
+TEST_F(FCCMemoryProtectionTest, RejectsIncompleteOverlappingAndUnrepresentableMaps) {
+    RecordProperty("requirements", "DR-FCC-05");
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    auto invalid = application_;
+    invalid.pop_back();
+    EXPECT_NE(controller_->configureRegions(layout_, invalid, false), StatusCode::OK);
+    invalid = application_;
+    invalid.front().base_address = layout_.stack_guard.base_address;
+    EXPECT_NE(controller_->configureRegions(layout_, invalid, false), StatusCode::OK);
+    invalid.front().base_address = std::numeric_limits<uintptr_t>::max() - 10;
+    EXPECT_NE(controller_->configureRegions(layout_, invalid, false), StatusCode::OK);
+    invalid = application_;
+    for (auto& region : invalid) {
+        if (region.type == FCCMemoryRegionType::CONFIGURATION) {
+            region.permission = MemoryProtectionUnit::AccessPermission::READ_WRITE;
+        }
+    }
+    EXPECT_NE(controller_->configureRegions(layout_, invalid, false), StatusCode::OK);
+    ON_CALL(*mock_mpu_, get_number_of_regions()).WillByDefault(Return(8));
+    EXPECT_NE(configureTestRegions(), StatusCode::OK);
+    EXPECT_FALSE(controller_->getStatus().all_regions_configured);
+    EXPECT_FALSE(controller_->isProtectionEnabled());
+}
 
-    StatusCode result = controller_->configureDefaultRegions();
+TEST_F(FCCMemoryProtectionTest, ProtectsBoundMapAgainstOverlappingAndActiveChanges) {
+    RecordProperty("requirements", "DR-FCC-05");
+    trackMpuState();
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    auto region = application_.front();
+    ASSERT_EQ(controller_->configureRegion(region), StatusCode::OK);
+    ++region.region_number;
+    EXPECT_EQ(controller_->configureRegion(region), StatusCode::INVALID_PARAMETER);
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
+    ASSERT_EQ(controller_->enable(), StatusCode::OK);
+    EXPECT_NE(controller_->configureRegion(application_.back()), StatusCode::OK);
+    EXPECT_NE(configureTestRegions(), StatusCode::OK);
+    EXPECT_TRUE(controller_->performRuntimeValidation());
+    EXPECT_TRUE(controller_->getStatus().all_regions_configured);
+    EXPECT_EQ(controller_->disable(), StatusCode::OK);
 
-    EXPECT_EQ(result, StatusCode::OK);
+    application_.front().permission = MemoryProtectionUnit::AccessPermission::FULL_ACCESS;
+    EXPECT_NE(configureTestRegions(), StatusCode::OK);
+    EXPECT_FALSE(controller_->getStatus().all_regions_configured);
+    EXPECT_NE(controller_->enable(), StatusCode::OK);
+}
 
-    // Verify status shows regions are configured
-    auto status = controller_->getStatus();
-    EXPECT_GT(status.active_region_count, 0u);
+TEST_F(FCCMemoryProtectionTest, PhysicalMapRequiresSeparatePayloadRanges) {
+    RecordProperty("requirements", "DR-FCC-05");
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    layout_.physical_hardware = true;
+    EXPECT_NE(controller_->configureRegions(layout_, application_, true), StatusCode::OK);
+    alignas(page_size) std::array<unsigned char, page_size> writable{};
+    alignas(page_size) std::array<unsigned char, page_size> configuration{};
+    layout_.writable_fcc_payloads = {reinterpret_cast<uintptr_t>(writable.data()), writable.size()};
+    layout_.read_only_configuration_payloads = layout_.writable_fcc_payloads;
+    EXPECT_NE(controller_->configureRegions(layout_, application_, true), StatusCode::OK);
+    layout_.read_only_configuration_payloads = {
+        reinterpret_cast<uintptr_t>(configuration.data()), configuration.size()};
+    ASSERT_EQ(controller_->configureRegions(layout_, application_, true), StatusCode::OK);
+    const auto* data = controller_->getRegionForAddress(layout_.writable_fcc_payloads.base_address);
+    const auto* config = controller_->getRegionForAddress(layout_.read_only_configuration_payloads.base_address);
+    ASSERT_NE(data, nullptr);
+    ASSERT_NE(config, nullptr);
+    EXPECT_EQ(data->permission, MemoryProtectionUnit::AccessPermission::READ_WRITE);
+    EXPECT_EQ(config->permission, MemoryProtectionUnit::AccessPermission::READ_ONLY);
+}
+
+TEST_F(FCCMemoryProtectionTest, RejectsIncorrectMpuReadback) {
+    RecordProperty("requirements", "DR-FCC-05");
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
+    ON_CALL(*mock_mpu_, get_region_config(_)).WillByDefault([this](uint32_t index) {
+        auto region = readback_.at(index);
+        region.base_address += page_size;
+        return region;
+    });
+    trackMpuState();
+    EXPECT_CALL(*mock_mpu_, get_region_config(_)).Times(AtLeast(1));
+    EXPECT_EQ(controller_->enable(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(controller_->isProtectionEnabled());
 }
 
 /**
@@ -241,15 +370,14 @@ TEST_F(FCCMemoryProtectionTest, EnableMemoryProtection) {
     EXPECT_CALL(*mock_mpu_, initialize()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, reset()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, configure_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, configure_region(_)).Times(AtLeast(1));
     EXPECT_CALL(*mock_mpu_, enable_region(_))
         .WillRepeatedly(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, enable_mpu())
         .WillOnce(Return(HALResult::SUCCESS));
 
     controller_->initialize(mock_mpu_);
-    controller_->configureDefaultRegions();
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
 
     StatusCode result = controller_->enable();
 
@@ -265,8 +393,7 @@ TEST_F(FCCMemoryProtectionTest, DisableMemoryProtection) {
     EXPECT_CALL(*mock_mpu_, initialize()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, reset()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, configure_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, configure_region(_)).Times(AtLeast(1));
     EXPECT_CALL(*mock_mpu_, enable_region(_))
         .WillRepeatedly(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, enable_mpu())
@@ -278,7 +405,7 @@ TEST_F(FCCMemoryProtectionTest, DisableMemoryProtection) {
         .WillOnce(Return(false));
 
     controller_->initialize(mock_mpu_);
-    controller_->configureDefaultRegions();
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
     controller_->enable();
 
     StatusCode result = controller_->disable();
@@ -299,21 +426,20 @@ TEST_F(FCCMemoryProtectionTest, ValidateAddressWithMPU) {
     EXPECT_CALL(*mock_mpu_, initialize()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, reset()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, configure_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, configure_region(_)).Times(AtLeast(1));
     EXPECT_CALL(*mock_mpu_, enable_region(_))
         .WillRepeatedly(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, enable_mpu())
         .WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, is_address_valid(0x20005000, _))
+    EXPECT_CALL(*mock_mpu_, is_address_valid(application_.front().base_address, _))
         .WillOnce(Return(true));
 
     controller_->initialize(mock_mpu_);
-    controller_->configureDefaultRegions();
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
     controller_->enable();
 
     bool valid = controller_->isAddressValid(
-        0x20005000,
+        application_.front().base_address,
         MemoryProtectionUnit::AccessPermission::READ_WRITE
     );
 
@@ -339,7 +465,7 @@ TEST_F(FCCMemoryProtectionTest, ViolationCallbackInvoked) {
     ));
 
     controller_->initialize(mock_mpu_);
-    controller_->configureDefaultRegions();
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
 
     bool callback_invoked = false;
     FCCMemoryViolationEvent received_event;
@@ -352,9 +478,11 @@ TEST_F(FCCMemoryProtectionTest, ViolationCallbackInvoked) {
 
     // Trigger a violation through the mock
     MemoryProtectionUnit::ViolationInfo violation;
-    violation.fault_address = 0x20005000;
+    violation.fault_address = application_.front().base_address;
     violation.attempted_access = MemoryProtectionUnit::AccessPermission::WRITE_ONLY;
-    violation.violating_region = 1;
+    const auto* region = controller_->getRegionForAddress(violation.fault_address);
+    ASSERT_NE(region, nullptr);
+    violation.violating_region = region->region_number;
     violation.timestamp = std::chrono::system_clock::now();
     violation.cpu_id = 0;
     violation.process_id = 0;
@@ -362,7 +490,7 @@ TEST_F(FCCMemoryProtectionTest, ViolationCallbackInvoked) {
     mock_mpu_->triggerViolation(violation);
 
     EXPECT_TRUE(callback_invoked);
-    EXPECT_EQ(received_event.hal_info.fault_address, 0x20005000u);
+    EXPECT_EQ(received_event.hal_info.fault_address, application_.front().base_address);
 }
 
 /**
@@ -453,32 +581,17 @@ TEST_F(FCCMemoryProtectionTest, FailsafeTriggeredOnCriticalViolations) {
  * @test Verify self-test passes with functioning MPU
  * @requirement DR-FCC-05
  */
-TEST_F(FCCMemoryProtectionTest, SelfTestPasses) {
-    EXPECT_CALL(*mock_mpu_, initialize()).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, reset()).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, enable_mpu())
-        .WillRepeatedly(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, disable_mpu())
-        .WillRepeatedly(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, is_mpu_enabled())
-        .WillRepeatedly(Return(true));
-    EXPECT_CALL(*mock_mpu_, configure_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, disable_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
-
-    MemoryProtectionUnit::RegionConfig readback_config;
-    readback_config.base_address = 0x20050000;
-    readback_config.size = 4096;
-    EXPECT_CALL(*mock_mpu_, get_region_config(15))
-        .WillOnce(Return(readback_config));
-
-    controller_->initialize(mock_mpu_);
-
-    bool result = controller_->performSelfTest();
-
-    EXPECT_TRUE(result);
+TEST_F(FCCMemoryProtectionTest, SelfTestChecksConfiguredRanges) {
+    RecordProperty("requirements", "DR-FCC-05");
+    trackMpuState();
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    EXPECT_FALSE(controller_->performSelfTest());
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
+    EXPECT_CALL(*mock_mpu_, configure_region(_)).Times(AtLeast(storage_.size()));
+    EXPECT_CALL(*mock_mpu_, get_region_config(_)).Times(AtLeast(storage_.size()));
+    EXPECT_TRUE(controller_->performSelfTest());
+    EXPECT_FALSE(controller_->isProtectionEnabled());
+    EXPECT_FALSE(mpu_enabled_);
 }
 
 // =============================================================================
@@ -495,7 +608,7 @@ TEST_F(FCCMemoryProtectionTest, GenerateCertificationEvidence) {
     EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
 
     controller_->initialize(mock_mpu_);
-    controller_->configureDefaultRegions();
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
 
     auto evidence = controller_->generateCertificationEvidence();
 
@@ -515,7 +628,7 @@ TEST_F(FCCMemoryProtectionTest, GenerateCertificationReport) {
     EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
 
     controller_->initialize(mock_mpu_);
-    controller_->configureDefaultRegions();
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
 
     std::string report = controller_->generateCertificationReport();
 
@@ -538,8 +651,7 @@ TEST_F(FCCMemoryProtectionTest, RuntimeValidationDetectsMPUDisabled) {
     EXPECT_CALL(*mock_mpu_, initialize()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, reset()).WillOnce(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, set_violation_handler(_)).WillOnce(Return(HALResult::SUCCESS));
-    EXPECT_CALL(*mock_mpu_, configure_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, configure_region(_)).Times(AtLeast(1));
     EXPECT_CALL(*mock_mpu_, enable_region(_))
         .WillRepeatedly(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, enable_mpu())
@@ -551,7 +663,7 @@ TEST_F(FCCMemoryProtectionTest, RuntimeValidationDetectsMPUDisabled) {
         .WillRepeatedly(Return(true));
 
     controller_->initialize(mock_mpu_);
-    controller_->configureDefaultRegions();
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
     controller_->enable();
 
     bool validation_result = controller_->performRuntimeValidation();
@@ -609,10 +721,14 @@ TEST_F(FCCMemoryProtectionTest, FCCStartupFailsWithoutMemoryProtectionController
 
 TEST_F(FCCMemoryProtectionTest, FCCStartupFailsWhenMpuEnableFails) {
     auto controller = std::make_shared<FCCMemoryProtectionController>();
-    ASSERT_EQ(controller->initialize(mock_mpu_), StatusCode::OK);
-    ASSERT_EQ(controller->configureDefaultRegions(), StatusCode::OK);
-    EXPECT_CALL(*mock_mpu_, configure_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
+    struct TestPlatform final : platform::SimulationHAL {
+        std::shared_ptr<MemoryProtectionUnit> device;
+        std::shared_ptr<MemoryProtectionUnit> get_mpu() override { return device; }
+    };
+    auto platform_hal = std::make_shared<TestPlatform>();
+    platform_hal->device = mock_mpu_;
+    ON_CALL(*mock_mpu_, get_number_of_regions()).WillByDefault(Return(64));
+    EXPECT_CALL(*mock_mpu_, configure_region(_)).Times(AtLeast(1));
     EXPECT_CALL(*mock_mpu_, enable_region(_))
         .WillRepeatedly(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, disable_region(_))
@@ -625,8 +741,43 @@ TEST_F(FCCMemoryProtectionTest, FCCStartupFailsWhenMpuEnableFails) {
         .WillOnce(Return(false));
 
     FlightControlComputer fcc;
+    fcc.setPlatformHAL(platform_hal);
     fcc.setMemoryProtectionController(controller);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(controller->isProtectionEnabled());
+}
 
+TEST_F(FCCMemoryProtectionTest, RejectsPhysicalPayloadsOutsideBoardStorage) {
+    RecordProperty("requirements", "DR-FCC-05");
+    struct UnmappedPlatform final : platform::SimulationHAL {
+        bool get_fcc_memory_protection_layout(
+            platform::FCCMemoryProtectionLayout& layout) const override {
+            if (!platform::SimulationHAL::get_fcc_memory_protection_layout(layout)) return false;
+            layout.physical_hardware = true;
+            return true;
+        }
+    };
+    auto device = std::make_shared<UnmappedPlatform>();
+    auto controller = std::make_shared<FCCMemoryProtectionController>();
+    FlightControlComputer fcc;
+    fcc.setPlatformHAL(device);
+    fcc.setMemoryProtectionController(controller);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    EXPECT_FALSE(controller->getStatus().all_regions_configured);
+    EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(device->get_mpu()->is_mpu_enabled());
+}
+
+TEST_F(FCCMemoryProtectionTest, DisconnectedPlatformCannotReuseAnExistingMap) {
+    RecordProperty("requirements", "DR-FCC-05");
+    auto controller = std::make_shared<FCCMemoryProtectionController>();
+    FlightControlComputer fcc;
+    fcc.setPlatformHAL(std::make_shared<platform::SimulationHAL>());
+    fcc.setMemoryProtectionController(controller);
+    ASSERT_TRUE(controller->getStatus().all_regions_configured);
+    fcc.setPlatformHAL(nullptr);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     EXPECT_EQ(fcc.start(), StatusCode::ERROR_HARDWARE_FAILURE);
     EXPECT_FALSE(controller->isProtectionEnabled());
 }
@@ -644,20 +795,77 @@ TEST_F(FCCMemoryProtectionTest, FCCStartupEnablesConnectedMemoryProtection) {
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     ASSERT_EQ(fcc.start(), StatusCode::OK);
     EXPECT_TRUE(fcc.isMemoryProtectionEnabled());
+    const auto check_object = [&](const auto* object, FCCMemoryRegionType type) {
+        ASSERT_NE(object, nullptr);
+        const auto address = reinterpret_cast<uintptr_t>(object);
+        const auto* region = controller->getRegionForAddress(address);
+        ASSERT_NE(region, nullptr);
+        EXPECT_EQ(region->type, type);
+        EXPECT_LE(address + sizeof(*object), region->base_address + region->size);
+        const auto programmed = platform_hal->get_mpu()->get_region_config(region->region_number);
+        EXPECT_TRUE(programmed.enable);
+        EXPECT_EQ(programmed.base_address, region->base_address);
+        EXPECT_EQ(programmed.size, region->size);
+        EXPECT_EQ(programmed.permission, MemoryProtectionUnit::AccessPermission::READ_WRITE);
+    };
+    auto* control = fcc.getControlLawManager();
+    ASSERT_NE(control, nullptr);
+    check_object(control, FCCMemoryRegionType::CONTROL_LAW_DATA);
+    check_object(&control->getPitchControlLaw(), FCCMemoryRegionType::CONTROL_LAW_DATA);
+    check_object(&control->getRollControlLaw(), FCCMemoryRegionType::CONTROL_LAW_DATA);
+    check_object(&control->getYawControlLaw(), FCCMemoryRegionType::CONTROL_LAW_DATA);
+    const auto& configuration = control->getAircraftConfigurationReference();
+    EXPECT_EQ(&control->getPitchControlLaw().getAircraftConfigurationReference(), &configuration);
+    EXPECT_EQ(&control->getRollControlLaw().getAircraftConfigurationReference(), &configuration);
+    EXPECT_EQ(&control->getYawControlLaw().getAircraftConfigurationReference(), &configuration);
+    const auto* config_region = controller->getRegionForAddress(reinterpret_cast<uintptr_t>(&configuration));
+    ASSERT_NE(config_region, nullptr);
+    EXPECT_EQ(config_region->type, FCCMemoryRegionType::CONFIGURATION);
+
+    ASSERT_NE(fcc.getRedundancyManager(), nullptr);
+    const auto channels = fcc.getRedundancyManager()->getControlLawStorageRanges();
+    ASSERT_GE(channels.size(), 2U);
+    EXPECT_NE(channels[0].first, channels[1].first);
+    for (const auto& [storage, size] : channels) {
+        ASSERT_NE(storage, nullptr);
+        const auto* region = controller->getRegionForAddress(reinterpret_cast<uintptr_t>(storage));
+        ASSERT_NE(region, nullptr);
+        EXPECT_EQ(region->type, FCCMemoryRegionType::CONTROL_LAW_DATA);
+        EXPECT_EQ(region->base_address, reinterpret_cast<uintptr_t>(storage));
+        EXPECT_EQ(region->size, size);
+    }
+    check_object(fcc.getSafeStateMonitor(), FCCMemoryRegionType::FAILSAFE_DATA);
+    check_object(fcc.getSafeStateManager(), FCCMemoryRegionType::FAILSAFE_DATA);
+    const auto evidence = controller->generateCertificationEvidence();
+    bool found_configuration = false;
+    for (const auto& region : evidence.protected_regions) {
+        if (region.type != FCCMemoryRegionType::CONFIGURATION) continue;
+        found_configuration = true;
+        using Access = MemoryProtectionUnit::AccessPermission;
+        EXPECT_TRUE(controller->isAddressValid(region.base_address, Access::READ_ONLY));
+        EXPECT_FALSE(controller->isAddressValid(region.base_address, Access::WRITE_ONLY));
+        EXPECT_FALSE(controller->isAddressValid(region.base_address, Access::READ_WRITE));
+        EXPECT_FALSE(controller->isAddressValid(region.base_address, Access::READ_EXECUTE));
+    }
+    EXPECT_TRUE(found_configuration);
+    const auto original = fcc.getAircraftConfiguration();
+    auto modified = original;
+    modified.name = "Changed while active";
+    EXPECT_NE(fcc.setAircraftConfiguration(modified), StatusCode::OK);
+    EXPECT_EQ(fcc.getAircraftConfiguration().name, original.name);
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
     EXPECT_FALSE(fcc.isMemoryProtectionEnabled());
 }
 
 TEST_F(FCCMemoryProtectionTest, EnableRejectsAnActiveMpuWithDisabledRegion) {
-    EXPECT_CALL(*mock_mpu_, configure_region(_))
-        .WillRepeatedly(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, configure_region(_)).Times(AtLeast(1));
     EXPECT_CALL(*mock_mpu_, enable_region(_))
         .WillRepeatedly(Return(HALResult::SUCCESS));
     EXPECT_CALL(*mock_mpu_, enable_mpu())
         .WillOnce(Return(HALResult::SUCCESS));
 
     ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
-    ASSERT_EQ(controller_->configureDefaultRegions(), StatusCode::OK);
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
     ASSERT_EQ(controller_->enable(), StatusCode::OK);
 
     ON_CALL(*mock_mpu_, is_region_enabled(_))
@@ -676,7 +884,8 @@ TEST_F(FCCMemoryProtectionTest, InitializesWhenPlatformIsInjectedFirst) {
     EXPECT_TRUE(controller->isInitialized());
     const auto status = fcc.getMemoryProtectionStatus();
     EXPECT_TRUE(status.all_regions_configured);
-    EXPECT_EQ(status.active_region_count, 9u);
+    EXPECT_EQ(status.active_region_count, controller->generateCertificationEvidence().protected_regions.size());
+    ASSERT_NE(controller->getRegionForAddress(reinterpret_cast<uintptr_t>(fcc.getControlLawManager())), nullptr);
 }
 
 TEST_F(FCCMemoryProtectionTest, InitializesWhenControllerIsInjectedFirst) {
@@ -690,7 +899,8 @@ TEST_F(FCCMemoryProtectionTest, InitializesWhenControllerIsInjectedFirst) {
     EXPECT_TRUE(controller->isInitialized());
     const auto status = fcc.getMemoryProtectionStatus();
     EXPECT_TRUE(status.all_regions_configured);
-    EXPECT_EQ(status.active_region_count, 9u);
+    EXPECT_EQ(status.active_region_count, controller->generateCertificationEvidence().protected_regions.size());
+    ASSERT_NE(controller->getRegionForAddress(reinterpret_cast<uintptr_t>(fcc.getControlLawManager())), nullptr);
 }
 
 // =============================================================================

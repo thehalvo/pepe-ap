@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <stdexcept>
 
 namespace ap {
 
@@ -13,16 +14,37 @@ FCCChannel::FCCChannel(int channel_id)
 }
 
 FCCChannel::FCCChannel(int channel_id, const AircraftConfiguration& config)
-    : FCCChannel(channel_id, config, FCCPhysicalChannelConfiguration{}) {
+    : FCCChannel(channel_id,
+                 std::make_shared<const AircraftConfiguration>(config),
+                 FCCPhysicalChannelConfiguration{}) {
 }
 
 FCCChannel::FCCChannel(int channel_id,
                        const AircraftConfiguration& config,
                        const FCCPhysicalChannelConfiguration& physical_config)
+    : FCCChannel(channel_id,
+                 std::make_shared<const AircraftConfiguration>(config),
+                 physical_config) {
+}
+
+FCCChannel::FCCChannel(
+    int channel_id,
+    std::shared_ptr<const AircraftConfiguration> config)
+    : FCCChannel(channel_id, std::move(config), FCCPhysicalChannelConfiguration{}) {
+}
+
+FCCChannel::FCCChannel(
+    int channel_id,
+    std::shared_ptr<const AircraftConfiguration> config,
+    const FCCPhysicalChannelConfiguration& physical_config)
     : channel_id_(channel_id),
       status_(ChannelStatus::STANDBY),
-      aircraft_config_(config),
+      aircraft_config_(std::move(config)),
       physical_config_(physical_config) {
+
+    if (!aircraft_config_) {
+        throw std::invalid_argument("FCC channel configuration is required");
+    }
 
     if (physical_config_.channel_id < 0) {
         physical_config_.channel_id = channel_id_;
@@ -40,7 +62,9 @@ StatusCode FCCChannel::initialize() {
     try {
         // Keep selected targets when restoring a channel, but discard its old controller state.
         if (!control_law_manager_) {
-            control_law_manager_ = std::make_unique<ControlLawManager>(aircraft_config_);
+            control_law_manager_storage_ =
+                std::make_unique<FCCProtectedObjectMemory<ControlLawManager>>(aircraft_config_);
+            control_law_manager_ = &control_law_manager_storage_->value;
         }
         control_law_manager_->resetAll();
         
@@ -75,15 +99,32 @@ StatusCode FCCChannel::initialize() {
 
 void FCCChannel::setAircraftConfiguration(const AircraftConfiguration& config) {
     std::lock_guard<std::mutex> lock(mutex_);
-    aircraft_config_ = config;
+    aircraft_config_ = std::make_shared<const AircraftConfiguration>(config);
     if (control_law_manager_) {
-        control_law_manager_->setAircraftConfiguration(config);
+        control_law_manager_->setAircraftConfigurationShared(aircraft_config_);
+    }
+}
+
+void FCCChannel::setAircraftConfigurationShared(
+    std::shared_ptr<const AircraftConfiguration> config) {
+    if (!config) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    aircraft_config_ = std::move(config);
+    if (control_law_manager_) {
+        control_law_manager_->setAircraftConfigurationShared(aircraft_config_);
     }
 }
 
 AircraftConfiguration FCCChannel::getAircraftConfiguration() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return aircraft_config_;
+    return *aircraft_config_;
+}
+
+std::pair<const void*, size_t> FCCChannel::getControlLawStorageRange() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!control_law_manager_storage_) return {nullptr, 0};
+    return {control_law_manager_storage_.get(),
+            sizeof(*control_law_manager_storage_)};
 }
 
 ControlCommands FCCChannel::process(const SensorData& sensor_data, AutopilotMode mode) {
@@ -136,7 +177,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
         Degrees bank = 0.0;
         if (mode == AutopilotMode::DESCENT && guidance.lateral_mode == AutopilotMode::NONE &&
             !guidance.lateral_valid && std::isfinite(guidance.emergency_descent_bank_deg)) {
-            const double maximum = emergencyDescentBankLimit(aircraft_config_);
+            const double maximum = emergencyDescentBankLimit(*aircraft_config_);
             bank = std::clamp(guidance.emergency_descent_bank_deg, -maximum, maximum);
         }
         control_law_manager_->getRollControlLaw().setTargetBankAngle(bank);

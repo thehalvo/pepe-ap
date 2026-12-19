@@ -7,6 +7,7 @@
 #include <numeric>
 #include <thread>
 #include <unordered_set>
+#include <stdexcept>
 
 namespace ap {
 
@@ -37,13 +38,22 @@ RedundancyManager::RedundancyManager()
 }
 
 RedundancyManager::RedundancyManager(const AircraftConfiguration& config)
-    : aircraft_config_(config),
+    : RedundancyManager(std::make_shared<const AircraftConfiguration>(config)) {
+}
+
+RedundancyManager::RedundancyManager(
+    std::shared_ptr<const AircraftConfiguration> config)
+    : aircraft_config_(std::move(config)),
       num_channels_(0),
       normal_operation_(false),
       active_channel_id_(-1),
       last_switch_time_(std::chrono::steady_clock::now()),
       rtos_timer_interface_(nullptr),
       common_cause_detector_(CommonCauseDetectorFactory::createForDualRedundantFCC()->getConfig()) {
+
+    if (!aircraft_config_) {
+        throw std::invalid_argument("Redundancy manager configuration is required");
+    }
 
     // Initialize failover state
     failover_state_.active_channel_id = -1;
@@ -65,15 +75,25 @@ RedundancyManager::RedundancyManager(const AircraftConfiguration& config)
 
 void RedundancyManager::setAircraftConfiguration(const AircraftConfiguration& config) {
     std::lock_guard<std::mutex> lock(mutex_);
-    aircraft_config_ = config;
+    aircraft_config_ = std::make_shared<const AircraftConfiguration>(config);
     for (auto& channel : channels_) {
-        channel->setAircraftConfiguration(config);
+        channel->setAircraftConfigurationShared(aircraft_config_);
+    }
+}
+
+void RedundancyManager::setAircraftConfigurationShared(
+    std::shared_ptr<const AircraftConfiguration> config) {
+    if (!config) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    aircraft_config_ = std::move(config);
+    for (auto& channel : channels_) {
+        channel->setAircraftConfigurationShared(aircraft_config_);
     }
 }
 
 AircraftConfiguration RedundancyManager::getAircraftConfiguration() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return aircraft_config_;
+    return *aircraft_config_;
 }
 
 std::shared_ptr<const PhysicalChannelSeparation>
@@ -524,6 +544,17 @@ int RedundancyManager::getActiveChannelCount() const {
 int RedundancyManager::getChannelCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return static_cast<int>(channels_.size());
+}
+
+std::vector<std::pair<const void*, size_t>>
+RedundancyManager::getControlLawStorageRanges() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<const void*, size_t>> ranges;
+    ranges.reserve(channels_.size());
+    for (const auto& channel : channels_) {
+        if (channel) ranges.push_back(channel->getControlLawStorageRange());
+    }
+    return ranges;
 }
 
 bool RedundancyManager::crossCheckCommands(

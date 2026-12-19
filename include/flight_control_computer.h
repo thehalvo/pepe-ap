@@ -9,6 +9,7 @@
 #include "cockpit_display_status_interface.h"
 #include "control_laws.h"
 #include "fcc_memory_protection_controller.h"
+#include "fcc_memory_protection_storage.h"
 #include "fcc_control_law_bit.h"  // For DR-FCC-06 deep control law verification
 #include "actuator_deep_bit.h"  // For DR-FCC-06 deep actuator verification
 #include "fcc_safe_state.h"  // For SR-FCC-05 automatic safe state recovery
@@ -32,9 +33,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace autopilot {
 namespace arinc653 {
@@ -63,6 +66,39 @@ struct FCCActuatorDelivery {
     TimePoint accepted_at{};
     TimePoint valid_until{};
 };
+
+struct FCCProtectedSensorMemory {
+    SensorData current;
+    std::array<SensorData, 2> channels{};
+    size_t channel_count = 0;
+    SensorData previous{};
+    std::array<SensorData, 2> previous_channels{};
+    bool rejected = false;
+    std::atomic<bool> publication_required{false};
+    uint64_t publication_sequence = 0;
+    TimePoint publication_timestamp{};
+};
+
+struct alignas(4096) FCCProtectedActuatorMemory {
+    ControlCommands commands;
+    ControlCommands autopilot_commands;
+    FCCActuatorDelivery delivery;
+};
+
+struct alignas(4096) FCCProtectedFailsafeMemory {
+    SafeStateBehavior behavior;
+    std::atomic<bool> failsafe_mode{false};
+    std::atomic<bool> memory_protection_failure_handled{false};
+    std::atomic<bool> safe_state_initialized{false};
+    std::atomic<bool> control_recovery_ready{false};
+    std::atomic<uint64_t> safe_state_entry_count{0};
+    std::atomic<uint64_t> safe_state_recovery_count{0};
+};
+
+static_assert(sizeof(FCCProtectedActuatorMemory) <= 4096,
+              "FCC actuator protection storage must fit one aligned region");
+static_assert(sizeof(FCCProtectedFailsafeMemory) <= 4096,
+              "FCC failsafe protection storage must fit one aligned region");
 
 static_assert(std::atomic<double>::is_always_lock_free,
               "FCC real time metrics require lock free double atomics");
@@ -1496,7 +1532,13 @@ private:
     bool validateCurrentSensorData();
 
     StatusCode initializeHardwareInterfaces();
-    void acceptSensorInput(const SensorData& selected, std::vector<SensorData>&& channels);
+    StatusCode acceptSensorInput(
+        const SensorData& selected, std::vector<SensorData>&& channels);
+    bool sensorPayloadsFitTarget(const SensorData& sample) const;
+    bool aircraftStatePayloadsFitTarget(const AircraftState& state) const;
+    StatusCode storeProtectedSensorChannels(std::vector<SensorData>&& channels);
+    std::vector<SensorData> copyProtectedSensorChannels() const;
+    void clearProtectedSensorChannels();
     bool validatePublicationChannel(const SensorData& published, const SensorData& raw,
                                     std::size_t index);
     StatusCode updatePublishedChannelInput(const SensorData& published,
@@ -1571,7 +1613,8 @@ private:
     bool afdm_flight_director_active_{false};
     bool afdm_autothrottle_engaged_{false};
     bool afdm_mode_transition_in_progress_{false};
-    AircraftState current_state_;
+    FCCProtectedObjectMemory<AircraftState> current_state_memory_{};
+    AircraftState& current_state_ = current_state_memory_.value;
 
     // Mode transition tracking for DR-AFDM-02 and engagement status reporting
     FCCModeTransitionState mode_transition_state_;
@@ -1600,25 +1643,39 @@ private:
     std::atomic<bool> latency_measurement_valid_{false};
     
     // Aircraft configuration
-    AircraftConfiguration aircraft_config_;
+    std::shared_ptr<FCCProtectedObjectMemory<AircraftConfiguration>>
+        aircraft_config_memory_;
+    AircraftConfiguration& aircraft_config_ = aircraft_config_memory_->value;
     
     // Control commands and sensor data
-    ControlCommands control_commands_;
-    FCCActuatorDelivery actuator_delivery_;
-    SensorData current_sensor_data_;
-    std::vector<SensorData> channel_sensor_data_;
+    FCCProtectedActuatorMemory actuator_memory_;
+    ControlCommands& control_commands_ = actuator_memory_.commands;
+    FCCActuatorDelivery& actuator_delivery_ = actuator_memory_.delivery;
+    FCCProtectedObjectMemory<FCCProtectedSensorMemory> sensor_memory_storage_{};
+    FCCProtectedSensorMemory& sensor_memory_ = sensor_memory_storage_.value;
+    SensorData& current_sensor_data_ = sensor_memory_.current;
+    FCCProtectedFailsafeMemory failsafe_memory_{};
+    SafeStateBehavior& safe_state_behavior_ = failsafe_memory_.behavior;
+    std::atomic<bool>& failsafe_mode_ = failsafe_memory_.failsafe_mode;
+    std::atomic<bool>& memory_protection_failure_handled_ =
+        failsafe_memory_.memory_protection_failure_handled;
+    std::atomic<bool>& safe_state_initialized_ = failsafe_memory_.safe_state_initialized;
+    std::atomic<bool>& control_recovery_ready_ = failsafe_memory_.control_recovery_ready;
+    std::atomic<uint64_t>& safe_state_entry_count_ = failsafe_memory_.safe_state_entry_count;
+    std::atomic<uint64_t>& safe_state_recovery_count_ =
+        failsafe_memory_.safe_state_recovery_count;
     std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture_;
     std::optional<std::array<std::string, 2>> configured_sensor_sources_;
     std::vector<FCCPhysicalChannelConfiguration> physical_channel_configurations_;
     mutable std::mutex sensor_update_mutex_;
-    bool sensor_input_rejected_{false};
-    std::atomic<bool> publication_required_{false};
-    uint64_t last_publication_sequence_{0};
-    TimePoint last_publication_timestamp_{};
+    bool& sensor_input_rejected_ = sensor_memory_.rejected;
+    std::atomic<bool>& publication_required_ = sensor_memory_.publication_required;
+    uint64_t& last_publication_sequence_ = sensor_memory_.publication_sequence;
+    TimePoint& last_publication_timestamp_ = sensor_memory_.publication_timestamp;
 
     // FR-FCC-06: Pilot control input integration
     PilotInputState pilot_input_state_;
-    ControlCommands autopilot_commands_;
+    ControlCommands& autopilot_commands_ = actuator_memory_.autopilot_commands;
     std::shared_ptr<AFDMFCCCommandInterface> afdm_command_interface_;
     std::atomic<uint64_t> afdm_binding_generation_{0};
     uint64_t afdm_authority_generation_{0};
@@ -1642,7 +1699,6 @@ private:
     std::atomic<bool> healthy_;
     std::atomic<bool> control_stopped_{false};
     std::atomic<bool> running_;
-    std::atomic<bool> failsafe_mode_{false};  // VR-FCC-04: fault injection test support
     std::atomic<double> cpu_utilization_;
     std::atomic<bool> cpu_utilization_measurement_valid_{false};
     ProcessorUtilizationMeter processor_utilization_meter_;
@@ -1667,15 +1723,18 @@ private:
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;
+    struct FaultDetectorStorage;
     struct ActuatorDispatcher;
     std::unique_ptr<ActuatorDispatcher> actuator_dispatcher_;
     bool rtos_task_managed_{false};
     mutable std::mutex data_mutex_;
     
     // Subcomponents
-    std::unique_ptr<ControlLawManager> control_law_;
+    std::unique_ptr<FCCProtectedObjectMemory<ControlLawManager>> control_law_storage_;
+    ControlLawManager* control_law_{nullptr};
     std::unique_ptr<RedundancyManager> redundancy_manager_;
-    std::unique_ptr<FaultDetector> fault_detector_;
+    std::unique_ptr<FaultDetectorStorage> fault_detector_storage_;
+    FaultDetector* fault_detector_ = nullptr;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;
     std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator_;
@@ -1869,7 +1928,6 @@ private:
     std::shared_ptr<std::atomic<bool>> watchdog_timeout_latched_{
         std::make_shared<std::atomic<bool>>(false)};
     std::atomic<bool> watchdog_failure_handled_{false};
-    std::atomic<bool> memory_protection_failure_handled_{false};
 
     // FMS navigation interface for direct FMS-FCC communication [IR-FCC-06]
     std::shared_ptr<FCCFMSNavigationInterface> fms_nav_interface_;
@@ -1883,6 +1941,9 @@ private:
 
     // Platform HAL for hardware access (MPU, timers, etc.)
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal_;
+    std::shared_ptr<const autopilot::hal::platform::FCCMemoryProtectionLayout>
+        memory_protection_layout_snapshot_;
+    std::atomic<bool> physical_layout_required_{false};
 
     // Board support package interfaces for FCC hardware monitoring
     std::shared_ptr<autopilot::hal::BoardSupportPackage> board_support_package_;
@@ -1898,8 +1959,8 @@ private:
     // SR-SIF-05: Sensor reasonableness bounds checking at FCC input
     std::unique_ptr<SensorReasonablenessBounds> reasonableness_bounds_;
     mutable std::mutex reasonableness_mutex_;
-    SensorData previous_sensor_data_;
-    std::array<SensorData, 2> previous_channel_data_{};
+    SensorData& previous_sensor_data_ = sensor_memory_.previous;
+    std::array<SensorData, 2>& previous_channel_data_ = sensor_memory_.previous_channels;
     TimePoint last_reasonableness_log_time_{};
     bool has_last_reasonableness_log_time_{false};
     mutable std::map<std::string, SensorReasonablenessBounds::ReasonablenessCheckResult>
@@ -1917,14 +1978,13 @@ private:
     mutable ActuatorBITReport last_actuator_bit_report_;
 
     // SR-FCC-05: Automatic safe state monitoring and recovery
-    std::unique_ptr<FCCSafeStateMonitor> safe_state_monitor_;
-    std::unique_ptr<FCCSafeStateManager> safe_state_manager_;
-    SafeStateBehavior safe_state_behavior_;
+    std::unique_ptr<FCCProtectedObjectMemory<FCCSafeStateMonitor>>
+        safe_state_monitor_storage_;
+    FCCSafeStateMonitor* safe_state_monitor_{nullptr};
+    std::unique_ptr<FCCProtectedObjectMemory<FCCSafeStateManager>>
+        safe_state_manager_storage_;
+    FCCSafeStateManager* safe_state_manager_{nullptr};
     std::chrono::steady_clock::time_point last_safe_state_check_;
-    std::atomic<bool> safe_state_initialized_{false};
-    std::atomic<bool> control_recovery_ready_{false};
-    mutable std::atomic<uint64_t> safe_state_entry_count_{0};
-    mutable std::atomic<uint64_t> safe_state_recovery_count_{0};
     std::shared_ptr<ARINC653HealthIntegrationState> arinc653_health_integration_state_;
     mutable std::mutex arinc653_integration_mutex_;
     mutable std::mutex safe_state_transition_mutex_;

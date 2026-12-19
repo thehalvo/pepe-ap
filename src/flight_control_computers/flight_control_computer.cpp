@@ -79,6 +79,10 @@ struct FlightControlComputer::ARINC653HealthIntegrationState {
     bool connected = false;
 };
 
+struct FlightControlComputer::FaultDetectorStorage {
+    FCCProtectedObjectMemory<FaultDetector> memory;
+};
+
 // Tracking accuracy validation constants
 static constexpr Feet ALTITUDE_ACCURACY_REQUIREMENT = 50.0;  // ±50 ft
 static constexpr Degrees HEADING_ACCURACY_REQUIREMENT = 2.0;  // ±2°
@@ -89,6 +93,116 @@ static constexpr double PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE = 0.1;
 static constexpr double PILOT_INPUT_NOMINAL_CYCLE_SECONDS = 0.02;
 
 namespace {
+
+using RuntimeMemoryRange =
+    autopilot::hal::platform::RuntimeMemoryRange;
+
+bool runtimeRangeValid(const RuntimeMemoryRange& range) {
+    return range.base_address != 0 && range.size != 0 &&
+        range.size <= std::numeric_limits<uintptr_t>::max() - range.base_address;
+}
+
+bool runtimeRangeContains(
+    const RuntimeMemoryRange& range,
+    const void* address,
+    size_t size) {
+    const uintptr_t source = reinterpret_cast<uintptr_t>(address);
+    if (!runtimeRangeValid(range) || source == 0 || size == 0 || size > range.size ||
+        size > std::numeric_limits<uintptr_t>::max() - source) {
+        return false;
+    }
+    const auto mapped = range.to_mpu_address ? range.to_mpu_address(source, size) : source;
+    return mapped >= range.base_address && mapped - range.base_address <= range.size - size;
+}
+
+bool payloadOrOwnerContains(
+    const RuntimeMemoryRange& owner,
+    const RuntimeMemoryRange& payload,
+    const void* address,
+    size_t size) {
+    return runtimeRangeContains(owner, address, size) ||
+           runtimeRangeContains(payload, address, size);
+}
+
+bool stringPayloadsFit(
+    const std::string& value,
+    const RuntimeMemoryRange& owner,
+    const RuntimeMemoryRange& payload) {
+    if (value.capacity() == std::numeric_limits<size_t>::max()) return false;
+    return payloadOrOwnerContains(owner, payload, value.data(), value.capacity() + 1);
+}
+
+template <typename T>
+bool vectorPayloadFits(
+    const std::vector<T>& values,
+    const RuntimeMemoryRange& owner,
+    const RuntimeMemoryRange& payload) {
+    if (values.capacity() == 0) return true;
+    if (values.capacity() > std::numeric_limits<size_t>::max() / sizeof(T)) return false;
+    return payloadOrOwnerContains(
+        owner, payload, values.data(), values.capacity() * sizeof(T));
+}
+
+bool aircraftStatePayloadsFit(
+    const AircraftState& state,
+    const RuntimeMemoryRange& owner,
+    const RuntimeMemoryRange& payload) {
+    const auto& status = state.sensor_status;
+    return stringPayloadsFit(status.aoa_primary_sensor_id, owner, payload) &&
+           stringPayloadsFit(status.aoa_secondary_sensor_id, owner, payload) &&
+           stringPayloadsFit(status.aoa_tertiary_sensor_id, owner, payload);
+}
+
+bool sensorDataPayloadsFit(
+    const SensorData& sample,
+    const RuntimeMemoryRange& owner,
+    const RuntimeMemoryRange& payload) {
+    if (!aircraftStatePayloadsFit(sample.state, owner, payload) ||
+        !vectorPayloadFits(sample.weather_radar.weather_cells, owner, payload) ||
+        !stringPayloadsFit(sample.weather_radar.radar_mode, owner, payload) ||
+        !stringPayloadsFit(sample.windshear_detection.escape_guidance, owner, payload) ||
+        !stringPayloadsFit(sample.fusion_metadata.source_id, owner, payload) ||
+        !vectorPayloadFits(sample.fusion_metadata.contributing_sources, owner, payload) ||
+        !vectorPayloadFits(sample.fusion_metadata.rejected_sources, owner, payload) ||
+        !vectorPayloadFits(sample.fusion_metadata.source_quality, owner, payload)) {
+        return false;
+    }
+
+    for (const auto& source : sample.fusion_metadata.contributing_sources) {
+        if (!stringPayloadsFit(source, payload, payload)) return false;
+    }
+    for (const auto& source : sample.fusion_metadata.rejected_sources) {
+        if (!stringPayloadsFit(source, payload, payload)) return false;
+    }
+    for (const auto& source : sample.fusion_metadata.source_quality) {
+        if (!stringPayloadsFit(source.source_id, payload, payload)) return false;
+    }
+    return true;
+}
+
+bool aircraftConfigurationPayloadsFit(
+    const AircraftConfiguration& config,
+    const RuntimeMemoryRange& owner,
+    const RuntimeMemoryRange& payload) {
+    const auto& flaps = config.flight_envelope_params.flap_configurations;
+    if (!vectorPayloadFits(flaps, owner, payload) ||
+        !stringPayloadsFit(config.name, owner, payload) ||
+        !stringPayloadsFit(config.aircraft_id, owner, payload) ||
+        !stringPayloadsFit(config.gain_calibration.aerodynamic_data_reference, owner, payload) ||
+        !stringPayloadsFit(config.gain_calibration.flight_test_data_reference, owner, payload) ||
+        !stringPayloadsFit(config.gain_calibration.validation_report_reference, owner, payload) ||
+        !stringPayloadsFit(config.gain_calibration.configuration_revision, owner, payload) ||
+        !stringPayloadsFit(config.approach_envelope_margins.aircraft_data_reference, owner, payload) ||
+        !stringPayloadsFit(config.approach_envelope_margins.validation_report_reference, owner, payload) ||
+        !stringPayloadsFit(config.approach_envelope_margins.configuration_revision, owner, payload)) {
+        return false;
+    }
+
+    for (const auto& flap : flaps) {
+        if (!stringPayloadsFit(flap.name, payload, payload)) return false;
+    }
+    return true;
+}
 
 void applyFCCDisplayChannelStatus(
     DisplayStatusData& status,
@@ -668,7 +782,8 @@ FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config
       current_heading_error_(0.0),
       filtered_heading_error_(0.0),
       current_input_output_latency_(0.0),
-      aircraft_config_(config),
+      aircraft_config_memory_(
+          std::make_shared<FCCProtectedObjectMemory<AircraftConfiguration>>(config)),
       healthy_(true),
       running_(false),
       cpu_utilization_(0.0),
@@ -677,9 +792,14 @@ FlightControlComputer::FlightControlComputer(const AircraftConfiguration& config
       control_loop_name_("FCC_MainLoop"),
       max_observed_jitter_ns_(0.0) {
     // Create subcomponents
-    control_law_ = std::make_unique<ControlLawManager>(aircraft_config_);
-    redundancy_manager_ = std::make_unique<RedundancyManager>(aircraft_config_);
-    fault_detector_ = std::make_unique<FaultDetector>();
+    const std::shared_ptr<const AircraftConfiguration> configuration(
+        aircraft_config_memory_, &aircraft_config_);
+    control_law_storage_ =
+        std::make_unique<FCCProtectedObjectMemory<ControlLawManager>>(configuration);
+    control_law_ = &control_law_storage_->value;
+    redundancy_manager_ = std::make_unique<RedundancyManager>(configuration);
+    fault_detector_storage_ = std::make_unique<FaultDetectorStorage>();
+    fault_detector_ = &fault_detector_storage_->memory.value;
 
     // Create control surface deflection components
     control_surface_mixer_ = ControlSurfaceMixerFactory::createConventionalConfiguration(aircraft_config_);
@@ -940,7 +1060,7 @@ StatusCode FlightControlComputer::initialize() {
                       "DR-FCC-06: Failed to initialize control law deep BIT");
     } else {
         control_law_bit_->setControlLawManager(
-            std::shared_ptr<ControlLawManager>(control_law_.get(), [](ControlLawManager*){}));
+            std::shared_ptr<ControlLawManager>(control_law_, [](ControlLawManager*){}));
         control_law_bit_->setAircraftConfiguration(aircraft_config_);
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Control law deep BIT initialized");
     }
@@ -962,7 +1082,9 @@ StatusCode FlightControlComputer::initialize() {
     }
 
     // SR-FCC-05: Initialize safe state monitoring and recovery system
-    safe_state_monitor_ = std::make_unique<FCCSafeStateMonitor>();
+    safe_state_monitor_storage_ =
+        std::make_unique<FCCProtectedObjectMemory<FCCSafeStateMonitor>>();
+    safe_state_monitor_ = &safe_state_monitor_storage_->value;
     status = safe_state_monitor_->initialize(
         multi_fcc_architecture_ ? 2 : redundancy_manager_->getChannelCount());
     if (status != StatusCode::OK) {
@@ -972,7 +1094,9 @@ StatusCode FlightControlComputer::initialize() {
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "SR-FCC-05: Safe state monitor initialized");
     }
 
-    safe_state_manager_ = std::make_unique<FCCSafeStateManager>();
+    safe_state_manager_storage_ =
+        std::make_unique<FCCProtectedObjectMemory<FCCSafeStateManager>>();
+    safe_state_manager_ = &safe_state_manager_storage_->value;
     status = safe_state_manager_->initialize(safe_state_behavior_);
     if (status != StatusCode::OK) {
         AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL, "Failed to initialize safe state manager");
@@ -1048,7 +1172,7 @@ StatusCode FlightControlComputer::initialize() {
         if (publication_required_) {
             current_sensor_data_ = SensorData{};
             current_sensor_data_.timestamp = TimePoint{};
-            channel_sensor_data_.clear();
+            clearProtectedSensorChannels();
             last_publication_sequence_ = 0;
             last_publication_timestamp_ = TimePoint{};
             publication_required_ = false;
@@ -1154,8 +1278,7 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
         memory_protection_controller->getStatus();
     if (memory_setup_status != StatusCode::OK ||
         !memory_protection_controller->isInitialized() ||
-        !memory_status.all_regions_configured ||
-        memory_status.active_region_count != 9) {
+        !memory_status.all_regions_configured) {
         AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
                         "FCC cannot start because memory protection is not ready");
         return StatusCode::ERROR_HARDWARE_FAILURE;
@@ -1519,18 +1642,102 @@ StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
             data.fault_occurrence_time.value_or(data.timestamp));
     }
 
-    acceptSensorInput(normalized_data, {});
+    const StatusCode accepted = acceptSensorInput(normalized_data, {});
+    if (accepted != StatusCode::OK) return accepted;
     fault_detector_->clearInputDiscrepancy();
     return StatusCode::OK;
 }
 
-void FlightControlComputer::acceptSensorInput(
+StatusCode FlightControlComputer::storeProtectedSensorChannels(
+    std::vector<SensorData>&& channels) {
+    if (channels.size() > sensor_memory_.channels.size()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    sensor_memory_.channel_count = channels.size();
+    for (size_t index = 0; index < sensor_memory_.channel_count; ++index) {
+        sensor_memory_.channels[index] = std::move(channels[index]);
+    }
+    for (size_t index = sensor_memory_.channel_count;
+         index < sensor_memory_.channels.size(); ++index) {
+        sensor_memory_.channels[index] = SensorData{};
+    }
+    return StatusCode::OK;
+}
+
+std::vector<SensorData> FlightControlComputer::copyProtectedSensorChannels() const {
+    if (sensor_memory_.channel_count > sensor_memory_.channels.size()) {
+        return {};
+    }
+    return std::vector<SensorData>(
+        sensor_memory_.channels.begin(),
+        sensor_memory_.channels.begin() + sensor_memory_.channel_count);
+}
+
+void FlightControlComputer::clearProtectedSensorChannels() {
+    sensor_memory_.channel_count = 0;
+    for (auto& sample : sensor_memory_.channels) sample = SensorData{};
+}
+
+bool FlightControlComputer::sensorPayloadsFitTarget(const SensorData& sample) const {
+    const auto layout = std::atomic_load_explicit(
+        &memory_protection_layout_snapshot_, std::memory_order_acquire);
+    if (!layout) return !physical_layout_required_.load(std::memory_order_acquire);
+    if (!layout->physical_hardware) {
+        return !physical_layout_required_.load(std::memory_order_acquire);
+    }
+
+    const RuntimeMemoryRange owner{
+        reinterpret_cast<uintptr_t>(&sample), sizeof(sample)};
+    return runtimeRangeValid(layout->writable_fcc_payloads) &&
+           sensorDataPayloadsFit(sample, owner, layout->writable_fcc_payloads);
+}
+
+bool FlightControlComputer::aircraftStatePayloadsFitTarget(
+    const AircraftState& state) const {
+    const auto layout = std::atomic_load_explicit(
+        &memory_protection_layout_snapshot_, std::memory_order_acquire);
+    if (!layout) return !physical_layout_required_.load(std::memory_order_acquire);
+    if (!layout->physical_hardware) {
+        return !physical_layout_required_.load(std::memory_order_acquire);
+    }
+    const RuntimeMemoryRange owner{
+        reinterpret_cast<uintptr_t>(&state), sizeof(state)};
+    return runtimeRangeValid(layout->writable_fcc_payloads) &&
+           aircraftStatePayloadsFit(state, owner, layout->writable_fcc_payloads);
+}
+
+StatusCode FlightControlComputer::acceptSensorInput(
     const SensorData& selected, std::vector<SensorData>&& channels) {
+    if (channels.size() > sensor_memory_.channels.size()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    SensorData protected_selected = selected;
+    if (!sensorPayloadsFitTarget(protected_selected) ||
+        std::any_of(channels.begin(), channels.end(), [this](const SensorData& sample) {
+            return !sensorPayloadsFitTarget(sample);
+        })) {
+        return rejectSensorInput(StatusCode::ERROR_HARDWARE_FAILURE);
+    }
     std::lock_guard<std::mutex> lock(data_mutex_);
-    current_sensor_data_ = selected;
-    channel_sensor_data_ = std::move(channels);
+    current_sensor_data_ = std::move(protected_selected);
+    const StatusCode storage_status = storeProtectedSensorChannels(std::move(channels));
+    if (storage_status != StatusCode::OK) return storage_status;
+    if (!sensorPayloadsFitTarget(current_sensor_data_) ||
+        std::any_of(sensor_memory_.channels.begin(),
+                    sensor_memory_.channels.begin() + sensor_memory_.channel_count,
+                    [this](const SensorData& sample) {
+                        return !sensorPayloadsFitTarget(sample);
+                    })) {
+        current_sensor_data_ = SensorData{};
+        clearProtectedSensorChannels();
+        sensor_input_rejected_ = true;
+        autopilot_commands_ = {};
+        control_commands_ = {};
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
     sensor_input_rejected_ = false;
     capturePendingTargetsUnlocked();
+    return StatusCode::OK;
 }
 
 StatusCode FlightControlComputer::updateRedundantSensorData(
@@ -1609,8 +1816,7 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
     }
     const auto& selected = ordered[primary_valid ? 0 : 1];
     if (accepted_sample) *accepted_sample = selected;
-    acceptSensorInput(selected, std::move(ordered));
-    return StatusCode::OK;
+    return acceptSensorInput(selected, std::move(ordered));
 }
 
 void FlightControlComputer::recordSensorRejection(
@@ -1636,7 +1842,7 @@ StatusCode FlightControlComputer::rejectSensorInput(
     recordSensorRejection(status, discrepancy_occurrence_time);
     std::lock_guard<std::mutex> lock(data_mutex_);
     rejected_sensor_samples_.fetch_add(1, std::memory_order_release);
-    channel_sensor_data_.clear();
+    clearProtectedSensorChannels();
     sensor_input_rejected_ = true;
     autopilot_commands_ = {};
     control_commands_ = {};
@@ -1810,6 +2016,17 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
     if (!freshPublicationInput(control)) {
         return rejectSensorInput(StatusCode::ERROR_TIMING_VIOLATION, publication_onset());
     }
+    if (channels.size() > sensor_memory_.channels.size()) {
+        return rejectSensorInput(StatusCode::ERROR_INVALID_PARAMETER);
+    }
+    std::vector<SensorData> protected_channels(channels);
+    if (!sensorPayloadsFitTarget(control) ||
+        std::any_of(protected_channels.begin(), protected_channels.end(),
+                    [this](const SensorData& sample) {
+                        return !sensorPayloadsFitTarget(sample);
+                    })) {
+        return rejectSensorInput(StatusCode::ERROR_HARDWARE_FAILURE);
+    }
     if (excluded_source_onset) {
         recordSensorRejection(StatusCode::ERROR_SENSOR_FAILURE, excluded_source_onset);
     } else {
@@ -1817,7 +2034,22 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
     }
     std::lock_guard<std::mutex> lock(data_mutex_);
     current_sensor_data_ = std::move(control);
-    channel_sensor_data_ = std::move(channels);
+    const StatusCode storage_status = storeProtectedSensorChannels(
+        std::move(protected_channels));
+    if (storage_status != StatusCode::OK) return storage_status;
+    if (!sensorPayloadsFitTarget(current_sensor_data_) ||
+        std::any_of(sensor_memory_.channels.begin(),
+                    sensor_memory_.channels.begin() + sensor_memory_.channel_count,
+                    [this](const SensorData& sample) {
+                        return !sensorPayloadsFitTarget(sample);
+                    })) {
+        current_sensor_data_ = SensorData{};
+        clearProtectedSensorChannels();
+        sensor_input_rejected_ = true;
+        autopilot_commands_ = {};
+        control_commands_ = {};
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
     last_publication_sequence_ = publication.sequence_number;
     last_publication_timestamp_ = state.timestamp;
     sensor_input_rejected_ = false;
@@ -1874,8 +2106,18 @@ StatusCode FlightControlComputer::updatePublishedChannelInput(
         return rejectSensorInput(StatusCode::ERROR_TIMING_VIOLATION,
                                  discrepancyOccurrenceTime(published, channel_data));
     }
+    if (!sensorPayloadsFitTarget(published)) {
+        return rejectSensorInput(StatusCode::ERROR_HARDWARE_FAILURE);
+    }
     std::lock_guard<std::mutex> lock(data_mutex_);
     current_sensor_data_ = published;
+    if (!sensorPayloadsFitTarget(current_sensor_data_)) {
+        current_sensor_data_ = SensorData{};
+        sensor_input_rejected_ = true;
+        autopilot_commands_ = {};
+        control_commands_ = {};
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
     sensor_input_rejected_ = false;
     capturePendingTargetsUnlocked();
     fault_detector_->clearInputDiscrepancy();
@@ -2062,6 +2304,10 @@ bool FlightControlComputer::validateSensorReasonableness(
     last_reasonableness_results_ = results_to_store;
     if (!any_failure) {
         previous = sensor_data;
+        if (!sensorPayloadsFitTarget(previous)) {
+            previous = SensorData{};
+            return false;
+        }
     }
 
     return !any_failure;
@@ -2217,7 +2463,8 @@ ControlCommands FlightControlComputer::evaluateSimulationCommands() {
         current_sensor_data_.timestamp == TimePoint{} || !healthy_ || isInSafeState()) {
         return ControlCommands{};
     }
-    const auto vote = computeVotedCommands(current_sensor_data_, channel_sensor_data_, nullptr,
+    const std::vector<SensorData> channel_data = copyProtectedSensorChannels();
+    const auto vote = computeVotedCommands(current_sensor_data_, channel_data, nullptr,
                                           current_mode_, selectedGuidanceUnlocked());
     return vote.commands.valid ? integrateControlInputsInternal(vote.commands) : ControlCommands{};
 }
@@ -2592,7 +2839,7 @@ void FlightControlComputer::controlLoop() {
         {
             std::lock_guard<std::mutex> lock(data_mutex_);
             copyControlLoopSensorData(current_sensor_data_, sensor_data);
-            channel_sensor_data = channel_sensor_data_;
+            channel_sensor_data = copyProtectedSensorChannels();
             director_authority = synchronizeDirectorAuthorityUnlocked();
             director_binding = afdm_binding_generation_.load(std::memory_order_acquire);
             director_interface = afdm_command_interface_;
@@ -3149,6 +3396,10 @@ void FlightControlComputer::controlLoop() {
 StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_data) {
     AP_REQUIREMENT_TRACE("FCC-1.2", "Process validated sensor inputs at nominal 50Hz update rate");
 
+    if (!sensorPayloadsFitTarget(sensor_data)) {
+        return rejectSensorInput(StatusCode::ERROR_HARDWARE_FAILURE);
+    }
+
     if (!freshPublicationInput(sensor_data)) {
         if (!sensor_timing_event_latched_.exchange(true, std::memory_order_relaxed)) {
             safety_event_recorder_.tryRecord({
@@ -3213,6 +3464,12 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         current_state_ = sensor_data.state;
+        if (!aircraftStatePayloadsFitTarget(current_state_)) {
+            current_state_ = AircraftState{};
+            healthy_ = false;
+            memory_protection_failure_handled_.store(true, std::memory_order_release);
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
     }
 
     return StatusCode::OK;
@@ -4697,7 +4954,7 @@ ControlSurfaceMixer* FlightControlComputer::getControlSurfaceMixer() const {
 }
 
 ControlLawManager* FlightControlComputer::getControlLawManager() const {
-    return control_law_.get();
+    return control_law_;
 }
 
 RedundancyManager* FlightControlComputer::getRedundancyManager() const {
@@ -5044,6 +5301,14 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
 
 // Set aircraft configuration
 StatusCode FlightControlComputer::setAircraftConfiguration(const AircraftConfiguration& config) {
+    if (running_.load(std::memory_order_acquire) ||
+        (memory_protection_controller_ &&
+         memory_protection_controller_->isProtectionEnabled())) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Aircraft configuration cannot change while FCC protection is active");
+        return StatusCode::ERROR_GENERAL;
+    }
+
     std::lock_guard<std::mutex> lock(data_mutex_);
     if (control_surface_mixer_) {
         const auto status = control_surface_mixer_->setAircraftConfiguration(config);
@@ -5061,11 +5326,15 @@ StatusCode FlightControlComputer::setAircraftConfiguration(const AircraftConfigu
     }
 
     if (control_law_) {
-        control_law_->setAircraftConfiguration(config);
+        control_law_->setAircraftConfigurationShared(
+            std::shared_ptr<const AircraftConfiguration>(
+                aircraft_config_memory_, &aircraft_config_));
     }
 
     if (redundancy_manager_) {
-        redundancy_manager_->setAircraftConfiguration(config);
+        redundancy_manager_->setAircraftConfigurationShared(
+            std::shared_ptr<const AircraftConfiguration>(
+                aircraft_config_memory_, &aircraft_config_));
     }
 
     if (control_law_bit_) {
@@ -5995,7 +6264,21 @@ void FlightControlComputer::setPlatformHAL(
         return;
     }
 
+    if (memory_protection_controller_ &&
+        memory_protection_controller_->isProtectionEnabled() &&
+        platform_hal_ != platform_hal) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "FCC platform HAL cannot change while memory protection is active");
+        return;
+    }
+
+    if (platform_hal_ == platform_hal) return;
+
     platform_hal_ = std::move(platform_hal);
+    std::atomic_store_explicit(
+        &memory_protection_layout_snapshot_,
+        std::shared_ptr<const autopilot::hal::platform::FCCMemoryProtectionLayout>{},
+        std::memory_order_release);
 
     initializeMemoryProtectionIfAvailable();
 
@@ -6010,59 +6293,189 @@ StatusCode FlightControlComputer::initializeMemoryProtectionIfAvailable() {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    if (!memory_protection_controller_->isInitialized()) {
-        if (!platform_hal_) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "DR-FCC-05: Platform HAL is required to initialize memory protection");
-            return StatusCode::ERROR_NOT_INITIALIZED;
-        }
+    bool require_physical_hardware = false;
+    {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        require_physical_hardware = hardware_required_at_startup_;
+    }
 
-        const auto state = platform_hal_->get_state();
-        if (state == autopilot::hal::HALState::ERROR ||
-            state == autopilot::hal::HALState::FAULT) {
+    if (!platform_hal_) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    if (memory_protection_controller_->isProtectionEnabled()) {
+        return StatusCode::ERROR_GENERAL;
+    }
+
+    const auto state = platform_hal_->get_state();
+    if (state == autopilot::hal::HALState::ERROR ||
+        state == autopilot::hal::HALState::FAULT) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: Platform HAL is faulted and cannot provide memory protection");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    if (state == autopilot::hal::HALState::UNINITIALIZED ||
+        state == autopilot::hal::HALState::SHUTDOWN) {
+        const auto result = platform_hal_->initialize();
+        if (result != autopilot::hal::HALResult::SUCCESS &&
+            result != autopilot::hal::HALResult::ERROR_ALREADY_INITIALIZED) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "DR-FCC-05: Platform HAL is faulted and cannot provide memory protection");
+                         "DR-FCC-05: Platform HAL initialization failed");
             return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
-
-        if (state == autopilot::hal::HALState::UNINITIALIZED ||
-            state == autopilot::hal::HALState::SHUTDOWN) {
-            const auto result = platform_hal_->initialize();
-            if (result != autopilot::hal::HALResult::SUCCESS &&
-                result != autopilot::hal::HALResult::ERROR_ALREADY_INITIALIZED) {
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                             "DR-FCC-05: Platform HAL initialization failed");
-                return StatusCode::ERROR_HARDWARE_FAILURE;
-            }
-        }
-
-        auto mpu = platform_hal_->get_mpu();
-        if (!mpu) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "DR-FCC-05: Platform HAL does not provide an MPU interface");
-            return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
-
-        const StatusCode status = memory_protection_controller_->initialize(mpu);
-        if (status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "DR-FCC-05: Failed to initialize memory protection");
-            return status;
         }
     }
 
-    if (!memory_protection_controller_->getStatus().all_regions_configured) {
-        const StatusCode status =
-            memory_protection_controller_->configureDefaultRegions();
-        if (status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                         "DR-FCC-05: Failed to configure default memory regions");
-            return status;
+    auto mpu = platform_hal_->get_mpu();
+    if (!mpu) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: Platform HAL does not provide an MPU interface");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    const StatusCode init_status = memory_protection_controller_->initialize(mpu);
+    if (init_status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "DR-FCC-05: Failed to initialize memory protection");
+        return init_status;
+    }
+
+    autopilot::hal::platform::FCCMemoryProtectionLayout target_layout;
+    if (!platform_hal_->get_fcc_memory_protection_layout(target_layout)) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "DR-FCC-05: Platform HAL did not provide executable, stack and peripheral ranges");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    std::vector<FCCMemoryRegionConfig> object_regions;
+    bool bindings_valid = true;
+    const auto add_object = [&object_regions, &bindings_valid](
+        FCCMemoryRegionType type, const void* address, size_t size) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(address);
+        if (base == 0 || size == 0 ||
+            size > std::numeric_limits<uintptr_t>::max() - base) {
+            bindings_valid = false;
+            return;
+        }
+        const bool already_bound = std::any_of(
+            object_regions.begin(), object_regions.end(),
+            [type, base, size](const FCCMemoryRegionConfig& region) {
+                return region.type == type && region.base_address == base &&
+                       region.size == size;
+            });
+        if (already_bound) return;
+        auto region = createFCCMemoryRegion(
+            type, base, size);
+        if (type == FCCMemoryRegionType::CONFIGURATION) {
+            region.permission =
+                autopilot::hal::MemoryProtectionUnit::AccessPermission::READ_ONLY;
+        }
+        object_regions.push_back(std::move(region));
+    };
+
+    if (!control_law_) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "DR-FCC-05: Control law storage is unavailable for protection");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+    add_object(FCCMemoryRegionType::CONTROL_LAW_DATA,
+               control_law_storage_.get(), sizeof(*control_law_storage_));
+    if (redundancy_manager_) {
+        for (const auto& range : redundancy_manager_->getControlLawStorageRanges()) {
+            add_object(FCCMemoryRegionType::CONTROL_LAW_DATA,
+                       range.first, range.second);
         }
     }
+    add_object(FCCMemoryRegionType::SENSOR_BUFFER,
+               &sensor_memory_storage_, sizeof(sensor_memory_storage_));
+    if (fault_detector_storage_) {
+        add_object(FCCMemoryRegionType::SENSOR_BUFFER,
+                   fault_detector_storage_.get(), sizeof(*fault_detector_storage_));
+    }
+    add_object(FCCMemoryRegionType::ACTUATOR_COMMAND,
+               &actuator_memory_, sizeof(actuator_memory_));
+    add_object(FCCMemoryRegionType::STATE_ESTIMATION,
+               &current_state_memory_, sizeof(current_state_memory_));
+    add_object(FCCMemoryRegionType::CONFIGURATION,
+               aircraft_config_memory_.get(), sizeof(*aircraft_config_memory_));
+    add_object(FCCMemoryRegionType::FAILSAFE_DATA,
+               &failsafe_memory_, sizeof(failsafe_memory_));
+    if (safe_state_monitor_storage_) {
+        add_object(FCCMemoryRegionType::FAILSAFE_DATA,
+                   safe_state_monitor_storage_.get(),
+                   sizeof(*safe_state_monitor_storage_));
+    }
+    if (safe_state_manager_storage_) {
+        add_object(FCCMemoryRegionType::FAILSAFE_DATA,
+                   safe_state_manager_storage_.get(),
+                   sizeof(*safe_state_manager_storage_));
+    }
+
+    std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    if (target_layout.physical_hardware) {
+        const auto sample_fits = [&target_layout](const SensorData& sample) {
+            return sensorDataPayloadsFit(
+                sample, {reinterpret_cast<uintptr_t>(&sample), sizeof(sample)},
+                target_layout.writable_fcc_payloads);
+        };
+        const RuntimeMemoryRange configuration_owner{
+            reinterpret_cast<uintptr_t>(aircraft_config_memory_.get()),
+            sizeof(*aircraft_config_memory_)};
+        const RuntimeMemoryRange state_owner{
+            reinterpret_cast<uintptr_t>(&current_state_memory_),
+            sizeof(current_state_memory_)};
+        if (!runtimeRangeValid(target_layout.writable_fcc_payloads) ||
+            !runtimeRangeValid(target_layout.read_only_configuration_payloads) ||
+            !aircraftConfigurationPayloadsFit(
+                aircraft_config_, configuration_owner,
+                target_layout.read_only_configuration_payloads) ||
+            !sample_fits(current_sensor_data_) || !sample_fits(previous_sensor_data_) ||
+            !std::all_of(previous_channel_data_.begin(), previous_channel_data_.end(), sample_fits) ||
+            !aircraftStatePayloadsFit(
+                current_state_, state_owner, target_layout.writable_fcc_payloads)) {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "DR-FCC-05: Live configuration or state payload is outside its target range");
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+        if (sensor_memory_.channel_count > sensor_memory_.channels.size()) {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "DR-FCC-05: Protected sensor channel count is invalid");
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+        if (!std::all_of(sensor_memory_.channels.begin(),
+                         sensor_memory_.channels.begin() + sensor_memory_.channel_count,
+                         sample_fits)) {
+            AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                            "DR-FCC-05: Live sensor payload is outside its target range");
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+    }
+    if (!bindings_valid) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "DR-FCC-05: A protected object range overflowed its address space");
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    std::atomic_store_explicit(
+        &memory_protection_layout_snapshot_,
+        std::shared_ptr<const autopilot::hal::platform::FCCMemoryProtectionLayout>{},
+        std::memory_order_release);
+    const StatusCode status = memory_protection_controller_->configureRegions(
+        target_layout, object_regions, require_physical_hardware);
+    if (status != StatusCode::OK) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "DR-FCC-05: Failed to bind live FCC objects to target memory regions");
+        return status;
+    }
+
+    std::atomic_store_explicit(
+        &memory_protection_layout_snapshot_,
+        std::make_shared<const autopilot::hal::platform::FCCMemoryProtectionLayout>(
+            target_layout),
+        std::memory_order_release);
 
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
-                "DR-FCC-05: Memory protection initialized with default regions");
+                "DR-FCC-05: Memory protection initialized with live FCC object ranges");
     return StatusCode::OK;
 }
 
@@ -6097,6 +6510,7 @@ void FlightControlComputer::setHardwareRequiredAtStartup(bool required) {
 
     std::lock_guard<std::mutex> lock(hardware_mutex_);
     hardware_required_at_startup_ = required;
+    physical_layout_required_.store(required, std::memory_order_release);
 }
 
 std::shared_ptr<autopilot::hal::BoardSupportPackage>
@@ -7487,11 +7901,11 @@ int FlightControlComputer::getSafeStateRecoveryAttemptCount() const {
 }
 
 FCCSafeStateMonitor* FlightControlComputer::getSafeStateMonitor() const {
-    return safe_state_monitor_.get();
+    return safe_state_monitor_;
 }
 
 FCCSafeStateManager* FlightControlComputer::getSafeStateManager() const {
-    return safe_state_manager_.get();
+    return safe_state_manager_;
 }
 
 std::string FlightControlComputer::generateSafeStateCertificationReport() const {

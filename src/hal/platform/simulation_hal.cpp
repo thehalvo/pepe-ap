@@ -470,7 +470,9 @@ public:
             if (region.enable &&
                 address >= region.base_address &&
                 address < region.base_address + region.size) {
-                return (static_cast<uint8_t>(region.permission) & static_cast<uint8_t>(permission)) != 0;
+                const auto requested = static_cast<uint8_t>(permission);
+                const auto granted = static_cast<uint8_t>(region.permission);
+                return requested != 0 && (granted & requested) == requested;
             }
         }
         return false;
@@ -500,7 +502,7 @@ public:
     bool is_mpu_enabled() const override { return mpu_enabled_; }
     
 private:
-    static constexpr uint32_t MAX_REGIONS = 16;
+    static constexpr uint32_t MAX_REGIONS = 32;
     std::map<uint32_t, RegionConfig> regions_;
     ViolationHandler violation_handler_;
     ViolationInfo last_violation_{};
@@ -563,6 +565,12 @@ public:
     std::shared_ptr<InterruptController> interrupt_controller_;
     std::shared_ptr<DMAController> dma_controller_;
     std::shared_ptr<MemoryProtectionUnit> mpu_;
+
+    alignas(4096) std::array<uint8_t, 4096> simulated_code_range_{};
+    alignas(4096) std::array<uint8_t, 4096> simulated_stack_guard_range_{};
+    alignas(4096) std::array<uint8_t, 4096> simulated_peripheral_range_{};
+    alignas(4096) std::array<uint8_t, 4096> simulated_writable_payload_range_{};
+    alignas(4096) std::array<uint8_t, 4096> simulated_read_only_payload_range_{};
     
     std::map<std::string, std::string> fault_injections_;
     float simulation_speed_{1.0f};
@@ -645,6 +653,27 @@ std::shared_ptr<DMAController> SimulationHAL::get_dma_controller() {
 
 std::shared_ptr<MemoryProtectionUnit> SimulationHAL::get_mpu() {
     return pImpl->mpu_;
+}
+
+bool SimulationHAL::get_fcc_memory_protection_layout(
+    FCCMemoryProtectionLayout& layout) const {
+    layout.physical_hardware = false;
+    layout.executable_code = {
+        reinterpret_cast<uintptr_t>(pImpl->simulated_code_range_.data()),
+        pImpl->simulated_code_range_.size()};
+    layout.stack_guard = {
+        reinterpret_cast<uintptr_t>(pImpl->simulated_stack_guard_range_.data()),
+        pImpl->simulated_stack_guard_range_.size()};
+    layout.peripheral_registers = {
+        reinterpret_cast<uintptr_t>(pImpl->simulated_peripheral_range_.data()),
+        pImpl->simulated_peripheral_range_.size()};
+    layout.writable_fcc_payloads = {
+        reinterpret_cast<uintptr_t>(pImpl->simulated_writable_payload_range_.data()),
+        pImpl->simulated_writable_payload_range_.size()};
+    layout.read_only_configuration_payloads = {
+        reinterpret_cast<uintptr_t>(pImpl->simulated_read_only_payload_range_.data()),
+        pImpl->simulated_read_only_payload_range_.size()};
+    return true;
 }
 
 std::shared_ptr<StackProtection> SimulationHAL::get_stack_protection() {

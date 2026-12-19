@@ -2,28 +2,65 @@
 #include <iostream>
 #include <limits>
 #include <cmath>
+#include <stdexcept>
 
 namespace ap {
 
+namespace {
+
+const AircraftConfiguration& requireConfiguration(
+    const std::shared_ptr<const AircraftConfiguration>& config) {
+    if (!config) throw std::invalid_argument("Control law configuration is required");
+    return *config;
+}
+
+}
+
 ControlLawManager::ControlLawManager(const AircraftConfiguration& config)
-    : aircraft_config_(config)
-    , pitch_control_law_(std::make_unique<PitchControlLaw>(config))
-    , roll_control_law_(std::make_unique<RollControlLaw>(config))
-    , yaw_control_law_(std::make_unique<YawControlLaw>(config))
+    : aircraft_config_(std::make_shared<const AircraftConfiguration>(config))
+    , pitch_control_law_(config)
+    , roll_control_law_(config)
+    , yaw_control_law_(config)
     , current_phase_(ControlLawFlightPhase::CRUISE)
     , last_execution_time_(std::chrono::steady_clock::now()) {
+    pitch_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    roll_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    yaw_control_law_.setAircraftConfigurationShared(aircraft_config_);
+}
+
+ControlLawManager::ControlLawManager(
+    std::shared_ptr<const AircraftConfiguration> config)
+    : aircraft_config_(std::move(config))
+    , pitch_control_law_(requireConfiguration(aircraft_config_))
+    , roll_control_law_(requireConfiguration(aircraft_config_))
+    , yaw_control_law_(requireConfiguration(aircraft_config_))
+    , current_phase_(ControlLawFlightPhase::CRUISE)
+    , last_execution_time_(std::chrono::steady_clock::now()) {
+    pitch_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    roll_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    yaw_control_law_.setAircraftConfigurationShared(aircraft_config_);
 }
 
 void ControlLawManager::setAircraftConfiguration(const AircraftConfiguration& config) {
-    aircraft_config_ = config;
-    pitch_control_law_->setAircraftConfiguration(config);
-    roll_control_law_->setAircraftConfiguration(config);
-    yaw_control_law_->setAircraftConfiguration(config);
+    aircraft_config_ = std::make_shared<const AircraftConfiguration>(config);
+    pitch_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    roll_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    yaw_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    previous_commands_ = ControlCommands{};
+}
+
+void ControlLawManager::setAircraftConfigurationShared(
+    std::shared_ptr<const AircraftConfiguration> config) {
+    if (!config) return;
+    aircraft_config_ = std::move(config);
+    pitch_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    roll_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    yaw_control_law_.setAircraftConfigurationShared(aircraft_config_);
     previous_commands_ = ControlCommands{};
 }
 
 AircraftConfiguration ControlLawManager::getAircraftConfiguration() const {
-    return aircraft_config_;
+    return *aircraft_config_;
 }
 
 void ControlLawManager::setFMSGuidance(const FMSGuidanceTargets& guidance) {
@@ -39,13 +76,13 @@ void ControlLawManager::setFMSGuidance(const FMSGuidanceTargets& guidance) {
         finite(guidance.roll_steering_command_deg);
 
     if (lateral_valid) {
-        roll_control_law_->setTargetHeading(guidance.target_heading_deg);
-        roll_control_law_->setTargetTrack(guidance.desired_track_deg);
-        roll_control_law_->setFMSGuidance(
+        roll_control_law_.setTargetHeading(guidance.target_heading_deg);
+        roll_control_law_.setTargetTrack(guidance.desired_track_deg);
+        roll_control_law_.setFMSGuidance(
             guidance.roll_steering_command_deg,
             guidance.track_angle_error_deg);
     } else {
-        roll_control_law_->clearFMSGuidance();
+        roll_control_law_.clearFMSGuidance();
     }
 
     const bool vertical_valid = guidance.vertical_valid &&
@@ -56,13 +93,13 @@ void ControlLawManager::setFMSGuidance(const FMSGuidanceTargets& guidance) {
         finite(guidance.pitch_steering_command_deg);
 
     if (vertical_valid) {
-        pitch_control_law_->setTargetAltitude(guidance.target_altitude_ft);
-        pitch_control_law_->setTargetVerticalSpeed(guidance.target_vertical_speed_fpm);
-        pitch_control_law_->setFMSGuidance(
+        pitch_control_law_.setTargetAltitude(guidance.target_altitude_ft);
+        pitch_control_law_.setTargetVerticalSpeed(guidance.target_vertical_speed_fpm);
+        pitch_control_law_.setFMSGuidance(
             guidance.flight_path_angle_deg,
             guidance.pitch_steering_command_deg);
     } else {
-        pitch_control_law_->clearFMSGuidance();
+        pitch_control_law_.clearFMSGuidance();
     }
 }
 
@@ -74,15 +111,15 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     const bool go_around = mode == AutopilotMode::GO_AROUND;
     if (go_around) {
         phase = ControlLawFlightPhase::GO_AROUND;
-        pitch_control_law_->setTargetPitch(guidance.go_around_pitch_deg);
-        roll_control_law_->setTargetBankAngle(0.0);
+        pitch_control_law_.setTargetPitch(guidance.go_around_pitch_deg);
+        roll_control_law_.setTargetBankAngle(0.0);
     }
     current_phase_ = phase;
     const auto vertical_mode = !go_around && mode != AutopilotMode::NONE &&
         getAutopilotModeAxes(guidance.vertical_mode).vertical ? guidance.vertical_mode : mode;
     const auto lateral_mode = !go_around && mode != AutopilotMode::NONE &&
         getAutopilotModeAxes(guidance.lateral_mode).lateral ? guidance.lateral_mode : mode;
-    ControlCommands pitch_commands = pitch_control_law_->execute(state, vertical_mode, phase, dt);
+    ControlCommands pitch_commands = pitch_control_law_.execute(state, vertical_mode, phase, dt);
     if (go_around && !pitch_commands.valid) {
         return {};
     }
@@ -90,10 +127,10 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     combined_commands.pitch_angle_command = pitch_commands.pitch_angle_command;
     combined_commands.elevator = pitch_commands.elevator;
 
-    ControlCommands roll_commands = roll_control_law_->execute(state, lateral_mode, phase, dt);
+    ControlCommands roll_commands = roll_control_law_.execute(state, lateral_mode, phase, dt);
     combined_commands.aileron = roll_commands.aileron;
 
-    ControlCommands yaw_commands = yaw_control_law_->execute(state, mode, phase, dt);
+    ControlCommands yaw_commands = yaw_control_law_.execute(state, mode, phase, dt);
     combined_commands.rudder = yaw_commands.rudder;
 
     applyCrossChannelCoordination(combined_commands, state, phase);
@@ -101,7 +138,7 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     combined_commands = validateCommands(combined_commands, state);
     if (fep_ && state.angle_of_attack > 12.0) {
         // Resume from the protected elevator when the incidence restriction clears.
-        pitch_control_law_->previous_command_ = combined_commands.elevator;
+        pitch_control_law_.previous_command_ = combined_commands.elevator;
     }
 
     previous_commands_ = combined_commands;
@@ -111,9 +148,9 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
 }
 
 void ControlLawManager::resetAll() {
-    pitch_control_law_->reset();
-    roll_control_law_->reset();
-    yaw_control_law_->reset();
+    pitch_control_law_.reset();
+    roll_control_law_.reset();
+    yaw_control_law_.reset();
     previous_commands_ = ControlCommands{};
 }
 
@@ -169,15 +206,15 @@ ControlLawFlightPhase ControlLawManager::determineFlightPhase(const AircraftStat
 }
 
 PitchControlLaw& ControlLawManager::getPitchControlLaw() {
-    return *pitch_control_law_;
+    return pitch_control_law_;
 }
 
 RollControlLaw& ControlLawManager::getRollControlLaw() {
-    return *roll_control_law_;
+    return roll_control_law_;
 }
 
 YawControlLaw& ControlLawManager::getYawControlLaw() {
-    return *yaw_control_law_;
+    return yaw_control_law_;
 }
 
 ControlCommands ControlLawManager::validateCommands(const ControlCommands& commands, const AircraftState& state) {

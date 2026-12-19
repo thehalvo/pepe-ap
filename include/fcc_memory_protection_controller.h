@@ -205,17 +205,14 @@ public:
      */
     StatusCode configureRegion(const FCCMemoryRegionConfig& config);
 
-    /**
-     * @brief Configure default FCC memory regions
-     *
-     * Sets up all standard FCC memory regions with appropriate protection.
-     * Uses platform-specific memory map.
-     *
-     * @return StatusCode indicating success or failure
-     *
-     * @requirement DR-FCC-05 Configure all FCC memory regions
-     */
+    // A default is available only after the platform and live object ranges are bound.
     StatusCode configureDefaultRegions();
+
+    // Install a complete, nonoverlapping map before enabling the MPU.
+    StatusCode configureRegions(
+        const autopilot::hal::platform::FCCMemoryProtectionLayout& layout,
+        const std::vector<FCCMemoryRegionConfig>& application_regions,
+        bool require_physical_hardware);
 
     /**
      * @brief Validate an address is within a protected region
@@ -398,7 +395,7 @@ private:
      * @brief Initialization flag
      */
     std::atomic<bool> initialized_;
-    std::atomic<bool> default_regions_configured_{false};
+    bool regions_configured_{false};
 
     /**
      * @brief Total violation counter
@@ -459,6 +456,10 @@ private:
      */
     autopilot::hal::MemoryProtectionUnit::RegionConfig toHALConfig(
         const FCCMemoryRegionConfig& config) const;
+    bool regionMatchesReadback(const FCCMemoryRegionConfig& expected) const;
+    StatusCode enableLocked();
+    StatusCode disableLocked();
+    bool validateRegionsLocked();
 
     /**
      * @brief Get severity name as string

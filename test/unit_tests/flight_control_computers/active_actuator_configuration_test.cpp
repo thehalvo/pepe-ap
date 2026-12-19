@@ -11,8 +11,10 @@
 #include <cmath>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -617,11 +619,55 @@ namespace {
 namespace hal = autopilot::hal;
 using hal::HALResult;
 
+// The board fixture models separate MPU address spaces for immutable configuration
+// and live payloads. Each host allocation gets a bounded range in the simulated bank.
+class TestPayloadBank {
+public:
+    static hal::platform::RuntimeMemoryRange create() {
+        auto bank = std::make_shared<TestPayloadBank>();
+        return {reinterpret_cast<uintptr_t>(bank->storage_.data()), bank->storage_.size(),
+                [bank](uintptr_t address, size_t bytes) { return bank->map(address, bytes); }};
+    }
+
+private:
+    uintptr_t map(uintptr_t address, size_t bytes) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto next = allocations_.upper_bound(address);
+        if (next != allocations_.begin()) {
+            const auto& [start, mapped] = *std::prev(next);
+            const auto offset = address - start;
+            if (offset <= mapped.second && bytes <= mapped.second - offset) {
+                return mapped.first + offset;
+            }
+        }
+        auto& span = allocations_[address];
+        if (bytes > span.second) {
+            if (bytes > storage_.size() - used_) return 0;
+            span = {reinterpret_cast<uintptr_t>(storage_.data() + used_), bytes};
+            used_ += bytes;
+        }
+        return span.first;
+    }
+
+    std::mutex mutex_;
+    std::map<uintptr_t, std::pair<uintptr_t, size_t>> allocations_;
+    size_t used_ = 0;
+    alignas(4096) std::array<uint8_t, 65536> storage_{};
+};
+
 class TestPlatform final : public hal::platform::SimulationHAL {
 public:
     explicit TestPlatform(uint32_t id) : id_(id) {}
     hal::HardwarePlatform get_platform() const override { return hal::HardwarePlatform::X86_64; }
     uint32_t get_unique_device_id() const override { return id_; }
+    bool get_fcc_memory_protection_layout(
+        hal::platform::FCCMemoryProtectionLayout& layout) const override {
+        if (!hal::platform::SimulationHAL::get_fcc_memory_protection_layout(layout)) return false;
+        layout.physical_hardware = true;
+        layout.writable_fcc_payloads = TestPayloadBank::create();
+        layout.read_only_configuration_payloads = TestPayloadBank::create();
+        return true;
+    }
 private:
     uint32_t id_;
 };

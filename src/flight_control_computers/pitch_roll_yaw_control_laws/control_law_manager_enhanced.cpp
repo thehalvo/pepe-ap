@@ -10,14 +10,15 @@
 namespace ap {
 
 ControlLawManager::ControlLawManager(const AircraftConfiguration& config)
-    : aircraft_config_(config),
+    : aircraft_config_(std::make_shared<const AircraftConfiguration>(config)),
+      pitch_control_law_(config),
+      roll_control_law_(config),
+      yaw_control_law_(config),
       current_phase_(FlightPhase::CRUISE),
       last_execution_time_(std::chrono::steady_clock::now()) {
-    
-    // Create control law instances with aircraft configuration
-    pitch_control_law_ = std::make_unique<PitchControlLaw>(config);
-    roll_control_law_ = std::make_unique<RollControlLaw>(config);
-    yaw_control_law_ = std::make_unique<YawControlLaw>(config);
+    pitch_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    roll_control_law_.setAircraftConfigurationShared(aircraft_config_);
+    yaw_control_law_.setAircraftConfigurationShared(aircraft_config_);
     
     // Initialize previous commands to neutral
     previous_commands_.elevator = 0.0;
@@ -39,13 +40,13 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     ControlCommands combined_commands;
     
     // Check validity of each control law
-    bool pitch_valid = pitch_control_law_->isValid(state);
-    bool roll_valid = roll_control_law_->isValid(state);
-    bool yaw_valid = yaw_control_law_->isValid(state);
+    bool pitch_valid = pitch_control_law_.isValid(state);
+    bool roll_valid = roll_control_law_.isValid(state);
+    bool yaw_valid = yaw_control_law_.isValid(state);
     
     // Execute pitch control law
     if (pitch_valid) {
-        ControlCommands pitch_commands = pitch_control_law_->execute(state, mode, phase, dt);
+        ControlCommands pitch_commands = pitch_control_law_.execute(state, mode, phase, dt);
         combined_commands.elevator = pitch_commands.elevator;
     } else {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
@@ -55,7 +56,7 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     
     // Execute roll control law
     if (roll_valid) {
-        ControlCommands roll_commands = roll_control_law_->execute(state, mode, phase, dt);
+        ControlCommands roll_commands = roll_control_law_.execute(state, mode, phase, dt);
         combined_commands.aileron = roll_commands.aileron;
     } else {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
@@ -65,7 +66,7 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     
     // Execute yaw control law
     if (yaw_valid) {
-        ControlCommands yaw_commands = yaw_control_law_->execute(state, mode, phase, dt);
+        ControlCommands yaw_commands = yaw_control_law_.execute(state, mode, phase, dt);
         combined_commands.rudder = yaw_commands.rudder;
     } else {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL, 
@@ -91,9 +92,9 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
 }
 
 void ControlLawManager::resetAll() {
-    pitch_control_law_->reset();
-    roll_control_law_->reset();
-    yaw_control_law_->reset();
+    pitch_control_law_.reset();
+    roll_control_law_.reset();
+    yaw_control_law_.reset();
     
     // Reset internal state
     previous_commands_.elevator = 0.0;
@@ -108,18 +109,18 @@ void ControlLawManager::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) {
     fep_ = fep;
     
     // Propagate to individual control laws
-    pitch_control_law_->setFEP(fep);
-    roll_control_law_->setFEP(fep);
-    yaw_control_law_->setFEP(fep);
+    pitch_control_law_.setFEP(fep);
+    roll_control_law_.setFEP(fep);
+    yaw_control_law_.setFEP(fep);
 }
 
 void ControlLawManager::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
     sps_ = sps;
     
     // Propagate to individual control laws
-    pitch_control_law_->setSPS(sps);
-    roll_control_law_->setSPS(sps);
-    yaw_control_law_->setSPS(sps);
+    pitch_control_law_.setSPS(sps);
+    roll_control_law_.setSPS(sps);
+    yaw_control_law_.setSPS(sps);
 }
 
 void ControlLawManager::setFlightPhase(FlightPhase phase) {
@@ -173,15 +174,15 @@ FlightPhase ControlLawManager::determineFlightPhase(const AircraftState& state,
 }
 
 PitchControlLaw& ControlLawManager::getPitchControlLaw() {
-    return *pitch_control_law_;
+    return pitch_control_law_;
 }
 
 RollControlLaw& ControlLawManager::getRollControlLaw() {
-    return *roll_control_law_;
+    return roll_control_law_;
 }
 
 YawControlLaw& ControlLawManager::getYawControlLaw() {
-    return *yaw_control_law_;
+    return yaw_control_law_;
 }
 
 ControlCommands ControlLawManager::validateCommands(const ControlCommands& commands, 
@@ -216,7 +217,7 @@ ControlCommands ControlLawManager::validateCommands(const ControlCommands& comma
     }
     
     // Apply additional safety checks based on flight conditions
-    if (state.airspeed < aircraft_config_.stall_speed * 1.1) {
+    if (state.airspeed < aircraft_config_->stall_speed * 1.1) {
         // Near stall - limit pitch up commands
         if (validated_commands.elevator < -0.5) {
             validated_commands.elevator = -0.5;
@@ -225,7 +226,7 @@ ControlCommands ControlLawManager::validateCommands(const ControlCommands& comma
         }
     }
     
-    if (state.airspeed > aircraft_config_.max_speed * 0.9) {
+    if (state.airspeed > aircraft_config_->max_speed * 0.9) {
         // Near overspeed - limit pitch down commands
         if (validated_commands.elevator > 0.5) {
             validated_commands.elevator = 0.5;
@@ -268,9 +269,9 @@ void ControlLawManager::applyCrossChannelCoordination(ControlCommands& commands,
     }
     
     // Speed-dependent coordination adjustments
-    if (state.airspeed < aircraft_config_.stall_speed * 1.5) {
+    if (state.airspeed < aircraft_config_->stall_speed * 1.5) {
         // Reduce control authority at low speeds
-        double speed_factor = state.airspeed / (aircraft_config_.stall_speed * 1.5);
+        double speed_factor = state.airspeed / (aircraft_config_->stall_speed * 1.5);
         speed_factor = std::max(0.6, speed_factor);
         
         commands.elevator *= speed_factor;

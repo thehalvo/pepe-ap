@@ -6,7 +6,7 @@
 namespace ap {
 
 PitchControlLaw::PitchControlLaw(const AircraftConfiguration& config)
-    : aircraft_config_(config)
+    : aircraft_config_(std::make_shared<const AircraftConfiguration>(config))
     , target_altitude_(0.0)
     , target_vertical_speed_(0.0)
     , target_pitch_(0.0)
@@ -24,9 +24,9 @@ PitchControlLaw::PitchControlLaw(const AircraftConfiguration& config)
     , vertical_speed_estimator_initialized_(false) {
 
     for (size_t index = 0; index < phase_gains_.size(); ++index) {
-        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
-            ? aircraft_config_.control_law_params.phase_gains[index].pitch_attitude
-            : aircraft_config_.control_law_params.pitch_attitude;
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].pitch_attitude
+            : aircraft_config_->control_law_params.pitch_attitude;
         phase_gains_[index] = makeControlGains(configured_gains);
     }
 
@@ -37,12 +37,27 @@ PitchControlLaw::PitchControlLaw(const AircraftConfiguration& config)
 }
 
 void PitchControlLaw::setAircraftConfiguration(const AircraftConfiguration& config) {
-    aircraft_config_ = config;
+    aircraft_config_ = std::make_shared<const AircraftConfiguration>(config);
 
     for (size_t index = 0; index < phase_gains_.size(); ++index) {
-        const PIDGains& configured_gains = aircraft_config_.control_law_params.phase_gains_valid
-            ? aircraft_config_.control_law_params.phase_gains[index].pitch_attitude
-            : aircraft_config_.control_law_params.pitch_attitude;
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].pitch_attitude
+            : aircraft_config_->control_law_params.pitch_attitude;
+        phase_gains_[index] = makeControlGains(configured_gains);
+    }
+
+    reset();
+}
+
+void PitchControlLaw::setAircraftConfigurationShared(
+    std::shared_ptr<const AircraftConfiguration> config) {
+    if (!config) return;
+    aircraft_config_ = std::move(config);
+
+    for (size_t index = 0; index < phase_gains_.size(); ++index) {
+        const PIDGains& configured_gains = aircraft_config_->control_law_params.phase_gains_valid
+            ? aircraft_config_->control_law_params.phase_gains[index].pitch_attitude
+            : aircraft_config_->control_law_params.pitch_attitude;
         phase_gains_[index] = makeControlGains(configured_gains);
     }
 
@@ -50,7 +65,7 @@ void PitchControlLaw::setAircraftConfiguration(const AircraftConfiguration& conf
 }
 
 AircraftConfiguration PitchControlLaw::getAircraftConfiguration() const {
-    return aircraft_config_;
+    return *aircraft_config_;
 }
 
 ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMode mode,
@@ -69,7 +84,7 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
 
     const bool go_around = mode == AutopilotMode::GO_AROUND;
     if (go_around) {
-        const auto reference = limitGoAroundReference(aircraft_config_, {selected_pitch_deg_});
+        const auto reference = limitGoAroundReference(*aircraft_config_, {selected_pitch_deg_});
         if (!reference.valid() || !std::isfinite(state.attitude.pitch) || !std::isfinite(dt)) {
             return {};
         }
@@ -233,12 +248,12 @@ ControlGains PitchControlLaw::getAltitudeHoldGainsForPhase(ControlLawFlightPhase
         idx = static_cast<size_t>(ControlLawFlightPhase::CRUISE);
     }
 
-    if (aircraft_config_.control_law_params.phase_gains_valid) {
+    if (aircraft_config_->control_law_params.phase_gains_valid) {
         return makeControlGains(
-            aircraft_config_.control_law_params.phase_gains[idx].altitude_hold);
+            aircraft_config_->control_law_params.phase_gains[idx].altitude_hold);
     }
 
-    return makeControlGains(aircraft_config_.control_law_params.altitude_hold);
+    return makeControlGains(aircraft_config_->control_law_params.altitude_hold);
 }
 
 double PitchControlLaw::applyRateLimiting(double command, double dt) {

@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "physical_channel_separation.h"
 #include "control_laws.h"
+#include "fcc_memory_protection_storage.h"
 #include "certification.h"
 #include "fault_detection_timing_monitor.h"
 #include "channel_isolation_timing_monitor.h"
@@ -21,6 +22,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace ap {
 
@@ -230,12 +232,20 @@ public:
     FCCChannel(int channel_id);
     FCCChannel(int channel_id, const AircraftConfiguration& config);
     FCCChannel(int channel_id,
+               std::shared_ptr<const AircraftConfiguration> config);
+    FCCChannel(int channel_id,
                const AircraftConfiguration& config,
+               const FCCPhysicalChannelConfiguration& physical_config);
+    FCCChannel(int channel_id,
+               std::shared_ptr<const AircraftConfiguration> config,
                const FCCPhysicalChannelConfiguration& physical_config);
     ~FCCChannel() = default;
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
+    void setAircraftConfigurationShared(
+        std::shared_ptr<const AircraftConfiguration> config);
     AircraftConfiguration getAircraftConfiguration() const;
+    std::pair<const void*, size_t> getControlLawStorageRange() const;
     
     /**
      * @brief Initialize the channel
@@ -361,7 +371,7 @@ private:
     // Channel identification
     int channel_id_;
     ChannelStatus status_;
-    AircraftConfiguration aircraft_config_;
+    std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     FCCPhysicalChannelConfiguration physical_config_;
     
     // Channel health and performance metrics
@@ -388,7 +398,9 @@ private:
     CrossChannelData cross_channel_data_;
     
     // Channel processing components
-    std::unique_ptr<ControlLawManager> control_law_manager_;
+    std::unique_ptr<FCCProtectedObjectMemory<ControlLawManager>>
+        control_law_manager_storage_;
+    ControlLawManager* control_law_manager_ = nullptr;
     
     // Synchronization
     mutable std::mutex mutex_;
@@ -406,9 +418,13 @@ class RedundancyManager {
 public:
     RedundancyManager();
     explicit RedundancyManager(const AircraftConfiguration& config);
+    explicit RedundancyManager(
+        std::shared_ptr<const AircraftConfiguration> config);
     ~RedundancyManager() = default;
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
+    void setAircraftConfigurationShared(
+        std::shared_ptr<const AircraftConfiguration> config);
     AircraftConfiguration getAircraftConfiguration() const;
     
     /**
@@ -466,6 +482,7 @@ public:
     int getActiveChannelCount() const;
 
     int getChannelCount() const;
+    std::vector<std::pair<const void*, size_t>> getControlLawStorageRanges() const;
     
     /**
      * @brief Get cross-channel disagreement statistics
@@ -834,7 +851,7 @@ private:
                                bool& failover_commands_available);
 
     // Managed redundant channels
-    AircraftConfiguration aircraft_config_;
+    std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     std::vector<std::unique_ptr<FCCChannel>> channels_;
     std::atomic<uint32_t> isolated_hardware_channels_{0U};
     int num_channels_;

@@ -5,11 +5,29 @@
 #include "../interrupt_controller.h"
 #include "../dma_controller.h"
 #include "../memory_protection.h"
+#include <functional>
 #include <memory>
 
 namespace autopilot {
 namespace hal {
 namespace platform {
+
+struct RuntimeMemoryRange {
+    uintptr_t base_address = 0;
+    size_t size = 0;
+    // Boards with address translation must map the complete contiguous allocation.
+    // A zero result means unmapped. Directly addressed memory uses the default.
+    std::function<uintptr_t(uintptr_t, size_t)> to_mpu_address{};
+};
+
+struct FCCMemoryProtectionLayout {
+    bool physical_hardware = false;
+    RuntimeMemoryRange executable_code;
+    RuntimeMemoryRange stack_guard;
+    RuntimeMemoryRange peripheral_registers;
+    RuntimeMemoryRange writable_fcc_payloads;
+    RuntimeMemoryRange read_only_configuration_payloads;
+};
 
 class PlatformHAL : public HALBase {
 public:
@@ -43,6 +61,12 @@ public:
     virtual std::shared_ptr<MemoryProtectionUnit> get_mpu() = 0;
     virtual std::shared_ptr<StackProtection> get_stack_protection() = 0;
     virtual std::shared_ptr<HeapProtection> get_heap_protection() = 0;
+
+    virtual bool get_fcc_memory_protection_layout(
+        FCCMemoryProtectionLayout& layout) const {
+        layout = FCCMemoryProtectionLayout{};
+        return false;
+    }
     
     virtual HALResult configure_clock_tree(uint32_t system_clock_hz) = 0;
     virtual uint32_t get_system_clock_frequency() const = 0;
@@ -208,6 +232,8 @@ public:
     std::shared_ptr<MemoryProtectionUnit> get_mpu() override;
     std::shared_ptr<StackProtection> get_stack_protection() override;
     std::shared_ptr<HeapProtection> get_heap_protection() override;
+    bool get_fcc_memory_protection_layout(
+        FCCMemoryProtectionLayout& layout) const override;
     
     HALResult configure_clock_tree(uint32_t system_clock_hz) override;
     uint32_t get_system_clock_frequency() const override;

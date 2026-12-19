@@ -169,7 +169,12 @@ public:
     ~PitchControlLaw() override = default;
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
+    void setAircraftConfigurationShared(
+        std::shared_ptr<const AircraftConfiguration> config);
     AircraftConfiguration getAircraftConfiguration() const;
+    const AircraftConfiguration& getAircraftConfigurationReference() const noexcept {
+        return *aircraft_config_;
+    }
     
     /**
      * @brief Execute the pitch control law
@@ -301,7 +306,7 @@ private:
     double calculatePitchAttitudeCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
 
     // Aircraft configuration
-    AircraftConfiguration aircraft_config_;
+    std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     
     // Safety systems
     std::shared_ptr<FlightEnvelopeProtection> fep_;
@@ -354,7 +359,12 @@ public:
     ~RollControlLaw() override = default;
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
+    void setAircraftConfigurationShared(
+        std::shared_ptr<const AircraftConfiguration> config);
     AircraftConfiguration getAircraftConfiguration() const;
+    const AircraftConfiguration& getAircraftConfigurationReference() const noexcept {
+        return *aircraft_config_;
+    }
     
     /**
      * @brief Execute the roll control law
@@ -464,7 +474,7 @@ private:
     double calculateLocalizerCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
 
     // Aircraft configuration
-    AircraftConfiguration aircraft_config_;
+    std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     
     // Safety systems
     std::shared_ptr<FlightEnvelopeProtection> fep_;
@@ -512,7 +522,12 @@ public:
     ~YawControlLaw() override = default;
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
+    void setAircraftConfigurationShared(
+        std::shared_ptr<const AircraftConfiguration> config);
     AircraftConfiguration getAircraftConfiguration() const;
+    const AircraftConfiguration& getAircraftConfigurationReference() const noexcept {
+        return *aircraft_config_;
+    }
     
     /**
      * @brief Execute the yaw control law
@@ -630,7 +645,7 @@ private:
     double calculateSideslipCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
 
     // Aircraft configuration
-    AircraftConfiguration aircraft_config_;
+    std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     
     // Safety systems
     std::shared_ptr<FlightEnvelopeProtection> fep_;
@@ -676,10 +691,17 @@ public:
      * @param config Aircraft configuration
      */
     explicit ControlLawManager(const AircraftConfiguration& config);
+    explicit ControlLawManager(
+        std::shared_ptr<const AircraftConfiguration> config);
     ~ControlLawManager() = default;
 
     void setAircraftConfiguration(const AircraftConfiguration& config);
+    void setAircraftConfigurationShared(
+        std::shared_ptr<const AircraftConfiguration> config);
     AircraftConfiguration getAircraftConfiguration() const;
+    const AircraftConfiguration& getAircraftConfigurationReference() const noexcept {
+        return *aircraft_config_;
+    }
 
     void setFMSGuidance(const FMSGuidanceTargets& guidance);
     
@@ -775,12 +797,12 @@ private:
     bool checkSaturation(const ControlCommands& commands) const;
 
     // Aircraft configuration
-    AircraftConfiguration aircraft_config_;
+    std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     
     // Control law instances
-    std::unique_ptr<PitchControlLaw> pitch_control_law_;
-    std::unique_ptr<RollControlLaw> roll_control_law_;
-    std::unique_ptr<YawControlLaw> yaw_control_law_;
+    PitchControlLaw pitch_control_law_;
+    RollControlLaw roll_control_law_;
+    YawControlLaw yaw_control_law_;
     
     // Safety systems
     std::shared_ptr<FlightEnvelopeProtection> fep_;

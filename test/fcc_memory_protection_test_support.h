@@ -17,8 +17,7 @@ inline bool connectSimulationMemoryProtection(FlightControlComputer& fcc) {
     fcc.setMemoryProtectionController(controller);
 
     const auto status = fcc.getMemoryProtectionStatus();
-    return controller->isInitialized() && status.all_regions_configured &&
-           status.active_region_count == 9;
+    return controller->isInitialized() && status.all_regions_configured;
 }
 
 }
