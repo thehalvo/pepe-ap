@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <thread>
 #include <utility>
+#include <set>
 
 namespace ap {
 
@@ -76,48 +77,119 @@ void ActuatorDeepBIT::setActuatorManager(
 
 void ActuatorDeepBIT::setActuatorManagers(
     std::vector<std::shared_ptr<ControlSurfaceActuatorManager>> managers) {
-    actuator_managers_ = std::move(managers);
+    std::set<const ControlSurfaceActuatorManager*> seen;
+    std::vector<std::shared_ptr<ControlSurfaceActuatorManager>> unique_managers;
+    unique_managers.reserve(managers.size());
+    for (auto& manager : managers) {
+        if (manager && !seen.insert(manager.get()).second) continue;
+        unique_managers.push_back(std::move(manager));
+    }
+    actuator_managers_ = std::move(unique_managers);
 }
 
-void ActuatorDeepBIT::checkActivePaths() {
-    // Installed paths are monitored without driving surfaces or invoking bench tests.
-    std::vector<ActuatorPathStatus> paths;
-    std::map<ControlSurfaceType, bool> available;
+std::string ActuatorDeepBIT::managerPrefix(size_t index) const {
+    return actuator_managers_.size() > 1 ? "FCC" + std::to_string(index) + "/" : "";
+}
+
+void ActuatorDeepBIT::recordFailure(const std::string& id, const std::string& detail) {
+    ActuatorTestResult result;
+    result.test_name = "Actuator test execution";
+    result.test_category = "Actuator BIT";
+    result.actuator_id = id;
+    result.status = ActuatorBITStatus::FAIL;
+    result.failure_detail = detail;
+    result.timestamp = std::chrono::steady_clock::now();
+    result.requirement_trace = "DR-FCC-06";
+    recordTestResult(result);
+}
+
+void ActuatorDeepBIT::recordDeviceStatus(const std::string& id, ActuatorBITStatus status) {
+    last_report_.actuator_status_summary[id] = status;
+    ++last_report_.actuators_tested;
+    if (status == ActuatorBITStatus::PASS) {
+        ++last_report_.actuators_passed;
+    } else {
+        ++last_report_.actuators_failed;
+    }
+}
+
+bool ActuatorDeepBIT::checkActivePaths(bool continuous) {
+    if (actuator_managers_.empty() && actuator_interfaces_.empty()) {
+        recordFailure("manager", "No actuator devices are configured");
+        return false;
+    }
+
+    // Only another installed device on the same surface can supply redundancy.
+    std::set<ControlSurfaceType> available;
+    std::vector<std::pair<ControlSurfaceType, ActuatorTestResult>> checks;
+    std::set<const ActuatorInterface*> devices;
+    std::set<std::string> identifiers;
+    bool inventory_valid = true;
     for (size_t i = 0; i < actuator_managers_.size(); ++i) {
         const auto& manager = actuator_managers_[i];
-        if (!manager) continue;
-        for (auto& path : manager->inspectActuatorPaths()) {
-            if (actuator_managers_.size() > 1) {
-                path.actuator_id = "FCC" + std::to_string(i) + "/" + path.actuator_id;
+        const auto prefix = managerPrefix(i);
+        std::vector<ActuatorInventoryEntry> inventory;
+        std::vector<ActuatorPathStatus> paths;
+        try {
+            if (manager) {
+                inventory = continuous ? manager->getConfiguredActuatorInventory()
+                                       : manager->performSelfTests();
+                paths = manager->inspectActuatorPaths();
             }
-            bool& active = available[path.surface];
-            active = active || path.operational;
-            paths.push_back(std::move(path));
+        } catch (...) {
+            inventory_valid = false;
+            recordFailure(prefix + "manager", "Unable to read actuator inventory or feedback");
+            continue;
+        }
+        if (inventory.empty()) {
+            inventory_valid = false;
+            recordFailure(prefix + "manager", "No devices available from the configured actuator manager");
+            continue;
+        }
+
+        for (const auto& device : inventory) {
+            ActuatorTestResult result;
+            result.actuator_id = prefix + device.actuator_id;
+            result.test_category = "Installed actuator";
+            result.test_name = continuous ? "Active actuator path" : "Actuator self test and feedback";
+            result.requirement_trace = "DR-FCC-06 IR-FCC-02 SR-FCC-05";
+            result.timestamp = std::chrono::steady_clock::now();
+            result.expected_value = 1.0;
+            const auto path = std::find_if(paths.begin(), paths.end(), [&](const auto& entry) {
+                return entry.surface == device.surface && entry.actuator_id == device.actuator_id;
+            });
+            const bool registered_for_bench = std::any_of(
+                actuator_interfaces_.begin(), actuator_interfaces_.end(), [&](const auto& entry) {
+                    return entry.first == result.actuator_id || entry.first == device.actuator_id ||
+                           entry.second.get() == device.actuator.get();
+                });
+            if (!device.identity_valid || registered_for_bench ||
+                !identifiers.insert(result.actuator_id).second ||
+                !devices.insert(device.actuator.get()).second) {
+                inventory_valid = false;
+                result.status = ActuatorBITStatus::FAIL;
+                result.failure_detail = "Invalid or duplicate actuator registration";
+            } else if (!continuous && device.self_test_status != StatusCode::OK) {
+                result.failure_detail = "Actuator self test failed";
+            } else if (path == paths.end() || !path->operational || path->health != ActuatorHealth::HEALTHY) {
+                result.failure_detail = "Actuator feedback missing or unhealthy";
+            } else {
+                available.insert(device.surface);
+                result.measured_value = 1.0;
+                result.within_tolerance = true;
+                result.status = ActuatorBITStatus::PASS;
+            }
+            checks.emplace_back(device.surface, std::move(result));
         }
     }
-    for (const auto& path : paths) {
-        ActuatorTestResult result;
-        result.test_category = "Operational feedback";
-        result.test_name = "Active actuator path";
-        result.requirement_trace = "DR-FCC-06 IR-FCC-02 SR-FCC-05";
-        result.timestamp = std::chrono::steady_clock::now();
-        result.actuator_id = path.actuator_id;
-        result.measured_value = path.operational ? 1.0 : 0.0;
-        result.expected_value = 1.0;
-        result.within_tolerance = path.operational;
-        if (path.operational) {
-            result.status = ActuatorBITStatus::PASS;
-            ++last_report_.actuators_passed;
-        } else {
-            result.status = available.at(path.surface)
-                ? ActuatorBITStatus::DEGRADED : ActuatorBITStatus::FAIL;
-            result.failure_detail = "Path disabled or feedback invalid";
-            ++last_report_.actuators_failed;
+    for (auto& [surface, result] : checks) {
+        if (result.status == ActuatorBITStatus::NOT_EXECUTED) {
+            result.status = available.count(surface) ? ActuatorBITStatus::DEGRADED : ActuatorBITStatus::FAIL;
         }
-        last_report_.actuator_status_summary[path.actuator_id] = result.status;
-        ++last_report_.actuators_tested;
+        recordDeviceStatus(result.actuator_id, result.status);
         recordTestResult(result);
     }
+    return inventory_valid;
 }
 
 void ActuatorDeepBIT::addActuatorInterface(
@@ -126,7 +198,20 @@ void ActuatorDeepBIT::addActuatorInterface(
 
     if (!actuator) return;
 
-    const std::string& id = actuator->getConfig().actuator_id;
+    std::string id;
+    try {
+        id = actuator->getConfig().actuator_id;
+    } catch (...) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Cannot register bench actuator with unreadable identity");
+        return;
+    }
+    if (id.empty()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                     "Cannot register bench actuator without an identifier");
+        return;
+    }
+
     actuator_interfaces_[id] = actuator;
     actuator_surface_types_[id] = surface_type;
 
@@ -155,11 +240,19 @@ ControlSurfaceType ActuatorDeepBIT::getSurfaceType(
 }
 
 std::vector<std::string> ActuatorDeepBIT::getRegisteredActuatorIds() const {
-    std::vector<std::string> ids;
-    for (const auto& [id, actuator] : actuator_interfaces_) {
-        ids.push_back(id);
+    std::set<std::string> registered_ids;
+    for (size_t i = 0; i < actuator_managers_.size(); ++i) {
+        const auto& manager = actuator_managers_[i];
+        if (!manager) continue;
+        const auto prefix = managerPrefix(i);
+        for (const auto& entry : manager->getConfiguredActuatorInventory()) {
+            registered_ids.insert(prefix + entry.actuator_id);
+        }
     }
-    return ids;
+    for (const auto& [id, actuator] : actuator_interfaces_) {
+        if (actuator) registered_ids.insert(id);
+    }
+    return {registered_ids.begin(), registered_ids.end()};
 }
 
 void ActuatorDeepBIT::calculatePositionStats(
@@ -1045,10 +1138,49 @@ void ActuatorDeepBIT::clearFailure(
 
 }
 
-ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
-    AP_REQUIREMENT_TRACE("DR-FCC-06", "Execute full actuator deep BIT suite");
-    AP_LOG_INFO(Subsystem::FLIGHT_CONTROL, "Executing full Actuator Deep BIT");
+void ActuatorDeepBIT::checkBenchActuator(const std::string& id) {
+    const auto previous_tests = last_report_.total_tests;
+    const auto previous_failures = last_report_.failed_tests;
+    bool passed = true;
+    const auto check = [&passed](const auto& result) {
+        if (result.status != ActuatorBITStatus::PASS) passed = false;
+    };
+    try {
+        if (config_.enable_position_accuracy) check(testPositionAccuracy(id));
+        if (config_.enable_slew_rate) check(testSlewRate(id));
+        if (config_.enable_force_limits) check(testForceLimits(id));
+        if (config_.enable_feedback_sensors) {
+            for (const auto& sensor : {"position", "rate", "force"}) {
+                check(testFeedbackSensor(id, sensor));
+            }
+        }
+        if (config_.enable_comm_latency) check(testCommLatency(id));
+        if (config_.enable_environmental_limits) check(testEnvironmentalLimits(id));
+        if (config_.enable_failure_mode) {
+            for (const auto& failure : {"jam", "feedback_loss", "comm_loss"}) {
+                check(testFailureMode(id, failure));
+            }
+        }
+    } catch (const std::exception& exception) {
+        recordFailure(id, exception.what());
+    } catch (...) {
+        recordFailure(id, "Bench actuator driver failed");
+    }
+    if (last_report_.total_tests == previous_tests) {
+        recordFailure(id, "No actuator checks were executed");
+    } else if (!passed && last_report_.failed_tests == previous_failures) {
+        recordFailure(id, "A configured bench check did not pass");
+    }
+    recordDeviceStatus(id, last_report_.failed_tests == previous_failures
+        ? ActuatorBITStatus::PASS : ActuatorBITStatus::FAIL);
+}
 
+ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
+    return executeBIT(false);
+}
+
+ActuatorBITReport ActuatorDeepBIT::executeBIT(bool continuous) {
+    AP_REQUIREMENT_TRACE("DR-FCC-06", "Check installed actuators and registered bench devices");
     auto start_time = std::chrono::steady_clock::now();
 
     last_report_ = ActuatorBITReport{};
@@ -1062,67 +1194,33 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
         return last_report_;
     }
 
-    auto actuator_ids = getRegisteredActuatorIds();
-    last_report_.actuators_tested = actuator_ids.size();
-    checkActivePaths();
-    const auto unavailable_paths = last_report_.actuators_failed;
-    if (last_report_.actuators_tested == 0) {
-        last_report_.overall_status = ActuatorBITStatus::FAIL;
-        last_report_.certification_summary = "No actuator paths available for testing";
-        if (completion_callback_) completion_callback_(last_report_);
-        return last_report_;
-    }
-
-    for (const auto& id : actuator_ids) {
-        bool actuator_passed = true;
-
-        if (config_.enable_position_accuracy) {
-            auto result = testPositionAccuracy(id);
-            if (result.status != ActuatorBITStatus::PASS) actuator_passed = false;
-        }
-
-        if (config_.enable_slew_rate) {
-            auto result = testSlewRate(id);
-            if (result.status != ActuatorBITStatus::PASS) actuator_passed = false;
-        }
-
-        if (config_.enable_force_limits) {
-            auto result = testForceLimits(id);
-            if (result.status != ActuatorBITStatus::PASS) actuator_passed = false;
-        }
-
-        if (config_.enable_feedback_sensors) {
-            for (const auto& sensor : {"position", "rate", "force"}) {
-                auto result = testFeedbackSensor(id, sensor);
-                if (result.status != ActuatorBITStatus::PASS) actuator_passed = false;
+    // Do not exercise a bench interface until its identity is known to be
+    // independent of every installed actuator.
+    if (checkActivePaths(continuous)) {
+        for (const auto& [id, actuator] : actuator_interfaces_) {
+            if (!continuous) {
+                checkBenchActuator(id);
+                continue;
             }
-        }
-
-        if (config_.enable_comm_latency) {
-            auto result = testCommLatency(id);
-            if (result.status != ActuatorBITStatus::PASS) actuator_passed = false;
-        }
-
-        if (config_.enable_environmental_limits) {
-            auto result = testEnvironmentalLimits(id);
-            if (result.status != ActuatorBITStatus::PASS) actuator_passed = false;
-        }
-
-        last_report_.actuator_status_summary[id] =
-            actuator_passed ? ActuatorBITStatus::PASS : ActuatorBITStatus::FAIL;
-
-        if (actuator_passed) {
-            last_report_.actuators_passed++;
-        } else {
-            last_report_.actuators_failed++;
-        }
-    }
-
-    if (config_.enable_failure_mode) {
-        for (const auto& id : actuator_ids) {
-            for (const auto& failure : {"jam", "feedback_loss", "comm_loss"}) {
-                testFailureMode(id, failure);
+            ActuatorTestResult result;
+            result.actuator_id = id;
+            result.test_category = "Bench actuator";
+            result.test_name = "Operational feedback";
+            result.requirement_trace = "DR-FCC-06";
+            result.timestamp = std::chrono::steady_clock::now();
+            result.expected_value = 1.0;
+            ActuatorStatus feedback;
+            try {
+                result.within_tolerance = actuator &&
+                    ControlSurfaceActuatorManager::readHealthyFeedback(*actuator, feedback);
+            } catch (...) {
+                result.within_tolerance = false;
             }
+            result.measured_value = result.within_tolerance ? 1.0 : 0.0;
+            result.status = result.within_tolerance ? ActuatorBITStatus::PASS : ActuatorBITStatus::FAIL;
+            if (!result.within_tolerance) result.failure_detail = "Bench actuator feedback unavailable";
+            recordDeviceStatus(id, result.status);
+            recordTestResult(result);
         }
     }
 
@@ -1130,7 +1228,7 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
     last_report_.execution_time_ms =
         std::chrono::duration<double, std::milli>(end_time - start_time).count();
 
-    if (last_report_.failed_tests > 0 || last_report_.actuators_failed > unavailable_paths) {
+    if (last_report_.actuators_tested == 0 || last_report_.failed_tests > 0) {
         last_report_.overall_status = ActuatorBITStatus::FAIL;
     } else if (last_report_.actuators_failed > 0) {
         last_report_.overall_status = ActuatorBITStatus::DEGRADED;
@@ -1140,8 +1238,9 @@ ActuatorBITReport ActuatorDeepBIT::executeFullBIT() {
         last_report_.overall_status = ActuatorBITStatus::PASS;
     }
 
-    last_report_.meets_dal_requirements = !actuator_ids.empty() &&
-        last_report_.overall_status == ActuatorBITStatus::PASS;
+    // Installed feedback and driver diagnostics do not exercise the bench criteria.
+    last_report_.meets_dal_requirements = !continuous && actuator_managers_.empty() &&
+        last_report_.actuators_tested > 0 && last_report_.overall_status == ActuatorBITStatus::PASS;
 
     for (const auto& result : last_report_.all_results) {
         if (result.status == ActuatorBITStatus::FAIL) {
@@ -1185,26 +1284,7 @@ ActuatorBITReport ActuatorDeepBIT::executePowerOnBIT() {
 
 ActuatorBITReport ActuatorDeepBIT::executeContinuousBIT() {
     AP_REQUIREMENT_TRACE("DR-FCC-06", "Execute continuous actuator monitoring BIT");
-
-    ActuatorBITConfig continuous_config = config_;
-    continuous_config.enable_position_accuracy = false;
-    continuous_config.enable_slew_rate = false;
-    continuous_config.enable_force_limits = false;
-    continuous_config.enable_feedback_sensors = true;
-    continuous_config.enable_comm_latency = true;
-    continuous_config.enable_redundancy_switchover = false;
-    continuous_config.enable_failure_mode = false;
-    continuous_config.enable_environmental_limits = true;
-    continuous_config.comm_test_packets = 10;
-
-    ActuatorBITConfig saved_config = config_;
-    config_ = continuous_config;
-
-    ActuatorBITReport report = executeFullBIT();
-
-    config_ = saved_config;
-
-    return report;
+    return executeBIT(true);
 }
 
 std::string ActuatorDeepBIT::generateCertificationReport(

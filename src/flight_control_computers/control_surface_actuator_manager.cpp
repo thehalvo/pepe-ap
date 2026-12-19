@@ -16,7 +16,10 @@ namespace {
 
 constexpr auto kActuatorHealthCheckPeriod = std::chrono::milliseconds(50);
 
-bool readHealthyFeedback(ActuatorInterface& actuator, ActuatorStatus& status) {
+}
+
+bool ControlSurfaceActuatorManager::readHealthyFeedback(
+    ActuatorInterface& actuator, ActuatorStatus& status) {
     // A successful driver return must include a measurement and its sample time.
     status.timestamp = {};
     status.health = ActuatorHealth::UNKNOWN;
@@ -35,6 +38,8 @@ bool readHealthyFeedback(ActuatorInterface& actuator, ActuatorStatus& status) {
            status.actual_position >= config.min_position &&
            status.actual_position <= config.max_position;
 }
+
+namespace {
 
 using Frame = ControlSurfaceDeflections;
 
@@ -107,6 +112,25 @@ std::string surfaceIdentifier(ControlSurfaceType type) {
         case ControlSurfaceType::CUSTOM: return "CUSTOM";
         default: return "UNKNOWN";
     }
+}
+
+ActuatorInventoryEntry inventoryEntry(ControlSurfaceType surface, size_t index,
+                                      const std::shared_ptr<ActuatorInterface>& actuator) {
+    ActuatorInventoryEntry entry;
+    entry.surface = surface;
+    entry.actuator = actuator;
+    if (actuator) {
+        try {
+            entry.actuator_id = actuator->getConfig().actuator_id;
+            entry.identity_valid = !entry.actuator_id.empty();
+        } catch (...) {
+            entry.self_test_status = StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+    }
+    if (!entry.identity_valid) {
+        entry.actuator_id = surfaceIdentifier(surface) + "_" + std::to_string(index + 1);
+    }
+    return entry;
 }
 
 ActuatorConfig createSurfaceActuatorConfig(ControlSurfaceType type) {
@@ -458,6 +482,18 @@ size_t ControlSurfaceActuatorManager::getConfiguredActuatorCount() const {
         count += actuators.size();
     }
     return count;
+}
+
+std::vector<ActuatorInventoryEntry>
+ControlSurfaceActuatorManager::getConfiguredActuatorInventory() const {
+    std::lock_guard<std::mutex> lock(topology_mutex_);
+    std::vector<ActuatorInventoryEntry> inventory;
+    for (const auto& [surface, actuators] : actuator_map_) {
+        for (size_t index = 0; index < actuators.size(); ++index) {
+            inventory.push_back(inventoryEntry(surface, index, actuators[index]));
+        }
+    }
+    return inventory;
 }
 
 std::vector<ControlSurfaceType>
@@ -994,39 +1030,69 @@ std::vector<std::string> ControlSurfaceActuatorManager::getFailedActuators() con
 
 StatusCode ControlSurfaceActuatorManager::performSelfTest() {
     std::lock_guard<std::mutex> lock(operation_mutex_);
-    AP_REQUIREMENT_TRACE("FCC-ACT-3.1", "Perform actuator self-tests for fault detection");
-
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
 
-    bool all_passed = true;
+    const auto results = performSelfTestsLocked();
+    if (results.empty()) {
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    }
+    const bool all_passed = std::all_of(
+        results.begin(), results.end(), [](const auto& result) {
+            return result.self_test_status == StatusCode::OK && result.identity_valid;
+        });
+    return all_passed ? StatusCode::OK : StatusCode::FAILURE;
+}
+
+std::vector<ActuatorInventoryEntry> ControlSurfaceActuatorManager::performSelfTests() {
+    std::lock_guard<std::mutex> lock(operation_mutex_);
+    return performSelfTestsLocked();
+}
+
+std::vector<ActuatorInventoryEntry> ControlSurfaceActuatorManager::performSelfTestsLocked() {
+    AP_REQUIREMENT_TRACE("FCC-ACT-3.1", "Run actuator self tests for fault detection");
+
+    std::vector<ActuatorInventoryEntry> results;
 
     for (auto& [surface_type, actuators] : actuator_map_) {
-        for (auto& actuator : actuators) {
-            if (!actuator) {
-                all_passed = false;
-                ++actuator_failures_;
-                continue;
-            }
-
-            StatusCode status = actuator->performSelfTest();
-
-            if (status != StatusCode::OK || !actuator->isEnabled()) {
-                invalidateCommands(&actuator->getConfig().actuator_id);
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                           "Self-test failed for actuator on surface: " + surfaceTypeToString(surface_type));
-                actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::FAILED;
-                actuator_failures_++;
-                all_passed = false;
+        for (size_t index = 0; index < actuators.size(); ++index) {
+            auto& actuator = actuators[index];
+            auto result = inventoryEntry(surface_type, index, actuator);
+            if (!initialized_) {
+                result.self_test_status = StatusCode::ERROR_NOT_INITIALIZED;
+            } else if (!result.identity_valid) {
+                result.self_test_status = StatusCode::ERROR_HARDWARE_FAILURE;
             } else {
-                actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::HEALTHY;
+                try {
+                    result.self_test_status = actuator->performSelfTest();
+                    if (result.self_test_status == StatusCode::OK && !actuator->isEnabled()) {
+                        result.self_test_status = StatusCode::ERROR_HARDWARE_FAILURE;
+                    }
+                } catch (...) {
+                    result.self_test_status = StatusCode::ERROR_HARDWARE_FAILURE;
+                }
             }
+
+            if (initialized_) {
+                const bool passed = result.self_test_status == StatusCode::OK;
+                if (result.identity_valid) {
+                    actuator_health_[result.actuator_id] =
+                        passed ? ActuatorHealth::HEALTHY : ActuatorHealth::FAILED;
+                }
+                if (!passed) {
+                    invalidateCommands(result.identity_valid ? &result.actuator_id : nullptr);
+                    ++actuator_failures_;
+                    AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                                 "Actuator self test failed for " + result.actuator_id);
+                }
+            }
+            results.push_back(std::move(result));
         }
     }
 
     clearFeedbackSnapshot();
-    return all_passed ? StatusCode::OK : StatusCode::FAILURE;
+    return results;
 }
 
 StatusCode ControlSurfaceActuatorManager::setActuatorEnabled(

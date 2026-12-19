@@ -4136,11 +4136,16 @@ BITResult FlightControlComputer::executeBuiltInTests(bool startup) {
     }
 
     // 6. Deep actuator BIT [DR-FCC-06]
-    // Verifies position accuracy, slew rate, feedback sensors, communication
-    if (actuator_bit_ && actuator_bit_->isInitialized()) {
-        ActuatorBITReport act_report = actuator_bit_->executeContinuousBIT();
+    // Startup uses actuator self tests, while monitoring checks live feedback.
+    if (!actuator_bit_ || !actuator_bit_->isInitialized()) {
+        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Actuator BIT is unavailable");
+        all_tests_passed = false;
+    } else {
+        ActuatorBITReport act_report = startup
+            ? actuator_bit_->executePowerOnBIT()
+            : actuator_bit_->executeContinuousBIT();
         last_actuator_bit_report_ = act_report;
-        if (act_report.overall_status == ActuatorBITStatus::FAIL) {
+        if (act_report.actuators_tested == 0 || act_report.overall_status == ActuatorBITStatus::FAIL) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "DR-FCC-06: Actuator deep BIT failed");
             all_tests_passed = false;
         } else if (act_report.overall_status == ActuatorBITStatus::WARNING ||

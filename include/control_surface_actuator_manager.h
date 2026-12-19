@@ -31,6 +31,14 @@ struct ActuatorPathStatus {
     Degrees commanded_position = 0.0;
 };
 
+struct ActuatorInventoryEntry {
+    ControlSurfaceType surface;
+    std::string actuator_id;
+    bool identity_valid = false;
+    std::optional<StatusCode> self_test_status;
+    std::shared_ptr<const ActuatorInterface> actuator;
+};
+
 /**
  * @brief Actuator command with additional metadata
  */
@@ -166,6 +174,9 @@ public:
      */
     size_t getConfiguredActuatorCount() const;
 
+    std::vector<ActuatorInventoryEntry> getConfiguredActuatorInventory() const;
+    static bool readHealthyFeedback(ActuatorInterface& actuator, ActuatorStatus& status);
+
     /**
      * @brief Get the configured control surfaces
      * @return Surface types with at least one actuator path
@@ -258,6 +269,8 @@ public:
      */
     StatusCode performSelfTest();
 
+    std::vector<ActuatorInventoryEntry> performSelfTests();
+
     /**
      * @brief Enable or disable a specific actuator
      * @param actuator_id Actuator identifier
@@ -347,6 +360,7 @@ private:
 
     bool independentPathsLocked(ControlSurfaceType surface_type) const;
     void invalidateCommands(const std::string* actuator_id = nullptr);
+    std::vector<ActuatorInventoryEntry> performSelfTestsLocked();
 
     StatusCode sendCommandsInternal(const ControlSurfaceDeflections& deflections,
                                     bool failover_command,

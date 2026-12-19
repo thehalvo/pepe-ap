@@ -10,6 +10,7 @@
 #include <cmath>
 #include <chrono>
 #include <thread>
+#include <stdexcept>
 
 namespace ap {
 namespace test {
@@ -240,6 +241,7 @@ TEST_F(FCCDeepBITTest, ControlLawBITCallback) {
 class ActuatorDeepBITTest : public ::testing::Test {
 protected:
     void SetUp() override {
+        RecordProperty("requirements", "DR-FCC-06");
         actuator_bit_ = std::make_unique<ActuatorDeepBIT>(
             ActuatorBITConfig::getDefaultConfig());
         actuator_bit_->initialize();
@@ -253,6 +255,90 @@ protected:
     std::unique_ptr<ActuatorDeepBIT> actuator_bit_;
     std::shared_ptr<ControlSurfaceActuatorManager> actuator_manager_;
 };
+
+class ActuatorBITTestDevice final : public ActuatorInterface {
+public:
+    explicit ActuatorBITTestDevice(std::string id) {
+        config_.actuator_id = std::move(id);
+        config_.min_position = -10.0;
+        config_.max_position = 10.0;
+        config_.max_rate = 5.0;
+    }
+
+    StatusCode initialize(const ActuatorConfig& config) override {
+        config_ = config;
+        initialized_ = true;
+        status_.timestamp = std::chrono::steady_clock::now();
+        return StatusCode::OK;
+    }
+
+    StatusCode sendCommand(const ActuatorCommand& command) override {
+        ++commands_sent_;
+        if (!enabled_) return StatusCode::ERROR_NOT_INITIALIZED;
+        status_.actual_position = command.position;
+        status_.timestamp = std::chrono::steady_clock::now();
+        return StatusCode::OK;
+    }
+
+    StatusCode getStatus(ActuatorStatus& status) override {
+        if (!initialized_) return StatusCode::ERROR_NOT_INITIALIZED;
+        status_.timestamp = std::chrono::steady_clock::now();
+        status = status_;
+        return StatusCode::OK;
+    }
+
+    StatusCode performSelfTest() override {
+        ++self_tests_run_;
+        if (throw_on_self_test_) throw std::runtime_error("self test driver error");
+        if (self_test_status_ != StatusCode::OK) {
+            status_.health = ActuatorHealth::FAILED;
+            status_.fault_code = 1;
+        }
+        return self_test_status_;
+    }
+
+    StatusCode setEnabled(bool enable) override {
+        if (!initialized_) return StatusCode::ERROR_NOT_INITIALIZED;
+        enabled_ = enable;
+        return StatusCode::OK;
+    }
+
+    bool isEnabled() const override { return enabled_; }
+
+    const ActuatorConfig& getConfig() const override { return config_; }
+
+    void registerStatusCallback(
+        std::function<void(const ActuatorStatus&)> callback) override {
+        callback_ = std::move(callback);
+    }
+
+    std::map<std::string, double> getTimingMetrics() const override {
+        return {{"feedback_latency_ms", 0.0}};
+    }
+
+    int self_tests_run_ = 0;
+    int commands_sent_ = 0;
+    StatusCode self_test_status_ = StatusCode::OK;
+    bool throw_on_self_test_ = false;
+
+private:
+    ActuatorConfig config_;
+    ActuatorStatus status_;
+    std::function<void(const ActuatorStatus&)> callback_;
+    bool initialized_ = false;
+    bool enabled_ = false;
+};
+
+std::shared_ptr<ControlSurfaceActuatorManager> makeBITTestManager(
+    const std::shared_ptr<ActuatorBITTestDevice>& actuator,
+    ControlSurfaceType surface = ControlSurfaceType::ELEVATOR_LEFT) {
+    auto manager = std::make_shared<ControlSurfaceActuatorManager>();
+    if (manager->addActuator(surface, actuator) != StatusCode::OK ||
+        manager->initialize() != StatusCode::OK) {
+        return nullptr;
+    }
+    return manager;
+}
 
 TEST_F(ActuatorDeepBITTest, ActuatorBITInitialization) {
     EXPECT_TRUE(actuator_bit_->isInitialized());
@@ -288,7 +374,208 @@ TEST_F(ActuatorDeepBITTest, ActuatorBITWithNoActuators) {
 
     EXPECT_EQ(report.actuators_tested, 0);
     EXPECT_EQ(report.overall_status, ActuatorBITStatus::FAIL);
+    EXPECT_EQ(report.total_tests, 1U);
+    EXPECT_EQ(report.failed_tests, 1U);
     EXPECT_GE(report.execution_time_ms, 0.0);
+}
+
+TEST_F(ActuatorDeepBITTest, StartupBITTestsCurrentManagerDevicesWithoutCommands) {
+    auto actuator = std::make_shared<ActuatorBITTestDevice>("startup-device");
+    auto manager = makeBITTestManager(actuator);
+    ASSERT_NE(manager, nullptr);
+    actuator_bit_->setActuatorManager(manager);
+
+    const auto report = actuator_bit_->executePowerOnBIT();
+
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::PASS);
+    EXPECT_EQ(report.actuators_tested, 1U);
+    EXPECT_EQ(report.actuator_status_summary.at("startup-device"), ActuatorBITStatus::PASS);
+    EXPECT_FALSE(report.meets_dal_requirements);
+    EXPECT_EQ(actuator->self_tests_run_, 1);
+    EXPECT_EQ(actuator->commands_sent_, 0);
+}
+
+TEST_F(ActuatorDeepBITTest, EmptyOrMissingManagerFailsWithAnInventoryResult) {
+    auto empty_manager = std::make_shared<ControlSurfaceActuatorManager>();
+    actuator_bit_->setActuatorManager(empty_manager);
+    const auto empty_report = actuator_bit_->executeContinuousBIT();
+    EXPECT_EQ(empty_report.overall_status, ActuatorBITStatus::FAIL);
+    EXPECT_EQ(empty_report.actuators_tested, 0U);
+    EXPECT_EQ(empty_report.total_tests, 1U);
+    EXPECT_EQ(empty_report.failed_tests, 1U);
+
+    actuator_bit_->setActuatorManagers({nullptr});
+    const auto missing_report = actuator_bit_->executeContinuousBIT();
+    EXPECT_EQ(missing_report.overall_status, ActuatorBITStatus::FAIL);
+    EXPECT_EQ(missing_report.actuators_tested, 0U);
+    EXPECT_EQ(missing_report.total_tests, 1U);
+    EXPECT_EQ(missing_report.failed_tests, 1U);
+}
+
+TEST_F(ActuatorDeepBITTest, ManagerSelfTestPreservesNotInitializedStatus) {
+    ControlSurfaceActuatorManager uninitialized_manager;
+    auto actuator = std::make_shared<ActuatorBITTestDevice>("not-initialized-device");
+    ASSERT_EQ(uninitialized_manager.addActuator(
+                  ControlSurfaceType::ELEVATOR_LEFT, actuator),
+              StatusCode::OK);
+
+    EXPECT_EQ(uninitialized_manager.performSelfTest(), StatusCode::NOT_INITIALIZED);
+    const auto results = uninitialized_manager.performSelfTests();
+    ASSERT_EQ(results.size(), 1U);
+    EXPECT_EQ(results.front().actuator_id, "not-initialized-device");
+    ASSERT_TRUE(results.front().self_test_status.has_value());
+    EXPECT_EQ(*results.front().self_test_status, StatusCode::ERROR_NOT_INITIALIZED);
+}
+
+TEST_F(ActuatorDeepBITTest, FailedSelfTestDegradesOnlyWhenInstalledRedundancyIsHealthy) {
+    auto failed_actuator = std::make_shared<ActuatorBITTestDevice>("shared-device");
+    failed_actuator->self_test_status_ = StatusCode::FAILURE;
+    auto healthy_actuator = std::make_shared<ActuatorBITTestDevice>("shared-device");
+    auto failed_manager = makeBITTestManager(failed_actuator);
+    auto healthy_manager = makeBITTestManager(healthy_actuator);
+    ASSERT_NE(failed_manager, nullptr);
+    ASSERT_NE(healthy_manager, nullptr);
+    actuator_bit_->setActuatorManagers({failed_manager, healthy_manager});
+
+    const auto report = actuator_bit_->executePowerOnBIT();
+
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::DEGRADED);
+    EXPECT_EQ(report.actuators_tested, 2U);
+    EXPECT_EQ(report.actuators_passed, 1U);
+    EXPECT_EQ(report.actuators_failed, 1U);
+    EXPECT_EQ(report.failed_tests, 0U);
+    EXPECT_EQ(report.warning_tests, 1U);
+    EXPECT_EQ(report.actuator_status_summary.at("FCC0/shared-device"),
+              ActuatorBITStatus::DEGRADED);
+    EXPECT_EQ(report.actuator_status_summary.at("FCC1/shared-device"),
+              ActuatorBITStatus::PASS);
+    EXPECT_EQ(failed_actuator->self_tests_run_, 1);
+    EXPECT_EQ(healthy_actuator->self_tests_run_, 1);
+    EXPECT_EQ(failed_actuator->commands_sent_, 0);
+    EXPECT_EQ(healthy_actuator->commands_sent_, 0);
+}
+
+TEST_F(ActuatorDeepBITTest, SelfTestDriverExceptionFailsWithoutEscaping) {
+    auto actuator = std::make_shared<ActuatorBITTestDevice>("throwing-device");
+    actuator->throw_on_self_test_ = true;
+    auto manager = makeBITTestManager(actuator);
+    ASSERT_NE(manager, nullptr);
+    actuator_bit_->setActuatorManager(manager);
+
+    const auto report = actuator_bit_->executeFullBIT();
+
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::FAIL);
+    EXPECT_EQ(report.actuators_tested, 1U);
+    EXPECT_EQ(report.actuators_failed, 1U);
+    EXPECT_EQ(report.failed_tests, 1U);
+    EXPECT_EQ(actuator->commands_sent_, 0);
+}
+
+TEST_F(ActuatorDeepBITTest, RepeatedManagerReferenceIsCountedAndTestedOnce) {
+    auto actuator = std::make_shared<ActuatorBITTestDevice>("single-device");
+    auto manager = makeBITTestManager(actuator);
+    ASSERT_NE(manager, nullptr);
+    actuator_bit_->setActuatorManagers({manager, manager});
+
+    const auto ids = actuator_bit_->getRegisteredActuatorIds();
+    const auto report = actuator_bit_->executeFullBIT();
+
+    ASSERT_EQ(ids.size(), 1U);
+    EXPECT_EQ(ids.front(), "single-device");
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::PASS);
+    EXPECT_EQ(report.actuators_tested, 1U);
+    EXPECT_EQ(actuator->self_tests_run_, 1);
+}
+
+TEST_F(ActuatorDeepBITTest, BenchIdentifierCollisionCannotExerciseInstalledActuator) {
+    auto installed = std::make_shared<ActuatorBITTestDevice>("shared-id");
+    auto bench = std::make_shared<ActuatorBITTestDevice>("shared-id");
+    auto manager = makeBITTestManager(installed);
+    ASSERT_NE(manager, nullptr);
+    actuator_bit_->setActuatorManager(manager);
+    actuator_bit_->addActuatorInterface(bench, ControlSurfaceType::ELEVATOR_LEFT);
+
+    const auto report = actuator_bit_->executePowerOnBIT();
+
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::FAIL);
+    EXPECT_EQ(report.actuators_tested, 1U);
+    EXPECT_EQ(report.actuators_failed, 1U);
+    EXPECT_EQ(installed->self_tests_run_, 1);
+    EXPECT_EQ(installed->commands_sent_, 0);
+    EXPECT_EQ(bench->commands_sent_, 0);
+}
+
+TEST_F(ActuatorDeepBITTest, BenchFeedbackCannotMaskFailedInstalledSurface) {
+    auto installed = std::make_shared<ActuatorBITTestDevice>("installed-device");
+    auto bench = std::make_shared<ActuatorBITTestDevice>("bench-device");
+    auto manager = makeBITTestManager(installed);
+    ASSERT_NE(manager, nullptr);
+    ASSERT_EQ(manager->setActuatorEnabled("installed-device", false), StatusCode::OK);
+    ASSERT_EQ(bench->initialize(bench->getConfig()), StatusCode::OK);
+    ASSERT_EQ(bench->setEnabled(true), StatusCode::OK);
+    actuator_bit_->setActuatorManager(manager);
+    actuator_bit_->addActuatorInterface(bench, ControlSurfaceType::ELEVATOR_LEFT);
+
+    const auto report = actuator_bit_->executeContinuousBIT();
+
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::FAIL);
+    EXPECT_EQ(report.actuator_status_summary.at("installed-device"), ActuatorBITStatus::FAIL);
+    EXPECT_EQ(report.actuator_status_summary.at("bench-device"), ActuatorBITStatus::PASS);
+    EXPECT_EQ(installed->commands_sent_, 0);
+    EXPECT_EQ(bench->commands_sent_, 0);
+}
+
+TEST_F(ActuatorDeepBITTest, ReplacingManagerReplacesReportedInventoryAndMonitoringIsPassive) {
+    auto first_actuator = std::make_shared<ActuatorBITTestDevice>("first-device");
+    auto second_actuator = std::make_shared<ActuatorBITTestDevice>("second-device");
+    auto first_manager = makeBITTestManager(first_actuator);
+    auto second_manager = makeBITTestManager(second_actuator);
+    ASSERT_NE(first_manager, nullptr);
+    ASSERT_NE(second_manager, nullptr);
+
+    actuator_bit_->setActuatorManager(first_manager);
+    const auto first_report = actuator_bit_->executeContinuousBIT();
+    ASSERT_EQ(first_report.overall_status, ActuatorBITStatus::PASS);
+    EXPECT_EQ(first_actuator->self_tests_run_, 0);
+    EXPECT_EQ(first_actuator->commands_sent_, 0);
+
+    actuator_bit_->setActuatorManager(second_manager);
+    const auto ids = actuator_bit_->getRegisteredActuatorIds();
+    const auto second_report = actuator_bit_->executeContinuousBIT();
+
+    ASSERT_EQ(ids.size(), 1U);
+    EXPECT_EQ(ids.front(), "second-device");
+    EXPECT_EQ(second_report.overall_status, ActuatorBITStatus::PASS);
+    EXPECT_EQ(second_report.actuators_tested, 1U);
+    EXPECT_EQ(second_report.actuator_status_summary.count("first-device"), 0U);
+    EXPECT_EQ(second_actuator->self_tests_run_, 0);
+    EXPECT_EQ(second_actuator->commands_sent_, 0);
+}
+
+TEST_F(ActuatorDeepBITTest, ExplicitBenchRegistrationStillUsesConfiguredBenchChecks) {
+    ActuatorBITConfig config;
+    config.enable_position_accuracy = false;
+    config.enable_slew_rate = false;
+    config.enable_force_limits = false;
+    config.enable_feedback_sensors = false;
+    config.enable_comm_latency = false;
+    config.enable_redundancy_switchover = false;
+    config.enable_failure_mode = false;
+    config.enable_environmental_limits = true;
+    ActuatorDeepBIT bench_bit(config);
+    ASSERT_EQ(bench_bit.initialize(), StatusCode::OK);
+    auto actuator = std::make_shared<ActuatorBITTestDevice>("bench-device");
+    ActuatorConfig actuator_config = actuator->getConfig();
+    ASSERT_EQ(actuator->initialize(actuator_config), StatusCode::OK);
+    ASSERT_EQ(actuator->setEnabled(true), StatusCode::OK);
+    bench_bit.addActuatorInterface(actuator, ControlSurfaceType::ELEVATOR_LEFT);
+
+    const auto report = bench_bit.executeFullBIT();
+
+    EXPECT_EQ(report.overall_status, ActuatorBITStatus::PASS);
+    EXPECT_EQ(report.actuators_tested, 1U);
+    EXPECT_EQ(report.actuator_status_summary.at("bench-device"), ActuatorBITStatus::PASS);
+    EXPECT_EQ(actuator->commands_sent_, 0);
 }
 
 TEST_F(ActuatorDeepBITTest, ObservesDeliveryPathsWithoutMovingSurfaces) {
@@ -368,7 +655,8 @@ TEST_F(ActuatorDeepBITTest, ActuatorBITGetLastReport) {
 TEST_F(ActuatorDeepBITTest, ActuatorBITRegisteredActuators) {
     auto ids = actuator_bit_->getRegisteredActuatorIds();
 
-    EXPECT_EQ(ids.size(), 0);
+    EXPECT_EQ(ids.size(), actuator_manager_->getConfiguredActuatorCount());
+    EXPECT_FALSE(ids.empty());
 }
 
 class FCCIntegratedBITTest : public ::testing::Test {

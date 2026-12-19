@@ -549,7 +549,12 @@ private:
      * @param result Test result to record
      */
     void recordTestResult(const ActuatorTestResult& result);
-    void checkActivePaths();
+    ActuatorBITReport executeBIT(bool continuous);
+    bool checkActivePaths(bool continuous);
+    void checkBenchActuator(const std::string& id);
+    void recordFailure(const std::string& id, const std::string& detail);
+    void recordDeviceStatus(const std::string& id, ActuatorBITStatus status);
+    std::string managerPrefix(size_t index) const;
 
     /**
      * @brief Calculate position statistics
