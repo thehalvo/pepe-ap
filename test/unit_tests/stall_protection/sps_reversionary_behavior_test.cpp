@@ -46,6 +46,13 @@ protected:
         setupCallbacks();
     }
 
+    StatusCode submitState(FlightPhase phase, double altitude_m) {
+        auto state = createTestState(80.0, 5.0, altitude_m);
+        state.flight_phase = phase;
+        state.nav_valid = true;
+        return afd_->updateScheduledInputSnapshot(state, createControlCommands(0.0, 0.0, 0.5));
+    }
+
     void TearDown() override {
         coordinator_.reset();
         override_manager_.reset();
@@ -141,6 +148,7 @@ protected:
  */
 TEST_F(SPSReversionaryBehaviorTest, BasicReversionaryActivation) {
     // Start with autopilot engaged
+    ASSERT_EQ(submitState(FlightPhase::CRUISE, 3000.0), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
 
     // Normal flight conditions
@@ -174,6 +182,7 @@ TEST_F(SPSReversionaryBehaviorTest, NotificationSystem) {
     notification_received_ = false;
 
     // Start with autopilot in approach mode
+    ASSERT_EQ(submitState(FlightPhase::APPROACH, 1000.0), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
 
     // Normal conditions
@@ -203,6 +212,7 @@ TEST_F(SPSReversionaryBehaviorTest, NotificationSystem) {
  */
 TEST_F(SPSReversionaryBehaviorTest, ModeOverrideLogic) {
     // Engage complex mode
+    ASSERT_EQ(submitState(FlightPhase::CRUISE, 3000.0), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::VNAV), StatusCode::OK);
 
     // Create stall warning event
@@ -304,6 +314,7 @@ TEST_F(SPSReversionaryBehaviorTest, TimingRequirements) {
  */
 TEST_F(SPSReversionaryBehaviorTest, StickShakerCoordination) {
     // Engage altitude hold
+    ASSERT_EQ(submitState(FlightPhase::CRUISE, 3000.0), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
 
     // Approach stall to trigger shaker
@@ -332,6 +343,7 @@ TEST_F(SPSReversionaryBehaviorTest, StickPusherOverride) {
     pilot_alert_received_ = false;
 
     // Engage approach mode
+    ASSERT_EQ(submitState(FlightPhase::APPROACH, 500.0), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
 
     // Critical AoA for pusher
@@ -387,6 +399,7 @@ TEST_F(SPSReversionaryBehaviorTest, PilotInterventionDetection) {
  */
 TEST_F(SPSReversionaryBehaviorTest, ModeRecoveryAfterStall) {
     // Start with VNAV
+    ASSERT_EQ(submitState(FlightPhase::CRUISE, 3000.0), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::VNAV), StatusCode::OK);
 
     // Trigger override

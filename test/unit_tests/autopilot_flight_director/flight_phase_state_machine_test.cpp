@@ -13,6 +13,7 @@
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
+#include "autopilot_flight_director_test_support.h"
 
 namespace ap {
 namespace test {
@@ -61,6 +62,7 @@ protected:
                 break;
             case FlightPhase::CRUISE:
                 state.altitude = 35000.0;
+                state.temperature_c = -54.0;
                 state.airspeed = 280.0;
                 break;
             case FlightPhase::DESCENT:
@@ -99,6 +101,10 @@ protected:
         transitionToCruise();
         EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::DESCENT), StatusCode::OK);
         EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+        EXPECT_EQ(
+            submitCurrentAircraftState(
+                *afd_, createStateForPhase(FlightPhase::APPROACH)),
+            StatusCode::OK);
     }
 };
 
@@ -173,7 +179,7 @@ TEST_F(FlightPhaseStateMachineTest, AutomaticFlightPhaseTransitions) {
         climb_state.vertical_speed = 7500.0;
         climb_state.attitude.pitch = 29.5;
         climb_state.pitch_rate = step == 1 ? 29.5 : 0.0;
-        EXPECT_EQ(afd_->processInputs(climb_state, pilot_input), StatusCode::OK);
+        EXPECT_EQ(submitCurrentAircraftState(*afd_, climb_state, pilot_input), StatusCode::OK);
     }
     EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::CLIMB);
 }
@@ -242,6 +248,9 @@ TEST_F(FlightPhaseStateMachineTest, ModeAvailabilityByPhase) {
 TEST_F(FlightPhaseStateMachineTest, ModeDisengagementOnPhaseChange) {
     // Transition to cruise and engage altitude hold
     transitionToCruise();
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, createStateForPhase(FlightPhase::CRUISE)),
+        StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     
@@ -304,6 +313,9 @@ TEST_F(FlightPhaseStateMachineTest, FlightPhaseContext) {
 TEST_F(FlightPhaseStateMachineTest, ModeEngagementTiming) {
     // Transition to cruise phase where modes are available
     transitionToCruise();
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, createStateForPhase(FlightPhase::CRUISE)),
+        StatusCode::OK);
     
     auto start_time = std::chrono::steady_clock::now();
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);

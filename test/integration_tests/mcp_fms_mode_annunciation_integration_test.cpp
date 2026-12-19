@@ -127,6 +127,7 @@ protected:
         state.position.latitude = 40.0;
         state.position.longitude = -74.0;
         state.position.altitude = 10000.0;
+        state.nav_valid = true;
         return state;
     }
 
@@ -196,6 +197,15 @@ protected:
         return plan;
     }
 
+    void pressButton(pilot_interfaces::MCPButton button) {
+        using pilot_interfaces::MCPButton;
+        test_state_.flight_phase = button == MCPButton::APP || button == MCPButton::TO_GA
+            ? FlightPhase::APPROACH : FlightPhase::CRUISE;
+        test_state_.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(autopilot_->updateScheduledInputSnapshot(test_state_, {}), StatusCode::OK);
+        mcp_->onButtonPress(button);
+    }
+
     /**
      * @brief Simulate complete MCP button press to annunciation chain
      * @param button MCP button pressed
@@ -207,7 +217,7 @@ protected:
         auto chain_start = std::chrono::steady_clock::now();
 
         // Step 1: Simulate button press on MCP
-        mcp_->onButtonPress(button);
+        pressButton(button);
 
         // Step 2: Process MCP update (propagates to autopilot)
         mcp_->update(0.02);  // 50Hz update rate
@@ -502,6 +512,7 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, GoAroundCriticalAnnunciation) {
 
     // Set up approach configuration
     test_state_.altitude = 2000.0;
+    test_state_.position.altitude = test_state_.altitude;
     test_state_.airspeed = 160.0;
 
     // Simulate TO_GA button press
@@ -803,7 +814,7 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, ModeStatusIntegrity) {
 
     for (pilot_interfaces::MCPButton button : buttons) {
         // Press button
-        mcp_->onButtonPress(button);
+        pressButton(button);
         mcp_->update(0.02);
 
         // Process autopilot
@@ -860,7 +871,7 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, MCPLampSynchronization) {
     total_tests_run_++;
 
     // Engage ALTITUDE_HOLD
-    mcp_->onButtonPress(pilot_interfaces::MCPButton::ALT_HOLD);
+    pressButton(pilot_interfaces::MCPButton::ALT_HOLD);
     mcp_->update(0.02);
     autopilot_->processTimingEnforcement();
     annunciation_manager_->processAnnunciationTiming();
@@ -918,7 +929,7 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, RapidModeChangesStress) {
 
         // Rapid button press
         auto start = std::chrono::steady_clock::now();
-        mcp_->onButtonPress(button);
+        pressButton(button);
         mcp_->update(0.02);
 
         ControlCommands no_input;
@@ -990,7 +1001,7 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, CompleteFMSToAnnunciationChain) {
     auto chain_start = std::chrono::steady_clock::now();
 
     // Press LNAV button
-    mcp_->onButtonPress(pilot_interfaces::MCPButton::LNAV);
+    pressButton(pilot_interfaces::MCPButton::LNAV);
     mcp_->update(0.02);
 
     // Process autopilot with FMS integration
@@ -1064,7 +1075,7 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, CertificationEvidenceGeneration) {
         for (auto button : buttons) {
             total_tests_run_++;
 
-            mcp_->onButtonPress(button);
+            pressButton(button);
             mcp_->update(0.02);
 
             ControlCommands no_input;

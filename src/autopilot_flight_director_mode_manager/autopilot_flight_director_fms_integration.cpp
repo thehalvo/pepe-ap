@@ -241,9 +241,11 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
     timingValidator.recordPhase("fms_update_start");
 
     std::shared_ptr<FMSAutopilotIntegration> fms_integration;
+    uint64_t selection;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         fms_integration = fms_integration_;
+        selection = mode_request_sequence_;
     }
 
     if (!fms_integration) {
@@ -259,8 +261,11 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
     std::optional<AutopilotMode> reversion_mode;
 
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-
+        std::unique_lock<std::mutex> lock(mutex_);
+        // A change of mode or provider supersedes an outstanding calculation.
+        if (selection != mode_request_sequence_ || fms_integration != fms_integration_) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
         if (!AircraftStatePublisher::isFreshForControl(state)) {
             return StatusCode::ERROR_TIMING_VIOLATION;
         }
@@ -276,25 +281,8 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
                 ? (vertical_guidance->external_source ? vertical_guidance->timestamp : state.timestamp)
                 : TimePoint{};
 
-        const bool lateral_available =
-            lateral_guidance.has_value() && lateral_guidance->guidance_valid &&
-            isModeTargetRecordUsableUnlocked(
-                AutopilotMode::HEADING_HOLD,
-                lateral_guidance->target_heading,
-                ModeTargetSource::FMS,
-                fms_lateral_guidance_timestamp_);
-        const bool vertical_available =
-            vertical_guidance.has_value() && vertical_guidance->guidance_valid &&
-            isModeTargetRecordUsableUnlocked(
-                AutopilotMode::ALTITUDE_HOLD,
-                vertical_guidance->target_altitude,
-                ModeTargetSource::FMS,
-                fms_vertical_guidance_timestamp_) &&
-            isModeTargetRecordUsableUnlocked(
-                AutopilotMode::VERTICAL_SPEED,
-                vertical_guidance->target_vertical_speed,
-                ModeTargetSource::FMS,
-                fms_vertical_guidance_timestamp_);
+        const bool lateral_available = hasCurrentFMSLateralGuidanceUnlocked();
+        const bool vertical_available = hasCurrentFMSVerticalGuidanceUnlocked();
 
         switch (active_mode_) {
             case AutopilotMode::NAVIGATION:
@@ -336,24 +324,26 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
                 break;
         }
 
-        if (reversion_mode.has_value()) {
-            if (*reversion_mode == AutopilotMode::HEADING_HOLD) {
-                const double heading = std::isfinite(state.heading)
-                    ? state.heading : state.attitude.yaw;
-                if (std::isfinite(heading)) {
-                    setModeTargetUnlocked(
-                        AutopilotMode::HEADING_HOLD,
-                        heading,
-                        ModeTargetSource::SYSTEM,
-                        TimePoint{});
+        if (reversion_mode) {
+            if (!beginModeSelectionUnlocked(*reversion_mode, lock) ||
+                !scheduler_input_valid_ || validateScheduledStateUnlocked() != StatusCode::OK) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+            // Capture from the validated measurement, even when the incoming
+            // navigation update contains unusable position or guidance data.
+            if (*reversion_mode == AutopilotMode::HEADING_HOLD ||
+                *reversion_mode == AutopilotMode::ALTITUDE_HOLD) {
+                const double target = *reversion_mode == AutopilotMode::HEADING_HOLD
+                    ? scheduler_aircraft_state_.heading : scheduler_aircraft_state_.altitude;
+                const auto status = setModeTargetUnlocked(
+                    *reversion_mode, target, ModeTargetSource::SYSTEM, TimePoint{});
+                if (status != StatusCode::OK) {
+                    return status;
                 }
-            } else if (*reversion_mode == AutopilotMode::ALTITUDE_HOLD &&
-                       std::isfinite(state.altitude)) {
-                setModeTargetUnlocked(
-                    AutopilotMode::ALTITUDE_HOLD,
-                    state.altitude,
-                    ModeTargetSource::SYSTEM,
-                    TimePoint{});
+            }
+            const auto status = engageModeUnlocked(*reversion_mode);
+            if (status != StatusCode::OK) {
+                return status;
             }
         }
 
@@ -419,13 +409,6 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
                 default:
                     break;
             }
-        }
-    }
-
-    if (reversion_mode.has_value()) {
-        const StatusCode reversion_status = engageMode(*reversion_mode);
-        if (reversion_status != StatusCode::OK) {
-            return reversion_status;
         }
     }
 

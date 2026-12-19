@@ -3,6 +3,7 @@
 #include "fms_autopilot_integration.h"
 #include "autopilot_flight_director.h"
 #include "navigation_database.h"
+#include "../test/autopilot_flight_director_test_support.h"
 #include <memory>
 #include <chrono>
 #include <thread>
@@ -531,6 +532,9 @@ TEST_F(FMSIntegrationTest, AutopilotFMSModeEngagement) {
     // Load flight plan
     FlightPlan plan = createTestFlightPlan();
     ASSERT_EQ(fms_->loadFlightPlan(plan), StatusCode::OK);
+    AircraftState state = createAircraftState(34.0, -118.5, 10000.0, 360.0, 280.0);
+    state.nav_valid = true;
+    ASSERT_EQ(submitCurrentAircraftState(*autopilot_, state), StatusCode::OK);
 
     // Request LNAV mode
     EXPECT_EQ(autopilot_->requestModeEngagement(AutopilotMode::LNAV), StatusCode::OK);

@@ -4,8 +4,10 @@
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
+#include "autopilot_flight_director_test_support.h"
 
 using namespace ap;
+using ap::test::submitCurrentAircraftState;
 using namespace std::chrono_literals;
 
 class TimingEnforcementTest : public ::testing::Test {
@@ -35,6 +37,9 @@ protected:
         neutral_input_.aileron = 0.0;
         neutral_input_.rudder = 0.0;
         neutral_input_.throttle = 0.5;
+        ASSERT_EQ(
+            afd_->updateScheduledInputSnapshot(test_state_, neutral_input_),
+            StatusCode::OK);
     }
     
     void TearDown() override {
@@ -102,17 +107,23 @@ TEST_F(TimingEnforcementTest, ModeEngagementRequestTiming) {
     std::cout << "Mode engagement request completed in " << total_ms << "ms" << std::endl;
 }
 
-TEST_F(TimingEnforcementTest, PendingModeRequestUsesEngagementInterlock) {
+TEST_F(TimingEnforcementTest, PendingModeRequestUsesMeasuredFlightPhase) {
+    test_state_.flight_phase = FlightPhase::CLIMB;
+    test_state_.altitude = 5000.0;
+    test_state_.airspeed = 180.0;
+    test_state_.vertical_speed = 1000.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
+        StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
 
     std::this_thread::sleep_for(60ms);
-    ASSERT_EQ(afd_->requestModeEngagement(AutopilotMode::DESCENT), StatusCode::OK);
+    EXPECT_EQ(
+        afd_->requestModeEngagement(AutopilotMode::DESCENT),
+        StatusCode::ERROR_INVALID_PARAMETER);
 
-    EXPECT_EQ(afd_->processTimingEnforcement(), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(afd_->processTimingEnforcement(), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::CLIMB);
-
-    const InterlockStatistics statistics = afd_->getInterlockStatistics();
-    EXPECT_GE(statistics.dangerous_combination_blocks, 1U);
 }
 
 /**
@@ -159,6 +170,13 @@ TEST_F(TimingEnforcementTest, PilotOverrideTimingRequirement) {
  * "Mode annunciations must update within 0.5 seconds of mode engagement/disengagement"
  */
 TEST_F(TimingEnforcementTest, AnnunciationTimingRequirement) {
+    test_state_.flight_phase = FlightPhase::CLIMB;
+    test_state_.altitude = 5000.0;
+    test_state_.airspeed = 180.0;
+    test_state_.vertical_speed = 1000.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
+        StatusCode::OK);
     auto start_time = std::chrono::steady_clock::now();
     
     // Engage a mode which should trigger annunciation
@@ -249,6 +267,15 @@ TEST_F(TimingEnforcementTest, TimingMetricsCollection) {
  * @brief Test timing violation detection and reporting
  */
 TEST_F(TimingEnforcementTest, TimingViolationDetection) {
+    test_state_.flight_phase = FlightPhase::APPROACH;
+    test_state_.altitude = 3000.0;
+    test_state_.radar_altitude = 3000.0;
+    test_state_.radio_altitude = 3000.0;
+    test_state_.airspeed = 140.0;
+    test_state_.approach_captured = true;
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
+        StatusCode::OK);
     // Request a mode engagement
     ASSERT_EQ(afd_->requestModeEngagement(AutopilotMode::APPROACH), StatusCode::OK);
     
@@ -256,7 +283,7 @@ TEST_F(TimingEnforcementTest, TimingViolationDetection) {
     std::this_thread::sleep_for(1100ms);
     
     // Now process - should detect timeout
-    StatusCode result = afd_->processInputs(test_state_, neutral_input_);
+    StatusCode result = submitCurrentAircraftState(*afd_, test_state_, neutral_input_);
     EXPECT_EQ(result, StatusCode::ERROR_TIMEOUT);
     
     // Mode should not have been engaged due to timeout
@@ -267,6 +294,13 @@ TEST_F(TimingEnforcementTest, TimingViolationDetection) {
  * @brief Test multiple simultaneous timing requirements
  */
 TEST_F(TimingEnforcementTest, SimultaneousTimingRequirements) {
+    test_state_.flight_phase = FlightPhase::DESCENT;
+    test_state_.altitude = 5000.0;
+    test_state_.airspeed = 180.0;
+    test_state_.vertical_speed = -500.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
+        StatusCode::OK);
     auto test_start = std::chrono::steady_clock::now();
     
     // Engage mode (triggers both engagement and annunciation timing)
@@ -301,6 +335,9 @@ TEST_F(TimingEnforcementTest, PerformanceBenchmark) {
     for (int i = 0; i < num_iterations; ++i) {
         // Reset to clean state
         afd_->disengageAll();
+        ASSERT_EQ(
+            submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
+            StatusCode::OK);
         
         // Benchmark mode engagement
         auto start = std::chrono::steady_clock::now();
@@ -315,7 +352,7 @@ TEST_F(TimingEnforcementTest, PerformanceBenchmark) {
         override_input.elevator = 0.4;
         
         start = std::chrono::steady_clock::now();
-        result = afd_->processInputs(test_state_, override_input);
+        result = submitCurrentAircraftState(*afd_, test_state_, override_input);
         auto override_time = std::chrono::steady_clock::now() - start;
         
         EXPECT_EQ(result, StatusCode::OK);

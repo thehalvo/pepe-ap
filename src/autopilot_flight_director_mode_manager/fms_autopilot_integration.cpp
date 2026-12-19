@@ -219,6 +219,11 @@ StatusCode FMSAutopilotIntegration::updateGuidance(
         if (fmsModeMatchesEnabledGuidance(
                 active_mode, lnav_enabled, vnav_enabled)) {
             desired_mode = active_mode;
+        } else if (fms_interface_->isExternalNavigationGuidanceEnabled()) {
+            // An incoming route update cannot undo a pilot selection or disconnect.
+            clearGuidanceState();
+            synchronized_.store(false);
+            return StatusCode::ERROR_INVALID_STATE;
         } else if (lnav_enabled && vnav_enabled) {
             desired_mode = active_mode == AutopilotMode::APPROACH_LNAV
                 ? AutopilotMode::APPROACH_VNAV
@@ -339,14 +344,18 @@ StatusCode FMSAutopilotIntegration::processLateralGuidance(
         lateral_cmd.target_heading,
         state.attitude.yaw);
     const AutopilotMode active_mode = autopilot.getActiveMode();
-    const AutopilotMode target_mode = isFMSLateralMode(active_mode)
-        ? active_mode : AutopilotMode::LNAV;
+    // Coupled modes store altitude as their primary target. Keep heading separate.
+    const AutopilotMode target_mode =
+        isFMSLateralMode(active_mode) && !isFMSVerticalMode(active_mode)
+            ? active_mode : AutopilotMode::LNAV;
     if (lnav_enabled_.load()) {
-        const StatusCode target_status = autopilot.setModeTarget(
-            target_mode,
-            target_heading,
-            ModeTargetSource::FMS,
-            lateral_cmd.external_source ? lateral_cmd.timestamp : state.timestamp);
+        ModeTarget target;
+        target.value = target_heading;
+        target.source = ModeTargetSource::FMS;
+        target.timestamp = lateral_cmd.external_source
+            ? lateral_cmd.timestamp : state.timestamp;
+        target.fms_plan_version = lateral_cmd.plan_version;
+        const StatusCode target_status = autopilot.setModeTarget(target_mode, target);
         if (target_status != StatusCode::OK) {
             std::lock_guard<std::mutex> lock(metrics_mutex_);
             current_lateral_cmd_.reset();
@@ -396,11 +405,13 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
     const AutopilotMode target_mode = isFMSVerticalMode(active_mode)
         ? active_mode : AutopilotMode::VNAV;
     if (vnav_enabled_.load()) {
-        const StatusCode target_status = autopilot.setModeTarget(
-            target_mode,
-            target_altitude,
-            ModeTargetSource::FMS,
-            vertical_cmd.external_source ? vertical_cmd.timestamp : state.timestamp);
+        ModeTarget target;
+        target.value = target_altitude;
+        target.source = ModeTargetSource::FMS;
+        target.timestamp = vertical_cmd.external_source
+            ? vertical_cmd.timestamp : state.timestamp;
+        target.fms_plan_version = vertical_cmd.plan_version;
+        const StatusCode target_status = autopilot.setModeTarget(target_mode, target);
         if (target_status != StatusCode::OK) {
             std::lock_guard<std::mutex> lock(metrics_mutex_);
             current_vertical_cmd_.reset();
@@ -414,14 +425,13 @@ StatusCode FMSAutopilotIntegration::processVerticalGuidance(
 void FMSAutopilotIntegration::updateNavigationMetrics(const AircraftState& state) {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
 
-    FlightPlan flight_plan = fms_interface_->getActiveFlightPlan();
-    if (!flight_plan.is_valid || !flight_plan.is_active ||
-        flight_plan.waypoints.empty() ||
-        flight_plan.active_waypoint_index >= flight_plan.waypoints.size()) {
+    nav_metrics_ = NavigationPerformanceMetrics{};
+    const auto version = fms_interface_->getActivePlanVersion();
+    if (!version ||
+        (current_lateral_cmd_ && current_lateral_cmd_->plan_version != version) ||
+        (current_vertical_cmd_ && current_vertical_cmd_->plan_version != version)) {
         return;
     }
-
-    nav_metrics_ = NavigationPerformanceMetrics{};
 
     if (current_lateral_cmd_) {
         nav_metrics_.cross_track_error_nm = current_lateral_cmd_->cross_track_error_nm;
@@ -437,8 +447,7 @@ void FMSAutopilotIntegration::updateNavigationMetrics(const AircraftState& state
     }
 
     if (!current_lateral_cmd_) {
-        const auto& waypoint = flight_plan.waypoints[
-            flight_plan.active_waypoint_index];
+        const auto waypoint = fms_interface_->getActiveWaypoint();
         Position current_position(
             state.position.latitude,
             state.position.longitude,
@@ -482,14 +491,7 @@ bool FMSAutopilotIntegration::checkFMSDataValidity() {
         return false;
     }
 
-    FlightPlan flight_plan = fms_interface_->getActiveFlightPlan();
-    if (!flight_plan.is_valid || !flight_plan.is_active ||
-        flight_plan.waypoints.empty() ||
-        flight_plan.active_waypoint_index >= flight_plan.waypoints.size()) {
-        return false;
-    }
-
-    return true;
+    return fms_interface_->getActivePlanVersion().has_value();
 }
 
 double FMSAutopilotIntegration::convertFMSHeadingToAutopilot(
@@ -607,13 +609,39 @@ StatusCode FMSAutopilotIntegration::setVNAVEnabled(bool enable) {
 std::optional<LateralGuidanceCommand>
 FMSAutopilotIntegration::getCurrentLateralGuidance() const {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
+    if (current_lateral_cmd_ && current_lateral_cmd_->plan_version &&
+        !isGuidanceCurrent(*current_lateral_cmd_->plan_version,
+                           FMSGuidanceAxis::LATERAL, current_lateral_cmd_->timestamp)) {
+        return std::nullopt;
+    }
     return current_lateral_cmd_;
 }
 
 std::optional<VerticalGuidanceCommand>
 FMSAutopilotIntegration::getCurrentVerticalGuidance() const {
     std::lock_guard<std::mutex> lock(metrics_mutex_);
+    if (current_vertical_cmd_ && current_vertical_cmd_->plan_version &&
+        !isGuidanceCurrent(*current_vertical_cmd_->plan_version,
+                           FMSGuidanceAxis::VERTICAL, current_vertical_cmd_->timestamp)) {
+        return std::nullopt;
+    }
     return current_vertical_cmd_;
+}
+
+std::optional<FMSPlanVersion>
+FMSAutopilotIntegration::getActivePlanVersion() const {
+    return fms_interface_ ? fms_interface_->getActivePlanVersion() : std::nullopt;
+}
+
+bool FMSAutopilotIntegration::hasRequiredExternalGuidance(bool lateral, bool vertical) const {
+    return fms_interface_ && fms_interface_->hasRequiredExternalGuidance(lateral, vertical);
+}
+
+bool FMSAutopilotIntegration::isGuidanceCurrent(
+    const FMSPlanVersion& version,
+    FMSGuidanceAxis axis,
+    TimePoint sampled_at) const {
+    return fms_interface_ && fms_interface_->isGuidanceCurrent(version, axis, sampled_at);
 }
 
 bool FMSAutopilotIntegration::isLNAVEnabled() const noexcept {

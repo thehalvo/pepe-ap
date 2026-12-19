@@ -122,6 +122,15 @@ public:
 
     std::optional<VerticalGuidanceCommand> getCurrentVerticalGuidance() const;
 
+    std::optional<FMSPlanVersion> getActivePlanVersion() const;
+
+    bool hasRequiredExternalGuidance(bool lateral, bool vertical) const;
+
+    bool isGuidanceCurrent(
+        const FMSPlanVersion& version,
+        FMSGuidanceAxis axis,
+        TimePoint sampled_at) const;
+
     bool isLNAVEnabled() const noexcept;
 
     bool isVNAVEnabled() const noexcept;

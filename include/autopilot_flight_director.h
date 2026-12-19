@@ -262,9 +262,11 @@ struct AutopilotState {
     bool mode_transition_in_progress = false;
     FlightPhase current_flight_phase = FlightPhase::TAXI;
     // An unavailable reference must remain distinct from a selected zero.
-    bool altitude_target_available = true;
-    bool heading_target_available = true;
-    bool vertical_speed_target_available = true;
+    bool altitude_target_available = false;
+    bool heading_target_available = false;
+    bool vertical_speed_target_available = false;
+    uint64_t mode_generation = 0U;
+    std::optional<FMSPlanVersion> fms_plan_version;
 };
 
 enum class ModeTargetSource : uint8_t {
@@ -302,6 +304,7 @@ struct ModeTarget {
     uint64_t sequence_number = 0U;
     bool valid = false;
     ModeTargetKind kind = ModeTargetKind::UNSPECIFIED;
+    std::optional<FMSPlanVersion> fms_plan_version;
 };
 
 struct ModeTargetValidation {
@@ -2121,13 +2124,10 @@ public:
     bool performARINC653CertificationTests();
 
 private:
-    /**
-     * @brief Check if a mode transition is valid
-     * @param from_mode Current mode
-     * @param to_mode Target mode
-     * @return true if transition is valid, false otherwise
-     */
-    bool isTransitionValid(AutopilotMode from_mode, AutopilotMode to_mode) const;
+    bool isTransitionValid(
+        AutopilotMode from_mode,
+        AutopilotMode to_mode,
+        FlightPhase validation_phase) const;
     
     /**
      * @brief Perform a mode transition
@@ -2137,8 +2137,9 @@ private:
     StatusCode performTransition(AutopilotMode to_mode);
 
     StatusCode engageModeUnlocked(AutopilotMode mode);
+    bool beginModeSelectionUnlocked(AutopilotMode mode, std::unique_lock<std::mutex>& lock);
 
-    AircraftState buildModeEngagementStateUnlocked(AutopilotMode mode) const;
+    StatusCode buildModeEngagementStateUnlocked(AircraftState& state);
 
     StatusCode processTimingEnforcementUnlocked();
 
@@ -2162,7 +2163,7 @@ private:
     StatusCode rejectHandoverTransitionUnlocked(AutopilotMode rejected_mode,
                                                 AutopilotMode fallback_mode);
 
-    StatusCode validateModeStatusIntegrity(
+    StatusCode validateModeStatusIntegrityUnlocked(
         AutopilotMode active_vertical_mode,
         AutopilotMode active_lateral_mode,
         AutopilotMode armed_vertical_mode,
@@ -2359,24 +2360,15 @@ private:
      * has reached the target altitude and should transition from CLIMB/DESCENT
      * to ALTITUDE_HOLD mode.
      *
-     * Capture conditions:
-     * - Within capture distance of target altitude
-     * - Vertical speed reducing (rate of closure)
-     * - No pilot override active
-     *
-     * @param current_altitude Current aircraft altitude in feet
+     * @param state Current validated aircraft measurement
      * @param target_altitude Target altitude in feet
-     * @param vertical_speed Current vertical speed in feet per minute
-     * @param is_climbing True if currently climbing, false if descending
      * @return True if capture conditions are met
      *
      * @requirement FR-AFDM-04 Explicit transition rules
      * @requirement PR-FCC-03 Altitude hold accuracy of plus or minus 50 ft
      */
-    bool isAltitudeCaptureConditionMet(Feet current_altitude,
-                                       Feet target_altitude,
-                                       double vertical_speed,
-                                       bool is_climbing) const;
+    bool isAltitudeCaptureConditionMet(const AircraftState& state,
+                                       Feet target_altitude) const;
 
     /**
      * @brief Check if aircraft state meets transition criteria
@@ -2410,15 +2402,20 @@ private:
         double target_value,
         ModeTargetSource source,
         TimePoint timestamp,
-        ModeTargetKind kind = ModeTargetKind::UNSPECIFIED);
+        ModeTargetKind kind = ModeTargetKind::UNSPECIFIED,
+        std::optional<FMSPlanVersion> fms_plan_version = std::nullopt);
 
     bool isModeTargetUsableUnlocked(AutopilotMode mode) const;
+
+    bool hasCurrentFMSLateralGuidanceUnlocked() const;
+    bool hasCurrentFMSVerticalGuidanceUnlocked() const;
 
     bool isModeTargetRecordUsableUnlocked(
         AutopilotMode mode,
         double value,
         ModeTargetSource source,
-        TimePoint timestamp) const;
+        TimePoint timestamp,
+        std::optional<FMSPlanVersion> fms_plan_version = std::nullopt) const;
 
     void setActiveModeUnlocked(AutopilotMode mode);
     friend class CoupledGoAroundSystem;
@@ -2437,7 +2434,7 @@ private:
 
     bool hasConfiguredAltitudeCaptureTargetUnlocked() const;
 
-    void initializeEngagementTargetUnlocked(
+    StatusCode initializeEngagementTargetUnlocked(
         AutopilotMode mode,
         const AircraftState& state);
     
@@ -2455,8 +2452,6 @@ private:
      */
     bool isModeValidForPhase(AutopilotMode mode, FlightPhase phase) const;
 
-    FlightPhase getEngagementValidationPhase(AutopilotMode mode) const;
-    
     /**
      * @brief Generate autopilot control commands based on current mode and state
      * @param state Current aircraft state
@@ -2476,7 +2471,9 @@ private:
     StatusCode registerSchedulerTasksUnlocked();
     void unregisterSchedulerTasks();
     bool refreshScheduledState(std::unique_lock<std::mutex>& director_lock);
+    void invalidateScheduledApprovalUnlocked(const std::string& reason);
     StatusCode validateScheduledStateUnlocked();
+    bool hasCurrentSensorValidationUnlocked() const;
     StatusCode processInputsUnlocked(const AircraftState& state,
                                      const ControlCommands& pilot_input,
                                      bool scheduled);
@@ -2487,6 +2484,7 @@ private:
 
     // Current mode state
     AutopilotMode active_mode_;
+    uint64_t mode_generation_{0U};
     const CoupledGoAroundSystem* coupled_go_around_source_ = nullptr;
     GoAroundReference go_around_reference_;
     std::optional<GoAroundReference> accepted_coupled_reference_;
@@ -2546,9 +2544,11 @@ private:
     std::optional<AFDMSensorInputValidator::ValidationResult> scheduler_validation_;
     bool scheduler_input_valid_{false};
     bool scheduler_tasks_registered_{false};
+    mutable std::mutex scheduler_registration_mutex_;
     
     // Mode engagement timing enforcement
     ModeEngagementRequest pending_mode_request_;
+    uint64_t mode_request_sequence_{0U};
     std::chrono::steady_clock::time_point pilot_override_detection_time_;
     
     // Pilot override state
@@ -2626,7 +2626,7 @@ private:
     std::unique_ptr<LogicalPartitionManager> partition_manager_;
 
     // ARINC 653 Partition Integration (DR-AFDM-03)
-    std::unique_ptr<AFD_ARINC653_PartitionAdapter> arinc653_adapter_;
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> arinc653_adapter_;
 
     // VNAV Integration
     std::shared_ptr<VNAVPathFollowing> vnav_path_following_;

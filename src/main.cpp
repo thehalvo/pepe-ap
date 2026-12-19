@@ -1400,12 +1400,14 @@ int main(int argc, char** argv) {
 
         warning_system->update(loop_period_seconds);
 
+        // Process incoming route and guidance changes at the application rate.
+        if (state_snapshot && !control_unavailable && fms->getFMSStatus().flight_plan_active &&
+            afdm->updateFMSGuidance(*state_snapshot) != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::GENERAL, "FMS guidance update failed");
+        }
+
         const auto display_update_now = std::chrono::steady_clock::now();
         if (display_update_now >= next_display_update_time) {
-            if (state_snapshot && !control_unavailable && fms->getFMSStatus().flight_plan_active &&
-                afdm->updateFMSGuidance(*state_snapshot) != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::GENERAL, "FMS guidance update failed");
-            }
             const double display_update_period_seconds =
                 std::chrono::duration<double>(
                     display_update_now - last_display_update_time).count();

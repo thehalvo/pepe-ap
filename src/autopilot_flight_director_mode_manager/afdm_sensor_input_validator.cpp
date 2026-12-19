@@ -88,7 +88,7 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     // acquisitions. Use measurement intervals for published data and keep
     // callback timing only for direct inputs without a publication clock.
     const bool published = state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
-    const bool fresh_at_receipt = AircraftStatePublisher::isFreshForControl(state, validation_start);
+    const bool fresh_at_receipt = isSampleCurrentUnlocked(state, validation_start);
     const bool same_clock = !state_history_.empty() &&
         published == (state_history_.back().state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE);
     const auto& previous_state = same_clock ? state_history_.back().state : state;
@@ -435,13 +435,13 @@ AFDMSensorInputValidator::validateAircraftState(const AircraftState& state) {
     // =========================================================================
 
     if (!fresh_at_receipt || !ordered ||
-        !AircraftStatePublisher::isFreshForControl(state, validation_end)) {
+        !isSampleCurrentUnlocked(state, validation_end)) {
         result.all_valid = false;
         result.critical_valid = false;
         result.overall_confidence = 0.0;
         result.failures.push_back(ValidationFailureType::STALE_DATA);
         result.failure_descriptions.push_back(ordered
-            ? "Published state is outside the sensor age limit"
+            ? "Aircraft measurement is outside the sensor age limit"
             : "Published measurement time did not advance");
     } else if (!published || result.all_valid) {
         // A rejected publication must not become the next rate reference.
@@ -475,6 +475,24 @@ bool AFDMSensorInputValidator::isStateValidForAutopilot(const AircraftState& sta
 double AFDMSensorInputValidator::getSensorDataConfidence(const AircraftState& state) {
     auto result = validateAircraftState(state);
     return result.overall_confidence;
+}
+
+bool AFDMSensorInputValidator::isSampleCurrent(
+    const AircraftState& state, TimePoint now) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return isSampleCurrentUnlocked(state, now);
+}
+
+bool AFDMSensorInputValidator::isSampleCurrentUnlocked(
+    const AircraftState& state, TimePoint now) const {
+    if (state.timestamp <= TimePoint{} || state.timestamp > now ||
+        !AircraftStatePublisher::isFreshForControl(state, now)) {
+        return false;
+    }
+
+    const auto sample_age = std::chrono::duration<double, std::milli>(
+        now - state.timestamp).count();
+    return sample_age <= config_.max_data_age_ms;
 }
 
 void AFDMSensorInputValidator::registerFailureCallback(ValidationFailureCallback callback) {

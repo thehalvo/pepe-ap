@@ -1,4 +1,5 @@
 #include "afdm_fcc_command_interface.h"
+#include "autopilot_flight_director_test_support.h"
 #include "emergency_descent_system.h"
 #include "fcc_memory_protection_test_support.h"
 #include "redundancy_manager.h"
@@ -29,10 +30,14 @@ protected:
         ASSERT_EQ(link->initialize(), StatusCode::OK);
         ASSERT_EQ(director->setFCCCommandInterface(link), StatusCode::OK);
         fcc->setAFDMCommandInterface(link);
+        state.flight_phase = FlightPhase::DESCENT;
+        state.vertical_speed = -500.0;
+        state.heading = state.attitude.yaw;
+        ASSERT_EQ(submitCurrentAircraftState(*director, state), StatusCode::OK);
     }
 
     const AircraftConfiguration config = TestUtils::createTestAircraftConfiguration();
-    const AircraftState state = TestUtils::createTestAircraftState();
+    AircraftState state = TestUtils::createTestAircraftState();
     std::shared_ptr<FlightControlComputer> fcc = std::make_shared<FlightControlComputer>(50.0);
     std::shared_ptr<AutopilotFlightDirector> director =
         std::make_shared<AutopilotFlightDirector>(config);
@@ -120,17 +125,21 @@ TEST_F(FCCGuidanceSourcesTest, IndependentDirectorProcessPublishesModesToTheFCC)
             child_result = child_director.setFCCCommandInterface(child_publisher);
         }
         if (child_result == StatusCode::OK) {
-            AutopilotState command_state;
-            command_state.current_mode = AutopilotMode::NONE;
-            command_state.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
-            command_state.altitude_target_available = true;
-            command_state.target_altitude = 12000.0;
-            command_state.selected_altitude = 12000.0;
-            command_state.engaged = true;
+            child_result = submitCurrentAircraftState(child_director, state);
+            if (child_result == StatusCode::OK) {
+                child_result = child_director.setModeTarget(
+                    AutopilotMode::ALTITUDE_HOLD, 12000.0);
+            }
+            if (child_result == StatusCode::OK) {
+                child_result = child_director.engageMode(AutopilotMode::ALTITUDE_HOLD);
+            }
+            const AutopilotState command_state = child_director.getCurrentState();
             ControlCommands commands;
             commands.pitch = 2.5;
-            child_result = child_director.publishCommandToFCC(
-                commands, AutopilotMode::ALTITUDE_HOLD, command_state);
+            if (child_result == StatusCode::OK) {
+                child_result = child_director.publishCommandToFCC(
+                    commands, AutopilotMode::ALTITUDE_HOLD, command_state);
+            }
         }
 
         const int result_value = static_cast<int>(child_result);
@@ -207,11 +216,23 @@ TEST_F(FCCGuidanceSourcesTest, TransportBankPermitExpiresAtTheDirectorSelectionD
     sample.rates_valid = true;
     sample.timestamp = std::chrono::steady_clock::now();
     sample.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    sample.state.origin = sample.origin;
+    sample.state.timestamp = sample.timestamp;
+    sample.state.sensor_validity_flags = 0x3FU;
+    sample.state.sensor_status.aoa_primary_valid = true;
+    sample.state.sensor_status.any_aoa_valid = true;
+    sample.state.sensor_status.airspeed_primary_valid = true;
+    sample.state.sensor_status.any_airspeed_valid = true;
+    sample.state.track = sample.state.heading;
+    sample.state.track_valid = true;
     sample.fusion_metadata.valid = true;
     sample.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
     sample.fusion_metadata.fusion_time = sample.timestamp;
     ASSERT_EQ(fcc->updateSensorData(sample), StatusCode::OK);
 
+    sample.state.flight_phase = FlightPhase::DESCENT;
+    sample.state.timestamp = sample.timestamp;
+    ASSERT_EQ(director->processInputs(sample.state, {}), StatusCode::OK);
     ASSERT_EQ(director->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
     ASSERT_EQ(director->setEmergencyDescentBankTarget(20.0), StatusCode::OK);
     const AutopilotState command_state = director->getCurrentState();
@@ -219,7 +240,7 @@ TEST_F(FCCGuidanceSourcesTest, TransportBankPermitExpiresAtTheDirectorSelectionD
                   {}, AutopilotMode::DESCENT, command_state), StatusCode::OK);
     AFDMFCCCommandMessage message;
     ASSERT_EQ(receiver->peek(message), StatusCode::OK);
-    EXPECT_DOUBLE_EQ(message.control_commands.bank_angle_command, 20.0);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.bank_angle_command, 20.0);
     ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
     const ControlCommands active_turn = fcc->evaluateSimulationCommands();
     ASSERT_TRUE(active_turn.valid);
@@ -241,6 +262,7 @@ TEST_F(FCCGuidanceSourcesTest, EmergencyDescentPublishesGuidanceUntilDisengageme
     descent_config.max_bank_angle_deg = 30.0;
     EmergencyDescentSystem descent(descent_config, fcc, director);
     ASSERT_EQ(descent.initialize(), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(*director, state), StatusCode::OK);
     ASSERT_EQ(descent.triggerEmergencyDescent(EmergencyDescentTrigger::MANUAL_ACTIVATION),
               StatusCode::OK);
     ASSERT_EQ(descent.update(state, {}, {}), StatusCode::OK);
@@ -248,10 +270,8 @@ TEST_F(FCCGuidanceSourcesTest, EmergencyDescentPublishesGuidanceUntilDisengageme
     AFDMFCCCommandMessage message;
     ASSERT_EQ(link->peek(message), StatusCode::OK);
     EXPECT_EQ(message.active_mode, static_cast<uint32_t>(AutopilotMode::DESCENT));
-    EXPECT_DOUBLE_EQ(message.control_commands.roll, descent_config.max_bank_angle_deg);
-    EXPECT_DOUBLE_EQ(message.control_commands.bank_angle_command, descent_config.max_bank_angle_deg);
-    EXPECT_DOUBLE_EQ(message.control_commands.elevator, 0.0);
-    EXPECT_DOUBLE_EQ(message.control_commands.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.roll, descent_config.max_bank_angle_deg);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.bank_angle_command, descent_config.max_bank_angle_deg);
     EXPECT_LT(message.target_vertical_speed_fpm, 0.0);
     ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
     EXPECT_EQ(fcc->getMode(), AutopilotMode::DESCENT);
@@ -288,6 +308,7 @@ TEST_F(FCCGuidanceSourcesTest, EmergencyDescentPublishesGuidanceUntilDisengageme
                          "EMERGENCY DESCENT COMMAND REJECTED"), 1);
     EXPECT_FALSE(fcc->getControlCommands().valid);
 
+    ASSERT_EQ(submitCurrentAircraftState(*director, state), StatusCode::OK);
     ASSERT_EQ(descent.cancelEmergencyDescent(false), StatusCode::OK);
     EXPECT_EQ(director->getActiveMode(), AutopilotMode::NONE);
     fcc->setAFDMCommandInterface(nullptr);
@@ -332,13 +353,14 @@ TEST_F(FCCGuidanceSourcesTest, RejectsInvalidBankSelectionsAndKeepsZeroTurnNeutr
     EXPECT_EQ(descent.updateConfiguration(settings), StatusCode::INVALID_CONFIGURATION);
     settings.max_bank_angle_deg = -25.0;
     EXPECT_EQ(descent.updateConfiguration(settings), StatusCode::INVALID_CONFIGURATION);
+    ASSERT_EQ(submitCurrentAircraftState(*director, state), StatusCode::OK);
     ASSERT_EQ(descent.triggerEmergencyDescent(EmergencyDescentTrigger::MANUAL_ACTIVATION),
               StatusCode::OK);
     ASSERT_EQ(descent.update(state, {}, {}), StatusCode::OK);
     AFDMFCCCommandMessage message;
     ASSERT_EQ(link->peek(message), StatusCode::OK);
-    EXPECT_DOUBLE_EQ(message.control_commands.bank_angle_command, 0.0);
-    EXPECT_DOUBLE_EQ(message.control_commands.roll, 0.0);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.bank_angle_command, 0.0);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.roll, 0.0);
 }
 
 }

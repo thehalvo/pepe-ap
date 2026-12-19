@@ -253,10 +253,11 @@ set_property(TEST afdm_fcc_command_interface_test APPEND PROPERTY LABELS
     FR-FCC-01 FR-FCC-04 FR-FCC-05 IR-FCC-03 IR-FCC-05 SR-FCC-02 FR-AFDM-03 FR-AFDM-07 IR-AFDM-02)
 
 add_executable(fcc_published_state_test fcc_published_state_test.cpp)
-target_link_libraries(fcc_published_state_test PRIVATE gtest gtest_main fcc autopilot_system)
+target_link_libraries(fcc_published_state_test PRIVATE gtest gtest_main fcc pilot_interfaces autopilot_system)
 add_test(NAME fcc_published_state_test COMMAND fcc_published_state_test)
 set_property(TEST fcc_published_state_test APPEND PROPERTY LABELS
-    FR-FCC-02 FR-FCC-03 IR-FCC-01 IR-FCC-02 IR-FCC-04 IR-FCC-05 SR-FCC-02 IR-SIF-04 FR-SIF-08 IR-AFDM-06)
+    FR-FCC-02 FR-FCC-03 FR-FCC-05 IR-FCC-01 IR-FCC-02 IR-FCC-04 IR-FCC-05 SR-FCC-02 IR-SIF-04 FR-SIF-08
+    FR-AFDM-01 FR-AFDM-03 IR-AFDM-01 IR-AFDM-02 IR-AFDM-06 SR-AFDM-06)
 
 add_executable(fcc_delivery_startup_test fcc_delivery_startup_test.cpp)
 target_link_libraries(fcc_delivery_startup_test PRIVATE gtest gtest_main fcc autopilot_system)

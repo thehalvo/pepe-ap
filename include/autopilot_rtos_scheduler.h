@@ -61,6 +61,7 @@
 #include <atomic>
 #include <chrono>
 #include <optional>
+#include <utility>
 
 namespace ap {
 
@@ -80,7 +81,8 @@ enum class TaskRegistrationStatus {
     ALREADY_EXISTS,
     INVALID_PARAMETERS,
     RTOS_NOT_INITIALIZED,
-    SCHEDULABILITY_VIOLATION
+    SCHEDULABILITY_VIOLATION,
+    TASK_SET_ALREADY_CREATED
 };
 
 /**
@@ -259,8 +261,12 @@ public:
         const std::string& name,
         AutopilotTaskFunction task_function,
         std::optional<std::chrono::steady_clock::time_point> first_acquisition = std::nullopt);
+    TaskRegistrationStatus registerTaskFunctions(
+        const std::vector<std::pair<std::string, AutopilotTaskFunction>>& task_functions,
+        std::optional<std::chrono::steady_clock::time_point> first_acquisition = std::nullopt);
 
     bool unregisterTaskFunction(const std::string& name);
+    bool unregisterTaskFunctions(const std::vector<std::string>& names);
 
     bool hasTaskFunction(const std::string& name) const;
 
@@ -352,6 +358,7 @@ private:
     std::map<std::string, uint64_t> active_task_calls_;
     std::vector<std::string> created_task_names_;
     std::atomic<bool> tasks_running_{false};
+    bool task_set_active_{false};
     bool initialized_;
     bool tasks_configured_;
 

@@ -12,6 +12,7 @@
 #include "autopilot_mode_conflict_detector.h"
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
+#include "autopilot_flight_director_test_support.h"
 
 namespace ap {
 namespace test {
@@ -328,6 +329,15 @@ protected:
         config.max_pitch_angle = 20.0;
         afd_ = std::make_unique<AutopilotFlightDirector>(config);
         ASSERT_EQ(afd_->initialize(), StatusCode::OK);
+        AircraftState state;
+        state.flight_phase = FlightPhase::DESCENT;
+        state.altitude = 10000.0;
+        state.airspeed = 200.0;
+        state.angle_of_attack = 2.0;
+        state.vertical_speed = -500.0;
+        ASSERT_EQ(
+            submitCurrentAircraftState(*afd_, state, ControlCommands{}),
+            StatusCode::OK);
     }
 
     void TearDown() override {

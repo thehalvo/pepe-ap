@@ -88,6 +88,7 @@ protected:
  */
 TEST_F(FEPAFDModeTransitionTest, TestModeTransitionDetection) {
     // Set up initial mode
+    ASSERT_EQ(StatusCode::OK, afd_->updateScheduledInputSnapshot(createTestState(), {}));
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::ALTITUDE_HOLD));
     ASSERT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
     

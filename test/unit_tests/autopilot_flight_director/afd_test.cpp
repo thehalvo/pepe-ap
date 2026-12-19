@@ -3,6 +3,7 @@
 #include "ap_types.h"
 #include "logger.h"
 #include "smooth_control_law_handover_validator.h"
+#include "autopilot_flight_director_test_support.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <memory>
@@ -72,15 +73,8 @@ TEST(DirectorPartitionTiming, OverdueRequestIsIsolatedDuringExecution) {
 class AutopilotFlightDirectorTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        // Create aircraft configuration
-        AircraftConfiguration config;
-        config.name = "Test Aircraft";
-        config.max_altitude = 45000.0;
-        config.envelope_limits.max_speed_knots = {350.0, 365.0};
-        config.stall_params.base_stall_speed_kts = 65.0;
-
         // Create flight director
-        flight_director = std::make_unique<AutopilotFlightDirector>(config);
+        flight_director = std::make_unique<AutopilotFlightDirector>(createTestConfiguration());
         ASSERT_TRUE(flight_director != nullptr);
 
         // Initialize the flight director
@@ -94,8 +88,22 @@ protected:
     }
     
     // Helper to create valid aircraft state
+    static AircraftConfiguration createTestConfiguration() {
+        AircraftConfiguration config;
+        config.name = "Test Aircraft";
+        config.max_altitude = 45000.0;
+        config.max_pitch_angle = 25.0;
+        config.envelope_limits.max_speed_knots = {350.0, 365.0};
+        config.envelope_limits.max_pitch_up_deg = {20.0, 25.0};
+        config.control_law_params.max_pitch_rate_deg_s = 3.0;
+        config.control_law_params.max_roll_rate_deg_s = 5.0;
+        config.stall_params.base_stall_speed_kts = 65.0;
+        return config;
+    }
+
     static AircraftState createValidAircraftState() {
         AircraftState state;
+        state.timestamp = std::chrono::steady_clock::now();
         state.airspeed = 250.0;
         state.altitude = 10000.0;
         state.attitude.pitch = 2.5;
@@ -145,7 +153,8 @@ TEST_F(AutopilotFlightDirectorTest, Initialization) {
 }
 
 TEST_F(AutopilotFlightDirectorTest, ScheduledInputSnapshotAcceptsValidPilotControls) {
-    const AircraftState state = createValidAircraftState();
+    AircraftState state = createValidAircraftState();
+    state.timestamp = std::chrono::steady_clock::now();
     const ControlCommands pilot_input = createNeutralPilotInputs();
 
     EXPECT_EQ(
@@ -171,6 +180,10 @@ TEST_F(AutopilotFlightDirectorTest, ScheduledInputSnapshotRejectsInvalidPilotCon
 
 // Test mode engagement
 TEST_F(AutopilotFlightDirectorTest, ModeEngagement) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
     // Try to engage valid modes
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
@@ -183,23 +196,252 @@ TEST_F(AutopilotFlightDirectorTest, ModeEngagement) {
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
 }
 
-TEST_F(AutopilotFlightDirectorTest, DirectEngagementUsesNominalStateBeforeSensorSample) {
-    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
-    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+TEST_F(AutopilotFlightDirectorTest, DirectEngagementRequiresCurrentSensorSample) {
+    RecordProperty("requirements", "FR-AFDM-01 IR-AFDM-06 SR-AFDM-06");
+    AutopilotFlightDirector unseeded_director(createTestConfiguration());
+    ASSERT_EQ(unseeded_director.initialize(), StatusCode::OK);
+    EXPECT_FALSE(unseeded_director.areSensorInputsValid());
+    EXPECT_DOUBLE_EQ(unseeded_director.getSensorDataConfidence(), 0.0);
 
-    const auto metrics = flight_director->getTimingMetrics();
-    ASSERT_TRUE(metrics.find("mode_engagement_state_fabricated") != metrics.end());
-    EXPECT_EQ(metrics.at("mode_engagement_state_fabricated"), 1.0);
+    EXPECT_EQ(
+        unseeded_director.engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(unseeded_director.getActiveMode(), AutopilotMode::NONE);
 }
 
-TEST_F(AutopilotFlightDirectorTest, InterlockReceivesConstructedStateBeforeSensorSample) {
+TEST_F(AutopilotFlightDirectorTest, ScheduledSnapshotRejectsBadTimesBeforeUse) {
+    RecordProperty("requirements", "FR-AFDM-01 IR-AFDM-06 SR-AFDM-06");
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto timestamp : {TimePoint::min(), TimePoint{}, now - std::chrono::seconds(1),
+                                 now + std::chrono::seconds(1)}) {
+        auto state = createValidAircraftState();
+        state.timestamp = timestamp;
+        EXPECT_EQ(flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+                  StatusCode::ERROR_TIMING_VIOLATION);
+        EXPECT_FALSE(flight_director->areSensorInputsValid());
+        EXPECT_EQ(flight_director->requestModeChange(AutopilotMode::ALTITUDE_HOLD),
+                  StatusCode::ERROR_INVALID_STATE);
+        EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    }
+    ASSERT_EQ(flight_director->updateScheduledInputSnapshot(
+                  createValidAircraftState(), createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(flight_director->requestModeChange(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+}
+
+TEST_F(AutopilotFlightDirectorTest, PartitionedEngagementUsesTheSameMeasurementInterlock) {
+    RecordProperty("requirements", "FR-AFDM-01 SR-AFDM-02 SR-AFDM-06");
+    EXPECT_EQ(flight_director->engageModeARINC653(AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::ERROR_INVALID_STATE);
+    ASSERT_EQ(flight_director->initializeARINC653Partitioning(false), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageModeARINC653(AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::ERROR_INVALID_STATE);
+    ASSERT_EQ(submitCurrentAircraftState(
+        *flight_director, createValidAircraftState(), createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageModeARINC653(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+TEST_F(AutopilotFlightDirectorTest, DirectEngagementRejectsStaleAndFutureSamples) {
+    RecordProperty("requirements", "FR-AFDM-01 IR-AFDM-06 SR-AFDM-06");
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    AircraftState stale_state = createValidAircraftState();
+    stale_state.timestamp = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    director.processInputs(stale_state, createNeutralPilotInputs());
+    EXPECT_EQ(
+        director.engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
+
+    AircraftState future_state = createValidAircraftState();
+    future_state.timestamp = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    director.processInputs(future_state, createNeutralPilotInputs());
+    EXPECT_EQ(
+        director.engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
+
+    AircraftState recovered_state = createValidAircraftState();
+    recovered_state.timestamp = std::chrono::steady_clock::now();
+    EXPECT_EQ(director.processInputs(recovered_state, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
+TEST_F(AutopilotFlightDirectorTest, InvalidDuplicateSnapshotCannotReuseAcceptedFusedSample) {
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    AircraftState state = createValidAircraftState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(4);
+    state.oldest_contributing_sample = state.timestamp;
+    ASSERT_EQ(director.processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
+    AircraftState duplicate_invalid = state;
+    duplicate_invalid.sensor_validity_flags = 0U;
+    EXPECT_EQ(
+        director.updateScheduledInputSnapshot(duplicate_invalid, createNeutralPilotInputs()),
+        StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(
+        director.engageMode(AutopilotMode::HEADING_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
+
+    AircraftState recovered = state;
+    recovered.timestamp = std::chrono::steady_clock::now();
+    recovered.oldest_contributing_sample = recovered.timestamp;
+    ASSERT_EQ(director.processInputs(recovered, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(director.engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+}
+
+TEST_F(AutopilotFlightDirectorTest, InvalidOlderSampleCannotReuseAcceptedFusedSample) {
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    AircraftState state = createValidAircraftState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(4);
+    state.oldest_contributing_sample = state.timestamp;
+    ASSERT_EQ(director.processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
+    AircraftState newer = state;
+    newer.timestamp = std::chrono::steady_clock::now();
+    newer.oldest_contributing_sample = newer.timestamp;
+    ASSERT_EQ(director.processInputs(newer, createNeutralPilotInputs()), StatusCode::OK);
+
+    AircraftState older_invalid = state;
+    older_invalid.sensor_validity_flags = 0U;
+    EXPECT_EQ(
+        director.processInputs(older_invalid, createNeutralPilotInputs()),
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(
+        director.engageMode(AutopilotMode::HEADING_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
+}
+
+TEST_F(AutopilotFlightDirectorTest, CachedApprovalExpiresBeforeASecondSelection) {
+    RecordProperty("requirements", "FR-AFDM-01 IR-AFDM-06 SR-AFDM-06");
+    auto state = createValidAircraftState();
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->disengageAll(), StatusCode::OK);
+
+    const auto max_age = std::chrono::duration<double, std::milli>(
+        flight_director->getSensorInputValidator()->getConfig().max_data_age_ms);
+    ASSERT_TRUE(flight_director->areSensorInputsValid());
+    std::this_thread::sleep_until(state.timestamp + max_age + std::chrono::milliseconds(1));
+    EXPECT_FALSE(flight_director->areSensorInputsValid());
+    EXPECT_DOUBLE_EQ(flight_director->getSensorDataConfidence(), 0.0);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::ERROR_INVALID_STATE);
+    EXPECT_FALSE(flight_director->areSensorInputsValid());
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+}
+
+TEST_F(AutopilotFlightDirectorTest, FutureFusedSampleDoesNotBlockCurrentRecovery) {
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    AircraftState state = createValidAircraftState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(4);
+    state.oldest_contributing_sample = state.timestamp;
+    ASSERT_EQ(director.processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+
+    AircraftState future = state;
+    future.timestamp = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    future.oldest_contributing_sample = future.timestamp;
+    EXPECT_EQ(
+        director.processInputs(future, createNeutralPilotInputs()),
+        StatusCode::ERROR_INVALID_STATE);
+
+    AircraftState recovered = state;
+    recovered.timestamp = std::chrono::steady_clock::now();
+    recovered.oldest_contributing_sample = recovered.timestamp;
+    ASSERT_EQ(director.processInputs(recovered, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+}
+
+TEST_F(AutopilotFlightDirectorTest, RejectedDirectSelectionClearsOlderQueuedRequest) {
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(
+        director.requestModeEngagement(AutopilotMode::HEADING_HOLD),
+        StatusCode::OK);
+
+    EXPECT_EQ(
+        director.engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(AutopilotFlightDirectorTest, DisconnectCancelsSelectionWaitingForFirstMeasurement) {
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-06 SR-AFDM-06");
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.requestModeEngagement(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::ERROR_INVALID_STATE);
+    ASSERT_EQ(director.disengageAll(), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(
+        director, createValidAircraftState(), createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(AutopilotFlightDirectorTest, InvalidMeasurementCannotReuseLastAcceptedSample) {
+    RecordProperty("requirements", "FR-AFDM-01 IR-AFDM-06 SR-AFDM-06");
+    AircraftState approach_state = createValidAircraftState();
+    approach_state.flight_phase = FlightPhase::APPROACH;
+    approach_state.altitude = 800.0;
+    approach_state.airspeed = 130.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, approach_state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    AircraftState invalid_state = approach_state;
+    invalid_state.sensor_validity_flags = 0U;
+    EXPECT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, invalid_state, createNeutralPilotInputs()),
+        StatusCode::ERROR_INVALID_STATE);
+    const auto validations_after_invalid =
+        flight_director->getSensorInputValidator()->getStatistics().total_validations;
+    EXPECT_EQ(
+        flight_director->engageMode(AutopilotMode::HEADING_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(
+        flight_director->getSensorInputValidator()->getStatistics().total_validations,
+        validations_after_invalid);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
+
+    ASSERT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, approach_state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+}
+
+TEST_F(AutopilotFlightDirectorTest, InterlockReceivesCurrentSensorState) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
     AircraftState observed_state;
     bool state_observed = false;
 
     ModePrecondition state_observer{};
     state_observer.type = PreconditionType::SENSOR_VALIDITY;
     state_observer.required = true;
-    state_observer.description = "Observe constructed engagement state";
+    state_observer.description = "Observe submitted engagement state";
     state_observer.custom_validator = [&](const AircraftState& state) {
         observed_state = state;
         state_observed = true;
@@ -214,29 +456,63 @@ TEST_F(AutopilotFlightDirectorTest, InterlockReceivesConstructedStateBeforeSenso
 
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_TRUE(state_observed);
-    EXPECT_DOUBLE_EQ(observed_state.airspeed, 200.0);
-    EXPECT_DOUBLE_EQ(observed_state.altitude, 5000.0);
-    EXPECT_TRUE(observed_state.nav_valid);
+    EXPECT_DOUBLE_EQ(observed_state.airspeed, 250.0);
+    EXPECT_DOUBLE_EQ(observed_state.altitude, 10000.0);
+    EXPECT_FALSE(observed_state.nav_valid);
     EXPECT_EQ(observed_state.sensor_validity_flags, 0xFFFFU);
     EXPECT_EQ(observed_state.flight_phase, FlightPhase::CRUISE);
 }
 
-TEST_F(AutopilotFlightDirectorTest, DeferredEngagementUsesNominalStateBeforeSensorSample) {
-    EXPECT_EQ(flight_director->requestModeEngagement(AutopilotMode::HEADING_HOLD),
-              StatusCode::OK);
-    EXPECT_EQ(flight_director->processTimingEnforcement(), StatusCode::OK);
-    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+TEST_F(AutopilotFlightDirectorTest, DeferredEngagementWaitsForCurrentSensorSample) {
+    AutopilotFlightDirector unseeded_director(createTestConfiguration());
+    ASSERT_EQ(unseeded_director.initialize(), StatusCode::OK);
+    ASSERT_EQ(
+        unseeded_director.requestModeEngagement(AutopilotMode::HEADING_HOLD),
+        StatusCode::OK);
+    EXPECT_EQ(
+        unseeded_director.processTimingEnforcement(),
+        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(unseeded_director.getActiveMode(), AutopilotMode::NONE);
 
-    const auto metrics = flight_director->getTimingMetrics();
-    ASSERT_TRUE(metrics.find("mode_engagement_state_fabricated") != metrics.end());
-    EXPECT_EQ(metrics.at("mode_engagement_state_fabricated"), 1.0);
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            unseeded_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_EQ(unseeded_director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(unseeded_director.getActiveMode(), AutopilotMode::HEADING_HOLD);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ScheduledRequestUsesMeasuredFlightPhase) {
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(
+        director.requestModeEngagement(AutopilotMode::HEADING_HOLD),
+        StatusCode::OK);
+    AircraftState state = createValidAircraftState();
+    state.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(
+        director.updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+
+    EXPECT_EQ(
+        director.requestModeEngagement(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
 }
 
 TEST_F(AutopilotFlightDirectorTest, DisengagementIsAvailableOutsideFlightEnvelope) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
     AircraftState state = createValidAircraftState();
     state.attitude.roll = 35.0;
-
-    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
+    EXPECT_EQ(
+        submitCurrentAircraftState(*flight_director, state, createNeutralPilotInputs()),
+        StatusCode::ERROR_INVALID_STATE);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::NONE), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
 }
@@ -274,6 +550,14 @@ TEST_F(AutopilotFlightDirectorTest, CurrentStatePublishesAxisAndArmedModes) {
     EXPECT_EQ(state.armed_vertical_mode, AutopilotMode::ALTITUDE_HOLD);
     EXPECT_FALSE(state.mode_transition_in_progress);
 
+    AircraftState approach_state = createValidAircraftState();
+    approach_state.flight_phase = FlightPhase::APPROACH;
+    approach_state.altitude = 3000.0;
+    approach_state.airspeed = 180.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, approach_state, createNeutralPilotInputs()),
+        StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH),
               StatusCode::OK);
     state = flight_director->getCurrentState();
@@ -284,28 +568,37 @@ TEST_F(AutopilotFlightDirectorTest, CurrentStatePublishesAxisAndArmedModes) {
 
 // Test mode transitions
 TEST_F(AutopilotFlightDirectorTest, ModeTransitions) {
-    // Valid transitions
+    AircraftState state = createValidAircraftState();
+    state.altitude = 3000.0;
+    state.airspeed = 180.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
-    
-    // The flight director allows HEADING_HOLD while ALTITUDE_HOLD is active
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
-    
-    // Try a valid transition to approach
+
+    state.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::APPROACH);
-    
-    // Try a valid transition to go-around
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
-    
-    // Reset for invalid transition tests
+
     EXPECT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
-    
-    // Invalid transitions
-    // From APPROACH mode, cannot engage ALTITUDE_HOLD directly
-    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::ERROR_INVALID_PARAMETER);
+
+    EXPECT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_PARAMETER);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::APPROACH);
 }
 
@@ -313,38 +606,47 @@ TEST_F(AutopilotFlightDirectorTest, ModeTransitions) {
 TEST_F(AutopilotFlightDirectorTest, AutomaticModeTransitions) {
     // Set target altitude
     EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10000.0), StatusCode::OK);
+
+    AircraftState state = createValidAircraftState();
+    state.flight_phase = FlightPhase::CLIMB;
+    state.altitude = 9500.0;
+    state.airspeed = 250.0;
+    state.attitude.pitch = 8.8;
+    state.vertical_speed = 3000.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
     
     // Engage climb mode
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::CLIMB);
     
-    // Process inputs with aircraft below target altitude
-    AircraftState state = createValidAircraftState();
-    state.altitude = 9500.0;  // Below the target altitude
-    state.airspeed = 80.0;
-    state.attitude.pitch = 20.0;
-    state.vertical_speed = 9000.0;
+    // Process the same measured state below the target altitude
     EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     
     // Mode should still be CLIMB since we haven't reached target
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::CLIMB);
     
     // Approach the target using valid one second sensor updates.
-    for (int step = 1; step <= 3; ++step) {
+    for (int step = 1; step <= 9; ++step) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        state.altitude = 9500.0 + 150.0 * step;
-        state.airspeed -= 0.1;
-        state.vertical_speed = 9000.0;
-        state.attitude.pitch = 20.0;
+        state.timestamp = std::chrono::steady_clock::now();
+        state.altitude = 9500.0 + 50.0 * step;
+        state.airspeed = 250.0 - 0.1 * step;
+        state.vertical_speed = 3000.0;
+        state.attitude.pitch = 8.8;
         state.pitch_rate = 0.0;
         EXPECT_EQ(
             flight_director->processInputs(state, createNeutralPilotInputs()),
             StatusCode::OK);
     }
     std::this_thread::sleep_for(std::chrono::seconds(1));
-    state.airspeed -= 0.1;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.airspeed = 249.0;
     state.vertical_speed = 0.0;
-    state.pitch_rate = 0.0;
+    state.attitude.pitch = 4.0;
+    state.pitch_rate = -4.8;
     EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     
     // Mode should have automatically transitioned to ALTITUDE_HOLD
@@ -353,27 +655,39 @@ TEST_F(AutopilotFlightDirectorTest, AutomaticModeTransitions) {
     // Test for DESCENT mode
     EXPECT_EQ(flight_director->disengageAll(), StatusCode::OK);
     EXPECT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 9000.0), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    state.flight_phase = FlightPhase::DESCENT;
+    state.airspeed = 249.1;
+    state.attitude.pitch = 0.0;
+    state.pitch_rate = -4.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
-    
-    // Confirm descent remains active before approaching its target.
-    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     
     // Mode should still be DESCENT
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::DESCENT);
     
     // Descend with valid one second sensor updates.
-    for (int step = 1; step <= 7; ++step) {
+    for (int step = 1; step <= 18; ++step) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        state.altitude = 9950.0 - 150.0 * step;
-        state.airspeed -= 0.1;
-        state.vertical_speed = -9000.0;
-        state.pitch_rate = 0.0;
+        state.timestamp = std::chrono::steady_clock::now();
+        state.altitude = 9950.0 - 50.0 * step;
+        state.airspeed = 249.1 + 0.1 * step;
+        state.vertical_speed = -3000.0;
+        state.attitude.pitch = -4.8;
+        state.pitch_rate = step == 1 ? -4.8 : 0.0;
         EXPECT_EQ(
             flight_director->processInputs(state, createNeutralPilotInputs()),
             StatusCode::OK);
     }
-    
-    // Mode should have automatically transitioned to ALTITUDE_HOLD
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::DESCENT);
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    state.timestamp = std::chrono::steady_clock::now();
+    state.airspeed += 0.1;
+    state.vertical_speed = 0.0;
+    state.attitude.pitch = 0.0;
+    state.pitch_rate = 4.8;
+    ASSERT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
 }
 
@@ -436,6 +750,37 @@ TEST_F(AutopilotFlightDirectorTest, ModeTargetSourceAndTimestampAreValidated) {
     EXPECT_EQ(future_result.status, ModeTargetValidity::FUTURE_TIMESTAMP);
 }
 
+TEST_F(AutopilotFlightDirectorTest, HoldRecapturesMeasurementsAndPreservesExplicitZero) {
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-03 IR-AFDM-06 SR-AFDM-06");
+    auto state = createValidAircraftState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp -= std::chrono::milliseconds(20);
+    state.oldest_contributing_sample = state.timestamp;
+    state.vertical_speed = 300.0;
+    ASSERT_EQ(flight_director->processInputs(state, {}), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(flight_director->getCurrentState().target_altitude, state.altitude);
+    ASSERT_EQ(flight_director->disengageAll(), StatusCode::OK);
+
+    state.altitude += 0.1;
+    state.timestamp += std::chrono::milliseconds(20);
+    state.oldest_contributing_sample = state.timestamp;
+    ASSERT_EQ(flight_director->processInputs(state, {}), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto captured = flight_director->getModeTargetInfo(AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(captured.source, ModeTargetSource::AIRCRAFT_STATE);
+    EXPECT_EQ(captured.timestamp, state.timestamp);
+    EXPECT_DOUBLE_EQ(captured.value, state.altitude);
+    ASSERT_EQ(flight_director->disengageAll(), StatusCode::OK);
+
+    ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 0.0),
+              StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto selected = flight_director->getCurrentState();
+    EXPECT_TRUE(selected.altitude_target_available);
+    EXPECT_DOUBLE_EQ(selected.target_altitude, 0.0);
+}
+
 TEST_F(AutopilotFlightDirectorTest, AcceptedModeTargetRetainsValidatedMetadata) {
     const auto timestamp = std::chrono::steady_clock::now();
     ASSERT_EQ(
@@ -466,6 +811,11 @@ TEST_F(AutopilotFlightDirectorTest, ApproachUsesSelectedHeadingAndSpeed) {
     state.attitude.yaw = 90.0;
     state.airspeed = 130.0;
     state.airspeed_reference = 145.0;
+    state.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
 
     ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::APPROACH, 500.0),
               StatusCode::OK);
@@ -490,6 +840,11 @@ TEST_F(AutopilotFlightDirectorTest, ApproachUsesAircraftReferenceSpeedAndCurrent
     state.attitude.yaw = 210.0;
     state.airspeed = 150.0;
     state.airspeed_reference = 145.0;
+    state.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
 
     ASSERT_EQ(flight_director->setModeTarget(AutopilotMode::APPROACH, 500.0),
               StatusCode::OK);
@@ -505,12 +860,16 @@ TEST_F(AutopilotFlightDirectorTest, ApproachUsesAircraftReferenceSpeedAndCurrent
 
 // Test pilot override
 TEST_F(AutopilotFlightDirectorTest, PilotOverride) {
+    AircraftState state = createValidAircraftState();
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
     // Engage a mode
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     
     // Simulate pilot override
-    AircraftState state = createValidAircraftState();
     EXPECT_EQ(flight_director->processInputs(state, createOverridePilotInputs()), StatusCode::OK);
     
     // Mode should now be NONE
@@ -527,9 +886,14 @@ TEST_F(AutopilotFlightDirectorTest, PilotOverride) {
 }
 
 TEST_F(AutopilotFlightDirectorTest, ExplicitModeReversionUpdatesActiveMode) {
+    AircraftState state = createValidAircraftState();
+    state.nav_valid = true;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::LNAV), StatusCode::OK);
 
-    const AircraftState state = createValidAircraftState();
     const std::map<SystemFailureType, FailureSeverity> failures{
         {SystemFailureType::FMS_FAILURE, FailureSeverity::MAJOR}
     };
@@ -546,13 +910,16 @@ TEST_F(AutopilotFlightDirectorTest, ExplicitModeReversionUpdatesActiveMode) {
 }
 
 TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
-    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
-
     AircraftState state = createValidAircraftState();
     state.altitude = 500.0;
     state.radar_altitude = 500.0;
     state.flight_phase = FlightPhase::APPROACH;
     state.approach_captured = true;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
 
     ASSERT_EQ(
         flight_director->processInputs(state, createNeutralPilotInputs()),
@@ -570,6 +937,9 @@ TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
     EXPECT_EQ(history[0].failure_type, SystemFailureType::SENSOR_FAILURE);
     EXPECT_EQ(history[0].to_mode, AutopilotMode::GO_AROUND);
     EXPECT_TRUE(history[0].successful);
+    EXPECT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_STATE);
 }
 
 TEST_F(AutopilotFlightDirectorTest, HandoverUsesStoredAttitudeWhenInputAttitudeIsInvalid) {
@@ -648,6 +1018,26 @@ TEST_F(AutopilotFlightDirectorTest, UnfinishedHandoverStillTimesOut) {
     EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
 }
 
+TEST_F(AutopilotFlightDirectorTest, DisengageCancelsPendingHandover) {
+    HandoverValidationConfig limits;
+    limits.max_handover_duration = std::chrono::milliseconds(20);
+    ASSERT_EQ(flight_director->configureHandoverValidation(limits), StatusCode::OK);
+
+    AircraftState state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_TRUE(flight_director->getHandoverState().handover_in_progress);
+
+    ASSERT_EQ(flight_director->disengageAll(), StatusCode::OK);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    state.timestamp = std::chrono::steady_clock::now();
+    EXPECT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+}
+
 TEST_F(AutopilotFlightDirectorTest, HandoverRestoresPriorModeOnBlendRateViolation) {
     RecordProperty("requirements", "FR-AFDM-05 FR-AFDM-08 PR-AFDM-02 VR-AFDM-02");
     auto state = createValidAircraftState();
@@ -679,13 +1069,15 @@ TEST_F(AutopilotFlightDirectorTest, ApproachHandoverIncludesFinalFeedbackBeforeT
     auto state = createValidAircraftState();
     state.altitude = state.radio_altitude = state.radar_altitude = 2500.0;
     state.airspeed = state.ground_speed = 140.0;
-    state.flight_phase = FlightPhase::APPROACH;
+    state.flight_phase = FlightPhase::DESCENT;
     state.gear_down = true;
     state.flap_position_deg = 20.0;
     state.vertical_speed = -500.0;
     const auto pilot = createNeutralPilotInputs();
     ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    state.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state, pilot), StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i <= 62; ++i) {
@@ -727,6 +1119,7 @@ TEST_F(AutopilotFlightDirectorTest, FailedHandoverValidationRejectsTransition) {
         StatusCode::OK);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    state.timestamp = std::chrono::steady_clock::now();
     state.attitude.pitch += 6.0;
     state.pitch_rate = 24.0;
     const StatusCode result =
@@ -754,6 +1147,20 @@ TEST_F(AutopilotFlightDirectorTest, FailedHandoverValidationRejectsTransition) {
     }
     EXPECT_TRUE(altitude_hold_active);
     EXPECT_FALSE(heading_hold_active);
+}
+
+TEST_F(AutopilotFlightDirectorTest, StandaloneHandoverFailureCannotEngageAnIdleDirector) {
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-05 SR-AFDM-06");
+    auto state = createValidAircraftState();
+    ASSERT_EQ(flight_director->startHandoverValidation(
+                  AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, state.attitude),
+              StatusCode::OK);
+    state.attitude.pitch += 6.0;
+    EXPECT_NE(flight_director->validateControlLawHandover(
+                  AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, state),
+              StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
 }
 
 TEST_F(AutopilotFlightDirectorTest, PublicHandoverValidationFailureRejectsTransition) {
@@ -835,18 +1242,34 @@ TEST_F(AutopilotFlightDirectorTest, SensorFailureIsRejectedBeforePhaseProcessing
 }
 
 TEST_F(AutopilotFlightDirectorTest, EnvelopeReversionRunsDuringInputProcessing) {
+    AircraftState state = createValidAircraftState();
+    state.flight_phase = FlightPhase::CLIMB;
+    state.altitude = 5000.0;
+    state.airspeed = 180.0;
+    state.attitude.pitch = 20.0;
+    state.vertical_speed = 4500.0;
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, state, createNeutralPilotInputs()),
+        StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
 
-    AircraftState state = createValidAircraftState();
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    state.timestamp = std::chrono::steady_clock::now();
+    state.altitude = 5075.0;
     state.attitude.pitch = 28.0;
-    state.airspeed = 80.0;
-    state.vertical_speed = 1000.0;
+    state.pitch_rate = 8.0;
+    state.vertical_speed = 4500.0;
 
     EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
 }
 
 TEST_F(AutopilotFlightDirectorTest, ControlSurfaceReversionDisconnectsAutopilot) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
 
     const AircraftState state = createValidAircraftState();
@@ -865,6 +1288,10 @@ TEST_F(AutopilotFlightDirectorTest, ControlSurfaceReversionDisconnectsAutopilot)
 
 // Test mode annunciations timing
 TEST_F(AutopilotFlightDirectorTest, ModeAnnunciationTiming) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
     // Record the time before engagement
     auto start_time = std::chrono::steady_clock::now();
     
@@ -893,6 +1320,10 @@ TEST_F(AutopilotFlightDirectorTest, ModeAnnunciationTiming) {
 
 // Test disengaging all modes
 TEST_F(AutopilotFlightDirectorTest, DisengageAll) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
     // First, arm and engage multiple modes
     EXPECT_EQ(flight_director->armMode(AutopilotMode::APPROACH), StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
@@ -916,6 +1347,10 @@ TEST_F(AutopilotFlightDirectorTest, DisengageAll) {
 
 // Test mode annunciation timing requirements
 TEST_F(AutopilotFlightDirectorTest, ModeAnnunciationTimingRequirements) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(
+            *flight_director, createValidAircraftState(), createNeutralPilotInputs()),
+        StatusCode::OK);
     // Specification requires mode annunciations to update within 0.5 seconds
     
     // Record time before engagement

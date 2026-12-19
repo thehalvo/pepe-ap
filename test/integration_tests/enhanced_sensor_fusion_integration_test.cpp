@@ -402,6 +402,9 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
         sensor_data.state.altitude += small_noise(random_engine_);
         
         waitForNextUpdate();
+        // Each noisy measurement is a new acquisition of the same reference state.
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        sensor_data.state.timestamp = sensor_data.timestamp;
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
         ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);

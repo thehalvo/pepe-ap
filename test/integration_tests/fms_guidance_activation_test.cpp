@@ -3,6 +3,7 @@
 #include "autopilot_flight_director.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
+#include "autopilot_flight_director_test_support.h"
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -132,6 +133,8 @@ TEST_F(FMSGuidanceActivationTest, LoadedPlanDrivesCoupledFlightDirector) {
     ASSERT_EQ(fms_->loadFlightPlan(createFlightPlan()), StatusCode::OK);
     const AircraftState state = createAircraftState();
 
+    ASSERT_EQ(submitCurrentAircraftState(*autopilot_, state), StatusCode::OK);
+
     ASSERT_EQ(
         autopilot_->engageMode(AutopilotMode::LNAV_VNAV),
         StatusCode::OK);
@@ -165,8 +168,10 @@ TEST_F(FMSGuidanceActivationTest, VNAVPublishesValidatedTargetsWithoutReplacingL
     EXPECT_EQ(autopilot_->setVNAVGuidance(guidance, now), StatusCode::ERROR_INVALID_MODE);
 
     ASSERT_EQ(fms_->loadFlightPlan(createFlightPlan()), StatusCode::OK);
+    const AircraftState state = createAircraftState();
+    ASSERT_EQ(submitCurrentAircraftState(*autopilot_, state), StatusCode::OK);
     ASSERT_EQ(autopilot_->engageMode(AutopilotMode::LNAV_VNAV), StatusCode::OK);
-    ASSERT_EQ(autopilot_->updateFMSGuidance(createAircraftState()), StatusCode::OK);
+    ASSERT_EQ(autopilot_->updateFMSGuidance(state), StatusCode::OK);
     const auto heading = autopilot_->getCurrentState().target_heading;
     ASSERT_GT(heading, 1.0);
     ASSERT_EQ(autopilot_->setVNAVGuidance(guidance, now), StatusCode::OK);
@@ -181,12 +186,13 @@ TEST_F(FMSGuidanceActivationTest, VNAVPublishesValidatedTargetsWithoutReplacingL
     EXPECT_DOUBLE_EQ(message.target_heading_deg, heading);
     EXPECT_DOUBLE_EQ(message.target_altitude_ft, guidance.target_altitude);
     EXPECT_DOUBLE_EQ(message.target_vertical_speed_fpm, guidance.target_vertical_speed);
-    EXPECT_DOUBLE_EQ(message.control_commands.elevator, 0.0);
 }
 
 TEST_F(FMSGuidanceActivationTest, GuidanceFailureRevertsToSafeBasicMode) {
     ASSERT_EQ(fms_->loadFlightPlan(createFlightPlan()), StatusCode::OK);
     const AircraftState valid_state = createAircraftState();
+
+    ASSERT_EQ(submitCurrentAircraftState(*autopilot_, valid_state), StatusCode::OK);
 
     ASSERT_EQ(
         autopilot_->engageMode(AutopilotMode::LNAV_VNAV),
@@ -207,6 +213,8 @@ TEST_F(FMSGuidanceActivationTest, GuidanceFailureRevertsToSafeBasicMode) {
 TEST_F(FMSGuidanceActivationTest, PilotOverrideDisconnectsFMSGuidance) {
     ASSERT_EQ(fms_->loadFlightPlan(createFlightPlan()), StatusCode::OK);
     const AircraftState state = createAircraftState();
+
+    ASSERT_EQ(submitCurrentAircraftState(*autopilot_, state), StatusCode::OK);
 
     ASSERT_EQ(
         autopilot_->engageMode(AutopilotMode::LNAV_VNAV),

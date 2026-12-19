@@ -12,6 +12,7 @@
 #include <vector>
 #include <cstdint>
 #include <functional>
+#include <optional>
 
 namespace ap {
 
@@ -112,6 +113,24 @@ struct FlightPlan {
     std::chrono::milliseconds total_flight_time; // Estimated total flight time
 };
 
+enum class FMSGuidanceAxis { LATERAL, VERTICAL };
+
+struct FMSPlanVersion {
+    uint16_t revision = 0;
+    uint32_t active_waypoint_index = 0;
+    // A local reload or guidance withdrawal can reuse the same bus identifiers.
+    uint64_t generation = 0;
+
+    bool operator==(const FMSPlanVersion& other) const noexcept {
+        return generation == other.generation && revision == other.revision &&
+               active_waypoint_index == other.active_waypoint_index;
+    }
+
+    bool operator!=(const FMSPlanVersion& other) const noexcept {
+        return !(*this == other);
+    }
+};
+
 /**
  * @brief FMS lateral guidance command for autopilot
  */
@@ -129,6 +148,7 @@ struct LateralGuidanceCommand {
     double roll_steering_command_deg = 0.0;
     bool external_source = false;
     std::chrono::steady_clock::time_point timestamp{};
+    std::optional<FMSPlanVersion> plan_version;
 };
 
 /**
@@ -149,6 +169,7 @@ struct VerticalGuidanceCommand {
     bool vnav_altitude_mode = false;
     bool external_source = false;
     std::chrono::steady_clock::time_point timestamp{};
+    std::optional<FMSPlanVersion> plan_version;
 };
 
 /**
@@ -267,6 +288,15 @@ public:
      * @return Current flight plan (empty if none active)
      */
     virtual FlightPlan getActiveFlightPlan() const;
+
+    virtual std::optional<FMSPlanVersion> getActivePlanVersion() const;
+
+    virtual bool hasRequiredExternalGuidance(bool lateral, bool vertical) const;
+
+    virtual bool isGuidanceCurrent(
+        const FMSPlanVersion& version,
+        FMSGuidanceAxis axis,
+        TimePoint sampled_at) const;
     
     /**
      * @brief Update current aircraft position for navigation calculations
@@ -479,6 +509,20 @@ private:
         const FlightPlan& flight_plan,
         uint16_t external_revision);
 
+    bool externalGuidanceCurrentUnlocked(
+        FMSGuidanceAxis axis, TimePoint sampled_at, TimePoint now) const;
+
+    bool hasActivePlanUnlocked() const {
+        return system_status_.flight_plan_active && active_flight_plan_.is_active &&
+               active_flight_plan_.is_valid &&
+               active_flight_plan_.active_waypoint_index < active_flight_plan_.waypoints.size();
+    }
+
+    FMSPlanVersion activePlanVersionUnlocked() const {
+        return {active_external_plan_revision_, active_flight_plan_.active_waypoint_index,
+                guidance_generation_};
+    }
+
     bool routeControlledExternallyUnlocked() const {
         return external_navigation_guidance_enabled_ && active_plan_is_external_;
     }
@@ -560,6 +604,7 @@ private:
     bool external_lateral_guidance_received_{false};
     bool external_vertical_guidance_received_{false};
     bool active_plan_is_external_{false};
+    uint64_t guidance_generation_{0};
     uint16_t active_external_plan_revision_{0};
     uint16_t external_guidance_plan_revision_{0};
     uint8_t external_guidance_waypoint_index_{0};

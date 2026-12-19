@@ -2896,8 +2896,11 @@ void FlightControlComputer::controlLoop() {
                     static_cast<double>(static_cast<int>(navigation_status)), 0.0});
             }
 
-            if (usesFMSLateralGuidance(fms_guidance.lateral_mode)) {
-                const auto lateral_guidance = fms_nav_interface->getLateralGuidance();
+            const bool use_lateral = usesFMSLateralGuidance(fms_guidance.lateral_mode);
+            const bool use_vertical = usesFMSVerticalGuidance(fms_guidance.vertical_mode);
+            const auto [lateral_guidance, vertical_guidance] = use_lateral || use_vertical
+                ? fms_nav_interface->getGuidanceSnapshot() : FCCFMSGuidanceSnapshot{};
+            if (use_lateral) {
                 if (lateral_guidance &&
                     fms_nav_interface->validateGuidance(
                         *lateral_guidance,
@@ -2920,8 +2923,7 @@ void FlightControlComputer::controlLoop() {
                 }
             }
 
-            if (usesFMSVerticalGuidance(fms_guidance.vertical_mode)) {
-                const auto vertical_guidance = fms_nav_interface->getVerticalGuidance();
+            if (use_vertical) {
                 if (vertical_guidance &&
                     fms_nav_interface->validateGuidance(
                         FCCLateralGuidance{},
@@ -5749,9 +5751,11 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     }
 
     const AutopilotMode active_mode = static_cast<AutopilotMode>(message.active_mode);
-    Degrees pitch = message.control_commands.pitch;
+    Degrees pitch = message.guidance_commands.pitch;
     if (active_mode == AutopilotMode::GO_AROUND) {
-        const auto reference = selectedGoAroundReference(aircraft_config_, message.control_commands);
+        const auto& guidance = message.guidance_commands;
+        const auto reference = selectedGoAroundReference(
+            aircraft_config_, guidance.pitch, guidance.pitch_angle_command);
         if (!reference.valid()) {
             pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
             return StatusCode::ERROR_DATA_INVALID;
@@ -5763,7 +5767,7 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     current_mode_ = active_mode;
     last_afdm_command_sequence_ = message.sequence_number;
     emergency_descent_bank_ = active_mode == AutopilotMode::DESCENT
-        ? message.control_commands.bank_angle_command : 0.0;
+        ? message.guidance_commands.bank_angle_command : 0.0;
     autopilot_pitch_guidance_ = active_mode == AutopilotMode::NONE ? 0.0 : pitch;
     pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
     pilot_input_metrics_[

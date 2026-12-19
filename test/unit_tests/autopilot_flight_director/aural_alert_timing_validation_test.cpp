@@ -8,6 +8,7 @@
 #include "aural_alert_integration.h"
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
+#include "autopilot_flight_director_test_support.h"
 
 namespace ap {
 namespace test {
@@ -512,8 +513,12 @@ TEST_F(AutopilotAuralAlertIntegrationTest, ModeEngagementAuralAlerts) {
     state.attitude.pitch = 5.0;
     state.attitude.roll = 0.0;
     state.attitude.yaw = 90.0;
+    state.angle_of_attack = 2.0;
 
     ControlCommands pilot_input;
+    ASSERT_EQ(
+        StatusCode::OK,
+        submitCurrentAircraftState(*autopilot_, state, pilot_input));
 
     // Test mode engagement with aural alerts
     auto start_time = std::chrono::steady_clock::now();
@@ -541,6 +546,14 @@ TEST_F(AutopilotAuralAlertIntegrationTest, ModeEngagementAuralAlerts) {
     EXPECT_EQ(0.0, metrics["alert_timing_violations"]);
 
     // Test critical mode (GO-AROUND)
+    state.flight_phase = FlightPhase::APPROACH;
+    state.altitude = 3000.0;
+    state.radar_altitude = 3000.0;
+    state.radio_altitude = 3000.0;
+    state.airspeed = 180.0;
+    ASSERT_EQ(
+        StatusCode::OK,
+        submitCurrentAircraftState(*autopilot_, state, pilot_input));
     ASSERT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::GO_AROUND));
     ASSERT_EQ(StatusCode::OK, autopilot_->processInputs(state, pilot_input));
 

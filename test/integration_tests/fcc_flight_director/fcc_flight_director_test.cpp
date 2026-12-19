@@ -2,6 +2,7 @@
 #include "flight_control_computer.h"
 #include "autopilot_flight_director.h"
 #include "ap_types.h"
+#include "autopilot_flight_director_test_support.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <thread>
@@ -53,6 +54,9 @@ protected:
         // Provide initial sensor data
         valid_data = createValidSensorData();
         fcc->updateSensorData(valid_data);
+        ASSERT_EQ(
+            submitCurrentAircraftState(*flight_director, valid_data.state),
+            StatusCode::OK);
 
         // Ensure both components are in a known state
         fcc->setMode(AutopilotMode::NONE);

@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace ap {
 
@@ -19,9 +20,9 @@ class FlightControlComputer;
 
 struct AFDMFCCCommandContext {
     TimePoint timestamp{};
-    Feet target_altitude_ft = 0.0;
-    Degrees target_heading_deg = 0.0;
-    double target_vertical_speed_fpm = 0.0;
+    std::optional<Feet> target_altitude_ft;
+    std::optional<Degrees> target_heading_deg;
+    std::optional<double> target_vertical_speed_fpm;
     Knots target_airspeed_kts = 0.0;
     bool autopilot_engaged = false;
     bool flight_director_active = false;
@@ -36,8 +37,21 @@ struct AFDMFCCCommandContext {
     uint32_t flags = 0U;
 };
 
+struct AFDMGuidanceCommands {
+    double pitch = 0.0;               // Pitch target in degrees
+    double roll = 0.0;                // Roll target in degrees
+    double yaw = 0.0;                 // Yaw target in degrees
+    double pitch_rate_command = 0.0;  // Pitch rate target in degrees per second
+    double roll_rate_command = 0.0;   // Roll rate target in degrees per second
+    double yaw_rate_command = 0.0;    // Yaw rate target in degrees per second
+    double speed_change_command = 0.0; // Speed change target in knots per second
+    double pitch_angle_command = 0.0; // Pitch cue in degrees
+    double bank_angle_command = 0.0;  // Bank cue in degrees
+    bool valid = false;               // Guidance cue validity
+};
+
 struct AFDMFCCCommandMessage {
-    uint32_t protocol_version = 1U;
+    uint32_t protocol_version = 2U;
     uint32_t message_type = 1U;
     uint32_t source_id = 0x4146444DU;
     uint32_t destination_id = 0x46434300U;
@@ -56,17 +70,17 @@ struct AFDMFCCCommandMessage {
     double target_heading_deg = 0.0;
     double target_vertical_speed_fpm = 0.0;
     double target_airspeed_kts = 0.0;
-    ControlCommands control_commands{};
+    AFDMGuidanceCommands guidance_commands{};
     uint32_t checksum = 0U;
 };
 
 class AFDMFCCCommandInterface final {
 public:
-    static constexpr uint32_t PROTOCOL_VERSION = 1U;
+    static constexpr uint32_t PROTOCOL_VERSION = 2U;
     static constexpr uint32_t MESSAGE_TYPE_CONTROL = 1U;
     static constexpr uint32_t SOURCE_AFDM = 0x4146444DU;
     static constexpr uint32_t DESTINATION_FCC = 0x46434300U;
-    static constexpr std::size_t TRANSPORT_FRAME_SIZE = 323U;
+    static constexpr std::size_t TRANSPORT_FRAME_SIZE = 219U;
 
     static constexpr uint32_t FLAG_AUTOPILOT_ENGAGED = 1U << 0U;
     static constexpr uint32_t FLAG_FLIGHT_DIRECTOR_ACTIVE = 1U << 1U;
@@ -142,7 +156,7 @@ public:
 
     bool isModeAuthorityClaimed() const;
 
-    StatusCode publish(const ControlCommands& commands,
+    StatusCode publish(const AFDMGuidanceCommands& commands,
                        AutopilotMode active_mode,
                        const AFDMFCCCommandContext& context = {});
 
@@ -156,7 +170,7 @@ public:
 
     StatusCode peek(AFDMFCCCommandMessage& message) const;
 
-    StatusCode sendCommand(const ControlCommands& commands,
+    StatusCode sendCommand(const AFDMGuidanceCommands& commands,
                            AutopilotMode active_mode,
                            const AFDMFCCCommandContext& context = {}) {
         return publish(commands, active_mode, context);
@@ -170,7 +184,7 @@ public:
     Statistics getStatistics() const;
 
     static AFDMFCCCommandMessage createMessage(
-        const ControlCommands& commands,
+        const AFDMGuidanceCommands& commands,
         AutopilotMode active_mode,
         const AFDMFCCCommandContext& context,
         uint64_t sequence_number);
@@ -183,21 +197,29 @@ private:
     friend class AutopilotFlightDirector;
     friend class FlightControlComputer;
 
+    static constexpr uint32_t TARGET_VALIDITY_FLAGS =
+        FLAG_TARGET_ALTITUDE_VALID | FLAG_TARGET_HEADING_VALID |
+        FLAG_TARGET_VERTICAL_SPEED_VALID | FLAG_TARGET_AIRSPEED_VALID;
+    static constexpr uint32_t KNOWN_FLAGS =
+        FLAG_AUTOPILOT_ENGAGED | FLAG_FLIGHT_DIRECTOR_ACTIVE |
+        TARGET_VALIDITY_FLAGS | FLAG_MODE_STATUS_VALID;
+
     StatusCode claimModeAuthority(const AutopilotFlightDirector* owner);
     StatusCode releaseModeAuthority(const AutopilotFlightDirector* owner);
     StatusCode publishFromModeAuthority(
         const AutopilotFlightDirector* owner,
-        const ControlCommands& commands,
+        const AFDMGuidanceCommands& commands,
         AutopilotMode active_mode,
         const AFDMFCCCommandContext& context);
     StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message, uint64_t& authority);
     uint64_t currentAuthority() const;
     StatusCode selectEmergencyBank(const AutopilotFlightDirector* owner, Degrees bank);
     bool permitsEmergencyBank(uint64_t authority, uint64_t sequence, Degrees bank) const;
-    StatusCode publishInternal(const AutopilotFlightDirector* owner,
-                               const ControlCommands& commands,
-                               AutopilotMode active_mode,
-                               const AFDMFCCCommandContext& context);
+    StatusCode publishInternal(
+        const AutopilotFlightDirector* owner,
+        const AFDMGuidanceCommands& commands,
+        AutopilotMode active_mode,
+        const AFDMFCCCommandContext& context);
     StatusCode receiveOne(AFDMFCCCommandMessage& message,
                           std::chrono::milliseconds timeout,
                           bool use_latest,

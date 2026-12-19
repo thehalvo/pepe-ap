@@ -791,14 +791,17 @@ void ModeControlPanel::syncWithAutopilot() {
     state_.vertical_mode = ap_state.vertical_mode;
     state_.approach_armed = afd_->isModeArmed(AutopilotMode::APPROACH);
 
-    if (ap_state.selected_heading >= 0.0 && ap_state.selected_heading < MAX_HEADING) {
+    if (ap_state.heading_target_available &&
+        ap_state.selected_heading >= 0.0 && ap_state.selected_heading < MAX_HEADING) {
         state_.selected_heading = static_cast<uint16_t>(ap_state.selected_heading);
     }
-    if (ap_state.selected_altitude >= MIN_ALTITUDE &&
+    if (ap_state.altitude_target_available &&
+        ap_state.selected_altitude >= MIN_ALTITUDE &&
         ap_state.selected_altitude <= MAX_ALTITUDE) {
         state_.selected_altitude = static_cast<uint32_t>(ap_state.selected_altitude);
     }
-    if (ap_state.selected_vertical_speed >= MIN_VERTICAL_SPEED &&
+    if (ap_state.vertical_speed_target_available &&
+        ap_state.selected_vertical_speed >= MIN_VERTICAL_SPEED &&
         ap_state.selected_vertical_speed <= MAX_VERTICAL_SPEED) {
         state_.selected_vertical_speed =
             static_cast<int16_t>(ap_state.selected_vertical_speed);

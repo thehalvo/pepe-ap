@@ -78,11 +78,19 @@ protected:
 
         data.state.airspeed = 250.0;
         data.state.altitude = 10000.0;
+        data.state.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+        data.state.sensor_validity_flags = 0x3FU;
         data.state.attitude.pitch = 2.5;
         data.state.attitude.roll = 0.0;
         data.state.attitude.yaw = 45.0;
         data.state.heading = 45.0;
+        data.state.track = 45.0;
+        data.state.track_valid = true;
         data.state.angle_of_attack = 2.0;
+        data.state.sensor_status.aoa_primary_valid = true;
+        data.state.sensor_status.any_aoa_valid = true;
+        data.state.sensor_status.airspeed_primary_valid = true;
+        data.state.sensor_status.any_airspeed_valid = true;
         data.state.flight_phase = FlightPhase::CRUISE;
 
         return data;
@@ -461,18 +469,23 @@ TEST_F(FCCPilotInputIntegrationTest, DirectorDisconnectDeliversPilotCommandsWith
     auto link = std::make_shared<AFDMFCCCommandInterface>();
     ASSERT_EQ(link->initialize(), StatusCode::OK);
     AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
     ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
     fcc_->setAFDMCommandInterface(link);
-    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::ALTITUDE_HOLD, AutopilotState{}),
-              StatusCode::OK);
+    ASSERT_EQ(director.processInputs(createValidSensorData().state, {}), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10000.0), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(director.publishCommandToFCC(
+                  {}, AutopilotMode::ALTITUDE_HOLD, director.getCurrentState()), StatusCode::OK);
     ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
     ASSERT_EQ(fcc_->getMode(), AutopilotMode::ALTITUDE_HOLD);
 
     auto pilot = createPilotInputs(-0.2, 0.4, 0.05, 0.7);
     pilot.valid = true;
     ASSERT_EQ(fcc_->setPilotInputs(pilot), StatusCode::OK);
-    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::NONE, AutopilotState{}),
-              StatusCode::OK);
+    ASSERT_EQ(director.disengageAutopilot(), StatusCode::OK);
+    ASSERT_EQ(director.publishCommandToFCC(
+                  {}, AutopilotMode::NONE, director.getCurrentState()), StatusCode::OK);
     ASSERT_EQ(fcc_->setPilotOverrideState(false, false, 0.0), StatusCode::OK);
     auto sensor = createValidSensorData();
     sensor.state.attitude.roll = 5.0;

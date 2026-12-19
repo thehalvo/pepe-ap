@@ -25,6 +25,7 @@
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
+#include "autopilot_flight_director_test_support.h"
 
 namespace ap {
 namespace test {
@@ -88,20 +89,55 @@ TEST_F(AutomaticModeTransitionTest, ClimbToAltitudeHoldAtTargetAltitude) {
     const Feet target_altitude = 35000.0;
     ASSERT_EQ(StatusCode::OK, afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude));
 
+    AircraftState state = createStateAtAltitude(34950.0, 200.0);
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
     EXPECT_EQ(AutopilotMode::CLIMB, afd_->getActiveMode());
 
-    // Process a valid state within the target capture window.
-    AircraftState state = createStateAtAltitude(34950.0, 200.0);
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Verify transition to ALTITUDE_HOLD mode (FR-AFDM-04)
     EXPECT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
 
     // Verify target altitude was set
     EXPECT_DOUBLE_EQ(target_altitude, afd_->getModeTarget(AutopilotMode::ALTITUDE_HOLD));
+}
+
+TEST_F(AutomaticModeTransitionTest, DistantZeroTargetDoesNotReverseClimb) {
+    RecordProperty("requirements", "FR-AFDM-03 FR-AFDM-04 FR-AFDM-05");
+    const auto state = createStateAtAltitude(10000.0, 100.0);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, state), StatusCode::OK);
+    ASSERT_EQ(afd_->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
+    ASSERT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 0.0), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, state), StatusCode::OK);
+
+    const auto selected = afd_->getCurrentState();
+    EXPECT_EQ(selected.current_mode, AutopilotMode::CLIMB);
+    EXPECT_TRUE(selected.altitude_target_available);
+    EXPECT_DOUBLE_EQ(selected.target_altitude, 0.0);
+    EXPECT_EQ(afd_->getAutomaticModeTransitionCount(), 0U);
+}
+
+TEST_F(AutomaticModeTransitionTest, DescentAcceptsZeroAtConfiguredCaptureBoundary) {
+    RecordProperty("requirements", "FR-AFDM-03 FR-AFDM-04 SR-AFDM-06");
+    auto state = createStateAtAltitude(1000.0, -100.0);
+    state.flight_phase = FlightPhase::DESCENT;
+    state.attitude.pitch = -1.0;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, state), StatusCode::OK);
+    ASSERT_EQ(afd_->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
+    ASSERT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 0.0), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, state), StatusCode::OK);
+    ASSERT_EQ(afd_->getActiveMode(), AutopilotMode::DESCENT);
+
+    auto config = afd_->getAltitudeCaptureConfig();
+    config.level_off_threshold_ft = state.altitude;
+    afd_->setAltitudeCaptureConfig(config);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, state), StatusCode::OK);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_DOUBLE_EQ(afd_->getModeTarget(AutopilotMode::ALTITUDE_HOLD), 0.0);
+    EXPECT_EQ(afd_->getAutomaticModeTransitionCount(), 1U);
 }
 
 /**
@@ -115,15 +151,14 @@ TEST_F(AutomaticModeTransitionTest, NoTransitionWhenFarFromTarget) {
     const Feet target_altitude = 35000.0;
     ASSERT_EQ(StatusCode::OK, afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude));
 
+    AircraftState state = createStateAtAltitude(20000.0, 2000.0);
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
 
-    // Create state well below target altitude
-    AircraftState state = createStateAtAltitude(20000.0, 2000.0);
-
     // Process inputs
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Verify still in CLIMB mode (should not transition)
     EXPECT_EQ(AutopilotMode::CLIMB, afd_->getActiveMode());
@@ -141,11 +176,6 @@ TEST_F(AutomaticModeTransitionTest, DescentToAltitudeHoldAtTargetAltitude) {
     const Feet target_altitude = 10000.0;
     ASSERT_EQ(StatusCode::OK, afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude));
 
-    // Engage DESCENT mode
-    ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::DESCENT));
-    EXPECT_EQ(AutopilotMode::DESCENT, afd_->getActiveMode());
-
-    // Create state above target altitude, descending
     AircraftState state;
     state.altitude = 10050.0;
     state.vertical_speed = -100.0;  // Descending
@@ -153,10 +183,14 @@ TEST_F(AutomaticModeTransitionTest, DescentToAltitudeHoldAtTargetAltitude) {
     state.attitude.pitch = -3.0;
     state.flight_phase = FlightPhase::DESCENT;
     state.temperature_c = 15.0 - state.altitude * 0.00198;
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
+    // Engage DESCENT mode
+    ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::DESCENT));
+    EXPECT_EQ(AutopilotMode::DESCENT, afd_->getActiveMode());
 
     // Process a valid state within the target capture window.
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Verify transition to ALTITUDE_HOLD mode (FR-AFDM-04)
     EXPECT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
@@ -174,14 +208,13 @@ TEST_F(AutomaticModeTransitionTest, HysteresisPreventsOscillation) {
     const Feet target_altitude = 35000.0;
     ASSERT_EQ(StatusCode::OK, afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude));
 
+    AircraftState state = createStateAtAltitude(35010.0, 50.0);
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode and reach target
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
 
-    // Create state at target altitude
-    AircraftState state = createStateAtAltitude(35010.0, 50.0);
-
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Should transition to ALTITUDE_HOLD
     EXPECT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
@@ -190,7 +223,7 @@ TEST_F(AutomaticModeTransitionTest, HysteresisPreventsOscillation) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     state.altitude = 35011.0;
     state.vertical_speed = 600.0;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Should still be in ALTITUDE_HOLD (not transition back to CLIMB)
     EXPECT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
@@ -207,17 +240,16 @@ TEST_F(AutomaticModeTransitionTest, NoTransitionDuringPilotOverride) {
     const Feet target_altitude = 35000.0;
     ASSERT_EQ(StatusCode::OK, afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude));
 
+    AircraftState state = createStateAtAltitude(35010.0, 50.0);
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
 
     // Simulate pilot override
     ASSERT_EQ(StatusCode::OK, afd_->processPilotOverride(true));
 
-    // Create state at target altitude
-    AircraftState state = createStateAtAltitude(35010.0, 50.0);
-
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Should be disengaged due to pilot override, not in ALTITUDE_HOLD
     EXPECT_EQ(AutopilotMode::NONE, afd_->getActiveMode());
@@ -238,14 +270,13 @@ TEST_F(AutomaticModeTransitionTest, TransitionLoggingForCertification) {
     // Get initial transition count
     uint64_t initial_count = afd_->getFlightPhaseTransitionCount();
 
+    AircraftState state = createStateAtAltitude(35010.0, 50.0);
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode and reach target
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
 
-    // Create state at target altitude
-    AircraftState state = createStateAtAltitude(35010.0, 50.0);
-
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Verify transition occurred
     EXPECT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
@@ -268,14 +299,13 @@ TEST_F(AutomaticModeTransitionTest, TransitionAtExactTargetAltitude) {
     const Feet target_altitude = 35000.0;
     ASSERT_EQ(StatusCode::OK, afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude));
 
+    AircraftState state = createStateAtAltitude(target_altitude, 50.0);
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
 
-    // Create state exactly at target with low vertical speed
-    AircraftState state = createStateAtAltitude(target_altitude, 50.0);
-
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Should transition to ALTITUDE_HOLD
     EXPECT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
@@ -293,14 +323,13 @@ TEST_F(AutomaticModeTransitionTest, OvershootHandling) {
     const Feet target_altitude = 35000.0;
     ASSERT_EQ(StatusCode::OK, afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude));
 
+    AircraftState state = createStateAtAltitude(35025.0, 20.0);  // 25 ft over
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
 
-    // Create state that has overshot target by a small amount
-    AircraftState state = createStateAtAltitude(35025.0, 20.0);  // 25 ft over
-
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Should still transition to ALTITUDE_HOLD (within acceptable overshoot)
     EXPECT_EQ(AutopilotMode::ALTITUDE_HOLD, afd_->getActiveMode());
@@ -316,14 +345,13 @@ TEST_F(AutomaticModeTransitionTest, OvershootHandling) {
 TEST_F(AutomaticModeTransitionTest, NoTransitionWithoutTargetAltitude) {
     // Do NOT set target altitude
 
+    AircraftState state = createStateAtAltitude(35000.0, 50.0);
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state));
     // Engage CLIMB mode
     ASSERT_EQ(StatusCode::OK, afd_->engageMode(AutopilotMode::CLIMB));
 
-    // Create state at typical cruise altitude
-    AircraftState state = createStateAtAltitude(35000.0, 50.0);
-
     ControlCommands pilot_input;
-    ASSERT_EQ(StatusCode::OK, afd_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*afd_, state, pilot_input));
 
     // Should remain in CLIMB mode (no valid target)
     EXPECT_EQ(AutopilotMode::CLIMB, afd_->getActiveMode());

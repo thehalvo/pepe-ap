@@ -233,6 +233,10 @@ public:
      */
     ValidationResult validateAircraftState(const AircraftState& state);
 
+    bool isSampleCurrent(
+        const AircraftState& state,
+        TimePoint now = std::chrono::steady_clock::now()) const;
+
     /**
      * @brief Check if the current state is valid for autopilot operations
      *
@@ -400,6 +404,8 @@ private:
      * @brief Update state history buffer
      */
     void updateStateHistory(const AircraftState& state);
+
+    bool isSampleCurrentUnlocked(const AircraftState& state, TimePoint now) const;
 
     /**
      * @brief Update validation statistics

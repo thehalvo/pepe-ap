@@ -3,6 +3,7 @@
 #include "aircraft_configuration.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
+#include "autopilot_flight_director_test_support.h"
 
 #include <atomic>
 #include <chrono>
@@ -72,6 +73,9 @@ TEST_F(OffNominalConditionTest, ControlSurfaceFailures) {
 }
 
 TEST_F(OffNominalConditionTest, CommunicationFailures) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, nominalData().state),
+        StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(afd_->disengageAll(), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
@@ -126,6 +130,9 @@ TEST_F(OffNominalConditionTest, ConcurrentFaultScenarios) {
 }
 
 TEST_F(OffNominalConditionTest, PilotOverrideDuringFailures) {
+    ASSERT_EQ(
+        submitCurrentAircraftState(*afd_, nominalData().state),
+        StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     const auto start = std::chrono::steady_clock::now();
     ASSERT_EQ(afd_->processPilotOverride(true), StatusCode::OK);

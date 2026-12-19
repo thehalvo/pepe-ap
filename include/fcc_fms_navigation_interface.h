@@ -86,6 +86,11 @@ struct FCCVerticalGuidance {
     std::chrono::steady_clock::time_point timestamp;
 };
 
+struct FCCFMSGuidanceSnapshot {
+    std::optional<FCCLateralGuidance> lateral;
+    std::optional<FCCVerticalGuidance> vertical;
+};
+
 /**
  * @brief Flight plan summary data from FMS
  */
@@ -237,6 +242,9 @@ public:
      */
     StatusCode processNavigationData(const AircraftState& current_state);
 
+    // Read both axes at the same instant and on the same side of a route commit.
+    FCCFMSGuidanceSnapshot getGuidanceSnapshot() const;
+
     /**
      * @brief Get current lateral guidance from FMS
      * @return Lateral guidance data, or empty optional if invalid
@@ -375,11 +383,11 @@ private:
      */
     StatusCode registerARINC429Handlers();
     void unregisterARINC429Handlers();
-    StatusCode startExternalPlanWorker();
+    StatusCode startExternalReceiver();
 
-    void enqueueExternalPlanWord(const avionics::ARINC429Word& word);
+    void enqueueExternalWord(const avionics::ARINC429Word& word);
 
-    void externalPlanWorkerFunction();
+    void receiveExternalWords();
 
     void processExternalPlanWord(const avionics::ARINC429Word& word);
 
@@ -450,17 +458,7 @@ private:
      */
     StatusCode updateVerticalGuidanceFromFMS(const AircraftState& state);
 
-    /**
-     * @brief Update flight plan data from FMS interface
-     * @return Status code indicating success or failure
-     */
-    StatusCode updateFlightPlanFromFMS();
-
-    /**
-     * @brief Update waypoint cache from FMS interface
-     * @return Status code indicating success or failure
-     */
-    StatusCode updateWaypointCache();
+    void updateFlightPlanCacheUnlocked(const FlightPlan& plan);
 
     /**
      * @brief Validate received navigation data
@@ -477,7 +475,9 @@ private:
      * @param timestamp Timestamp to check
      * @return True if data is fresh (within timeout)
      */
-    bool isDataFresh(const std::chrono::steady_clock::time_point& timestamp) const;
+    bool isDataFresh(
+        const std::chrono::steady_clock::time_point& timestamp,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now()) const;
 
     /**
      * @brief Update data status based on current state
@@ -514,16 +514,18 @@ private:
     std::shared_ptr<avionics::ARINC429Interface> arinc429_interface_;
     std::shared_ptr<FMSInterface> fms_interface_;
 
-    static constexpr size_t EXTERNAL_PLAN_WORD_QUEUE_CAPACITY = 4096;
+    // Plans and guidance share one queue so a revision always precedes its guidance.
+    static constexpr size_t EXTERNAL_WORD_QUEUE_CAPACITY = 4096;
     std::array<avionics::ARINC429Word,
-               EXTERNAL_PLAN_WORD_QUEUE_CAPACITY> external_plan_word_queue_{};
-    size_t external_plan_queue_head_{0};
-    size_t external_plan_queue_tail_{0};
-    size_t external_plan_queue_size_{0};
-    std::mutex external_plan_queue_mutex_;
-    std::condition_variable external_plan_queue_cv_;
-    std::thread external_plan_worker_;
-    bool external_plan_worker_stopping_{false};
+               EXTERNAL_WORD_QUEUE_CAPACITY> external_word_queue_{};
+    size_t external_queue_head_{0};
+    size_t external_queue_tail_{0};
+    size_t external_queue_size_{0};
+    bool external_queue_overflow_{false};
+    std::mutex external_queue_mutex_;
+    std::condition_variable external_queue_cv_;
+    std::thread external_receiver_;
+    bool external_receiver_stopping_{false};
     std::vector<avionics::ARINC429Word> external_plan_assembly_;
     std::chrono::steady_clock::time_point external_plan_deadline_{};
     uint16_t last_external_plan_revision_{0};

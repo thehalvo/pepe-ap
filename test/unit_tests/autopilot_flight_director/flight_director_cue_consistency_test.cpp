@@ -61,6 +61,12 @@ protected:
         ASSERT_EQ(status, StatusCode::OK);
     }
 
+    StatusCode submitPhase(FlightPhase phase) {
+        auto state = createValidAircraftState();
+        state.flight_phase = phase;
+        return flight_director_->processInputs(state, createNeutralPilotInputs());
+    }
+
     void TearDown() override {
         flight_director_.reset();
         validator_.reset();
@@ -77,6 +83,7 @@ protected:
         state.attitude.pitch = 2.5;
         state.attitude.roll = 0.0;
         state.attitude.yaw = 90.0;
+        state.heading = state.attitude.yaw;
         state.angle_of_attack = 2.0;
         state.pitch_rate = 0.0;
         state.roll_rate = 0.0;
@@ -157,6 +164,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_NoneModeProducesNeutralCues)
  * Roll cues should not be active (lateral guidance not part of altitude hold).
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_AltitudeHoldModeGeneratesPitchGuidance) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     // Engage ALTITUDE_HOLD mode
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(flight_director_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
@@ -190,6 +198,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_AltitudeHoldModeGeneratesPit
  * In HEADING_HOLD mode, the FD should provide roll guidance to maintain heading.
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_HeadingHoldModeGeneratesRollGuidance) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     // Engage HEADING_HOLD mode
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
     ASSERT_EQ(flight_director_->getActiveMode(), AutopilotMode::HEADING_HOLD);
@@ -224,6 +233,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_HeadingHoldModeGeneratesRoll
  * roll (localizer) guidance for precision approach.
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ApproachModeGeneratesBothGuidance) {
+    ASSERT_EQ(submitPhase(FlightPhase::APPROACH), StatusCode::OK);
     // Engage APPROACH mode
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     ASSERT_EQ(flight_director_->getActiveMode(), AutopilotMode::APPROACH);
@@ -256,6 +266,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ApproachModeGeneratesBothGui
  * In GO_AROUND mode, the FD should provide pitch-up guidance for climb-out.
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_GoAroundModeGeneratesPitchUpGuidance) {
+    ASSERT_EQ(submitPhase(FlightPhase::APPROACH), StatusCode::OK);
     // First engage a mode that allows transition to GO_AROUND
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
 
@@ -288,6 +299,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_GoAroundModeGeneratesPitchUp
  * @requirement FR-AFDM-07
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ClimbModeGeneratesPitchGuidance) {
+    ASSERT_EQ(submitPhase(FlightPhase::CLIMB), StatusCode::OK);
     // Engage CLIMB mode
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
     ASSERT_EQ(flight_director_->getActiveMode(), AutopilotMode::CLIMB);
@@ -310,6 +322,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ClimbModeGeneratesPitchGuida
  * @requirement FR-AFDM-07
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_DescentModeGeneratesPitchGuidance) {
+    ASSERT_EQ(submitPhase(FlightPhase::DESCENT), StatusCode::OK);
     // Engage DESCENT mode
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
     ASSERT_EQ(flight_director_->getActiveMode(), AutopilotMode::DESCENT);
@@ -338,6 +351,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_DescentModeGeneratesPitchGui
  * reflecting the guidance requirements of the new mode.
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ModeTransitionNoneToAltitudeHold) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     AircraftState state = createValidAircraftState();
     ControlCommands pilot_input = createNeutralPilotInputs();
 
@@ -373,6 +387,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ModeTransitionNoneToAltitude
  * @requirement FR-AFDM-07
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ModeTransitionAltitudeHoldToHeadingHold) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     AircraftState state = createValidAircraftState();
     ControlCommands pilot_input = createNeutralPilotInputs();
 
@@ -413,6 +428,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ModeTransitionAltitudeHoldTo
  * the go-around pitch-up guidance requirement.
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ModeTransitionApproachToGoAround) {
+    ASSERT_EQ(submitPhase(FlightPhase::APPROACH), StatusCode::OK);
     AircraftState state = createValidAircraftState();
     state.altitude = 500.0;  // Low altitude for approach/go-around
     ControlCommands pilot_input = createNeutralPilotInputs();
@@ -458,6 +474,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ModeTransitionApproachToGoAr
  * When autopilot is disengaged, FD cues should return to neutral.
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ModeTransitionToNone) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     AircraftState state = createValidAircraftState();
     ControlCommands pilot_input = createNeutralPilotInputs();
 
@@ -515,6 +532,9 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_CueUpdateLatencyRequirement)
         // Disengage first to ensure clean transition
         flight_director_->disengageAll();
 
+        const auto phase = mode == AutopilotMode::CLIMB ? FlightPhase::CLIMB
+            : mode == AutopilotMode::DESCENT ? FlightPhase::DESCENT : FlightPhase::CRUISE;
+        ASSERT_EQ(submitPhase(phase), StatusCode::OK);
         // Get pre-transition commands
         ControlCommands pre_commands = flight_director_->generateControlCommands(state, pilot_input);
         auto transition_time = std::chrono::steady_clock::now();
@@ -569,6 +589,9 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_AllModesSweepValidation) {
         // Disengage first
         flight_director_->disengageAll();
 
+        const auto phase = mode == AutopilotMode::CLIMB ? FlightPhase::CLIMB
+            : mode == AutopilotMode::DESCENT ? FlightPhase::DESCENT : FlightPhase::CRUISE;
+        ASSERT_EQ(submitPhase(phase), StatusCode::OK);
         // Engage mode if not NONE
         if (mode != AutopilotMode::NONE) {
             StatusCode status = flight_director_->engageMode(mode);
@@ -619,6 +642,9 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_CertificationReportGeneratio
 
     for (AutopilotMode mode : modes) {
         flight_director_->disengageAll();
+        const auto phase = mode == AutopilotMode::CLIMB ? FlightPhase::CLIMB
+            : mode == AutopilotMode::DESCENT ? FlightPhase::DESCENT : FlightPhase::CRUISE;
+        ASSERT_EQ(submitPhase(phase), StatusCode::OK);
         if (mode != AutopilotMode::NONE) {
             flight_director_->engageMode(mode);
         }
@@ -652,6 +678,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_CertificationReportGeneratio
  * @requirement FR-AFDM-07
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ValidationResultsStructure) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     AircraftState state = createValidAircraftState();
     ControlCommands pilot_input = createNeutralPilotInputs();
 
@@ -687,6 +714,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ValidationResultsStructure) 
  * @requirement FR-AFDM-07
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ExtremeAircraftStates) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     ControlCommands pilot_input = createNeutralPilotInputs();
 
     // Engage ALTITUDE_HOLD mode
@@ -716,6 +744,7 @@ TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ExtremeAircraftStates) {
  * @requirement FR-AFDM-07
  */
 TEST_F(FlightDirectorCueConsistencyTest, FR_AFDM_07_ValidatorReset) {
+    ASSERT_EQ(submitPhase(FlightPhase::CRUISE), StatusCode::OK);
     AircraftState state = createValidAircraftState();
     ControlCommands pilot_input = createNeutralPilotInputs();
 

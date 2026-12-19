@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -556,6 +557,7 @@ StatusCode AutopilotFlightDirector::setWarningSystem(
 }
 
 StatusCode AutopilotFlightDirector::initialize() {
+    std::lock_guard<std::mutex> scheduler_lock(scheduler_registration_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Initialize logical partitioning first
@@ -668,6 +670,7 @@ StatusCode AutopilotFlightDirector::initialize() {
     scheduler_input_valid_ = false;
     scheduler_pilot_input_ = {};
     scheduler_validation_.reset();
+    last_sensor_validation_ = {};
 
     if (use_formal_state_machine_) {
         const StatusCode formal_state_machine_result =
@@ -700,6 +703,7 @@ StatusCode AutopilotFlightDirector::initialize() {
 }
 
 StatusCode AutopilotFlightDirector::registerWithScheduler() {
+    std::lock_guard<std::mutex> scheduler_lock(scheduler_registration_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     return registerSchedulerTasksUnlocked();
 }
@@ -715,6 +719,7 @@ StatusCode AutopilotFlightDirector::setScheduledAircraftStateSource(
     scheduler_state_source_ = source;
     scheduler_input_valid_ = false;
     scheduler_validation_.reset();
+    last_sensor_validation_ = {};
     return StatusCode::OK;
 }
 
@@ -753,20 +758,37 @@ StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
     scheduler_pilot_input_ = PilotInputSample::simultaneous(
         pilot_input, std::chrono::steady_clock::now());
     scheduler_pilot_input_.commands.valid = true;
-    const bool fresh = AircraftStatePublisher::isFreshForControl(state);
-    if (fresh && scheduler_input_valid_ &&
-        state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
-        scheduler_aircraft_state_.origin == state.origin &&
-        scheduler_aircraft_state_.timestamp == state.timestamp &&
-        scheduler_aircraft_state_.oldest_contributing_sample == state.oldest_contributing_sample) {
-        // A repeated delivery may update pilot controls only. Never replace
-        // validated data with different values carrying the same sample time.
-        return StatusCode::OK;
+    const bool current = sensor_input_validator_ &&
+        sensor_input_validator_->isSampleCurrent(state);
+    if (!current) {
+        invalidateScheduledApprovalUnlocked("Aircraft measurement is missing, stale, or future dated");
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    if (state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+        scheduler_aircraft_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+        state.timestamp <= scheduler_aircraft_state_.timestamp) {
+        invalidateScheduledApprovalUnlocked("Fused aircraft measurement is not newer than the accepted sample");
+        return StatusCode::ERROR_TIMING_VIOLATION;
     }
     scheduler_aircraft_state_ = state;
     scheduler_input_valid_ = true;
     scheduler_validation_.reset();
-    return fresh ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
+    return StatusCode::OK;
+}
+
+void AutopilotFlightDirector::invalidateScheduledApprovalUnlocked(
+    const std::string& reason) {
+    scheduler_input_valid_ = false;
+    scheduler_validation_.reset();
+    last_sensor_validation_ = {};
+    last_sensor_validation_.all_valid = false;
+    last_sensor_validation_.critical_valid = false;
+    last_sensor_validation_.overall_confidence = 0.0;
+    last_sensor_validation_.validation_timestamp = std::chrono::steady_clock::now();
+    last_sensor_validation_.failures.push_back(
+        AFDMSensorInputValidator::ValidationFailureType::STALE_DATA);
+    last_sensor_validation_.failure_descriptions.push_back(reason);
+    logSensorValidationFailure(last_sensor_validation_, active_mode_);
 }
 
 bool AutopilotFlightDirector::areSchedulerTasksRegistered() const {
@@ -790,94 +812,26 @@ StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
             return StatusCode::OK;
         }
 
-        scheduler.unregisterTaskFunction(kAutopilotModeManagerTask);
-        scheduler.unregisterTaskFunction(kFlightDirectorTask);
-        scheduler.unregisterTaskFunction(kPilotInputProcessingTask);
-        scheduler.unregisterTaskFunction(kModeTransitionManagerTask);
-        scheduler_tasks_registered_ = false;
+        AP_LOG_ERROR(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "AFDM scheduler task registration is incomplete. Stop the RTOS before restarting the director");
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
-    struct TaskBinding {
-        const char* name;
-        RTOSPriority priority;
-        RTOSTimingCategory timing_category;
-        uint32_t period_ms;
-        uint32_t wcet_ms;
-        uint32_t stack_size;
-        AutopilotTaskFunction function;
+    const std::vector<std::pair<std::string, AutopilotTaskFunction>> task_functions = {
+        {kAutopilotModeManagerTask, [this]() { runScheduledModeManager(); }},
+        {kFlightDirectorTask, [this]() { runScheduledFlightDirector(); }},
+        {kPilotInputProcessingTask, [this]() { runScheduledPilotInputProcessing(); }},
+        {kModeTransitionManagerTask, [this]() { runScheduledModeTransition(); }}
     };
-
-    const TaskBinding bindings[] = {
-        {
-            kAutopilotModeManagerTask,
-            RTOSPriority::MODE_MANAGER,
-            RTOSTimingCategory::MODE_MANAGEMENT,
-            100U,
-            2U,
-            4096U,
-            [this]() { runScheduledModeManager(); }
-        },
-        {
-            kFlightDirectorTask,
-            RTOSPriority::AUTOPILOT_MODES,
-            RTOSTimingCategory::MODE_MANAGEMENT,
-            TimingConstraints::FLIGHT_DIRECTOR_PERIOD.count(),
-            2U,
-            4096U,
-            [this]() { runScheduledFlightDirector(); }
-        },
-        {
-            kPilotInputProcessingTask,
-            RTOSPriority::AUTOPILOT_MODES,
-            RTOSTimingCategory::MODE_MANAGEMENT,
-            TimingConstraints::PILOT_INPUT_PERIOD.count(),
-            2U,
-            2048U,
-            [this]() { runScheduledPilotInputProcessing(); }
-        },
-        {
-            kModeTransitionManagerTask,
-            RTOSPriority::MODE_MANAGER,
-            RTOSTimingCategory::MODE_MANAGEMENT,
-            100U,
-            2U,
-            4096U,
-            [this]() { runScheduledModeTransition(); }
-        }
-    };
-
-    std::vector<std::string> registered_names;
-    registered_names.reserve(std::size(bindings));
-
-    for (const TaskBinding& binding : bindings) {
-        TaskRegistrationStatus registration_status;
-        if (scheduler.getTaskConfig(binding.name) != nullptr) {
-            registration_status = scheduler.registerTaskFunction(
-                binding.name, binding.function);
-        } else {
-            registration_status = scheduler.registerTask(
-                binding.name,
-                binding.priority,
-                binding.timing_category,
-                binding.period_ms,
-                binding.wcet_ms,
-                binding.stack_size,
-                binding.function);
-        }
-
-        if (registration_status != TaskRegistrationStatus::SUCCESS) {
-            for (const std::string& registered_name : registered_names) {
-                scheduler.unregisterTaskFunction(registered_name);
-            }
-            AP_LOG_ERROR(
-                Subsystem::AUTOPILOT_DIRECTOR,
-                "AFDM scheduler task registration failed for " +
-                    std::string(binding.name) + " status " +
-                    std::to_string(static_cast<int>(registration_status)));
-            return StatusCode::ERROR_GENERAL;
-        }
-
-        registered_names.emplace_back(binding.name);
+    const TaskRegistrationStatus registration_status =
+        scheduler.registerTaskFunctions(task_functions);
+    if (registration_status != TaskRegistrationStatus::SUCCESS) {
+        AP_LOG_ERROR(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "AFDM scheduler task registration failed with status " +
+                std::to_string(static_cast<int>(registration_status)));
+        return StatusCode::ERROR_GENERAL;
     }
 
     scheduler_tasks_registered_ = true;
@@ -888,17 +842,25 @@ StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
 }
 
 void AutopilotFlightDirector::unregisterSchedulerTasks() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!scheduler_tasks_registered_) {
-        return;
+    std::lock_guard<std::mutex> scheduler_lock(scheduler_registration_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!scheduler_tasks_registered_) {
+            return;
+        }
+        scheduler_tasks_registered_ = false;
     }
 
     AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
-    scheduler.unregisterTaskFunction(kAutopilotModeManagerTask);
-    scheduler.unregisterTaskFunction(kFlightDirectorTask);
-    scheduler.unregisterTaskFunction(kPilotInputProcessingTask);
-    scheduler.unregisterTaskFunction(kModeTransitionManagerTask);
-    scheduler_tasks_registered_ = false;
+    if (!scheduler.unregisterTaskFunctions({
+            kAutopilotModeManagerTask,
+            kFlightDirectorTask,
+            kPilotInputProcessingTask,
+            kModeTransitionManagerTask})) {
+        AP_LOG_WARNING(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "One or more AFDM scheduler callbacks were already missing during shutdown");
+    }
 }
 
 bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>& director_lock) {
@@ -913,24 +875,22 @@ bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>
         current = fcc->getPublishedAircraftState();
     }
     director_lock.lock();
-    if (!current || !AircraftStatePublisher::isFreshForControl(*current)) {
-        scheduler_input_valid_ = false;
-        scheduler_validation_.reset();
-        last_sensor_validation_ = {};
-        last_sensor_validation_.all_valid = false;
-        last_sensor_validation_.critical_valid = false;
-        last_sensor_validation_.overall_confidence = 0.0;
-        last_sensor_validation_.validation_timestamp = std::chrono::steady_clock::now();
-        last_sensor_validation_.failures.push_back(
-            AFDMSensorInputValidator::ValidationFailureType::STALE_DATA);
-        last_sensor_validation_.failure_descriptions.emplace_back(
-            "No fresh accepted aircraft publication");
-        logSensorValidationFailure(last_sensor_validation_, active_mode_);
+    if (!current || !sensor_input_validator_ ||
+        !sensor_input_validator_->isSampleCurrent(*current)) {
+        invalidateScheduledApprovalUnlocked("No fresh accepted aircraft publication");
         return false;
     }
 
-    // Accepted FCC sample times are strictly increasing. A concurrent task
-    // may already have fetched and validated a newer publication.
+    if (scheduler_aircraft_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+        current->origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+        current->timestamp < scheduler_aircraft_state_.timestamp) {
+        invalidateScheduledApprovalUnlocked(
+            "FCC aircraft publication is older than the accepted sample");
+        return false;
+    }
+
+    // FCC publications are immutable. Reuse a cached result for the same
+    // publication and validate only when a newer acquisition arrives.
     if (!scheduler_input_valid_ || current->timestamp > scheduler_aircraft_state_.timestamp) {
         scheduler_aircraft_state_ = std::move(*current);
         scheduler_input_valid_ = true;
@@ -941,10 +901,14 @@ bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>
 
 StatusCode AutopilotFlightDirector::validateScheduledStateUnlocked() {
     const auto& state = scheduler_aircraft_state_;
-    if (scheduler_validation_ && AircraftStatePublisher::isFreshForControl(state)) {
+    if (scheduler_validation_) {
         last_sensor_validation_ = *scheduler_validation_;
-        return last_sensor_validation_.all_valid && last_sensor_validation_.critical_valid
-            ? StatusCode::OK : StatusCode::ERROR_INVALID_STATE;
+        if (!last_sensor_validation_.all_valid || !last_sensor_validation_.critical_valid) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        if (sensor_input_validator_ && sensor_input_validator_->isSampleCurrent(state)) {
+            return StatusCode::OK;
+        }
     }
     const StatusCode status = validateSensorStateUnlocked(state);
     // Cache failures too. A second task must not retry the same rejected
@@ -975,6 +939,7 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
     AircraftState state;
     ControlCommands pilot_input;
     AutopilotMode mode;
+    uint64_t mode_generation = 0U;
     {
         std::unique_lock<std::mutex> lock(mutex_);
         if (!fcc_command_interface_ || !refreshScheduledState(lock) ||
@@ -983,16 +948,20 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
         }
         state = scheduler_aircraft_state_;
         mode = active_mode_;
+        mode_generation = mode_generation_;
         pilot_input = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
     }
     const ControlCommands commands = generateControlCommands(state, pilot_input);
     const AutopilotState guidance_state = getCurrentState();
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!refreshScheduledState(lock) || !AircraftStatePublisher::isFreshForControl(state) ||
+        if (!refreshScheduledState(lock) || !sensor_input_validator_ ||
+            !sensor_input_validator_->isSampleCurrent(state) ||
             state.timestamp != scheduler_aircraft_state_.timestamp ||
             !scheduler_validation_ || !scheduler_validation_->all_valid ||
-            active_mode_ != mode || guidance_state.current_mode != mode) {
+            active_mode_ != mode || mode_generation_ != mode_generation ||
+            guidance_state.current_mode != mode ||
+            guidance_state.mode_generation != mode_generation) {
             return;
         }
     }
@@ -1042,8 +1011,7 @@ void AutopilotFlightDirector::runScheduledModeTransition() {
     StatusCode result;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!refreshScheduledState(lock) || validateScheduledStateUnlocked() != StatusCode::OK ||
-            !AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_)) {
+        if (!refreshScheduledState(lock) || validateScheduledStateUnlocked() != StatusCode::OK) {
             return;
         }
         result = processFlightPhaseStateMachineUnlocked(scheduler_aircraft_state_);
@@ -1078,8 +1046,6 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     auto timingValidator = TimingValidation::getInstance().createValidator(
         "AutopilotFlightDirector", "processInputs");
     MODE_WCET_MEASURE_PATH(active_mode_, "processInputs");
-    const bool had_sensor_state = flight_phase_state_received_;
-
     // Record processing start time for pilot override detection
     timingValidator.recordPhase("input_processing_start");
 
@@ -1090,8 +1056,21 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
     // =========================================================================
     const auto validation_start = std::chrono::steady_clock::now();
-    const StatusCode sensor_validation_result = scheduled && scheduler_input_valid_
-        ? validateScheduledStateUnlocked() : validateSensorStateUnlocked(state);
+    const bool submitted_fused_sample =
+        !scheduled && !scheduler_state_source_ &&
+        state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    const bool rejected_fused_sample = submitted_fused_sample &&
+        ((!sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) ||
+         (scheduler_aircraft_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+          state.timestamp <= scheduler_aircraft_state_.timestamp));
+    if (rejected_fused_sample) {
+        invalidateScheduledApprovalUnlocked(
+            "Fused aircraft measurement is stale, future dated, or not newer than the accepted sample");
+    }
+    const StatusCode sensor_validation_result = rejected_fused_sample
+        ? StatusCode::ERROR_TIMING_VIOLATION
+        : scheduled && scheduler_input_valid_
+            ? validateScheduledStateUnlocked() : validateSensorStateUnlocked(state);
     const auto validation_time = std::chrono::steady_clock::now() - validation_start;
     const double validationTimeMs =
         std::chrono::duration<double, std::milli>(validation_time).count();
@@ -1099,15 +1078,14 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
         sensor_validation_result == StatusCode::OK &&
         isCriticalSensorStateValidForModeLogicUnlocked() &&
         AircraftStatePublisher::isFreshForControl(state);
-    if (!scheduled && !scheduler_state_source_ &&
-        (!scheduler_input_valid_ ||
-         scheduler_aircraft_state_.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
-         scheduler_aircraft_state_.timestamp <= state.timestamp)) {
-        scheduler_aircraft_state_ = state;
+    if (!scheduled && !scheduler_state_source_) {
         scheduler_pilot_input_ = PilotInputSample::simultaneous(pilot_input, validation_start);
         scheduler_pilot_input_.commands.valid = validPilotControls(pilot_input);
-        scheduler_input_valid_ = true;
-        scheduler_validation_ = last_sensor_validation_;
+        if (!rejected_fused_sample) {
+            scheduler_aircraft_state_ = state;
+            scheduler_input_valid_ = true;
+            scheduler_validation_ = last_sensor_validation_;
+        }
     }
     timingValidator.recordMetric("sensor_validation_time_ms", validationTimeMs);
 
@@ -1125,9 +1103,6 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
 
     timing_metrics_["sensor_validation_time_ms"] = validationTimeMs;
     timing_metrics_["sensor_data_confidence"] = last_sensor_validation_.overall_confidence;
-    if (sensor_state_valid && !had_sensor_state) {
-        updateStoredHandoverAttitudeUnlocked(state);
-    }
     timingValidator.recordPhase("sensor_input_validation_complete");
 
     StatusCode timing_result = StatusCode::OK;
@@ -1252,48 +1227,6 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     }
     timingValidator.recordPhase("handover_validation_update_complete");
     
-    // Check for automatic mode transitions
-    
-    // For example, if in CLIMB mode and we've reached or exceeded the target altitude,
-    // we should transition to ALTITUDE_HOLD
-    if (active_mode_ == AutopilotMode::CLIMB &&
-        hasConfiguredAltitudeCaptureTargetUnlocked()) {
-        double target_altitude = getModeTargetUnlocked(
-            AutopilotMode::ALTITUDE_HOLD,
-            std::numeric_limits<double>::quiet_NaN());
-        if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
-            state.altitude >= target_altitude) {
-            // We've reached our target altitude, transition to ALTITUDE_HOLD
-            const StatusCode transition_result =
-                performTransition(AutopilotMode::ALTITUDE_HOLD);
-            if (transition_result != StatusCode::OK) {
-                return transition_result;
-            }
-        }
-    }
-    
-    // Similarly for DESCENT mode
-    if (active_mode_ == AutopilotMode::DESCENT &&
-        hasConfiguredAltitudeCaptureTargetUnlocked()) {
-        double target_altitude = getModeTargetUnlocked(
-            AutopilotMode::ALTITUDE_HOLD,
-            std::numeric_limits<double>::quiet_NaN());
-        if (std::isfinite(target_altitude) && target_altitude > 0.0 &&
-            state.altitude <= target_altitude) {
-            // We've reached our target altitude, transition to ALTITUDE_HOLD
-            const StatusCode transition_result =
-                performTransition(AutopilotMode::ALTITUDE_HOLD);
-            if (transition_result != StatusCode::OK) {
-                return transition_result;
-            }
-        }
-    }
-
-    updateStoredHandoverAttitudeUnlocked(state);
-    
-    // Additional automatic mode transitions would be implemented here based on
-    // specific aircraft and autopilot requirements
-
     return timing_result == StatusCode::ERROR_TIMEOUT ? timing_result : StatusCode::OK;
 }
 
@@ -1530,115 +1463,40 @@ AutopilotMode AutopilotFlightDirector::getCurrentMode() const {
     return getActiveMode();
 }
 
-AircraftState AutopilotFlightDirector::buildModeEngagementStateUnlocked(
-    AutopilotMode mode) const {
-    if (scheduler_state_source_ && scheduler_input_valid_ && scheduler_validation_ &&
-        scheduler_validation_->all_valid && scheduler_validation_->critical_valid &&
-        AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_)) {
-        return scheduler_aircraft_state_;
-    }
-    if (flight_phase_state_received_) {
-        return previous_aircraft_state_;
+StatusCode AutopilotFlightDirector::buildModeEngagementStateUnlocked(
+    AircraftState& state) {
+    if (!scheduler_input_valid_ || !sensor_input_validator_) {
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
-    AircraftState state;
-    state.timestamp = std::chrono::steady_clock::now();
-    state.attitude = handover_state_.current_attitude;
-    state.pitch_rate = 0.0;
-    state.roll_rate = 0.0;
-    state.yaw_rate = 0.0;
-    state.nx = 0.0;
-    state.ny = 0.0;
-    state.nz = 1.0;
-    state.airspeed = 200.0;
-    state.altitude = 5000.0;
-    state.angle_of_attack = 2.0;
-    state.sideslip_angle = 0.0;
-    state.radar_altitude = state.altitude;
-    state.vertical_speed = 0.0;
-    state.ground_speed = state.airspeed;
-    state.track = state.attitude.yaw;
-    state.heading = state.attitude.yaw;
-    state.airspeed_reference = state.airspeed;
-    state.on_ground = false;
-    state.gear_down = false;
-    state.flaps_configured = false;
-    state.flap_position_deg = 0.0;
-    state.slat_position_deg = 0.0;
-    state.gear_extended = false;
-    state.environmental_condition = EnvironmentalCondition::CALM;
-    state.system_health = 1.0;
-    state.sensor_degradation = 0.0;
-    state.vmo = aircraft_config_.envelope_limits.max_speed_knots.hard_limit > 0.0
-        ? aircraft_config_.envelope_limits.max_speed_knots.hard_limit
-        : aircraft_config_.max_speed;
-    state.nav_valid = true;
-    state.localizer_captured = false;
-    state.glideslope_captured = false;
-    state.approach_captured = false;
-    state.engine_operating = true;
-    state.envelope_protection_active = false;
-    state.sensor_validity_flags = 0xFFFFU;
-    state.radio_altitude = state.radar_altitude;
-    state.sensor_status.aoa_primary_valid = false;
-    state.sensor_status.aoa_secondary_valid = false;
-    state.sensor_status.aoa_tertiary_valid = false;
-    state.sensor_status.aoa_primary_reading_available = false;
-    state.sensor_status.aoa_secondary_reading_available = false;
-    state.sensor_status.aoa_tertiary_reading_available = false;
-    state.sensor_status.aoa_computed_valid = true;
-    state.sensor_status.aoa_computed_deg = state.angle_of_attack;
-    state.sensor_status.airspeed_primary_valid = true;
-    state.sensor_status.airspeed_secondary_valid = true;
-    state.sensor_status.airspeed_standby_valid = true;
-    state.sensor_status.updateAggregateStatus();
-
-    state.flight_phase = getEngagementValidationPhase(mode);
-
-    switch (mode) {
-        case AutopilotMode::CLIMB:
-            state.vertical_speed = 1000.0;
-            state.flight_phase = FlightPhase::CLIMB;
-            break;
-        case AutopilotMode::DESCENT:
-            state.vertical_speed = -500.0;
-            state.flight_phase = FlightPhase::DESCENT;
-            break;
-        case AutopilotMode::APPROACH:
-        case AutopilotMode::APPROACH_LNAV:
-        case AutopilotMode::APPROACH_VNAV:
-            state.altitude = 3000.0;
-            state.radar_altitude = state.altitude;
-            state.radio_altitude = state.altitude;
-            state.airspeed = 140.0;
-            state.ground_speed = state.airspeed;
-            state.airspeed_reference = state.airspeed;
-            state.vertical_speed = -500.0;
-            state.flight_phase = FlightPhase::APPROACH;
-            break;
-        case AutopilotMode::GO_AROUND:
-        case AutopilotMode::WINDSHEAR_ESCAPE:
-            state.altitude = 2000.0;
-            state.radar_altitude = state.altitude;
-            state.radio_altitude = state.altitude;
-            state.airspeed = 160.0;
-            state.ground_speed = state.airspeed;
-            state.airspeed_reference = state.airspeed;
-            state.flight_phase = FlightPhase::EMERGENCY;
-            break;
-        default:
-            break;
+    if (validateScheduledStateUnlocked() != StatusCode::OK) {
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
-    return state;
+    state = scheduler_aircraft_state_;
+    return StatusCode::OK;
 }
 
 StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Check if the transition is valid
-    if (!isTransitionValid(active_mode_, mode)) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (static_cast<uint32_t>(mode) >= static_cast<uint32_t>(AutopilotMode::NUM_MODES)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    if (!beginModeSelectionUnlocked(mode, lock)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    // A request can precede the first observation. Engagement always requires one.
+    if (mode != AutopilotMode::NONE && scheduler_input_valid_) {
+        if (validateScheduledStateUnlocked() != StatusCode::OK) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        const FlightPhase validation_phase = flight_phase_context_authoritative_
+            ? flight_phase_context_.current_phase
+            : scheduler_aircraft_state_.flight_phase;
+        if (!isTransitionValid(active_mode_, mode, validation_phase)) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
     }
     
     // Check if we can initiate a new mode request (minimum delay enforcement)
@@ -1658,8 +1516,23 @@ StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
     return StatusCode::OK;
 }
 
+bool AutopilotFlightDirector::beginModeSelectionUnlocked(
+    AutopilotMode mode, std::unique_lock<std::mutex>& lock) {
+    const auto request = ++mode_request_sequence_;
+    pending_mode_request_ = {};
+    if (mode == AutopilotMode::NONE || !scheduler_state_source_) {
+        return true;
+    }
+    // Reading the FCC releases the director lock. A disconnect or a newer
+    // selection during that read takes precedence over this request.
+    return refreshScheduledState(lock) && request == mode_request_sequence_;
+}
+
 StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!beginModeSelectionUnlocked(mode, lock)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
     return engageModeUnlocked(mode);
 }
 
@@ -1674,17 +1547,6 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     // Record engagement start time for metrics
     auto engagement_start_time = std::chrono::steady_clock::now();
     timingValidator.recordPhase("validation_start");
-
-    if (mode != AutopilotMode::NONE &&
-        pilot_override_active_ &&
-        active_mode_ == AutopilotMode::NONE &&
-        override_manager_) {
-        StatusCode clear_override_result = override_manager_->clearOverride();
-        if (clear_override_result != StatusCode::OK) {
-            return clear_override_result;
-        }
-        pilot_override_active_ = false;
-    }
 
     const bool approach_mode_replacement =
         (active_mode_ == AutopilotMode::APPROACH &&
@@ -1713,21 +1575,45 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
         vertical_mode_replacement || windshear_escape_replacement ||
         fms_mode_replacement;
 
-    const bool using_fabricated_state = !flight_phase_state_received_;
-    const AircraftState current_state =
-        buildModeEngagementStateUnlocked(mode);
-    timing_metrics_["mode_engagement_state_fabricated"] =
-        using_fabricated_state ? 1.0 : 0.0;
+    AircraftState current_state;
+    if (mode != AutopilotMode::NONE) {
+        const StatusCode state_result =
+            buildModeEngagementStateUnlocked(current_state);
+        if (state_result != StatusCode::OK) {
+            return state_result;
+        }
+    }
 
-    initializeEngagementTargetUnlocked(mode, current_state);
+    const FlightPhase engagement_phase = flight_phase_context_authoritative_
+        ? flight_phase_context_.current_phase
+        : current_state.flight_phase;
+
+    const bool fms_lateral = isFMSLateralMode(mode);
+    const bool fms_vertical = isFMSVerticalMode(mode);
+    if ((fms_lateral || fms_vertical) && fms_integration_ &&
+        !fms_integration_->hasRequiredExternalGuidance(fms_lateral, fms_vertical)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    if (mode != AutopilotMode::NONE && pilot_override_active_ &&
+        active_mode_ == AutopilotMode::NONE && override_manager_) {
+        const StatusCode clear_override_result = override_manager_->clearOverride();
+        if (clear_override_result != StatusCode::OK) {
+            return clear_override_result;
+        }
+        pilot_override_active_ = false;
+    }
 
     if (mode != AutopilotMode::NONE) {
+        const auto target_status = initializeEngagementTargetUnlocked(mode, current_state);
+        if (target_status != StatusCode::OK) {
+            return target_status;
+        }
         const auto configured_target = explicit_mode_targets_.find(mode);
         const bool has_explicit_target =
             configured_target != explicit_mode_targets_.end() &&
             configured_target->second;
-        const bool target_required =
-            !isFMSLateralMode(mode) && !isFMSVerticalMode(mode);
+        const bool target_required = !fms_lateral && !fms_vertical;
         if ((target_required || has_explicit_target) &&
             !isModeTargetUsableUnlocked(mode)) {
             return StatusCode::ERROR_INVALID_PARAMETER;
@@ -1742,12 +1628,15 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     // rather than just detection (after attempt).
     // AP_REQUIREMENT_TRACE: SR-AFDM-06, SR-AFDM-03, FR-AFDM-05
     // =========================================================================
-    if (mode_engagement_interlock_ && mode_engagement_interlock_->isInitialized()) {
+    if (mode != AutopilotMode::NONE) {
+        if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized()) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
         // Evaluate ALL engagement interlocks atomically BEFORE any mode change
         InterlockResult interlock_result = mode_engagement_interlock_->evaluateEngagementInterlocks(
             mode,
             safe_mode_replacement ? AutopilotMode::NONE : active_mode_,
-            getEngagementValidationPhase(mode),
+            engagement_phase,
             current_state,
             pilot_override_active_);
 
@@ -1791,7 +1680,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     }
 
     // Check if the transition is valid
-    if (!isTransitionValid(active_mode_, mode)) {
+    if (!isTransitionValid(active_mode_, mode, engagement_phase)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     timingValidator.recordPhase("transition_validation_complete");
@@ -1826,7 +1715,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
 
         // Also check flight phase conflict
         ConflictDetectionResult phase_conflict = mode_conflict_detector_->checkFlightPhaseConflict(
-            mode, getEngagementValidationPhase(mode));
+            mode, engagement_phase);
 
         if (phase_conflict.conflict_detected) {
             std::cerr << "[SR-AFDM-03] Mode engagement blocked due to flight phase conflict: "
@@ -1854,11 +1743,14 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
         timingValidator.recordPhase("envelope_constraint_validation_complete");
     }
     
-    // Enhanced ±5° attitude change limit validation during mode transition per DO-178C Section 2.2
-    // Get current aircraft attitude for baseline validation
-    Attitude pre_transition_attitude = handover_state_.current_attitude;
-    
-    // Perform the mode transition with timing tracking
+    // The baseline must come from the same observation as the interlocks.
+    if (mode != AutopilotMode::NONE) {
+        if (!sensor_input_validator_->isSampleCurrent(current_state)) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        updateStoredHandoverAttitudeUnlocked(current_state);
+    }
+    const Attitude pre_transition_attitude = handover_state_.current_attitude;
     StatusCode result = performTransition(mode);
     timingValidator.recordPhase("mode_transition_complete");
 
@@ -1874,9 +1766,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
             formal_phase == FlightPhase::LANDING) {
             FlightPhaseEventContext context;
             context.event = FlightPhaseEvent::GO_AROUND_INITIATED;
-            context.aircraft_state = flight_phase_state_received_
-                ? previous_aircraft_state_
-                : stateForManualPhaseEvent(context.event);
+            context.aircraft_state = current_state;
             context.event_time = std::chrono::steady_clock::now();
             context.event_source = "engageMode";
             context.is_automatic = false;
@@ -2015,7 +1905,10 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
 }
 
 StatusCode AutopilotFlightDirector::requestModeChange(AutopilotMode mode) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!beginModeSelectionUnlocked(mode, lock)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
     // A pending automatic request cannot clear a pilot disconnect or replace an escape.
     if (mode == AutopilotMode::GO_AROUND && coupled_go_around_source_ &&
         active_mode_ != mode && !isCoupledApproachMode(active_mode_)) {
@@ -2200,12 +2093,12 @@ InterlockResult AutopilotFlightDirector::evaluateEngagementInterlocks(
 
     if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized()) {
         InterlockResult result;
-        result.status = InterlockStatus::CLEARED;
-        result.engagement_permitted = true;
+        result.status = InterlockStatus::BLOCKED_SYSTEM_FAULT;
+        result.engagement_permitted = false;
         result.requested_mode = requested_mode;
         result.current_mode = active_mode_;
         result.current_phase = flight_phase_context_.current_phase;
-        result.blocking_reasons.push_back("Interlock system not initialized, defaulting to permit");
+        result.blocking_reasons.push_back("Interlock system is unavailable");
         return result;
     }
 
@@ -2310,6 +2203,37 @@ StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
 }
 
 void AutopilotFlightDirector::setActiveModeUnlocked(AutopilotMode mode) {
+    ++mode_request_sequence_;
+    if (active_mode_ != mode && (isFMSLateralMode(active_mode_) || isFMSVerticalMode(active_mode_))) {
+        // A computed reference belongs to the old navigation mode. Retaining it
+        // as a pilot selection can block engagement on a revised route.
+        for (auto it = mode_target_records_.begin(); it != mode_target_records_.end();) {
+            if (it->second.source == ModeTargetSource::FMS && it->second.fms_plan_version &&
+                (isFMSLateralMode(it->first) || isFMSVerticalMode(it->first))) {
+                explicit_mode_targets_.erase(it->first);
+                mode_targets_.erase(it->first);
+                it = mode_target_records_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (active_mode_ != mode && mode_generation_ < std::numeric_limits<uint64_t>::max()) {
+        ++mode_generation_;
+    }
+    if (mode == AutopilotMode::NONE) {
+        pending_mode_request_ = {};
+        if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
+            mode_transition_handler_->abortTransition("Autopilot disengaged");
+        }
+        if (handover_state_.handover_in_progress) {
+            if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+                handover_validator_->abortHandover("Autopilot disengaged");
+            }
+            handover_state_.handover_in_progress = false;
+            handover_state_.validation_passed = false;
+        }
+    }
     if (active_mode_ == AutopilotMode::DESCENT && mode != active_mode_ && fcc_command_interface_) {
         fcc_command_interface_->selectEmergencyBank(this, 0.0);
     }
@@ -2356,9 +2280,16 @@ void AutopilotFlightDirector::releaseCoupledGoAroundReference(const CoupledGoAro
 
 StatusCode AutopilotFlightDirector::completeCoupledGoAround(
     const CoupledGoAroundSystem* source, AutopilotMode next_mode, Feet captured_altitude) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (coupled_go_around_source_ != source || active_mode_ != AutopilotMode::GO_AROUND ||
-        (next_mode != AutopilotMode::ALTITUDE_HOLD && next_mode != AutopilotMode::CLIMB)) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (next_mode != AutopilotMode::ALTITUDE_HOLD && next_mode != AutopilotMode::CLIMB) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (scheduler_state_source_ &&
+        (!refreshScheduledState(lock) ||
+         validateScheduledStateUnlocked() != StatusCode::OK)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    if (coupled_go_around_source_ != source || active_mode_ != AutopilotMode::GO_AROUND) {
         return StatusCode::ERROR_INVALID_MODE;
     }
     if (next_mode == AutopilotMode::ALTITUDE_HOLD) {
@@ -2397,6 +2328,21 @@ StatusCode AutopilotFlightDirector::setVNAVGuidance(
     if (!isFMSVerticalMode(active_mode_)) {
         return StatusCode::ERROR_INVALID_MODE;
     }
+    auto version = guidance.plan_version;
+    if (guidance.external_source) {
+        if (!version || version->revision == 0U) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+        timestamp = guidance.timestamp;
+    } else {
+        // A local VNAV calculation belongs to the current local plan only.
+        if (!version && fms_integration_) {
+            version = fms_integration_->getActivePlanVersion();
+        }
+        if (version && version->revision != 0U) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+    }
     if (!guidance.guidance_valid ||
         !isModeTargetRecordUsableUnlocked(
             AutopilotMode::VERTICAL_SPEED, guidance.target_vertical_speed,
@@ -2404,9 +2350,11 @@ StatusCode AutopilotFlightDirector::setVNAVGuidance(
         return StatusCode::ERROR_DATA_INVALID;
     }
     const StatusCode result = setModeTargetUnlocked(
-        active_mode_, guidance.target_altitude, ModeTargetSource::FMS, timestamp);
+        active_mode_, guidance.target_altitude, ModeTargetSource::FMS, timestamp,
+        ModeTargetKind::UNSPECIFIED, version);
     if (result == StatusCode::OK) {
         fms_vertical_guidance_ = guidance;
+        fms_vertical_guidance_->plan_version = version;
         fms_vertical_guidance_timestamp_ = timestamp;
     }
     return result;
@@ -2433,7 +2381,8 @@ StatusCode AutopilotFlightDirector::setModeTarget(
     const ModeTarget& target) {
     std::lock_guard<std::mutex> lock(mutex_);
     return setModeTargetUnlocked(
-        mode, target.value, target.source, target.timestamp, target.kind);
+        mode, target.value, target.source, target.timestamp, target.kind,
+        target.fms_plan_version);
 }
 
 ModeTargetValidation AutopilotFlightDirector::validateModeTarget(
@@ -2742,9 +2691,9 @@ ModeTargetValidation AutopilotFlightDirector::validateModeTargetUnlocked(
         return result;
     }
 
-    if (target.timestamp == TimePoint{}) {
+    if (target.timestamp <= TimePoint{}) {
         result.status = ModeTargetValidity::INVALID_TIMESTAMP;
-        result.reason = "Target timestamp is not set";
+        result.reason = "Target timestamp must be positive";
         return result;
     }
 
@@ -2770,6 +2719,17 @@ ModeTargetValidation AutopilotFlightDirector::validateModeTargetUnlocked(
         }
     }
 
+    if (target.source == ModeTargetSource::FMS && target.fms_plan_version) {
+        const auto axis = target_kind == ModeTargetKind::HEADING
+            ? FMSGuidanceAxis::LATERAL : FMSGuidanceAxis::VERTICAL;
+        if (!fms_integration_ || !fms_integration_->isGuidanceCurrent(
+                *target.fms_plan_version, axis, target.timestamp)) {
+            result.status = ModeTargetValidity::STALE;
+            result.reason = "Guidance is no longer current for the active flight plan";
+            return result;
+        }
+    }
+
     result.valid = true;
     result.status = ModeTargetValidity::VALID;
     result.reason = "Target is valid";
@@ -2781,7 +2741,8 @@ StatusCode AutopilotFlightDirector::setModeTargetUnlocked(
     double target_value,
     ModeTargetSource source,
     TimePoint timestamp,
-    ModeTargetKind kind) {
+    ModeTargetKind kind,
+    std::optional<FMSPlanVersion> fms_plan_version) {
     if ((source == ModeTargetSource::FMS ||
          source == ModeTargetSource::AIRCRAFT_STATE) &&
         timestamp == TimePoint{}) {
@@ -2797,6 +2758,7 @@ StatusCode AutopilotFlightDirector::setModeTargetUnlocked(
     candidate.source = source;
     candidate.timestamp = target_time;
     candidate.kind = kind;
+    candidate.fms_plan_version = fms_plan_version;
 
     const ModeTargetValidation validation = validateModeTargetUnlocked(
         mode, candidate, std::chrono::steady_clock::now());
@@ -2840,12 +2802,34 @@ bool AutopilotFlightDirector::isModeTargetUsableUnlocked(
         mode, default_target, std::chrono::steady_clock::now()).valid;
 }
 
+bool AutopilotFlightDirector::hasCurrentFMSLateralGuidanceUnlocked() const {
+    return fms_lateral_guidance_ && fms_lateral_guidance_->guidance_valid &&
+           isModeTargetRecordUsableUnlocked(
+               AutopilotMode::HEADING_HOLD, fms_lateral_guidance_->target_heading,
+               ModeTargetSource::FMS, fms_lateral_guidance_timestamp_,
+               fms_lateral_guidance_->plan_version);
+}
+
+bool AutopilotFlightDirector::hasCurrentFMSVerticalGuidanceUnlocked() const {
+    // Altitude and vertical speed come from one frame with one validity interval.
+    return fms_vertical_guidance_ && fms_vertical_guidance_->guidance_valid &&
+           isModeTargetRecordUsableUnlocked(
+               AutopilotMode::VERTICAL_SPEED, fms_vertical_guidance_->target_vertical_speed,
+               ModeTargetSource::FMS, fms_vertical_guidance_timestamp_) &&
+           isModeTargetRecordUsableUnlocked(
+               AutopilotMode::ALTITUDE_HOLD, fms_vertical_guidance_->target_altitude,
+               ModeTargetSource::FMS, fms_vertical_guidance_timestamp_,
+               fms_vertical_guidance_->plan_version);
+}
+
 bool AutopilotFlightDirector::isModeTargetRecordUsableUnlocked(
     AutopilotMode mode,
     double value,
     ModeTargetSource source,
-    TimePoint timestamp) const {
+    TimePoint timestamp,
+    std::optional<FMSPlanVersion> fms_plan_version) const {
     ModeTarget target;
+    target.fms_plan_version = fms_plan_version;
     target.value = value;
     target.source = source;
     target.timestamp = timestamp;
@@ -2910,15 +2894,18 @@ bool AutopilotFlightDirector::hasConfiguredAltitudeCaptureTargetUnlocked() const
         std::chrono::steady_clock::now()).valid;
 }
 
-void AutopilotFlightDirector::initializeEngagementTargetUnlocked(
+StatusCode AutopilotFlightDirector::initializeEngagementTargetUnlocked(
     AutopilotMode mode,
     const AircraftState& state) {
-    const auto configured = explicit_mode_targets_.find(mode);
-    if (configured != explicit_mode_targets_.end() && configured->second) {
-        return;
+    // A hold captures the current measurement on each new engagement.
+    // An explicit selection, including zero, takes precedence.
+    const auto configured = mode_target_records_.find(mode);
+    if (configured != mode_target_records_.end() &&
+        (configured->second.source != ModeTargetSource::AIRCRAFT_STATE || active_mode_ == mode)) {
+        return StatusCode::OK;
     }
 
-    double value = std::numeric_limits<double>::quiet_NaN();
+    double value;
     switch (mode) {
         case AutopilotMode::ALTITUDE_HOLD:
         case AutopilotMode::APPROACH:
@@ -2943,16 +2930,11 @@ void AutopilotFlightDirector::initializeEngagementTargetUnlocked(
                 : state.airspeed;
             break;
         default:
-            return;
+            return StatusCode::OK;
     }
 
-    if (std::isfinite(value)) {
-        const TimePoint timestamp = state.timestamp == TimePoint{}
-            ? std::chrono::steady_clock::now()
-            : state.timestamp;
-        setModeTargetUnlocked(
-            mode, value, ModeTargetSource::AIRCRAFT_STATE, timestamp);
-    }
+    return setModeTargetUnlocked(
+        mode, value, ModeTargetSource::AIRCRAFT_STATE, state.timestamp);
 }
 
 double AutopilotFlightDirector::getModeTarget(AutopilotMode mode) const {
@@ -2961,13 +2943,18 @@ double AutopilotFlightDirector::getModeTarget(AutopilotMode mode) const {
     return getModeTargetUnlocked(mode);
 }
 
-bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, AutopilotMode to_mode) const {
+bool AutopilotFlightDirector::isTransitionValid(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode,
+    FlightPhase validation_phase) const {
     // If transitioning to the same mode, it's always valid
     if (from_mode == to_mode) {
         return true;
     }
-    
-    const FlightPhase validation_phase = getEngagementValidationPhase(to_mode);
+
+    if (to_mode == AutopilotMode::NONE) {
+        return true;
+    }
 
     // Check if the target mode is valid for the phase used by engagement validation
     if (!isModeValidForPhase(to_mode, validation_phase)) {
@@ -2977,10 +2964,7 @@ bool AutopilotFlightDirector::isTransitionValid(AutopilotMode from_mode, Autopil
     // Look up the transition in the valid transitions table
     for (const auto& transition : valid_transitions_) {
         if (transition.from_mode == from_mode && transition.to_mode == to_mode) {
-            if (transition.valid_phase == validation_phase ||
-                transition.valid_phase == FlightPhase::EMERGENCY) {
-                return transition.is_valid;
-            }
+            return transition.is_valid;
         }
     }
     
@@ -2996,14 +2980,10 @@ StatusCode AutopilotFlightDirector::configureFMSMode(AutopilotMode mode) {
         return StatusCode::OK;
     }
 
-    const bool fms_plan_available =
-        fms_integration_->getCurrentFlightPlan().has_value();
     const bool approach_mode =
         mode == AutopilotMode::APPROACH_LNAV ||
         mode == AutopilotMode::APPROACH_VNAV;
-    if (approach_mode &&
-        (lateral_required || vertical_required) &&
-        !fms_plan_available) {
+    if (approach_mode && !fms_integration_->getActivePlanVersion()) {
         const StatusCode lateral_status =
             fms_integration_->setLNAVEnabled(false);
         const StatusCode vertical_status =
@@ -3184,7 +3164,13 @@ void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool ac
 }
 
 StatusCode AutopilotFlightDirector::processTimingEnforcement() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (scheduler_state_source_ && pending_mode_request_.is_pending &&
+        pending_mode_request_.requested_mode != AutopilotMode::NONE) {
+        if (refreshScheduledState(lock)) {
+            validateScheduledStateUnlocked();
+        }
+    }
     return processTimingEnforcementUnlocked();
 }
 
@@ -3230,12 +3216,6 @@ StatusCode AutopilotFlightDirector::processPendingModeRequests() {
         return StatusCode::ERROR_TIMEOUT;
     }
     
-    if (scheduler_state_source_ && pending_mode_request_.requested_mode != AutopilotMode::NONE &&
-        (!scheduler_input_valid_ || !scheduler_validation_ || !scheduler_validation_->all_valid ||
-         !scheduler_validation_->critical_valid ||
-         !AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_))) {
-        return StatusCode::ERROR_INVALID_STATE;
-    }
     // Attempt to complete the mode engagement
     StatusCode result = engageModeUnlocked(pending_mode_request_.requested_mode);
     
@@ -3357,6 +3337,7 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const Aircraf
 StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
     const AircraftState& state) {
     // The caller holds mutex_ and has accepted the sensor state.
+    updateStoredHandoverAttitudeUnlocked(state);
 
     // DR-AFDM-01: Use formal state machine when enabled
     // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
@@ -3781,7 +3762,7 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
         AutopilotMode::ALTITUDE_HOLD,
         std::numeric_limits<double>::quiet_NaN());
     if (!std::isfinite(configured_target_altitude) ||
-        configured_target_altitude <= 0.0) {
+        configured_target_altitude < 0.0) {
         // No valid target altitude set
         return StatusCode::OK;
     }
@@ -3793,7 +3774,7 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
     // Evaluate CLIMB to ALTITUDE_HOLD transition
     if (active_mode_ == AutopilotMode::CLIMB && altitude_capture_config_.auto_climb_to_altitude_hold_enabled) {
         // Check if we should trigger automatic transition
-        if (isAltitudeCaptureConditionMet(current_altitude, target_altitude, vertical_speed, true)) {
+        if (isAltitudeCaptureConditionMet(state, target_altitude)) {
             // Log the automatic transition for certification (DR-AFDM-02)
             std::ostringstream log_msg;
             log_msg << "FR-AFDM-04: Automatic CLIMB to ALTITUDE_HOLD transition triggered. "
@@ -3856,7 +3837,7 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
     // Evaluate DESCENT to ALTITUDE_HOLD transition
     if (active_mode_ == AutopilotMode::DESCENT && altitude_capture_config_.auto_descent_to_altitude_hold_enabled) {
         // Check if we should trigger automatic transition
-        if (isAltitudeCaptureConditionMet(current_altitude, target_altitude, vertical_speed, false)) {
+        if (isAltitudeCaptureConditionMet(state, target_altitude)) {
             // Log the automatic transition for certification (DR-AFDM-02)
             std::ostringstream log_msg;
             log_msg << "FR-AFDM-04: Automatic DESCENT to ALTITUDE_HOLD transition triggered. "
@@ -3897,46 +3878,25 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
 }
 
 bool AutopilotFlightDirector::isAltitudeCaptureConditionMet(
-    Feet current_altitude,
-    Feet target_altitude,
-    double vertical_speed,
-    bool is_climbing) const {
-    // Note: No mutex lock here as this is called from methods that already have the lock
-
-    // Calculate distance to target
-    Feet distance_to_target = is_climbing ?
-        (target_altitude - current_altitude) :
-        (current_altitude - target_altitude);
-
-    // Check if we are within level off threshold (approaching the target)
-    if (distance_to_target > altitude_capture_config_.level_off_threshold_ft) {
+    const AircraftState& state, Feet target_altitude) const {
+    // A distant target behind the aircraft cannot be treated as a small overshoot.
+    const double distance = std::abs(state.altitude - target_altitude);
+    const double speed = std::abs(state.vertical_speed);
+    const auto& capture = altitude_capture_config_;
+    const bool closing_slowly = speed <= capture.vertical_speed_threshold_fpm ||
+        (distance <= capture.hysteresis_band_ft &&
+         speed < 2.0 * capture.vertical_speed_threshold_fpm);
+    if (!(distance <= capture.level_off_threshold_ft) || !closing_slowly) {
         return false;
     }
 
-    // For climbing, distance should be positive but small; for descending, same logic
-    // If we've passed the target (overshooting), still capture
-    if (distance_to_target < -altitude_capture_config_.hysteresis_band_ft) {
-        // Significantly past target, still trigger capture to correct
-        return true;
-    }
-
-    // Check if vertical speed is reducing (rate of closure)
-    // For climb: VS should be positive but decreasing
-    // For descent: VS should be negative but increasing (becoming less negative)
-    double abs_vertical_speed = std::abs(vertical_speed);
-
-    // If vertical speed is below threshold, capture is confirmed
-    if (abs_vertical_speed <= altitude_capture_config_.vertical_speed_threshold_fpm) {
-        return true;
-    }
-
-    // Additional check: if within hysteresis band and VS is reasonable
-    if (std::abs(distance_to_target) <= altitude_capture_config_.hysteresis_band_ft &&
-        abs_vertical_speed < altitude_capture_config_.vertical_speed_threshold_fpm * 2.0) {
-        return true;
-    }
-
-    return false;
+    // As in manual capture, the hold replaces climb or descent.
+    const FlightPhase phase = flight_phase_context_authoritative_
+        ? flight_phase_context_.current_phase : state.flight_phase;
+    return mode_engagement_interlock_ && mode_engagement_interlock_->isInitialized() &&
+           mode_engagement_interlock_->evaluateEngagementInterlocks(
+               AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NONE, phase, state,
+               pilot_override_active_).engagement_permitted;
 }
 
 bool AutopilotFlightDirector::meetsTransitionCriteria(const AircraftState& state, const FlightPhaseTransition& transition) const {
@@ -4029,39 +3989,6 @@ bool AutopilotFlightDirector::isModeValidForPhase(AutopilotMode mode, FlightPhas
     }
     
     return false;  // If phase not found, no modes are valid
-}
-
-FlightPhase AutopilotFlightDirector::getEngagementValidationPhase(AutopilotMode mode) const {
-    if (flight_phase_context_authoritative_ ||
-        (flight_phase_state_received_ && flight_phase_context_.current_phase != FlightPhase::TAXI)) {
-        return flight_phase_context_.current_phase;
-    }
-
-    switch (mode) {
-        case AutopilotMode::CLIMB:
-            return FlightPhase::CLIMB;
-        case AutopilotMode::DESCENT:
-            return FlightPhase::DESCENT;
-        case AutopilotMode::APPROACH:
-        case AutopilotMode::APPROACH_LNAV:
-        case AutopilotMode::APPROACH_VNAV:
-            return FlightPhase::APPROACH;
-        case AutopilotMode::GO_AROUND:
-        case AutopilotMode::WINDSHEAR_ESCAPE:
-            return FlightPhase::EMERGENCY;
-        case AutopilotMode::LANDING:
-        case AutopilotMode::AUTOLAND:
-            return FlightPhase::LANDING;
-        case AutopilotMode::ALTITUDE_HOLD:
-        case AutopilotMode::HEADING_HOLD:
-        case AutopilotMode::NAVIGATION:
-        case AutopilotMode::LNAV:
-        case AutopilotMode::VNAV:
-        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
-        case AutopilotMode::NONE:
-        default:
-            return FlightPhase::CRUISE;
-    }
 }
 
 // Advanced Pilot Override Implementation
@@ -4237,7 +4164,7 @@ bool AutopilotFlightDirector::isFCCCommandInterfaceConnected() const {
     return fcc_command_interface_ != nullptr;
 }
 
-StatusCode AutopilotFlightDirector::validateModeStatusIntegrity(
+StatusCode AutopilotFlightDirector::validateModeStatusIntegrityUnlocked(
     AutopilotMode active_vertical_mode,
     AutopilotMode active_lateral_mode,
     AutopilotMode armed_vertical_mode,
@@ -4266,14 +4193,11 @@ StatusCode AutopilotFlightDirector::validateModeStatusIntegrity(
         result = mode_status_integrity_validator_->validateReceivedMessage(message);
     }
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        last_mode_status_message_ = message;
-        last_mode_status_integrity_status_ = result;
-        timing_metrics_["mode_status_integrity_validations"] += 1.0;
-        if (result != StatusCode::OK) {
-            timing_metrics_["mode_status_integrity_failures"] += 1.0;
-        }
+    last_mode_status_message_ = message;
+    last_mode_status_integrity_status_ = result;
+    timing_metrics_["mode_status_integrity_validations"] += 1.0;
+    if (result != StatusCode::OK) {
+        timing_metrics_["mode_status_integrity_failures"] += 1.0;
     }
 
     return result;
@@ -4299,7 +4223,7 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         return StatusCode::NOT_CONFIGURED;
     }
 
-    if (state.current_mode != AutopilotMode::NONE && state.current_mode != active_mode) {
+    if (state.current_mode != active_mode) {
         return StatusCode::ERROR_INVALID_MODE;
     }
     if (!std::isfinite(state.target_altitude) || !std::isfinite(state.selected_altitude) ||
@@ -4310,28 +4234,11 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         !std::isfinite(state.selected_speed)) {
         return StatusCode::ERROR_DATA_INVALID;
     }
-    const auto selectTarget = [](double target, double selected) {
-        return target != 0.0 ? target : selected;
-    };
     const AutopilotModeAxes reported_axes = getAutopilotModeAxes(active_mode);
 
     AFDMFCCCommandContext context;
-    if (state.altitude_target_available) {
-        context.target_altitude_ft = selectTarget(state.target_altitude, state.selected_altitude);
-    }
-    if (state.heading_target_available) {
-        context.target_heading_deg = selectTarget(state.target_heading, state.selected_heading);
-        if (context.target_heading_deg < 0.0 || context.target_heading_deg >= 360.0) {
-            return StatusCode::ERROR_DATA_INVALID;
-        }
-    }
-    if (state.vertical_speed_target_available) {
-        context.target_vertical_speed_fpm = selectTarget(
-            state.target_vertical_speed, state.selected_vertical_speed);
-    }
-    context.target_airspeed_kts = selectTarget(
-        state.target_airspeed != 0.0 ? state.target_airspeed : state.target_speed,
-        state.selected_speed);
+    context.target_airspeed_kts = state.target_airspeed != 0.0 ? state.target_airspeed :
+        (state.target_speed != 0.0 ? state.target_speed : state.selected_speed);
     context.autopilot_engaged = state.engaged || active_mode != AutopilotMode::NONE;
     context.flight_director_active = state.fd_active || state.flight_director_on;
     context.active_vertical_mode = state.vertical_mode;
@@ -4347,50 +4254,27 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         (context.active_lateral_mode == AutopilotMode::GO_AROUND) != go_around) {
         return StatusCode::ERROR_INVALID_MODE;
     }
+
+    if (state.altitude_target_available) {
+        context.target_altitude_ft = state.target_altitude;
+    }
+    if (state.heading_target_available) {
+        context.target_heading_deg = state.target_heading;
+        if (state.target_heading < 0.0 || state.target_heading >= 360.0) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+    }
+    if (state.vertical_speed_target_available) {
+        context.target_vertical_speed_fpm = state.target_vertical_speed;
+    }
+
     context.armed_vertical_mode = state.armed_vertical_mode;
     context.armed_lateral_mode = state.armed_lateral_mode;
     context.current_flight_phase = state.current_flight_phase;
     context.autothrottle_engaged = state.at_active;
     context.mode_transition_in_progress = state.mode_transition_in_progress;
 
-    // Zero is a valid selected heading, altitude or vertical speed.
-    if (state.heading_target_available &&
-        (context.active_lateral_mode == AutopilotMode::HEADING_HOLD ||
-         isFMSLateralMode(context.active_lateral_mode))) {
-        context.flags |= AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID;
-    }
-    if (state.altitude_target_available &&
-        (context.active_vertical_mode == AutopilotMode::ALTITUDE_HOLD ||
-         isFMSVerticalMode(context.active_vertical_mode))) {
-        context.flags |= AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID;
-    }
-    if (state.vertical_speed_target_available &&
-        (context.active_vertical_mode == AutopilotMode::VERTICAL_SPEED ||
-         context.active_vertical_mode == AutopilotMode::CLIMB ||
-         context.active_vertical_mode == AutopilotMode::DESCENT ||
-         isFMSVerticalMode(context.active_vertical_mode))) {
-        context.flags |= AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID;
-    }
-
-    ModeStatusMessage mode_status_message;
-    const StatusCode mode_status_result = validateModeStatusIntegrity(
-        context.active_vertical_mode,
-        context.active_lateral_mode,
-        context.armed_vertical_mode,
-        context.armed_lateral_mode,
-        context.autopilot_engaged,
-        context.flight_director_active,
-        context.current_flight_phase,
-        context.autothrottle_engaged,
-        context.mode_transition_in_progress,
-        mode_status_message);
-    if (mode_status_result != StatusCode::OK) {
-        return mode_status_result;
-    }
-    context.mode_status_valid = true;
-
-    // Preserve the wire format while transmitting only director guidance.
-    ControlCommands guidance;
+    AFDMGuidanceCommands guidance;
     guidance.pitch = commands.pitch;
     guidance.roll = commands.roll;
     guidance.yaw = commands.yaw;
@@ -4405,10 +4289,43 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     if (fcc_command_interface_ != command_interface) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
-    if (active_mode_ != active_mode &&
-        (active_mode_ != AutopilotMode::NONE || (go_around && mode_transition_has_occurred_))) {
+    if (mode_generation_ == std::numeric_limits<uint64_t>::max()) {
+        return StatusCode::ERROR_SEQUENCE_GAP;
+    }
+    if (state.mode_generation != mode_generation_ || active_mode_ != active_mode) {
         return StatusCode::ERROR_INVALID_MODE;
     }
+    // A plan can change after the scheduled task takes its director snapshot.
+    if (isFMSLateralMode(active_mode) && state.heading_target_available &&
+        (!hasCurrentFMSLateralGuidanceUnlocked() ||
+         state.fms_plan_version != fms_lateral_guidance_->plan_version ||
+         state.target_heading != fms_lateral_guidance_->target_heading)) {
+        return StatusCode::ERROR_DATA_STALE;
+    }
+    if (isFMSVerticalMode(active_mode) &&
+        (state.altitude_target_available || state.vertical_speed_target_available) &&
+        (!hasCurrentFMSVerticalGuidanceUnlocked() ||
+         state.fms_plan_version != fms_vertical_guidance_->plan_version ||
+         state.target_altitude != fms_vertical_guidance_->target_altitude ||
+         state.target_vertical_speed != fms_vertical_guidance_->target_vertical_speed)) {
+        return StatusCode::ERROR_DATA_STALE;
+    }
+    ModeStatusMessage mode_status_message;
+    const StatusCode mode_status_result = validateModeStatusIntegrityUnlocked(
+        context.active_vertical_mode,
+        context.active_lateral_mode,
+        context.armed_vertical_mode,
+        context.armed_lateral_mode,
+        context.autopilot_engaged,
+        context.flight_director_active,
+        context.current_flight_phase,
+        context.autothrottle_engaged,
+        context.mode_transition_in_progress,
+        mode_status_message);
+    if (mode_status_result != StatusCode::OK) {
+        return mode_status_result;
+    }
+    context.mode_status_valid = true;
     if (go_around) {
         // A mode only publication uses the same selected reference as a scheduled cue.
         if (!go_around_reference_.valid() || !std::isfinite(commands.pitch) ||
@@ -4510,13 +4427,7 @@ double AutopilotFlightDirector::resolveApproachTargetHeading(
             std::numeric_limits<double>::quiet_NaN()));
     }
 
-    if (fms_lateral_guidance_ &&
-        fms_lateral_guidance_->guidance_valid &&
-        isModeTargetRecordUsableUnlocked(
-            AutopilotMode::HEADING_HOLD,
-            fms_lateral_guidance_->target_heading,
-            ModeTargetSource::FMS,
-            fms_lateral_guidance_timestamp_)) {
+    if (hasCurrentFMSLateralGuidanceUnlocked()) {
         return normalize_heading(fms_lateral_guidance_->target_heading);
     }
 
@@ -4621,15 +4532,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
         const double max_pitch_angle = envelope_constraint_status_.max_allowed_pitch_angle;
 
         const auto apply_lateral_fms_guidance = [&]() {
-            if (!fms_lateral_guidance_ ||
-                !fms_lateral_guidance_->guidance_valid ||
-                !std::isfinite(state.attitude.roll) ||
+            if (!std::isfinite(state.attitude.roll) ||
                 !std::isfinite(state.airspeed) ||
-                !isModeTargetRecordUsableUnlocked(
-                    AutopilotMode::HEADING_HOLD,
-                    fms_lateral_guidance_->target_heading,
-                    ModeTargetSource::FMS,
-                    fms_lateral_guidance_timestamp_)) {
+                !hasCurrentFMSLateralGuidanceUnlocked()) {
                 return false;
             }
 
@@ -4662,20 +4567,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
         };
 
         const auto apply_vertical_fms_guidance = [&]() {
-            if (!fms_vertical_guidance_ ||
-                !fms_vertical_guidance_->guidance_valid ||
-                !std::isfinite(state.attitude.pitch) ||
+            if (!std::isfinite(state.attitude.pitch) ||
                 !std::isfinite(state.airspeed) ||
-                !isModeTargetRecordUsableUnlocked(
-                    AutopilotMode::ALTITUDE_HOLD,
-                    fms_vertical_guidance_->target_altitude,
-                    ModeTargetSource::FMS,
-                    fms_vertical_guidance_timestamp_) ||
-                !isModeTargetRecordUsableUnlocked(
-                    AutopilotMode::VERTICAL_SPEED,
-                    fms_vertical_guidance_->target_vertical_speed,
-                    ModeTargetSource::FMS,
-                    fms_vertical_guidance_timestamp_)) {
+                !hasCurrentFMSVerticalGuidanceUnlocked()) {
                 return false;
             }
 
@@ -5032,6 +4926,8 @@ void AutopilotFlightDirector::handleOverrideStateChange(const OverrideState& sta
         if (state.is_active && !pilot_override_active_) {
             // Override just activated
             pilot_override_active_ = true;
+            ++mode_request_sequence_;
+            pending_mode_request_ = {};
 
             pilot_override_source_mode_ = active_mode_;
 
@@ -5339,7 +5235,9 @@ StatusCode AutopilotFlightDirector::completeHandoverValidationUnlocked() {
     timing_metrics_["max_yaw_deviation_deg"] = handover_state_.max_yaw_deviation;
     timing_metrics_["handover_validation_passed"] = validation_passed ? 1.0 : 0.0;
 
-    if (!validation_passed) {
+    // A standalone validation or a superseded transition has no mode to restore.
+    if (!validation_passed && active_mode_ != AutopilotMode::NONE &&
+        active_mode_ == rejected_mode) {
         const StatusCode restore_result =
             rejectHandoverTransitionUnlocked(rejected_mode, fallback_mode);
         if (restore_result != StatusCode::OK) {
@@ -6048,7 +5946,7 @@ StatusCode AutopilotFlightDirector::initializeARINC653Partitioning(bool enable_a
     std::cout << "Initializing ARINC 653 partitioning for AFD (DR-AFDM-03)" << std::endl;
 
     // Create ARINC 653 partition adapter
-    arinc653_adapter_ = std::make_unique<AFD_ARINC653_PartitionAdapter>(*this);
+    arinc653_adapter_ = std::make_shared<AFD_ARINC653_PartitionAdapter>(*this);
 
     // Configure adapter
     AFD_ARINC653_PartitionAdapter::Configuration config;
@@ -6088,15 +5986,14 @@ bool AutopilotFlightDirector::isARINC653ModeEnabled() const {
 }
 
 StatusCode AutopilotFlightDirector::engageModeARINC653(AutopilotMode mode) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!arinc653_adapter_) {
-        // Fall back to standard partitioned mode engagement
-        return engageModeWithPartitioning(mode, FunctionAuthorizationToken{});
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
     }
-
-    // Execute mode engagement via ARINC 653 partition adapter
-    return arinc653_adapter_->executeModeEngagementPartitioned(mode);
+    // Both execution paths enter engageMode and take the director lock there.
+    return adapter ? adapter->executeModeEngagementPartitioned(mode)
+                   : engageModeWithPartitioning(mode, FunctionAuthorizationToken{});
 }
 
 StatusCode AutopilotFlightDirector::processPilotOverrideARINC653(
@@ -6229,15 +6126,22 @@ bool AutopilotFlightDirector::isCriticalSensorStateValidForModeLogicUnlocked() c
     return last_sensor_validation_.critical_valid;
 }
 
+bool AutopilotFlightDirector::hasCurrentSensorValidationUnlocked() const {
+    return scheduler_input_valid_ && scheduler_validation_ && sensor_input_validator_ &&
+           sensor_input_validator_->isSampleCurrent(scheduler_aircraft_state_);
+}
+
 bool AutopilotFlightDirector::areSensorInputsValid() const {
     // AP_REQUIREMENT_TRACE: IR-AFDM-06
     std::lock_guard<std::mutex> lock(mutex_);
-    return last_sensor_validation_.critical_valid;
+    return hasCurrentSensorValidationUnlocked() &&
+           scheduler_validation_->all_valid && scheduler_validation_->critical_valid;
 }
 
 double AutopilotFlightDirector::getSensorDataConfidence() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return last_sensor_validation_.overall_confidence;
+    return hasCurrentSensorValidationUnlocked()
+        ? scheduler_validation_->overall_confidence : 0.0;
 }
 
 AFDMSensorInputValidator* AutopilotFlightDirector::getSensorInputValidator() {
@@ -6528,6 +6432,7 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     std::lock_guard<std::mutex> lock(mutex_);
     AutopilotState state;
     state.current_mode = active_mode_;
+    state.mode_generation = mode_generation_;
     state.engaged = (active_mode_ != AutopilotMode::NONE);
     state.fd_active = state.engaged;
     state.flight_director_on = state.engaged;
@@ -6536,8 +6441,21 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         pending_mode_request_.is_pending || handover_state_.handover_in_progress ||
         (mode_transition_handler_ && mode_transition_handler_->isTransitionActive());
 
-    const double unavailable = std::numeric_limits<double>::quiet_NaN();
-    const auto selectedTarget = [](double value, bool& available) {
+    const auto selectedTarget = [this](AutopilotMode mode, bool& available) {
+        // Only an active climb or descent supplies a rate without a selection.
+        const bool active_rate = active_mode_ == mode &&
+            (mode == AutopilotMode::CLIMB || mode == AutopilotMode::DESCENT);
+        const auto record = mode_target_records_.find(mode);
+        const bool selected = record != mode_target_records_.end()
+            ? record->second.valid : active_rate;
+        if (!selected) {
+            available = false;
+            return 0.0;
+        }
+        const double unavailable = std::numeric_limits<double>::quiet_NaN();
+        const double value = active_rate
+            ? getVerticalGuidanceTargetUnlocked(mode, unavailable)
+            : getModeTargetUnlocked(mode, unavailable);
         available = std::isfinite(value);
         return available ? value : 0.0;
     };
@@ -6548,17 +6466,14 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     state.airspeed = previous_aircraft_state_.airspeed;
     state.speed = previous_aircraft_state_.airspeed;
     state.selected_altitude = selectedTarget(
-        getModeTargetUnlocked(AutopilotMode::ALTITUDE_HOLD, unavailable),
-        state.altitude_target_available);
+        AutopilotMode::ALTITUDE_HOLD, state.altitude_target_available);
     state.selected_heading = selectedTarget(
-        getModeTargetUnlocked(AutopilotMode::HEADING_HOLD, unavailable),
-        state.heading_target_available);
+        AutopilotMode::HEADING_HOLD, state.heading_target_available);
     const auto vertical_speed_mode =
         active_mode_ == AutopilotMode::CLIMB || active_mode_ == AutopilotMode::DESCENT
             ? active_mode_ : AutopilotMode::VERTICAL_SPEED;
     state.selected_vertical_speed = selectedTarget(
-        getVerticalGuidanceTargetUnlocked(vertical_speed_mode, unavailable),
-        state.vertical_speed_target_available);
+        vertical_speed_mode, state.vertical_speed_target_available);
     state.selected_speed = getModeTargetUnlocked(
         AutopilotMode::SPEED,
         getModeTargetUnlocked(AutopilotMode::FLIGHT_LEVEL_CHANGE,
@@ -6569,37 +6484,37 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     state.target_speed = state.selected_speed;
     state.target_airspeed = state.selected_speed;
 
-    if (isFMSLateralMode(active_mode_) && fms_lateral_guidance_ &&
-        fms_lateral_guidance_->guidance_valid &&
-        isModeTargetRecordUsableUnlocked(
-            AutopilotMode::HEADING_HOLD,
-            fms_lateral_guidance_->target_heading,
-            ModeTargetSource::FMS,
-            fms_lateral_guidance_timestamp_)) {
-        state.selected_heading = fms_lateral_guidance_->target_heading;
-        state.target_heading = state.selected_heading;
-        state.heading_target_available = true;
+    if (isFMSLateralMode(active_mode_)) {
+        if (hasCurrentFMSLateralGuidanceUnlocked()) {
+            state.fms_plan_version = fms_lateral_guidance_->plan_version;
+            state.selected_heading = fms_lateral_guidance_->target_heading;
+            state.target_heading = state.selected_heading;
+            state.heading_target_available = true;
+        } else {
+            state.selected_heading = 0.0;
+            state.target_heading = 0.0;
+            state.heading_target_available = false;
+        }
     }
 
-    if (isFMSVerticalMode(active_mode_) && fms_vertical_guidance_ &&
-        fms_vertical_guidance_->guidance_valid &&
-        isModeTargetRecordUsableUnlocked(
-            AutopilotMode::ALTITUDE_HOLD,
-            fms_vertical_guidance_->target_altitude,
-            ModeTargetSource::FMS,
-            fms_vertical_guidance_timestamp_) &&
-        isModeTargetRecordUsableUnlocked(
-            AutopilotMode::VERTICAL_SPEED,
-            fms_vertical_guidance_->target_vertical_speed,
-            ModeTargetSource::FMS,
-            fms_vertical_guidance_timestamp_)) {
-        state.selected_altitude = fms_vertical_guidance_->target_altitude;
-        state.target_altitude = state.selected_altitude;
-        state.selected_vertical_speed =
-            fms_vertical_guidance_->target_vertical_speed;
-        state.target_vertical_speed = state.selected_vertical_speed;
-        state.altitude_target_available = true;
-        state.vertical_speed_target_available = true;
+    if (isFMSVerticalMode(active_mode_)) {
+        if (hasCurrentFMSVerticalGuidanceUnlocked()) {
+            state.fms_plan_version = fms_vertical_guidance_->plan_version;
+            state.selected_altitude = fms_vertical_guidance_->target_altitude;
+            state.target_altitude = state.selected_altitude;
+            state.selected_vertical_speed =
+                fms_vertical_guidance_->target_vertical_speed;
+            state.target_vertical_speed = state.selected_vertical_speed;
+            state.altitude_target_available = true;
+            state.vertical_speed_target_available = true;
+        } else {
+            state.selected_altitude = 0.0;
+            state.target_altitude = 0.0;
+            state.altitude_target_available = false;
+            state.selected_vertical_speed = 0.0;
+            state.target_vertical_speed = 0.0;
+            state.vertical_speed_target_available = false;
+        }
     }
 
     if (active_mode_ == AutopilotMode::APPROACH) {

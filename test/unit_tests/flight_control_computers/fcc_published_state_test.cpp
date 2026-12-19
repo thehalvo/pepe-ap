@@ -17,6 +17,7 @@
 #include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "periodic_release.h"
+#include "pilot_interfaces/mode_control_panel.h"
 #include "rtos_integration.h"
 
 #include <gtest/gtest.h>
@@ -916,7 +917,7 @@ TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePubli
         ASSERT_EQ(director.initialize(), StatusCode::OK);
         ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
         fcc.setAFDMCommandInterface(link);
-        ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+        for (auto& channel : channels) channel.state.flight_phase = FlightPhase::APPROACH;
 
         std::map<TimePoint, AircraftState> delivered;
         auto deliver = [&]() {
@@ -930,6 +931,9 @@ TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePubli
             EXPECT_GT(snapshot->attitude.pitch, channels[0].state.attitude.pitch);
             EXPECT_LT(snapshot->attitude.pitch, channels[1].state.attitude.pitch);
             ASSERT_EQ(director.updateScheduledInputSnapshot(*snapshot, {}), StatusCode::OK);
+            if (delivered.empty()) {
+                ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+            }
             delivered.emplace(snapshot->timestamp, *snapshot);
             if (link->getStatistics().queue_depth == 0U) {
                 const auto cue = director.generateControlCommands(*snapshot, {});
@@ -1242,19 +1246,25 @@ TEST_F(FCCPublishedStateTest, DirectorRechecksOldestSampleBeforeUsingScheduledSt
     RecordProperty("requirements", "FR-FCC-02 IR-AFDM-06 PR-SIF-04 FR-SIF-06");
     AutopilotFlightDirector director(config);
     ASSERT_EQ(director.initialize(), StatusCode::OK);
-    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    for (auto& channel : channels) channel.state.flight_phase = FlightPhase::APPROACH;
     ASSERT_NO_FATAL_FAILURE(publish(20ms));
     const auto& state = publication.state;
     ASSERT_EQ(state.oldest_contributing_sample, channels[0].timestamp);
     ASSERT_EQ(state.timestamp, channels[1].timestamp);
     ASSERT_EQ(director.updateScheduledInputSnapshot(state, {}), StatusCode::OK);
-    ASSERT_TRUE(director.validateSensorInputs(state).all_valid);
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_TRUE(director.areSensorInputsValid());
     ASSERT_TRUE(director.generateControlCommands(state, {}).valid);
     const auto limit = state.oldest_contributing_sample + FlightControlComputer::maximum_publication_age;
     EXPECT_TRUE(AircraftStatePublisher::isFreshForControl(state, limit - 1ns));
     EXPECT_FALSE(AircraftStatePublisher::isFreshForControl(state, limit));
     std::this_thread::sleep_until(limit);
+    EXPECT_FALSE(director.areSensorInputsValid());
+    EXPECT_DOUBLE_EQ(director.getSensorDataConfidence(), 0.0);
     EXPECT_FALSE(director.generateControlCommands(state, {}).valid);
+    ASSERT_EQ(director.disengageAll(), StatusCode::OK);
+    EXPECT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_FALSE(director.areSensorInputsValid());
     EXPECT_EQ(director.processInputs(state, {}), StatusCode::ERROR_INVALID_STATE);
     EXPECT_FALSE(director.areSensorInputsValid());
     EXPECT_EQ(director.updateScheduledInputSnapshot(state, {}), StatusCode::ERROR_TIMING_VIOLATION);
@@ -1314,6 +1324,12 @@ TEST_F(FCCPublishedStateTest, DirectorUsesAcquisitionIntervalsForRatesAttitudeAn
     EXPECT_TRUE(validator.validateAircraftState(jump).all_valid);
 }
 
+struct SchedulerLifetime {
+    ~SchedulerLifetime() {
+        if (getRTOSIntegrationManager().isRunning()) EXPECT_TRUE(stopRTOS());
+    }
+};
+
 TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyOfPilotUpdates) {
     RecordProperty("requirements", "FR-FCC-02 FR-FCC-05 FR-FCC-06 FR-AFDM-07 IR-AFDM-06 DR-AFDM-03");
     auto fcc = std::make_shared<FlightControlComputer>(config);
@@ -1324,7 +1340,7 @@ TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyO
     AutopilotFlightDirector director(config);
     ASSERT_EQ(director.initialize(), StatusCode::OK);
     ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
-    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    for (auto& channel : channels) channel.state.flight_phase = FlightPhase::APPROACH;
     EXPECT_EQ(director.setScheduledAircraftStateSource(nullptr), StatusCode::ERROR_INVALID_PARAMETER);
     ASSERT_EQ(director.setScheduledAircraftStateSource(fcc), StatusCode::OK);
     ASSERT_EQ(director.registerWithScheduler(), StatusCode::OK);
@@ -1358,13 +1374,10 @@ TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyO
         } while (std::chrono::steady_clock::now() < end);
     };
     ASSERT_NO_FATAL_FAILURE(feed(1ms, false));
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
     EXPECT_EQ(director.updateScheduledInputSnapshot(publication.state, pilot),
               StatusCode::ERROR_INVALID_STATE);
-    struct SchedulerLifetime {
-        ~SchedulerLifetime() {
-            if (getRTOSIntegrationManager().isRunning()) EXPECT_TRUE(stopRTOS());
-        }
-    } scheduler_lifetime;
+    SchedulerLifetime scheduler_lifetime;
     ASSERT_TRUE(startRTOS());
     ASSERT_NO_FATAL_FAILURE(feed(225ms, false));
     const auto initial = link->getStatistics();
@@ -1374,7 +1387,7 @@ TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyO
     AFDMFCCCommandMessage cue;
     ASSERT_EQ(link->receiveLatest(cue), StatusCode::OK);
     EXPECT_EQ(cue.active_mode, static_cast<uint32_t>(AutopilotMode::GO_AROUND));
-    EXPECT_TRUE(cue.control_commands.valid);
+    EXPECT_TRUE(cue.guidance_commands.valid);
 
     for (auto& channel : channels) channel.state.track = 270.0;
     ASSERT_NO_FATAL_FAILURE(feed(125ms, false));
@@ -1401,6 +1414,96 @@ TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyO
     EXPECT_FALSE(director.areSensorInputsValid());
     EXPECT_GT(director.getOverrideMetrics().at("override_count"), 0.0);
     EXPECT_TRUE(stopRTOS());
+}
+
+TEST_F(FCCPublishedStateTest, ScheduledPanelSelectionsReachBothChannelsThroughDirectorIPC) {
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-03 IR-AFDM-01 IR-AFDM-02 IR-AFDM-06 SR-AFDM-06 FR-FCC-05");
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    std::shared_ptr<AFDMFCCCommandInterface> publisher, receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(publisher, receiver), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    fcc->setAFDMCommandInterface(receiver);
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+    ASSERT_TRUE(initializeRTOS());
+    ASSERT_EQ(director.setScheduledAircraftStateSource(fcc), StatusCode::OK);
+    ASSERT_EQ(director.registerWithScheduler(), StatusCode::OK);
+    pilot_interfaces::ModeControlPanel panel;
+    panel.initialize(&director, &director.getAnnunciationManager());
+    pilot_interfaces::MCPModeRequest selection;
+    selection.requested_mode = AutopilotMode::HEADING_HOLD;
+    selection.target_type = pilot_interfaces::MCPModeTargetType::BOTH;
+    selection.target_heading_deg = 45;
+    selection.target_altitude_ft = 6000;
+    selection.target_vertical_speed_fpm = 500;
+    ASSERT_TRUE(panel.enqueueModeRequest(selection));
+    panel.update(0.02);
+    EXPECT_FALSE(panel.getState().cmd_a_engaged.load());
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+
+    const auto submit = [&] {
+        ASSERT_NO_FATAL_FAILURE(publish());
+        ASSERT_EQ(fcc->updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    };
+    ASSERT_NO_FATAL_FAILURE(submit());
+    SchedulerLifetime scheduler_lifetime;
+    ASSERT_TRUE(startRTOS());
+    const auto awaitSelection = [&](AutopilotMode mode, uint16_t heading,
+                                    uint32_t altitude, int16_t vertical_speed) {
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        do {
+            std::this_thread::sleep_for(10ms);
+            ASSERT_NO_FATAL_FAILURE(submit());
+            AFDMFCCCommandMessage frame;
+            const auto status = receiver->peek(frame);
+            if (status == StatusCode::ERROR_TIMEOUT) continue;
+            ASSERT_EQ(status, StatusCode::OK);
+            ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+            if (fcc->getMode() != mode) continue;
+            if (mode == AutopilotMode::NONE) return;
+            if (frame.target_heading_deg != heading || frame.target_altitude_ft != altitude ||
+                frame.target_vertical_speed_fpm != vertical_speed) continue;
+            constexpr auto targets = AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID |
+                                     AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID |
+                                     AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID;
+            ASSERT_EQ(frame.flags & targets, targets);
+            ASSERT_TRUE(fcc->evaluateSimulationCommands().valid);
+            for (int channel = 0; channel < 2; ++channel) {
+                CrossChannelData output;
+                ASSERT_TRUE(fcc->getRedundancyManager()->getChannelCrossChannelData(channel, output));
+                EXPECT_EQ(output.mode_commands.active_mode, mode);
+                EXPECT_DOUBLE_EQ(output.mode_commands.target_heading_deg, heading);
+                EXPECT_DOUBLE_EQ(output.mode_commands.target_altitude_ft, altitude);
+                EXPECT_DOUBLE_EQ(output.mode_commands.target_vertical_speed_fpm, vertical_speed);
+            }
+            return;
+        } while (std::chrono::steady_clock::now() < deadline);
+        FAIL() << "No scheduled command for heading " << heading
+               << ", altitude " << altitude << " and vertical speed " << vertical_speed;
+    };
+    ASSERT_NO_FATAL_FAILURE(awaitSelection(AutopilotMode::NONE, 0, 0, 0));
+    ASSERT_TRUE(panel.enqueueModeRequest(selection));
+    panel.update(0.02);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::HEADING_HOLD);
+    ASSERT_NO_FATAL_FAILURE(awaitSelection(AutopilotMode::HEADING_HOLD, 45, 6000, 500));
+    const auto selectTargets = [&](uint16_t heading, uint32_t altitude, int16_t vertical_speed) {
+        panel.setSelectedHeading(heading);
+        panel.setSelectedAltitude(altitude);
+        panel.setSelectedVerticalSpeed(vertical_speed);
+        awaitSelection(AutopilotMode::HEADING_HOLD, heading, altitude, vertical_speed);
+    };
+    ASSERT_NO_FATAL_FAILURE(selectTargets(0, 0, 0));
+    ASSERT_NO_FATAL_FAILURE(selectTargets(90, 8000, -700));
+    ASSERT_NO_FATAL_FAILURE(selectTargets(0, 0, 0));
+    selection.action = pilot_interfaces::MCPModeAction::DISENGAGE;
+    ASSERT_TRUE(panel.enqueueModeRequest(selection));
+    panel.update(0.02);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+    ASSERT_NO_FATAL_FAILURE(awaitSelection(AutopilotMode::NONE, 0, 0, 0));
+    EXPECT_EQ(receiver->getStatistics().rejected_messages, 0U);
 }
 
 TEST_F(FCCPublishedStateTest, OldestContributorLimitsAcceptanceAndContinuedUse) {

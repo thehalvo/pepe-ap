@@ -1,5 +1,6 @@
 #include "autopilot_rtos_scheduler.h"
 #include "autopilot_flight_director.h"
+#include "afdm_fcc_command_interface.h"
 #include "rtos_integration_specification.h"
 #include "rtos_integration.h"
 #include "logger.h"
@@ -10,6 +11,7 @@
 #include <memory>
 #include <map>
 #include <string>
+#include <functional>
 
 namespace ap {
 namespace test {
@@ -29,6 +31,9 @@ public:
     }
 
     bool deleteTask(const std::string& name) override {
+        if (!delete_task_success_) {
+            return false;
+        }
         created_tasks_.erase(name);
         wrappers_.erase(name);
         return true;
@@ -62,6 +67,7 @@ public:
     }
 
     size_t getCreatedTaskCount() const { return created_tasks_.size(); }
+    void setDeleteTaskSuccess(bool success) { delete_task_success_ = success; }
     bool hasTask(const std::string& name) const {
         return created_tasks_.find(name) != created_tasks_.end();
     }
@@ -74,6 +80,7 @@ public:
 private:
     std::map<std::string, std::function<void()>> wrappers_;
     std::map<std::string, RTOSPriority> created_tasks_;
+    bool delete_task_success_{true};
 };
 
 /**
@@ -86,12 +93,23 @@ public:
     uint32_t millisecondsToTicks(uint32_t ms) const override { return ms; }
     uint32_t ticksToMilliseconds(uint32_t ticks) const override { return ticks; }
     void delayMilliseconds(uint32_t ms) override { tick_count_ += ms; }
-    void delayUntilTick(uint32_t tick_count) override { tick_count_ = tick_count; }
+    void delayUntilTick(uint32_t tick_count) override {
+        tick_count_ = tick_count;
+        auto action = std::move(next_delay_action_);
+        next_delay_action_ = {};
+        if (action) {
+            action();
+        }
+    }
 
     void setTickCount(uint32_t count) { tick_count_ = count; }
+    void setNextDelayAction(std::function<void()> action) {
+        next_delay_action_ = std::move(action);
+    }
 
 private:
     mutable uint32_t tick_count_ = 0;
+    std::function<void()> next_delay_action_;
 };
 
 /**
@@ -216,6 +234,9 @@ public:
 
     MockRTOSTaskInterface* getMockTaskInterface() {
         return static_cast<MockRTOSTaskInterface*>(task_interface_.get());
+    }
+    MockRTOSTimeInterface* getMockTimeInterface() {
+        return static_cast<MockRTOSTimeInterface*>(time_interface_.get());
     }
 
 private:
@@ -619,14 +640,229 @@ TEST_F(AutopilotRTOSSchedulerTest, AFDMTasksAreRegisteredWithActiveScheduler) {
 
     AircraftConfiguration aircraft_config;
     aircraft_config.name = "Scheduler registration test";
-    AutopilotFlightDirector afdm(aircraft_config);
+    const char* task_names[] = {
+        "autopilot_mode_manager",
+        "flight_director",
+        "pilot_input_processing",
+        "mode_transition_manager"
+    };
+    MockRTOSTaskInterface* tasks = mock_rtos_->getMockTaskInterface();
 
-    ASSERT_EQ(afdm.initialize(), StatusCode::OK);
-    EXPECT_TRUE(afdm.areSchedulerTasksRegistered());
-    EXPECT_TRUE(scheduler.hasTaskFunction("autopilot_mode_manager"));
-    EXPECT_TRUE(scheduler.hasTaskFunction("flight_director"));
-    EXPECT_TRUE(scheduler.hasTaskFunction("pilot_input_processing"));
-    EXPECT_TRUE(scheduler.hasTaskFunction("mode_transition_manager"));
+    {
+        AutopilotFlightDirector afdm(aircraft_config);
+        ASSERT_EQ(afdm.initialize(), StatusCode::OK);
+        EXPECT_TRUE(afdm.areSchedulerTasksRegistered());
+        for (const char* name : task_names) {
+            EXPECT_TRUE(scheduler.hasTaskFunction(name));
+        }
+
+        ASSERT_TRUE(scheduler.createRTOSTasks());
+        for (const char* name : task_names) {
+            EXPECT_TRUE(tasks->hasTask(name));
+        }
+        scheduler.stopTasks();
+    }
+
+    for (const char* name : task_names) {
+        EXPECT_FALSE(scheduler.hasTaskFunction(name));
+    }
+
+    {
+        AutopilotFlightDirector afdm(aircraft_config);
+        ASSERT_EQ(afdm.initialize(), StatusCode::OK);
+        EXPECT_TRUE(afdm.areSchedulerTasksRegistered());
+        ASSERT_TRUE(scheduler.createRTOSTasks());
+        for (const char* name : task_names) {
+            EXPECT_TRUE(tasks->hasTask(name));
+        }
+        scheduler.stopTasks();
+    }
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, AFDMCallbacksExecuteFromCreatedFCCRuntimeTasks) {
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-03 FR-AFDM-04 FR-AFDM-06 FR-AFDM-07 DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+
+    uint32_t control_runs = 0U;
+    uint32_t fusion_runs = 0U;
+    ASSERT_EQ(scheduler.registerTaskFunction("flight_control_computer", [&] {
+                  ++control_runs;
+              }), TaskRegistrationStatus::SUCCESS);
+    ASSERT_EQ(scheduler.registerTaskFunction("data_fusion", [&] {
+                  ++fusion_runs;
+              }), TaskRegistrationStatus::SUCCESS);
+
+    AircraftConfiguration aircraft_config;
+    aircraft_config.name = "Scheduled AFDM execution test";
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    MockRTOSTaskInterface* tasks = mock_rtos_->getMockTaskInterface();
+    MockRTOSTimeInterface* time = mock_rtos_->getMockTimeInterface();
+
+    {
+        AutopilotFlightDirector director(aircraft_config);
+        ASSERT_EQ(director.initialize(), StatusCode::OK);
+        ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+
+        AircraftState state;
+        state.airspeed = 150.0;
+        state.altitude = 1350.0;
+        state.attitude.pitch = 10.0;
+        state.attitude.yaw = 90.0;
+        state.heading = 90.0;
+        state.track = 90.0;
+        state.track_valid = true;
+        state.angle_of_attack = 3.0;
+        state.radar_altitude = 1350.0;
+        state.ground_speed = 150.0;
+        state.gear_down = true;
+        state.sensor_validity_flags = 0x3FU;
+        state.sensor_status.aoa_primary_sensor_id = "left_vane";
+        state.sensor_status.aoa_secondary_sensor_id = "right_vane";
+        state.sensor_status.aoa_primary_reading_available = true;
+        state.sensor_status.aoa_secondary_reading_available = true;
+        state.sensor_status.aoa_primary_deg = 2.9;
+        state.sensor_status.aoa_secondary_deg = 3.1;
+        ControlCommands pilot;
+        pilot.valid = true;
+        ASSERT_EQ(director.updateScheduledInputSnapshot(state, pilot), StatusCode::OK);
+        ASSERT_EQ(director.requestModeEngagement(AutopilotMode::ALTITUDE_HOLD),
+                  StatusCode::OK);
+
+        const std::vector<std::string> task_names = {
+            "flight_control_computer",
+            "data_fusion",
+            "autopilot_mode_manager",
+            "flight_director",
+            "pilot_input_processing",
+            "mode_transition_manager"
+        };
+        const auto run_periodic_task = [&](const std::string& name) {
+            ASSERT_TRUE(scheduler.createRTOSTasks());
+            for (const std::string& task_name : task_names) {
+                EXPECT_TRUE(tasks->hasTask(task_name));
+            }
+            time->setNextDelayAction([&scheduler] { scheduler.stopTasks(); });
+            tasks->runTask(name);
+            EXPECT_FALSE(scheduler.areTasksRunning());
+        };
+
+        ASSERT_TRUE(scheduler.createRTOSTasks());
+        for (const std::string& task_name : task_names) {
+            EXPECT_TRUE(tasks->hasTask(task_name));
+        }
+        tasks->runTask("flight_control_computer");
+        EXPECT_EQ(control_runs, 1U);
+        scheduler.stopTasks();
+
+        run_periodic_task("data_fusion");
+        EXPECT_EQ(fusion_runs, 1U);
+        run_periodic_task("autopilot_mode_manager");
+        EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+        run_periodic_task("flight_director");
+        EXPECT_GT(link->getStatistics().published_messages, 0U);
+
+        pilot.elevator = 0.9;
+        ASSERT_EQ(director.updateScheduledPilotInput(pilot), StatusCode::OK);
+        run_periodic_task("pilot_input_processing");
+        EXPECT_TRUE(director.isPilotOverrideActive());
+
+        ASSERT_EQ(director.requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+                  StatusCode::OK);
+        state.on_ground = false;
+        state.vertical_speed = 200.0;
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(director.updateScheduledInputSnapshot(state, pilot), StatusCode::OK);
+        run_periodic_task("mode_transition_manager");
+        EXPECT_EQ(director.getCurrentFlightPhase(), FlightPhase::INITIAL_CLIMB);
+    }
+
+    EXPECT_FALSE(scheduler.hasTaskFunction("autopilot_mode_manager"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, DirectorRegistrationLeavesExistingCallbackIntactOnConflict) {
+    RecordProperty("requirements", "DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    ASSERT_EQ(scheduler.registerTaskFunction("mode_transition_manager", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+    {
+        AutopilotFlightDirector director(AircraftConfiguration{});
+        EXPECT_NE(director.initialize(), StatusCode::OK);
+        EXPECT_FALSE(director.areSchedulerTasksRegistered());
+        EXPECT_FALSE(scheduler.hasTaskFunction("autopilot_mode_manager"));
+        EXPECT_FALSE(scheduler.hasTaskFunction("flight_director"));
+        EXPECT_FALSE(scheduler.hasTaskFunction("pilot_input_processing"));
+    }
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("mode_transition_manager"));
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, RejectsTaskRegistrationAfterTaskSetCreation) {
+    RecordProperty("requirements", "DR-AFDM-04 DR-FCC-04");
+    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    ASSERT_EQ(scheduler.registerTaskFunction("data_fusion", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+
+    EXPECT_FALSE(scheduler.configureTasks());
+    EXPECT_FALSE(scheduler.initialize(mock_rtos_.get()));
+    EXPECT_TRUE(scheduler.hasTaskFunction("data_fusion"));
+    EXPECT_TRUE(scheduler.areTasksRunning());
+    AutopilotFlightDirector late_director(AircraftConfiguration{});
+    EXPECT_NE(late_director.initialize(), StatusCode::OK);
+    EXPECT_FALSE(late_director.areSchedulerTasksRegistered());
+    EXPECT_EQ(scheduler.registerTaskFunction("autopilot_mode_manager", [] {}),
+              TaskRegistrationStatus::TASK_SET_ALREADY_CREATED);
+    EXPECT_EQ(scheduler.registerTask(
+                  "late_registration_task",
+                  RTOSPriority::MODE_MANAGER,
+                  RTOSTimingCategory::MODE_MANAGEMENT,
+                  100,
+                  1,
+                  2048,
+                  [] {}),
+              TaskRegistrationStatus::TASK_SET_ALREADY_CREATED);
+    EXPECT_FALSE(scheduler.hasTaskFunction("autopilot_mode_manager"));
+    EXPECT_EQ(scheduler.getTaskConfig("late_registration_task"), nullptr);
+
+    MockRTOSTaskInterface* tasks = mock_rtos_->getMockTaskInterface();
+    tasks->setDeleteTaskSuccess(false);
+    scheduler.stopTasks();
+    EXPECT_TRUE(tasks->hasTask("data_fusion"));
+    EXPECT_EQ(scheduler.registerTaskFunction("autopilot_mode_manager", [] {}),
+              TaskRegistrationStatus::TASK_SET_ALREADY_CREATED);
+    tasks->setDeleteTaskSuccess(true);
+    scheduler.stopTasks();
+    EXPECT_FALSE(tasks->hasTask("data_fusion"));
+
+    ASSERT_EQ(scheduler.registerTaskFunction("autopilot_mode_manager", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+    ASSERT_EQ(scheduler.registerTask(
+                  "late_registration_task",
+                  RTOSPriority::MODE_MANAGER,
+                  RTOSTimingCategory::MODE_MANAGEMENT,
+                  100,
+                  1,
+                  2048,
+                  [] {}),
+              TaskRegistrationStatus::SUCCESS);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    EXPECT_TRUE(tasks->hasTask("data_fusion"));
+    EXPECT_TRUE(tasks->hasTask("autopilot_mode_manager"));
+    EXPECT_TRUE(tasks->hasTask("late_registration_task"));
+
+    scheduler.stopTasks();
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("autopilot_mode_manager"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("late_registration_task"));
+    EXPECT_TRUE(scheduler.unregisterTask("late_registration_task"));
 }
 
 /**

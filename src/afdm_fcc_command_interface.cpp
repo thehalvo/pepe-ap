@@ -18,7 +18,7 @@ namespace {
 constexpr uint32_t CHECKSUM_OFFSET = 2166136261U;
 constexpr uint32_t CHECKSUM_PRIME = 16777619U;
 constexpr uint32_t WIRE_MAGIC = 0x31434641U;
-constexpr uint32_t WIRE_VERSION = 1U;
+constexpr uint32_t WIRE_VERSION = 2U;
 constexpr uint32_t WIRE_CLAIM = 1U;
 constexpr uint32_t WIRE_REVOKE = 2U;
 constexpr uint32_t WIRE_COMMAND = 3U;
@@ -126,23 +126,10 @@ uint32_t calculateWireCrc(const uint8_t* bytes, std::size_t size) {
     return ~crc;
 }
 
-void writeControlCommands(WireWriter& writer, const ControlCommands& commands) {
-    writer.real(commands.elevator);
-    writer.real(commands.aileron);
-    writer.real(commands.rudder);
-    writer.real(commands.throttle);
+void writeGuidanceCommands(WireWriter& writer, const AFDMGuidanceCommands& commands) {
     writer.real(commands.pitch);
     writer.real(commands.roll);
     writer.real(commands.yaw);
-    writer.real(commands.pitch_trim);
-    writer.real(commands.yaw_trim);
-    writer.real(commands.elevator_trim);
-    writer.real(commands.aileron_trim);
-    writer.real(commands.rudder_trim);
-    writer.real(commands.flaps);
-    writer.real(commands.gear);
-    writer.real(commands.speedbrake);
-    writer.real(commands.spoilers);
     writer.real(commands.pitch_rate_command);
     writer.real(commands.roll_rate_command);
     writer.real(commands.yaw_rate_command);
@@ -152,23 +139,10 @@ void writeControlCommands(WireWriter& writer, const ControlCommands& commands) {
     writer.byte(commands.valid ? 1U : 0U);
 }
 
-bool readControlCommands(WireReader& reader, ControlCommands& commands) {
-    commands.elevator = reader.real();
-    commands.aileron = reader.real();
-    commands.rudder = reader.real();
-    commands.throttle = reader.real();
+bool readGuidanceCommands(WireReader& reader, AFDMGuidanceCommands& commands) {
     commands.pitch = reader.real();
     commands.roll = reader.real();
     commands.yaw = reader.real();
-    commands.pitch_trim = reader.real();
-    commands.yaw_trim = reader.real();
-    commands.elevator_trim = reader.real();
-    commands.aileron_trim = reader.real();
-    commands.rudder_trim = reader.real();
-    commands.flaps = reader.real();
-    commands.gear = reader.real();
-    commands.speedbrake = reader.real();
-    commands.spoilers = reader.real();
     commands.pitch_rate_command = reader.real();
     commands.roll_rate_command = reader.real();
     commands.yaw_rate_command = reader.real();
@@ -218,7 +192,7 @@ bool encodeWireFrame(uint32_t type,
     writer.real(value.target_heading_deg);
     writer.real(value.target_vertical_speed_fpm);
     writer.real(value.target_airspeed_kts);
-    writeControlCommands(writer, value.control_commands);
+    writeGuidanceCommands(writer, value.guidance_commands);
     writer.uint32(value.checksum);
     if (writer.offset() != WIRE_FRAME_SIZE - sizeof(uint32_t)) return false;
     writer.uint32(calculateWireCrc(bytes.data(), writer.offset()));
@@ -257,7 +231,7 @@ bool decodeWireFrame(const std::array<uint8_t, WIRE_FRAME_SIZE>& bytes,
     message.target_heading_deg = reader.real();
     message.target_vertical_speed_fpm = reader.real();
     message.target_airspeed_kts = reader.real();
-    if (!readControlCommands(reader, message.control_commands)) return false;
+    if (!readGuidanceCommands(reader, message.guidance_commands)) return false;
     message.checksum = reader.uint32();
     const uint32_t received_crc = reader.uint32();
     if (reader.offset() != WIRE_FRAME_SIZE ||
@@ -350,23 +324,10 @@ void mixDouble(uint32_t& checksum, double value) {
     mixUint64(checksum, bits);
 }
 
-void mixControlCommands(uint32_t& checksum, const ControlCommands& commands) {
-    mixDouble(checksum, commands.elevator);
-    mixDouble(checksum, commands.aileron);
-    mixDouble(checksum, commands.rudder);
-    mixDouble(checksum, commands.throttle);
+void mixGuidanceCommands(uint32_t& checksum, const AFDMGuidanceCommands& commands) {
     mixDouble(checksum, commands.pitch);
     mixDouble(checksum, commands.roll);
     mixDouble(checksum, commands.yaw);
-    mixDouble(checksum, commands.pitch_trim);
-    mixDouble(checksum, commands.yaw_trim);
-    mixDouble(checksum, commands.elevator_trim);
-    mixDouble(checksum, commands.aileron_trim);
-    mixDouble(checksum, commands.rudder_trim);
-    mixDouble(checksum, commands.flaps);
-    mixDouble(checksum, commands.gear);
-    mixDouble(checksum, commands.speedbrake);
-    mixDouble(checksum, commands.spoilers);
     mixDouble(checksum, commands.pitch_rate_command);
     mixDouble(checksum, commands.roll_rate_command);
     mixDouble(checksum, commands.yaw_rate_command);
@@ -376,24 +337,11 @@ void mixControlCommands(uint32_t& checksum, const ControlCommands& commands) {
     mixByte(checksum, commands.valid ? 1U : 0U);
 }
 
-bool isFiniteControlCommands(const ControlCommands& commands) {
+bool isFiniteGuidanceCommands(const AFDMGuidanceCommands& commands) {
     const double values[] = {
-        commands.elevator,
-        commands.aileron,
-        commands.rudder,
-        commands.throttle,
         commands.pitch,
         commands.roll,
         commands.yaw,
-        commands.pitch_trim,
-        commands.yaw_trim,
-        commands.elevator_trim,
-        commands.aileron_trim,
-        commands.rudder_trim,
-        commands.flaps,
-        commands.gear,
-        commands.speedbrake,
-        commands.spoilers,
         commands.pitch_rate_command,
         commands.roll_rate_command,
         commands.yaw_rate_command,
@@ -409,10 +357,6 @@ bool isFiniteControlCommands(const ControlCommands& commands) {
     }
 
     return true;
-}
-
-bool isInRange(double value, double minimum, double maximum) {
-    return value >= minimum && value <= maximum;
 }
 
 } // namespace
@@ -784,7 +728,7 @@ bool AFDMFCCCommandInterface::permitsEmergencyBank(
 }
 
 StatusCode AFDMFCCCommandInterface::publish(
-    const ControlCommands& commands,
+    const AFDMGuidanceCommands& commands,
     AutopilotMode active_mode,
     const AFDMFCCCommandContext& context) {
     return publishInternal(nullptr, commands, active_mode, context);
@@ -792,7 +736,7 @@ StatusCode AFDMFCCCommandInterface::publish(
 
 StatusCode AFDMFCCCommandInterface::publishFromModeAuthority(
     const AutopilotFlightDirector* owner,
-    const ControlCommands& commands,
+    const AFDMGuidanceCommands& commands,
     AutopilotMode active_mode,
     const AFDMFCCCommandContext& context) {
     if (owner == nullptr) {
@@ -803,7 +747,7 @@ StatusCode AFDMFCCCommandInterface::publishFromModeAuthority(
 
 StatusCode AFDMFCCCommandInterface::publishInternal(
     const AutopilotFlightDirector* owner,
-    const ControlCommands& commands,
+    const AFDMGuidanceCommands& commands,
     AutopilotMode active_mode,
     const AFDMFCCCommandContext& context) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -829,7 +773,7 @@ StatusCode AFDMFCCCommandInterface::publishInternal(
         return StatusCode::ERROR_SEQUENCE_GAP;
     }
 
-    ControlCommands guidance = commands;
+    AFDMGuidanceCommands guidance = commands;
     if (owner) {
         // A scheduled publication cannot renew the emergency selection.
         if (active_mode != AutopilotMode::DESCENT ||
@@ -844,8 +788,11 @@ StatusCode AFDMFCCCommandInterface::publishInternal(
     }
     const auto message = createMessage(
         guidance, active_mode, context, next_sequence_number_);
-    const StatusCode validation_status = validateMessage(
-        message, timePointToMicroseconds(std::chrono::steady_clock::now()), true);
+    // A validity bit cannot supply a missing selection.
+    const bool missing_target = (context.flags & TARGET_VALIDITY_FLAGS & ~message.flags) != 0U;
+    const StatusCode validation_status = missing_target
+        ? StatusCode::ERROR_DATA_INVALID
+        : validateMessage(message, timePointToMicroseconds(std::chrono::steady_clock::now()), true);
     if (validation_status != StatusCode::OK) {
         ++statistics_.rejected_messages;
         recordValidationFailure(validation_status);
@@ -1035,7 +982,7 @@ AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::getStatistics() con
 }
 
 AFDMFCCCommandMessage AFDMFCCCommandInterface::createMessage(
-    const ControlCommands& commands,
+    const AFDMGuidanceCommands& commands,
     AutopilotMode active_mode,
     const AFDMFCCCommandContext& context,
     uint64_t sequence_number) {
@@ -1062,7 +1009,7 @@ AFDMFCCCommandMessage AFDMFCCCommandInterface::createMessage(
         context.current_flight_phase);
     message.autothrottle_engaged = context.autothrottle_engaged;
     message.mode_transition_in_progress = context.mode_transition_in_progress;
-    message.flags = context.flags;
+    message.flags = context.flags & ~TARGET_VALIDITY_FLAGS;
     if (context.autopilot_engaged) {
         message.flags |= FLAG_AUTOPILOT_ENGAGED;
     }
@@ -1072,27 +1019,28 @@ AFDMFCCCommandMessage AFDMFCCCommandInterface::createMessage(
     if (context.mode_status_valid) {
         message.flags |= FLAG_MODE_STATUS_VALID;
     }
-    if (std::isfinite(context.target_altitude_ft) &&
-        context.target_altitude_ft != 0.0) {
+    if (context.target_altitude_ft &&
+        std::isfinite(*context.target_altitude_ft)) {
         message.flags |= FLAG_TARGET_ALTITUDE_VALID;
     }
-    if (std::isfinite(context.target_heading_deg) &&
-        context.target_heading_deg != 0.0) {
+    if (context.target_heading_deg &&
+        std::isfinite(*context.target_heading_deg)) {
         message.flags |= FLAG_TARGET_HEADING_VALID;
     }
-    if (std::isfinite(context.target_vertical_speed_fpm) &&
-        context.target_vertical_speed_fpm != 0.0) {
+    if (context.target_vertical_speed_fpm &&
+        std::isfinite(*context.target_vertical_speed_fpm)) {
         message.flags |= FLAG_TARGET_VERTICAL_SPEED_VALID;
     }
     if (std::isfinite(context.target_airspeed_kts) &&
         context.target_airspeed_kts != 0.0) {
         message.flags |= FLAG_TARGET_AIRSPEED_VALID;
     }
-    message.target_altitude_ft = context.target_altitude_ft;
-    message.target_heading_deg = context.target_heading_deg;
-    message.target_vertical_speed_fpm = context.target_vertical_speed_fpm;
+    message.target_altitude_ft = context.target_altitude_ft.value_or(0.0);
+    message.target_heading_deg = context.target_heading_deg.value_or(0.0);
+    message.target_vertical_speed_fpm =
+        context.target_vertical_speed_fpm.value_or(0.0);
     message.target_airspeed_kts = context.target_airspeed_kts;
-    message.control_commands = commands;
+    message.guidance_commands = commands;
     message.checksum = calculateChecksum(message);
     return message;
 }
@@ -1129,7 +1077,7 @@ uint32_t AFDMFCCCommandInterface::calculateChecksum(
     mixDouble(checksum, message.target_heading_deg);
     mixDouble(checksum, message.target_vertical_speed_fpm);
     mixDouble(checksum, message.target_airspeed_kts);
-    mixControlCommands(checksum, message.control_commands);
+    mixGuidanceCommands(checksum, message.guidance_commands);
     return checksum;
 }
 
@@ -1144,7 +1092,7 @@ StatusCode AFDMFCCCommandInterface::validateMessage(
     if (message.protocol_version != PROTOCOL_VERSION) {
         return StatusCode::ERROR_VERSION_MISMATCH;
     }
-    if (message.message_type != MESSAGE_TYPE_CONTROL) {
+    if (message.message_type != MESSAGE_TYPE_CONTROL || (message.flags & ~KNOWN_FLAGS) != 0U) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     if (message.source_id != SOURCE_AFDM) {
@@ -1175,26 +1123,15 @@ StatusCode AFDMFCCCommandInterface::validateMessage(
     if (!std::isfinite(message.target_altitude_ft) ||
         !std::isfinite(message.target_heading_deg) ||
         !std::isfinite(message.target_vertical_speed_fpm) ||
-        !std::isfinite(message.target_airspeed_kts)) {
+        !std::isfinite(message.target_airspeed_kts) ||
+        ((message.flags & FLAG_TARGET_HEADING_VALID) != 0U &&
+         (message.target_heading_deg < 0.0 || message.target_heading_deg >= 360.0)) ||
+        ((message.flags & FLAG_TARGET_AIRSPEED_VALID) != 0U &&
+         message.target_airspeed_kts <= 0.0)) {
         return StatusCode::ERROR_DATA_INVALID;
     }
-    if (!isFiniteControlCommands(message.control_commands)) {
+    if (!isFiniteGuidanceCommands(message.guidance_commands)) {
         return StatusCode::ERROR_DATA_INVALID;
-    }
-    if (!isInRange(message.control_commands.elevator, -1.0, 1.0) ||
-        !isInRange(message.control_commands.aileron, -1.0, 1.0) ||
-        !isInRange(message.control_commands.rudder, -1.0, 1.0) ||
-        !isInRange(message.control_commands.throttle, 0.0, 1.0) ||
-        !isInRange(message.control_commands.pitch_trim, -1.0, 1.0) ||
-        !isInRange(message.control_commands.yaw_trim, -1.0, 1.0) ||
-        !isInRange(message.control_commands.elevator_trim, -1.0, 1.0) ||
-        !isInRange(message.control_commands.aileron_trim, -1.0, 1.0) ||
-        !isInRange(message.control_commands.rudder_trim, -1.0, 1.0) ||
-        !isInRange(message.control_commands.flaps, 0.0, 1.0) ||
-        !isInRange(message.control_commands.gear, 0.0, 1.0) ||
-        !isInRange(message.control_commands.speedbrake, 0.0, 1.0) ||
-        !isInRange(message.control_commands.spoilers, 0.0, 1.0)) {
-        return StatusCode::ERROR_INVALID_PARAMETER;
     }
     if (message.checksum != calculateChecksum(message)) {
         return StatusCode::ERROR_CHECKSUM_MISMATCH;

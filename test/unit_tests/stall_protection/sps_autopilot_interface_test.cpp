@@ -4,6 +4,7 @@
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
 #include "sps_autopilot_interface.h"
+#include "autopilot_flight_director_test_support.h"
 
 #include <memory>
 
@@ -20,6 +21,7 @@ protected:
         ASSERT_EQ(sps_->initialize(), StatusCode::OK);
 
         afdm_ = std::make_shared<AutopilotFlightDirector>(config_);
+        ASSERT_EQ(afdm_->initialize(), StatusCode::OK);
         fcc_ = std::make_shared<FlightControlComputer>(config_, 50.0);
         command_interface_ = std::make_shared<AFDMFCCCommandInterface>();
         ASSERT_EQ(command_interface_->initialize(), StatusCode::OK);
@@ -30,6 +32,18 @@ protected:
 
         adapter_ = std::make_unique<AFDMFCCSPSAutopilotInterface>(
             sps_, afdm_, fcc_);
+    }
+
+    StatusCode submitCruiseState() {
+        AircraftState state;
+        state.altitude = 10000.0;
+        state.airspeed = 250.0;
+        state.attitude.pitch = 2.0;
+        state.attitude.yaw = 90.0;
+        state.heading = 90.0;
+        state.angle_of_attack = 2.0;
+        state.flight_phase = FlightPhase::CRUISE;
+        return ap::test::submitCurrentAircraftState(*afdm_, state, ControlCommands{});
     }
 
     AircraftConfiguration config_;
@@ -44,6 +58,7 @@ TEST_F(SPSAutopilotInterfaceTest, UsesConfiguredAFDMAndFCCInterfaces) {
     ASSERT_TRUE(adapter_->isConfigured());
     EXPECT_EQ(fcc_->getModeAuthorityOwner(), FCCModeAuthorityOwner::AFDM);
 
+    ASSERT_EQ(submitCruiseState(), StatusCode::OK);
     ASSERT_EQ(afdm_->requestModeChange(AutopilotMode::ALTITUDE_HOLD),
               StatusCode::OK);
 
@@ -81,6 +96,7 @@ TEST_F(SPSAutopilotInterfaceTest, UsesConfiguredAFDMAndFCCInterfaces) {
 
 TEST_F(SPSAutopilotInterfaceTest, DisconnectPublishesNeutralFCCCommand) {
     RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
+    ASSERT_EQ(submitCruiseState(), StatusCode::OK);
     ASSERT_EQ(afdm_->requestModeChange(AutopilotMode::ALTITUDE_HOLD),
               StatusCode::OK);
 
@@ -102,8 +118,7 @@ TEST_F(SPSAutopilotInterfaceTest, DisconnectPublishesNeutralFCCCommand) {
     ASSERT_EQ(command_interface_->peek(message), StatusCode::OK);
     EXPECT_EQ(message.active_mode,
               static_cast<uint32_t>(AutopilotMode::NONE));
-    EXPECT_EQ(message.control_commands.elevator, 0.0);
-    EXPECT_EQ(message.control_commands.pitch, 0.0);
+    EXPECT_EQ(message.guidance_commands.pitch, 0.0);
     EXPECT_EQ(message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED,
               0U);
     EXPECT_EQ(afdm_->getCurrentMode(), AutopilotMode::NONE);

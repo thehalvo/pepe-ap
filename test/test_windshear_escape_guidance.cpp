@@ -102,6 +102,25 @@ protected:
         return data;
     }
     
+    StatusCode submitAircraftState(AircraftState state) {
+        state.timestamp = std::chrono::steady_clock::now();
+        return afd_->updateScheduledInputSnapshot(state, ControlCommands{});
+    }
+
+    AircraftState createModeState(FlightPhase phase) {
+        AircraftState state;
+        state.altitude = 1000.0;
+        state.radar_altitude = 1000.0;
+        state.airspeed = 150.0;
+        state.attitude.pitch = 5.0;
+        state.attitude.roll = 0.0;
+        state.heading = 90.0;
+        state.angle_of_attack = 8.0;
+        state.vertical_speed = -500.0;
+        state.flight_phase = phase;
+        return state;
+    }
+
     // Test systems
     std::shared_ptr<WindshearEscapeGuidance> windshear_escape_;
     std::shared_ptr<AutopilotFlightDirector> afd_;
@@ -383,10 +402,12 @@ TEST_F(WindshearEscapeGuidanceTest, AutopilotModeIntegration) {
     EXPECT_EQ(result, StatusCode::OK);
     
     // Start in altitude hold mode
-    afd_->engageMode(AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_EQ(submitAircraftState(createModeState(FlightPhase::CRUISE)), StatusCode::OK);
+    ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
-    
+
     // Attempt to engage windshear escape mode
+    ASSERT_EQ(submitAircraftState(createModeState(FlightPhase::EMERGENCY)), StatusCode::OK);
     result = afd_->engageMode(AutopilotMode::WINDSHEAR_ESCAPE);
     // Should succeed as transition is valid
     EXPECT_EQ(result, StatusCode::OK);
@@ -461,6 +482,7 @@ TEST_F(WindshearEscapeGuidanceTest, IntegratedSystemTest) {
     EXPECT_EQ(result, StatusCode::OK);
 
     // Perform integrated test
+    ASSERT_EQ(submitAircraftState(createModeState(FlightPhase::EMERGENCY)), StatusCode::OK);
     bool test_passed = WindshearEscapeIntegration::performIntegratedTest(
         windshear_escape_, afd_, fcc_);
     EXPECT_TRUE(test_passed);
@@ -509,6 +531,8 @@ TEST_F(WindshearEscapeGuidanceTest, AFDWindshearEscapeModeControlLaw) {
     EXPECT_TRUE(windshear_escape_->isEscapeGuidanceActive());
 
     // Engage WINDSHEAR_ESCAPE mode on AFD
+    state.flight_phase = FlightPhase::EMERGENCY;
+    ASSERT_EQ(submitAircraftState(state), StatusCode::OK);
     result = afd_->engageMode(AutopilotMode::WINDSHEAR_ESCAPE);
     EXPECT_EQ(result, StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::WINDSHEAR_ESCAPE);
@@ -557,6 +581,8 @@ TEST_F(WindshearEscapeGuidanceTest, AFDWindshearEscapeModeNoGuidanceConnection) 
     state.attitude.roll = 0.0;
 
     // Engage WINDSHEAR_ESCAPE mode (this should still allow mode engagement)
+    state.flight_phase = FlightPhase::EMERGENCY;
+    ASSERT_EQ(submitAircraftState(state), StatusCode::OK);
     StatusCode result = afd_->engageMode(AutopilotMode::WINDSHEAR_ESCAPE);
     EXPECT_EQ(result, StatusCode::OK);
 

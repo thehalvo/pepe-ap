@@ -60,6 +60,12 @@ protected:
         test_pilot_input_ = {};
     }
     
+    StatusCode submitState(FlightPhase phase) {
+        test_state_.flight_phase = phase;
+        test_state_.timestamp = std::chrono::steady_clock::now();
+        return afd_->updateScheduledInputSnapshot(test_state_, test_pilot_input_);
+    }
+
     void TearDown() override {
         // Cleanup is automatic with smart pointers
     }
@@ -146,6 +152,7 @@ TEST_F(FEPAFDIntegrationTest, CoordinatorInitialization) {
 // Test mode-aware envelope protection with different autopilot modes
 TEST_F(FEPAFDIntegrationTest, ModeAwareEnvelopeProtection) {
     // Test 1: Engage altitude hold mode
+    ASSERT_EQ(submitState(FlightPhase::CRUISE), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     
@@ -163,6 +170,7 @@ TEST_F(FEPAFDIntegrationTest, ModeAwareEnvelopeProtection) {
     EXPECT_FALSE(coordinator_->isFEPInterventionActive());
     
     // Test 2: Switch to approach mode with tighter limits
+    ASSERT_EQ(submitState(FlightPhase::APPROACH), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     
     // Approach mode should have tighter bank angle limits
@@ -183,6 +191,7 @@ TEST_F(FEPAFDIntegrationTest, ModeAwareEnvelopeProtection) {
 // Test FEP intervention triggering and coordination response
 TEST_F(FEPAFDIntegrationTest, FEPInterventionTriggering) {
     // Engage altitude hold mode
+    ASSERT_EQ(submitState(FlightPhase::CRUISE), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     
     // Create state that violates AoA limit
@@ -227,6 +236,7 @@ TEST_F(FEPAFDIntegrationTest, CoordinatedModeTransitions) {
     
     // Engage climb mode
     afd_->setModeTarget(AutopilotMode::CLIMB, 2000.0); // 2000 fpm climb
+    ASSERT_EQ(submitState(FlightPhase::CLIMB), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
     
     // Create conditions that trigger intervention during climb
@@ -249,6 +259,7 @@ TEST_F(FEPAFDIntegrationTest, CoordinatedModeTransitions) {
 // Test graceful mode degradation scenarios
 TEST_F(FEPAFDIntegrationTest, GracefulModeDegradation) {
     // Test degradation during approach (critical scenario)
+    ASSERT_EQ(submitState(FlightPhase::APPROACH), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     
     // Create degradation plan for approach to go-around
@@ -290,6 +301,7 @@ TEST_F(FEPAFDIntegrationTest, EmergencyCoordination) {
     });
     
     // Engage approach mode
+    ASSERT_EQ(submitState(FlightPhase::APPROACH), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     
     // Create critical airspeed loss scenario (wind shear simulation)
@@ -317,6 +329,7 @@ TEST_F(FEPAFDIntegrationTest, EmergencyCoordination) {
 // Test timing compliance for FEP response (200ms requirement)
 TEST_F(FEPAFDIntegrationTest, FEPTimingCompliance) {
     // Engage altitude hold mode
+    ASSERT_EQ(submitState(FlightPhase::CRUISE), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     
     // Create conditions requiring immediate FEP response
@@ -358,6 +371,10 @@ TEST_F(FEPAFDIntegrationTest, AFDModeTransitionTiming) {
     };
     
     for (auto mode : test_modes) {
+        const auto phase = mode == AutopilotMode::CLIMB ? FlightPhase::CLIMB
+                         : mode == AutopilotMode::DESCENT ? FlightPhase::DESCENT
+                         : FlightPhase::CRUISE;
+        ASSERT_EQ(submitState(phase), StatusCode::OK);
         auto start_time = std::chrono::high_resolution_clock::now();
         
         StatusCode result;
@@ -391,6 +408,7 @@ TEST_F(FEPAFDIntegrationTest, AFDModeTransitionTiming) {
 // Test performance metrics collection and reporting
 TEST_F(FEPAFDIntegrationTest, PerformanceMetrics) {
     // Generate some activity to populate metrics
+    ASSERT_EQ(submitState(FlightPhase::CRUISE), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     
     // Trigger intervention for metrics
@@ -444,6 +462,7 @@ TEST_F(FEPAFDIntegrationTest, CoordinationEnableDisable) {
 
 // Test multiple simultaneous limit violations
 TEST_F(FEPAFDIntegrationTest, MultipleSimultaneousViolations) {
+    ASSERT_EQ(submitState(FlightPhase::CLIMB), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
     
     // Create state with multiple violations
@@ -490,6 +509,7 @@ TEST_F(FEPAFDIntegrationTest, CallbackFunctionality) {
     });
     
     // Trigger intervention
+    ASSERT_EQ(submitState(FlightPhase::CRUISE), StatusCode::OK);
     EXPECT_EQ(afd_->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
     
     AircraftState violating_state = createLimitViolatingState(LimitType::MAX_BANK_ANGLE);

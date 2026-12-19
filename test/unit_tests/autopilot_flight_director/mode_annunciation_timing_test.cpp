@@ -32,6 +32,7 @@
 #include "aural_alert_system.h"
 #include "aural_alert_timing_validator.h"
 #include "mode_annunciation_timing_validator.h"
+#include "autopilot_flight_director_test_support.h"
 
 namespace ap {
 namespace test {
@@ -446,6 +447,16 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, GoAroundRetiresOnlyThePreviousDi
                        FlightPhase::DESCENT, FlightPhase::APPROACH}) {
         ASSERT_EQ(flight_director_->requestFlightPhaseTransition(phase), StatusCode::OK);
     }
+    AircraftState approach_state;
+    approach_state.flight_phase = FlightPhase::APPROACH;
+    approach_state.altitude = 3000.0;
+    approach_state.radar_altitude = 3000.0;
+    approach_state.radio_altitude = 3000.0;
+    approach_state.airspeed = 180.0;
+    approach_state.angle_of_attack = 2.0;
+    ASSERT_EQ(
+        StatusCode::OK,
+        submitCurrentAircraftState(*flight_director_, approach_state, ControlCommands{}));
     auto* alerts = flight_director_->getAuralAlertSystem();
     ASSERT_NE(alerts, nullptr);
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
@@ -505,6 +516,7 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, IntegratedAnnunciationTiming) {
     state.attitude.yaw = 90.0;
     
     ControlCommands pilot_input;  // No pilot input
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*flight_director_, state, pilot_input));
     
     auto start_time = std::chrono::steady_clock::now();
     
@@ -557,6 +569,7 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, ModeTransitionAnnunciationTiming
     ControlCommands pilot_input;
     
     // Start with altitude hold
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*flight_director_, state, pilot_input));
     ASSERT_EQ(StatusCode::OK, flight_director_->engageMode(AutopilotMode::ALTITUDE_HOLD));
     ASSERT_EQ(StatusCode::OK, flight_director_->processInputs(state, pilot_input));
     
@@ -567,6 +580,10 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, ModeTransitionAnnunciationTiming
     auto transition_start = std::chrono::steady_clock::now();
     
     // Transition to descent mode
+    state.flight_phase = FlightPhase::DESCENT;
+    ASSERT_EQ(
+        StatusCode::OK,
+        submitCurrentAircraftState(*flight_director_, state, pilot_input));
     ASSERT_EQ(StatusCode::OK, flight_director_->engageMode(AutopilotMode::DESCENT));
     ASSERT_EQ(StatusCode::OK, flight_director_->processInputs(state, pilot_input));
     

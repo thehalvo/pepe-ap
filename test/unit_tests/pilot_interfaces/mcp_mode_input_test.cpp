@@ -4,6 +4,7 @@
 #include "cockpit_display_coordinator.h"
 #include "hal/afdx_hal_interface.h"
 #include "pilot_interfaces/mode_control_panel.h"
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -66,11 +67,25 @@ std::shared_ptr<ap::AutopilotFlightDirector> createAutopilot() {
     return std::make_shared<ap::AutopilotFlightDirector>(config);
 }
 
+ap::AircraftState measuredState(ap::FlightPhase phase) {
+    ap::AircraftState state;
+    state.flight_phase = phase;
+    state.altitude = 8500.0;
+    state.airspeed = 190.0;
+    state.angle_of_attack = 3.0;
+    state.heading = 275.0;
+    state.attitude.yaw = state.heading;
+    state.timestamp = std::chrono::steady_clock::now();
+    return state;
+}
+
 class MCPModeInputTest : public ::testing::Test {
 protected:
     void SetUp() override {
         autopilot_ = createAutopilot();
         ASSERT_EQ(autopilot_->initialize(), ap::StatusCode::OK);
+        ASSERT_EQ(autopilot_->updateScheduledInputSnapshot(
+                      measuredState(ap::FlightPhase::CRUISE), {}), ap::StatusCode::OK);
         panel_ = std::make_unique<pilot_interfaces::ModeControlPanel>();
         panel_->initialize(autopilot_.get(), &autopilot_->getAnnunciationManager());
     }
@@ -121,6 +136,35 @@ TEST_F(MCPModeInputTest, RejectsInvalidSelectedTarget) {
     EXPECT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::NONE);
 }
 
+TEST_F(MCPModeInputTest, SyncPreservesUnavailableTargetsAndAppliesSelectedZeroHeading) {
+    panel_->setSelectedHeading(225);
+    panel_->setSelectedAltitude(18000);
+    panel_->setSelectedVerticalSpeed(900);
+    panel_->update(0.02);
+
+    EXPECT_EQ(panel_->getState().selected_heading.load(), 225);
+    EXPECT_EQ(panel_->getState().selected_altitude.load(), 18000U);
+    EXPECT_EQ(panel_->getState().selected_vertical_speed.load(), 900);
+
+    pilot_interfaces::MCPModeRequest request;
+    request.requested_mode = ap::AutopilotMode::HEADING_HOLD;
+    request.target_type = pilot_interfaces::MCPModeTargetType::LATERAL;
+    request.target_heading_deg = 45;
+    ASSERT_TRUE(panel_->enqueueModeRequest(request));
+    panel_->update(0.02);
+    EXPECT_DOUBLE_EQ(
+        autopilot_->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 45.0);
+    EXPECT_EQ(panel_->getState().selected_heading.load(), 45U);
+
+    request.target_heading_deg = 0;
+    ASSERT_TRUE(panel_->enqueueModeRequest(request));
+    panel_->update(0.02);
+
+    EXPECT_EQ(panel_->getState().selected_heading.load(), 0U);
+    EXPECT_EQ(panel_->getState().selected_altitude.load(), 18000U);
+    EXPECT_EQ(panel_->getState().selected_vertical_speed.load(), 900);
+}
+
 TEST(MCPModeInputIntegrationTest, ARINC664RequestActivatesMCPModePath) {
     auto autopilot = createAutopilot();
     ASSERT_EQ(autopilot->initialize(), ap::StatusCode::OK);
@@ -145,6 +189,8 @@ TEST(MCPModeInputIntegrationTest, ARINC664RequestActivatesMCPModePath) {
     ASSERT_TRUE(coordinator.connectMCPInputDriver(driver));
     ASSERT_EQ(driver->start(), ap::StatusCode::SUCCESS);
 
+    ASSERT_EQ(autopilot->updateScheduledInputSnapshot(
+                  measuredState(ap::FlightPhase::CRUISE), {}), ap::StatusCode::OK);
     ap::ModeSelectRequestPayload request{};
     request.requested_mode = 1;
     request.target_type = 1;
@@ -181,6 +227,8 @@ TEST(MCPModeInputIntegrationTest, ARINC664RequestActivatesMCPModePath) {
         autopilot->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 300.0);
     EXPECT_EQ(coordinator.getMCP()->getState().selected_heading.load(), 300);
 
+    ASSERT_EQ(autopilot->updateScheduledInputSnapshot(
+                  measuredState(ap::FlightPhase::APPROACH), {}), ap::StatusCode::OK);
     ap::ModeSelectRequestPayload approach_request{};
     approach_request.requested_mode = 3;
     approach_request.target_type = 2;

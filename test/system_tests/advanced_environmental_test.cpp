@@ -7,6 +7,7 @@
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
 #include "../fcc_memory_protection_test_support.h"
+#include "../autopilot_flight_director_test_support.h"
 #include <memory>
 #include <algorithm>
 #include <chrono>
@@ -131,7 +132,9 @@ protected:
         const AircraftState& state,
         const ControlCommands& pilot_input) {
         const FlightPhase phase_before = afd_->getCurrentFlightPhase();
-        const StatusCode result = afd_->processInputs(state, pilot_input);
+        // Accelerated scenarios use a simulation clock for the FCC. The direct
+        // director input is acquired on the host clock for each observation.
+        const StatusCode result = ap::test::submitCurrentAircraftState(*afd_, state, pilot_input);
         EXPECT_TRUE(result == StatusCode::OK ||
                     result == StatusCode::ERROR_INVALID_STATE)
             << "Unexpected AFDM processing status: "
@@ -344,7 +347,7 @@ TEST_F(AdvancedEnvironmentalTest, ModerateTurbulenceAccuracy) {
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     allowIndependentScenarioTransitions();
 
-    // Set altitude and heading hold modes via engageMode and setModeTarget
+    ASSERT_EQ(processEnvironmentalState(baseline_sensor_data_.state, {}), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 5000.0), StatusCode::OK);
 
@@ -445,7 +448,10 @@ TEST_F(AdvancedEnvironmentalTest, CrosswindControlPerformance) {
 
         SensorData scenario_data = baseline_sensor_data_;
         scenario_data.state.altitude = scenario.target_altitude - 500.0; // Start below target
-        processEnvironmentalState(scenario_data.state, pilot_input);
+        scenario_data.state.flight_phase = scenario.mode == AutopilotMode::APPROACH
+            ? FlightPhase::APPROACH
+            : scenario.mode == AutopilotMode::CLIMB ? FlightPhase::CLIMB : FlightPhase::CRUISE;
+        ASSERT_EQ(processEnvironmentalState(scenario_data.state, pilot_input), StatusCode::OK);
 
         // Set autopilot mode and targets
         ASSERT_EQ(afd_->engageMode(scenario.mode), StatusCode::OK);
@@ -574,6 +580,7 @@ TEST_F(AdvancedEnvironmentalTest, MultiFaultScenarios) {
         ASSERT_EQ(afd_->initialize(), StatusCode::OK);
 
         // Reset to known good state
+        ASSERT_EQ(processEnvironmentalState(baseline_sensor_data_.state, pilot_input), StatusCode::OK);
         ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
         ASSERT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 5000.0), StatusCode::OK);
 
@@ -678,6 +685,7 @@ TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
         double bank_angle;      // degrees
         double pitch_angle;     // degrees
         bool expect_intervention;
+        double vertical_speed_fpm = 0.0;
     };
 
     std::vector<EnvelopeEdgeCase> edge_cases = {
@@ -687,7 +695,7 @@ TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
         {"At Maximum Operating Speed", 250.0, 20000.0, 1.0, 0.0, -8.0, true},
         {"Maximum Bank Angle", 150.0, 10000.0, 5.0, 30.0, 0.0, true},
         {"Excessive Bank in Turn", 120.0, 8000.0, 8.0, 35.0, 5.0, true},
-        {"Maximum Pitch Up", 130.0, 5000.0, 12.0, 0.0, 20.0, true},
+        {"Maximum Pitch Up", 130.0, 5000.0, 12.0, 0.0, 20.0, true, 1800.0},
         {"Maximum Pitch Down", 180.0, 10000.0, -2.0, 0.0, -15.0, true},
         {"Combined Limits", 75.0, 3000.0, 13.0, 25.0, 15.0, true},
         {"High Altitude Near Stall", 80.0, 25000.0, 12.0, 0.0, 10.0, true}
@@ -705,6 +713,7 @@ TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
         edge_data.state.angle_of_attack = edge_case.angle_of_attack;
         edge_data.state.attitude.roll = edge_case.bank_angle;
         edge_data.state.attitude.pitch = edge_case.pitch_angle;
+        edge_data.state.vertical_speed = edge_case.vertical_speed_fpm;
         edge_data.state.temperature_c = 15.0 - edge_case.altitude * 0.0019812;
 
         afd_ = std::make_unique<AutopilotFlightDirector>(config_);
@@ -813,16 +822,15 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     allowIndependentScenarioTransitions();
 
-    // Configure for long duration cruise
-    ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
-    ASSERT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 35000.0), StatusCode::OK);
-
     // Set cruise conditions
     SensorData cruise_data = baseline_sensor_data_;
     cruise_data.state.altitude = 35000.0;
     cruise_data.state.airspeed = 180.0; // Cruise speed
     cruise_data.state.temperature_c = 15.0 - cruise_data.state.altitude * 0.0019812;
     cruise_data.state.attitude.yaw = 90.0;
+    ASSERT_EQ(processEnvironmentalState(cruise_data.state, {}), StatusCode::OK);
+    ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 35000.0), StatusCode::OK);
 
     // Tracking variables for drift analysis
     struct DriftMetrics {

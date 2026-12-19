@@ -3,6 +3,7 @@
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "pilot_override_manager.h"
+#include "autopilot_flight_director_test_support.h"
 
 namespace ap {
 namespace test {
@@ -35,6 +36,9 @@ protected:
         pilot_input_.aileron = 0.0;
         pilot_input_.rudder = 0.0;
         pilot_input_.throttle = 0.5;
+        ASSERT_EQ(
+            autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),
+            StatusCode::OK);
     }
     
     void TearDown() override {
@@ -164,6 +168,10 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseAdaptiveThresholds) {
     // Test during approach phase (more sensitive)
     transitionToApproach();
     aircraft_state_.airspeed = 180.0;
+    aircraft_state_.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(
+        autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),
+        StatusCode::OK);
     EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
     
     // Apply input that would be below cruise threshold but above approach threshold
@@ -378,18 +386,18 @@ TEST_F(AdvancedPilotOverrideTest, OverrideRecoveryAndReengagement) {
     // Trigger override
     pilot_input_.elevator = 0.3;
     EXPECT_EQ(StatusCode::OK, 
-              autopilot_->processInputs(aircraft_state_, pilot_input_));
+              submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
     EXPECT_TRUE(autopilot_->isPilotOverrideActive());
     
     // Clear pilot input
     pilot_input_.elevator = 0.0;
     EXPECT_EQ(StatusCode::OK, 
-              autopilot_->processInputs(aircraft_state_, pilot_input_));
+              submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
     
     // Wait for transition to complete
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
     EXPECT_EQ(StatusCode::OK, 
-              autopilot_->processInputs(aircraft_state_, pilot_input_));
+              submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
     
     // Override should still be active (manual mode)
     EXPECT_TRUE(autopilot_->isPilotOverrideActive());
@@ -412,6 +420,14 @@ TEST_F(AdvancedPilotOverrideTest, EmergencyOverride) {
     EXPECT_EQ(StatusCode::OK, 
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
+    aircraft_state_.flight_phase = FlightPhase::APPROACH;
+    aircraft_state_.altitude = 3000.0;
+    aircraft_state_.radar_altitude = 3000.0;
+    aircraft_state_.radio_altitude = 3000.0;
+    aircraft_state_.airspeed = 180.0;
+    ASSERT_EQ(
+        autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),
+        StatusCode::OK);
     EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
     
     // Simulate emergency disconnect switch
@@ -442,13 +458,13 @@ TEST_F(AdvancedPilotOverrideTest, PerformanceMetricsCollection) {
     for (int i = 0; i < 3; ++i) {
         pilot_input_.aileron = 0.3;
         EXPECT_EQ(StatusCode::OK, 
-                  autopilot_->processInputs(aircraft_state_, pilot_input_));
+                  submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
         
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         
         pilot_input_.aileron = 0.0;
         EXPECT_EQ(StatusCode::OK, 
-                  autopilot_->processInputs(aircraft_state_, pilot_input_));
+                  submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
         
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
@@ -482,7 +498,8 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
     // Transition to approach phase
     EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT));
     EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
-    EXPECT_EQ(StatusCode::OK, autopilot_->processInputs(aircraft_state_, ControlCommands{}));
+    aircraft_state_.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(StatusCode::OK, autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_));
     EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
     
     // Same input should now trigger override due to lower approach threshold
@@ -515,7 +532,7 @@ TEST_F(AdvancedPilotOverrideTest, ThreadSafety) {
             while (!test_complete.load()) {
                 local_input.elevator = (i % 2 == 0) ? 0.3 : 0.0;
                 
-                if (autopilot_->processInputs(local_state, local_input) == StatusCode::OK) {
+                if (submitCurrentAircraftState(*autopilot_, local_state, local_input) == StatusCode::OK) {
                     successful_operations.fetch_add(1);
                 }
                 
