@@ -666,6 +666,13 @@ std::vector<ModePrecondition> ModeEngagementInterlock::getModePreconditions(Auto
 bool ModeEngagementInterlock::isModeValidForPhase(AutopilotMode mode, FlightPhase phase) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (mode == AutopilotMode::NONE) {
+        return true;
+    }
+    if (!isValidFlightPhase(phase)) {
+        return false;
+    }
+
     // Check if there's an allowlist for this phase
     auto allowed_it = phase_allowed_modes_.find(phase);
     if (allowed_it != phase_allowed_modes_.end()) {

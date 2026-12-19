@@ -211,6 +211,19 @@ TEST_F(ModeConflictDetectionTest, FlightPhaseNoConflict) {
     EXPECT_FALSE(result.conflict_detected);
 }
 
+TEST_F(ModeConflictDetectionTest, InvalidFlightPhaseConflictsExceptForNone) {
+    RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
+    const auto invalid_phase = static_cast<FlightPhase>(255U);
+    const auto engagement = conflict_detector_->checkFlightPhaseConflict(
+        AutopilotMode::ALTITUDE_HOLD, invalid_phase);
+    EXPECT_TRUE(engagement.conflict_detected);
+    EXPECT_EQ(engagement.conflict_type, ConflictType::FLIGHT_PHASE_CONFLICT);
+
+    const auto disengagement = conflict_detector_->checkFlightPhaseConflict(
+        AutopilotMode::NONE, invalid_phase);
+    EXPECT_FALSE(disengagement.conflict_detected);
+}
+
 // Test: Conflict resolution recommendation
 TEST_F(ModeConflictDetectionTest, ConflictResolution) {
     auto conflict = conflict_detector_->checkModeConflict(

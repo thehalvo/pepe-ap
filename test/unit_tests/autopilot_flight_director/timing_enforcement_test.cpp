@@ -37,6 +37,7 @@ protected:
         neutral_input_.aileron = 0.0;
         neutral_input_.rudder = 0.0;
         neutral_input_.throttle = 0.5;
+        test_state_.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(
             afd_->updateScheduledInputSnapshot(test_state_, neutral_input_),
             StatusCode::OK);

@@ -482,6 +482,27 @@ TEST_F(AutopilotFlightDirectorTest, DeferredEngagementWaitsForCurrentSensorSampl
     EXPECT_EQ(unseeded_director.getActiveMode(), AutopilotMode::HEADING_HOLD);
 }
 
+TEST_F(AutopilotFlightDirectorTest, DeferredEngagementWaitsForAnEligibleMeasuredPhase) {
+    RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
+    AutopilotFlightDirector director(createTestConfiguration());
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.requestModeEngagement(AutopilotMode::APPROACH), StatusCode::OK);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+
+    AircraftState state = createValidAircraftState();
+    state.flight_phase = FlightPhase::CRUISE;
+    ASSERT_EQ(
+        director.updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+
+    ASSERT_EQ(director.requestModeEngagement(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+}
+
 TEST_F(AutopilotFlightDirectorTest, ScheduledRequestUsesMeasuredFlightPhase) {
     AutopilotFlightDirector director(createTestConfiguration());
     ASSERT_EQ(director.initialize(), StatusCode::OK);
@@ -499,6 +520,103 @@ TEST_F(AutopilotFlightDirectorTest, ScheduledRequestUsesMeasuredFlightPhase) {
         StatusCode::ERROR_INVALID_PARAMETER);
     EXPECT_EQ(director.processTimingEnforcement(), StatusCode::OK);
     EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(AutopilotFlightDirectorTest, DirectEngagementUsesMeasuredPhaseForDifferentModes) {
+    RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
+    AircraftState state = createValidAircraftState();
+    state.flight_phase = FlightPhase::APPROACH;
+    state.altitude = 5000.0;
+    state.airspeed = 180.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+
+    EXPECT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::APPROACH);
+}
+
+TEST_F(AutopilotFlightDirectorTest, RepeatedModeRequestsStillCheckPhaseAndInvalidPhaseAllowsNone) {
+    RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
+    AircraftState state = createValidAircraftState();
+    state.flight_phase = FlightPhase::CRUISE;
+    state.altitude = 5000.0;
+    state.airspeed = 180.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
+    state.flight_phase = FlightPhase::APPROACH;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+
+    state.flight_phase = static_cast<FlightPhase>(255U);
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_EQ(
+        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(flight_director->engageMode(AutopilotMode::NONE), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(AutopilotFlightDirectorTest, PublicEligibilityChecksRequireAcceptedMeasurementsAndMatchPhaseMatrix) {
+    RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
+    AutopilotFlightDirector unseeded_director(createTestConfiguration());
+    ASSERT_EQ(unseeded_director.initialize(), StatusCode::OK);
+    AircraftState unavailable_state = createValidAircraftState();
+    const auto unavailable_interlock = unseeded_director.evaluateEngagementInterlocks(
+        AutopilotMode::APPROACH, unavailable_state);
+    EXPECT_FALSE(unavailable_interlock.engagement_permitted);
+    EXPECT_EQ(unavailable_interlock.status, InterlockStatus::BLOCKED_SYSTEM_FAULT);
+    EXPECT_TRUE(unseeded_director.checkFlightPhaseConflict(AutopilotMode::APPROACH).conflict_detected);
+    EXPECT_TRUE(unseeded_director.evaluateEngagementInterlocks(
+        AutopilotMode::NONE, unavailable_state).engagement_permitted);
+
+    ASSERT_EQ(flight_director->enableFormalStateMachine(false), StatusCode::OK);
+    AircraftState state = createValidAircraftState();
+    state.flight_phase = FlightPhase::APPROACH;
+    state.altitude = 5000.0;
+    state.airspeed = 180.0;
+    ASSERT_EQ(
+        flight_director->processInputs(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+
+    const auto approach = flight_director->evaluateEngagementInterlocks(
+        AutopilotMode::APPROACH, state);
+    EXPECT_TRUE(approach.engagement_permitted);
+    EXPECT_EQ(approach.current_phase, FlightPhase::APPROACH);
+
+    const auto heading = flight_director->evaluateEngagementInterlocks(
+        AutopilotMode::HEADING_HOLD, state);
+    EXPECT_FALSE(heading.engagement_permitted);
+    EXPECT_EQ(heading.status, InterlockStatus::BLOCKED_FLIGHT_PHASE);
+    EXPECT_TRUE(flight_director->checkFlightPhaseConflict(
+        AutopilotMode::HEADING_HOLD).conflict_detected);
+    EXPECT_FALSE(flight_director->checkFlightPhaseConflict(
+        AutopilotMode::APPROACH).conflict_detected);
+
+    AircraftState stale_state = state;
+    stale_state.timestamp -= std::chrono::seconds(1);
+    const auto stale = flight_director->evaluateEngagementInterlocks(
+        AutopilotMode::APPROACH, stale_state);
+    EXPECT_FALSE(stale.engagement_permitted);
+    EXPECT_EQ(stale.status, InterlockStatus::BLOCKED_SYSTEM_FAULT);
 }
 
 TEST_F(AutopilotFlightDirectorTest, DisengagementIsAvailableOutsideFlightEnvelope) {

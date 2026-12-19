@@ -214,6 +214,32 @@ TEST_F(ModeEngagementInterlockTest, FlightPhaseBlockingReported) {
     EXPECT_EQ(result.status, InterlockStatus::BLOCKED_FLIGHT_PHASE);
 }
 
+TEST_F(ModeEngagementInterlockTest, InvalidFlightPhaseBlocksEngagementButNotDisengagement) {
+    RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
+    const auto invalid_phase = static_cast<FlightPhase>(255U);
+    EXPECT_FALSE(interlock_->isModeValidForPhase(
+        AutopilotMode::ALTITUDE_HOLD, invalid_phase));
+    EXPECT_TRUE(interlock_->isModeValidForPhase(AutopilotMode::NONE, invalid_phase));
+
+    const InterlockResult engagement = interlock_->evaluateEngagementInterlocks(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::NONE,
+        invalid_phase,
+        valid_state_,
+        false);
+    EXPECT_FALSE(engagement.engagement_permitted);
+    EXPECT_EQ(engagement.status, InterlockStatus::BLOCKED_FLIGHT_PHASE);
+
+    const InterlockResult disengagement = interlock_->evaluateEngagementInterlocks(
+        AutopilotMode::NONE,
+        AutopilotMode::ALTITUDE_HOLD,
+        invalid_phase,
+        valid_state_,
+        false);
+    EXPECT_TRUE(disengagement.engagement_permitted);
+    EXPECT_EQ(disengagement.status, InterlockStatus::CLEARED);
+}
+
 // =====================================================================
 // Mode Precondition Tests
 // =====================================================================

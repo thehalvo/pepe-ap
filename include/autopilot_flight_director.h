@@ -2141,6 +2141,10 @@ private:
 
     StatusCode buildModeEngagementStateUnlocked(AircraftState& state);
 
+    FlightPhase engagementPhaseForStateUnlocked(const AircraftState& state) const;
+    std::optional<FlightPhase> validatedEngagementPhaseUnlocked(
+        const AircraftState* observation = nullptr) const;
+
     StatusCode processTimingEnforcementUnlocked();
 
     StatusCode configureFMSMode(AutopilotMode mode);

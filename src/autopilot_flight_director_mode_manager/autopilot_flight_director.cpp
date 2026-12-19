@@ -1477,6 +1477,28 @@ StatusCode AutopilotFlightDirector::buildModeEngagementStateUnlocked(
     return StatusCode::OK;
 }
 
+FlightPhase AutopilotFlightDirector::engagementPhaseForStateUnlocked(
+    const AircraftState& state) const {
+    return flight_phase_context_authoritative_
+        ? flight_phase_context_.current_phase
+        : state.flight_phase;
+}
+
+std::optional<FlightPhase> AutopilotFlightDirector::validatedEngagementPhaseUnlocked(
+    const AircraftState* observation) const {
+    if (!hasCurrentSensorValidationUnlocked() || !scheduler_validation_->all_valid ||
+        !scheduler_validation_->critical_valid) {
+        return std::nullopt;
+    }
+    const auto& accepted = scheduler_aircraft_state_;
+    if (observation && (observation->origin != accepted.origin ||
+                        observation->timestamp != accepted.timestamp ||
+                        observation->oldest_contributing_sample != accepted.oldest_contributing_sample)) {
+        return std::nullopt;
+    }
+    return engagementPhaseForStateUnlocked(accepted);
+}
+
 StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
     std::unique_lock<std::mutex> lock(mutex_);
     if (static_cast<uint32_t>(mode) >= static_cast<uint32_t>(AutopilotMode::NUM_MODES)) {
@@ -1491,9 +1513,8 @@ StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
         if (validateScheduledStateUnlocked() != StatusCode::OK) {
             return StatusCode::ERROR_INVALID_STATE;
         }
-        const FlightPhase validation_phase = flight_phase_context_authoritative_
-            ? flight_phase_context_.current_phase
-            : scheduler_aircraft_state_.flight_phase;
+        const FlightPhase validation_phase =
+            engagementPhaseForStateUnlocked(scheduler_aircraft_state_);
         if (!isTransitionValid(active_mode_, mode, validation_phase)) {
             return StatusCode::ERROR_INVALID_PARAMETER;
         }
@@ -1584,9 +1605,8 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
         }
     }
 
-    const FlightPhase engagement_phase = flight_phase_context_authoritative_
-        ? flight_phase_context_.current_phase
-        : current_state.flight_phase;
+    const FlightPhase engagement_phase =
+        engagementPhaseForStateUnlocked(current_state);
 
     const bool fms_lateral = isFMSLateralMode(mode);
     const bool fms_vertical = isFMSVerticalMode(mode);
@@ -1687,7 +1707,8 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
 
     // SR-AFDM-03: Check for conflicting mode engagement
     // This prevents simultaneous engagement of incompatible modes like ALT_HOLD and DESCENT
-    if (mode_conflict_detector_ && mode_conflict_detector_->isInitialized()) {
+    if (mode != AutopilotMode::NONE && mode_conflict_detector_ &&
+        mode_conflict_detector_->isInitialized()) {
         ConflictDetectionResult conflict_result = mode_conflict_detector_->checkModeConflict(
             mode, active_mode_);
 
@@ -1721,7 +1742,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
             std::cerr << "[SR-AFDM-03] Mode engagement blocked due to flight phase conflict: "
                       << phase_conflict.conflict_reason << std::endl;
             std::cerr << "  Requested mode: " << autopilotModeToString(mode) << std::endl;
-            std::cerr << "  Current phase: " << flightPhaseToString(flight_phase_context_.current_phase) << std::endl;
+            std::cerr << "  Current phase: " << flightPhaseToString(engagement_phase) << std::endl;
 
             timing_metrics_["phase_conflicts_blocked"] = timing_metrics_.count("phase_conflicts_blocked")
                 ? timing_metrics_["phase_conflicts_blocked"] + 1 : 1;
@@ -2041,20 +2062,32 @@ ConflictDetectionResult AutopilotFlightDirector::checkModeConflict(AutopilotMode
         requested_mode, active_mode_);
 }
 
-ConflictDetectionResult AutopilotFlightDirector::checkFlightPhaseConflict(AutopilotMode requested_mode) const {
+ConflictDetectionResult AutopilotFlightDirector::checkFlightPhaseConflict(
+    AutopilotMode requested_mode) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (requested_mode == AutopilotMode::NONE) return {};
 
-    if (!mode_conflict_detector_ || !mode_conflict_detector_->isInitialized()) {
-        ConflictDetectionResult result;
-        result.conflict_detected = false;
-        result.conflict_type = ConflictType::NONE;
-        result.severity = ConflictSeverity::NONE;
-        result.conflict_reason = "Conflict detector not initialized";
-        return result;
+    const auto phase = validatedEngagementPhaseUnlocked();
+    ConflictDetectionResult result;
+    if (!phase) {
+        result.conflict_reason = "A current validated aircraft measurement is unavailable";
+        result.recommended_action = "Provide a current validated aircraft measurement";
+    } else if (!isModeValidForPhase(requested_mode, *phase)) {
+        result.conflict_reason = isValidFlightPhase(*phase)
+            ? autopilotModeToString(requested_mode) + " is not allowed during " + flightPhaseToString(*phase)
+            : "Flight phase input is invalid";
+        result.recommended_action = "Wait for an eligible flight phase";
+    } else if (!mode_conflict_detector_ || !mode_conflict_detector_->isInitialized()) {
+        result.conflict_reason = "Conflict detector is unavailable";
+        result.recommended_action = "Restore the conflict detector before engagement";
+    } else {
+        return mode_conflict_detector_->checkFlightPhaseConflict(requested_mode, *phase);
     }
-
-    return const_cast<AutopilotModeConflictDetector*>(mode_conflict_detector_.get())->checkFlightPhaseConflict(
-        requested_mode, flight_phase_context_.current_phase);
+    result.conflict_detected = true;
+    result.conflict_type = ConflictType::FLIGHT_PHASE_CONFLICT;
+    result.severity = ConflictSeverity::MAJOR;
+    result.conflicting_mode_a = requested_mode;
+    return result;
 }
 
 AutopilotModeConflictDetector* AutopilotFlightDirector::getModeConflictDetector() {
@@ -2088,26 +2121,32 @@ void AutopilotFlightDirector::registerConflictCallback(AutopilotModeConflictDete
 InterlockResult AutopilotFlightDirector::evaluateEngagementInterlocks(
     AutopilotMode requested_mode,
     const AircraftState& aircraft_state) {
-
     std::lock_guard<std::mutex> lock(mutex_);
+    InterlockResult result;
+    result.requested_mode = requested_mode;
+    result.current_mode = active_mode_;
+    result.current_phase = flight_phase_context_.current_phase;
+    if (requested_mode == AutopilotMode::NONE) return result;
 
+    const auto phase = validatedEngagementPhaseUnlocked(&aircraft_state);
     if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized()) {
-        InterlockResult result;
         result.status = InterlockStatus::BLOCKED_SYSTEM_FAULT;
-        result.engagement_permitted = false;
-        result.requested_mode = requested_mode;
-        result.current_mode = active_mode_;
-        result.current_phase = flight_phase_context_.current_phase;
         result.blocking_reasons.push_back("Interlock system is unavailable");
-        return result;
+    } else if (!phase) {
+        result.status = InterlockStatus::BLOCKED_SYSTEM_FAULT;
+        result.blocking_reasons.push_back("A current validated aircraft measurement is unavailable");
+    } else if (!isModeValidForPhase(requested_mode, *phase)) {
+        result.status = InterlockStatus::BLOCKED_FLIGHT_PHASE;
+        result.current_phase = *phase;
+        result.blocking_reasons.push_back(isValidFlightPhase(*phase)
+            ? autopilotModeToString(requested_mode) + " is not allowed during " + flightPhaseToString(*phase)
+            : "Flight phase input is invalid");
+    } else {
+        return mode_engagement_interlock_->evaluateEngagementInterlocks(
+            requested_mode, active_mode_, *phase, scheduler_aircraft_state_, pilot_override_active_);
     }
-
-    return mode_engagement_interlock_->evaluateEngagementInterlocks(
-        requested_mode,
-        active_mode_,
-        flight_phase_context_.current_phase,
-        aircraft_state,
-        pilot_override_active_);
+    result.engagement_permitted = false;
+    return result;
 }
 
 bool AutopilotFlightDirector::isDangerousModeComination(AutopilotMode mode_a, AutopilotMode mode_b) const {
@@ -2947,11 +2986,6 @@ bool AutopilotFlightDirector::isTransitionValid(
     AutopilotMode from_mode,
     AutopilotMode to_mode,
     FlightPhase validation_phase) const {
-    // If transitioning to the same mode, it's always valid
-    if (from_mode == to_mode) {
-        return true;
-    }
-
     if (to_mode == AutopilotMode::NONE) {
         return true;
     }
@@ -2959,6 +2993,11 @@ bool AutopilotFlightDirector::isTransitionValid(
     // Check if the target mode is valid for the phase used by engagement validation
     if (!isModeValidForPhase(to_mode, validation_phase)) {
         return false;
+    }
+
+    // Repeated requests still have to be valid in the current phase.
+    if (from_mode == to_mode) {
+        return true;
     }
     
     // Look up the transition in the valid transitions table
@@ -3891,9 +3930,10 @@ bool AutopilotFlightDirector::isAltitudeCaptureConditionMet(
     }
 
     // As in manual capture, the hold replaces climb or descent.
-    const FlightPhase phase = flight_phase_context_authoritative_
-        ? flight_phase_context_.current_phase : state.flight_phase;
-    return mode_engagement_interlock_ && mode_engagement_interlock_->isInitialized() &&
+    const FlightPhase phase = engagementPhaseForStateUnlocked(state);
+    return isValidFlightPhase(phase) &&
+           isTransitionValid(active_mode_, AutopilotMode::ALTITUDE_HOLD, phase) &&
+           mode_engagement_interlock_ && mode_engagement_interlock_->isInitialized() &&
            mode_engagement_interlock_->evaluateEngagementInterlocks(
                AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NONE, phase, state,
                pilot_override_active_).engagement_permitted;

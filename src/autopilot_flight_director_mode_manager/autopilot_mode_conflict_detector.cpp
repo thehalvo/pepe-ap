@@ -848,6 +848,25 @@ ConflictDetectionResult AutopilotModeConflictDetector::checkFlightPhaseConflict(
         ++total_checks_performed_;
     }
 
+    if (requested_mode != AutopilotMode::NONE && !isValidFlightPhase(current_phase)) {
+        result.conflict_detected = true;
+        result.conflict_type = ConflictType::FLIGHT_PHASE_CONFLICT;
+        result.severity = ConflictSeverity::MAJOR;
+        result.conflict_reason = "Flight phase input is invalid";
+        result.recommended_action = "Provide a valid current flight phase";
+
+        {
+            std::lock_guard<std::mutex> stats_lock(stats_mutex_);
+            ++total_conflicts_detected_;
+            ++conflicts_by_severity_[static_cast<int>(ConflictSeverity::MAJOR)];
+            last_conflict_time_ = result.detection_timestamp;
+        }
+
+        logConflictEvent(result);
+        notifyConflictCallbacks(result);
+        return result;
+    }
+
     // Check if there's a whitelist for this phase
     auto allowed_it = phase_allowed_modes_.find(current_phase);
     if (allowed_it != phase_allowed_modes_.end()) {

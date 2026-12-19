@@ -36,6 +36,7 @@ protected:
         pilot_input_.aileron = 0.0;
         pilot_input_.rudder = 0.0;
         pilot_input_.throttle = 0.5;
+        aircraft_state_.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(
             autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),
             StatusCode::OK);

@@ -52,6 +52,26 @@ enum class FlightPhase {
     MANUAL              // Manual flight phase
 };
 
+constexpr bool isValidFlightPhase(FlightPhase phase) noexcept {
+    switch (phase) {
+        case FlightPhase::TAXI:
+        case FlightPhase::TAKEOFF_ROLL:
+        case FlightPhase::INITIAL_CLIMB:
+        case FlightPhase::CLIMB:
+        case FlightPhase::CRUISE:
+        case FlightPhase::DESCENT:
+        case FlightPhase::APPROACH:
+        case FlightPhase::LANDING:
+        case FlightPhase::ROLLOUT:
+        case FlightPhase::EMERGENCY:
+        case FlightPhase::GO_AROUND:
+        case FlightPhase::MANUAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /**
  * @brief Environmental conditions affecting sensor performance and filter tuning
  */

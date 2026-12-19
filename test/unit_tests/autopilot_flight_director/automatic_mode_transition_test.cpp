@@ -357,5 +357,23 @@ TEST_F(AutomaticModeTransitionTest, NoTransitionWithoutTargetAltitude) {
     EXPECT_EQ(AutopilotMode::CLIMB, afd_->getActiveMode());
 }
 
+TEST_F(AutomaticModeTransitionTest, AutomaticCaptureRequiresAnEligibleMeasuredPhase) {
+    RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
+    ASSERT_EQ(afd_->enableFormalStateMachine(false), StatusCode::OK);
+    const Feet target_altitude = 35000.0;
+    ASSERT_EQ(afd_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, target_altitude),
+              StatusCode::OK);
+
+    AircraftState state = createStateAtAltitude(target_altitude, 20.0);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, state), StatusCode::OK);
+    ASSERT_EQ(afd_->engageMode(AutopilotMode::CLIMB), StatusCode::OK);
+    ASSERT_EQ(afd_->getActiveMode(), AutopilotMode::CLIMB);
+
+    state.flight_phase = FlightPhase::APPROACH;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, state), StatusCode::OK);
+    EXPECT_NE(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(afd_->getAutomaticModeTransitionCount(), 0U);
+}
+
 } // namespace test
 } // namespace ap

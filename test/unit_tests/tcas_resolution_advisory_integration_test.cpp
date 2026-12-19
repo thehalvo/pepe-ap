@@ -416,6 +416,7 @@ TEST_F(TCASResolutionAdvisoryIntegrationTest, AutopilotModeHandling) {
               StatusCode::OK);
     ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE),
               StatusCode::OK);
+    test_aircraft_state_.timestamp = std::chrono::steady_clock::now();
     ControlCommands pilot_input;
     ASSERT_EQ(autopilot_->processInputs(test_aircraft_state_, pilot_input),
               StatusCode::OK);
