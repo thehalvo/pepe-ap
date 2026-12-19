@@ -17,6 +17,7 @@ public:
     static AutopilotRTOSConfig getDefaultConfig();
 
     bool initialize(const AutopilotRTOSConfig& config);
+    bool initialize(const AutopilotRTOSConfig& config, RTOSFactoryInterface& factory);
     bool start();
     bool stop();
     bool isInitialized() const;
@@ -37,8 +38,10 @@ private:
 
     mutable std::mutex lifecycle_mutex_;
     std::unique_ptr<RTOSSystemInterface> rtos_;
-    bool initialized_{false};
-    bool running_{false};
+    enum class State { STOPPED, PREPARING, RUNNING, STOPPING, STOP_FAILED };
+    State state_{State::STOPPED};
+    // A native start call can outlive a concurrent stop and must retire before restart.
+    bool in_scheduler_start_{false};
 };
 
 RTOSIntegrationManager& getRTOSIntegrationManager();

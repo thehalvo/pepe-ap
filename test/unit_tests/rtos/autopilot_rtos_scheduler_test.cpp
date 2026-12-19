@@ -1,9 +1,12 @@
 #include "autopilot_rtos_scheduler.h"
 #include "autopilot_flight_director.h"
 #include "rtos_integration_specification.h"
+#include "rtos_integration.h"
 #include "logger.h"
 #include "error_management.h"
 #include <gtest/gtest.h>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <map>
 #include <string>
@@ -785,6 +788,92 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_FCC_04_WCETAnalysis) {
         EXPECT_TRUE(analysis.task_utilization.find(config.name) != analysis.task_utilization.end())
             << "Each task should have utilization calculation";
     }
+}
+
+class LifecycleRTOS : public MockRTOSSystemInterface {
+public:
+    std::function<bool()> start;
+    std::function<bool()> stop;
+    bool startScheduler() override { return start(); }
+    bool stopScheduler() override { return stop(); }
+};
+
+class LifecycleRTOSFactory : public RTOSFactoryInterface {
+public:
+    RTOSSystemInterface* createRTOS(const AutopilotRTOSConfig&) override {
+        return new LifecycleRTOS();
+    }
+    std::vector<RTOSInfo> getAvailableRTOSInfo() const override { return {}; }
+    bool isRTOSAvailable(const std::string&) const override { return false; }
+};
+
+TEST_F(AutopilotRTOSSchedulerTest, ServicesRemainAvailableDuringBlockingStartAndStop) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "DR-FCC-04");
+    auto& manager = getRTOSIntegrationManager();
+    auto& scheduler = getAutopilotRTOSScheduler();
+    LifecycleRTOSFactory factory;
+    const auto config = RTOSIntegrationManager::getDefaultConfig();
+    ASSERT_TRUE(manager.initialize(config, factory));
+    auto* rtos = dynamic_cast<LifecycleRTOS*>(manager.getRTOSInterface());
+    ASSERT_NE(rtos, nullptr);
+    ASSERT_EQ(scheduler.registerTaskFunction("flight_control_computer", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+
+    rtos->start = [] { return false; };
+    EXPECT_FALSE(manager.start());
+    EXPECT_FALSE(manager.isRunning());
+    EXPECT_FALSE(scheduler.areTasksRunning());
+    EXPECT_EQ(rtos->getMockTaskInterface()->getCreatedTaskCount(), 0U);
+
+    // Bound both kernel waits so a regression fails without hanging the suite.
+    std::promise<void> entered_start;
+    std::promise<void> entered_stop;
+    std::promise<void> release_start;
+    std::promise<void> release_stop;
+    rtos->start = [&] {
+        entered_start.set_value();
+        return release_start.get_future().wait_for(3s) == std::future_status::ready;
+    };
+    rtos->stop = [&] {
+        entered_stop.set_value();
+        return release_stop.get_future().wait_for(3s) == std::future_status::ready;
+    };
+    const auto probe = [&] {
+        return manager.getRTOSInterface() == rtos && manager.isRunning() &&
+               !manager.getStatusInfo().empty() && !manager.initialize(config);
+    };
+    auto starting = std::async(std::launch::async, [&] { return manager.start(); });
+    EXPECT_EQ(entered_start.get_future().wait_for(1s), std::future_status::ready);
+    auto during_start = std::async(std::launch::async, probe);
+    EXPECT_EQ(during_start.wait_for(500ms), std::future_status::ready);
+    EXPECT_TRUE(during_start.get());
+
+    auto stopping = std::async(std::launch::async, [&] { return manager.stop(); });
+    EXPECT_EQ(entered_stop.get_future().wait_for(1s), std::future_status::ready);
+    auto during_stop = std::async(std::launch::async, [&] {
+        return probe() && !manager.start() && !manager.stop();
+    });
+    EXPECT_EQ(during_stop.wait_for(500ms), std::future_status::ready);
+    EXPECT_TRUE(during_stop.get());
+    release_stop.set_value();
+    EXPECT_TRUE(stopping.get());
+    EXPECT_FALSE(manager.isRunning());
+    EXPECT_FALSE(manager.start());
+    release_start.set_value();
+    EXPECT_TRUE(starting.get());
+    EXPECT_FALSE(manager.isRunning());
+
+    rtos->start = [] { return true; };
+    rtos->stop = [] { return false; };
+    ASSERT_TRUE(manager.start());
+    EXPECT_FALSE(manager.stop());
+    EXPECT_FALSE(manager.start());
+    EXPECT_FALSE(manager.initialize(config));
+    rtos->stop = [] { return true; };
+    EXPECT_TRUE(manager.stop());
+    EXPECT_FALSE(manager.isRunning());
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
 }
 
 } // namespace test

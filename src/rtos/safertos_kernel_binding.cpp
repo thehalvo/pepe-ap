@@ -1478,18 +1478,21 @@ public:
         AP_LOG_INFO(Subsystem::RTOS, "SafeRTOS: Starting scheduler");
 
 #if SAFERTOS_AVAILABLE
+        scheduler_running_ = true;
         vTaskStartScheduler();
-        // This should not return
+        scheduler_running_ = false;
+        AP_LOG_CRITICAL(Subsystem::RTOS,
+                        "SafeRTOS: Scheduler returned unexpectedly after start");
+        return false;
 #else
         if (!task_interface_->startSimulationTasks()) {
             AP_LOG_ERROR(Subsystem::RTOS,
                          "SafeRTOS: Unable to start simulated task set");
             return false;
         }
-#endif
-
         scheduler_running_ = true;
         return true;
+#endif
     }
 
     bool stopScheduler() override {
@@ -1554,7 +1557,7 @@ public:
 private:
     AutopilotRTOSConfig config_;
     bool initialized_;
-    bool scheduler_running_;
+    std::atomic<bool> scheduler_running_;
 
     std::unique_ptr<SafeRTOSTaskInterface> task_interface_;
     std::unique_ptr<SafeRTOSTimerInterface> timer_interface_;

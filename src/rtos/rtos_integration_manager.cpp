@@ -40,13 +40,18 @@ AutopilotRTOSConfig RTOSIntegrationManager::getDefaultConfig() {
 }
 
 bool RTOSIntegrationManager::initialize(const AutopilotRTOSConfig& config) {
+    return initialize(config, getRTOSFactory());
+}
+
+bool RTOSIntegrationManager::initialize(const AutopilotRTOSConfig& config,
+                                        RTOSFactoryInterface& factory) {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (running_) {
+    if (state_ != State::STOPPED || in_scheduler_start_) {
         AP_LOG_ERROR(Subsystem::RTOS,
                      "Cannot initialize RTOS while its scheduler is running");
         return false;
     }
-    if (initialized_) {
+    if (rtos_) {
         return true;
     }
     if (config.tick_rate_hz == 0 || config.total_heap_size == 0) {
@@ -54,7 +59,6 @@ bool RTOSIntegrationManager::initialize(const AutopilotRTOSConfig& config) {
         return false;
     }
 
-    RTOSFactoryInterface& factory = getRTOSFactory();
     std::unique_ptr<RTOSSystemInterface> candidate(factory.createRTOS(config));
     if (!candidate) {
         AP_LOG_CRITICAL(Subsystem::RTOS, "Failed to create RTOS instance");
@@ -72,70 +76,104 @@ bool RTOSIntegrationManager::initialize(const AutopilotRTOSConfig& config) {
         !initializePerformanceMonitoring()) {
         AP_LOG_CRITICAL(Subsystem::RTOS, "RTOS runtime initialization failed");
         rtos_.reset();
-        initialized_ = false;
         scheduler.initialize(nullptr);
         return false;
     }
 
-    initialized_ = true;
     AP_LOG_INFO(Subsystem::RTOS,
                 "RTOS runtime initialized with deterministic task configuration");
     return true;
 }
 
 bool RTOSIntegrationManager::start() {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!initialized_ || !rtos_) {
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+    if (!rtos_) {
         AP_LOG_ERROR(Subsystem::RTOS, "Cannot start RTOS before initialization");
         return false;
     }
-    if (running_) {
+    if (state_ == State::RUNNING) {
         return true;
     }
-
-    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
-    if (!scheduler.createRTOSTasks()) {
-        AP_LOG_CRITICAL(Subsystem::RTOS, "Failed to create deterministic RTOS tasks");
-        return false;
-    }
-    if (!rtos_->startScheduler()) {
-        AP_LOG_CRITICAL(Subsystem::RTOS, "Failed to start RTOS scheduler");
-        scheduler.stopTasks();
+    if (state_ != State::STOPPED || in_scheduler_start_) {
         return false;
     }
 
-    running_ = true;
-    AP_LOG_INFO(Subsystem::RTOS, "RTOS scheduler started");
-    return true;
+    // Initialization never replaces a published instance. Keep scheduler calls
+    // and task cleanup outside the mutex used by callbacks to obtain services.
+    auto* const rtos = rtos_.get();
+    auto& scheduler = getAutopilotRTOSScheduler();
+    state_ = State::PREPARING;
+    lock.unlock();
+    bool created = false;
+    try {
+        created = scheduler.createRTOSTasks();
+    } catch (const std::exception& error) {
+        AP_LOG_ERROR(Subsystem::RTOS, std::string("RTOS task creation failed: ") + error.what());
+    }
+
+    if (created) {
+        lock.lock();
+        state_ = State::RUNNING;
+        in_scheduler_start_ = true;
+        lock.unlock();
+        bool started = false;
+        try {
+            started = rtos->startScheduler();
+        } catch (const std::exception& error) {
+            AP_LOG_ERROR(Subsystem::RTOS, std::string("RTOS start failed: ") + error.what());
+        }
+        lock.lock();
+        in_scheduler_start_ = false;
+        // A concurrent stop owns cleanup, including when the kernel returns late.
+        if (state_ != State::RUNNING || started) {
+            return started;
+        }
+        state_ = State::PREPARING;
+        lock.unlock();
+    }
+
+    scheduler.stopTasks();
+    lock.lock();
+    state_ = State::STOPPED;
+    AP_LOG_CRITICAL(Subsystem::RTOS, "Failed to start RTOS tasks and scheduler");
+    return false;
 }
 
 bool RTOSIntegrationManager::stop() {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!initialized_ || !rtos_) {
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+    if (state_ == State::STOPPED) {
         return true;
     }
-
-    AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
-    scheduler.stopTasks();
-    const bool stopped = !running_ || rtos_->stopScheduler();
-    running_ = false;
-    if (!stopped) {
-        AP_LOG_ERROR(Subsystem::RTOS, "RTOS scheduler did not stop cleanly");
+    if (state_ == State::PREPARING || state_ == State::STOPPING) {
         return false;
     }
+    auto* const rtos = rtos_.get();
+    state_ = State::STOPPING;
+    lock.unlock();
 
-    AP_LOG_INFO(Subsystem::RTOS, "RTOS scheduler stopped");
-    return true;
+    bool stopped = false;
+    try {
+        getAutopilotRTOSScheduler().stopTasks();
+        stopped = rtos->stopScheduler();
+    } catch (const std::exception& error) {
+        AP_LOG_ERROR(Subsystem::RTOS, std::string("RTOS stop failed: ") + error.what());
+    }
+    lock.lock();
+    state_ = stopped ? State::STOPPED : State::STOP_FAILED;
+    if (!stopped) {
+        AP_LOG_ERROR(Subsystem::RTOS, "RTOS scheduler did not stop cleanly");
+    }
+    return stopped;
 }
 
 bool RTOSIntegrationManager::isInitialized() const {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    return initialized_;
+    return rtos_ != nullptr;
 }
 
 bool RTOSIntegrationManager::isRunning() const {
     std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    return running_;
+    return state_ == State::RUNNING || state_ == State::STOPPING || state_ == State::STOP_FAILED;
 }
 
 RTOSSystemInterface* RTOSIntegrationManager::getRTOSInterface() const {
@@ -144,14 +182,17 @@ RTOSSystemInterface* RTOSIntegrationManager::getRTOSInterface() const {
 }
 
 std::string RTOSIntegrationManager::getStatusInfo() const {
-    std::lock_guard<std::mutex> lock(lifecycle_mutex_);
-    if (!rtos_) {
+    std::unique_lock<std::mutex> lock(lifecycle_mutex_);
+    auto* const rtos = rtos_.get();
+    const State state = state_;
+    lock.unlock();
+    if (!rtos) {
         return "RTOS not initialized";
     }
 
-    std::string info = "RTOS: " + rtos_->getRTOSName() + " " +
-                       rtos_->getRTOSVersion() + "\n";
-    RTOSMemoryInterface* memory_interface = rtos_->getMemoryInterface();
+    std::string info = "RTOS: " + rtos->getRTOSName() + " " +
+                       rtos->getRTOSVersion() + "\n";
+    RTOSMemoryInterface* memory_interface = rtos->getMemoryInterface();
     if (memory_interface) {
         const uint32_t total_heap = memory_interface->getHeapSize();
         const uint32_t free_heap = memory_interface->getFreeHeapSize();
@@ -162,7 +203,13 @@ std::string RTOSIntegrationManager::getStatusInfo() const {
                 std::to_string(free_percent) + "%), Min free: " +
                 std::to_string(min_free_heap) + " bytes\n";
     }
-    info += running_ ? "Scheduler: running\n" : "Scheduler: stopped\n";
+    switch (state) {
+        case State::STOPPED: info += "Scheduler: stopped\n"; break;
+        case State::PREPARING: info += "Scheduler: preparing\n"; break;
+        case State::RUNNING: info += "Scheduler: running\n"; break;
+        case State::STOPPING: info += "Scheduler: stopping\n"; break;
+        case State::STOP_FAILED: info += "Scheduler: stop failed\n"; break;
+    }
     return info;
 }
 
