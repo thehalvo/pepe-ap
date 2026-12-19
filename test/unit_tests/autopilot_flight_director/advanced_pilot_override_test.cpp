@@ -340,6 +340,102 @@ TEST_F(AdvancedPilotOverrideTest, FirstReadingOnAnAxisCannotCreateAnIncreasingTr
     EXPECT_FALSE(manager.isOverrideActive());
 }
 
+TEST_F(AdvancedPilotOverrideTest, ReleaseEvidenceUsesFreshInterveningAxesAndObservations) {
+    RecordProperty("requirements", "FR-AFDM-06 SR-AFDM-06");
+    auto detection_config = createDetectionConfig();
+    detection_config.detection_timeout = std::chrono::milliseconds(100);
+    detection_config.hysteresis_time = std::chrono::milliseconds(20);
+    detection_config.enable_predictive_detection = false;
+    auto transition_config = createTransitionConfig();
+    transition_config.fade_out_duration = std::chrono::milliseconds(1);
+    transition_config.min_manual_time = std::chrono::milliseconds(0);
+
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(StatusCode::OK, manager.initialize());
+    ASSERT_EQ(StatusCode::OK, manager.configure(detection_config, transition_config));
+
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = 0.3;
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(StatusCode::OK, manager.processInputSample(
+        aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_TRUE(manager.isOverrideActive());
+    EXPECT_FALSE(manager.canReengageAutopilot());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    sample.commands.elevator = 0.05;
+    sample.commands.aileron = 0.2;
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    sample.received_at[PilotInputSample::AILERON] = sample.received_at[PilotInputSample::ELEVATOR];
+    ASSERT_EQ(StatusCode::OK, manager.processInputSample(
+        aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::NONE));
+    EXPECT_FALSE(manager.canReengageAutopilot());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    sample.commands.aileron = 0.05;
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    sample.received_at[PilotInputSample::AILERON] = sample.received_at[PilotInputSample::ELEVATOR];
+    ASSERT_EQ(StatusCode::OK, manager.processInputSample(
+        aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::NONE));
+    EXPECT_FALSE(manager.canReengageAutopilot());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ASSERT_EQ(StatusCode::OK, manager.processInputSample(
+        aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::NONE));
+    EXPECT_FALSE(manager.canReengageAutopilot());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    sample.received_at[PilotInputSample::AILERON] = sample.received_at[PilotInputSample::ELEVATOR];
+    ASSERT_EQ(StatusCode::OK, manager.processInputSample(
+        aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::NONE));
+    EXPECT_TRUE(manager.canReengageAutopilot());
+    EXPECT_TRUE(manager.isOverrideActive());
+
+    PilotInputSample renewed_held_sample = sample;
+    renewed_held_sample.commands.aileron = 0.1;
+    renewed_held_sample.received_at[PilotInputSample::AILERON] =
+        std::chrono::steady_clock::now();
+    EXPECT_FALSE(manager.canReengageAutopilot(&renewed_held_sample));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    EXPECT_FALSE(manager.canReengageAutopilot());
+}
+
+TEST_F(AdvancedPilotOverrideTest, DisconnectSwitchRequiresExplicitRelease) {
+    RecordProperty("requirements", "FR-AFDM-06 SR-AFDM-06");
+    auto detection_config = createDetectionConfig();
+    detection_config.detection_timeout = std::chrono::milliseconds(100);
+    detection_config.hysteresis_time = std::chrono::milliseconds(20);
+    auto transition_config = createTransitionConfig();
+    transition_config.min_manual_time = std::chrono::milliseconds(0);
+
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(StatusCode::OK, manager.initialize());
+    ASSERT_EQ(StatusCode::OK, manager.configure(detection_config, transition_config));
+    ASSERT_EQ(StatusCode::OK, manager.forceOverride("test switch"));
+
+    ControlCommands neutral;
+    neutral.valid = true;
+    ASSERT_EQ(StatusCode::OK, manager.processInputs(
+        aircraft_state_, neutral, FlightPhase::CRUISE, AutopilotMode::NONE));
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ASSERT_EQ(StatusCode::OK, manager.processInputs(
+        aircraft_state_, neutral, FlightPhase::CRUISE, AutopilotMode::NONE));
+    EXPECT_FALSE(manager.canReengageAutopilot());
+    EXPECT_TRUE(manager.isOverrideActive());
+
+    manager.releaseDisconnectSwitch();
+    ASSERT_EQ(StatusCode::OK, manager.processInputs(
+        aircraft_state_, neutral, FlightPhase::CRUISE, AutopilotMode::NONE));
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ASSERT_EQ(StatusCode::OK, manager.processInputs(
+        aircraft_state_, neutral, FlightPhase::CRUISE, AutopilotMode::NONE));
+    EXPECT_TRUE(manager.canReengageAutopilot());
+    EXPECT_TRUE(manager.isOverrideActive());
+}
+
 // Test timing requirements compliance
 TEST_F(AdvancedPilotOverrideTest, TimingRequirementsCompliance) {
     auto detection_config = createDetectionConfig();
@@ -376,7 +472,9 @@ TEST_F(AdvancedPilotOverrideTest, TimingRequirementsCompliance) {
 // Test override recovery and re-engagement prevention
 TEST_F(AdvancedPilotOverrideTest, OverrideRecoveryAndReengagement) {
     auto detection_config = createDetectionConfig();
+    detection_config.hysteresis_time = std::chrono::milliseconds(40);
     auto transition_config = createTransitionConfig();
+    transition_config.fade_out_duration = std::chrono::milliseconds(40);
     transition_config.min_manual_time = std::chrono::milliseconds(100);  // Shorter for testing
     
     EXPECT_EQ(StatusCode::OK, 
@@ -390,26 +488,24 @@ TEST_F(AdvancedPilotOverrideTest, OverrideRecoveryAndReengagement) {
               submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
     EXPECT_TRUE(autopilot_->isPilotOverrideActive());
     
-    // Clear pilot input
+    // The pilot must hold neutral input continuously through the release window.
     pilot_input_.elevator = 0.0;
-    EXPECT_EQ(StatusCode::OK, 
+    ASSERT_EQ(StatusCode::OK,
               submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
-    
-    // Wait for transition to complete
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_EQ(StatusCode::OK, 
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ASSERT_EQ(StatusCode::OK,
               submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
-    
-    // Override should still be active (manual mode)
     EXPECT_TRUE(autopilot_->isPilotOverrideActive());
-    
-    // Should not be able to re-engage immediately
     EXPECT_FALSE(autopilot_->canReengageAutopilot());
-    
-    // Wait for minimum manual time
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    
-    // Now should be able to re-engage
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ASSERT_EQ(StatusCode::OK,
+              submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
+    EXPECT_FALSE(autopilot_->canReengageAutopilot());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    ASSERT_EQ(StatusCode::OK,
+              submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_));
     EXPECT_TRUE(autopilot_->canReengageAutopilot());
 }
 

@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "pilot_input_sample.h"
 #include "aircraft_configuration.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -224,18 +225,19 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode forceOverride(const std::string& reason);
+    void releaseDisconnectSwitch();
     
     /**
      * @brief Clear override state and prepare for autopilot re-engagement
      * @return Status code indicating success or failure
      */
-    StatusCode clearOverride();
+    StatusCode clearOverride(const PilotInputSample* latest_sample = nullptr);
     
     /**
      * @brief Check if autopilot can be re-engaged after override
      * @return true if re-engagement is allowed, false otherwise
      */
-    bool canReengageAutopilot() const;
+    bool canReengageAutopilot(const PilotInputSample* latest_sample = nullptr) const;
     
     /**
      * @brief Get performance metrics for certification
@@ -315,7 +317,8 @@ private:
      */
     StatusCode completeTransition();
 
-    StatusCode clearOverrideUnlocked();
+    void updateReleaseEvidence(const PilotInputSample& sample, TimePoint now, bool override_detected);
+    bool canReengageAutopilotUnlocked(TimePoint now, const PilotInputSample* latest_sample) const;
     
     /**
      * @brief Update control input history for rate detection
@@ -363,7 +366,14 @@ private:
     // Override state
     std::atomic<bool> override_active_;
     std::atomic<bool> transition_in_progress_;
-    OverrideState current_state_;
+    OverrideState current_state_{};
+
+    struct AxisRelease {
+        bool required = false;
+        TimePoint last_sample{};
+        TimePoint neutral_since{};
+    };
+    std::array<AxisRelease, PilotInputSample::THROTTLE> release_axes_{};
     
     // Input history for rate detection
     static constexpr size_t INPUT_HISTORY_SIZE = 10;

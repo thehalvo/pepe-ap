@@ -5,6 +5,10 @@
 
 namespace ap {
 
+namespace {
+constexpr double kNeutralLimit = 0.05;
+}
+
 PilotOverrideManager::PilotOverrideManager(const AircraftConfiguration& config)
     : aircraft_config_(config),
       override_active_(false),
@@ -92,11 +96,10 @@ StatusCode PilotOverrideManager::initialize() {
     override_active_.store(false);
     transition_in_progress_.store(false);
     
-    current_state_.is_active = false;
-    current_state_.is_confirmed = false;
-    current_state_.transition_in_progress = false;
-    current_state_.transition_progress = 0.0;
-    
+    current_state_ = {};
+    current_state_.timing_requirements_met = true;
+    release_axes_ = {};
+
     // Clear history
     input_history_.clear();
     override_events_.clear();
@@ -112,6 +115,7 @@ StatusCode PilotOverrideManager::configure(const OverrideDetectionConfig& detect
     
     detection_config_ = detection_config;
     transition_config_ = transition_config;
+    for (auto& axis : release_axes_) axis.neutral_since = {};
     
     return StatusCode::OK;
 }
@@ -141,7 +145,10 @@ StatusCode PilotOverrideManager::processInputSample(const AircraftState& state,
     // Preserve the observation time of each axis through scheduled reads.
     auto observation = sample;
     observation.commands = sample.current(processing_start);
-    if (!observation.commands.valid) return StatusCode::ERROR_TIMING_VIOLATION;
+    if (!observation.commands.valid) {
+        for (auto& axis : release_axes_) axis.neutral_since = {};
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
     for (auto& received : observation.received_at) {
         if (!PilotInputSample::fresh(received, processing_start)) received = {};
     }
@@ -209,15 +216,12 @@ StatusCode PilotOverrideManager::processInputSample(const AircraftState& state,
             std::cerr << "ERROR: Pilot override detection timing violation" << std::endl;
             return StatusCode::ERROR_TIMING_VIOLATION;
         }
-    } else if (!override_detected && current_state_.is_active && 
-               !current_state_.transition_in_progress) {
-        // Override condition cleared but not in transition - start recovery
-        auto time_since_start = std::chrono::steady_clock::now() - current_state_.start_time;
-        if (time_since_start >= detection_config_.hysteresis_time) {
-            clearOverrideUnlocked();
-        }
     }
-    
+
+    if (current_state_.is_active && !current_state_.disconnect_switch_pressed) {
+        updateReleaseEvidence(observation, processing_start, override_detected);
+    }
+
     if (override_detected) {
         updatePerformanceMetrics();
     }
@@ -273,6 +277,9 @@ ControlCommands PilotOverrideManager::processGracefulTransition(
 StatusCode PilotOverrideManager::forceOverride(const std::string& reason) {
     std::lock_guard<std::mutex> lock(mutex_);
     
+    if (current_state_.disconnect_switch_pressed) return StatusCode::OK;
+    current_state_.disconnect_switch_pressed = true;
+
     // Immediate override with minimal transition time
     current_state_.is_active = true;
     current_state_.is_confirmed = true;
@@ -280,6 +287,7 @@ StatusCode PilotOverrideManager::forceOverride(const std::string& reason) {
     current_state_.start_time = std::chrono::steady_clock::now();
     current_state_.transition_in_progress = false;
     current_state_.transition_progress = 1.0;  // Immediately full manual
+    release_axes_.fill(AxisRelease{true, current_state_.start_time, {}});
     
     override_active_.store(true);
     transition_in_progress_.store(false);
@@ -302,19 +310,27 @@ StatusCode PilotOverrideManager::forceOverride(const std::string& reason) {
     return StatusCode::OK;
 }
 
-StatusCode PilotOverrideManager::clearOverride() {
+void PilotOverrideManager::releaseDisconnectSwitch() {
     std::lock_guard<std::mutex> lock(mutex_);
-
-    return clearOverrideUnlocked();
+    if (!current_state_.disconnect_switch_pressed) return;
+    current_state_.disconnect_switch_pressed = false;
+    release_axes_.fill(AxisRelease{true, std::chrono::steady_clock::now(), {}});
 }
 
-StatusCode PilotOverrideManager::clearOverrideUnlocked() {
-    
+StatusCode PilotOverrideManager::clearOverride(const PilotInputSample* latest_sample) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    if (!canReengageAutopilotUnlocked(now, latest_sample)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    if (!current_state_.is_active) return StatusCode::OK;
+
+    release_axes_ = {};
     current_state_.is_active = false;
     current_state_.is_confirmed = false;
     current_state_.transition_in_progress = false;
     current_state_.transition_progress = 0.0;
-    current_state_.end_time = std::chrono::steady_clock::now();
+    current_state_.end_time = now;
     
     // Reset detection flags
     current_state_.force_threshold_exceeded = false;
@@ -328,28 +344,67 @@ StatusCode PilotOverrideManager::clearOverrideUnlocked() {
     return StatusCode::OK;
 }
 
-bool PilotOverrideManager::canReengageAutopilot() const {
+void PilotOverrideManager::updateReleaseEvidence(
+    const PilotInputSample& sample, TimePoint now, bool override_detected) {
+    // Only a new observation of the intervening axis advances its release time.
+    // Expired axes read as zero in the scheduler and cannot prove release.
+    const auto max_gap = detection_config_.detection_timeout;
+    for (std::size_t i = 0; i < release_axes_.size(); ++i) {
+        auto& axis = release_axes_[i];
+        const auto received = sample.received_at[i];
+        const double value = sample.commands.*PilotInputSample::axes[i];
+        const bool held = !std::isfinite(value) || std::abs(value) > kNeutralLimit ||
+                          (override_detected && value != 0.0);
+        if (held) axis.required = true;
+        if (!axis.required) continue;
+
+        if (held || !PilotInputSample::fresh(received, now, max_gap.count()) ||
+            received < axis.last_sample) {
+            axis.neutral_since = {};
+        } else if (received > axis.last_sample &&
+                   (axis.neutral_since == TimePoint{} || received - axis.last_sample >= max_gap)) {
+            axis.neutral_since = received;
+        }
+        axis.last_sample = std::max(axis.last_sample, received);
+    }
+}
+
+bool PilotOverrideManager::canReengageAutopilot(const PilotInputSample* latest_sample) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    if (current_state_.transition_in_progress) {
-        auto time_since_start = std::chrono::steady_clock::now() - current_state_.start_time;
-        auto required_time = std::max(transition_config_.fade_out_duration / 2,
-                                      transition_config_.min_manual_time);
-        return time_since_start >= required_time;
+    return canReengageAutopilotUnlocked(std::chrono::steady_clock::now(), latest_sample);
+}
+
+bool PilotOverrideManager::canReengageAutopilotUnlocked(
+    TimePoint now, const PilotInputSample* latest_sample) const {
+    if (!current_state_.is_active) return true;
+    if (current_state_.transition_in_progress || current_state_.disconnect_switch_pressed ||
+        now - current_state_.start_time < transition_config_.min_manual_time ||
+        (latest_sample && !latest_sample->commands.valid)) {
+        return false;
     }
 
-    if (current_state_.is_active) {
-        auto time_since_start = std::chrono::steady_clock::now() - current_state_.start_time;
-        return time_since_start >= transition_config_.min_manual_time;
+    const auto max_age = detection_config_.detection_timeout.count();
+    bool observed_intervention = false;
+    for (std::size_t i = 0; i < release_axes_.size(); ++i) {
+        const auto& axis = release_axes_[i];
+        if (axis.required) {
+            observed_intervention = true;
+            if (axis.neutral_since == TimePoint{} ||
+                axis.last_sample - axis.neutral_since < detection_config_.hysteresis_time ||
+                !PilotInputSample::fresh(axis.last_sample, now, max_age)) {
+                return false;
+            }
+        }
+
+        // A new input may have arrived since the last scheduled detection.
+        if (latest_sample && latest_sample->received_at[i] > axis.last_sample) {
+            const auto value = latest_sample->commands.*PilotInputSample::axes[i];
+            if (!std::isfinite(value) || std::abs(value) > kNeutralLimit) {
+                return false;
+            }
+        }
     }
-    
-    // Check minimum manual time requirement
-    if (current_state_.end_time.time_since_epoch().count() > 0) {
-        auto time_since_override = std::chrono::steady_clock::now() - current_state_.end_time;
-        return time_since_override >= transition_config_.min_manual_time;
-    }
-    
-    return true;  // Never had override
+    return observed_intervention;
 }
 
 std::map<std::string, double> PilotOverrideManager::getPerformanceMetrics() const {
@@ -414,11 +469,10 @@ bool PilotOverrideManager::detectMultipleInputOverride(const ControlCommands& pi
     
     // Count number of axes with significant input
     int active_axes = 0;
-    const double min_input_threshold = 0.05;  // Minimum to consider as active input
     
-    if (std::abs(pilot_input.elevator) > min_input_threshold) active_axes++;
-    if (std::abs(pilot_input.aileron) > min_input_threshold) active_axes++;
-    if (std::abs(pilot_input.rudder) > min_input_threshold) active_axes++;
+    if (std::abs(pilot_input.elevator) > kNeutralLimit) active_axes++;
+    if (std::abs(pilot_input.aileron) > kNeutralLimit) active_axes++;
+    if (std::abs(pilot_input.rudder) > kNeutralLimit) active_axes++;
     
     // Require input on multiple axes simultaneously
     return active_axes >= 2;

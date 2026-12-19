@@ -639,7 +639,7 @@ void ModeControlPanel::handleAutopilotEngage(bool is_captain) {
             ? state_.lateral_mode
             : state_.vertical_mode;
         if (mode == AutopilotMode::NONE ||
-            afd_->engageMode(mode) != ap::StatusCode::OK) {
+            afd_->selectMode(mode) != ap::StatusCode::OK) {
             return;
         }
     }

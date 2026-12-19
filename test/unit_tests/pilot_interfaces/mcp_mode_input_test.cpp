@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -103,6 +104,54 @@ TEST_F(MCPModeInputTest, ButtonSelectionEngagesModeAndUsesSelectedHeading) {
     EXPECT_DOUBLE_EQ(
         autopilot_->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 274.0);
     EXPECT_EQ(panel_->getState().selected_heading.load(), 274);
+    EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::HEADING_HOLD);
+}
+
+TEST_F(MCPModeInputTest, PilotCanSelectModeAfterOverrideAndMCPResynchronization) {
+    RecordProperty("requirements", "FR-AFDM-06 SR-AFDM-06");
+    ap::OverrideDetectionConfig detection_config;
+    detection_config.detection_timeout = std::chrono::milliseconds(500);
+    detection_config.hysteresis_time = std::chrono::milliseconds(20);
+    detection_config.enable_predictive_detection = false;
+    ap::OverrideTransitionConfig transition_config;
+    transition_config.fade_out_duration = std::chrono::milliseconds(20);
+    transition_config.min_manual_time = std::chrono::milliseconds(20);
+    ASSERT_EQ(autopilot_->configureOverrideHandling(
+                  detection_config, transition_config), ap::StatusCode::OK);
+
+    panel_->setSelectedHeading(270);
+    panel_->onButtonPress(pilot_interfaces::MCPButton::HDG_SEL);
+    panel_->update(0.02);
+    ASSERT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::HEADING_HOLD);
+    panel_->onButtonRelease(pilot_interfaces::MCPButton::HDG_SEL);
+
+    auto state = measuredState(ap::FlightPhase::CRUISE);
+    ap::ControlCommands pilot_input;
+    pilot_input.elevator = 0.3;
+    ASSERT_EQ(autopilot_->processInputs(state, pilot_input), ap::StatusCode::OK);
+    ASSERT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::NONE);
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+
+    panel_->update(0.02);
+    EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::NONE);
+    EXPECT_EQ(panel_->getState().vertical_mode.load(), ap::AutopilotMode::NONE);
+    EXPECT_FALSE(panel_->getState().cmd_a_engaged.load());
+    EXPECT_FALSE(panel_->getState().cmd_b_engaged.load());
+
+    for (int sample = 0; sample < 3; ++sample) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        ASSERT_EQ(autopilot_->processInputs(state, ap::ControlCommands{}),
+                  ap::StatusCode::OK);
+    }
+    EXPECT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::NONE);
+    EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    panel_->onButtonPress(pilot_interfaces::MCPButton::HDG_SEL);
+    panel_->update(0.02);
+
+    EXPECT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::HEADING_HOLD);
+    EXPECT_FALSE(autopilot_->isPilotOverrideActive());
     EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::HEADING_HOLD);
 }
 

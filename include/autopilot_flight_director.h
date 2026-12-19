@@ -1147,7 +1147,7 @@ public:
      * @param mode Mode to select
      * @return Status code indicating success or failure
      */
-    StatusCode selectMode(AutopilotMode mode) { return engageMode(mode); }
+    StatusCode selectMode(AutopilotMode mode);
     
     /**
      * @brief Check if a specific mode is active
@@ -2134,9 +2134,15 @@ private:
      * @param to_mode Target mode
      * @return Status code indicating success or failure
      */
-    StatusCode performTransition(AutopilotMode to_mode);
+    StatusCode performTransition(AutopilotMode to_mode,
+                                 bool clear_pilot_override_on_commit = false);
 
-    StatusCode engageModeUnlocked(AutopilotMode mode);
+    StatusCode engageModeUnlocked(AutopilotMode mode,
+                                  bool explicit_pilot_selection = false);
+    StatusCode processPilotOverrideUnlocked(bool override_active);
+    StatusCode processAdvancedPilotOverrideUnlocked(
+        const ControlCommands& pilot_input,
+        const AircraftState& aircraft_state);
     bool beginModeSelectionUnlocked(AutopilotMode mode, std::unique_lock<std::mutex>& lock);
 
     StatusCode buildModeEngagementStateUnlocked(AircraftState& state);

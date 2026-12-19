@@ -332,6 +332,16 @@ TEST_F(TimingEnforcementTest, PerformanceBenchmark) {
     const int num_iterations = 100;
     std::vector<double> engagement_times;
     std::vector<double> override_times;
+
+    OverrideDetectionConfig detection_config;
+    detection_config.detection_timeout = std::chrono::milliseconds(100);
+    detection_config.hysteresis_time = std::chrono::milliseconds(1);
+    detection_config.enable_predictive_detection = false;
+    OverrideTransitionConfig transition_config;
+    transition_config.fade_out_duration = std::chrono::milliseconds(1);
+    transition_config.min_manual_time = std::chrono::milliseconds(0);
+    ASSERT_EQ(afd_->configureOverrideHandling(detection_config, transition_config),
+              StatusCode::OK);
     
     for (int i = 0; i < num_iterations; ++i) {
         // Reset to clean state
@@ -358,6 +368,13 @@ TEST_F(TimingEnforcementTest, PerformanceBenchmark) {
         
         EXPECT_EQ(result, StatusCode::OK);
         override_times.push_back(std::chrono::duration<double, std::milli>(override_time).count());
+
+        ASSERT_EQ(submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
+                  StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ASSERT_EQ(submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
+                  StatusCode::OK);
+        ASSERT_EQ(afd_->selectMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     }
     
     // Calculate statistics

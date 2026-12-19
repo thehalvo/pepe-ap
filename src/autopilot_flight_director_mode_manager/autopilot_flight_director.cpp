@@ -1153,7 +1153,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     const StatusCode override_result = scheduled && override_manager_
         ? override_manager_->processInputSample(state, scheduler_pilot_input_,
                                                 flight_phase_context_.current_phase, active_mode_)
-        : processAdvancedPilotOverride(pilot_input, state);
+        : processAdvancedPilotOverrideUnlocked(pilot_input, state);
     auto override_time = std::chrono::steady_clock::now() - override_start_time;
     double overrideTimeMs = std::chrono::duration<double, std::milli>(override_time).count();
     
@@ -1506,6 +1506,11 @@ StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
     if (static_cast<uint32_t>(mode) >= static_cast<uint32_t>(AutopilotMode::NUM_MODES)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
+    if (mode != AutopilotMode::NONE &&
+        (pilot_override_active_ ||
+         (override_manager_ && override_manager_->isOverrideActive()))) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
     if (!beginModeSelectionUnlocked(mode, lock)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
@@ -1556,10 +1561,19 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     if (!beginModeSelectionUnlocked(mode, lock)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
-    return engageModeUnlocked(mode);
+    return engageModeUnlocked(mode, false);
 }
 
-StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
+StatusCode AutopilotFlightDirector::selectMode(AutopilotMode mode) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!beginModeSelectionUnlocked(mode, lock)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    return engageModeUnlocked(mode, true);
+}
+
+StatusCode AutopilotFlightDirector::engageModeUnlocked(
+    AutopilotMode mode, bool explicit_pilot_selection) {
     if (mode == AutopilotMode::GO_AROUND && !go_around_reference_.valid()) {
         return StatusCode::ERROR_DATA_INVALID;
     }
@@ -1610,20 +1624,25 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
     const FlightPhase engagement_phase =
         engagementPhaseForStateUnlocked(current_state);
 
+    const bool manager_override_active = override_manager_ &&
+        override_manager_->isOverrideActive();
+    const bool pilot_override_blocks_engagement =
+        pilot_override_active_ || manager_override_active;
+    const bool clear_pilot_override_on_commit =
+        explicit_pilot_selection && mode != AutopilotMode::NONE &&
+        active_mode_ == AutopilotMode::NONE && pilot_override_blocks_engagement &&
+        override_manager_ && override_manager_->canReengageAutopilot(&scheduler_pilot_input_);
+
+    if (mode != AutopilotMode::NONE && pilot_override_blocks_engagement &&
+        !clear_pilot_override_on_commit) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
     const bool fms_lateral = isFMSLateralMode(mode);
     const bool fms_vertical = isFMSVerticalMode(mode);
     if ((fms_lateral || fms_vertical) && fms_integration_ &&
         !fms_integration_->hasRequiredExternalGuidance(fms_lateral, fms_vertical)) {
         return StatusCode::ERROR_INVALID_STATE;
-    }
-
-    if (mode != AutopilotMode::NONE && pilot_override_active_ &&
-        active_mode_ == AutopilotMode::NONE && override_manager_) {
-        const StatusCode clear_override_result = override_manager_->clearOverride();
-        if (clear_override_result != StatusCode::OK) {
-            return clear_override_result;
-        }
-        pilot_override_active_ = false;
     }
 
     if (mode != AutopilotMode::NONE) {
@@ -1660,7 +1679,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
             safe_mode_replacement ? AutopilotMode::NONE : active_mode_,
             engagement_phase,
             current_state,
-            pilot_override_active_);
+            pilot_override_blocks_engagement && !clear_pilot_override_on_commit);
 
         timingValidator.recordPhase("interlock_evaluation_complete");
 
@@ -1774,7 +1793,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(AutopilotMode mode) {
         updateStoredHandoverAttitudeUnlocked(current_state);
     }
     const Attitude pre_transition_attitude = handover_state_.current_attitude;
-    StatusCode result = performTransition(mode);
+    StatusCode result = performTransition(mode, clear_pilot_override_on_commit);
     timingValidator.recordPhase("mode_transition_complete");
 
     if (result != StatusCode::OK) {
@@ -2198,23 +2217,31 @@ InterlockStatistics AutopilotFlightDirector::getInterlockStatistics() const {
 }
 
 StatusCode AutopilotFlightDirector::processPilotOverride(bool override_active) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return processPilotOverrideUnlocked(override_active);
+}
+
+StatusCode AutopilotFlightDirector::processPilotOverrideUnlocked(bool override_active) {
     // Note: No mutex lock here as this is called from methods that already have the lock
-    
-    pilot_override_active_ = override_active;
+
+    if (override_active) {
+        ++mode_request_sequence_;
+        pending_mode_request_ = {};
+    }
 
     if (override_manager_) {
         const bool manager_override_active = override_manager_->isOverrideActive();
-        if (override_active && !manager_override_active) {
+        if (override_active) {
             const StatusCode override_status = override_manager_->forceOverride("Direct pilot input");
             if (override_status != StatusCode::OK) {
                 return override_status;
             }
         } else if (!override_active && manager_override_active) {
-            const StatusCode clear_status = override_manager_->clearOverride();
-            if (clear_status != StatusCode::OK) {
-                return clear_status;
-            }
+            override_manager_->releaseDisconnectSwitch();
         }
+        pilot_override_active_ = override_manager_->isOverrideActive();
+    } else {
+        pilot_override_active_ = pilot_override_active_ || override_active;
     }
     
     if (override_active) {
@@ -3066,7 +3093,8 @@ StatusCode AutopilotFlightDirector::configureFMSMode(AutopilotMode mode) {
     return StatusCode::OK;
 }
 
-StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
+StatusCode AutopilotFlightDirector::performTransition(
+    AutopilotMode to_mode, bool clear_pilot_override_on_commit) {
     // Note: No mutex lock here as this is called from methods that already have the lock
 
     const AutopilotMode previous_mode = active_mode_;
@@ -3132,6 +3160,18 @@ StatusCode AutopilotFlightDirector::performTransition(AutopilotMode to_mode) {
         }
     }
     
+    if (clear_pilot_override_on_commit) {
+        const StatusCode override_status = override_manager_
+            ? override_manager_->clearOverride(&scheduler_pilot_input_)
+            : StatusCode::ERROR_INVALID_STATE;
+        if (override_status != StatusCode::OK) {
+            const StatusCode restore_status = configureFMSMode(previous_mode);
+            return restore_status == StatusCode::OK
+                ? override_status : restore_status;
+        }
+        pilot_override_active_ = false;
+    }
+
     // Update the active mode
     setActiveModeUnlocked(to_mode);
     
@@ -4063,15 +4103,23 @@ bool AutopilotFlightDirector::isModeValidForPhase(AutopilotMode mode, FlightPhas
 
 // Advanced Pilot Override Implementation
 
-StatusCode AutopilotFlightDirector::processAdvancedPilotOverride(const ControlCommands& pilot_input, 
-                                                                const AircraftState& aircraft_state) {
+StatusCode AutopilotFlightDirector::processAdvancedPilotOverride(
+    const ControlCommands& pilot_input, const AircraftState& aircraft_state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return processAdvancedPilotOverrideUnlocked(pilot_input, aircraft_state);
+}
+
+StatusCode AutopilotFlightDirector::processAdvancedPilotOverrideUnlocked(
+    const ControlCommands& pilot_input,
+    const AircraftState& aircraft_state) {
     // Note: No mutex lock here as this is called from methods that already have the lock
     
     if (!override_manager_) {
         // Fallback to basic override processing
-        return processPilotOverride(std::abs(pilot_input.elevator) > 0.2 ||
-                                   std::abs(pilot_input.aileron) > 0.2 ||
-                                   std::abs(pilot_input.rudder) > 0.3);
+        return processPilotOverrideUnlocked(
+            std::abs(pilot_input.elevator) > 0.2 ||
+            std::abs(pilot_input.aileron) > 0.2 ||
+            std::abs(pilot_input.rudder) > 0.3);
     }
     
     // Process advanced override detection with graceful transitions
@@ -4428,7 +4476,7 @@ bool AutopilotFlightDirector::canReengageAutopilot() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (override_manager_) {
-        return override_manager_->canReengageAutopilot();
+        return override_manager_->canReengageAutopilot(&scheduler_pilot_input_);
     }
 
     return !pilot_override_active_;

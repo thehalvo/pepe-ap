@@ -979,6 +979,15 @@ TEST_F(AutopilotFlightDirectorTest, ApproachUsesAircraftReferenceSpeedAndCurrent
 // Test pilot override
 TEST_F(AutopilotFlightDirectorTest, PilotOverride) {
     AircraftState state = createValidAircraftState();
+    OverrideDetectionConfig detection_config;
+    detection_config.detection_timeout = std::chrono::milliseconds(100);
+    detection_config.hysteresis_time = std::chrono::milliseconds(20);
+    detection_config.enable_predictive_detection = false;
+    OverrideTransitionConfig transition_config;
+    transition_config.fade_out_duration = std::chrono::milliseconds(20);
+    transition_config.min_manual_time = std::chrono::milliseconds(20);
+    ASSERT_EQ(flight_director->configureOverrideHandling(
+                  detection_config, transition_config), StatusCode::OK);
     ASSERT_EQ(
         submitCurrentAircraftState(
             *flight_director, state, createNeutralPilotInputs()),
@@ -988,19 +997,48 @@ TEST_F(AutopilotFlightDirectorTest, PilotOverride) {
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     
     // Simulate pilot override
-    EXPECT_EQ(flight_director->processInputs(state, createOverridePilotInputs()), StatusCode::OK);
+    EXPECT_EQ(submitCurrentAircraftState(
+                  *flight_director, state, createOverridePilotInputs()), StatusCode::OK);
     
     // Mode should now be NONE
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
-    
-    // Re-engage mode and then stop override
-    EXPECT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
-    
-    // Process with neutral inputs
-    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
-    
-    // Mode should still be ALTITUDE_HOLD
+    EXPECT_TRUE(flight_director->isPilotOverrideActive());
+
+    EXPECT_EQ(flight_director->processPilotOverride(true), StatusCode::OK);
+    EXPECT_EQ(flight_director->processPilotOverride(true), StatusCode::OK);
+    EXPECT_EQ(flight_director->processPilotOverride(false), StatusCode::OK);
+    EXPECT_TRUE(flight_director->isPilotOverrideActive());
+
+    EXPECT_NE(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_NE(flight_director->selectMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_TRUE(flight_director->isPilotOverrideActive());
+
+    EXPECT_EQ(flight_director->requestModeEngagement(AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(flight_director->processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(submitCurrentAircraftState(
+                  *flight_director, state, createOverridePilotInputs()), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_TRUE(flight_director->isPilotOverrideActive());
+
+    const ControlCommands released_inputs = createNeutralPilotInputs();
+    for (int sample = 0; sample < 3; ++sample) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        EXPECT_EQ(submitCurrentAircraftState(
+                      *flight_director, state, released_inputs), StatusCode::OK);
+        EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+        EXPECT_TRUE(flight_director->isPilotOverrideActive());
+    }
+
+    EXPECT_NE(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_NE(flight_director->selectMode(AutopilotMode::APPROACH), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_TRUE(flight_director->isPilotOverrideActive());
+
+    EXPECT_EQ(flight_director->selectMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->isPilotOverrideActive());
 }
 
 TEST_F(AutopilotFlightDirectorTest, ExplicitModeReversionUpdatesActiveMode) {
