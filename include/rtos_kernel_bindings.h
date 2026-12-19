@@ -85,6 +85,7 @@ namespace ap {
  *   Priority inheritance for bounded priority inversion
  *   Task and interrupt safe API
  *   DO-178C DAL A certification artifacts
+ *   Fixed storage for up to 24 concurrent tasks with power of two stacks up to 16 KiB
  *
  * The implementation uses simulation mode when SAFERTOS is not defined,
  * allowing the code to be tested on development systems.

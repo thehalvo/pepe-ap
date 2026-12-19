@@ -414,6 +414,25 @@ set_tests_properties(AutopilotRTOSSchedulerTest PROPERTIES
     LABELS "rtos;scheduler;dr-afdm-03;dr-afdm-04;dr-fcc-04;do178c"
 )
 
+add_executable(safertos_task_storage_test
+    rtos/safertos_task_storage_test.cpp
+)
+
+target_include_directories(safertos_task_storage_test
+    PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
+)
+
+target_link_libraries(safertos_task_storage_test
+    GTest::gtest_main
+    pthread
+)
+
+add_test(NAME SafeRTOSTaskStorageTest COMMAND safertos_task_storage_test)
+set_tests_properties(SafeRTOSTaskStorageTest PROPERTIES
+    TIMEOUT 30 LABELS "unit;rtos;DR-FCC-04"
+)
+
 # GPWS System and Autopilot Integration Tests
 add_executable(gpws_system_test
     gpws_system/gpws_system_test.cpp

@@ -51,6 +51,7 @@
 
 #include "periodic_release.h"
 #include "rtos_integration_specification.h"
+#include "safertos_task_storage.h"
 #include "logger.h"
 #include "error_management.h"
 #include "subsystem_errors.h"
@@ -60,6 +61,8 @@
 #endif
 #include <map>
 #include <mutex>
+#include <cstddef>
+#include <memory>
 #include <condition_variable>
 #include <atomic>
 #include <algorithm>
@@ -67,6 +70,7 @@
 #include <chrono>
 #include <limits>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // SafeRTOS specific headers (conditionally included)
@@ -90,7 +94,7 @@ namespace ap {
  */
 class SafeRTOSTaskInterface : public RTOSTaskInterface {
 public:
-    SafeRTOSTaskInterface() : next_task_id_(1) {}
+    SafeRTOSTaskInterface() = default;
 
     ~SafeRTOSTaskInterface() override {
 #if SAFERTOS_AVAILABLE
@@ -193,84 +197,68 @@ public:
                    uint32_t stack_size,
                    std::function<void()> task_function) override {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (tasks_.find(name) != tasks_.end()) {
-            AP_LOG_WARNING(Subsystem::RTOS,
-                           "SafeRTOS: Task already exists: " + name);
+        if (name.empty() || !task_function) {
+            AP_LOG_ERROR(Subsystem::RTOS, "SafeRTOS: Missing task name or callback");
             return false;
         }
 
-        AP_LOG_INFO(Subsystem::RTOS,
-            "SafeRTOS: Creating task '" + name + "' with priority " +
-            std::to_string(static_cast<int>(priority)));
-
-        TaskInfo info;
-        info.name = name;
-        info.priority = priority;
-        info.stack_size = stack_size;
-        info.task_function = task_function;
-        info.status = RTOSTaskStatus::CREATED;
-        info.id = next_task_id_++;
-        info.handle = nullptr;
-
-        // Initialize statistics
-        info.stats.total_runtime_us = 0;
-        info.stats.last_runtime_us = 0;
-        info.stats.max_runtime_us = 0;
-        info.stats.deadline_misses = 0;
-        info.stats.execution_count = 0;
-        info.stats.cpu_usage_percent = 0.0f;
-        info.stats.stack_high_water_mark = stack_size;
-
-#if SAFERTOS_AVAILABLE
-        // Create static task control block and stack for safety
-        static StaticTask_t task_tcb;
-        static StackType_t task_stack[stack_size / sizeof(StackType_t)];
-
-        // Wrapper function to call the std::function
-        auto wrapper = [](void* param) {
-            TaskInfo* task_info = static_cast<TaskInfo*>(param);
-            while (true) {
-                if (task_info->task_function) {
-                    task_info->task_function();
-                }
-                vTaskDelay(1);  // Yield to other tasks
-            }
-        };
-
-        info.handle = xTaskCreateStatic(
-            wrapper,
-            name.c_str(),
-            stack_size / sizeof(StackType_t),
-            &info,
-            static_cast<UBaseType_t>(priority),
-            task_stack,
-            &task_tcb
-        );
-
-        if (info.handle == nullptr) {
-            AP_LOG_ERROR(Subsystem::RTOS,
-                "SafeRTOS: Failed to create task '" + name + "'");
-            return false;
-        }
-
-        info.status = RTOSTaskStatus::RUNNING;
-#else
-        info.status = RTOSTaskStatus::RUNNING;
-#endif
-
-        tasks_[name] = info;
-
-#if !SAFERTOS_AVAILABLE
+        std::map<std::string, TaskInfo>::iterator task;
         try {
-            simulation_threads_.emplace(name, std::thread{});
+            auto inserted = tasks_.try_emplace(name);
+            if (!inserted.second) {
+                AP_LOG_WARNING(Subsystem::RTOS, "SafeRTOS: Task already exists: " + name);
+                return false;
+            }
+            task = inserted.first;
         } catch (const std::exception& exception) {
-            tasks_.erase(name);
+            AP_LOG_ERROR(Subsystem::RTOS,
+                         "SafeRTOS: Unable to register task " + name + ": " + exception.what());
+            return false;
+        }
+
+        auto& info = task->second;
+        info.priority = priority;
+        info.stats.stack_high_water_mark = stack_size;
+#if SAFERTOS_AVAILABLE
+        const auto slot = task_resources_.allocate(stack_size, std::move(task_function));
+        if (!slot) {
+            tasks_.erase(task);
+            AP_LOG_ERROR(Subsystem::RTOS, "SafeRTOS: No suitable task storage for " + name);
+            return false;
+        }
+
+        // The task may execute before the kernel returns its handle.
+        info.resource_slot = *slot;
+        info.handle = xTaskCreateStatic(
+            [](void* context) {
+                auto& run = *static_cast<TaskStorage::Callback*>(context);
+                for (;;) {
+                    run();
+                    vTaskDelay(1);
+                }
+            },
+            task->first.c_str(), stack_size / sizeof(StackType_t),
+            task_resources_.context(*slot), static_cast<UBaseType_t>(priority),
+            task_resources_.stackBuffer(*slot), task_resources_.taskControlBlock(*slot));
+        if (info.handle == nullptr) {
+            task_resources_.release(*slot);
+            tasks_.erase(task);
+            AP_LOG_ERROR(Subsystem::RTOS, "SafeRTOS: Failed to create task " + name);
+            return false;
+        }
+#else
+        info.task_function = std::move(task_function);
+        try {
+            simulation_threads_.try_emplace(name);
+        } catch (const std::exception& exception) {
+            tasks_.erase(task);
             AP_LOG_ERROR(Subsystem::RTOS,
                 "SafeRTOS: Unable to register simulated task: " +
                 std::string(exception.what()));
             return false;
         }
 #endif
+        info.status = RTOSTaskStatus::RUNNING;
 
         AP_LOG_INFO(Subsystem::RTOS,
             "SafeRTOS: Task '" + name + "' created successfully");
@@ -289,8 +277,15 @@ public:
 
 #if SAFERTOS_AVAILABLE
             if (it->second.handle != nullptr) {
+                if (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED &&
+                    xTaskGetCurrentTaskHandle() == it->second.handle) {
+                    AP_LOG_ERROR(Subsystem::RTOS,
+                        "SafeRTOS: A task cannot delete its own storage");
+                    return false;
+                }
                 vTaskDelete(it->second.handle);
             }
+            task_resources_.release(it->second.resource_slot);
 #else
             const auto thread_it = simulation_threads_.find(name);
             if (thread_it != simulation_threads_.end()) {
@@ -371,7 +366,8 @@ public:
 #if SAFERTOS_AVAILABLE
         RTOSTaskStats stats = it->second.stats;
         if (it->second.handle != nullptr) {
-            stats.stack_high_water_mark = uxTaskGetStackHighWaterMark(it->second.handle);
+            stats.stack_high_water_mark =
+                uxTaskGetStackHighWaterMark(it->second.handle) * sizeof(StackType_t);
         }
         return stats;
 #else
@@ -391,18 +387,19 @@ public:
     }
 
 private:
-    struct TaskInfo {
-        std::string name;
-        RTOSPriority priority;
-        uint32_t stack_size;
-        std::function<void()> task_function;
-        RTOSTaskStatus status;
-        RTOSTaskStats stats;
-        uint32_t id;
 #if SAFERTOS_AVAILABLE
-        TaskHandle_t handle;
+    using TaskStorage = safertos_detail::TaskStoragePool<StaticTask_t, StackType_t>;
+    TaskStorage task_resources_;
+#endif
+    struct TaskInfo {
+        RTOSPriority priority{};
+        RTOSTaskStatus status{RTOSTaskStatus::CREATED};
+        RTOSTaskStats stats{};
+#if SAFERTOS_AVAILABLE
+        std::size_t resource_slot{};
+        TaskHandle_t handle{};
 #else
-        void* handle;
+        std::function<void()> task_function;
 #endif
     };
 
@@ -412,7 +409,6 @@ private:
     std::map<std::string, std::thread> simulation_threads_;
     bool simulation_start_ready_{false};
     bool simulation_start_cancelled_{false};
-    std::atomic<uint32_t> next_task_id_;
 };
 
 /**
@@ -761,32 +757,58 @@ public:
             std::to_string(queue_length) + ", item_size=" +
             std::to_string(item_size) + ")");
 
-        QueueInfo info;
+        QueueInfo info{};
         info.name = name;
         info.item_size = item_size;
         info.queue_length = queue_length;
         info.handle = nullptr;
 
 #if SAFERTOS_AVAILABLE
-        // Allocate static storage for queue
-        static uint8_t queue_storage[queue_length * item_size];
-        static StaticQueue_t queue_buffer;
+        if (name.empty() || item_size == 0 || queue_length == 0 ||
+            queue_length > kMaximumQueueStorageBytes / item_size) {
+            AP_LOG_ERROR(Subsystem::RTOS,
+                "SafeRTOS: Invalid queue name or dimensions for '" + name + "'");
+            return false;
+        }
 
-        info.handle = xQueueCreateStatic(
+        const std::size_t storage_size =
+            static_cast<std::size_t>(item_size) * queue_length;
+        const std::size_t storage_words =
+            (storage_size + sizeof(std::max_align_t) - 1U) /
+            sizeof(std::max_align_t);
+
+        std::map<std::string, QueueInfo>::iterator queue_it;
+        try {
+            info.storage.resize(storage_words);
+            auto inserted = queues_.emplace(name, std::move(info));
+            if (!inserted.second) {
+                return false;
+            }
+            queue_it = inserted.first;
+        } catch (const std::exception& exception) {
+            AP_LOG_ERROR(Subsystem::RTOS,
+                "SafeRTOS: Unable to register queue '" + name + "': " +
+                std::string(exception.what()));
+            return false;
+        }
+
+        QueueInfo& stored_info = queue_it->second;
+        stored_info.handle = xQueueCreateStatic(
             queue_length,
             item_size,
-            queue_storage,
-            &queue_buffer
+            reinterpret_cast<uint8_t*>(stored_info.storage.data()),
+            &stored_info.control
         );
 
-        if (info.handle == nullptr) {
+        if (stored_info.handle == nullptr) {
+            queues_.erase(queue_it);
             AP_LOG_ERROR(Subsystem::RTOS,
                 "SafeRTOS: Failed to create queue '" + name + "'");
             return false;
         }
+#else
+        queues_[name] = std::move(info);
 #endif
-
-        queues_[name] = info;
 
         return true;
     }
@@ -906,11 +928,15 @@ private:
         uint32_t item_size;
         uint32_t queue_length;
 #if SAFERTOS_AVAILABLE
+        std::vector<std::max_align_t> storage;
+        StaticQueue_t control{};
         QueueHandle_t handle;
 #else
         void* handle;
 #endif
     };
+
+    static constexpr std::size_t kMaximumQueueStorageBytes = 64U * 1024U;
 
     mutable std::mutex mutex_;
     std::map<std::string, QueueInfo> queues_;
