@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -146,8 +147,13 @@ public:
         if (hold_update.load()) {
             entered = std::chrono::steady_clock::now();
             blocked = true;
-            while (hold_update.load() && std::chrono::steady_clock::now() < entered + 500ms) {
-                std::this_thread::sleep_for(1ms);
+            if (timed_stall) {
+                timed_stall(entered);
+                hold_update = false;
+            } else {
+                while (hold_update.load() && std::chrono::steady_clock::now() < entered + 500ms) {
+                    std::this_thread::sleep_for(1ms);
+                }
             }
             blocked = false;
         }
@@ -173,6 +179,7 @@ public:
 
     std::atomic<bool> fail_update{false};
     std::atomic<bool> nonfinite{false};
+    std::function<void(TimePoint)> timed_stall;
     std::atomic<bool> hold_update{false};
     std::atomic<bool> blocked{false};
     TimePoint entered{};
@@ -342,6 +349,17 @@ protected:
             fcc.getRedundancyManager()->reportChannelFailure(channel, "Delivery test");
         }
     }
+
+    // End the stall on the blocked thread. Polling for another thread to
+    // release it can turn a cycle overrun into an unrelated watchdog timeout.
+    void timedStall(TimePoint entered) {
+        waitForPeriodicRelease(entered + 24ms);
+        stalled_cycle = fcc.getActuatorDelivery().cycle_id;
+        stalled_sends = actuators->getTimingMetrics().at("total_commands_sent");
+    }
+
+    std::atomic<uint64_t> stalled_cycle{0};
+    std::atomic<double> stalled_sends{0};
 
     void holdProtection() {
         const auto previous = last;
@@ -634,17 +652,15 @@ TEST(FCCActuatorTimingTest, NeitherPhaseCanExtendAnEarlierWatchdogDeadline) {
 
 TEST_P(FCCDeliveryTest, DeadlineTransfersOnceBeforeBlockedProtectionReturns) {
     RecordProperty("requirements", "FR-FCC-03 PR-FCC-01 IR-FCC-02 SR-FCC-07 SR-FCC-09 VR-FCC-04");
+    protection->timed_stall = [this](TimePoint entered) { timedStall(entered); };
     ASSERT_NO_FATAL_FAILURE(start());
     ASSERT_NO_FATAL_FAILURE(holdProtection());
     const auto safe = last;
     const auto sends = actuators->getTimingMetrics().at("total_commands_sent");
-    // Prepare fresh input before the release so test work cannot extend the stall.
     ASSERT_NO_FATAL_FAILURE(submit());
-    waitForPeriodicRelease(protection->entered + 24ms);
-    EXPECT_EQ(fcc.getActuatorDelivery().cycle_id, safe.cycle_id);
-    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends);
-    protection->hold_update = false;
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    EXPECT_EQ(stalled_cycle.load(), safe.cycle_id);
+    EXPECT_EQ(stalled_sends.load(), sends);
     EXPECT_EQ(last.cycle_id, safe.cycle_id + 1U);
     EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
     EXPECT_GT(fcc.getExecutionBudgetOverrunCount(), 0U);
@@ -676,13 +692,11 @@ TEST_P(FCCDeliveryTest, DeadlineTransfersBeforeBlockedNavigationReturns) {
     auto delay = std::make_shared<NavigationDelay>();
     auto navigation = std::make_shared<FCCFMSNavigationInterface>();
     ASSERT_EQ(navigation->initialize(), StatusCode::OK);
-    navigation->registerDataUpdateCallback([delay](FCCFMSDataStatus) {
-        if (!delay->hold.load()) return;
+    navigation->registerDataUpdateCallback([this, delay](FCCFMSDataStatus) {
+        if (!delay->hold.exchange(false)) return;
         delay->entered = std::chrono::steady_clock::now();
         delay->blocked = true;
-        while (delay->hold.load() && std::chrono::steady_clock::now() < delay->entered + 500ms) {
-            std::this_thread::sleep_for(1ms);
-        }
+        timedStall(delay->entered);
         delay->blocked = false;
     });
     fcc.setFMSNavigationInterface(navigation);
@@ -703,10 +717,9 @@ TEST_P(FCCDeliveryTest, DeadlineTransfersBeforeBlockedNavigationReturns) {
     EXPECT_FALSE(fcc.isHealthy());
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     ASSERT_NO_FATAL_FAILURE(submit());
-    waitForPeriodicRelease(delay->entered + 24ms);
-    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
-    delay->hold = false;
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
+    EXPECT_EQ(stalled_cycle.load(), previous.cycle_id + 1U);
+    EXPECT_EQ(stalled_sends.load(), sends + 10.0);
     EXPECT_EQ(last.cycle_id, previous.cycle_id + 2U);
     EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 20.0);
     EXPECT_GT(fcc.getExecutionBudgetOverrunCount(), 0U);
