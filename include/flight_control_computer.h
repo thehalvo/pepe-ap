@@ -1609,6 +1609,7 @@ private:
     AutopilotMode armed_vertical_mode_{AutopilotMode::NONE};
     FlightPhase afdm_current_flight_phase_{FlightPhase::TAXI};
     bool afdm_mode_status_valid_{false};
+    bool flight_phase_authoritative_{false};
     bool afdm_autopilot_engaged_{false};
     bool afdm_flight_director_active_{false};
     bool afdm_autothrottle_engaged_{false};

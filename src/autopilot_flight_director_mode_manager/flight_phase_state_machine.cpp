@@ -24,17 +24,102 @@ AircraftStateSnapshot createStateSnapshot(const AircraftState& state) {
     return snapshot;
 }
 
-double effectiveRadarAltitude(const AircraftState& state) {
+std::optional<double> measuredRadarAltitude(const AircraftState& state) {
     if (std::isfinite(state.radar_altitude) && state.radar_altitude > 0.0) {
         return state.radar_altitude;
     }
     if (std::isfinite(state.radio_altitude) && state.radio_altitude > 0.0) {
         return state.radio_altitude;
     }
-    return std::max(0.0, state.altitude);
+    return std::nullopt;
+}
+
+double effectiveRadarAltitude(const AircraftState& state) {
+    const auto radar_altitude = measuredRadarAltitude(state);
+    return radar_altitude.has_value()
+        ? *radar_altitude
+        : std::max(0.0, state.altitude);
+}
+
+bool hasLegacyAirborneEvidence(const AircraftState& state) {
+    return !state.on_ground &&
+           (state.vertical_speed > 100.0 ||
+            effectiveRadarAltitude(state) > 10.0 ||
+            (state.altitude > 50.0 && state.airspeed > 60.0));
+}
+
+bool hasAutomaticAirborneEvidence(const AircraftState& state) {
+    if (state.on_ground) {
+        return false;
+    }
+
+    const auto radar_altitude = measuredRadarAltitude(state);
+    return (std::isfinite(state.vertical_speed) && state.vertical_speed > 100.0) ||
+           (radar_altitude.has_value() && *radar_altitude > 10.0);
+}
+
+bool isTakeoffGroundSpeedEvidence(const AircraftState& state) {
+    const auto radar_altitude = measuredRadarAltitude(state);
+    return std::isfinite(state.ground_speed) &&
+           state.ground_speed > 30.0 &&
+           state.ground_speed <= 150.0 &&
+           std::isfinite(state.airspeed) &&
+           state.airspeed >= 0.0 &&
+           std::isfinite(state.vertical_speed) &&
+           std::abs(state.vertical_speed) <= 100.0 &&
+           (!radar_altitude.has_value() || *radar_altitude <= 5.0);
+}
+
+bool passesManualTaxiToTakeoffInterlocks(const AircraftState& state) {
+    const bool below_field_altitude_limit =
+        std::isfinite(state.altitude) && state.altitude < 50.0;
+    return std::isfinite(state.airspeed) && state.airspeed < 40.0 &&
+           below_field_altitude_limit;
+}
+
+bool passesAutomaticTaxiToTakeoffInterlocks(const AircraftState& state,
+                                            bool recent_taxi_speed_evidence,
+                                            const ControlCommands* pilot_input) {
+    const auto radar_altitude = measuredRadarAltitude(state);
+    const bool ground_evidence = state.on_ground ||
+        (radar_altitude.has_value() && *radar_altitude <= 5.0) ||
+        recent_taxi_speed_evidence;
+    return isTakeoffPowerApplied(state, pilot_input) &&
+           isTakeoffGroundSpeedEvidence(state) && ground_evidence;
+}
+
+bool hasAutomaticDescentEvidence(const AircraftState& state) {
+    return !state.on_ground &&
+           std::isfinite(state.vertical_speed) &&
+           state.vertical_speed < -200.0;
 }
 
 } // anonymous namespace
+
+bool hasRecentTaxiSpeedEvidence(
+    const AircraftState& previous_state,
+    const AircraftState& current_state,
+    bool previous_state_valid) noexcept {
+    const auto height = measuredRadarAltitude(previous_state);
+    return previous_state_valid && previous_state.timestamp != TimePoint{} &&
+           current_state.timestamp >= previous_state.timestamp &&
+           current_state.timestamp - previous_state.timestamp <= std::chrono::seconds(2) &&
+           previous_state.ground_speed >= 0.0 && previous_state.ground_speed <= 30.0 &&
+           previous_state.airspeed >= 0.0 && previous_state.airspeed < 40.0 &&
+           std::abs(previous_state.vertical_speed) <= 100.0 &&
+           (!height || *height <= 5.0);
+}
+
+bool isTakeoffPowerApplied(
+    const AircraftState& state,
+    const ControlCommands* pilot_input) noexcept {
+    const bool measured_power = std::isfinite(state.thrust_setting_pct) &&
+        state.thrust_setting_pct >= 90.0 && state.thrust_setting_pct <= 100.0;
+    const bool pilot_power = pilot_input != nullptr && pilot_input->valid &&
+        std::isfinite(pilot_input->throttle) &&
+        pilot_input->throttle >= 0.9 && pilot_input->throttle <= 1.0;
+    return measured_power || pilot_power;
+}
 
 FlightPhaseStateMachine::FlightPhaseStateMachine(const StateMachineConfig& config)
     : current_state_(config.initial_state)
@@ -796,17 +881,18 @@ void FlightPhaseStateMachine::initializeTransitions() {
 void FlightPhaseStateMachine::createDefaultGuards() {
     // Guard: aircraft ready for takeoff
     named_guards_["taxi_to_takeoff"] = [](const FlightPhaseEventContext& ctx) {
-        return ctx.aircraft_state.airspeed < 40.0 &&
-               ctx.aircraft_state.altitude < 50.0;
+        const AircraftState& state = ctx.aircraft_state;
+        return ctx.is_automatic
+            ? passesAutomaticTaxiToTakeoffInterlocks(
+                  state, ctx.recent_taxi_speed_evidence, &ctx.pilot_input)
+            : passesManualTaxiToTakeoffInterlocks(state);
     };
 
     // Guard: aircraft is airborne
     named_guards_["airborne"] = [](const FlightPhaseEventContext& ctx) {
-        const AircraftState& state = ctx.aircraft_state;
-        return !state.on_ground &&
-               (state.vertical_speed > 100.0 ||
-                effectiveRadarAltitude(state) > 10.0 ||
-                (state.altitude > 50.0 && state.airspeed > 60.0));
+        return ctx.is_automatic
+            ? hasAutomaticAirborneEvidence(ctx.aircraft_state)
+            : hasLegacyAirborneEvidence(ctx.aircraft_state);
     };
 
     // Guard: above 1500ft AGL
@@ -823,7 +909,12 @@ void FlightPhaseStateMachine::createDefaultGuards() {
 
     // Guard: descent cleared
     named_guards_["descent_cleared"] = [](const FlightPhaseEventContext& ctx) {
-        return ctx.aircraft_state.vertical_speed < -200.0;
+        const AircraftState& state = ctx.aircraft_state;
+        if (ctx.is_automatic) {
+            return hasAutomaticDescentEvidence(state);
+        }
+        return !state.on_ground && std::isfinite(state.vertical_speed) &&
+               state.vertical_speed < -200.0;
     };
 
     // Guard: approach path captured
@@ -952,16 +1043,24 @@ std::unique_ptr<FlightPhaseStateMachine> createDefaultFlightPhaseStateMachine() 
 std::optional<FlightPhaseEvent> determineEventFromStateChange(
     const AircraftState& previous_state,
     const AircraftState& current_state,
-    FlightPhase current_phase) {
+    FlightPhase current_phase,
+    const ControlCommands* pilot_input,
+    bool previous_state_valid) {
+
+    // The measured ground roll and takeoff power separate departure from taxi.
+    if (current_phase == FlightPhase::TAXI) {
+        if (passesAutomaticTaxiToTakeoffInterlocks(
+                current_state,
+                hasRecentTaxiSpeedEvidence(
+                    previous_state, current_state, previous_state_valid),
+                pilot_input)) {
+            return FlightPhaseEvent::TAKEOFF_INITIATED;
+        }
+    }
 
     // Detect airborne event
     if (current_phase == FlightPhase::TAKEOFF_ROLL) {
-        const bool became_airborne = previous_state.on_ground && !current_state.on_ground;
-        const bool airborne_state = !current_state.on_ground &&
-            (current_state.vertical_speed > 100.0 ||
-             effectiveRadarAltitude(current_state) > 10.0 ||
-             (current_state.altitude > 50.0 && current_state.airspeed > 60.0));
-        if (airborne_state && (became_airborne || !previous_state.on_ground)) {
+        if (hasAutomaticAirborneEvidence(current_state)) {
             return FlightPhaseEvent::AIRBORNE;
         }
     }
@@ -980,6 +1079,13 @@ std::optional<FlightPhaseEvent> determineEventFromStateChange(
             current_state.altitude > 10000.0) {
             return FlightPhaseEvent::CRUISE_ALTITUDE_REACHED;
         }
+    }
+
+    // Detect descent from the current measured state, even if its threshold
+    // crossing occurred between accepted samples.
+    if (current_phase == FlightPhase::CRUISE &&
+        hasAutomaticDescentEvidence(current_state)) {
+        return FlightPhaseEvent::DESCENT_INITIATED;
     }
 
     // Detect approach captured

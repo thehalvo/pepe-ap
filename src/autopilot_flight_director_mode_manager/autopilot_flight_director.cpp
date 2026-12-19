@@ -1014,11 +1014,10 @@ void AutopilotFlightDirector::runScheduledModeTransition() {
         if (!refreshScheduledState(lock) || validateScheduledStateUnlocked() != StatusCode::OK) {
             return;
         }
-        result = processFlightPhaseStateMachineUnlocked(scheduler_aircraft_state_);
-        if (result == StatusCode::OK) {
-            flight_phase_state_received_ = true;
-            previous_aircraft_state_ = scheduler_aircraft_state_;
-        }
+        const ControlCommands pilot_input =
+            scheduler_pilot_input_.current(std::chrono::steady_clock::now());
+        result = processFlightPhaseStateMachineUnlocked(
+            scheduler_aircraft_state_, &pilot_input);
     }
 
     if (result != StatusCode::OK) {
@@ -1048,6 +1047,10 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     MODE_WCET_MEASURE_PATH(active_mode_, "processInputs");
     // Record processing start time for pilot override detection
     timingValidator.recordPhase("input_processing_start");
+    ControlCommands accepted_pilot_input = pilot_input;
+    if (!scheduled) {
+        accepted_pilot_input.valid = validPilotControls(pilot_input);
+    }
 
     // =========================================================================
     // IR-AFDM-06: Independent Sensor Input Validation
@@ -1080,7 +1083,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
         AircraftStatePublisher::isFreshForControl(state);
     if (!scheduled && !scheduler_state_source_) {
         scheduler_pilot_input_ = PilotInputSample::simultaneous(pilot_input, validation_start);
-        scheduler_pilot_input_.commands.valid = validPilotControls(pilot_input);
+        scheduler_pilot_input_.commands.valid = accepted_pilot_input.valid;
         if (!rejected_fused_sample) {
             scheduler_aircraft_state_ = state;
             scheduler_input_valid_ = true;
@@ -1108,12 +1111,11 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     StatusCode timing_result = StatusCode::OK;
     if (sensor_state_valid) {
         // Process flight phase only after sensor validation accepts this state.
-        const StatusCode phase_result = processFlightPhaseStateMachineUnlocked(state);
+        const StatusCode phase_result =
+            processFlightPhaseStateMachineUnlocked(state, &accepted_pilot_input);
         if (phase_result != StatusCode::OK) {
             return phase_result;
         }
-        flight_phase_state_received_ = true;
-        previous_aircraft_state_ = state;
         timingValidator.recordPhase("flight_phase_processing_complete");
 
         // Measure mode requests and the following display work separately.
@@ -3380,7 +3382,8 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const Aircraf
 }
 
 StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
-    const AircraftState& state) {
+    const AircraftState& state,
+    const ControlCommands* pilot_input) {
     // The caller holds mutex_ and has accepted the sensor state.
     updateStoredHandoverAttitudeUnlocked(state);
 
@@ -3391,7 +3394,9 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
         std::optional<FlightPhaseEvent> detected_event = determineEventFromStateChange(
             previous_aircraft_state_,
             state,
-            formal_state_machine_->getCurrentState());
+            formal_state_machine_->getCurrentState(),
+            pilot_input,
+            flight_phase_state_received_);
         if (coupled_go_around_source_ && active_mode_ == AutopilotMode::GO_AROUND &&
             formal_state_machine_->getCurrentState() == FlightPhase::EMERGENCY &&
             state.vertical_speed > 500.0 && state.radar_altitude > 100.0) {
@@ -3406,6 +3411,11 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
             context.event_time = std::chrono::steady_clock::now();
             context.event_source = "processFlightPhaseStateMachine";
             context.is_automatic = true;
+            if (pilot_input != nullptr) {
+                context.pilot_input = *pilot_input;
+            }
+            context.recent_taxi_speed_evidence = hasRecentTaxiSpeedEvidence(
+                previous_aircraft_state_, state, flight_phase_state_received_);
 
             // Process through formal state machine
             TransitionResult result = formal_state_machine_->processEvent(context);
@@ -3430,8 +3440,9 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
         flight_phase_context_.current_phase = formal_state_machine_->getCurrentState();
         flight_phase_context_.previous_phase = formal_state_machine_->getPreviousState();
 
-        // Store current state for next comparison
+        // All input paths retain the same validated observation for the next event.
         previous_aircraft_state_ = state;
+        flight_phase_state_received_ = true;
 
         // Update phase duration from formal state machine
         auto time_in_state = formal_state_machine_->getTimeInCurrentState();
@@ -3456,11 +3467,24 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
     auto duration = current_time - flight_phase_context_.phase_entry_time;
     flight_phase_context_.phase_duration_seconds = std::chrono::duration<double>(duration).count();
 
-    // Evaluate automatic flight phase transitions
-    StatusCode result = evaluateAutomaticFlightPhaseTransitions(state);
-    if (result != StatusCode::OK) {
-        return result;
+    const auto phase = flight_phase_context_.current_phase;
+    const auto event = determineEventFromStateChange(
+        previous_aircraft_state_, state, phase, pilot_input, flight_phase_state_received_);
+    StatusCode result = StatusCode::OK;
+    if (event == FlightPhaseEvent::TAKEOFF_INITIATED) {
+        result = performFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL, "Takeoff roll detected");
+    } else if (event == FlightPhaseEvent::DESCENT_INITIATED) {
+        result = performFlightPhaseTransition(FlightPhase::DESCENT, "Descent rate detected");
+    } else if (phase == FlightPhase::TAKEOFF_ROLL) {
+        if (event == FlightPhaseEvent::AIRBORNE) {
+            result = performFlightPhaseTransition(FlightPhase::INITIAL_CLIMB, "Aircraft airborne");
+        }
+    } else {
+        result = evaluateAutomaticFlightPhaseTransitions(state);
     }
+    if (result != StatusCode::OK) return result;
+    previous_aircraft_state_ = state;
+    flight_phase_state_received_ = true;
 
     // FR-AFDM-04: Evaluate automatic autopilot mode transitions
     // This implements the automatic CLIMB to ALTITUDE_HOLD transition when reaching cruise altitude

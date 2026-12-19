@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "autopilot_flight_director.h"
 #include "fcc_memory_protection_test_support.h"
 #include "control_laws.h"
 #include "ap_types.h"
@@ -72,6 +73,32 @@ protected:
 
     std::unique_ptr<FlightControlComputer> fcc;
 };
+
+TEST_F(FlightControlComputerTest, SynchronizedPhasePersistsAcrossSensorUpdates) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    FlightPhaseChangeEvent phase_change;
+    phase_change.previous_phase = FlightPhase::TAXI;
+    phase_change.new_phase = FlightPhase::TAKEOFF_ROLL;
+    phase_change.is_automatic = true;
+
+    ASSERT_EQ(fcc->onFlightPhaseChange(phase_change), StatusCode::OK);
+
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    SensorData sensor_data = createValidSensorData();
+    sensor_data.state.flight_phase = FlightPhase::CRUISE;
+    sensor_data.timestamp = sensor_data.state.timestamp =
+        std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_EQ(fcc->stop(), StatusCode::OK);
+
+    const auto sync_metrics = fcc->getFlightPhaseSyncMetrics();
+    EXPECT_EQ(sync_metrics.at("synchronized"), 1.0);
+    EXPECT_EQ(sync_metrics.at("current_phase"),
+              static_cast<double>(FlightPhase::TAKEOFF_ROLL));
+    EXPECT_EQ(sensor_data.state.flight_phase, FlightPhase::CRUISE);
+}
 
 // Test FCC initialization
 TEST_F(FlightControlComputerTest, Initialization) {

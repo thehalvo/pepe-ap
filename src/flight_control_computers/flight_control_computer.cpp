@@ -1132,6 +1132,7 @@ StatusCode FlightControlComputer::initialize() {
     armed_vertical_mode_ = AutopilotMode::NONE;
     afdm_current_flight_phase_ = current_state_.flight_phase;
     afdm_mode_status_valid_ = false;
+    flight_phase_authoritative_ = false;
     afdm_autopilot_engaged_ = false;
     afdm_flight_director_active_ = false;
     afdm_autothrottle_engaged_ = false;
@@ -3478,6 +3479,9 @@ StatusCode FlightControlComputer::processSensorData(const SensorData& sensor_dat
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         current_state_ = sensor_data.state;
+        if (flight_phase_authoritative_ || afdm_mode_status_valid_) {
+            current_state_.flight_phase = afdm_current_flight_phase_;
+        }
         if (!aircraftStatePayloadsFitTarget(current_state_)) {
             current_state_ = AircraftState{};
             healthy_ = false;
@@ -5415,13 +5419,17 @@ void FlightControlComputer::setFEPStallProtectionCoordinator(
 // Get current flight phase
 FlightPhase FlightControlComputer::getFlightPhase() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return current_state_.flight_phase;
+    return (flight_phase_authoritative_ || afdm_mode_status_valid_)
+        ? afdm_current_flight_phase_
+        : current_state_.flight_phase;
 }
 
 // Set flight phase manually
 void FlightControlComputer::setFlightPhase(FlightPhase phase) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     current_state_.flight_phase = phase;
+    afdm_current_flight_phase_ = phase;
+    flight_phase_authoritative_ = true;
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                 "Flight phase set to: " + std::to_string(static_cast<int>(phase)));
 }
@@ -5438,6 +5446,8 @@ StatusCode FlightControlComputer::onFlightPhaseChange(const FlightPhaseChangeEve
 
     // Update the internal flight phase state
     current_state_.flight_phase = event.new_phase;
+    afdm_current_flight_phase_ = event.new_phase;
+    flight_phase_authoritative_ = true;
 
     // Track synchronization metrics
     flight_phase_synchronized_ = true;

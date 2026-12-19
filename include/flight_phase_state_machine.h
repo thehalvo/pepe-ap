@@ -76,6 +76,8 @@ struct FlightPhaseEventContext {
     std::chrono::steady_clock::time_point event_time{std::chrono::steady_clock::now()};
     std::string event_source{"unknown"};
     bool is_automatic{false};
+    ControlCommands pilot_input{};
+    bool recent_taxi_speed_evidence{false};
     uint64_t sequence_number{0};
 
     FlightPhaseEventContext() = default;
@@ -508,6 +510,16 @@ private:
  */
 std::unique_ptr<FlightPhaseStateMachine> createDefaultFlightPhaseStateMachine();
 
+/** Return whether validated measured thrust or fresh pilot input indicates takeoff power. */
+bool isTakeoffPowerApplied(
+    const AircraftState& state,
+    const ControlCommands* pilot_input = nullptr) noexcept;
+
+bool hasRecentTaxiSpeedEvidence(
+    const AircraftState& previous_state,
+    const AircraftState& current_state,
+    bool previous_state_valid) noexcept;
+
 /**
  * @brief Utility function to determine event from aircraft state changes
  *
@@ -522,7 +534,9 @@ std::unique_ptr<FlightPhaseStateMachine> createDefaultFlightPhaseStateMachine();
 std::optional<FlightPhaseEvent> determineEventFromStateChange(
     const AircraftState& previous_state,
     const AircraftState& current_state,
-    FlightPhase current_phase);
+    FlightPhase current_phase,
+    const ControlCommands* pilot_input = nullptr,
+    bool previous_state_valid = true);
 
 } // namespace ap
 

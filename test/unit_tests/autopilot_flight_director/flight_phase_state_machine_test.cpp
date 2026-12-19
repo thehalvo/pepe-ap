@@ -9,7 +9,9 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <chrono>
+#include <limits>
 #include <thread>
 #include "autopilot_flight_director.h"
 #include "aircraft_configuration.h"
@@ -157,19 +159,16 @@ TEST_F(FlightPhaseStateMachineTest, FormalStateMachineCanBeExplicitlyDisabledAnd
  * Requirement: System shall automatically transition between phases based on aircraft state
  */
 TEST_F(FlightPhaseStateMachineTest, AutomaticFlightPhaseTransitions) {
-    // Test TAXI to TAKEOFF_ROLL (requires pilot action, so manual request)
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
-    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
-    
-    // Test TAKEOFF_ROLL to INITIAL_CLIMB (automatic based on altitude/airspeed)
+    RecordProperty("requirements", "FR-AFDM-04");
+    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    ASSERT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
+
     AircraftState takeoff_state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
-    takeoff_state.altitude = 100.0;  // Above 50 feet
-    takeoff_state.airspeed = 120.0;  // Above 60 knots
-    
+    takeoff_state.vertical_speed = 101.0;
     ControlCommands pilot_input{};
-    EXPECT_EQ(afd_->processInputs(takeoff_state, pilot_input), StatusCode::OK);
-    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::INITIAL_CLIMB);
-    
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, takeoff_state, pilot_input), StatusCode::OK);
+    ASSERT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::INITIAL_CLIMB);
+
     // Test INITIAL_CLIMB to CLIMB (automatic at 1500+ feet)
     AircraftState climb_state = createStateForPhase(FlightPhase::CLIMB);
     for (int step = 1; step <= 12; ++step) {
@@ -182,6 +181,283 @@ TEST_F(FlightPhaseStateMachineTest, AutomaticFlightPhaseTransitions) {
         EXPECT_EQ(submitCurrentAircraftState(*afd_, climb_state, pilot_input), StatusCode::OK);
     }
     EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::CLIMB);
+}
+
+TEST_F(FlightPhaseStateMachineTest, AutomaticTaxiEventUsesMeasuredGroundRollAndPower) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    AircraftState previous_state;
+    previous_state.altitude = 850.0;
+    previous_state.airspeed = 20.0;
+    previous_state.ground_speed = 20.0;
+    previous_state.vertical_speed = 0.0;
+
+    AircraftState current_state = previous_state;
+    current_state.on_ground = false;
+    current_state.airspeed = 35.0;
+    current_state.ground_speed = 35.0;
+
+    EXPECT_FALSE(determineEventFromStateChange(
+        previous_state, current_state, FlightPhase::TAXI));
+    ControlCommands pilot_takeoff_power{};
+    pilot_takeoff_power.valid = true;
+    pilot_takeoff_power.throttle = 0.95;
+    EXPECT_EQ(determineEventFromStateChange(
+                  previous_state, current_state, FlightPhase::TAXI,
+                  &pilot_takeoff_power),
+              FlightPhaseEvent::TAKEOFF_INITIATED);
+
+    current_state.thrust_setting_pct = 90.0;
+    EXPECT_EQ(determineEventFromStateChange(
+                  previous_state, current_state, FlightPhase::TAXI),
+              FlightPhaseEvent::TAKEOFF_INITIATED);
+
+    current_state.ground_speed = 30.0;
+    EXPECT_FALSE(determineEventFromStateChange(
+        previous_state, current_state, FlightPhase::TAXI, &pilot_takeoff_power));
+
+    current_state.ground_speed = 35.0;
+    current_state.airspeed = 40.0;
+    EXPECT_EQ(determineEventFromStateChange(
+                  previous_state, current_state, FlightPhase::TAXI,
+                  &pilot_takeoff_power),
+              FlightPhaseEvent::TAKEOFF_INITIATED);
+
+    current_state.airspeed = 35.0;
+    current_state.vertical_speed = -201.0;
+    EXPECT_FALSE(determineEventFromStateChange(
+        previous_state, current_state, FlightPhase::TAXI, &pilot_takeoff_power));
+
+    current_state.vertical_speed = 0.0;
+    current_state.radar_altitude = 20.0;
+    EXPECT_FALSE(determineEventFromStateChange(
+        previous_state, current_state, FlightPhase::TAXI, &pilot_takeoff_power));
+
+    current_state.radar_altitude = 0.0;
+    current_state.airspeed = 80.0;
+    current_state.ground_speed = 80.0;
+    current_state.thrust_setting_pct = 0.0;
+    EXPECT_FALSE(determineEventFromStateChange(
+        previous_state, current_state, FlightPhase::TAKEOFF_ROLL));
+
+    current_state.vertical_speed = 101.0;
+    EXPECT_EQ(determineEventFromStateChange(
+                  previous_state, current_state, FlightPhase::TAKEOFF_ROLL),
+              FlightPhaseEvent::AIRBORNE);
+}
+
+TEST_F(FlightPhaseStateMachineTest, AutomaticTaxiExitUsesApplicationInputs) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    AircraftState taxi_state = createStateForPhase(FlightPhase::TAXI);
+    taxi_state.altitude = 850.0;
+    taxi_state.airspeed = 30.0;
+    taxi_state.ground_speed = 30.0;
+    taxi_state.vertical_speed = 0.0;
+
+    ControlCommands takeoff_power{};
+    takeoff_power.valid = true;
+    takeoff_power.throttle = 0.95;
+
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, taxi_state, takeoff_power),
+              StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAXI);
+
+    taxi_state.airspeed = 30.01;
+    taxi_state.ground_speed = 30.01;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, taxi_state, takeoff_power),
+              StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
+
+    const auto history = afd_->getFlightPhaseHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history.front().new_phase, FlightPhase::TAKEOFF_ROLL);
+    EXPECT_TRUE(history.front().is_automatic);
+    EXPECT_EQ(afd_->getFormalStateMachineEvidence().transition_history.back().trigger_event,
+              FlightPhaseEvent::TAKEOFF_INITIATED);
+}
+
+TEST_F(FlightPhaseStateMachineTest, AutomaticTaxiDoesNotTreatCruiseAsGroundRoll) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    AircraftState cruise_state = createStateForPhase(FlightPhase::CRUISE);
+    cruise_state.altitude = 35000.0;
+    cruise_state.airspeed = 140.0;
+    cruise_state.ground_speed = 140.0;
+    cruise_state.thrust_setting_pct = 95.0;
+    cruise_state.vertical_speed = 0.0;
+
+    EXPECT_FALSE(determineEventFromStateChange(
+        cruise_state, cruise_state, FlightPhase::TAXI));
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, cruise_state), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAXI);
+}
+
+TEST_F(FlightPhaseStateMachineTest, AutomaticLiftoffRequiresClimbOrRadioAltitude) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    AircraftState previous_state;
+    previous_state.altitude = 850.0;
+    previous_state.airspeed = 80.0;
+    previous_state.ground_speed = 65.0;
+    previous_state.vertical_speed = 0.0;
+
+    AircraftState current_state = previous_state;
+    EXPECT_FALSE(determineEventFromStateChange(
+        previous_state, current_state, FlightPhase::TAKEOFF_ROLL));
+
+    current_state.vertical_speed = 101.0;
+    EXPECT_EQ(determineEventFromStateChange(
+                  previous_state, current_state, FlightPhase::TAKEOFF_ROLL),
+              FlightPhaseEvent::AIRBORNE);
+
+    current_state.on_ground = true;
+    EXPECT_FALSE(determineEventFromStateChange(
+        previous_state, current_state, FlightPhase::TAKEOFF_ROLL));
+
+    current_state.on_ground = false;
+    current_state.vertical_speed = 0.0;
+    current_state.radio_altitude = 11.0;
+    EXPECT_EQ(determineEventFromStateChange(
+                  previous_state, current_state, FlightPhase::TAKEOFF_ROLL),
+              FlightPhaseEvent::AIRBORNE);
+
+    current_state.vertical_speed = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(determineEventFromStateChange(
+                  previous_state, current_state, FlightPhase::TAKEOFF_ROLL),
+              FlightPhaseEvent::AIRBORNE);
+}
+
+TEST_F(FlightPhaseStateMachineTest, FormalMachineCompletesAutomaticPhaseSequence) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    auto machine = createDefaultFlightPhaseStateMachine();
+    ASSERT_TRUE(machine && machine->isInitialized());
+    AircraftState previous = createStateForPhase(FlightPhase::TAXI);
+    previous.ground_speed = 30.0;
+    ControlCommands pilot{};
+    pilot.valid = true;
+    pilot.throttle = 0.95;
+
+    const auto advance = [&](const AircraftState& sample, FlightPhaseEvent expected_event,
+                             FlightPhase expected_phase) {
+        const auto event = determineEventFromStateChange(
+            previous, sample, machine->getCurrentState(), &pilot);
+        ASSERT_EQ(event, expected_event);
+        FlightPhaseEventContext context(*event, sample);
+        context.is_automatic = true;
+        context.pilot_input = pilot;
+        context.recent_taxi_speed_evidence = hasRecentTaxiSpeedEvidence(previous, sample, true);
+        ASSERT_EQ(machine->processEvent(context), TransitionResult::SUCCESS);
+        ASSERT_EQ(machine->getCurrentState(), expected_phase);
+        previous = sample;
+    };
+
+    auto state = createStateForPhase(FlightPhase::TAKEOFF_ROLL);
+    state.ground_speed = 80.0;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::TAKEOFF_INITIATED, FlightPhase::TAKEOFF_ROLL));
+    state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
+    state.vertical_speed = 750.0;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::AIRBORNE, FlightPhase::INITIAL_CLIMB));
+    pilot.throttle = 0.7;
+    state = createStateForPhase(FlightPhase::CLIMB);
+    state.vertical_speed = 1500.0;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::CLIMB_ESTABLISHED, FlightPhase::CLIMB));
+    state = createStateForPhase(FlightPhase::CRUISE);
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::CRUISE_ALTITUDE_REACHED, FlightPhase::CRUISE));
+    state.vertical_speed = -500.0;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::DESCENT_INITIATED, FlightPhase::DESCENT));
+    state = createStateForPhase(FlightPhase::APPROACH);
+    state.approach_captured = true;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::APPROACH_CAPTURED, FlightPhase::APPROACH));
+    state = createStateForPhase(FlightPhase::LANDING);
+    state.radar_altitude = 30.0;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::LANDING_THRESHOLD, FlightPhase::LANDING));
+    state.on_ground = true;
+    state.radar_altitude = 1.0;
+    state.ground_speed = 90.0;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::TOUCHDOWN, FlightPhase::ROLLOUT));
+    state.ground_speed = 20.0;
+    ASSERT_NO_FATAL_FAILURE(advance(state, FlightPhaseEvent::TAXI_SPEED_REACHED, FlightPhase::TAXI));
+
+    const auto history = machine->getTransitionHistory();
+    ASSERT_EQ(history.size(), 9U);
+    EXPECT_TRUE(std::all_of(history.begin(), history.end(),
+                            [](const TransitionRecord& record) { return record.is_automatic; }));
+}
+
+TEST_F(FlightPhaseStateMachineTest, AutomaticDescentRejectsGroundAndNonfiniteRates) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    AircraftState state = createStateForPhase(FlightPhase::CRUISE);
+    state.vertical_speed = -201.0;
+    EXPECT_EQ(determineEventFromStateChange(
+                  state, state, FlightPhase::CRUISE),
+              FlightPhaseEvent::DESCENT_INITIATED);
+
+    state.on_ground = true;
+    EXPECT_FALSE(determineEventFromStateChange(
+        state, state, FlightPhase::CRUISE));
+
+    state.on_ground = false;
+    state.vertical_speed = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(determineEventFromStateChange(
+        state, state, FlightPhase::CRUISE));
+}
+
+TEST_F(FlightPhaseStateMachineTest, LegacyPhaseTrackDetectsAutomaticTaxiAndDescent) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    ASSERT_EQ(afd_->enableFormalStateMachine(false), StatusCode::OK);
+
+    ControlCommands takeoff_power{};
+    takeoff_power.valid = true;
+    takeoff_power.throttle = 0.95;
+    AircraftState taxi_state = createStateForPhase(FlightPhase::TAXI);
+    taxi_state.altitude = 850.0;
+    taxi_state.airspeed = 30.0;
+    taxi_state.ground_speed = 30.0;
+    taxi_state.vertical_speed = 0.0;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, taxi_state, takeoff_power),
+              StatusCode::OK);
+
+    taxi_state.airspeed = 30.01;
+    taxi_state.ground_speed = 30.01;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, taxi_state, takeoff_power),
+              StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
+
+    auto legacy_cruise = std::make_unique<AutopilotFlightDirector>(config_);
+    ASSERT_EQ(legacy_cruise->initialize(), StatusCode::OK);
+    ASSERT_EQ(legacy_cruise->enableFormalStateMachine(false), StatusCode::OK);
+    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+              StatusCode::OK);
+    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB),
+              StatusCode::OK);
+    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::CLIMB),
+              StatusCode::OK);
+    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::CRUISE),
+              StatusCode::OK);
+
+    AircraftState descent_state = createStateForPhase(FlightPhase::CRUISE);
+    descent_state.vertical_speed = -201.0;
+    ASSERT_EQ(submitCurrentAircraftState(*legacy_cruise, descent_state),
+              StatusCode::OK);
+    EXPECT_EQ(legacy_cruise->getCurrentFlightPhase(), FlightPhase::DESCENT);
+}
+
+TEST_F(FlightPhaseStateMachineTest, AutomaticDescentUsesMeasuredVerticalSpeed) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    transitionToCruise();
+
+    AircraftState cruise_state = createStateForPhase(FlightPhase::CRUISE);
+    cruise_state.vertical_speed = -200.0;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, cruise_state), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::CRUISE);
+
+    cruise_state.vertical_speed = -201.0;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, cruise_state), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::DESCENT);
+
+    const auto history = afd_->getFlightPhaseHistory();
+    ASSERT_EQ(history.size(), 5U);
+    EXPECT_EQ(history.back().new_phase, FlightPhase::DESCENT);
+    EXPECT_TRUE(history.back().is_automatic);
+    EXPECT_EQ(afd_->getFormalStateMachineEvidence().transition_history.back().trigger_event,
+              FlightPhaseEvent::DESCENT_INITIATED);
 }
 
 TEST_F(FlightPhaseStateMachineTest, InvalidSensorStateDoesNotReachPhaseStateMachine) {

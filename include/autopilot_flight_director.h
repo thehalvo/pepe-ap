@@ -2154,7 +2154,9 @@ private:
         const std::map<SystemFailureType, FailureSeverity>& active_failures);
     StatusCode validateSensorStateUnlocked(const AircraftState& state);
     bool isCriticalSensorStateValidForModeLogicUnlocked() const;
-    StatusCode processFlightPhaseStateMachineUnlocked(const AircraftState& state);
+    StatusCode processFlightPhaseStateMachineUnlocked(
+        const AircraftState& state,
+        const ControlCommands* pilot_input = nullptr);
     std::map<SystemFailureType, FailureSeverity>
     collectAutomaticReversionFailures(const AircraftState& state) const;
     void prepareReversionTarget(AutopilotMode target_mode,
