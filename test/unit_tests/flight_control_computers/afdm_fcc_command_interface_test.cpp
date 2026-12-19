@@ -1339,6 +1339,8 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundReferencesRespectAircraftBoundsAndRe
     ASSERT_EQ(fcc.setAutopilotCommands(selected, AutopilotMode::GO_AROUND), StatusCode::OK);
     EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 11.0);
     EXPECT_DOUBLE_EQ(fcc.evaluateSimulationCommands().elevator, 0.002);
+    ASSERT_EQ(fcc.setAutopilotCommands({}, AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 11.0);
     for (const double invalid : {12.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
         selected.pitch_angle_command = invalid;
         EXPECT_EQ(fcc.setAutopilotCommands(selected, AutopilotMode::GO_AROUND), StatusCode::ERROR_DATA_INVALID);
@@ -1391,6 +1393,62 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundHandoverRetainsElevatorSlewAndDropsA
                                           ControlLawFlightPhase::APPROACH, 0.02, approach);
     EXPECT_NEAR(exit.elevator, previous + 0.01, 1e-12);
     EXPECT_DOUBLE_EQ(exit.pitch_angle_command, 0.0);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, ChangingGoAroundReferenceCannotReverseFCCCommandAgainstCue) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-05");
+    AircraftConfiguration config;
+    config.control_law_params.phase_gains_valid = true;
+    config.control_law_params.phase_gains[
+        static_cast<size_t>(ControlLawFlightPhase::GO_AROUND)].pitch_attitude =
+            {0.1, 0.0, 0.02};
+    FlightControlComputer fcc(config);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    auto sample = createValidatedSensorData("go_around_reference_change");
+    sample.state.attitude.pitch = sample.attitude.pitch = 10.0;
+    sample.state.pitch_rate = 0.0;
+    ASSERT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+
+    auto selectPitch = [&fcc](double pitch) {
+        ControlCommands guidance;
+        guidance.pitch = guidance.pitch_angle_command = pitch;
+        guidance.valid = true;
+        return fcc.setAutopilotCommands(guidance, AutopilotMode::GO_AROUND);
+    };
+    ASSERT_EQ(selectPitch(9.5), StatusCode::OK);
+    const auto initial = fcc.evaluateSimulationCommands();
+    ASSERT_TRUE(initial.valid);
+    EXPECT_DOUBLE_EQ(initial.pitch_angle_command, 9.5);
+    EXPECT_GT(initial.elevator, 0.0);
+
+    ASSERT_EQ(selectPitch(9.9), StatusCode::OK);
+    const auto changed = fcc.evaluateSimulationCommands();
+    ASSERT_TRUE(changed.valid);
+    EXPECT_DOUBLE_EQ(changed.pitch_angle_command, 9.9);
+    EXPECT_GT(changed.elevator, 0.0)
+        << "The target remains below measured pitch, so the FCC must command nose down";
+    EXPECT_LE(std::abs(changed.elevator - initial.elevator), 0.010000000001);
+
+    ASSERT_EQ(selectPitch(10.5), StatusCode::OK);
+    const auto pitch_up = fcc.evaluateSimulationCommands();
+    ASSERT_TRUE(pitch_up.valid);
+    EXPECT_DOUBLE_EQ(pitch_up.pitch_angle_command, 10.5);
+    EXPECT_LT(pitch_up.elevator, 0.0)
+        << "Negative elevator is the FCC nose up convention";
+
+    PitchControlLaw damping_law(config);
+    damping_law.setTargetPitch(10.5);
+    sample.state.pitch_rate = 1.0;
+    const auto damped = damping_law.execute(
+        sample.state, AutopilotMode::GO_AROUND,
+        ControlLawFlightPhase::GO_AROUND, 0.02);
+    ASSERT_TRUE(damped.valid);
+    EXPECT_NEAR(damped.elevator, -0.0008, 1e-12);
+
+    sample.state.pitch_rate = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(damping_law.execute(
+        sample.state, AutopilotMode::GO_AROUND,
+        ControlLawFlightPhase::GO_AROUND, 0.02).valid);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, GoAroundIncidenceGuardPreservesNoseDownRecovery) {

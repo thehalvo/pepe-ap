@@ -53,9 +53,11 @@ inline GoAroundReference limitGoAroundReference(
 inline GoAroundReference selectedGoAroundReference(
     const AircraftConfiguration& config,
     Degrees pitch,
-    Degrees pitch_angle_command) noexcept {
-    // An empty selection means the aircraft initiation target. The two angle
-    // fields describe one attitude and must agree whenever both are supplied.
+    Degrees pitch_angle_command,
+    Degrees fallback_pitch = GO_AROUND_INITIAL_PITCH_DEG) noexcept {
+    // An empty selection retains the caller's reference. New engagements pass
+    // the aircraft initiation target as the fallback. Both angle fields
+    // describe one attitude and must agree whenever both are supplied.
     if (pitch != 0.0 && pitch_angle_command != 0.0 &&
         pitch != pitch_angle_command) {
         return {0.0};
@@ -63,7 +65,7 @@ inline GoAroundReference selectedGoAroundReference(
     const Degrees selected_pitch = pitch_angle_command != 0.0
         ? pitch_angle_command : pitch;
     return limitGoAroundReference(config, {
-        selected_pitch != 0.0 ? selected_pitch : GO_AROUND_INITIAL_PITCH_DEG});
+        selected_pitch != 0.0 ? selected_pitch : fallback_pitch});
 }
 
 inline GoAroundReference selectedGoAroundReference(

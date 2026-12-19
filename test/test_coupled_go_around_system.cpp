@@ -578,6 +578,10 @@ TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitud
     ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
     EXPECT_EQ(fcc->getMode(), AutopilotMode::ALTITUDE_HOLD);
     EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 0.0);
+    const auto outgoing_cue = director->generateControlCommands(state, {});
+    ASSERT_TRUE(outgoing_cue.valid);
+    EXPECT_NEAR(outgoing_cue.pitch, 11.0, 0.1);
+    EXPECT_NEAR(outgoing_cue.pitch_angle_command, 11.0, 0.1);
     EXPECT_DOUBLE_EQ(director->getCurrentState().target_altitude, config_.missed_approach_altitude_ft);
 }
 

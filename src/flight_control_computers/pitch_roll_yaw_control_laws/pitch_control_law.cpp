@@ -85,7 +85,8 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
     const bool go_around = mode == AutopilotMode::GO_AROUND;
     if (go_around) {
         const auto reference = limitGoAroundReference(*aircraft_config_, {selected_pitch_deg_});
-        if (!reference.valid() || !std::isfinite(state.attitude.pitch) || !std::isfinite(dt)) {
+        if (!reference.valid() || !std::isfinite(state.attitude.pitch) ||
+            !std::isfinite(state.pitch_rate) || !std::isfinite(dt)) {
             return {};
         }
         target_pitch_ = reference.pitch_deg;
@@ -331,7 +332,12 @@ double PitchControlLaw::calculatePitchAttitudeCommand(const AircraftState& state
     error_integral_ = std::clamp(error_integral_, -gains.max_integral, gains.max_integral);
     double i_term = gains.integral * error_integral_ * 0.02;
 
-    double error_derivative = (pitch_error - previous_error_) / dt;
+    // During Go Around the selected reference can change as energy guidance is
+    // updated. Differentiate measured pitch instead of the error so a target
+    // change cannot create a false damping command against the new cue.
+    const double error_derivative = go_around_active_
+        ? -state.pitch_rate
+        : (pitch_error - previous_error_) / dt;
     double d_term = gains.derivative * error_derivative * 0.01;
     previous_error_ = pitch_error;
 

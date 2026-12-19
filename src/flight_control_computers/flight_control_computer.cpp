@@ -97,6 +97,18 @@ namespace {
 using RuntimeMemoryRange =
     autopilot::hal::platform::RuntimeMemoryRange;
 
+GoAroundReference selectFCCGoAroundReference(
+    const AircraftConfiguration& config,
+    Degrees pitch,
+    Degrees pitch_angle_command,
+    AutopilotMode current_mode,
+    Degrees current_pitch) {
+    const Degrees fallback_pitch = current_mode == AutopilotMode::GO_AROUND
+        ? current_pitch : GO_AROUND_INITIAL_PITCH_DEG;
+    return selectedGoAroundReference(
+        config, pitch, pitch_angle_command, fallback_pitch);
+}
+
 bool runtimeRangeValid(const RuntimeMemoryRange& range) {
     return range.base_address != 0 && range.size != 0 &&
         range.size <= std::numeric_limits<uintptr_t>::max() - range.base_address;
@@ -5593,7 +5605,10 @@ StatusCode FlightControlComputer::setAutopilotCommands(const ControlCommands& au
     }
     Degrees pitch = autopilot_commands.pitch;
     if (active_mode == AutopilotMode::GO_AROUND) {
-        const auto reference = selectedGoAroundReference(aircraft_config_, autopilot_commands);
+        const auto reference = selectFCCGoAroundReference(
+            aircraft_config_, autopilot_commands.pitch,
+            autopilot_commands.pitch_angle_command, current_mode_,
+            autopilot_pitch_guidance_);
         if (!reference.valid()) {
             return StatusCode::ERROR_DATA_INVALID;
         }
@@ -5753,9 +5768,10 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     const AutopilotMode active_mode = static_cast<AutopilotMode>(message.active_mode);
     Degrees pitch = message.guidance_commands.pitch;
     if (active_mode == AutopilotMode::GO_AROUND) {
-        const auto& guidance = message.guidance_commands;
-        const auto reference = selectedGoAroundReference(
-            aircraft_config_, guidance.pitch, guidance.pitch_angle_command);
+        const auto reference = selectFCCGoAroundReference(
+            aircraft_config_, message.guidance_commands.pitch,
+            message.guidance_commands.pitch_angle_command, current_mode_,
+            autopilot_pitch_guidance_);
         if (!reference.valid()) {
             pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
             return StatusCode::ERROR_DATA_INVALID;

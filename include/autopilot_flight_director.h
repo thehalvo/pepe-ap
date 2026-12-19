@@ -2461,7 +2461,7 @@ private:
      * @param state Current aircraft state
      * @return Control commands for current autopilot mode
      */
-    ControlCommands generateAutopilotCommands(const AircraftState& state);
+    ControlCommands generateAutopilotCommands(const AircraftState& state, AutopilotMode mode);
 
     double resolveApproachTargetHeading(const AircraftState& state) const;
     double resolveApproachTargetSpeed(const AircraftState& state) const;
@@ -2492,6 +2492,7 @@ private:
     const CoupledGoAroundSystem* coupled_go_around_source_ = nullptr;
     GoAroundReference go_around_reference_;
     std::optional<GoAroundReference> accepted_coupled_reference_;
+    std::optional<GoAroundReference> outgoing_coupled_reference_;
     std::map<AutopilotMode, bool> armed_modes_;
     
     // Mode targets

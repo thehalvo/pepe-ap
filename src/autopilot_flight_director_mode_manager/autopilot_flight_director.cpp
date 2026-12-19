@@ -2277,6 +2277,12 @@ void AutopilotFlightDirector::setActiveModeUnlocked(AutopilotMode mode) {
         fcc_command_interface_->selectEmergencyBank(this, 0.0);
     }
     if (active_mode_ == AutopilotMode::GO_AROUND && mode != active_mode_) {
+        // Keep the outgoing cue for blending and rollback without carrying
+        // its selection into a new Go Around engagement.
+        outgoing_coupled_reference_ = accepted_coupled_reference_;
+        if (coupled_go_around_source_ && !outgoing_coupled_reference_) {
+            outgoing_coupled_reference_ = go_around_reference_;
+        }
         coupled_go_around_source_ = nullptr;
         accepted_coupled_reference_.reset();
         go_around_reference_ = limitGoAroundReference(aircraft_config_);
@@ -4069,18 +4075,10 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
     // FR-AFDM-07: Generate autopilot commands based on current mode and target.
     // The generateAutopilotCommands function implements mode-specific guidance
     // via switch statement to ensure FD cues match the active mode.
-    ControlCommands autopilot_commands;
-    if (active_mode_ == AutopilotMode::NONE &&
-        override_manager_->isTransitionInProgress() &&
-        pilot_override_source_mode_ != AutopilotMode::NONE) {
-        AutopilotMode saved_mode = active_mode_;
-        active_mode_ = pilot_override_source_mode_;
-        autopilot_commands = generateAutopilotCommands(state);
-        active_mode_ = saved_mode;
-    } else {
-        autopilot_commands = generateAutopilotCommands(state);
-    }
-    
+    const auto guidance_mode = active_mode_ == AutopilotMode::NONE &&
+        override_manager_->isTransitionInProgress() ? pilot_override_source_mode_ : active_mode_;
+    ControlCommands autopilot_commands = generateAutopilotCommands(state, guidance_mode);
+
     // Validate mode command integrity for safe flight envelope parameters
     if (autopilot_commands.valid && active_mode_ != AutopilotMode::NONE) {
         StatusCode integrity_status = validateModeCommandIntegrityUnlocked(active_mode_, autopilot_commands, state);
@@ -4109,23 +4107,10 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
         auto blending_state = mode_transition_handler_->getBlendingState();
         
         if (blending_state.blending_active) {
-            // Generate commands for the target mode as well
-            // Store current mode temporarily
-            AutopilotMode temp_mode = active_mode_;
-            AutopilotMode from_mode = mode_transition_handler_->getTransitionState().from_mode;
-            AutopilotMode to_mode = mode_transition_handler_->getTransitionState().to_mode;
-            
-            // Generate from_mode commands
-            active_mode_ = from_mode;
-            ControlCommands from_commands = generateAutopilotCommands(state);
-            
-            // Generate to_mode commands
-            active_mode_ = to_mode;
-            ControlCommands to_commands = generateAutopilotCommands(state);
-            
-            // Restore actual active mode
-            active_mode_ = temp_mode;
-            
+            const auto transition = mode_transition_handler_->getTransitionState();
+            const auto from_commands = generateAutopilotCommands(state, transition.from_mode);
+            const auto to_commands = generateAutopilotCommands(state, transition.to_mode);
+
             // Update blending
             mode_transition_handler_->updateBlending(from_commands, to_commands);
             
@@ -4544,7 +4529,8 @@ double AutopilotFlightDirector::resolveApproachTargetSpeed(
     return std::numeric_limits<double>::quiet_NaN();
 }
 
-ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const AircraftState& state) {
+ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
+    const AircraftState& state, AutopilotMode mode) {
         // FR-AFDM-07: Generate mode-specific flight director guidance cues.
         // This function implements the core FR-AFDM-07 requirement by generating
         // pitch and roll command bar values consistent with the active autopilot mode.
@@ -4642,7 +4628,7 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
 
         // FR-AFDM-07: Generate commands based on active mode
         // Each case generates guidance cues appropriate for that specific mode
-        switch (active_mode_) {
+        switch (mode) {
             case AutopilotMode::ALTITUDE_HOLD: {
                 const double target_altitude = getModeTargetUnlocked(
                     AutopilotMode::ALTITUDE_HOLD,
@@ -4870,7 +4856,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(const Aircraf
             }
             
             case AutopilotMode::GO_AROUND: {
-                commands = goAroundGuidance(state, go_around_reference_);
+                const auto& reference = active_mode_ != mode && outgoing_coupled_reference_
+                    ? *outgoing_coupled_reference_ : go_around_reference_;
+                commands = goAroundGuidance(state, reference);
                 if (commands.valid) {
                     commands.throttle = 1.0;
                 }
@@ -5202,6 +5190,10 @@ StatusCode AutopilotFlightDirector::rejectHandoverTransitionUnlocked(
         restored_mode = AutopilotMode::NONE;
     }
 
+    if (restored_mode == AutopilotMode::GO_AROUND && active_mode_ != restored_mode) {
+        accepted_coupled_reference_ = outgoing_coupled_reference_;
+        go_around_reference_ = accepted_coupled_reference_.value_or(limitGoAroundReference(aircraft_config_));
+    }
     setActiveModeUnlocked(restored_mode);
     handover_state_.current_attitude = handover_state_.baseline_attitude;
     if (rejected_mode != AutopilotMode::NONE) {
