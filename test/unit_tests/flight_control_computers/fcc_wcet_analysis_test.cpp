@@ -12,13 +12,17 @@
 
 #include <gtest/gtest.h>
 #include <chrono>
+#include <future>
 #include <cmath>
 #include <thread>
 #include <sstream>
+#include <atomic>
 
 #include "flight_control_computer.h"
 #include "fcc_certification_manager.h"
 #include "fcc_memory_protection_test_support.h"
+#include "timing_validation.h"
+#include "watchdog_monitor.h"
 #include "wcet_analysis_tools.h"
 #include "certification.h"
 
@@ -439,6 +443,92 @@ TEST_F(FCCWCETAnalysisTest, MeasuresCompletedCyclesAndResetsBetweenRuns) {
     ASSERT_EQ(fcc_->enableWCETAnalysis(), StatusCode::OK);
     EXPECT_EQ(fcc_->getWCETStatistics().at("measurement_available"), 0.0);
     EXPECT_TRUE(fcc_->getWCETViolations().empty());
+}
+
+TEST_F(FCCWCETAnalysisTest, FinalCycleMeasurementIncludesLateWatchdogWork) {
+    RecordProperty("requirements", "PR-FCC-01 DR-FCC-04 CR-PT-05");
+    ASSERT_EQ(fcc_->enableWCETAnalysis(), StatusCode::OK);
+
+    const auto certification = fcc_->getCertificationManager();
+    ASSERT_TRUE(certification);
+    const auto performance_monitor = certification->getPerformanceMonitor();
+    ASSERT_TRUE(performance_monitor);
+    ASSERT_EQ(performance_monitor->stopContinuousMonitoring(), StatusCode::OK);
+
+    const auto cpu_monitor = certification->getCpuUtilizationMonitor();
+    ASSERT_TRUE(cpu_monitor);
+
+    // Delay one kick after feeding the watchdog, then hold the next cycle
+    // until the test has read the completed sample. Both waits are bounded.
+    struct DelayedWatchdog final : SoftwareWatchdogMonitor {
+        WatchdogResult kick() override {
+            const auto result = SoftwareWatchdogMonitor::kick();
+            if (++cycle == 3) {
+                delayed.set_value();
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            } else if (cycle == 4) {
+                next_cycle.set_value();
+                resume.get_future().wait_for(std::chrono::milliseconds(40));
+            }
+            return result;
+        }
+        unsigned cycle = 0;
+        std::promise<void> delayed;
+        std::promise<void> next_cycle;
+        std::promise<void> resume;
+    };
+    auto watchdog = std::make_shared<DelayedWatchdog>();
+    fcc_->setWatchdogMonitor(watchdog);
+
+    SensorData input{};
+    input.airspeed_valid = input.altitude_valid = input.attitude_valid = true;
+    input.aoa_valid = input.rates_valid = true;
+    input.state.altitude = input.altitude_ft = 10000.0;
+    input.state.airspeed = input.airspeed_knots = 230.0;
+    input.state.angle_of_attack = input.aoa_deg = 3.0;
+    input.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->updateSensorData(input), StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    using namespace std::chrono_literals;
+    ASSERT_EQ(watchdog->delayed.get_future().wait_for(1s), std::future_status::ready);
+    ASSERT_EQ(performance_monitor->startContinuousMonitoring(), StatusCode::OK);
+    ASSERT_EQ(watchdog->next_cycle.get_future().wait_for(1s), std::future_status::ready);
+
+    const double execution_ms = fcc_->getLastExecutionDuration();
+    const auto wcet = fcc_->getWCETStatistics();
+    const auto breakdown = FCCTimingValidation::getLatestBreakdown();
+    const auto maximum_overrun = fcc_->getMaximumExecutionBudgetOverrun();
+    const auto overrun_count = fcc_->getExecutionBudgetOverrunCount();
+    EXPECT_EQ(performance_monitor->stopContinuousMonitoring(), StatusCode::OK);
+    watchdog->resume.set_value();
+    ASSERT_EQ(fcc_->stop(), StatusCode::OK);
+
+    EXPECT_GE(execution_ms, 25.0);
+    EXPECT_NEAR(wcet.at("max_measured_cycle_time_ms"), execution_ms, 1.0e-6);
+    EXPECT_NEAR(breakdown.totalCycleTime, execution_ms, 1.0e-6);
+    EXPECT_FALSE(breakdown.cycleTimeCompliant);
+    ASSERT_EQ(cpu_monitor->getSampleCount(), 1U);
+    EXPECT_NEAR(cpu_monitor->getWorstCaseUtilization().cycle_time, execution_ms, 1.0e-6);
+    EXPECT_NEAR(maximum_overrun, execution_ms - 20.0, 1.0e-6);
+    EXPECT_EQ(overrun_count, 1U);
+
+    unsigned cycle_events = 0;
+    unsigned budget_events = 0;
+    FCCSafetyEvent event{};
+    while (fcc_->tryReadSafetyEvent(event)) {
+        if (event.cycle_id != 3U) continue;
+        if (event.code == FCCSafetyEventCode::CYCLE_TIME_VIOLATION) {
+            ++cycle_events;
+            EXPECT_NEAR(event.value, execution_ms, 1.0e-6);
+        } else if (event.code == FCCSafetyEventCode::CYCLE_BUDGET_EXCEEDED) {
+            ++budget_events;
+            EXPECT_NEAR(event.value, execution_ms - 20.0, 1.0e-6);
+            EXPECT_DOUBLE_EQ(event.auxiliary_value, 20.0);
+        }
+    }
+    EXPECT_EQ(cycle_events, 1U);
+    EXPECT_EQ(budget_events, 1U);
 }
 
 TEST(FCCCycleMeasurements, EmptyEvidenceDoesNotSatisfyRequirements) {

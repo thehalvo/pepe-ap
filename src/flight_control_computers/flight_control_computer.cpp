@@ -2452,20 +2452,18 @@ void FlightControlComputer::controlLoop() {
     while (running_ &&
            (!rtos_task_managed_ ||
             getAutopilotRTOSScheduler().areTasksRunning())) {
-        steady_clock::duration execution_time{};
-        double execution_time_ms = 0.0;
-        bool new_sensor_sample = false;
-        {
-        // Record timing breakdown
-        FCCTimingValidation::FCCTimingBreakdown timing_breakdown{};
-        
-        // Record start time and track jitter
-        auto start_time = steady_clock::now();
+        const auto start_time = steady_clock::now();
+        const double cycle_time_limit_ms = std::min(cycle_time_ms_, 20.0);
         const auto cycle_budget_duration = duration_cast<ExecutionBudget::Duration>(
-            duration<double, std::milli>(std::min(cycle_time_ms_, 20.0)));
+            duration<double, std::milli>(cycle_time_limit_ms));
         ExecutionBudget cycle_budget(cycle_budget_duration, start_time);
         const uint64_t cycle_id = iteration_count + 1;
+        const auto event_cycle = static_cast<uint32_t>(cycle_id);
         bool cycle_budget_overrun_reported = false;
+        bool cycle_budget_event_required = false;
+        FCCTimingValidation::FCCTimingBreakdown timing_breakdown{};
+        FCCCycleObservation observation{};
+        bool new_sensor_sample = false;
         const auto runtime_checkpoint = [&]() {
             return running_.load(std::memory_order_acquire) && cycle_budget.checkpoint() &&
                 !watchdog_timeout_latched_->load(std::memory_order_acquire);
@@ -2504,15 +2502,8 @@ void FlightControlComputer::controlLoop() {
                 checkAndEnterSafeState();
                 return;
             }
+            cycle_budget_event_required = true;
             execution_budget_overrun_count_.fetch_add(1, std::memory_order_relaxed);
-            const double overrun_ms = duration<double, std::milli>(
-                cycle_budget.overrun(now)).count();
-            double previous_max = maximum_execution_budget_overrun_ms_.load(
-                std::memory_order_relaxed);
-            while (overrun_ms > previous_max &&
-                   !maximum_execution_budget_overrun_ms_.compare_exchange_weak(
-                       previous_max, overrun_ms, std::memory_order_relaxed)) {
-            }
 
             // This deadline belongs to the common dispatcher. It provides no
             // evidence that a particular channel failed or a peer took over.
@@ -2528,12 +2519,10 @@ void FlightControlComputer::controlLoop() {
                 autopilot_commands_ = {};
             }
 
-            safety_event_recorder_.tryRecord({
-                FCCSafetyEventCode::CYCLE_BUDGET_EXCEEDED,
-                static_cast<uint32_t>(cycle_id), overrun_ms,
-                cycle_time_ms_});
             checkAndEnterSafeState();
         };
+        {
+        // Record start time and track jitter
         actual_execution_time_ = start_time;
 
         if (previous_cycle_start_time != TimePoint()) {
@@ -2542,7 +2531,6 @@ void FlightControlComputer::controlLoop() {
         }
         previous_cycle_start_time = start_time;
         
-        const auto event_cycle = static_cast<uint32_t>(cycle_id);
         if (runtime_checkpoint()) {
             const bool memory_protection_valid =
                 memory_protection_controller_ &&
@@ -2960,27 +2948,12 @@ void FlightControlComputer::controlLoop() {
         timing_breakdown.actuatorCommandTime = 
             duration_cast<duration<double, std::milli>>(actuator_end - actuator_start).count();
         
-        // Calculate execution time
+        // Keep the release checkpoint before diagnostic work so a missed
+        // actuator deadline still triggers the existing safety response.
         auto end_time = steady_clock::now();
-        execution_time = end_time - start_time;
-        execution_time_ms =
-            duration<double, std::milli>(execution_time).count();
         if (cycle_budget.expired(end_time) ||
             watchdog_timeout_latched_->load(std::memory_order_acquire)) {
             report_cycle_budget_overrun(end_time);
-        }
-
-        if (execution_time_ms > cycle_time_ms_ &&
-            !cycle_time_event_latched_.exchange(true, std::memory_order_relaxed)) {
-            safety_event_recorder_.tryRecord({
-                FCCSafetyEventCode::CYCLE_TIME_VIOLATION,
-                static_cast<uint32_t>(cycle_id), execution_time_ms,
-                timing_breakdown.sensorReadTime + timing_breakdown.dataValidationTime +
-                    timing_breakdown.healthMonitoringTime +
-                    timing_breakdown.controlLawComputationTime +
-                    timing_breakdown.actuatorCommandTime});
-        } else if (execution_time_ms <= cycle_time_ms_) {
-            cycle_time_event_latched_.store(false, std::memory_order_relaxed);
         }
         
         const auto processor_sample = processor_utilization_meter_.sample();
@@ -3039,7 +3012,6 @@ void FlightControlComputer::controlLoop() {
             heading_accuracy_event_latched_.store(false, std::memory_order_relaxed);
         }
         
-        FCCCycleObservation observation{};
         observation.cycle_id = cycle_id;
         observation.phase = sensor_data.state.flight_phase;
         observation.mode = mode;
@@ -3058,12 +3030,6 @@ void FlightControlComputer::controlLoop() {
             observation.altitude = sensor_data.state.altitude;
             observation.heading = sensor_data.state.heading;
         }
-        observation.cycle_end = steady_clock::now();
-        observation.execution_ms = duration<double, std::milli>(observation.cycle_end - start_time).count();
-        performance_monitor->recordCycle(observation);
-
-        ++iteration_count;
-
         if (periodic_schedule_initialized) {
             recordJitterMetrics(scheduled_execution_time_, actual_execution_time_);
         }
@@ -3085,30 +3051,68 @@ void FlightControlComputer::controlLoop() {
             }
         }
 
-        const auto cycle_complete = steady_clock::now();
-        execution_time = cycle_complete - start_time;
-        last_execution_duration_ms_ = duration<double, std::milli>(execution_time).count();
-        if (cycle_budget.expired(cycle_complete) ||
-            watchdog_timeout_latched_->load(std::memory_order_acquire)) {
-            report_cycle_budget_overrun(cycle_complete);
+        ++iteration_count;
         }
-        timing_breakdown.totalCycleTime = duration<double, std::milli>(execution_time).count();
+
+        auto cycle_complete = steady_clock::now();
+        if (!cycle_budget_overrun_reported &&
+            (cycle_budget.expired(cycle_complete) ||
+             watchdog_timeout_latched_->load(std::memory_order_acquire))) {
+            report_cycle_budget_overrun(cycle_complete);
+            // Include any safety response triggered by the last checkpoint.
+            cycle_complete = steady_clock::now();
+        }
+
+        // Publish one duration after all work, including cleanup and monitoring.
+        const auto execution_time = cycle_complete - start_time;
+        const double execution_time_ms = duration<double, std::milli>(execution_time).count();
+        last_execution_duration_ms_ = execution_time_ms;
+        if (cycle_budget_event_required) {
+            const double overrun_ms = duration<double, std::milli>(
+                cycle_budget.overrun(cycle_complete)).count();
+            double previous_max = maximum_execution_budget_overrun_ms_.load(
+                std::memory_order_relaxed);
+            while (overrun_ms > previous_max &&
+                   !maximum_execution_budget_overrun_ms_.compare_exchange_weak(
+                       previous_max, overrun_ms, std::memory_order_relaxed)) {
+            }
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::CYCLE_BUDGET_EXCEEDED,
+                event_cycle, overrun_ms, cycle_time_limit_ms});
+        }
+
+        if (execution_time_ms > cycle_time_limit_ms &&
+            !cycle_time_event_latched_.exchange(true, std::memory_order_relaxed)) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::CYCLE_TIME_VIOLATION,
+                static_cast<uint32_t>(cycle_id), execution_time_ms,
+                timing_breakdown.sensorReadTime + timing_breakdown.dataValidationTime +
+                    timing_breakdown.healthMonitoringTime +
+                    timing_breakdown.controlLawComputationTime +
+                    timing_breakdown.actuatorCommandTime});
+        } else if (execution_time_ms <= cycle_time_limit_ms) {
+            cycle_time_event_latched_.store(false, std::memory_order_relaxed);
+        }
+
+        observation.cycle_end = cycle_complete;
+        observation.execution_ms = execution_time_ms;
+        performance_monitor->recordCycle(observation);
+        timing_breakdown.totalCycleTime = execution_time_ms;
         timing_breakdown.cycleTimeCompliant = timing_breakdown.totalCycleTime <= CONTROL_LOOP_MAXIMUM_MS;
         timing_breakdown.loopDelayCompliant = new_sensor_sample &&
             timing_breakdown.totalLoopDelay <= FCCLoopDelayValidator::MAX_LOOP_DELAY_REQUIREMENT;
         FCCTimingValidation::recordTimingBreakdown(timing_breakdown);
         recordControlCycleDuration(execution_time);
-        }
 
         // Check if we're exceeding our timing budget
-        const bool timing_budget_exceeded = execution_time > cycle_duration;
+        const bool timing_budget_exceeded = execution_time > cycle_budget_duration;
 
         if (timing_budget_exceeded) {
             // Release the next iteration immediately without replaying missed periods.
-            next_execution_time = steady_clock::now();
+            next_execution_time = cycle_complete;
             periodic_schedule_initialized = true;
         } else if (!periodic_schedule_initialized) {
-            next_execution_time = steady_clock::now() + cycle_duration;
+            next_execution_time = start_time + cycle_duration;
             periodic_schedule_initialized = true;
         } else {
             next_execution_time += cycle_duration;

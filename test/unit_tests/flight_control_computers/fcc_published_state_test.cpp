@@ -16,6 +16,7 @@
 #include "flight_control_computer.h"
 #include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
+#include "periodic_release.h"
 #include "rtos_integration.h"
 
 #include <gtest/gtest.h>
@@ -282,8 +283,12 @@ protected:
                 std::cerr << "FCC transfer cycle " << event.cycle_id
                           << " timer elapsed ms " << event.value
                           << " delivery elapsed ms " << event.auxiliary_value << std::endl;
+            } else if (event.code == FCCSafetyEventCode::CYCLE_TIME_VIOLATION) {
+                std::cerr << "FCC overrun cycle " << event.cycle_id
+                          << " elapsed ms " << event.value << std::endl;
             }
         }
+        const auto watchdog = fcc.getWatchdogStatus();
         FAIL() << "Expected source " << static_cast<int>(source) << " mask " << mask
                << " after cycle " << last.cycle_id << " observed source " << static_cast<int>(frame.source)
                << " mask " << frame.channel_mask << " cycle " << frame.cycle_id
@@ -293,7 +298,9 @@ protected:
                << " required sample " << required_sample.time_since_epoch().count()
                << " received sample " << frame.sample_time.time_since_epoch().count()
                << " safe state condition " << static_cast<int>(fcc.getSafeStateEntryCondition())
-               << " overruns " << fcc.getExecutionBudgetOverrunCount();
+               << " overruns " << fcc.getExecutionBudgetOverrunCount()
+               << " watchdog kicks " << watchdog.kick_count
+               << " missed deadlines " << watchdog.missed_deadline_count;
     }
 
     void verifyLinks() {
@@ -631,10 +638,11 @@ TEST_P(FCCDeliveryTest, DeadlineTransfersOnceBeforeBlockedProtectionReturns) {
     ASSERT_NO_FATAL_FAILURE(holdProtection());
     const auto safe = last;
     const auto sends = actuators->getTimingMetrics().at("total_commands_sent");
-    std::this_thread::sleep_until(protection->entered + 24ms);
+    // Prepare fresh input before the release so test work cannot extend the stall.
+    ASSERT_NO_FATAL_FAILURE(submit());
+    waitForPeriodicRelease(protection->entered + 24ms);
     EXPECT_EQ(fcc.getActuatorDelivery().cycle_id, safe.cycle_id);
     EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends);
-    ASSERT_NO_FATAL_FAILURE(submit());
     protection->hold_update = false;
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
     EXPECT_EQ(last.cycle_id, safe.cycle_id + 1U);
@@ -694,9 +702,9 @@ TEST_P(FCCDeliveryTest, DeadlineTransfersBeforeBlockedNavigationReturns) {
     EXPECT_FALSE(fcc.getControlCommands().valid);
     EXPECT_FALSE(fcc.isHealthy());
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
-    std::this_thread::sleep_until(delay->entered + 24ms);
-    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
     ASSERT_NO_FATAL_FAILURE(submit());
+    waitForPeriodicRelease(delay->entered + 24ms);
+    EXPECT_EQ(actuators->getTimingMetrics().at("total_commands_sent"), sends + 10.0);
     delay->hold = false;
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::SAFE_STATE, 0U));
     EXPECT_EQ(last.cycle_id, previous.cycle_id + 2U);
