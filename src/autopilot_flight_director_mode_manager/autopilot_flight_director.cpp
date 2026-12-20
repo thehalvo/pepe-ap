@@ -994,6 +994,7 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
         std::unique_lock<std::mutex> lock(mutex_);
         if (!fcc_command_interface_ || !refreshScheduledState(lock) ||
             validateScheduledStateUnlocked() != StatusCode::OK) {
+            recordFlightDirectorCueUnlocked(ControlCommands{}, false);
             return;
         }
         state = scheduler_aircraft_state_;
@@ -1012,11 +1013,16 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
             active_mode_ != mode || mode_generation_ != mode_generation ||
             guidance_state.current_mode != mode ||
             guidance_state.mode_generation != mode_generation) {
+            recordFlightDirectorCueUnlocked(ControlCommands{}, false);
             return;
         }
     }
     const StatusCode result = publishCommandToFCC(
         commands, guidance_state.current_mode, guidance_state);
+    if (result != StatusCode::OK) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        recordFlightDirectorCueUnlocked(ControlCommands{}, false);
+    }
     if (result != StatusCode::OK && result != StatusCode::NOT_CONFIGURED) {
         AP_LOG_WARNING(
             Subsystem::AUTOPILOT_DIRECTOR,
@@ -4202,6 +4208,7 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
     // FR-AFDM-07: If no autopilot engaged (override active), return pilot input
     // or neutral commands. FD cues should not provide misleading guidance.
     if (!override_manager_ || !AircraftStatePublisher::isFreshForControl(state)) {
+        recordFlightDirectorCueUnlocked(ControlCommands{}, false);
         return pilot_override_active_ ? pilot_input : ControlCommands{};
     }
 
@@ -4267,16 +4274,50 @@ ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftS
     }
     
     // Check if graceful transition is needed
+    ControlCommands output_commands;
+    bool guidance_source_valid = true;
     if (override_manager_->isTransitionInProgress()) {
-        // Return blended commands during graceful transition
-        return override_manager_->processGracefulTransition(autopilot_commands, pilot_input);
+        output_commands = override_manager_->processGracefulTransition(
+            autopilot_commands, pilot_input);
+        guidance_source_valid = false;
     } else if (override_manager_->isOverrideActive()) {
-        // Pure manual control
-        return pilot_input;
+        output_commands = pilot_input;
+        guidance_source_valid = false;
     } else {
-        // Pure autopilot control
-        return autopilot_commands;
+        output_commands = autopilot_commands;
     }
+
+    recordFlightDirectorCueUnlocked(output_commands, guidance_source_valid);
+    return output_commands;
+}
+
+void AutopilotFlightDirector::recordFlightDirectorCueUnlocked(
+    const ControlCommands& commands,
+    bool guidance_source_valid) {
+    FlightDirectorCueSnapshot cue;
+    cue.active_mode = active_mode_;
+    cue.mode_generation = mode_generation_;
+    cue.generated_at = std::chrono::steady_clock::now();
+
+    if (!guidance_source_valid || !commands.valid || active_mode_ == AutopilotMode::NONE) {
+        flight_director_cue_ = cue;
+        return;
+    }
+
+    const AutopilotModeAxes axes = getAutopilotModeAxes(active_mode_);
+    const double max_pitch_cue_deg = envelope_constraint_status_.max_allowed_pitch_angle;
+    const double max_roll_cue_deg = envelope_constraint_status_.max_allowed_bank_angle;
+    cue.pitch_valid = axes.vertical &&
+        std::isfinite(commands.pitch) &&
+        std::isfinite(max_pitch_cue_deg) && max_pitch_cue_deg > 0.0 &&
+        std::abs(commands.pitch) <= max_pitch_cue_deg;
+    cue.roll_valid = axes.lateral &&
+        std::isfinite(commands.roll) &&
+        std::isfinite(max_roll_cue_deg) && max_roll_cue_deg > 0.0 &&
+        std::abs(commands.roll) <= max_roll_cue_deg;
+    cue.pitch_command_deg = cue.pitch_valid ? commands.pitch : 0.0;
+    cue.roll_command_deg = cue.roll_valid ? commands.roll : 0.0;
+    flight_director_cue_ = cue;
 }
 
 StatusCode AutopilotFlightDirector::setFCCCommandInterface(
@@ -6730,6 +6771,28 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
         armed_modes_, active_mode_, false);
 
     return state;
+}
+
+FlightDirectorCueSnapshot AutopilotFlightDirector::getFlightDirectorCueSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    FlightDirectorCueSnapshot cue = flight_director_cue_;
+    const auto now = std::chrono::steady_clock::now();
+    cue.fresh = (cue.pitch_valid || cue.roll_valid) &&
+        cue.active_mode != AutopilotMode::NONE &&
+        cue.active_mode == active_mode_ &&
+        cue.mode_generation == mode_generation_ &&
+        cue.generated_at != std::chrono::steady_clock::time_point{} &&
+        now >= cue.generated_at &&
+        now - cue.generated_at <= std::chrono::milliseconds(
+            FLIGHT_DIRECTOR_CUE_MAX_AGE_MS);
+
+    if (!cue.fresh) {
+        cue.pitch_command_deg = 0.0;
+        cue.roll_command_deg = 0.0;
+        cue.pitch_valid = false;
+        cue.roll_valid = false;
+    }
+    return cue;
 }
 
 ModeStatusIntegrityValidator* AutopilotFlightDirector::getModeStatusIntegrityValidator() {

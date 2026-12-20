@@ -161,6 +161,17 @@ struct PFDData {
         AutopilotMode armed_lateral_mode;
         AutopilotMode armed_vertical_mode;
     } autopilot;
+
+    struct {
+        float pitch_command_deg{0.0f};
+        float roll_command_deg{0.0f};
+        AutopilotMode active_mode{AutopilotMode::NONE};
+        uint64_t mode_generation{0U};
+        uint32_t guidance_timestamp_ms{0U};
+        bool pitch_valid{false};
+        bool roll_valid{false};
+        bool valid{false};
+    } flight_director;
     
     // Warnings and limits
     struct {

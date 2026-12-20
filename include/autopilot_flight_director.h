@@ -269,6 +269,17 @@ struct AutopilotState {
     std::optional<FMSPlanVersion> fms_plan_version;
 };
 
+struct FlightDirectorCueSnapshot {
+    AutopilotMode active_mode = AutopilotMode::NONE;
+    double pitch_command_deg = 0.0;
+    double roll_command_deg = 0.0;
+    uint64_t mode_generation = 0U;
+    std::chrono::steady_clock::time_point generated_at{};
+    bool pitch_valid = false;
+    bool roll_valid = false;
+    bool fresh = false;
+};
+
 enum class ModeTargetSource : uint8_t {
     UNKNOWN = 0,
     PILOT_MCP,
@@ -934,6 +945,8 @@ StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
  */
 class AutopilotFlightDirector {
 public:
+    static constexpr uint32_t FLIGHT_DIRECTOR_CUE_MAX_AGE_MS = 500U;
+
     /**
      * @brief Constructor
      * @param config Aircraft configuration
@@ -1258,6 +1271,8 @@ public:
      * @return Current autopilot state
      */
     AutopilotState getCurrentState() const;
+
+    FlightDirectorCueSnapshot getFlightDirectorCueSnapshot() const;
 
     ModeStatusIntegrityValidator* getModeStatusIntegrityValidator();
 
@@ -2472,6 +2487,8 @@ private:
      * @return Control commands for current autopilot mode
      */
     ControlCommands generateAutopilotCommands(const AircraftState& state, AutopilotMode mode);
+    void recordFlightDirectorCueUnlocked(const ControlCommands& commands,
+                                         bool guidance_source_valid);
 
     double resolveApproachTargetHeading(const AircraftState& state) const;
     double resolveApproachTargetSpeed(const AircraftState& state) const;
@@ -2503,6 +2520,7 @@ private:
     // Current mode state
     AutopilotMode active_mode_;
     uint64_t mode_generation_{0U};
+    FlightDirectorCueSnapshot flight_director_cue_{};
     const CoupledGoAroundSystem* coupled_go_around_source_ = nullptr;
     GoAroundReference go_around_reference_;
     std::optional<GoAroundReference> accepted_coupled_reference_;

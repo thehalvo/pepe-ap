@@ -2,8 +2,10 @@
 #include "primary_flight_display.h"
 #include "navigation_display.h"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace ap {
@@ -281,6 +283,61 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     encodeMessage(DisplayMessageType::PFD_ATTITUDE_DATA,
                   &attitude_payload, sizeof(attitude_payload), buffer);
     StatusCode result = transmitMessage(config_.port_config.pfd_tx_port, buffer);
+    if (result != StatusCode::SUCCESS) {
+        overall_result = result;
+    }
+
+    PFDFlightDirectorPayload flight_director_payload{};
+    const uint32_t current_time_ms = getCurrentTimeMs();
+    const uint32_t guidance_age_ms =
+        pfd_data.flight_director.guidance_timestamp_ms == 0U
+            ? std::numeric_limits<uint32_t>::max()
+            : current_time_ms - pfd_data.flight_director.guidance_timestamp_ms;
+    const AutopilotMode active_mode = pfd_data.flight_director.active_mode;
+    const AutopilotModeAxes active_axes = getAutopilotModeAxes(active_mode);
+    const bool pitch_mode_matches_status =
+        active_mode == pfd_data.autopilot.vertical_mode;
+    const bool roll_mode_matches_status =
+        active_mode == pfd_data.autopilot.lateral_mode;
+    const bool guidance_fresh =
+        guidance_age_ms <= AutopilotFlightDirector::FLIGHT_DIRECTOR_CUE_MAX_AGE_MS;
+    const bool pitch_valid = pfd_data.status.data_valid &&
+        pfd_data.flight_director.valid &&
+        pfd_data.flight_director.pitch_valid && active_axes.vertical &&
+        pfd_data.autopilot.flight_director_on && pitch_mode_matches_status &&
+        guidance_fresh &&
+        std::isfinite(pfd_data.flight_director.pitch_command_deg);
+    const bool roll_valid = pfd_data.status.data_valid &&
+        pfd_data.flight_director.valid &&
+        pfd_data.flight_director.roll_valid && active_axes.lateral &&
+        pfd_data.autopilot.flight_director_on && roll_mode_matches_status &&
+        guidance_fresh &&
+        std::isfinite(pfd_data.flight_director.roll_command_deg);
+    if (pitch_valid) {
+        flight_director_payload.pitch_command_deg =
+            pfd_data.flight_director.pitch_command_deg;
+        flight_director_payload.validity_flags |= PFD_FD_PITCH_VALID;
+    }
+    if (roll_valid) {
+        flight_director_payload.roll_command_deg =
+            pfd_data.flight_director.roll_command_deg;
+        flight_director_payload.validity_flags |= PFD_FD_ROLL_VALID;
+    }
+    if (pitch_valid || roll_valid) {
+        flight_director_payload.validity_flags |= PFD_FD_GUIDANCE_VALID;
+    }
+    flight_director_payload.active_mode = encodeMode(active_mode);
+    flight_director_payload.mode_generation = pfd_data.flight_director.mode_generation;
+    flight_director_payload.guidance_timestamp_ms =
+        pfd_data.flight_director.guidance_timestamp_ms;
+    flight_director_payload.guidance_age_ms = static_cast<uint16_t>(
+        std::min(guidance_age_ms,
+                 static_cast<uint32_t>(std::numeric_limits<uint16_t>::max())));
+
+    buffer.clear();
+    encodeMessage(DisplayMessageType::PFD_FLIGHT_DIRECTOR_DATA,
+                  &flight_director_payload, sizeof(flight_director_payload), buffer);
+    result = transmitMessage(config_.port_config.pfd_tx_port, buffer);
     if (result != StatusCode::SUCCESS) {
         overall_result = result;
     }

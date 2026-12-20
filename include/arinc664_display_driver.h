@@ -87,6 +87,7 @@ enum class DisplayMessageType : uint8_t {
     PFD_AUTOPILOT_STATUS = 0x06,       // AP engaged, modes, armed modes
     PFD_WARNING_STATUS = 0x07,         // Stall, overspeed, bank warnings
     PFD_REFERENCE_SPEEDS = 0x08,       // V speeds, bugs
+    PFD_FLIGHT_DIRECTOR_DATA = 0x09,
     ND_AIRCRAFT_POSITION = 0x10,       // Lat, lon, heading, track
     ND_FLIGHT_PLAN = 0x11,             // Active waypoints, route
     ND_TRAFFIC = 0x12,                 // TCAS traffic targets
@@ -141,6 +142,24 @@ struct PFDAttitudePayload {
     uint8_t data_valid_flags;          // Bit flags for data validity
     uint8_t reserved[3];               // Padding for alignment
 };
+
+enum PFDFlightDirectorValidityFlags : uint8_t {
+    PFD_FD_PITCH_VALID = 0x01,
+    PFD_FD_ROLL_VALID = 0x02,
+    PFD_FD_GUIDANCE_VALID = 0x04
+};
+
+struct PFDFlightDirectorPayload {
+    float pitch_command_deg;
+    float roll_command_deg;
+    uint64_t mode_generation;
+    uint32_t guidance_timestamp_ms;
+    uint16_t guidance_age_ms;
+    uint8_t active_mode;
+    uint8_t validity_flags;
+};
+
+static_assert(sizeof(PFDFlightDirectorPayload) == 24U);
 
 /**
  * @brief PFD airspeed data payload

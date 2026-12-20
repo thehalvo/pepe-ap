@@ -22,6 +22,7 @@
 #include "hal/afdx_hal_interface.h"
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <memory>
 #include <queue>
@@ -283,6 +284,9 @@ public:
     uint64_t getMessagesSent() const { return messages_sent_; }
     uint64_t getBytesSent() const { return bytes_sent_; }
     const std::vector<uint8_t>& getLastMessage() const { return last_message_; }
+    const std::vector<uint8_t>& getLastFlightDirectorMessage() const {
+        return last_flight_director_message_;
+    }
     uint8_t getLastAutopilotChannelStatus() const {
         return last_autopilot_channel_status_.load();
     }
@@ -308,14 +312,22 @@ private:
         messages_sent_++;
         bytes_sent_ += data.size();
         last_message_ = data;
-        if (data.size() < DisplayMessageHeader::HEADER_SIZE +
-                              sizeof(PFDAutopilotStatusPayload)) {
+        if (data.size() < DisplayMessageHeader::HEADER_SIZE) {
             return;
         }
         DisplayMessageHeader header{};
         std::memcpy(&header, data.data(), sizeof(header));
+        if (header.message_type ==
+            static_cast<uint8_t>(DisplayMessageType::PFD_FLIGHT_DIRECTOR_DATA)) {
+            last_flight_director_message_ = data;
+            return;
+        }
         if (header.message_type !=
             static_cast<uint8_t>(DisplayMessageType::PFD_AUTOPILOT_STATUS)) {
+            return;
+        }
+        if (data.size() < DisplayMessageHeader::HEADER_SIZE +
+                              sizeof(PFDAutopilotStatusPayload)) {
             return;
         }
         PFDAutopilotStatusPayload payload{};
@@ -334,6 +346,7 @@ private:
     uint64_t messages_sent_ = 0;
     uint64_t bytes_sent_ = 0;
     std::vector<uint8_t> last_message_;
+    std::vector<uint8_t> last_flight_director_message_;
     std::atomic<uint8_t> last_autopilot_channel_status_{0xFFU};
     std::atomic<bool> last_autopilot_engaged_{false};
 
@@ -560,6 +573,283 @@ TEST_F(ARINC664DisplayDriverTest, PFDAndFCCStatusPreserveZeroAndSingleChannelIde
     ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
     ASSERT_EQ(driver_->shutdown(), StatusCode::SUCCESS);
     ASSERT_EQ(status_interface->shutdown(), StatusCode::SUCCESS);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       PFDFlightDirectorPayloadCarriesModeValidityAndRejectsStaleGuidance) {
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    const auto steady_time_ms = []() {
+        return static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const auto read_flight_director_payload = [&]() {
+        PFDFlightDirectorPayload payload{};
+        const auto& message = mock_hal_->getLastFlightDirectorMessage();
+        EXPECT_GE(message.size(), DisplayMessageHeader::HEADER_SIZE + sizeof(payload));
+        if (message.size() < DisplayMessageHeader::HEADER_SIZE + sizeof(payload)) {
+            return payload;
+        }
+        DisplayMessageHeader header{};
+        std::memcpy(&header, message.data(), sizeof(header));
+        EXPECT_EQ(header.message_type,
+                  static_cast<uint8_t>(DisplayMessageType::PFD_FLIGHT_DIRECTOR_DATA));
+        EXPECT_EQ(header.payload_length, sizeof(payload));
+        std::memcpy(&payload, message.data() + DisplayMessageHeader::HEADER_SIZE,
+                    sizeof(payload));
+        return payload;
+    };
+
+    pilot_interfaces::PFDData pfd_data{};
+    pfd_data.status.data_valid = true;
+    pfd_data.autopilot.flight_director_on = true;
+    pfd_data.autopilot.lateral_mode = AutopilotMode::HEADING_HOLD;
+    pfd_data.autopilot.vertical_mode = AutopilotMode::NONE;
+    pfd_data.flight_director.active_mode = AutopilotMode::HEADING_HOLD;
+    pfd_data.flight_director.mode_generation = 41U;
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms();
+    pfd_data.flight_director.valid = true;
+    pfd_data.flight_director.pitch_valid = true;
+    pfd_data.flight_director.roll_valid = true;
+    pfd_data.flight_director.pitch_command_deg = 4.5f;
+    pfd_data.flight_director.roll_command_deg = -8.25f;
+
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    auto payload = read_flight_director_payload();
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, -8.25f);
+    EXPECT_EQ(payload.active_mode, 2U);
+    EXPECT_EQ(payload.mode_generation, 41U);
+    EXPECT_EQ(payload.validity_flags,
+              static_cast<uint8_t>(PFD_FD_ROLL_VALID | PFD_FD_GUIDANCE_VALID));
+
+    pfd_data.autopilot.lateral_mode = AutopilotMode::NONE;
+    pfd_data.autopilot.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    pfd_data.flight_director.active_mode = AutopilotMode::ALTITUDE_HOLD;
+    pfd_data.flight_director.mode_generation = 42U;
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms();
+    pfd_data.flight_director.pitch_command_deg = 6.5f;
+    pfd_data.flight_director.roll_command_deg = 18.0f;
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    payload = read_flight_director_payload();
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 6.5f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.active_mode, 1U);
+    EXPECT_EQ(payload.mode_generation, 42U);
+    EXPECT_EQ(payload.validity_flags,
+              static_cast<uint8_t>(PFD_FD_PITCH_VALID | PFD_FD_GUIDANCE_VALID));
+
+    pfd_data.autopilot.lateral_mode = AutopilotMode::GO_AROUND;
+    pfd_data.autopilot.vertical_mode = AutopilotMode::GO_AROUND;
+    pfd_data.flight_director.active_mode = AutopilotMode::GO_AROUND;
+    pfd_data.flight_director.mode_generation = 43U;
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms();
+    pfd_data.flight_director.pitch_command_deg = 14.0f;
+    pfd_data.flight_director.roll_command_deg = 0.0f;
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    payload = read_flight_director_payload();
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 14.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.validity_flags,
+              static_cast<uint8_t>(PFD_FD_PITCH_VALID | PFD_FD_ROLL_VALID |
+                                   PFD_FD_GUIDANCE_VALID));
+
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms() - 501U;
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    payload = read_flight_director_payload();
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.validity_flags, 0U);
+    EXPECT_GE(payload.guidance_age_ms, 501U);
+
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms();
+    pfd_data.flight_director.pitch_command_deg =
+        std::numeric_limits<float>::quiet_NaN();
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    payload = read_flight_director_payload();
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.validity_flags,
+              static_cast<uint8_t>(PFD_FD_ROLL_VALID | PFD_FD_GUIDANCE_VALID));
+
+    pfd_data.status.data_valid = false;
+    pfd_data.flight_director.pitch_command_deg = 4.0f;
+    pfd_data.flight_director.roll_command_deg = 3.0f;
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms();
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    payload = read_flight_director_payload();
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.validity_flags, 0U);
+
+    pfd_data.status.data_valid = true;
+    pfd_data.autopilot.flight_director_on = false;
+    pfd_data.flight_director.pitch_command_deg = 4.0f;
+    pfd_data.flight_director.roll_command_deg = 3.0f;
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms();
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    payload = read_flight_director_payload();
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.validity_flags, 0U);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       FlightDirectorCommandsReachThePFDWithCurrentModeGeneration) {
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    auto& configuration_manager = AircraftConfigurationManager::getInstance();
+    ASSERT_TRUE(configuration_manager.loadConfiguration(
+        AircraftType::GENERIC_NARROW_BODY));
+    const AircraftConfiguration aircraft_config =
+        configuration_manager.getConfiguration();
+    AutopilotFlightDirector director(aircraft_config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    SensorData sensor_data{};
+    sensor_data.airspeed_valid = true;
+    sensor_data.altitude_valid = true;
+    sensor_data.attitude_valid = true;
+    sensor_data.aoa_valid = true;
+    sensor_data.rates_valid = true;
+    sensor_data.airspeed_knots = 250.0;
+    sensor_data.altitude_ft = 10000.0;
+    sensor_data.attitude.pitch = 2.0;
+    sensor_data.attitude.roll = 0.0;
+    sensor_data.attitude.yaw = 85.0;
+    sensor_data.state.airspeed = 250.0;
+    sensor_data.state.altitude = 10000.0;
+    sensor_data.state.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    sensor_data.state.sensor_validity_flags = 0x3FU;
+    sensor_data.state.attitude = sensor_data.attitude;
+    sensor_data.state.heading = 85.0;
+    sensor_data.state.track = 85.0;
+    sensor_data.state.track_valid = true;
+    sensor_data.state.angle_of_attack = 2.0;
+    sensor_data.state.sensor_status.aoa_primary_valid = true;
+    sensor_data.state.sensor_status.any_aoa_valid = true;
+    sensor_data.state.sensor_status.airspeed_primary_valid = true;
+    sensor_data.state.sensor_status.any_airspeed_valid = true;
+    sensor_data.state.flight_phase = FlightPhase::CRUISE;
+    SensorInterface sensors;
+    ASSERT_EQ(sensors.update(sensor_data), StatusCode::OK);
+    ControlCommands pilot_input{};
+    pilot_input.valid = true;
+    ASSERT_EQ(director.processInputs(sensor_data.state, pilot_input), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::ALTITUDE_HOLD, 11000.0),
+              StatusCode::OK);
+
+    const ControlCommands director_commands =
+        director.generateControlCommands(sensor_data.state, pilot_input);
+    ASSERT_TRUE(director_commands.valid);
+    const FlightDirectorCueSnapshot cue = director.getFlightDirectorCueSnapshot();
+    ASSERT_TRUE(cue.fresh);
+    ASSERT_TRUE(cue.pitch_valid);
+    EXPECT_FALSE(cue.roll_valid);
+    EXPECT_DOUBLE_EQ(cue.pitch_command_deg, director_commands.pitch);
+
+    pilot_interfaces::PrimaryFlightDisplay pfd;
+    pilot_interfaces::PFDConfiguration pfd_config{};
+    pfd_config.primary_update_rate = 100U;
+    pfd_config.secondary_update_rate = 100U;
+    pfd.setConfiguration(pfd_config);
+    pfd.initialize(&director, &sensors, nullptr, nullptr);
+    for (int attempt = 0; attempt < 20 &&
+         (!pfd.getDisplayData().flight_director.valid ||
+          !pfd.getDisplayData().status.data_valid); ++attempt) {
+        pfd.update(0.01);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    const auto& pfd_data = pfd.getDisplayData();
+    ASSERT_TRUE(pfd_data.flight_director.valid);
+    EXPECT_TRUE(pfd_data.autopilot.flight_director_on);
+    EXPECT_TRUE(pfd_data.flight_director.pitch_valid);
+    EXPECT_FALSE(pfd_data.flight_director.roll_valid);
+    EXPECT_EQ(pfd_data.flight_director.mode_generation, cue.mode_generation);
+    EXPECT_EQ(pfd_data.flight_director.active_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FLOAT_EQ(pfd_data.flight_director.pitch_command_deg,
+                    static_cast<float>(director_commands.pitch));
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+
+    const auto& message = mock_hal_->getLastFlightDirectorMessage();
+    ASSERT_GE(message.size(), DisplayMessageHeader::HEADER_SIZE +
+                                  sizeof(PFDFlightDirectorPayload));
+    PFDFlightDirectorPayload payload{};
+    std::memcpy(&payload, message.data() + DisplayMessageHeader::HEADER_SIZE,
+                sizeof(payload));
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg,
+                    static_cast<float>(director_commands.pitch));
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.mode_generation, cue.mode_generation);
+    EXPECT_EQ(payload.validity_flags,
+              static_cast<uint8_t>(PFD_FD_PITCH_VALID | PFD_FD_GUIDANCE_VALID));
+
+    ASSERT_EQ(director.engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::HEADING_HOLD, 90.0),
+              StatusCode::OK);
+    const FlightDirectorCueSnapshot stale_cue = director.getFlightDirectorCueSnapshot();
+    EXPECT_FALSE(stale_cue.fresh);
+    for (int attempt = 0; attempt < 20 &&
+         pfd.getDisplayData().flight_director.mode_generation == cue.mode_generation;
+         ++attempt) {
+        pfd.update(0.01);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto& stale_pfd_data = pfd.getDisplayData();
+    EXPECT_EQ(stale_pfd_data.flight_director.active_mode, AutopilotMode::HEADING_HOLD);
+    EXPECT_FALSE(stale_pfd_data.flight_director.valid);
+    EXPECT_FLOAT_EQ(stale_pfd_data.flight_director.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(stale_pfd_data.flight_director.roll_command_deg, 0.0f);
+    ASSERT_EQ(driver_->transmitPFDData(stale_pfd_data), StatusCode::SUCCESS);
+    const auto& stale_message = mock_hal_->getLastFlightDirectorMessage();
+    ASSERT_GE(stale_message.size(), DisplayMessageHeader::HEADER_SIZE +
+                                       sizeof(PFDFlightDirectorPayload));
+    std::memcpy(&payload, stale_message.data() + DisplayMessageHeader::HEADER_SIZE,
+                sizeof(payload));
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg, 0.0f);
+    EXPECT_EQ(payload.validity_flags, 0U);
+
+    const ControlCommands lateral_commands =
+        director.generateControlCommands(sensor_data.state, pilot_input);
+    ASSERT_TRUE(lateral_commands.valid);
+    const FlightDirectorCueSnapshot lateral_cue =
+        director.getFlightDirectorCueSnapshot();
+    ASSERT_TRUE(lateral_cue.fresh);
+    EXPECT_FALSE(lateral_cue.pitch_valid);
+    ASSERT_TRUE(lateral_cue.roll_valid);
+    for (int attempt = 0; attempt < 20 &&
+         (!pfd.getDisplayData().flight_director.roll_valid ||
+          pfd.getDisplayData().flight_director.mode_generation !=
+              lateral_cue.mode_generation); ++attempt) {
+        pfd.update(0.01);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto& lateral_pfd_data = pfd.getDisplayData();
+    ASSERT_TRUE(lateral_pfd_data.flight_director.valid);
+    EXPECT_FALSE(lateral_pfd_data.flight_director.pitch_valid);
+    EXPECT_TRUE(lateral_pfd_data.flight_director.roll_valid);
+    EXPECT_EQ(lateral_pfd_data.flight_director.mode_generation,
+              lateral_cue.mode_generation);
+    EXPECT_FLOAT_EQ(lateral_pfd_data.flight_director.roll_command_deg,
+                    static_cast<float>(lateral_commands.roll));
+    ASSERT_EQ(driver_->transmitPFDData(lateral_pfd_data), StatusCode::SUCCESS);
+    const auto& lateral_message = mock_hal_->getLastFlightDirectorMessage();
+    ASSERT_GE(lateral_message.size(), DisplayMessageHeader::HEADER_SIZE +
+                                          sizeof(PFDFlightDirectorPayload));
+    std::memcpy(&payload, lateral_message.data() + DisplayMessageHeader::HEADER_SIZE,
+                sizeof(payload));
+    EXPECT_FLOAT_EQ(payload.pitch_command_deg, 0.0f);
+    EXPECT_FLOAT_EQ(payload.roll_command_deg,
+                    static_cast<float>(lateral_commands.roll));
+    EXPECT_EQ(payload.mode_generation, lateral_cue.mode_generation);
+    EXPECT_EQ(payload.validity_flags,
+              static_cast<uint8_t>(PFD_FD_ROLL_VALID | PFD_FD_GUIDANCE_VALID));
 }
 
 /**
