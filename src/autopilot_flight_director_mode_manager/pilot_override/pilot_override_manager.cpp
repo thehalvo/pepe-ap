@@ -12,7 +12,6 @@ constexpr double kNeutralLimit = 0.05;
 PilotOverrideManager::PilotOverrideManager(const AircraftConfiguration& config)
     : aircraft_config_(config),
       override_active_(false),
-      transition_in_progress_(false),
       last_update_time_(std::chrono::steady_clock::now()) {
     
     // Initialize default detection configuration
@@ -94,7 +93,6 @@ StatusCode PilotOverrideManager::initialize() {
     
     // Reset all state
     override_active_.store(false);
-    transition_in_progress_.store(false);
     
     current_state_ = {};
     current_state_.timing_requirements_met = true;
@@ -140,6 +138,7 @@ StatusCode PilotOverrideManager::processInputSample(const AircraftState& state,
         std::lock_guard<std::mutex> lock(mutex_);
     
     auto processing_start = std::chrono::steady_clock::now();
+    synchronizeTransitionStateUnlocked(processing_start);
     detection_start_time_ = processing_start;
     
     // Preserve the observation time of each axis through scheduled reads.
@@ -196,7 +195,7 @@ StatusCode PilotOverrideManager::processInputSample(const AircraftState& state,
     if (override_detected && !current_state_.is_active) {
         // New override detected
         if (validateDetectionTiming(processing_start)) {
-            StatusCode result = startGracefulTransition(detection_method);
+            StatusCode result = startGracefulTransition(detection_method, active_mode);
             if (result == StatusCode::OK) {
                 recordOverrideEvent(detection_method, state, pilot_input);
                 
@@ -226,11 +225,6 @@ StatusCode PilotOverrideManager::processInputSample(const AircraftState& state,
         updatePerformanceMetrics();
     }
 
-    if (current_state_.transition_in_progress) {
-        ControlCommands no_commands;
-        updateTransitionProgress(no_commands, no_commands);
-    }
-
     last_update_time_ = std::chrono::steady_clock::now();
     
     }
@@ -247,17 +241,18 @@ bool PilotOverrideManager::isOverrideActive() const {
 }
 
 bool PilotOverrideManager::isTransitionInProgress() const {
-    return transition_in_progress_.load();
+    std::lock_guard<std::mutex> lock(mutex_);
+    return transitionStateAtUnlocked(std::chrono::steady_clock::now()).transition_in_progress;
 }
 
 OverrideState PilotOverrideManager::getOverrideState() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return current_state_;
+    return transitionStateAtUnlocked(std::chrono::steady_clock::now());
 }
 
 double PilotOverrideManager::getTransitionProgress() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return current_state_.transition_progress;
+    return transitionStateAtUnlocked(std::chrono::steady_clock::now()).transition_progress;
 }
 
 ControlCommands PilotOverrideManager::processGracefulTransition(
@@ -285,12 +280,13 @@ StatusCode PilotOverrideManager::forceOverride(const std::string& reason) {
     current_state_.is_confirmed = true;
     current_state_.detection_method = OverrideDetectionMethod::DISCONNECT_SWITCH;
     current_state_.start_time = std::chrono::steady_clock::now();
+    current_state_.transition_start = current_state_.start_time;
+    current_state_.transition_time_ms = 0.0;
     current_state_.transition_in_progress = false;
     current_state_.transition_progress = 1.0;  // Immediately full manual
     release_axes_.fill(AxisRelease{true, current_state_.start_time, {}});
     
     override_active_.store(true);
-    transition_in_progress_.store(false);
     
     // Log forced override event
     OverrideEvent event;
@@ -320,6 +316,7 @@ void PilotOverrideManager::releaseDisconnectSwitch() {
 StatusCode PilotOverrideManager::clearOverride(const PilotInputSample* latest_sample) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = std::chrono::steady_clock::now();
+    synchronizeTransitionStateUnlocked(now);
     if (!canReengageAutopilotUnlocked(now, latest_sample)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
@@ -328,8 +325,6 @@ StatusCode PilotOverrideManager::clearOverride(const PilotInputSample* latest_sa
     release_axes_ = {};
     current_state_.is_active = false;
     current_state_.is_confirmed = false;
-    current_state_.transition_in_progress = false;
-    current_state_.transition_progress = 0.0;
     current_state_.end_time = now;
     
     // Reset detection flags
@@ -339,9 +334,40 @@ StatusCode PilotOverrideManager::clearOverride(const PilotInputSample* latest_sa
     current_state_.multiple_axes_active = false;
     
     override_active_.store(false);
-    transition_in_progress_.store(false);
+    beginTransition(now);
     
     return StatusCode::OK;
+}
+
+OverrideState PilotOverrideManager::transitionStateAtUnlocked(TimePoint now) const {
+    OverrideState state = current_state_;
+    if (!state.transition_in_progress) return state;
+
+    const double target = state.is_active ? 1.0 : 0.0;
+    const double elapsed_ms = now >= state.transition_start
+        ? std::chrono::duration<double, std::milli>(now - state.transition_start).count()
+        : 0.0;
+    const double fraction = std::min(elapsed_ms / transition_duration_ms_, 1.0);
+    // The quintic curve has zero velocity and acceleration at each endpoint.
+    const double shaped_fraction = transition_config_.enable_smooth_handover
+        ? fraction * fraction * fraction * (10.0 + fraction * (-15.0 + 6.0 * fraction))
+        : fraction;
+    state.transition_progress = std::clamp(
+        transition_start_progress_ + (target - transition_start_progress_) * shaped_fraction,
+        0.0, 1.0);
+    if (fraction >= 1.0) {
+        state.transition_progress = target;
+        state.transition_in_progress = false;
+        state.is_confirmed = state.is_active;
+        state.transition_time_ms = elapsed_ms;
+    }
+    return state;
+}
+
+void PilotOverrideManager::synchronizeTransitionStateUnlocked(TimePoint now) {
+    if (current_state_.transition_in_progress) {
+        current_state_ = transitionStateAtUnlocked(now);
+    }
 }
 
 void PilotOverrideManager::updateReleaseEvidence(
@@ -377,7 +403,8 @@ bool PilotOverrideManager::canReengageAutopilot(const PilotInputSample* latest_s
 bool PilotOverrideManager::canReengageAutopilotUnlocked(
     TimePoint now, const PilotInputSample* latest_sample) const {
     if (!current_state_.is_active) return true;
-    if (current_state_.transition_in_progress || current_state_.disconnect_switch_pressed ||
+    if (transitionStateAtUnlocked(now).transition_in_progress ||
+        current_state_.disconnect_switch_pressed ||
         now - current_state_.start_time < transition_config_.min_manual_time ||
         (latest_sample && !latest_sample->commands.valid)) {
         return false;
@@ -523,42 +550,48 @@ bool PilotOverrideManager::validateDetectionTiming(
     return processing_time <= detection_config_.detection_timeout;
 }
 
-StatusCode PilotOverrideManager::startGracefulTransition(OverrideDetectionMethod detection_method) {
-    // Start graceful transition
+StatusCode PilotOverrideManager::startGracefulTransition(
+    OverrideDetectionMethod detection_method, AutopilotMode active_mode) {
     current_state_.is_active = true;
     current_state_.detection_method = detection_method;
     current_state_.start_time = std::chrono::steady_clock::now();
-    current_state_.transition_start = current_state_.start_time;
-    current_state_.transition_in_progress = true;
-    current_state_.transition_progress = 0.0;
-    
     override_active_.store(true);
-    transition_in_progress_.store(true);
-    
-    std::cout << "AUTOPILOT OVERRIDE DETECTED - Starting graceful transition" << std::endl;
-    
+
+    if (active_mode == AutopilotMode::NONE) {
+        current_state_.transition_progress = 1.0;
+    }
+    beginTransition(current_state_.start_time);
     return StatusCode::OK;
+}
+
+void PilotOverrideManager::beginTransition(TimePoint now) {
+    const double target = current_state_.is_active ? 1.0 : 0.0;
+    const auto duration = current_state_.is_active
+        ? transition_config_.fade_out_duration : transition_config_.ramp_down_duration;
+    transition_start_progress_ = current_state_.transition_progress;
+    transition_duration_ms_ = duration.count() * std::abs(target - transition_start_progress_);
+    current_state_.transition_start = now;
+    current_state_.transition_time_ms = 0.0;
+    current_state_.transition_in_progress = transition_config_.enable_command_blending &&
+        transition_duration_ms_ > 0.0;
+    if (!current_state_.transition_in_progress) {
+        current_state_.transition_progress = target;
+        current_state_.is_confirmed = current_state_.is_active;
+    }
 }
 
 ControlCommands PilotOverrideManager::updateTransitionProgress(
     const ControlCommands& autopilot_commands,
     const ControlCommands& pilot_commands) {
-    
-    // Calculate transition progress based on elapsed time
-    auto current_time = std::chrono::steady_clock::now();
-    auto transition_elapsed = current_time - current_state_.transition_start;
-    double elapsed_ms = std::chrono::duration<double, std::milli>(transition_elapsed).count();
-    double total_ms = std::chrono::duration<double, std::milli>(transition_config_.fade_out_duration).count();
-
-    double progress = elapsed_ms / total_ms;
-    progress = std::clamp(progress, 0.0, 1.0);
-    
-    current_state_.transition_progress = progress;
+    synchronizeTransitionStateUnlocked(std::chrono::steady_clock::now());
+    if (!current_state_.transition_in_progress) {
+        return current_state_.is_active ? pilot_commands : autopilot_commands;
+    }
     
     // Blend commands based on transition progress
-    ControlCommands blended_commands;
-    double ap_weight = 1.0 - progress;  // Decreasing autopilot influence
-    double pilot_weight = progress;     // Increasing pilot influence
+    ControlCommands blended_commands = current_state_.is_active ? ControlCommands{} : autopilot_commands;
+    const double pilot_weight = current_state_.transition_progress;
+    const double ap_weight = 1.0 - pilot_weight;
     
     blended_commands.elevator = ap_weight * autopilot_commands.elevator + 
                                pilot_weight * pilot_commands.elevator;
@@ -568,6 +601,8 @@ ControlCommands PilotOverrideManager::updateTransitionProgress(
                              pilot_weight * pilot_commands.rudder;
     blended_commands.throttle = ap_weight * autopilot_commands.throttle + 
                                pilot_weight * pilot_commands.throttle;
+
+    if (!current_state_.is_active) return blended_commands;
 
     auto limit_to_pilot_magnitude = [](double blended, double pilot) {
         double pilot_magnitude = std::abs(pilot);
@@ -586,29 +621,7 @@ ControlCommands PilotOverrideManager::updateTransitionProgress(
     blended_commands.throttle = limit_to_pilot_magnitude(
         blended_commands.throttle, pilot_commands.throttle);
     
-    // Complete transition when progress reaches 1.0
-    if (progress >= 1.0) {
-        completeTransition();
-    }
-    
     return blended_commands;
-}
-
-StatusCode PilotOverrideManager::completeTransition() {
-    current_state_.transition_in_progress = false;
-    current_state_.transition_progress = 1.0;
-    current_state_.is_confirmed = true;
-    
-    // Calculate transition time for metrics
-    auto transition_time = std::chrono::steady_clock::now() - current_state_.transition_start;
-    current_state_.transition_time_ms = 
-        std::chrono::duration<double, std::milli>(transition_time).count();
-    
-    transition_in_progress_.store(false);
-    
-    std::cout << "AUTOPILOT OVERRIDE TRANSITION COMPLETE - Manual control active" << std::endl;
-    
-    return StatusCode::OK;
 }
 
 void PilotOverrideManager::updateInputHistory(const PilotInputSample& pilot_input) {

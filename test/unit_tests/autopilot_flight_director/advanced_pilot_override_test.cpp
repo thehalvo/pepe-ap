@@ -230,6 +230,100 @@ TEST_F(AdvancedPilotOverrideTest, GracefulTransitionBlending) {
     EXPECT_NEAR(commands.elevator, pilot_input_.elevator, 0.01);
 }
 
+TEST_F(AdvancedPilotOverrideTest, OverrideProgressSnapshotAdvancesAndReversesContinuously) {
+    RecordProperty("requirements", "FR-AFDM-06 SR-AFDM-06");
+    using namespace std::chrono_literals;
+    auto detection_config = createDetectionConfig();
+    detection_config.enable_predictive_detection = false;
+    detection_config.hysteresis_time = 0ms;
+    auto transition_config = createTransitionConfig();
+    transition_config.fade_out_duration = 120ms;
+    transition_config.ramp_down_duration = 120ms;
+    transition_config.min_manual_time = 0ms;
+
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    ASSERT_EQ(manager.configure(detection_config, transition_config), StatusCode::OK);
+
+    ControlCommands input;
+    input.valid = true;
+    input.elevator = 0.3;
+    ASSERT_EQ(manager.processInputs(aircraft_state_, input, FlightPhase::CRUISE,
+                                    AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto transition_start = manager.getOverrideState();
+    ASSERT_TRUE(transition_start.transition_in_progress);
+    ASSERT_TRUE(transition_start.is_active);
+
+    std::this_thread::sleep_for(30ms);
+    const auto progressing = manager.getOverrideState();
+    EXPECT_GT(progressing.transition_progress, transition_start.transition_progress);
+    EXPECT_LT(progressing.transition_progress, 1.0);
+
+    std::this_thread::sleep_for(120ms);
+    const auto manual = manager.getOverrideState();
+    EXPECT_FALSE(manual.transition_in_progress);
+    EXPECT_TRUE(manual.is_active);
+    EXPECT_DOUBLE_EQ(manual.transition_progress, 1.0);
+
+    input.elevator = 0.0;
+    ASSERT_EQ(manager.processInputs(aircraft_state_, input, FlightPhase::CRUISE,
+                                    AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_TRUE(manager.canReengageAutopilot());
+    ASSERT_EQ(manager.clearOverride(), StatusCode::OK);
+    const auto recovery_start = manager.getOverrideState();
+    ASSERT_TRUE(recovery_start.transition_in_progress);
+    EXPECT_FALSE(recovery_start.is_active);
+    EXPECT_NEAR(recovery_start.transition_progress, 1.0, 0.01);
+
+    std::this_thread::sleep_for(60ms);
+    const auto recovering = manager.getOverrideState();
+    ASSERT_TRUE(recovering.transition_in_progress);
+    ASSERT_LT(recovering.transition_progress, recovery_start.transition_progress);
+    ASSERT_GT(recovering.transition_progress, 0.0);
+
+    input.elevator = 0.3;
+    ASSERT_EQ(manager.processInputs(aircraft_state_, input, FlightPhase::CRUISE,
+                                    AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto reversed = manager.getOverrideState();
+    EXPECT_TRUE(reversed.transition_in_progress);
+    EXPECT_TRUE(reversed.is_active);
+    EXPECT_NEAR(reversed.transition_progress, recovering.transition_progress, 0.05);
+
+    std::this_thread::sleep_for(20ms);
+    EXPECT_GT(manager.getTransitionProgress(), reversed.transition_progress);
+}
+
+TEST_F(AdvancedPilotOverrideTest, ManualModeAndDisabledBlendingUseImmediatePilotAuthority) {
+    RecordProperty("requirements", "FR-AFDM-06");
+    auto detection_config = createDetectionConfig();
+    detection_config.enable_predictive_detection = false;
+    auto transition_config = createTransitionConfig();
+
+    PilotOverrideManager manual_manager(config_);
+    ASSERT_EQ(manual_manager.initialize(), StatusCode::OK);
+    ASSERT_EQ(manual_manager.configure(detection_config, transition_config), StatusCode::OK);
+    ControlCommands input;
+    input.valid = true;
+    input.elevator = 0.3;
+    ASSERT_EQ(manual_manager.processInputs(aircraft_state_, input, FlightPhase::CRUISE,
+                                           AutopilotMode::NONE), StatusCode::OK);
+    auto state = manual_manager.getOverrideState();
+    EXPECT_TRUE(state.is_active);
+    EXPECT_FALSE(state.transition_in_progress);
+    EXPECT_DOUBLE_EQ(state.transition_progress, 1.0);
+
+    PilotOverrideManager direct_manager(config_);
+    ASSERT_EQ(direct_manager.initialize(), StatusCode::OK);
+    transition_config.enable_command_blending = false;
+    ASSERT_EQ(direct_manager.configure(detection_config, transition_config), StatusCode::OK);
+    ASSERT_EQ(direct_manager.processInputs(aircraft_state_, input, FlightPhase::CRUISE,
+                                           AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    state = direct_manager.getOverrideState();
+    EXPECT_TRUE(state.is_active);
+    EXPECT_FALSE(state.transition_in_progress);
+    EXPECT_DOUBLE_EQ(state.transition_progress, 1.0);
+}
+
 // Test multiple detection methods
 TEST_F(AdvancedPilotOverrideTest, MultipleDetectionMethods) {
     auto detection_config = createDetectionConfig();
@@ -427,11 +521,17 @@ TEST_F(AdvancedPilotOverrideTest, DisconnectSwitchRequiresExplicitRelease) {
     EXPECT_TRUE(manager.isOverrideActive());
 
     manager.releaseDisconnectSwitch();
-    ASSERT_EQ(StatusCode::OK, manager.processInputs(
-        aircraft_state_, neutral, FlightPhase::CRUISE, AutopilotMode::NONE));
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    ASSERT_EQ(StatusCode::OK, manager.processInputs(
-        aircraft_state_, neutral, FlightPhase::CRUISE, AutopilotMode::NONE));
+    // A sample at the instant of release cannot establish neutral input after release.
+    const auto first_neutral = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+    const auto confirmed_neutral = first_neutral + detection_config.hysteresis_time;
+    std::this_thread::sleep_until(confirmed_neutral);
+    ASSERT_EQ(StatusCode::OK, manager.processInputSample(
+        aircraft_state_, PilotInputSample::simultaneous(neutral, first_neutral),
+        FlightPhase::CRUISE, AutopilotMode::NONE));
+    EXPECT_FALSE(manager.canReengageAutopilot());
+    ASSERT_EQ(StatusCode::OK, manager.processInputSample(
+        aircraft_state_, PilotInputSample::simultaneous(neutral, confirmed_neutral),
+        FlightPhase::CRUISE, AutopilotMode::NONE));
     EXPECT_TRUE(manager.canReengageAutopilot());
     EXPECT_TRUE(manager.isOverrideActive());
 }

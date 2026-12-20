@@ -4492,6 +4492,19 @@ bool AutopilotFlightDirector::isGracefulTransitionInProgress() const {
     return false;
 }
 
+OverrideState AutopilotFlightDirector::getPilotOverrideTransitionState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (override_manager_) {
+        return override_manager_->getOverrideState();
+    }
+
+    OverrideState state{};
+    state.is_active = pilot_override_active_;
+    state.transition_progress = pilot_override_active_ ? 1.0 : 0.0;
+    return state;
+}
+
 std::map<std::string, double> AutopilotFlightDirector::getOverrideMetrics() const {
     std::lock_guard<std::mutex> lock(mutex_);
     

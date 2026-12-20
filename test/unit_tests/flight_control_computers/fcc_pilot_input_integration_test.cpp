@@ -672,6 +672,48 @@ TEST_F(FCCPilotInputIntegrationTest, IntegrationMode_Blended) {
     EXPECT_NEAR(result.aileron, expected_aileron, 1e-6);
 }
 
+TEST_F(FCCPilotInputIntegrationTest, GracefulOverrideBlendsAfterDirectorDisengagesMode) {
+    RecordProperty("requirements", "FR-FCC-06 FR-AFDM-06");
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.processInputs(createValidSensorData().state, {}), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10100.0), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(fcc_->setMode(director.getCurrentState().current_mode), StatusCode::OK);
+    const ControlCommands voted = getVotedReference();
+    ControlCommands pilot = createPilotInputs(-0.3, 0.2, 0.1, 0.8);
+    pilot.valid = true;
+    ASSERT_EQ(director.processAdvancedPilotOverride(pilot, createValidSensorData().state),
+              StatusCode::OK);
+    ASSERT_EQ(director.getCurrentState().current_mode, AutopilotMode::NONE);
+    ASSERT_EQ(fcc_->setMode(AutopilotMode::NONE), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto transfer = director.getPilotOverrideTransitionState();
+    ASSERT_TRUE(transfer.is_active);
+    ASSERT_TRUE(transfer.transition_in_progress);
+    const double pilot_weight = transfer.transition_progress;
+    ASSERT_GT(pilot_weight, 0.0);
+    ASSERT_LT(pilot_weight, 1.0);
+    ASSERT_EQ(fcc_->setPilotInputs(pilot), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(transfer.is_active, transfer.transition_in_progress,
+                                          pilot_weight), StatusCode::OK);
+
+    const ControlCommands blended = fcc_->integrateControlInputs(AircraftState{});
+    const IntegratedControlOutput output = fcc_->getIntegratedControlOutput();
+    ASSERT_TRUE(blended.valid);
+    EXPECT_EQ(output.mode_used, PilotInputIntegrationMode::BLENDED);
+    EXPECT_DOUBLE_EQ(output.pilot_contribution, pilot_weight);
+    EXPECT_DOUBLE_EQ(output.autopilot_contribution, 1.0 - pilot_weight);
+    EXPECT_NEAR(blended.elevator,
+                pilot_weight * pilot.elevator + (1.0 - pilot_weight) * voted.elevator, 1e-6);
+
+    ASSERT_EQ(director.processPilotOverride(true), StatusCode::OK);
+    const auto disconnect = director.getPilotOverrideTransitionState();
+    EXPECT_TRUE(disconnect.is_active);
+    EXPECT_FALSE(disconnect.transition_in_progress);
+    EXPECT_DOUBLE_EQ(disconnect.transition_progress, 1.0);
+}
+
 /**
  * @test Verify gradual transition from autopilot to manual
  * @requirement FR-FCC-06, PR-AFDM-02

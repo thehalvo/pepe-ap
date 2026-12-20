@@ -5857,7 +5857,9 @@ StatusCode FlightControlComputer::setPilotOverrideState(bool override_active,
                                                         double transition_progress) {
     AP_REQUIREMENT_TRACE("FR-FCC-06", "Pilot control input integration during override");
 
-    const double bounded_transition_progress = std::clamp(transition_progress, 0.0, 1.0);
+    const double bounded_transition_progress = std::isfinite(transition_progress)
+        ? std::clamp(transition_progress, 0.0, 1.0)
+        : (override_active ? 1.0 : 0.0);
     std::function<void(bool, double)> callback;
     bool state_changed = false;
 
@@ -6021,7 +6023,10 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     // configured blend for the next engagement.
     const bool disengaged = current_mode_ == AutopilotMode::NONE ||
                             (afdm_mode_status_valid_ && !afdm_autopilot_engaged_);
-    const auto mode = disengaged
+    const bool transferring_to_pilot = pilot_input_state_.override_active &&
+        pilot_input_state_.transition_in_progress && voted_commands.valid &&
+        pilot_input_state_.integration_mode == PilotInputIntegrationMode::BLENDED;
+    const auto mode = disengaged && !transferring_to_pilot
         ? PilotInputIntegrationMode::PILOT_ONLY : pilot_input_state_.integration_mode;
     double pilot_weight = 0.0;
     double autopilot_weight = 1.0;

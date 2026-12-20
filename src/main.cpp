@@ -1423,11 +1423,10 @@ int main(int argc, char** argv) {
         }
 
         // Pass override state from AFD to FCC for proper command blending
-        fcc->setPilotOverrideState(
-            afdm->isPilotOverrideActive(),
-            afdm->isGracefulTransitionInProgress(),
-            afdm->isPilotOverrideActive() ? 1.0 : (afdm->isGracefulTransitionInProgress() ? 0.5 : 0.0)
-        );
+        const OverrideState override_state = afdm->getPilotOverrideTransitionState();
+        fcc->setPilotOverrideState(override_state.is_active,
+                                   override_state.transition_in_progress,
+                                   override_state.transition_progress);
 
         if (state_snapshot && std::chrono::steady_clock::now() >= next_status_report_time) {
             const auto& fused_state = *state_snapshot;

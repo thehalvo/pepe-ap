@@ -298,9 +298,12 @@ private:
     /**
      * @brief Start graceful transition from autopilot to manual control
      * @param detection_method Method used to detect override
+     * @param active_mode Mode supplying automatic control before the override
      * @return Status code indicating success or failure
      */
-    StatusCode startGracefulTransition(OverrideDetectionMethod detection_method);
+    StatusCode startGracefulTransition(OverrideDetectionMethod detection_method,
+                                       AutopilotMode active_mode);
+    void beginTransition(TimePoint now);
     
     /**
      * @brief Update transition progress and blend commands
@@ -311,14 +314,10 @@ private:
     ControlCommands updateTransitionProgress(const ControlCommands& autopilot_commands,
                                            const ControlCommands& pilot_commands);
     
-    /**
-     * @brief Complete transition to manual control
-     * @return Status code indicating success or failure
-     */
-    StatusCode completeTransition();
-
     void updateReleaseEvidence(const PilotInputSample& sample, TimePoint now, bool override_detected);
     bool canReengageAutopilotUnlocked(TimePoint now, const PilotInputSample* latest_sample) const;
+    OverrideState transitionStateAtUnlocked(TimePoint now) const;
+    void synchronizeTransitionStateUnlocked(TimePoint now);
     
     /**
      * @brief Update control input history for rate detection
@@ -362,10 +361,11 @@ private:
     AircraftConfiguration aircraft_config_;
     OverrideDetectionConfig detection_config_;
     OverrideTransitionConfig transition_config_;
+    double transition_start_progress_{0.0};
+    double transition_duration_ms_{0.0};
     
     // Override state
     std::atomic<bool> override_active_;
-    std::atomic<bool> transition_in_progress_;
     OverrideState current_state_{};
 
     struct AxisRelease {

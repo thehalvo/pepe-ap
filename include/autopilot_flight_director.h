@@ -1330,6 +1330,8 @@ public:
      * @return true if transition is in progress, false otherwise
      */
     bool isGracefulTransitionInProgress() const;
+
+    OverrideState getPilotOverrideTransitionState() const;
     
     /**
      * @brief Get pilot override performance metrics
