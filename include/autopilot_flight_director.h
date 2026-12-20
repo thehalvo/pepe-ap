@@ -14,6 +14,7 @@
 #include "flight_phase_state_machine.h"
 #include "aural_alert_system.h"
 #include "mode_status_integrity_validator.h"
+#include "afdm_fcc_command_interface.h"
 #include <atomic>
 #include <chrono>
 #include <exception>
@@ -38,7 +39,6 @@ class ModeTransitionHandler;
 class ModeAnnunciationManager;
 class AuralAlertSystem;
 class FlightControlComputer;
-class AFDMFCCCommandInterface;
 class CoupledGoAroundSystem;
 class AuralAlertTimingValidator;
 class WarningSystem;
@@ -2483,8 +2483,12 @@ private:
     void handleOverrideStateChange(const OverrideState& state);
 
     StatusCode registerSchedulerTasksUnlocked();
+    StatusCode disengageAllUnlocked();
     void unregisterSchedulerTasks();
     bool refreshScheduledState(std::unique_lock<std::mutex>& director_lock);
+    void synchronizeFCCCommunicationLoss();
+    void applyFCCCommunicationLossUnlocked(
+        const AFDMCommunicationLossStatus& status, uint64_t current_authority);
     void invalidateScheduledApprovalUnlocked(const std::string& reason);
     StatusCode validateScheduledStateUnlocked();
     bool hasCurrentSensorValidationUnlocked() const;
@@ -2542,6 +2546,9 @@ private:
     std::function<void(const FlightPhaseChangeEvent&)> flight_phase_change_callback_;
 
     std::shared_ptr<AFDMFCCCommandInterface> fcc_command_interface_;
+    bool fcc_communication_loss_recovery_pending_{false};
+    uint64_t last_fcc_loss_authority_generation_{0U};
+    uint64_t last_fcc_loss_epoch_{0U};
 
     // Flight phase transition history for certification [DR-AFDM-02]
     std::vector<FlightPhaseChangeEvent> flight_phase_history_;

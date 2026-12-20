@@ -74,6 +74,13 @@ struct AFDMFCCCommandMessage {
     uint32_t checksum = 0U;
 };
 
+struct AFDMCommunicationLossStatus {
+    bool latched = false;
+    bool disarm_seen = false;
+    uint64_t authority_generation = 0U;
+    uint64_t epoch = 0U;
+};
+
 class AFDMFCCCommandInterface final {
 public:
     static constexpr uint32_t PROTOCOL_VERSION = 2U;
@@ -211,7 +218,9 @@ private:
         const AFDMGuidanceCommands& commands,
         AutopilotMode active_mode,
         const AFDMFCCCommandContext& context);
-    StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message, uint64_t& authority);
+    StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message, uint64_t& authority,
+                                   Statistics& before_receive);
+    Statistics statisticsLocked() const;
     uint64_t currentAuthority() const;
     StatusCode selectEmergencyBank(const AutopilotFlightDirector* owner, Degrees bank);
     bool permitsEmergencyBank(uint64_t authority, uint64_t sequence, Degrees bank) const;
@@ -223,7 +232,8 @@ private:
     StatusCode receiveOne(AFDMFCCCommandMessage& message,
                           std::chrono::milliseconds timeout,
                           bool use_latest,
-                          uint64_t* authority = nullptr);
+                          uint64_t* authority = nullptr,
+                          Statistics* before_receive = nullptr);
     StatusCode sendTransportFrame(uint32_t frame_type,
                                   const AFDMFCCCommandMessage* message,
                                   uint64_t authority,

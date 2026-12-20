@@ -907,8 +907,9 @@ StatusCode AFDMFCCCommandInterface::receiveLatest(
 
 StatusCode AFDMFCCCommandInterface::receiveLatestForFCC(
     AFDMFCCCommandMessage& message,
-    uint64_t& authority) {
-    return receiveOne(message, std::chrono::milliseconds(0), true, &authority);
+    uint64_t& authority,
+    Statistics& before_receive) {
+    return receiveOne(message, std::chrono::milliseconds(0), true, &authority, &before_receive);
 }
 
 uint64_t AFDMFCCCommandInterface::currentAuthority() const {
@@ -957,6 +958,10 @@ StatusCode AFDMFCCCommandInterface::peek(AFDMFCCCommandMessage& message) const {
 
 AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::getStatistics() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return statisticsLocked();
+}
+
+AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::statisticsLocked() const {
     Statistics result = statistics_;
     result.active = initialized_ && !transport_disconnected_;
     result.queue_depth = queue_size_;
@@ -1173,7 +1178,8 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
     AFDMFCCCommandMessage& message,
     std::chrono::milliseconds timeout,
     bool use_latest,
-    uint64_t* authority) {
+    uint64_t* authority,
+    Statistics* before_receive) {
     if (timeout.count() < 0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
@@ -1194,6 +1200,8 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
         pollTransportLocked();
         expireRemoteAuthorityLocked(std::chrono::steady_clock::now());
     }
+    // Sample silence for the current owner before a queued frame resets the clock.
+    if (before_receive) *before_receive = statisticsLocked();
     // Bind each FCC read to the owner that supplied its queue.
     if (authority) {
         *authority = endpoint_role_ == EndpointRole::FCC_RECEIVER

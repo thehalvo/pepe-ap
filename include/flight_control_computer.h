@@ -21,6 +21,7 @@
 #include "wcet_analysis_tools.h"
 #include "execution_budget.h"
 #include "fcc_safety_event_recorder.h"
+#include "afdm_fcc_command_interface.h"
 #include "protection_command_arbiter.h"
 #include "processor_utilization_meter.h"
 #include "hal/board_support_package.h"
@@ -1002,6 +1003,8 @@ public:
 
     bool isAFDMCommandInterfaceConnected() const;
 
+    AFDMCommunicationLossStatus getAFDMCommunicationLossStatus() const;
+
     StatusCode processAFDMCommandInterface();
 
     /**
@@ -1456,6 +1459,8 @@ private:
     StatusCode startImpl(bool use_rtos_task);
     StatusCode setModeUnlocked(AutopilotMode mode);
     void resetDirectorGuidanceUnlocked(uint64_t authority);
+    void latchAFDMCommunicationLossUnlocked(uint64_t authority);
+    void clearAFDMCommunicationLossUnlocked();
     uint64_t synchronizeDirectorAuthorityUnlocked();
     void capturePendingTargetsUnlocked();
     FMSGuidanceTargets selectedGuidanceUnlocked() const;
@@ -1680,7 +1685,10 @@ private:
     std::shared_ptr<AFDMFCCCommandInterface> afdm_command_interface_;
     std::atomic<uint64_t> afdm_binding_generation_{0};
     uint64_t afdm_authority_generation_{0};
+    uint64_t last_nonzero_afdm_authority_generation_{0};
     uint64_t last_afdm_command_sequence_{0};
+    AFDMCommunicationLossStatus afdm_communication_loss_{};
+    uint64_t afdm_communication_loss_started_us_{0U};
     Degrees emergency_descent_bank_{0.0};
     uint32_t pending_target_capture_{0};
     Degrees autopilot_pitch_guidance_{0.0};

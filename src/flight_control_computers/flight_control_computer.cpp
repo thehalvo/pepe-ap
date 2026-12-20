@@ -5646,8 +5646,10 @@ void FlightControlComputer::setAFDMCommandInterface(
 
     afdm_binding_generation_.fetch_add(1U, std::memory_order_release);
     afdm_command_interface_ = std::move(command_interface);
-    resetDirectorGuidanceUnlocked(
-        afdm_command_interface_ ? afdm_command_interface_->currentAuthority() : 0U);
+    last_nonzero_afdm_authority_generation_ = afdm_command_interface_
+        ? afdm_command_interface_->currentAuthority() : 0U;
+    resetDirectorGuidanceUnlocked(last_nonzero_afdm_authority_generation_);
+    clearAFDMCommunicationLossUnlocked();
 }
 
 void FlightControlComputer::resetDirectorGuidanceUnlocked(uint64_t authority) {
@@ -5687,6 +5689,13 @@ uint64_t FlightControlComputer::synchronizeDirectorAuthorityUnlocked() {
         ? afdm_command_interface_->currentAuthority() : 0U;
     if (authority != afdm_authority_generation_) {
         resetDirectorGuidanceUnlocked(authority);
+        if (authority != 0U) {
+            last_nonzero_afdm_authority_generation_ = authority;
+            if (afdm_communication_loss_.latched &&
+                authority > afdm_communication_loss_.authority_generation) {
+                clearAFDMCommunicationLossUnlocked();
+            }
+        }
     }
     return authority;
 }
@@ -5722,6 +5731,11 @@ bool FlightControlComputer::isAFDMCommandInterfaceConnected() const {
     return afdm_command_interface_ != nullptr;
 }
 
+AFDMCommunicationLossStatus FlightControlComputer::getAFDMCommunicationLossStatus() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return afdm_communication_loss_;
+}
+
 StatusCode FlightControlComputer::processAFDMCommandInterface() {
     AP_REQUIREMENT_TRACE("FR-FCC-05", "Apply mode and target selections without adopting surface commands");
     AP_REQUIREMENT_TRACE("IR-FCC-03", "Check ownership of each mode command");
@@ -5734,30 +5748,31 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
 
     AFDMFCCCommandMessage message;
     uint64_t authority = 0U;
-    const StatusCode receive_status = command_interface->receiveLatestForFCC(message, authority);
+    AFDMFCCCommandInterface::Statistics stats;
+    const auto receive_status = command_interface->receiveLatestForFCC(message, authority, stats);
     const uint64_t current_authority = synchronizeDirectorAuthorityUnlocked();
-    if (isInSafeState() && safe_state_behavior_.disengage_autopilot) {
-        // Discard selections received while automatic control is inhibited.
-        return StatusCode::OK;
-    }
     if (current_authority != authority) {
         pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
         return StatusCode::ERROR_ACCESS_DENIED;
     }
-    if (receive_status == StatusCode::ERROR_TIMEOUT) {
-        const auto stats = command_interface->getStatistics();
-        // Silence from the same owner preserves its selected references.
-        pilot_input_metrics_["afdm_command_interface_queue_timeouts"] += 1.0;
-        const bool was_silent = pilot_input_metrics_[
-            "afdm_command_interface_stream_silent"] != 0.0;
-        pilot_input_metrics_["afdm_command_interface_stream_silent"] =
-            stats.receive_stream_silent ? 1.0 : 0.0;
+
+    const bool silent = stats.receive_stream_silent && last_nonzero_afdm_authority_generation_ != 0U;
+    if (silent && (!afdm_communication_loss_.latched || afdm_communication_loss_.disarm_seen)) {
+        latchAFDMCommunicationLossUnlocked(last_nonzero_afdm_authority_generation_);
+        pilot_input_metrics_["afdm_command_interface_stream_silence_events"] += 1.0;
+    }
+    if (silent || receive_status == StatusCode::ERROR_TIMEOUT) {
+        pilot_input_metrics_["afdm_command_interface_stream_silent"] = silent ? 1.0 : 0.0;
         pilot_input_metrics_["afdm_command_interface_stream_silence_duration_ms"] =
             static_cast<double>(stats.receive_silence_duration_ms);
-        if (stats.receive_stream_silent && !was_silent) {
-            pilot_input_metrics_["afdm_command_interface_stream_silence_events"] += 1.0;
-        }
+    }
+    if (receive_status == StatusCode::ERROR_TIMEOUT) {
+        pilot_input_metrics_["afdm_command_interface_queue_timeouts"] += 1.0;
         return receive_status;
+    }
+    if (isInSafeState() && safe_state_behavior_.disengage_autopilot) {
+        // Discard selections received while automatic control is inhibited.
+        return StatusCode::OK;
     }
     if (receive_status != StatusCode::OK) {
         if (command_interface->isTransportEndpoint() &&
@@ -5776,6 +5791,29 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     }
 
     const AutopilotMode active_mode = static_cast<AutopilotMode>(message.active_mode);
+    const bool mode_status_valid =
+        (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
+    const bool loss_disarm_frame = afdm_communication_loss_.latched &&
+                                   active_mode == AutopilotMode::NONE;
+    if (afdm_communication_loss_.latched) {
+        const auto now_us = AFDMFCCCommandInterface::timePointToMicroseconds(
+            std::chrono::steady_clock::now());
+        const bool fresh = message.timestamp_us > afdm_communication_loss_started_us_ &&
+                           message.timestamp_us <= now_us;
+        const bool engaged = (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
+        const auto none = static_cast<uint32_t>(AutopilotMode::NONE);
+        const bool disarmed = !engaged && !message.autothrottle_engaged &&
+            !message.mode_transition_in_progress &&
+            (message.flags & AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE) == 0U &&
+            message.active_vertical_mode == none && message.active_lateral_mode == none &&
+            message.armed_vertical_mode == none && message.armed_lateral_mode == none;
+        const bool permitted = loss_disarm_frame
+            ? disarmed : afdm_communication_loss_.disarm_seen && engaged;
+        if (!fresh || !mode_status_valid || !permitted) {
+            pilot_input_metrics_["afdm_command_interface_rejected_reengagements"] += 1.0;
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+    }
     Degrees pitch = message.guidance_commands.pitch;
     if (active_mode == AutopilotMode::GO_AROUND) {
         const auto reference = selectFCCGoAroundReference(
@@ -5788,7 +5826,18 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         }
         pitch = reference.pitch_deg;
     }
-    pending_target_capture_ &= ~message.flags;
+    if (loss_disarm_frame) {
+        afdm_communication_loss_.disarm_seen = true;
+        afdm_communication_loss_started_us_ = message.timestamp_us;
+        pilot_input_metrics_["afdm_command_interface_loss_disarm_frames"] += 1.0;
+        capturePendingTargetsUnlocked();
+    } else {
+        if (afdm_communication_loss_.latched) {
+            clearAFDMCommunicationLossUnlocked();
+            pilot_input_metrics_["afdm_command_interface_communication_loss_recoveries"] += 1.0;
+        }
+        pending_target_capture_ &= ~message.flags;
+    }
     // Only mode and guidance are inputs. Surface authority stays in the FCC.
     current_mode_ = active_mode;
     last_afdm_command_sequence_ = message.sequence_number;
@@ -5798,8 +5847,6 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
     pilot_input_metrics_[
         "afdm_command_interface_stream_silence_duration_ms"] = 0.0;
-    const bool mode_status_valid =
-        (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
     afdm_mode_status_valid_ = mode_status_valid;
     afdm_autopilot_engaged_ =
         (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
@@ -5828,27 +5875,53 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
         armed_vertical_mode_ = AutopilotMode::NONE;
         afdm_current_flight_phase_ = current_state_.flight_phase;
     }
-    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U &&
-        std::isfinite(message.target_altitude_ft)) {
-        target_altitude_ = message.target_altitude_ft;
-    }
-    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) != 0U &&
-        std::isfinite(message.target_heading_deg)) {
-        target_heading_ = message.target_heading_deg;
-    }
-    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID) != 0U &&
-        std::isfinite(message.target_vertical_speed_fpm)) {
-        target_vertical_speed_ = message.target_vertical_speed_fpm;
-    }
-    if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID) != 0U &&
-        std::isfinite(message.target_airspeed_kts)) {
-        target_airspeed_ = message.target_airspeed_kts;
+    if (!loss_disarm_frame) {
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U &&
+            std::isfinite(message.target_altitude_ft)) {
+            target_altitude_ = message.target_altitude_ft;
+        }
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) != 0U &&
+            std::isfinite(message.target_heading_deg)) {
+            target_heading_ = message.target_heading_deg;
+        }
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID) != 0U &&
+            std::isfinite(message.target_vertical_speed_fpm)) {
+            target_vertical_speed_ = message.target_vertical_speed_fpm;
+        }
+        if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID) != 0U &&
+            std::isfinite(message.target_airspeed_kts)) {
+            target_airspeed_ = message.target_airspeed_kts;
+        }
     }
     pilot_input_metrics_["afdm_command_interface_receives"] += 1.0;
     pilot_input_metrics_["last_afdm_command_sequence"] =
         static_cast<double>(message.sequence_number);
 
     return StatusCode::OK;
+}
+
+void FlightControlComputer::latchAFDMCommunicationLossUnlocked(uint64_t authority) {
+    if (authority == 0U) return;
+
+    resetDirectorGuidanceUnlocked(afdm_authority_generation_);
+    afdm_communication_loss_.latched = true;
+    afdm_communication_loss_.disarm_seen = false;
+    afdm_communication_loss_.authority_generation = authority;
+    afdm_communication_loss_started_us_ = AFDMFCCCommandInterface::timePointToMicroseconds(
+        std::chrono::steady_clock::now());
+    if (afdm_communication_loss_.epoch < std::numeric_limits<uint64_t>::max()) {
+        ++afdm_communication_loss_.epoch;
+    }
+    pilot_input_metrics_["afdm_command_interface_communication_losses"] += 1.0;
+    pilot_input_metrics_["afdm_command_interface_communication_loss_latched"] = 1.0;
+}
+
+void FlightControlComputer::clearAFDMCommunicationLossUnlocked() {
+    const auto epoch = afdm_communication_loss_.epoch;
+    afdm_communication_loss_ = {};
+    afdm_communication_loss_.epoch = epoch;
+    afdm_communication_loss_started_us_ = 0U;
+    pilot_input_metrics_["afdm_command_interface_communication_loss_latched"] = 0.0;
 }
 
 // Set pilot override state from Autopilot Flight Director
@@ -6023,7 +6096,8 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     // configured blend for the next engagement.
     const bool disengaged = current_mode_ == AutopilotMode::NONE ||
                             (afdm_mode_status_valid_ && !afdm_autopilot_engaged_);
-    const bool transferring_to_pilot = pilot_input_state_.override_active &&
+    const bool transferring_to_pilot = !afdm_communication_loss_.latched &&
+        pilot_input_state_.override_active &&
         pilot_input_state_.transition_in_progress && voted_commands.valid &&
         pilot_input_state_.integration_mode == PilotInputIntegrationMode::BLENDED;
     const auto mode = disengaged && !transferring_to_pilot

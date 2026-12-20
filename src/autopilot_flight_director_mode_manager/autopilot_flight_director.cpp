@@ -869,12 +869,20 @@ bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>
     // Never hold the director lock while entering the FCC. A configured
     // source that expired or rejected its input cannot fall back to a cache.
     const auto source = *scheduler_state_source_;
+    const auto command_interface = fcc_command_interface_;
     director_lock.unlock();
     std::optional<AircraftState> current;
+    AFDMCommunicationLossStatus communication_loss;
+    uint64_t current_authority = 0U;
     if (const auto fcc = source.lock()) {
         current = fcc->getPublishedAircraftState();
+        communication_loss = fcc->getAFDMCommunicationLossStatus();
     }
+    if (command_interface) current_authority = command_interface->currentAuthority();
     director_lock.lock();
+    if (command_interface == fcc_command_interface_) {
+        applyFCCCommunicationLossUnlocked(communication_loss, current_authority);
+    }
     if (!current || !sensor_input_validator_ ||
         !sensor_input_validator_->isSampleCurrent(*current)) {
         invalidateScheduledApprovalUnlocked("No fresh accepted aircraft publication");
@@ -897,6 +905,48 @@ bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>
         scheduler_validation_.reset();
     }
     return AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_);
+}
+
+void AutopilotFlightDirector::synchronizeFCCCommunicationLoss() {
+    std::shared_ptr<const FlightControlComputer> source;
+    std::shared_ptr<AFDMFCCCommandInterface> command_interface;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (scheduler_state_source_) source = scheduler_state_source_->lock();
+        command_interface = fcc_command_interface_;
+    }
+    if (!source || !command_interface) return;
+
+    const AFDMCommunicationLossStatus status = source->getAFDMCommunicationLossStatus();
+    const uint64_t current_authority = command_interface->currentAuthority();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (fcc_command_interface_ == command_interface) {
+        applyFCCCommunicationLossUnlocked(status, current_authority);
+    }
+}
+
+void AutopilotFlightDirector::applyFCCCommunicationLossUnlocked(
+    const AFDMCommunicationLossStatus& status, uint64_t current_authority) {
+    if (!status.latched || status.authority_generation == 0U ||
+        status.epoch == 0U || status.authority_generation != current_authority) {
+        return;
+    }
+    if (last_fcc_loss_authority_generation_ == status.authority_generation &&
+        last_fcc_loss_epoch_ >= status.epoch) {
+        if (last_fcc_loss_epoch_ == status.epoch && status.disarm_seen) {
+            fcc_communication_loss_recovery_pending_ = false;
+        }
+        return;
+    }
+
+    const StatusCode disengage_status = disengageAllUnlocked();
+    fcc_communication_loss_recovery_pending_ = true;
+    last_fcc_loss_authority_generation_ = status.authority_generation;
+    last_fcc_loss_epoch_ = status.epoch;
+    timing_metrics_["director_communication_loss_events"] += 1.0;
+    if (disengage_status != StatusCode::OK) {
+        timing_metrics_["director_communication_loss_fms_failures"] += 1.0;
+    }
 }
 
 StatusCode AutopilotFlightDirector::validateScheduledStateUnlocked() {
@@ -1035,6 +1085,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         return scheduler_result;
     }
 
+    synchronizeFCCCommunicationLoss();
     std::lock_guard<std::mutex> lock(mutex_);
     return processInputsUnlocked(state, pilot_input, false);
 }
@@ -1548,12 +1599,14 @@ bool AutopilotFlightDirector::beginModeSelectionUnlocked(
     AutopilotMode mode, std::unique_lock<std::mutex>& lock) {
     const auto request = ++mode_request_sequence_;
     pending_mode_request_ = {};
-    if (mode == AutopilotMode::NONE || !scheduler_state_source_) {
-        return true;
+    if (mode != AutopilotMode::NONE && scheduler_state_source_) {
+        // Reading the FCC releases the director lock. A disconnect or a newer
+        // selection during that read takes precedence over this request.
+        if (!refreshScheduledState(lock) || request != mode_request_sequence_) {
+            return false;
+        }
     }
-    // Reading the FCC releases the director lock. A disconnect or a newer
-    // selection during that read takes precedence over this request.
-    return refreshScheduledState(lock) && request == mode_request_sequence_;
+    return mode == AutopilotMode::NONE || !fcc_communication_loss_recovery_pending_;
 }
 
 StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
@@ -1574,6 +1627,9 @@ StatusCode AutopilotFlightDirector::selectMode(AutopilotMode mode) {
 
 StatusCode AutopilotFlightDirector::engageModeUnlocked(
     AutopilotMode mode, bool explicit_pilot_selection) {
+    if (mode != AutopilotMode::NONE && fcc_communication_loss_recovery_pending_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
     if (mode == AutopilotMode::GO_AROUND && !go_around_reference_.valid()) {
         return StatusCode::ERROR_DATA_INVALID;
     }
@@ -1960,7 +2016,12 @@ StatusCode AutopilotFlightDirector::requestModeChange(AutopilotMode mode) {
 }
 
 StatusCode AutopilotFlightDirector::armMode(AutopilotMode mode) {
+    synchronizeFCCCommunicationLoss();
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (fcc_communication_loss_recovery_pending_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
     
     // Cannot arm NONE mode
     if (mode == AutopilotMode::NONE) {
@@ -1991,14 +2052,14 @@ StatusCode AutopilotFlightDirector::disarmMode(AutopilotMode mode) {
 
 StatusCode AutopilotFlightDirector::disengageAll() {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    return disengageAllUnlocked();
+}
+
+StatusCode AutopilotFlightDirector::disengageAllUnlocked() {
     // Store the previous mode for notification
     AutopilotMode previous_mode = active_mode_;
 
     const StatusCode fms_status = configureFMSMode(AutopilotMode::NONE);
-    if (fms_status != StatusCode::OK) {
-        return fms_status;
-    }
 
     // Set active mode to NONE
     setActiveModeUnlocked(AutopilotMode::NONE);
@@ -2019,8 +2080,8 @@ StatusCode AutopilotFlightDirector::disengageAll() {
     
     // Notify of mode change
     notifyModeChange(previous_mode, AutopilotMode::NONE);
-    
-    return StatusCode::OK;
+
+    return fms_status;
 }
 
 bool AutopilotFlightDirector::isModeActive(AutopilotMode mode) const {
@@ -4247,6 +4308,9 @@ StatusCode AutopilotFlightDirector::setFCCCommandInterface(
         }
     }
     fcc_command_interface_ = std::move(command_interface);
+    fcc_communication_loss_recovery_pending_ = false;
+    last_fcc_loss_authority_generation_ = 0U;
+    last_fcc_loss_epoch_ = 0U;
     return StatusCode::OK;
 }
 
@@ -4310,6 +4374,7 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     const ControlCommands& commands,
     AutopilotMode active_mode,
     const AutopilotState& state) {
+    synchronizeFCCCommunicationLoss();
     std::shared_ptr<AFDMFCCCommandInterface> command_interface;
     {
         std::lock_guard<std::mutex> lock(mutex_);
