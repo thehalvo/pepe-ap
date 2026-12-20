@@ -171,6 +171,7 @@ StatusCode DataFusionManager::initialize() {
     }
     
     initialized_ = all_initialized;
+    nominal_independent_pair_published_ = false;
     state_publisher_.reset();
     
     return all_initialized ? StatusCode::OK : StatusCode::ERROR_GENERAL;
@@ -300,6 +301,8 @@ StatusCode DataFusionManager::updateWithIndependentSources(
             filters_[filter_index]->isValid()) {
             const AircraftState state =
                 filters_[filter_index]->getFilteredState();
+            const bool filter_state_current = !bus_probes ||
+                state.timestamp == filter_input.timestamp;
             const double configured_weight = filter_index < configured_weights.size()
                 ? configured_weights[filter_index]
                 : 1.0;
@@ -307,7 +310,7 @@ StatusCode DataFusionManager::updateWithIndependentSources(
                 filters_[filter_index]->getFusionWeight();
             const double weight = configured_weight * filter_weight *
                                   stateQuality(state);
-            if (std::isfinite(weight) && weight > 0.0) {
+            if (filter_state_current && std::isfinite(weight) && weight > 0.0) {
                 states.push_back(state);
                 weights.push_back(weight);
                 accepted_inputs.push_back(filter_input);
@@ -321,11 +324,65 @@ StatusCode DataFusionManager::updateWithIndependentSources(
         }
     }
 
+    const auto filters_complete = std::chrono::steady_clock::now();
     if (states.empty()) {
-        return first_filter_error;
+        const auto previous_publication = state_publisher_.getLatestPublication();
+        if (!bus_probes || source_inputs.size() != 2 || filters_.size() != 2 ||
+            source_inputs[0].source_id.empty() || source_inputs[1].source_id.empty() ||
+            source_inputs[0].source_id == source_inputs[1].source_id ||
+            !nominal_independent_pair_published_ || !previous_publication) {
+            return first_filter_error;
+        }
+
+        std::optional<std::size_t> selected;
+        double selected_quality = 0.0;
+        double fallback_weight = 0.0;
+        for (std::size_t index = 0; index < source_inputs.size(); ++index) {
+            const auto& channel = source_inputs[index];
+            const auto& sample = channel.sensor_data;
+            const double configured_weight = index < configured_weights.size()
+                ? configured_weights[index] : 1.0;
+            if (!channel.valid || !std::isfinite(configured_weight) || configured_weight <= 0.0 ||
+                AircraftStatePublisher::validateControlSource(
+                    sample, channel.source_id, filters_complete) != StatusCode::OK) {
+                continue;
+            }
+            const double weight = configured_weight * stateQuality(sample.state);
+            if (!std::isfinite(weight) || weight <= 0.0) continue;
+            const double quality = configured_weight *
+                std::min(sample.signalQuality, sample.fusion_metadata.quality_factor);
+            if (selected) {
+                const auto& prior = source_inputs[*selected];
+                if (!AircraftStatePublisher::criticalMeasurementsAgree(
+                        prior.sensor_data.state, sample.state)) {
+                    return StatusCode::ERROR_SENSOR_FAILURE;
+                }
+                if (sample.timestamp < prior.sensor_data.timestamp ||
+                    (sample.timestamp == prior.sensor_data.timestamp &&
+                     (quality < selected_quality ||
+                      (quality == selected_quality && channel.source_id > prior.source_id)))) {
+                    continue;
+                }
+            }
+            selected = index;
+            selected_quality = quality;
+            fallback_weight = weight;
+        }
+        if (!selected) return first_filter_error;
+
+        SensorData selected_input = source_inputs[*selected].sensor_data;
+        if (selected_input.timestamp <= previous_publication->state.timestamp) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        if (hasGPSAccuracyViolation(selected_input)) {
+            rejectGPSInput(selected_input);
+        }
+        states.push_back(selected_input.state);
+        weights.push_back(fallback_weight);
+        accepted_inputs.push_back(selected_input);
+        accepted_buses[*selected] = true;
     }
 
-    const auto filters_complete = std::chrono::steady_clock::now();
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     combined_state.timestamp = accepted_inputs.front().timestamp;
@@ -359,7 +416,13 @@ StatusCode DataFusionManager::updateWithIndependentSources(
     applyStateQuality(fused_metadata, combined_state);
     fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
 
-    return validateAndPublish(combined_state, fused_metadata, states, update_start, filters_complete);
+    const StatusCode publication_status = validateAndPublish(
+        combined_state, fused_metadata, states, update_start, filters_complete);
+    if (publication_status == StatusCode::OK && bus_probes &&
+        accepted_buses[0] && accepted_buses[1]) {
+        nominal_independent_pair_published_ = true;
+    }
+    return publication_status;
 }
 
 StatusCode DataFusionManager::validateAndPublish(

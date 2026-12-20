@@ -34,6 +34,8 @@ public:
     void reset();
 
     static bool hasValidCriticalSensors(const AircraftState& state);
+    static bool criticalMeasurementsAgree(
+        const AircraftState& first, const AircraftState& second);
     static StatusCode validateControlSource(const SensorData& sample,
                                            const std::string& source_id,
                                            TimePoint now);

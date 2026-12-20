@@ -142,6 +142,23 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .priority = ReversionPriority::EMERGENCY
     });
 
+    for (uint8_t mode_value = 1;
+         mode_value < static_cast<uint8_t>(AutopilotMode::NUM_MODES);
+         ++mode_value) {
+        const auto mode = static_cast<AutopilotMode>(mode_value);
+        registerReversionRule({
+            .from_mode = mode,
+            .to_mode = AutopilotMode::NONE,
+            .failure_type = SystemFailureType::AIRCRAFT_STATE_UNAVAILABLE,
+            .min_severity = FailureSeverity::HAZARDOUS,
+            .condition_check = [](const AircraftState&) { return true; },
+            .reversion_reason = "Aircraft state unavailable, disengaging autopilot",
+            .requires_pilot_notification = true,
+            .max_reversion_time = std::chrono::milliseconds(100),
+            .priority = ReversionPriority::EMERGENCY
+        });
+    }
+
     // Control Surface Failure Reversions
     registerReversionRule({
         .from_mode = AutopilotMode::HEADING_HOLD,

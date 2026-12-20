@@ -27,7 +27,8 @@ enum class SystemFailureType : uint8_t {
     HYDRAULIC_FAILURE,      // Hydraulic system failure
     COMMUNICATION_FAILURE,  // Datalink or radio failure
     ENVELOPE_VIOLATION,     // Flight envelope protection activated
-    COMPUTATIONAL_FAILURE   // FCC or computational overload
+    COMPUTATIONAL_FAILURE,  // FCC or computational overload
+    AIRCRAFT_STATE_UNAVAILABLE
 };
 
 /**

@@ -968,14 +968,33 @@ StatusCode AutopilotFlightDirector::validateScheduledStateUnlocked() {
 }
 
 void AutopilotFlightDirector::runScheduledModeManager() {
-    StatusCode result;
+    StatusCode result = StatusCode::OK;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (scheduler_state_source_ && pending_mode_request_.is_pending &&
-            refreshScheduledState(lock)) {
-            validateScheduledStateUnlocked();
+        if (scheduler_state_source_) {
+            const bool valid_state = refreshScheduledState(lock) &&
+                validateScheduledStateUnlocked() == StatusCode::OK;
+            if (!valid_state && active_mode_ != AutopilotMode::NONE) {
+                if (mode_reversion_manager_ && mode_reversion_manager_initialized_) {
+                    const auto start = std::chrono::steady_clock::now();
+                    const auto status = mode_reversion_manager_->executeReversion(
+                        active_mode_, AutopilotMode::NONE,
+                        SystemFailureType::AIRCRAFT_STATE_UNAVAILABLE, FailureSeverity::HAZARDOUS);
+                    result = recordReversionResultUnlocked(
+                        status, AutopilotMode::NONE, start, std::chrono::milliseconds(100));
+                } else {
+                    result = disengageAllUnlocked();
+                }
+            } else if (!valid_state && (pending_mode_request_.is_pending ||
+                       std::any_of(armed_modes_.begin(), armed_modes_.end(),
+                                   [](const auto& mode) { return mode.second; }))) {
+                result = disengageAllUnlocked();
+            }
         }
-        result = processTimingEnforcementUnlocked();
+        const StatusCode timing_result = processTimingEnforcementUnlocked();
+        if (result == StatusCode::OK) {
+            result = timing_result;
+        }
     }
     if (result != StatusCode::OK) {
         AP_LOG_WARNING(
@@ -1381,35 +1400,7 @@ StatusCode AutopilotFlightDirector::executeModeReversionTransition(
     }
 
     if (to_mode == AutopilotMode::NONE) {
-        const StatusCode fms_status = configureFMSMode(AutopilotMode::NONE);
-        if (fms_status != StatusCode::OK) {
-            return fms_status;
-        }
-
-        if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
-            mode_transition_handler_->abortTransition("A new mode transition was requested");
-        }
-
-        if (handover_state_.handover_in_progress) {
-            if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-                handover_validator_->abortHandover("A new mode transition was requested");
-            }
-            handover_state_.handover_in_progress = false;
-        }
-
-        setActiveModeUnlocked(AutopilotMode::NONE);
-        mode_transition_has_occurred_ = true;
-        last_mode_change_time_ = std::chrono::steady_clock::now();
-
-        for (auto& pair : armed_modes_) {
-            pair.second = false;
-        }
-        for (auto& pair : mode_annunciations_) {
-            updateModeAnnunciation(pair.first, false, false);
-        }
-
-        notifyModeChange(from_mode, AutopilotMode::NONE);
-        return StatusCode::OK;
+        return disengageAllUnlocked();
     }
 
     return performTransition(to_mode);
@@ -1452,23 +1443,20 @@ StatusCode AutopilotFlightDirector::checkModeReversionUnlocked(
         candidate.triggering_failure,
         candidate.failure_severity,
         state);
-    const auto elapsed = std::chrono::steady_clock::now() - start_time;
-    const double elapsed_ms =
-        std::chrono::duration<double, std::milli>(elapsed).count();
-    timing_metrics_["last_mode_reversion_time_ms"] = elapsed_ms;
+    return recordReversionResultUnlocked(result, candidate.target_mode, start_time, candidate.max_time);
+}
 
-    if (elapsed_ms > static_cast<double>(candidate.max_time.count())) {
+StatusCode AutopilotFlightDirector::recordReversionResultUnlocked(
+    StatusCode result, AutopilotMode target, TimePoint start, std::chrono::milliseconds limit) {
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(elapsed).count();
+    timing_metrics_["last_mode_reversion_time_ms"] = elapsed_ms;
+    if (elapsed > limit) {
         timing_metrics_["mode_reversion_timing_violations"] += 1.0;
     }
-
-    if (result != StatusCode::OK) {
+    if (result != StatusCode::OK || active_mode_ != target) {
         timing_metrics_["mode_reversion_failures"] += 1.0;
-        return result;
-    }
-
-    if (active_mode_ != candidate.target_mode) {
-        timing_metrics_["mode_reversion_failures"] += 1.0;
-        return StatusCode::ERROR_GENERAL;
+        return result != StatusCode::OK ? result : StatusCode::ERROR_GENERAL;
     }
 
     timing_metrics_["automatic_mode_reversions"] += 1.0;

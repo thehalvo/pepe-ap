@@ -44,6 +44,52 @@ StatusCode sendVelocity(avionics::ARINC429Interface& bus, uint8_t label, float k
         avionics::ARINC429Interface::encodeFloatToARINC429(knots, scale));
 }
 
+class RuntimeFailureFusionFilter final : public DataFusionFilter {
+public:
+    explicit RuntimeFailureFusionFilter(unsigned successful_updates = 1)
+        : successful_updates_(successful_updates) {}
+    StatusCode initialize() override { return StatusCode::OK; }
+    void reset() override { calls_ = 0; }
+    StatusCode update(const SensorData& sensor_data) override {
+        if (calls_++ >= successful_updates_) return StatusCode::ERROR_SENSOR_FAILURE;
+        state_ = sensor_data.state;
+        state_.timestamp = sensor_data.timestamp;
+        return StatusCode::OK;
+    }
+    AircraftState getFilteredState() const override { return state_; }
+    bool isValid() const override { return true; }
+
+private:
+    unsigned successful_updates_;
+    unsigned calls_ = 0;
+    AircraftState state_;
+};
+
+class StaleControlFusionFilter final : public DataFusionFilter {
+public:
+    StatusCode initialize() override { return StatusCode::OK; }
+    void reset() override {
+        calls_ = 0;
+        state_ = {};
+    }
+    StatusCode update(const SensorData& sensor_data) override {
+        state_ = sensor_data.state;
+        if (calls_++ == 0) {
+            state_.timestamp = sensor_data.timestamp;
+        } else {
+            state_.timestamp = sensor_data.timestamp - 100ms;
+            state_.airspeed = 50.0;
+        }
+        return StatusCode::OK;
+    }
+    AircraftState getFilteredState() const override { return state_; }
+    bool isValid() const override { return true; }
+
+private:
+    unsigned calls_ = 0;
+    AircraftState state_;
+};
+
 class FCCPublishedStateTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -1331,7 +1377,7 @@ struct SchedulerLifetime {
 };
 
 TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyOfPilotUpdates) {
-    RecordProperty("requirements", "FR-FCC-02 FR-FCC-05 FR-FCC-06 FR-AFDM-07 IR-AFDM-06 DR-AFDM-03");
+    RecordProperty("requirements", "FR-FCC-02 FR-FCC-05 FR-FCC-06 FR-AFDM-07 FR-AFDM-08 IR-AFDM-06 DR-AFDM-03");
     auto fcc = std::make_shared<FlightControlComputer>(config);
     ASSERT_EQ(fcc->initialize(), StatusCode::OK);
     auto link = std::make_shared<AFDMFCCCommandInterface>();
@@ -1400,18 +1446,35 @@ TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyO
     ASSERT_NO_FATAL_FAILURE(feed(250ms, true));
     EXPECT_GT(link->getStatistics().published_messages, blocked);
     EXPECT_GT(director.getTimingMetrics().at("pilot_override_time_ms"), 0.0);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    const auto previous_reversions = director.getModeReversionHistory().size();
 
     const auto expires = publication.state.oldest_contributing_sample +
                          FlightControlComputer::maximum_publication_age;
     std::this_thread::sleep_until(expires + 10ms);
     EXPECT_FALSE(fcc->getPublishedAircraftState());
     const auto expired = link->getStatistics().published_messages;
-    pilot.elevator = 0.9;
-    pilot.aileron = 0.9;
-    ASSERT_EQ(director.updateScheduledPilotInput(pilot), StatusCode::OK);
     std::this_thread::sleep_for(150ms);
     EXPECT_EQ(link->getStatistics().published_messages, expired);
     EXPECT_FALSE(director.areSensorInputsValid());
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+    const auto loss_reversions = director.getModeReversionHistory();
+    ASSERT_EQ(loss_reversions.size(), previous_reversions + 1U);
+    EXPECT_EQ(loss_reversions.back().from_mode, AutopilotMode::GO_AROUND);
+    EXPECT_EQ(loss_reversions.back().failure_type,
+              SystemFailureType::AIRCRAFT_STATE_UNAVAILABLE);
+    EXPECT_TRUE(loss_reversions.back().successful);
+
+    ASSERT_NO_FATAL_FAILURE(feed(80ms, false));
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+    EXPECT_EQ(director.getModeReversionHistory().size(), loss_reversions.size());
+
+    pilot.elevator = 0.9;
+    pilot.aileron = 0.9;
+    ASSERT_EQ(director.updateScheduledPilotInput(pilot), StatusCode::OK);
+    std::this_thread::sleep_for(50ms);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
     EXPECT_GT(director.getOverrideMetrics().at("override_count"), 0.0);
     EXPECT_TRUE(stopRTOS());
 }
@@ -1806,6 +1869,130 @@ TEST_F(FCCPublishedStateTest, LosingTheNewestSourceCannotRepublishAnOlderSurvivo
     EXPECT_EQ(publication.state.timestamp, channels[0].timestamp);
     EXPECT_EQ(publication.state.oldest_contributing_sample, channels[0].timestamp);
     EXPECT_EQ(publication.metadata.contributing_sources, std::vector<std::string>{sources[0]});
+}
+
+TEST_F(FCCPublishedStateTest, FilterFailurePublishesOnlyFreshValidatedAgreeingSource) {
+    RecordProperty("requirements", "FR-AFDM-08 FR-FCC-02 IR-FCC-05 SR-FCC-05 FR-SIF-06");
+    for (auto& channel : channels) channel.state.flight_phase = FlightPhase::APPROACH;
+
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->setMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    fcc->setTargets(1352.0, 90.0);
+    auto director_link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(director_link->initialize(), StatusCode::OK);
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(director_link), StatusCode::OK);
+    ASSERT_EQ(director.setScheduledAircraftStateSource(fcc), StatusCode::OK);
+
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+
+    DataFusionManager failed_filter_fusion;
+    ASSERT_EQ(failed_filter_fusion.addFilter(
+                  std::make_unique<RuntimeFailureFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(failed_filter_fusion.addFilter(
+                  std::make_unique<RuntimeFailureFusionFilter>(2)), StatusCode::OK);
+    ASSERT_EQ(failed_filter_fusion.initialize(), StatusCode::OK);
+    const std::vector<DataFusionManager::SensorChannelInput> startup_inputs{
+        {sources[0], channels[0], true, "left_vane"},
+        {sources[1], channels[1], true, "right_vane"}};
+    ASSERT_EQ(failed_filter_fusion.updateWithIndependentSources(startup_inputs), StatusCode::OK);
+    ASSERT_EQ(failed_filter_fusion.getLatestPublishedState()->metadata.contributing_sources.size(), 2U);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    std::vector<DataFusionManager::SensorChannelInput> inputs{
+        {sources[0], channels[0], false, "left_vane"},
+        {sources[1], channels[1], true, "right_vane"}};
+    ASSERT_EQ(failed_filter_fusion.updateWithIndependentSources(inputs), StatusCode::OK);
+    const auto single_source = failed_filter_fusion.getLatestPublishedState();
+    ASSERT_TRUE(single_source);
+    ASSERT_EQ(single_source->metadata.contributing_sources.size(), 1U);
+    EXPECT_EQ(single_source->metadata.contributing_sources.front(), sources[1]);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    inputs = {{sources[0], channels[0], false, "left_vane"},
+              {sources[1], channels[1], true, "right_vane"}};
+    const std::vector<SensorData> runtime_channels{channels[0], channels[1]};
+    ASSERT_EQ(failed_filter_fusion.updateWithIndependentSources(inputs), StatusCode::OK);
+    const auto degraded = failed_filter_fusion.getLatestPublishedState();
+    ASSERT_TRUE(degraded);
+    ASSERT_TRUE(AircraftStatePublisher::isFreshForControl(degraded->state));
+    ASSERT_TRUE(AircraftStatePublisher::isValidPublication(
+        degraded->state, degraded->metadata));
+    ASSERT_TRUE(AircraftStatePublisher::hasValidCriticalSensors(degraded->state));
+    EXPECT_TRUE(degraded->metadata.degraded);
+    ASSERT_EQ(degraded->metadata.contributing_sources.size(), 1U);
+    EXPECT_EQ(degraded->metadata.contributing_sources.front(), sources[1]);
+    EXPECT_EQ(degraded->metadata.rejected_sources, std::vector<std::string>{sources[0]});
+    EXPECT_EQ(degraded->state.sensor_status.countValidPhysicalAoASensors(), 1);
+    EXPECT_TRUE(degraded->state.sensor_status.aoa_degraded);
+    EXPECT_TRUE(degraded->state.sensor_status.airspeed_degraded);
+    EXPECT_EQ(degraded->state.timestamp, channels[1].timestamp);
+    EXPECT_EQ(degraded->state.oldest_contributing_sample, channels[1].timestamp);
+
+    ASSERT_EQ(fcc->updatePublishedAircraftState(*degraded, runtime_channels), StatusCode::OK);
+    const auto accepted = fcc->getPublishedAircraftState();
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(accepted->timestamp, degraded->state.timestamp);
+    EXPECT_TRUE(accepted->sensor_status.aoa_degraded);
+    EXPECT_TRUE(accepted->sensor_status.airspeed_degraded);
+    EXPECT_TRUE(fcc->evaluateSimulationCommands().valid);
+
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::GO_AROUND);
+    EXPECT_GT(director.getSensorValidationStatistics().successful_validations, 0U);
+
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    inputs = {{sources[0], channels[0], false, "left_vane"},
+              {sources[1], channels[1], true, "right_vane"}};
+    ASSERT_EQ(failed_filter_fusion.updateWithIndependentSources(inputs), StatusCode::OK);
+    const auto consecutive_degraded = failed_filter_fusion.getLatestPublishedState();
+    ASSERT_TRUE(consecutive_degraded);
+    EXPECT_GT(consecutive_degraded->state.timestamp, degraded->state.timestamp);
+    EXPECT_EQ(consecutive_degraded->metadata.contributing_sources,
+              std::vector<std::string>{sources[1]});
+    EXPECT_EQ(failed_filter_fusion.updateWithIndependentSources(inputs),
+              StatusCode::ERROR_TIMING_VIOLATION);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    inputs = {{sources[0], channels[0], false, "left_vane"},
+              {sources[1], channels[1], true, "right_vane"}};
+    ASSERT_EQ(failed_filter_fusion.setFilterWeight(1U, 0.0), StatusCode::OK);
+    EXPECT_EQ(failed_filter_fusion.updateWithIndependentSources(inputs), StatusCode::ERROR_SENSOR_FAILURE);
+    ASSERT_EQ(failed_filter_fusion.setFilterWeight(1U, 1.0), StatusCode::OK);
+
+    auto discrepant_inputs = inputs;
+    discrepant_inputs[0].valid = true;
+    discrepant_inputs[0].sensor_data.state.airspeed =
+        discrepant_inputs[1].sensor_data.state.airspeed + FaultDetector::SENSOR_TOLERANCE_AIRSPEED + 1.0;
+    discrepant_inputs[0].sensor_data.airspeed_knots =
+        discrepant_inputs[0].sensor_data.state.airspeed;
+    EXPECT_EQ(failed_filter_fusion.updateWithIndependentSources(discrepant_inputs),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    const auto retained = failed_filter_fusion.getLatestPublishedState();
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->sequence_number, consecutive_degraded->sequence_number);
+
+    DataFusionManager stale_filter_fusion;
+    ASSERT_EQ(stale_filter_fusion.addFilter(
+                  std::make_unique<StaleControlFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(stale_filter_fusion.addFilter(
+                  std::make_unique<StaleControlFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(stale_filter_fusion.initialize(), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    const std::vector<DataFusionManager::SensorChannelInput> fresh_startup_inputs{
+        {sources[0], channels[0], true, "left_vane"},
+        {sources[1], channels[1], true, "right_vane"}};
+    ASSERT_EQ(stale_filter_fusion.updateWithIndependentSources(fresh_startup_inputs), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    const std::vector<DataFusionManager::SensorChannelInput> stale_inputs{
+        {sources[0], channels[0], true, "left_vane"},
+        {sources[1], channels[1], true, "right_vane"}};
+    ASSERT_EQ(stale_filter_fusion.updateWithIndependentSources(stale_inputs), StatusCode::OK);
+    const auto stale_recovery = stale_filter_fusion.getLatestPublishedState();
+    ASSERT_TRUE(stale_recovery);
+    EXPECT_EQ(stale_recovery->state.airspeed, channels[1].state.airspeed);
+    EXPECT_NE(stale_recovery->state.airspeed, 50.0);
+    EXPECT_EQ(stale_recovery->state.timestamp, channels[1].timestamp);
+    EXPECT_TRUE(stale_recovery->metadata.degraded);
 }
 
 TEST_F(FCCPublishedStateTest, InvalidProducerCannotRefreshAnEarlierPublication) {

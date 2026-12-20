@@ -1,4 +1,6 @@
 #include "aircraft_state_publisher.h"
+#include "fault_detector.h"
+#include "fep_redundant_monitoring_channels.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -137,6 +139,24 @@ bool AircraftStatePublisher::hasValidCriticalSensors(const AircraftState& state)
             status.aoa_tertiary_valid || status.aoa_computed_valid) &&
            (status.airspeed_primary_valid || status.airspeed_secondary_valid ||
             status.hasValidStandbyAirspeed());
+}
+
+bool AircraftStatePublisher::criticalMeasurementsAgree(
+    const AircraftState& first, const AircraftState& second) {
+    const auto aligned = [](double first_angle, double second_angle) {
+        return std::abs(std::remainder(first_angle - second_angle, 360.0)) <=
+               FaultDetector::SENSOR_TOLERANCE_ATTITUDE;
+    };
+    return std::abs(first.airspeed - second.airspeed) <=
+               FaultDetector::SENSOR_TOLERANCE_AIRSPEED &&
+           std::abs(first.altitude - second.altitude) <=
+               FaultDetector::SENSOR_TOLERANCE_ALTITUDE &&
+           std::abs(first.angle_of_attack - second.angle_of_attack) <=
+               RedundantMonitoringConfig{}.aoa_discrepancy_threshold_deg &&
+           aligned(first.attitude.pitch, second.attitude.pitch) &&
+           aligned(first.attitude.roll, second.attitude.roll) &&
+           aligned(first.attitude.yaw, second.attitude.yaw) &&
+           aligned(first.heading, second.heading);
 }
 
 StatusCode AircraftStatePublisher::validateControlSource(

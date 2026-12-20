@@ -672,19 +672,6 @@ bool freshPublicationInput(const SensorData& input,
     return AircraftStatePublisher::isFreshForControl(input.state, now);
 }
 
-bool criticalMeasurementsAgree(const AircraftState& first, const AircraftState& second) {
-    const auto aligned = [](double a, double b) {
-        return std::abs(std::remainder(a - b, 360.0)) <= FaultDetector::SENSOR_TOLERANCE_ATTITUDE;
-    };
-    return std::abs(first.airspeed - second.airspeed) <= FaultDetector::SENSOR_TOLERANCE_AIRSPEED &&
-           std::abs(first.altitude - second.altitude) <= FaultDetector::SENSOR_TOLERANCE_ALTITUDE &&
-           std::abs(first.angle_of_attack - second.angle_of_attack) <=
-               RedundantMonitoringConfig{}.aoa_discrepancy_threshold_deg &&
-           aligned(first.attitude.pitch, second.attitude.pitch) &&
-           aligned(first.attitude.roll, second.attitude.roll) &&
-           aligned(first.attitude.yaw, second.attitude.yaw) && aligned(first.heading, second.heading);
-}
-
 TimePoint discrepancyOccurrenceTime(const SensorData& first,
                                     const SensorData& second) noexcept {
     // Prefer a known onset to the acquisition times of later observations.
@@ -1799,7 +1786,8 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
     const bool primary_complete = complete_sample(ordered[0]);
     const bool secondary_complete = complete_sample(ordered[1]);
     if (primary_complete && secondary_complete &&
-        !criticalMeasurementsAgree(ordered[0].state, ordered[1].state)) {
+        !AircraftStatePublisher::criticalMeasurementsAgree(
+            ordered[0].state, ordered[1].state)) {
         return rejectSensorInput(
             StatusCode::ERROR_SENSOR_FAILURE, discrepancyOccurrenceTime(*primary, *secondary));
     }
@@ -1977,8 +1965,9 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
             metadata.confidence > source.confidence || (source.degraded && !metadata.degraded)) {
             return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE, publication_onset());
         }
-        if (!criticalMeasurementsAgree(state, sample.state) ||
-            (accepted && !criticalMeasurementsAgree(channels.front().state, sample.state))) {
+        if (!AircraftStatePublisher::criticalMeasurementsAgree(state, sample.state) ||
+            (accepted && !AircraftStatePublisher::criticalMeasurementsAgree(
+                channels.front().state, sample.state))) {
             return rejectSensorInput(StatusCode::ERROR_SENSOR_FAILURE, publication_onset());
         }
         if (sample.timestamp > state.timestamp) {

@@ -668,6 +668,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    WarningConfig fusion_degraded_warning{};
+    fusion_degraded_warning.id = "SENSOR_FUSION_DEGRADED";
+    fusion_degraded_warning.message = "SENSOR DATA DEGRADED";
+    fusion_degraded_warning.priority = WarningPriority::MEDIUM;
+    fusion_degraded_warning.type = WarningType::COMBINED;
+    fusion_degraded_warning.source = Subsystem::SENSOR_FUSION;
+    fusion_degraded_warning.visual_color = "amber";
+    fusion_degraded_warning.display_delay = std::chrono::milliseconds(500);
+    fusion_degraded_warning.aural_delay = std::chrono::milliseconds(500);
+    if (warning_system->registerWarning(fusion_degraded_warning) != StatusCode::OK) {
+        AP_LOG_CRITICAL(Subsystem::DATA_FUSION, "Failed to register the degraded sensor crew alert");
+        return 1;
+    }
+
     // Register for warnings
     warning_system->registerWarningCallback(
         [](const ActiveWarning& warning) {
@@ -1277,6 +1291,7 @@ int main(int argc, char** argv) {
 
     int exit_status = 0;
     bool fcc_alert_active = false;
+    bool fusion_degraded_alert_active = false;
     FCCControlWarning fcc_warning(next_integration_time);
     while (shutdown_requested == 0) {
         if (simulation_mode && !simulation_source.running.load() && exit_status == 0) {
@@ -1374,6 +1389,21 @@ int main(int argc, char** argv) {
                 fcc_alert_active = control_unavailable;
             } else {
                 AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC crew alert update failed");
+            }
+        }
+
+        const bool fusion_degraded = state_snapshot &&
+            (state_snapshot->sensor_status.aoa_degraded ||
+             state_snapshot->sensor_status.airspeed_degraded);
+        if (fusion_degraded != fusion_degraded_alert_active) {
+            const auto alert_status = fusion_degraded
+                ? warning_system->activateWarning(fusion_degraded_warning.id)
+                : warning_system->deactivateWarning(fusion_degraded_warning.id);
+            if (alert_status == StatusCode::OK) {
+                fusion_degraded_alert_active = fusion_degraded;
+            } else {
+                AP_LOG_ERROR(Subsystem::DATA_FUSION,
+                             "Degraded sensor crew alert update failed");
             }
         }
 

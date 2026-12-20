@@ -521,6 +521,7 @@ private:
     std::vector<double> filter_weights_;
     AircraftStatePublisher state_publisher_;
     SensorAccuracyValidation gps_accuracy_validator_;
+    bool nominal_independent_pair_published_{false};
     bool initialized_;
     mutable std::mutex mutex_;
     
