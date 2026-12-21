@@ -801,6 +801,18 @@ StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
         pilot_input, std::chrono::steady_clock::now());
     scheduler_pilot_input_.commands.valid = true;
     queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
+    return acceptScheduledAircraftStateUnlocked(state);
+}
+
+StatusCode AutopilotFlightDirector::updateScheduledAircraftState(const AircraftState& state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
+    const auto result = acceptScheduledAircraftStateUnlocked(state);
+    return result == StatusCode::OK ? validateScheduledStateUnlocked() : result;
+}
+
+StatusCode AutopilotFlightDirector::acceptScheduledAircraftStateUnlocked(
+    const AircraftState& state) {
     const bool current = sensor_input_validator_ &&
         sensor_input_validator_->isSampleCurrent(state);
     if (!current) {

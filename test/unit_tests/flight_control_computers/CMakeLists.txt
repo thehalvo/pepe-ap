@@ -424,6 +424,25 @@ target_link_libraries(test_channel_synchronization PRIVATE
 )
 add_test(NAME test_channel_synchronization COMMAND test_channel_synchronization)
 
+add_executable(afdm_fcc_process_integration_test
+    afdm_fcc_process_integration_test.cpp
+)
+target_link_libraries(afdm_fcc_process_integration_test PRIVATE
+    gtest
+    gtest_main
+    autopilot_process_roles
+)
+target_compile_definitions(afdm_fcc_process_integration_test PRIVATE
+    AUTOPILOT_APP_PATH="$<TARGET_FILE:autopilot_app>"
+)
+add_dependencies(afdm_fcc_process_integration_test autopilot_app)
+add_test(NAME afdm_fcc_process_integration_test
+    COMMAND afdm_fcc_process_integration_test)
+set_tests_properties(afdm_fcc_process_integration_test PROPERTIES
+    ENVIRONMENT "AP_HARDWARE_MODE=simulation;AP_AUDIO_BACKEND=simulator"
+    TIMEOUT 30
+    LABELS "IR-AFDM-02;IR-FCC-03;process")
+
 # Failover deadline enforcer tests [SR-FCC-06: Real time 200ms deadline enforcement]
 add_executable(failover_deadline_enforcer_test
     failover_deadline_enforcer_test.cpp

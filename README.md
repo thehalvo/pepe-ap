@@ -183,7 +183,16 @@ sequenceDiagram
 
 Follow the selection through [`ModeControlPanel::setSelectedHeading`](src/pilot_interfaces/mode_control_panel.cpp), [`runScheduledFlightDirector`](src/autopilot_flight_director_mode_manager/autopilot_flight_director.cpp), [`processAFDMCommandInterface`](src/flight_control_computers/flight_control_computer.cpp) and [`RollControlLaw::execute`](src/flight_control_computers/pitch_roll_yaw_control_laws/roll_control_law.cpp).
 
-The application runs both tasks in one process with separate endpoints of a private Unix datagram socket pair. A process supervisor can call `createConnectedEndpoints`, pass each task only its own descriptor using `duplicateTransportDescriptor`, then release its endpoints with `closeTransportDescriptor` so the inherited sockets stay open. Each task calls `adoptInheritedEndpoint` with the appropriate role, closes the inherited descriptor and initializes its endpoint. Both processes must share a monotonic clock.
+By default the application runs both tasks in one process with separate endpoints of a private Unix datagram socket pair. An external supervisor can also start the director and FCC command receiver in separate processes on the same host. Both processes must use the same aircraft profile and monotonic clock.
+
+```
+autopilot_app director_process <command_fd> <input_fd> [aircraft]
+autopilot_app fcc_command_process <command_fd> <status_fd> [aircraft]
+```
+
+Use `createConnectedEndpoints` for the command pair and a separate private Unix datagram socket pair for each of the input and status connections. Pass the publisher descriptor to the director and the receiver descriptor to the FCC using `duplicateTransportDescriptor`. Each process should inherit only its two descriptors. The supervisor releases its command endpoints with `closeTransportDescriptor` after launch.
+
+Send fresh fused measurements and any new pilot or panel observations through [`sendDirectorInput`](include/director_process.h). Use increasing sequence numbers and preserve both acquisition timestamps. The director releases authority when the oldest contributing measurement reaches 50 ms. Read [`FCCCommandProcessStatusProtocol`](include/fcc_command_process.h) events from the status connection to observe accepted commands, loss of authority and shutdown. The separate FCC role processes mode commands only. The integrated application owns the actuator loop.
 
 The director can skip a publication if the state changes during calculation. The FCC checks the frame, sequence, command age and director authority before applying a selection. It clears socket guidance when the director releases authority or the stream is silent for 500 ms with the default configuration.
 

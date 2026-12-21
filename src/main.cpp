@@ -1,7 +1,9 @@
 #include "periodic_release.h"
 #include "flight_control_computer.h"
 #include "fcc_control_warning.h"
-#include "fcc_hardware_configuration_provider.h"
+#include "application_fcc.h"
+#include "director_process.h"
+#include "fcc_command_process.h"
 #include "production_hardware_providers.h"
 #include "fcc_certification_manager.h"
 #include "multi_fcc_hardware_architecture.h"
@@ -37,12 +39,10 @@
 #include "arinc664_display_driver.h"
 #include "pilot_control_input_adapter.h"
 #include "hal/afdx_hal_interface.h"
-#include "hal/platform/platform_hal.h"
 #include "warning_system.h"
 #include "visualization.h"
 #include "error_management.h"
 #include "logger.h"
-#include "watchdog_monitor.h"
 #include "rtos_integration.h"
 #include "autopilot_rtos_scheduler.h"
 #include <array>
@@ -50,15 +50,19 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cerrno>
 #include <cstdlib>
 #include <cstdint>
+#include <fcntl.h>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 #if defined(__APPLE__)
 #include <pthread.h>
 #endif
@@ -218,6 +222,53 @@ bool waitForSensorInputReady(
     return false;
 }
 
+enum class ProcessRole {
+    INTEGRATED,
+    DIRECTOR,
+    FCC_COMMAND
+};
+
+struct ProcessLaunch {
+    ProcessRole role = ProcessRole::INTEGRATED;
+    int command_descriptor = -1;
+    int auxiliary_descriptor = -1;
+    int aircraft_argument_index = 1;
+    bool valid = true;
+};
+
+bool parseDescriptor(const char* argument, int& descriptor) {
+    if (!argument || argument[0] == '\0') return false;
+    errno = 0;
+    char* end = nullptr;
+    const long value = std::strtol(argument, &end, 10);
+    if (errno != 0 || end == argument || *end != '\0' || value < 3 ||
+        value > std::numeric_limits<int>::max() || fcntl(static_cast<int>(value), F_GETFD) < 0) {
+        return false;
+    }
+    descriptor = static_cast<int>(value);
+    return true;
+}
+
+ProcessLaunch parseProcessLaunch(int argc, char** argv) {
+    ProcessLaunch result;
+    if (argc < 2) return result;
+    const std::string role = argv[1];
+    if (role != "director_process" && role != "fcc_command_process") return result;
+    result.role = role == "director_process" ? ProcessRole::DIRECTOR : ProcessRole::FCC_COMMAND;
+    if (argc != 4 && argc != 5) {
+        result.valid = false;
+        return result;
+    }
+    if (!parseDescriptor(argv[2], result.command_descriptor) ||
+        !parseDescriptor(argv[3], result.auxiliary_descriptor) ||
+        result.command_descriptor == result.auxiliary_descriptor) {
+        result.valid = false;
+        return result;
+    }
+    result.aircraft_argument_index = 4;
+    return result;
+}
+
 }
 
 /**
@@ -255,12 +306,18 @@ int main(int argc, char** argv) {
     std::cout << "Loading aircraft configuration..." << std::endl;
     AP_LOG_INFO(Subsystem::GENERAL, "Loading aircraft configuration");
     
+    const ProcessLaunch process_launch = parseProcessLaunch(argc, argv);
+    if (!process_launch.valid) {
+        std::cerr << "Invalid application process role arguments" << std::endl;
+        return 1;
+    }
     AircraftType selected_type = AircraftType::GENERIC_NARROW_BODY;
     std::string aircraft_profile;
+    const int aircraft_argument_index = process_launch.aircraft_argument_index;
     
     // Parse command line arguments for aircraft type
-    if (argc > 1) {
-        std::string arg = argv[1];
+    if (argc > aircraft_argument_index) {
+        std::string arg = argv[aircraft_argument_index];
         if (arg.size() >= 5 && arg.compare(arg.size() - 5, 5, ".json") == 0) {
             aircraft_profile = arg;
         } else if (arg == "wide_body") {
@@ -304,18 +361,41 @@ int main(int argc, char** argv) {
     }
     const bool simulation_mode =
         runtime_config.hardware_mode == RuntimeHardwareMode::SIMULATION;
+    const auto& aircraft_config = runtime_config.aircraft;
     std::string production_hardware_error;
-    if (!simulation_mode && installProductionHardwareProviders(
+    if (process_launch.role != ProcessRole::DIRECTOR && !simulation_mode &&
+        installProductionHardwareProviders(
             createLinkedProductionFCCBoardPackage, production_hardware_error) !=
             StatusCode::SUCCESS) {
         std::cerr << production_hardware_error << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL, production_hardware_error);
         return 1;
     }
+    if (process_launch.role != ProcessRole::INTEGRATED) {
+        using Endpoint = AFDMFCCCommandInterface::EndpointRole;
+        const bool director = process_launch.role == ProcessRole::DIRECTOR;
+        std::shared_ptr<AFDMFCCCommandInterface> endpoint;
+        const auto adoption = AFDMFCCCommandInterface::adoptInheritedEndpoint(
+            process_launch.command_descriptor,
+            director ? Endpoint::DIRECTOR_PUBLISHER : Endpoint::FCC_RECEIVER,
+            endpoint, AFDMFCCCommandInterface::Config{});
+        close(process_launch.command_descriptor);
+        if (adoption != StatusCode::OK || !endpoint || endpoint->initialize() != StatusCode::OK) {
+            close(process_launch.auxiliary_descriptor);
+            std::cerr << "Failed to initialize the AFDM command endpoint" << std::endl;
+            return 1;
+        }
+        const int result = director
+            ? runDirectorProcess(aircraft_config, endpoint, process_launch.auxiliary_descriptor,
+                                 shutdown_requested)
+            : runFCCCommandProcess(runtime_config, endpoint, process_launch.auxiliary_descriptor,
+                                   shutdown_requested);
+        endpoint->shutdown();
+        close(process_launch.auxiliary_descriptor);
+        return result;
+    }
     std::cout << "Hardware mode: "
               << (simulation_mode ? "simulation" : "production") << std::endl;
-    const auto& aircraft_config = runtime_config.aircraft;
-    
     std::cout << "Aircraft: " << aircraft_config.name << " (ID: " << aircraft_config.aircraft_id << ")" << std::endl;
     AP_LOG_INFO(Subsystem::GENERAL, "Aircraft: " + aircraft_config.name + " (ID: " + aircraft_config.aircraft_id + ")");
     
@@ -429,103 +509,10 @@ int main(int argc, char** argv) {
 
     autopilot::arinc653::ActiveHealthMonitor arinc653_health_monitor(nullptr);
 
-    // Create flight control computer (50Hz nominal update rate)
-    auto fcc = std::make_shared<FlightControlComputer>(
-        aircraft_config, runtime_config.fcc_update_rate_hz);
-    fcc->setWatchdogMonitor(WatchdogMonitorFactory::createSoftwareWatchdog());
-    std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal =
-        simulation_mode
-            ? std::make_shared<autopilot::hal::platform::SimulationHAL>()
-            : autopilot::hal::platform::PlatformHALProviderRegistry::get();
-    if (!platform_hal) {
-        std::cerr << "No platform HAL is registered for FCC memory protection"
-                  << std::endl;
-        AP_LOG_CRITICAL(Subsystem::GENERAL,
-                        "No platform HAL is registered for FCC memory protection");
-        return 1;
-    }
-
-    auto fcc_memory_protection =
-        std::make_shared<FCCMemoryProtectionController>();
-    fcc->setPlatformHAL(platform_hal);
-    fcc->setMemoryProtectionController(fcc_memory_protection);
-    const auto memory_protection_status = fcc->getMemoryProtectionStatus();
-    if (!fcc_memory_protection->isInitialized() ||
-        !memory_protection_status.all_regions_configured) {
-        std::cerr << "FCC memory protection initialization failed" << std::endl;
-        AP_LOG_CRITICAL(Subsystem::GENERAL,
-                        "FCC memory protection initialization failed");
-        return 1;
-    }
-
-    auto fcc_hardware_provider = simulation_mode
-        ? createSimulationFCCHardwareConfigurationProvider()
-        : FCCHardwareConfigurationProviderRegistry::get();
-    if (!fcc_hardware_provider) {
-        std::cerr << "No physical FCC hardware provider is registered" << std::endl;
-        AP_LOG_CRITICAL(Subsystem::GENERAL,
-                        "No physical FCC hardware provider is registered");
-        return 1;
-    }
-
-    const std::vector<std::string> fcc_sensor_sources = {
-        runtime_config.primary_sensor_bus,
-        runtime_config.secondary_sensor_bus};
-    std::vector<FCCHardwareConfig> fcc_channel_configs;
-    const StatusCode provider_status = fcc_hardware_provider->createChannels(
-        aircraft_config,
-        runtime_config.fcc_update_rate_hz,
-        fcc_sensor_sources,
-        fcc_channel_configs);
-    if (provider_status != StatusCode::SUCCESS ||
-        fcc_channel_configs.size() != fcc_sensor_sources.size()) {
-        std::cerr << "FCC hardware provider could not create two independent channels"
-                  << std::endl;
-        AP_LOG_CRITICAL(Subsystem::GENERAL,
-                        "FCC hardware provider could not create two independent channels");
-        return 1;
-    }
-    for (auto& channel_config : fcc_channel_configs) {
-        channel_config.externally_scheduled_control = true;
-    }
-
-    auto multi_fcc_architecture = std::make_shared<MultiFCCHardwareArchitecture>(
-        2,
-        simulation_mode ? FCCHardwareExecutionMode::SIMULATION
-                        : FCCHardwareExecutionMode::PHYSICAL);
-    const StatusCode channel_status =
-        multi_fcc_architecture->initialize(fcc_channel_configs);
-    if (channel_status != StatusCode::SUCCESS ||
-        (!simulation_mode &&
-         !multi_fcc_architecture->isPhysicalRedundancyEstablished())) {
-        std::cerr << "Independent FCC channel initialization failed" << std::endl;
-        AP_LOG_CRITICAL(Subsystem::GENERAL,
-                        "Independent FCC channel initialization failed");
-        return 1;
-    }
-
-    if (fcc->setMultiFCCHardwareArchitecture(multi_fcc_architecture) !=
-        StatusCode::SUCCESS) {
-        std::cerr << "Failed to connect the FCC channel architecture" << std::endl;
-        AP_LOG_CRITICAL(Subsystem::GENERAL,
-                        "Failed to connect the FCC channel architecture");
-        return 1;
-    }
-    if (!simulation_mode) {
-        std::vector<FCCPhysicalChannelConfiguration> physical_channels;
-        physical_channels.reserve(fcc_channel_configs.size());
-        for (const auto& channel : fcc_channel_configs) {
-            physical_channels.push_back(channel.physical_resources);
-        }
-        if (fcc->setPhysicalChannelConfigurations(physical_channels) !=
-            StatusCode::SUCCESS) {
-            std::cerr << "Invalid FCC physical channel configuration" << std::endl;
-            AP_LOG_CRITICAL(Subsystem::GENERAL,
-                            "Invalid FCC physical channel configuration");
-            return 1;
-        }
-    }
-    fcc->setHardwareRequiredAtStartup(!simulation_mode);
+    const auto application_fcc = createApplicationFCC(runtime_config);
+    if (!application_fcc) return 1;
+    const auto& fcc = application_fcc->computer;
+    const auto& multi_fcc_architecture = application_fcc->architecture;
 
     std::shared_ptr<AFDMFCCCommandInterface> afdm_fcc_command_interface;
     std::shared_ptr<AFDMFCCCommandInterface> fcc_afdm_command_interface;
@@ -588,7 +575,7 @@ int main(int argc, char** argv) {
 
     auto arinc_sensor_adapter =
         avionics::ARINC429SensorInputAdapterFactory::createDualRedundant(
-            fcc_sensor_sources);
+            application_fcc->sensor_sources);
     avionics::ARINC429Interface::Config primary_sensor_bus_config;
     primary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
     primary_sensor_bus_config.port_name = runtime_config.primary_sensor_bus;
@@ -976,7 +963,7 @@ int main(int argc, char** argv) {
 
     // Each validated FCC instance occupies the partition with the same identifier.
     std::map<uint32_t, int> arinc653_partition_to_channel;
-    for (const auto& channel : fcc_channel_configs) {
+    for (const auto& channel : application_fcc->channels) {
         arinc653_partition_to_channel.emplace(
             static_cast<uint32_t>(channel.instance_id), channel.instance_id);
     }

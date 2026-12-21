@@ -1,0 +1,32 @@
+#ifndef AP_DIRECTOR_PROCESS_H
+#define AP_DIRECTOR_PROCESS_H
+
+#include "afdm_fcc_command_interface.h"
+#include "pilot_input_sample.h"
+#include "pilot_interfaces/mode_control_panel.h"
+
+#include <csignal>
+#include <memory>
+#include <optional>
+
+namespace ap {
+
+// The supervisor supplies one accepted fusion publication per datagram.
+// Pilot and panel events are optional. An absent event never renews an input.
+struct DirectorProcessInput {
+    uint64_t sequence = 0;
+    AircraftState state{};
+    std::optional<pilot_interfaces::MCPModeRequest> selection;
+    std::optional<PilotInputSample> pilot;
+};
+
+StatusCode sendDirectorInput(int descriptor, const DirectorProcessInput& input);
+
+int runDirectorProcess(const AircraftConfiguration& config,
+                       std::shared_ptr<AFDMFCCCommandInterface> publisher,
+                       int input_descriptor,
+                       const volatile std::sig_atomic_t& shutdown_requested);
+
+}
+
+#endif

@@ -971,6 +971,7 @@ public:
     StatusCode updateScheduledPilotInput(const ControlCommands& pilot_input);
     StatusCode updateScheduledPilotInputSample(const PilotInputSample& sample);
 
+    StatusCode updateScheduledAircraftState(const AircraftState& state);
     StatusCode updateScheduledInputSnapshot(
         const AircraftState& state,
         const ControlCommands& pilot_input);
@@ -2511,6 +2512,7 @@ private:
     void applyFCCCommunicationLossUnlocked(
         const AFDMCommunicationLossStatus& status, uint64_t current_authority);
     void invalidateScheduledApprovalUnlocked(const std::string& reason);
+    StatusCode acceptScheduledAircraftStateUnlocked(const AircraftState& state);
     StatusCode validateScheduledStateUnlocked();
     bool hasCurrentSensorValidationUnlocked() const;
     StatusCode processInputsUnlocked(const AircraftState& state,

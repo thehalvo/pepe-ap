@@ -52,6 +52,7 @@ add_library(autopilot_system STATIC
     # Core system files
     application_sensor_registration.cpp
     application_runtime_configuration.cpp
+    application_fcc.cpp
     error_management.cpp
     logger.cpp
     performance_metrics.cpp
@@ -453,6 +454,18 @@ add_library(comprehensive_fault_injection_lib ALIAS autopilot_system)
 add_library(warning_system_lib ALIAS autopilot_system)
 add_library(mock_hardware_lib ALIAS autopilot_system)
 
+add_library(autopilot_process_roles STATIC
+    director_process.cpp
+    fcc_command_process.cpp
+)
+target_include_directories(autopilot_process_roles PUBLIC
+    ${PROJECT_SOURCE_DIR}/include
+)
+target_link_libraries(autopilot_process_roles PUBLIC
+    pilot_interfaces
+    autopilot_system
+)
+
 # Create the main executable
 add_executable(autopilot_app
     main.cpp
@@ -463,4 +476,5 @@ target_link_libraries(autopilot_app
     PRIVATE
     pilot_interfaces
     autopilot_system
+    autopilot_process_roles
 )

@@ -125,6 +125,9 @@ public:
         uint64_t invalid_messages = 0U;
         uint64_t last_published_sequence = 0U;
         uint64_t last_received_sequence = 0U;
+        uint64_t authority_generation = 0U;
+        // A validated revoke can arrive in the same poll as peer shutdown.
+        uint64_t revoked_authority_generation = 0U;
         bool has_received_message = false;
         bool receive_stream_silent = false;
         uint64_t receive_silence_duration_ms = 0U;
