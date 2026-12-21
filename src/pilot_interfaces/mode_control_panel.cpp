@@ -339,20 +339,18 @@ void ModeControlPanel::update(double dt) {
         }
     }
 
-    if (afd_ && state_.mode_change_requested) {
-        processPendingButtonModeRequest();
-    } else if (afd_) {
-        std::optional<MCPModeRequest> request;
+    if (afd_) {
+        std::deque<MCPModeRequest> requests;
         {
             std::lock_guard<std::mutex> lock(mode_request_mutex_);
-            if (!pending_mode_requests_.empty()) {
-                request = pending_mode_requests_.front();
-                pending_mode_requests_.pop_front();
-            }
+            requests.swap(pending_mode_requests_);
         }
-        if (request) {
-            processQueuedModeRequest(*request);
+
+        for (const MCPModeRequest& request : requests) {
+            processQueuedModeRequest(request);
         }
+
+        processPendingButtonModeRequest();
     }
 
     // Sync state with autopilot
@@ -552,8 +550,11 @@ void ModeControlPanel::applyRequestTargets(const MCPModeRequest& request) {
 }
 
 void ModeControlPanel::processPendingButtonModeRequest() {
+    if (!state_.mode_change_requested.exchange(false)) {
+        return;
+    }
+
     const AutopilotMode requested_mode = state_.requested_mode.load();
-    state_.mode_change_requested = false;
     if (requested_mode == AutopilotMode::NONE || !afd_) {
         return;
     }

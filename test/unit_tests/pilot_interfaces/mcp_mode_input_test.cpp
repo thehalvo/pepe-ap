@@ -174,6 +174,84 @@ TEST_F(MCPModeInputTest, QueuedModeRequestArmsAndDisarmsMode) {
     EXPECT_FALSE(autopilot_->isModeArmed(ap::AutopilotMode::ALTITUDE_HOLD));
 }
 
+TEST_F(MCPModeInputTest, ProcessesFourteenQueuedRequestsBeforeHeadingSelection) {
+    RecordProperty("requirements", "PR-AFDM-01 IR-AFDM-01");
+    using namespace std::chrono_literals;
+    pilot_interfaces::MCPModeRequest altitude_request;
+    altitude_request.requested_mode = ap::AutopilotMode::ALTITUDE_HOLD;
+    altitude_request.target_type = pilot_interfaces::MCPModeTargetType::VERTICAL;
+    altitude_request.target_altitude_ft = 12000;
+
+    for (int request_index = 0; request_index < 7; ++request_index) {
+        altitude_request.action = pilot_interfaces::MCPModeAction::ARM;
+        ASSERT_TRUE(panel_->enqueueModeRequest(altitude_request));
+        altitude_request.action = pilot_interfaces::MCPModeAction::DISARM;
+        ASSERT_TRUE(panel_->enqueueModeRequest(altitude_request));
+    }
+
+    pilot_interfaces::MCPModeRequest heading_request;
+    heading_request.requested_mode = ap::AutopilotMode::HEADING_HOLD;
+    heading_request.target_type = pilot_interfaces::MCPModeTargetType::LATERAL;
+    heading_request.target_heading_deg = 286;
+    const auto selected = std::chrono::steady_clock::now();
+    ASSERT_TRUE(panel_->enqueueModeRequest(heading_request));
+
+    std::this_thread::sleep_until(selected + 100ms);
+    ASSERT_EQ(autopilot_->updateScheduledInputSnapshot(
+                  measuredState(ap::FlightPhase::CRUISE), {}), ap::StatusCode::OK);
+    panel_->update(0.1);
+
+    ASSERT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::HEADING_HOLD);
+    EXPECT_LE(std::chrono::steady_clock::now() - selected, 1s);
+    EXPECT_DOUBLE_EQ(
+        autopilot_->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 286.0);
+    EXPECT_FALSE(autopilot_->isModeArmed(ap::AutopilotMode::ALTITUDE_HOLD));
+}
+
+TEST_F(MCPModeInputTest, ButtonSelectionRunsAfterQueuedRequestsAreDrained) {
+    pilot_interfaces::MCPModeRequest disconnect_request;
+    disconnect_request.requested_mode = ap::AutopilotMode::NONE;
+    disconnect_request.action = pilot_interfaces::MCPModeAction::DISENGAGE;
+    for (int request_index = 0; request_index < 14; ++request_index) {
+        ASSERT_TRUE(panel_->enqueueModeRequest(disconnect_request));
+    }
+
+    pilot_interfaces::MCPModeRequest altitude_request;
+    altitude_request.requested_mode = ap::AutopilotMode::ALTITUDE_HOLD;
+    altitude_request.target_type = pilot_interfaces::MCPModeTargetType::VERTICAL;
+    altitude_request.target_altitude_ft = 12000;
+    ASSERT_TRUE(panel_->enqueueModeRequest(altitude_request));
+
+    panel_->setSelectedHeading(212);
+    panel_->onButtonPress(pilot_interfaces::MCPButton::HDG_HOLD);
+    panel_->update(0.1);
+
+    EXPECT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::HEADING_HOLD);
+    EXPECT_DOUBLE_EQ(
+        autopilot_->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 212.0);
+}
+
+TEST_F(MCPModeInputTest, RequestsQueuedDuringDispatchWaitForTheNextUpdate) {
+    RecordProperty("requirements", "PR-AFDM-01 IR-AFDM-01");
+    pilot_interfaces::MCPModeRequest request;
+    request.requested_mode = ap::AutopilotMode::ALTITUDE_HOLD;
+    request.action = pilot_interfaces::MCPModeAction::ARM;
+    ASSERT_TRUE(panel_->enqueueModeRequest(request));
+    bool submitted = false;
+    panel_->registerStateChangeCallback([&](const pilot_interfaces::MCPState&) {
+        if (!submitted) {
+            request.action = pilot_interfaces::MCPModeAction::DISARM;
+            submitted = panel_->enqueueModeRequest(request);
+        }
+    });
+
+    panel_->update(0.1);
+    ASSERT_TRUE(submitted);
+    EXPECT_TRUE(autopilot_->isModeArmed(request.requested_mode));
+    panel_->update(0.1);
+    EXPECT_FALSE(autopilot_->isModeArmed(request.requested_mode));
+}
+
 TEST_F(MCPModeInputTest, RejectsInvalidSelectedTarget) {
     pilot_interfaces::MCPModeRequest request;
     request.requested_mode = ap::AutopilotMode::HEADING_HOLD;
