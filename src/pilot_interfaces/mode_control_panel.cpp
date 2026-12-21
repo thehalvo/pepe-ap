@@ -4,6 +4,12 @@
 #include <cmath>
 
 namespace pilot_interfaces {
+namespace {
+constexpr uint8_t ALTITUDE_TARGET = 1U;
+constexpr uint8_t HEADING_TARGET = 2U;
+constexpr uint8_t VERTICAL_SPEED_TARGET = 4U;
+constexpr uint8_t SPEED_TARGET = 8U;
+}
 
 ModeControlPanel::ModeControlPanel() {
     // Initialize button states
@@ -309,11 +315,29 @@ bool ModeControlPanel::enqueueModeRequest(const MCPModeRequest& request) {
     }
 
     std::lock_guard<std::mutex> lock(mode_request_mutex_);
-    if (pending_mode_requests_.size() >= MAX_PENDING_MODE_REQUESTS) {
+    const uint32_t current_time_ms = getCurrentTimeMs();
+
+    size_t retained_count = 0;
+    for (size_t index = 0; index < pending_mode_request_count_; ++index) {
+        if (isModeRequestFresh(pending_mode_requests_[index], current_time_ms)) {
+            pending_mode_requests_[retained_count++] = pending_mode_requests_[index];
+        }
+    }
+    pending_mode_request_count_ = retained_count;
+
+    MCPModeRequest accepted_request = request;
+    if (accepted_request.timestamp_ms == 0) {
+        accepted_request.timestamp_ms = current_time_ms;
+    }
+    if (!isModeRequestFresh(accepted_request, current_time_ms)) {
         return false;
     }
 
-    pending_mode_requests_.push_back(request);
+    if (pending_mode_request_count_ >= MAX_PENDING_MODE_REQUESTS) {
+        return false;
+    }
+
+    pending_mode_requests_[pending_mode_request_count_++] = accepted_request;
     return true;
 }
 
@@ -330,7 +354,7 @@ void ModeControlPanel::update(double dt) {
             // Sync state only for display purposes
             {
                 std::lock_guard<std::mutex> lock(mode_request_mutex_);
-                pending_mode_requests_.clear();
+                pending_mode_request_count_ = 0;
             }
             state_.mode_change_requested = false;
             syncWithAutopilot();
@@ -340,16 +364,62 @@ void ModeControlPanel::update(double dt) {
     }
 
     if (afd_) {
-        std::deque<MCPModeRequest> requests;
+        struct PendingCandidate {
+            MCPModeRequest request;
+            uint32_t age_ms;
+            size_t arrival_index;
+        };
+
+        std::array<PendingCandidate, MAX_PENDING_MODE_REQUESTS> candidates{};
+        size_t candidate_count = 0;
         {
             std::lock_guard<std::mutex> lock(mode_request_mutex_);
-            requests.swap(pending_mode_requests_);
+            const uint32_t current_time_ms = getCurrentTimeMs();
+            for (size_t index = 0; index < pending_mode_request_count_; ++index) {
+                uint32_t age_ms = 0;
+                if (isModeRequestFresh(pending_mode_requests_[index], current_time_ms,
+                                       &age_ms)) {
+                    candidates[candidate_count++] = {
+                        pending_mode_requests_[index], age_ms, index};
+                }
+            }
+            pending_mode_request_count_ = 0;
         }
 
-        for (const MCPModeRequest& request : requests) {
-            processQueuedModeRequest(request);
+        std::sort(candidates.begin(), candidates.begin() + candidate_count,
+                  [](const PendingCandidate& first, const PendingCandidate& second) {
+                      if (first.request.priority != second.request.priority) {
+                          return first.request.priority > second.request.priority;
+                      }
+                      if (first.age_ms != second.age_ms) {
+                          return first.age_ms < second.age_ms;
+                      }
+                      return first.arrival_index > second.arrival_index;
+                  });
+
+        // Select each action once. An independent arm request may still run,
+        // but it cannot replace a target already chosen by a higher priority request.
+        size_t selected_count = 0;
+        uint8_t reserved_targets = 0;
+        for (size_t index = 0; index < candidate_count; ++index) {
+            auto& request = candidates[index].request;
+            if (std::any_of(candidates.begin(), candidates.begin() + selected_count,
+                            [&](const PendingCandidate& selected) {
+                                return modeRequestsConflict(request, selected.request);
+                            })) {
+                continue;
+            }
+            if (reserved_targets & ALTITUDE_TARGET) request.target_altitude_ft.reset();
+            if (reserved_targets & HEADING_TARGET) request.target_heading_deg.reset();
+            if (reserved_targets & VERTICAL_SPEED_TARGET) request.target_vertical_speed_fpm.reset();
+            if (reserved_targets & SPEED_TARGET) request.target_speed_kts.reset();
+            reserved_targets |= modeRequestTargetMask(request);
+            candidates[selected_count++] = candidates[index];
         }
 
+        for (size_t index = 0; index < selected_count; ++index) {
+            processQueuedModeRequest(candidates[index].request);
+        }
         processPendingButtonModeRequest();
     }
 
@@ -414,8 +484,91 @@ bool ModeControlPanel::validateModeRequest(const MCPModeRequest& request) const 
             *request.target_speed_kts <= MAX_IAS);
 }
 
+bool ModeControlPanel::isModeRequestFresh(const MCPModeRequest& request,
+                                          uint32_t current_time_ms,
+                                          uint32_t* age_ms) const {
+    const uint32_t elapsed_ms = current_time_ms - request.timestamp_ms;
+    if (elapsed_ms > MAX_MODE_REQUEST_AGE_MS) {
+        return false;
+    }
+
+    if (age_ms) {
+        *age_ms = elapsed_ms;
+    }
+    return true;
+}
+
+bool ModeControlPanel::modeRequestsConflict(const MCPModeRequest& first,
+                                            const MCPModeRequest& second) const {
+    if (first.action == MCPModeAction::DISENGAGE ||
+        second.action == MCPModeAction::DISENGAGE) {
+        return true;
+    }
+
+    const bool first_engages = first.action == MCPModeAction::ENGAGE;
+    const bool second_engages = second.action == MCPModeAction::ENGAGE;
+    if (first_engages && second_engages) {
+        return true;
+    }
+
+    const bool first_changes_armed_state =
+        first.action == MCPModeAction::ARM || first.action == MCPModeAction::DISARM;
+    const bool second_changes_armed_state =
+        second.action == MCPModeAction::ARM || second.action == MCPModeAction::DISARM;
+    if (first_changes_armed_state && second_changes_armed_state &&
+        first.requested_mode == second.requested_mode) {
+        return true;
+    }
+
+    return false;
+}
+
+uint8_t ModeControlPanel::modeRequestTargetMask(const MCPModeRequest& request) const {
+    if (request.action != MCPModeAction::ENGAGE &&
+        request.action != MCPModeAction::ARM) {
+        return 0;
+    }
+
+    uint8_t mask = 0;
+    if (request.target_altitude_ft) {
+        mask |= ALTITUDE_TARGET;
+    }
+    if (request.target_heading_deg) {
+        mask |= HEADING_TARGET;
+    }
+    if (request.target_vertical_speed_fpm) {
+        mask |= VERTICAL_SPEED_TARGET;
+    }
+    if (request.target_speed_kts) {
+        mask |= SPEED_TARGET;
+    }
+
+    switch (request.requested_mode) {
+        case AutopilotMode::HEADING_HOLD:
+            mask |= HEADING_TARGET;
+            break;
+        case AutopilotMode::ALTITUDE_HOLD:
+        case AutopilotMode::APPROACH:
+        case AutopilotMode::APPROACH_VNAV:
+            mask |= ALTITUDE_TARGET;
+            break;
+        case AutopilotMode::VERTICAL_SPEED:
+            mask |= VERTICAL_SPEED_TARGET;
+            break;
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE:
+        case AutopilotMode::SPEED:
+        case AutopilotMode::IAS_MACH_HOLD:
+            mask |= SPEED_TARGET;
+            break;
+        default:
+            break;
+    }
+    return mask;
+}
+
 void ModeControlPanel::processQueuedModeRequest(const MCPModeRequest& request) {
-    if (!afd_) {
+    if (!afd_ || !isMCPOperational() ||
+        !isModeRequestFresh(request, getCurrentTimeMs())) {
         return;
     }
 
@@ -555,7 +708,7 @@ void ModeControlPanel::processPendingButtonModeRequest() {
     }
 
     const AutopilotMode requested_mode = state_.requested_mode.load();
-    if (requested_mode == AutopilotMode::NONE || !afd_) {
+    if (requested_mode == AutopilotMode::NONE || !afd_ || !isMCPOperational()) {
         return;
     }
 
@@ -661,6 +814,13 @@ void ModeControlPanel::handleAutopilotEngage(bool is_captain) {
 
 void ModeControlPanel::handleAutopilotDisengage() {
     if (!afd_) return;
+
+    {
+        std::lock_guard<std::mutex> lock(mode_request_mutex_);
+        pending_mode_request_count_ = 0;
+    }
+    state_.requested_mode = AutopilotMode::NONE;
+    state_.mode_change_requested = false;
 
     const AutopilotMode previous_mode = afd_->getActiveMode();
     if (afd_->disengage() != ap::StatusCode::OK) {

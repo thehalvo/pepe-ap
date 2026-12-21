@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <atomic>
-#include <deque>
+#include <array>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -94,7 +94,9 @@ struct MCPModeRequest {
     std::optional<uint16_t> target_heading_deg;
     std::optional<int16_t> target_vertical_speed_fpm;
     std::optional<uint16_t> target_speed_kts;
+    // Larger priorities win conflicts. Equal priorities prefer the newest selection.
     uint8_t priority{0};
+    // Low 32 bits of steady clock milliseconds. Zero requests a local receipt time.
     uint32_t timestamp_ms{0};
 };
 
@@ -444,8 +446,11 @@ private:
     std::map<MCPKnob, KnobState> knob_states_;
 
     mutable std::mutex mode_request_mutex_;
-    std::deque<MCPModeRequest> pending_mode_requests_;
     static constexpr size_t MAX_PENDING_MODE_REQUESTS = 16;
+    static constexpr uint32_t MAX_MODE_REQUEST_AGE_MS = static_cast<uint32_t>(
+        ap::TimingConstraints::MODE_ENGAGEMENT_TIMEOUT.count());
+    std::array<MCPModeRequest, MAX_PENDING_MODE_REQUESTS> pending_mode_requests_{};
+    size_t pending_mode_request_count_{0};
     
     // Mode mapping
     AutopilotMode mapButtonToMode(MCPButton button) const;
@@ -460,6 +465,12 @@ private:
     void handleSpeedModeChange();
     void handleTOGA();
     bool validateModeRequest(const MCPModeRequest& request) const;
+    bool isModeRequestFresh(const MCPModeRequest& request,
+                            uint32_t current_time_ms,
+                            uint32_t* age_ms = nullptr) const;
+    bool modeRequestsConflict(const MCPModeRequest& first,
+                              const MCPModeRequest& second) const;
+    uint8_t modeRequestTargetMask(const MCPModeRequest& request) const;
     void processQueuedModeRequest(const MCPModeRequest& request);
     void applySelectedTarget(AutopilotMode mode);
     void applyRequestTargets(const MCPModeRequest& request);
