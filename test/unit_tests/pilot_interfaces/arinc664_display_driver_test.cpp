@@ -1788,6 +1788,33 @@ TEST_F(ARINC664DisplayDriverTest, DeserializePilotInput) {
     EXPECT_GE(metrics.pilot_inputs_received.load(), 1);
 }
 
+TEST_F(ARINC664DisplayDriverTest, NonblockingPollRetainsBriefPilotOverrideAndRelease) {
+    RecordProperty("requirements", "PR-AFDM-05 FR-AFDM-06");
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+    PilotInputPayload input{};
+    input.input_type = static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+    input.input_code = static_cast<uint16_t>(PilotControlAxisCode::ELEVATOR);
+    uint32_t sequence = 0;
+    for (const auto value : {0, 500, 0}) {
+        input.input_value = value;
+        mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port,
+            createTestMessage(DisplayMessageType::PILOT_INPUT, &input, sizeof(input), ++sequence, 0));
+    }
+
+    const auto messages = driver_->receiveMessages(0ms);
+    ASSERT_EQ(messages.size(), 3U);
+    PilotControlInputAdapter adapter;
+    for (size_t index = 0; index < messages.size(); ++index) {
+        ASSERT_EQ(adapter.apply(messages[index]), PilotControlInputUpdateStatus::APPLIED);
+        const auto sample = adapter.takeUpdate();
+        ASSERT_TRUE(sample);
+        EXPECT_DOUBLE_EQ(sample->commands.elevator, index == 1 ? 0.5 : 0.0);
+    }
+    EXPECT_TRUE(driver_->receiveMessages(0ms).empty());
+    EXPECT_FALSE(adapter.takeUpdate());
+}
+
 TEST_F(ARINC664DisplayDriverTest, PilotControlAxisMessageFeedsControlAdapter) {
     ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
     ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);

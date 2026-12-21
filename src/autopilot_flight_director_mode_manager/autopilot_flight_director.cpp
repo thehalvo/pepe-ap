@@ -669,6 +669,7 @@ StatusCode AutopilotFlightDirector::initialize() {
     sensor_validation_failure_logged_ = false;
     scheduler_input_valid_ = false;
     scheduler_pilot_input_ = {};
+    scheduler_pending_pilot_input_count_ = 0U;
     scheduler_validation_.reset();
     last_sensor_validation_ = {};
 
@@ -744,8 +745,49 @@ StatusCode AutopilotFlightDirector::updateScheduledPilotInputSample(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    return scheduler_pilot_input_.merge(sample, std::chrono::steady_clock::now())
-        ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
+    if (!scheduler_pilot_input_.merge(sample, std::chrono::steady_clock::now())) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
+    return StatusCode::OK;
+}
+
+void AutopilotFlightDirector::queueScheduledPilotSampleUnlocked(
+    const PilotInputSample& sample) {
+    if (scheduler_pending_pilot_input_count_ == MAX_PENDING_PILOT_INPUTS) {
+        // Process the oldest observation before reusing a full input buffer.
+        const StatusCode result = processScheduledPilotOverrideSampleUnlocked(
+            scheduler_aircraft_state_, scheduler_pending_pilot_inputs_[0]);
+        if (result != StatusCode::OK && result != StatusCode::ERROR_TIMING_VIOLATION) {
+            AP_LOG_WARNING(
+                Subsystem::AUTOPILOT_DIRECTOR,
+                "Queued AFDM pilot override observation failed with status " +
+                    std::to_string(static_cast<int>(result)));
+        }
+        std::move(scheduler_pending_pilot_inputs_.begin() + 1,
+                  scheduler_pending_pilot_inputs_.begin() +
+                      static_cast<std::ptrdiff_t>(scheduler_pending_pilot_input_count_),
+                  scheduler_pending_pilot_inputs_.begin());
+        --scheduler_pending_pilot_input_count_;
+    }
+    scheduler_pending_pilot_inputs_[scheduler_pending_pilot_input_count_++] = sample;
+}
+
+StatusCode AutopilotFlightDirector::processScheduledPilotOverrideSampleUnlocked(
+    const AircraftState& state, const PilotInputSample& sample) {
+    const ControlCommands pilot = sample.current(std::chrono::steady_clock::now());
+    if (!pilot.valid) return StatusCode::ERROR_TIMING_VIOLATION;
+    AircraftState current_state = state;
+    if (!sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) {
+        current_state.timestamp = {};
+        current_state.oldest_contributing_sample = {};
+        current_state.sensor_validity_flags = 0U;
+    }
+    if (override_manager_) {
+        return override_manager_->processInputSample(
+            current_state, sample, flight_phase_context_.current_phase, active_mode_);
+    }
+    return processAdvancedPilotOverrideUnlocked(pilot, current_state);
 }
 
 StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
@@ -758,6 +800,7 @@ StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
     scheduler_pilot_input_ = PilotInputSample::simultaneous(
         pilot_input, std::chrono::steady_clock::now());
     scheduler_pilot_input_.commands.valid = true;
+    queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
     const bool current = sensor_input_validator_ &&
         sensor_input_validator_->isSampleCurrent(state);
     if (!current) {
@@ -1051,27 +1094,55 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
 }
 
 void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
-    StatusCode result;
+    StatusCode result = StatusCode::OK;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!PilotInputSample::fresh(scheduler_pilot_input_.latest(), std::chrono::steady_clock::now())) {
-            return;
-        }
+        if (scheduler_pending_pilot_input_count_ == 0U) return;
+
         const bool state_available = refreshScheduledState(lock);
         // Refresh may release the lock while reading the FCC.
-        const auto pilot = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
-        if (!pilot.valid) return;
-        if (state_available) {
-            result = processInputsUnlocked(scheduler_aircraft_state_, pilot, true);
-        } else {
+        AircraftState state = scheduler_aircraft_state_;
+        if (!state_available) {
             // A loss of sensor input must still allow takeover and automatic
             // reversion. Explicitly invalidate the previous observation.
-            AircraftState unavailable = previous_aircraft_state_;
-            unavailable.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
-            unavailable.timestamp = {};
-            unavailable.oldest_contributing_sample = {};
-            unavailable.sensor_validity_flags = 0U;
-            result = processInputsUnlocked(unavailable, pilot, true);
+            state = previous_aircraft_state_;
+            state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+            state.timestamp = {};
+            state.oldest_contributing_sample = {};
+            state.sensor_validity_flags = 0U;
+        }
+
+        std::size_t latest_valid_index = scheduler_pending_pilot_input_count_;
+        for (std::size_t i = 0U; i < scheduler_pending_pilot_input_count_; ++i) {
+            if (scheduler_pending_pilot_inputs_[i].current(
+                    std::chrono::steady_clock::now()).valid) {
+                latest_valid_index = i;
+            }
+        }
+        if (latest_valid_index == scheduler_pending_pilot_input_count_) {
+            scheduler_pending_pilot_input_count_ = 0U;
+            return;
+        }
+
+        // Process earlier observations once and run the full AFDM cycle once.
+        for (std::size_t i = 0U; i < latest_valid_index; ++i) {
+            if (!scheduler_pending_pilot_inputs_[i].current(
+                    std::chrono::steady_clock::now()).valid) continue;
+            const StatusCode sample_result =
+                processScheduledPilotOverrideSampleUnlocked(
+                    state, scheduler_pending_pilot_inputs_[i]);
+            if (sample_result != StatusCode::OK && result == StatusCode::OK) {
+                result = sample_result;
+            }
+        }
+
+        const PilotInputSample& latest_sample =
+            scheduler_pending_pilot_inputs_[latest_valid_index];
+        const StatusCode latest_result = processInputsUnlocked(
+            state, latest_sample.current(std::chrono::steady_clock::now()), true);
+        scheduler_pending_pilot_input_count_ = 0U;
+        if (latest_result != StatusCode::OK && result == StatusCode::OK) {
+            result = latest_result;
         }
     }
     if (result != StatusCode::OK && result != StatusCode::ERROR_TIMEOUT) {

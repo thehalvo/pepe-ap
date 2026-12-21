@@ -197,14 +197,13 @@ StatusCode PilotOverrideManager::processInputSample(const AircraftState& state,
         if (validateDetectionTiming(processing_start)) {
             StatusCode result = startGracefulTransition(detection_method, active_mode);
             if (result == StatusCode::OK) {
-                recordOverrideEvent(detection_method, state, pilot_input);
-                
-                // Update performance metrics
-                auto detection_time = std::chrono::steady_clock::now() - processing_start;
+                const auto detection_completed = std::chrono::steady_clock::now();
+                const auto detection_time = detection_completed - observation.latest();
                 current_state_.detection_time_ms = 
                     std::chrono::duration<double, std::milli>(detection_time).count();
                 current_state_.timing_requirements_met = 
                     (detection_time <= detection_config_.detection_timeout);
+                recordOverrideEvent(detection_method, state, pilot_input);
                 
                 callback = state_change_callback_;
                 callback_state = current_state_;

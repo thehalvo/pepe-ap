@@ -1417,14 +1417,16 @@ int main(int argc, char** argv) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                                "Rejected pilot control input with invalid value or reception time");
             }
-        }
-
-        if (const auto input = pilot_control_input_adapter.takeUpdate()) {
-            if (fcc->setPilotInputSample(*input) != StatusCode::OK) {
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC pilot input update failed");
-            }
-            if (afdm->updateScheduledPilotInputSample(*input) != StatusCode::OK) {
-                AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR, "Flight director pilot input update failed");
+            if (input_status == PilotControlInputUpdateStatus::APPLIED) {
+                if (const auto input = pilot_control_input_adapter.takeUpdate()) {
+                    if (fcc->setPilotInputSample(*input) != StatusCode::OK) {
+                        AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC pilot input update failed");
+                    }
+                    if (afdm->updateScheduledPilotInputSample(*input) != StatusCode::OK) {
+                        AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                                     "Flight director pilot input update failed");
+                    }
+                }
             }
         }
 

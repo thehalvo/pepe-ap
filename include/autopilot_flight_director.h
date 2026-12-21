@@ -16,7 +16,9 @@
 #include "mode_status_integrity_validator.h"
 #include "afdm_fcc_command_interface.h"
 #include <atomic>
+#include <array>
 #include <chrono>
+#include <cstddef>
 #include <exception>
 #include <map>
 #include <memory>
@@ -2514,6 +2516,9 @@ private:
     StatusCode processInputsUnlocked(const AircraftState& state,
                                      const ControlCommands& pilot_input,
                                      bool scheduled);
+    void queueScheduledPilotSampleUnlocked(const PilotInputSample& sample);
+    StatusCode processScheduledPilotOverrideSampleUnlocked(
+        const AircraftState& state, const PilotInputSample& sample);
     void runScheduledModeManager();
     void runScheduledFlightDirector();
     void runScheduledPilotInputProcessing();
@@ -2586,6 +2591,9 @@ private:
     std::optional<AFDMSensorInputValidator::ValidationResult> scheduler_validation_;
     bool scheduler_input_valid_{false};
     bool scheduler_tasks_registered_{false};
+    static constexpr std::size_t MAX_PENDING_PILOT_INPUTS = 64U;
+    std::array<PilotInputSample, MAX_PENDING_PILOT_INPUTS> scheduler_pending_pilot_inputs_{};
+    std::size_t scheduler_pending_pilot_input_count_{0U};
     mutable std::mutex scheduler_registration_mutex_;
     
     // Mode engagement timing enforcement

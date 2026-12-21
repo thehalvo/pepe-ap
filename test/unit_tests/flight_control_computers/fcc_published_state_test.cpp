@@ -18,6 +18,7 @@
 #include "multi_fcc_hardware_architecture.h"
 #include "periodic_release.h"
 #include "pilot_interfaces/mode_control_panel.h"
+#include "pilot_control_input_adapter.h"
 #include "rtos_integration.h"
 
 #include <gtest/gtest.h>
@@ -1476,6 +1477,82 @@ TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyO
     std::this_thread::sleep_for(50ms);
     EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
     EXPECT_GT(director.getOverrideMetrics().at("override_count"), 0.0);
+    EXPECT_TRUE(stopRTOS());
+}
+
+TEST_F(FCCPublishedStateTest, ScheduledPilotInputRecognizesTransientOverrideFromReceptionTime) {
+    RecordProperty("requirements", "PR-AFDM-05 FR-AFDM-06 SR-AFDM-06");
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_TRUE(initializeRTOS());
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    for (auto& channel : channels) channel.state.flight_phase = FlightPhase::APPROACH;
+    ASSERT_NO_FATAL_FAILURE(publish());
+    ASSERT_EQ(fcc->updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    ASSERT_EQ(director.setScheduledAircraftStateSource(fcc), StatusCode::OK);
+    ASSERT_EQ(director.registerWithScheduler(), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+
+    PilotControlInputAdapter adapter;
+    TimePoint prior_reception{};
+    const auto send_elevator = [&](int32_t value) {
+        ReceivedDisplayMessage message{};
+        message.type = DisplayMessageType::PILOT_INPUT;
+        do {
+            message.reception_time = std::chrono::steady_clock::now();
+        } while (message.reception_time <= prior_reception);
+        prior_reception = message.reception_time;
+        message.crc_valid = true;
+        message.sequence_valid = true;
+        message.payload.pilot_input.input_type =
+            static_cast<uint8_t>(PilotInputType::CONTROL_AXIS);
+        message.payload.pilot_input.input_code =
+            static_cast<uint16_t>(PilotControlAxisCode::ELEVATOR);
+        message.payload.pilot_input.input_value = value;
+        EXPECT_EQ(adapter.apply(message), PilotControlInputUpdateStatus::APPLIED);
+        const auto input = adapter.takeUpdate();
+        EXPECT_TRUE(input);
+        if (!input) return TimePoint{};
+        EXPECT_EQ(fcc->setPilotInputSample(*input), StatusCode::OK);
+        EXPECT_EQ(director.updateScheduledPilotInputSample(*input), StatusCode::OK);
+        return message.reception_time;
+    };
+
+    for (std::size_t i = 0U; i < 64U; ++i) {
+        ASSERT_NE(send_elevator(0), TimePoint{});
+    }
+    const TimePoint takeover_received = send_elevator(500);
+    ASSERT_NE(takeover_received, TimePoint{});
+    ASSERT_NE(send_elevator(0), TimePoint{});
+
+    SchedulerLifetime scheduler_lifetime;
+    ASSERT_TRUE(startRTOS());
+    const auto deadline = std::chrono::steady_clock::now() + 125ms;
+    TimePoint override_observed{};
+    do {
+        ASSERT_NO_FATAL_FAILURE(publish());
+        ASSERT_EQ(fcc->updatePublishedAircraftState(publication, channels), StatusCode::OK);
+        if (override_observed == TimePoint{} && director.isPilotOverrideActive()) {
+            override_observed = std::chrono::steady_clock::now();
+        }
+        std::this_thread::sleep_for(5ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    ASSERT_TRUE(director.isPilotOverrideActive());
+    ASSERT_NE(override_observed, TimePoint{});
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(director.canReengageAutopilot());
+    const auto metrics = director.getOverrideMetrics();
+    EXPECT_EQ(metrics.at("override_count"), 1.0);
+    EXPECT_GT(metrics.at("detection_time_ms"), 0.0);
+    EXPECT_LE(metrics.at("detection_time_ms"), 100.0);
+    const double observed_latency_ms = std::chrono::duration<double, std::milli>(
+        override_observed - takeover_received).count();
+    EXPECT_NEAR(metrics.at("detection_time_ms"), observed_latency_ms, 10.0);
     EXPECT_TRUE(stopRTOS());
 }
 

@@ -1606,17 +1606,19 @@ std::vector<ReceivedDisplayMessage> ARINC664DisplayDriver::pollReceiveMessages(
     };
 
     for (uint16_t port_id : receive_ports) {
-        bool drain_port = false;
+        // A nonblocking poll still needs every queued control observation.
+        // Limit the work to one port depth even if new messages keep arriving.
+        size_t read_limit = 1;
         if (afdx_hal_) {
             const auto port_config = afdx_hal_->get_port_config(port_id);
-            drain_port = port_config &&
-                port_config->port_type == autopilot::hal::AFDXPortType::QUEUING;
+            if (port_config && port_config->port_type == autopilot::hal::AFDXPortType::QUEUING) {
+                read_limit = std::max<size_t>(1, port_config->queue_depth);
+            }
         }
 
-        bool first_attempt = true;
-        while (first_attempt || std::chrono::steady_clock::now() < deadline) {
-            first_attempt = false;
+        for (size_t attempt = 0; attempt < read_limit; ++attempt) {
             const auto now = std::chrono::steady_clock::now();
+            if (attempt > 0 && timeout.count() > 0 && now >= deadline) break;
             const auto remaining = now < deadline
                 ? std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
                 : std::chrono::milliseconds(0);
@@ -1626,9 +1628,6 @@ std::vector<ReceivedDisplayMessage> ARINC664DisplayDriver::pollReceiveMessages(
             }
 
             messages.push_back(std::move(*msg));
-            if (!drain_port) {
-                break;
-            }
         }
     }
 
