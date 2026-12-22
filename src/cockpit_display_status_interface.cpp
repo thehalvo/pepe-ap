@@ -167,22 +167,27 @@ StatusCode CockpitDisplayStatusInterface::updateStatusData(const DisplayStatusDa
     }
 
     std::lock_guard<std::mutex> lock(status_mutex_);
-    current_status_ = status_data;
-    current_status_.timestamp = std::chrono::steady_clock::now();
-    current_status_.sequence_number = sequence_number_.fetch_add(1);
-    current_status_.data_valid = true;
-
+    const auto sequence = sequence_number_.fetch_add(1, std::memory_order_relaxed);
+    if (isStatusFresh(status_data)) {
+        current_status_ = status_data;
+        current_status_.sequence_number = sequence;
+    } else {
+        current_status_ = unavailableDisplayStatus(std::chrono::steady_clock::now(), sequence);
+    }
     return StatusCode::SUCCESS;
+}
+
+bool CockpitDisplayStatusInterface::isStatusFresh(const DisplayStatusData& status) noexcept {
+    const TimePoint now = std::chrono::steady_clock::now();
+    return status.data_valid && status.timestamp > TimePoint{} &&
+        now >= status.timestamp && now - status.timestamp <= maximum_status_age;
 }
 
 DisplayStatusData CockpitDisplayStatusInterface::getCurrentStatus() const {
     std::lock_guard<std::mutex> lock(status_mutex_);
-    const TimePoint now = std::chrono::steady_clock::now();
-    if (!current_status_.data_valid || current_status_.timestamp == TimePoint{} ||
-        now < current_status_.timestamp ||
-        now - current_status_.timestamp > maximum_status_age) {
+    if (!isStatusFresh(current_status_)) {
         return unavailableDisplayStatus(
-            now, sequence_number_.fetch_add(1, std::memory_order_relaxed));
+            std::chrono::steady_clock::now(), sequence_number_.fetch_add(1, std::memory_order_relaxed));
     }
     return current_status_;
 }

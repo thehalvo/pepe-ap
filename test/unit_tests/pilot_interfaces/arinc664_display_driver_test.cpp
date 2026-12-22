@@ -293,6 +293,12 @@ public:
     bool lastAutopilotEngaged() const {
         return last_autopilot_engaged_.load();
     }
+    bool lastAutothrottleArmed() const {
+        return last_autothrottle_armed_.load();
+    }
+    bool lastAutothrottleEngaged() const {
+        return last_autothrottle_engaged_.load();
+    }
     size_t getVirtualLinkCount() const { return vl_configs_.size(); }
     size_t getPortCount() const { return port_configs_.size(); }
 
@@ -335,6 +341,8 @@ private:
                     sizeof(payload));
         last_autopilot_channel_status_.store(payload.channel_status);
         last_autopilot_engaged_.store(payload.ap_engaged != 0U);
+        last_autothrottle_armed_.store(payload.at_armed != 0U);
+        last_autothrottle_engaged_.store(payload.at_engaged != 0U);
     }
 
     AFDXEndSystemConfig es_config_;
@@ -349,6 +357,8 @@ private:
     std::vector<uint8_t> last_flight_director_message_;
     std::atomic<uint8_t> last_autopilot_channel_status_{0xFFU};
     std::atomic<bool> last_autopilot_engaged_{false};
+    std::atomic<bool> last_autothrottle_armed_{false};
+    std::atomic<bool> last_autothrottle_engaged_{false};
 
     // Receive queue for injected messages (CR-HW-01 testing)
     mutable std::mutex receive_mutex_;
@@ -541,6 +551,7 @@ TEST_F(ARINC664DisplayDriverTest, PFDAndFCCStatusPreserveZeroAndSingleChannelIde
     for (const uint8_t channel_mask : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
         DisplayStatusData status{};
         status.data_valid = true;
+        status.engagement_status.status.bits.data_valid = 1;
         status.engagement_status.status.bits.ap_engaged = 1;
         status.health_status.status.bits.data_valid = 1;
         status.health_status.status.bits.primary_channel_ok = (channel_mask & 0x01U) != 0U;
@@ -569,6 +580,89 @@ TEST_F(ARINC664DisplayDriverTest, PFDAndFCCStatusPreserveZeroAndSingleChannelIde
     ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
     EXPECT_EQ(mock_hal_->getLastAutopilotChannelStatus(), 0U);
     EXPECT_FALSE(mock_hal_->lastAutopilotEngaged());
+
+    ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->shutdown(), StatusCode::SUCCESS);
+    ASSERT_EQ(status_interface->shutdown(), StatusCode::SUCCESS);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       PFDAndFCCStatusUseFreshAutothrottleEngagementAndArmingBits) {
+    RecordProperty("requirements", "IR-AFDM-03 IR-FCC-04");
+    auto status_interface = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(status_interface->initialize(DisplayStatusConfig{}), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    driver_->setCockpitDisplayStatusInterface(status_interface);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    pilot_interfaces::PFDData pfd_data{};
+    pfd_data.status.data_valid = true;
+    pfd_data.autopilot.autothrottle_armed = true;
+    pfd_data.autopilot.autopilot_engaged = true;
+    const auto check_both_paths = [&](const DisplayStatusData& status, uint8_t channels,
+                                      bool armed, bool engaged) {
+        const auto check_payload = [&] {
+            EXPECT_EQ(mock_hal_->getLastAutopilotChannelStatus(), channels);
+            EXPECT_EQ(mock_hal_->lastAutothrottleArmed(), armed);
+            EXPECT_EQ(mock_hal_->lastAutothrottleEngaged(), engaged);
+        };
+        ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+        ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+        check_payload();
+        ASSERT_EQ(driver_->transmitFCCStatus(status), StatusCode::SUCCESS);
+        check_payload();
+    };
+
+    DisplayStatusData status{};
+    status.data_valid = true;
+    auto& health = status.health_status.status.bits;
+    auto& engagement = status.engagement_status.status.bits;
+    health.data_valid = 1;
+    health.primary_channel_ok = 1;
+    health.secondary_channel_ok = 1;
+    engagement.data_valid = 1;
+    engagement.at_engaged = 1;
+    status.timestamp = std::chrono::steady_clock::now() - 10ms;
+    check_both_paths(status, 3U, false, true);
+    EXPECT_EQ(status_interface->getCurrentStatus().timestamp, status.timestamp);
+
+    pfd_data.autopilot.autothrottle_armed = false;
+    health.primary_channel_ok = 0;
+    engagement.at_armed = 1;
+    engagement.at_engaged = 0;
+    check_both_paths(status, 2U, true, false);
+
+    engagement.at_engaged = 1;
+    check_both_paths(status, 2U, true, true);
+    health.secondary_channel_ok = 0;
+    check_both_paths(status, 0U, false, false);
+    health.primary_channel_ok = 1;
+    engagement.data_valid = 0;
+    check_both_paths(status, 1U, false, false);
+    engagement.data_valid = 1;
+    engagement.fcc_fault = 1;
+    check_both_paths(status, 0U, false, false);
+    engagement.fcc_fault = 0;
+    health.data_valid = 0;
+    check_both_paths(status, 0U, false, false);
+    health.data_valid = 1;
+    status.data_valid = false;
+    check_both_paths(status, 0U, false, false);
+
+    status.data_valid = true;
+    engagement.ap_engaged = 1;
+    const auto now = std::chrono::steady_clock::now();
+    for (auto timestamp : {TimePoint{}, TimePoint::min(), now - 120ms, now + 1s}) {
+        status.timestamp = timestamp;
+        check_both_paths(status, 0U, false, false);
+        EXPECT_FALSE(mock_hal_->lastAutopilotEngaged());
+    }
+
+    driver_->setCockpitDisplayStatusInterface(nullptr);
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    EXPECT_EQ(mock_hal_->getLastAutopilotChannelStatus(), 0U);
+    EXPECT_FALSE(mock_hal_->lastAutothrottleArmed());
+    EXPECT_FALSE(mock_hal_->lastAutothrottleEngaged());
 
     ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
     ASSERT_EQ(driver_->shutdown(), StatusCode::SUCCESS);

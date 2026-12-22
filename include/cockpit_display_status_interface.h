@@ -617,6 +617,13 @@ public:
     StatusCode updateStatusData(const DisplayStatusData& status_data);
 
     /**
+     * @brief Check whether a display status snapshot has a valid recent timestamp
+     * @param status Status snapshot to validate
+     * @return True when the snapshot is valid and no older than the status age limit
+     */
+    static bool isStatusFresh(const DisplayStatusData& status) noexcept;
+
+    /**
      * @brief Get the current status data
      * @return Current display status data
      */

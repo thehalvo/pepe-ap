@@ -16,13 +16,17 @@ void ARINC664DisplayDriver::applyFCCChannelStatus(PFDAutopilotStatusPayload& pay
     const auto& health = status.health_status.status.bits;
     const auto& engagement = status.engagement_status.status.bits;
     payload.channel_status = 0U;
-    if (status.data_valid && health.data_valid && !engagement.fcc_fault) {
+    if (CockpitDisplayStatusInterface::isStatusFresh(status) &&
+        health.data_valid && !engagement.fcc_fault) {
         payload.channel_status = static_cast<uint8_t>(
             (health.primary_channel_ok ? 0x01U : 0U) |
             (health.secondary_channel_ok ? 0x02U : 0U));
     }
+    const bool engagement_available = engagement.data_valid && payload.channel_status != 0U;
+    payload.at_armed = engagement_available && engagement.at_armed;
+    payload.at_engaged = engagement_available && engagement.at_engaged;
     payload.ap_engaged =
-        engagement_requested && engagement.ap_engaged && payload.channel_status != 0U;
+        engagement_available && engagement_requested && engagement.ap_engaged;
     const uint8_t mode_data[] = {
         payload.lateral_mode, payload.vertical_mode,
         payload.armed_lateral_mode, payload.armed_vertical_mode,
@@ -387,8 +391,6 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     // Transmit autopilot status
     PFDAutopilotStatusPayload ap_payload{};
     ap_payload.fd_active = pfd_data.autopilot.flight_director_on ? 1 : 0;
-    ap_payload.at_armed = pfd_data.autopilot.autothrottle_armed ? 1 : 0;
-    ap_payload.at_engaged = 0;  // Not in current PFDData structure
     ap_payload.lateral_mode = encodeMode(pfd_data.autopilot.lateral_mode);
     ap_payload.vertical_mode = encodeMode(pfd_data.autopilot.vertical_mode);
     ap_payload.armed_lateral_mode = encodeMode(pfd_data.autopilot.armed_lateral_mode);
@@ -529,8 +531,6 @@ StatusCode ARINC664DisplayDriver::transmitFCCStatus(const DisplayStatusData& sta
     // Build autopilot status payload
     PFDAutopilotStatusPayload ap_payload{};
     ap_payload.fd_active = status.engagement_status.status.bits.fd_active ? 1 : 0;
-    ap_payload.at_armed = status.engagement_status.status.bits.at_armed ? 1 : 0;
-    ap_payload.at_engaged = status.engagement_status.status.bits.at_engaged ? 1 : 0;
     ap_payload.lateral_mode = encodeMode(status.active_lateral_mode);
     ap_payload.vertical_mode = encodeMode(status.active_vertical_mode);
     ap_payload.armed_lateral_mode = encodeMode(status.armed_lateral_mode);
