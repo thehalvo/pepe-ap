@@ -155,6 +155,7 @@ struct FCCFMSReceptionStats {
  */
 class FCCFMSNavigationInterface {
 public:
+    static constexpr size_t MAX_EXTERNAL_WORD_BATCH = 64;
     /**
      * @brief Configuration for FMS interface
      */
@@ -166,6 +167,7 @@ public:
         double max_vertical_deviation_ft;
         bool enable_arinc429_interface;
         bool external_guidance_required;
+        bool enable_process_word_transport;
         bool enable_validation;
         bool enable_logging;
         uint32_t max_waypoints_cached;
@@ -178,6 +180,7 @@ public:
             , max_vertical_deviation_ft(500.0)
             , enable_arinc429_interface(true)
             , external_guidance_required(false)
+            , enable_process_word_transport(false)
             , enable_validation(true)
             , enable_logging(true)
             , max_waypoints_cached(20) {}
@@ -230,6 +233,15 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode connectFMSInterface(std::shared_ptr<FMSInterface> fms_interface);
+
+    // Accept a bounded ordered batch from a trusted process transport. The
+    // words retain their ARINC timestamps and use the same queue and decoder
+    // as the physical bus path.
+    StatusCode receiveExternalARINC429Words(
+        const std::vector<avionics::ARINC429Word>& words,
+        bool stream_gap_before = false);
+
+    void notifyExternalReceptionGap();
 
     /**
      * @brief Process incoming FMS navigation data
@@ -385,7 +397,8 @@ private:
     void unregisterARINC429Handlers();
     StatusCode startExternalReceiver();
 
-    void enqueueExternalWord(const avionics::ARINC429Word& word);
+    StatusCode enqueueExternalWords(
+        const avionics::ARINC429Word* words, size_t count, bool stream_gap_before);
 
     void receiveExternalWords();
 

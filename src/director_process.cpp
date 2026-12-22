@@ -2,8 +2,13 @@
 
 #include "afdm_wire.h"
 #include "aircraft_state_publisher.h"
+#include "fcc_fms_arinc429_protocol.h"
+#include "fcc_fms_navigation_interface.h"
+#include "fms_interface.h"
+#include "navigation_database.h"
 #include "rtos_integration.h"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -22,6 +27,8 @@ using namespace std::chrono_literals;
 using pilot_interfaces::MCPModeRequest;
 constexpr uint32_t input_magic = 0x49444641U;
 constexpr uint32_t input_version = 1U;
+constexpr uint32_t fms_input_magic = 0x494D5346U;
+constexpr uint32_t fms_input_version = 1U;
 
 // Both codecs use this field order. Never copy AircraftState or its strings
 // into a datagram. Only the measurements used by the director cross this link.
@@ -66,6 +73,62 @@ constexpr std::size_t selection_bytes = 26;
 constexpr std::size_t pilot_bytes = PilotInputSample::axes.size() * 16;
 using InputFrame = std::array<uint8_t, header_bytes + 8 * measurement_count +
     discrete_count + selection_bytes + pilot_bytes + sizeof(uint32_t)>;
+constexpr std::size_t fms_word_header_bytes = 20;
+constexpr std::size_t fms_word_bytes = 12;
+constexpr std::size_t fms_word_trailer_bytes = sizeof(uint32_t);
+constexpr std::size_t fms_word_frame_bytes = fms_word_header_bytes +
+    FCCFMSNavigationInterface::MAX_EXTERNAL_WORD_BATCH * fms_word_bytes +
+    fms_word_trailer_bytes;
+using InputDatagram = std::array<uint8_t, std::max(InputFrame{}.size(), fms_word_frame_bytes)>;
+
+struct DirectorFMSWordBatch {
+    uint64_t sequence = 0;
+    std::vector<avionics::ARINC429Word> words;
+};
+
+bool decodeFMSWords(
+    const InputDatagram& payload,
+    std::size_t length,
+    DirectorFMSWordBatch& batch,
+    TimePoint now) {
+    if (length < fms_word_header_bytes + fms_word_trailer_bytes ||
+        length > fms_word_frame_bytes) {
+        return false;
+    }
+
+    afdm_wire::WireReader reader(payload);
+    if (reader.uint32() != fms_input_magic ||
+        reader.uint32() != fms_input_version) return false;
+    const uint64_t sequence = reader.uint64();
+    const uint32_t count = reader.uint32();
+    const std::size_t expected_length = fms_word_header_bytes +
+        static_cast<std::size_t>(count) * fms_word_bytes + fms_word_trailer_bytes;
+    if (sequence == 0 || count == 0 ||
+        count > FCCFMSNavigationInterface::MAX_EXTERNAL_WORD_BATCH ||
+        length != expected_length) {
+        return false;
+    }
+
+    const uint64_t now_us = AFDMFCCCommandInterface::timePointToMicroseconds(now);
+    batch.words.clear();
+    for (uint32_t index = 0; index < count; ++index) {
+        avionics::ARINC429Word word;
+        word.raw_word = reader.uint32();
+        const uint64_t timestamp_us = reader.uint64();
+        if (timestamp_us == 0 || timestamp_us > now_us) return false;
+        word.timestamp = TimePoint(std::chrono::microseconds(timestamp_us));
+        batch.words.push_back(word);
+    }
+    const uint32_t checksum = reader.uint32();
+    if (reader.offset() != length ||
+        checksum != afdm_wire::calculateWireCrc(
+            payload.data(), length - fms_word_trailer_bytes)) {
+        batch.words.clear();
+        return false;
+    }
+    batch.sequence = sequence;
+    return true;
+}
 
 void writeSelection(afdm_wire::WireWriter& writer,
                     const std::optional<MCPModeRequest>& selection) {
@@ -113,7 +176,7 @@ bool readSelection(afdm_wire::WireReader& reader, std::optional<MCPModeRequest>&
     return true;
 }
 
-bool decodeInput(const InputFrame& bytes, DirectorProcessInput& input, TimePoint now) {
+bool decodeInput(const InputDatagram& bytes, DirectorProcessInput& input, TimePoint now) {
     afdm_wire::WireReader reader(bytes);
     if (reader.uint32() != input_magic || reader.uint32() != input_version) return false;
     input.sequence = reader.uint64();
@@ -155,8 +218,18 @@ bool decodeInput(const InputFrame& bytes, DirectorProcessInput& input, TimePoint
     }
     if (sample.commands.valid) input.pilot = sample;
     const auto crc = reader.uint32();
-    return reader.offset() == bytes.size() &&
-           crc == afdm_wire::calculateWireCrc(bytes.data(), bytes.size() - sizeof(crc));
+    return reader.offset() == InputFrame{}.size() &&
+           crc == afdm_wire::calculateWireCrc(bytes.data(), InputFrame{}.size() - sizeof(crc));
+}
+
+StatusCode sendInputDatagram(int descriptor, const uint8_t* bytes, size_t length) {
+    int flags = MSG_DONTWAIT;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    const auto count = send(descriptor, bytes, length, flags);
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return StatusCode::ERROR_QUEUE_FULL;
+    return count == static_cast<ssize_t>(length) ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
 
 } // namespace
@@ -192,13 +265,31 @@ StatusCode sendDirectorInput(int descriptor, const DirectorProcessInput& input) 
     }
     if (writer.offset() != bytes.size() - sizeof(uint32_t)) return StatusCode::ERROR_DATA_INVALID;
     writer.uint32(afdm_wire::calculateWireCrc(bytes.data(), writer.offset()));
-    int flags = MSG_DONTWAIT;
-#ifdef MSG_NOSIGNAL
-    flags |= MSG_NOSIGNAL;
-#endif
-    const auto count = send(descriptor, bytes.data(), bytes.size(), flags);
-    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return StatusCode::ERROR_QUEUE_FULL;
-    return count == static_cast<ssize_t>(bytes.size()) ? StatusCode::OK : StatusCode::ERROR_GENERAL;
+    return sendInputDatagram(descriptor, bytes.data(), bytes.size());
+}
+
+StatusCode sendDirectorFMSWords(
+    int descriptor,
+    uint64_t sequence,
+    const std::vector<avionics::ARINC429Word>& words) {
+    if (descriptor < 0 || sequence == 0 ||
+        fcc_fms_arinc429::validateWordBatch(words) != StatusCode::OK) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::array<uint8_t, fms_word_frame_bytes> bytes{};
+    afdm_wire::WireWriter writer(bytes);
+    writer.uint32(fms_input_magic);
+    writer.uint32(fms_input_version);
+    writer.uint64(sequence);
+    writer.uint32(static_cast<uint32_t>(words.size()));
+    for (const auto& word : words) {
+        writer.uint32(word.raw_word);
+        writer.uint64(AFDMFCCCommandInterface::timePointToMicroseconds(word.timestamp));
+    }
+    if (writer.offset() > bytes.size() - fms_word_trailer_bytes) return StatusCode::ERROR_DATA_INVALID;
+    writer.uint32(afdm_wire::calculateWireCrc(bytes.data(), writer.offset()));
+    return sendInputDatagram(descriptor, bytes.data(), writer.offset());
 }
 
 int runDirectorProcess(const AircraftConfiguration& config,
@@ -213,9 +304,26 @@ int runDirectorProcess(const AircraftConfiguration& config,
         return 1;
     }
     AutopilotFlightDirector director(config);
+    auto fms = std::make_shared<FMSInterface>(config);
+    auto navigation_database = std::make_shared<NavigationDatabaseManager>(config);
+    FCCFMSNavigationInterface::Config fms_navigation_config;
+    fms_navigation_config.external_guidance_required = true;
+    fms_navigation_config.enable_process_word_transport = true;
+    auto fms_navigation = std::make_unique<FCCFMSNavigationInterface>(fms_navigation_config);
+    if (fms->configureExternalNavigationGuidance(
+            true, fms_navigation_config.max_data_age) != StatusCode::OK ||
+        director.initialize() != StatusCode::OK ||
+        director.initializeFMSIntegration(fms, navigation_database) != StatusCode::OK ||
+        fms_navigation->initialize() != StatusCode::OK ||
+        fms_navigation->connectFMSInterface(fms) != StatusCode::OK) {
+        fms_navigation->shutdown();
+        std::cerr << "Unable to initialize director FMS reception" << std::endl;
+        return 1;
+    }
     pilot_interfaces::ModeControlPanel panel;
-    if (director.initialize() != StatusCode::OK || !initializeRTOS() ||
-        director.registerWithScheduler() != StatusCode::OK || !startRTOS()) {
+    if (!initializeRTOS() || director.registerWithScheduler() != StatusCode::OK ||
+        !startRTOS()) {
+        fms_navigation->shutdown();
         std::cerr << "Unable to start director processing" << std::endl;
         if (getRTOSIntegrationManager().isInitialized()) stopRTOS();
         return 1;
@@ -224,8 +332,13 @@ int runDirectorProcess(const AircraftConfiguration& config,
     std::cout << "Flight director process ready" << std::endl;
     int result = 0;
     uint64_t last_sequence = 0;
+    uint64_t last_fms_sequence = 0;
     TimePoint last_measurement{};
+    TimePoint last_fms_word_timestamp{};
     TimePoint expires{};
+    DirectorFMSWordBatch fms_batch;
+    fms_batch.words.reserve(FCCFMSNavigationInterface::MAX_EXTERNAL_WORD_BATCH);
+    StatusCode last_fms_status = StatusCode::OK;
     auto last_update = std::chrono::steady_clock::now();
     const auto revoke = [&]() {
         if (expires == TimePoint{}) return true;
@@ -254,7 +367,7 @@ int runDirectorProcess(const AircraftConfiguration& config,
         }
         if (ready == 0) continue;
 
-        InputFrame bytes{};
+        InputDatagram bytes{};
         iovec payload{bytes.data(), bytes.size()};
         msghdr header{};
         header.msg_iov = &payload;
@@ -266,8 +379,30 @@ int runDirectorProcess(const AircraftConfiguration& config,
             result = 1;
             break;
         }
+        if (length < static_cast<ssize_t>(sizeof(uint32_t))) continue;
+        if (afdm_wire::WireReader(bytes).uint32() == fms_input_magic) {
+            if ((header.msg_flags & MSG_TRUNC) ||
+                !decodeFMSWords(bytes, static_cast<size_t>(length), fms_batch,
+                                std::chrono::steady_clock::now())) {
+                fms_navigation->notifyExternalReceptionGap();
+                continue;
+            }
+            if (fms_batch.sequence <= last_fms_sequence) continue;
+            const bool stream_gap = last_fms_sequence != 0 &&
+                fms_batch.sequence != last_fms_sequence + 1U;
+            last_fms_sequence = fms_batch.sequence;
+            if (fms_batch.words.front().timestamp < last_fms_word_timestamp ||
+                fms_navigation->receiveExternalARINC429Words(
+                    fms_batch.words, stream_gap) != StatusCode::OK) {
+                fms_navigation->notifyExternalReceptionGap();
+                continue;
+            }
+            last_fms_word_timestamp = fms_batch.words.back().timestamp;
+            continue;
+        }
         DirectorProcessInput input;
-        if (length != static_cast<ssize_t>(bytes.size()) || (header.msg_flags & MSG_TRUNC) ||
+        if ((header.msg_flags & MSG_TRUNC) ||
+            length != static_cast<ssize_t>(InputFrame{}.size()) ||
             !decodeInput(bytes, input, std::chrono::steady_clock::now()) ||
             input.sequence <= last_sequence || input.state.timestamp <= last_measurement) {
             continue;
@@ -290,6 +425,14 @@ int runDirectorProcess(const AircraftConfiguration& config,
             }
             continue;
         }
+        if (fms->getFMSStatus().flight_plan_active) {
+            const auto status = director.updateFMSGuidance(input.state);
+            if (status != StatusCode::OK && status != last_fms_status) {
+                std::cerr << "Director FMS guidance unavailable with status "
+                          << static_cast<int>(status) << std::endl;
+            }
+            last_fms_status = status;
+        }
         if (expires == TimePoint{} && director.setFCCCommandInterface(publisher) != StatusCode::OK) {
             std::cerr << "Unable to claim director authority" << std::endl;
             result = 1;
@@ -305,6 +448,7 @@ int runDirectorProcess(const AircraftConfiguration& config,
     // Release authority while the socket is open, before waiting for tasks to stop.
     if (!revoke()) result = 1;
     if (!stopRTOS()) result = 1;
+    if (fms_navigation->shutdown() != StatusCode::OK) result = 1;
     return result;
 }
 

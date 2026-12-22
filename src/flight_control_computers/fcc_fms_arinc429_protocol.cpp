@@ -580,15 +580,17 @@ std::optional<FlightPlanRevision> decodeFlightPlan(
 }
 
 std::optional<std::vector<ARINC429Word>> encodeGuidance(
-    const FCCLateralGuidance& lateral,
-    const FCCVerticalGuidance& vertical,
+    const FCCLateralGuidance& lateral_input,
+    const FCCVerticalGuidance& vertical_input,
     uint16_t sequence,
     uint16_t plan_revision,
     uint8_t active_waypoint_index) {
-    if (sequence == 0 || plan_revision == 0 || active_waypoint_index >= 100 ||
-        (!lateral.guidance_valid && !vertical.guidance_valid)) {
+    if (sequence == 0 || plan_revision == 0 || active_waypoint_index >= 100) {
         return std::nullopt;
     }
+    // An unavailable axis carries no targets and must not block the other axis.
+    const auto lateral = lateral_input.guidance_valid ? lateral_input : FCCLateralGuidance{};
+    const auto vertical = vertical_input.guidance_valid ? vertical_input : FCCVerticalGuidance{};
     const auto desired_track = encodeUnsigned(
         lateral.desired_track, TRACK_UNITS_PER_DEGREE, 180000U);
     const auto target_heading = encodeUnsigned(
@@ -706,9 +708,6 @@ std::optional<NavigationGuidanceSnapshot> decodeGuidance(
     snapshot.active_waypoint_index = active_waypoint_index;
     snapshot.lateral.guidance_valid = (flags & 0x1U) != 0;
     snapshot.vertical.guidance_valid = (flags & 0x2U) != 0;
-    if (!snapshot.lateral.guidance_valid && !snapshot.vertical.guidance_valid) {
-        return std::nullopt;
-    }
     snapshot.lateral.desired_track =
         static_cast<double>(words[2].getData()) / TRACK_UNITS_PER_DEGREE;
     snapshot.lateral.target_heading =
@@ -746,6 +745,8 @@ std::optional<NavigationGuidanceSnapshot> decodeGuidance(
     snapshot.vertical.top_of_descent_reached = (flags & (1U << 3U)) != 0;
     snapshot.vertical.vnav_path_mode = (flags & (1U << 4U)) != 0;
     snapshot.vertical.vnav_altitude_mode = (flags & (1U << 5U)) != 0;
+    if (!snapshot.lateral.guidance_valid) snapshot.lateral = {};
+    if (!snapshot.vertical.guidance_valid) snapshot.vertical = {};
     snapshot.lateral.timestamp = words.back().timestamp;
     snapshot.vertical.timestamp = words.back().timestamp;
 
@@ -771,6 +772,24 @@ std::optional<NavigationGuidanceSnapshot> decodeGuidance(
         return std::nullopt;
     }
     return snapshot;
+}
+
+StatusCode validateWordBatch(const std::vector<ARINC429Word>& words) noexcept {
+    if (words.empty() || words.size() > FCCFMSNavigationInterface::MAX_EXTERNAL_WORD_BATCH) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    TimePoint previous{};
+    for (const auto& word : words) {
+        if (!isPlanLabel(word.getLabel()) && !isGuidanceLabel(word.getLabel())) {
+            return StatusCode::INVALID_PARAMETER;
+        }
+        if (word.timestamp <= TimePoint{} || word.timestamp > now || word.timestamp < previous) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        previous = word.timestamp;
+    }
+    return StatusCode::OK;
 }
 
 bool isPlanLabel(uint8_t label) noexcept {

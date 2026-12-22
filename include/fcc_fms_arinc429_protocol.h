@@ -21,8 +21,9 @@ high bits and six low bits. Courses use 500 units per degree. Distances use
 Guidance words arrive from FMS_GUIDANCE_START through FMS_GUIDANCE_COMMIT.
 The start data uses the same version and sequence fields. The next word carries
 the matching plan revision. The flags word carries validity, mode flags and
-the active waypoint index. Angles use the scales below. Signed values use
-nineteen bit two's complement. Every transfer ends with a CRC 16 value over
+the active waypoint index. Clearing both validity bits withdraws guidance for
+the current leg and consumes the sequence number. Angles use the scales below.
+Signed values use nineteen bit two's complement. Every transfer ends with a CRC 16 value over
 the preceding complete words, including label and SSM bits but excluding
 parity. Every word uses normal operation SSM and valid odd parity.
 */
@@ -76,6 +77,7 @@ std::optional<NavigationGuidanceSnapshot> decodeGuidance(
 
 bool isPlanLabel(uint8_t label) noexcept;
 bool isGuidanceLabel(uint8_t label) noexcept;
+StatusCode validateWordBatch(const std::vector<avionics::ARINC429Word>& words) noexcept;
 
 }
 

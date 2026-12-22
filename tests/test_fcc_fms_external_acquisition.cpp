@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -276,6 +277,14 @@ TEST_F(FCCFMSExternalAcquisitionTest, ProtocolRoundTripChecksParityCRCAndLabels)
     EXPECT_EQ(decoded_guidance->plan_revision, 7);
     EXPECT_NEAR(decoded_guidance->lateral.roll_steering_command_deg, 3.25, 0.001);
     EXPECT_NEAR(decoded_guidance->vertical.pitch_steering_command_deg, 1.5, 0.001);
+
+    const auto withdrawal = fcc_fms_arinc429::encodeGuidance(
+        FCCLateralGuidance{}, FCCVerticalGuidance{}, 2, 7, 0);
+    ASSERT_TRUE(withdrawal.has_value());
+    const auto decoded_withdrawal = fcc_fms_arinc429::decodeGuidance(*withdrawal);
+    ASSERT_TRUE(decoded_withdrawal.has_value());
+    EXPECT_FALSE(decoded_withdrawal->lateral.guidance_valid);
+    EXPECT_FALSE(decoded_withdrawal->vertical.guidance_valid);
 }
 
 TEST_F(FCCFMSExternalAcquisitionTest, AcceptsGuidanceImmediatelyAfterEachPlanCommit) {
@@ -494,6 +503,86 @@ TEST_F(FCCFMSExternalAcquisitionTest, ExternalGuidanceSequencesOnlyTheNextLeg) {
     const auto guidance = navigation_->getLateralGuidance();
     ASSERT_TRUE(guidance);
     EXPECT_NEAR(guidance->roll_steering_command_deg, 4.0, 0.001);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, WithdrawalConsumesSequenceWithoutAdvancingTheLeg) {
+    RecordProperty("requirements", "IR-AFDM-04 IR-FCC-06");
+    const auto plan = makeFlightPlan("WITHDRAW1");
+    sendPlan(plan, 1);
+    ASSERT_TRUE(waitForPlan("WITHDRAW1"));
+    sendGuidance(makeLateralGuidance(2.0), makeVerticalGuidance(), 1, 1);
+
+    const auto state = makeAircraftState();
+    ASSERT_EQ(navigation_->processNavigationData(state), StatusCode::OK);
+    ASSERT_TRUE(navigation_->hasFreshExternalGuidance());
+    const auto active_version = fms_->getActivePlanVersion();
+    ASSERT_TRUE(active_version);
+    ASSERT_TRUE(fms_->hasRequiredExternalGuidance(true, true));
+
+    const auto invalid_advance = fcc_fms_arinc429::encodeGuidance(
+        FCCLateralGuidance{}, FCCVerticalGuidance{}, 2, 1, 1);
+    ASSERT_TRUE(invalid_advance.has_value());
+    deliverFrame(*invalid_advance);
+    EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 0U);
+    EXPECT_TRUE(navigation_->hasFreshExternalGuidance());
+    EXPECT_TRUE(fms_->hasRequiredExternalGuidance(true, true));
+
+    const auto withdrawn = fcc_fms_arinc429::encodeGuidance(
+        FCCLateralGuidance{}, FCCVerticalGuidance{}, 2, 1, 0);
+    ASSERT_TRUE(withdrawn.has_value());
+    const auto valid_before = navigation_->getReceptionStats().valid_messages;
+    deliverFrame(*withdrawn);
+    ASSERT_TRUE(waitFor([this, valid_before] {
+        return navigation_->getReceptionStats().valid_messages == valid_before + 1;
+    }));
+    EXPECT_FALSE(navigation_->hasFreshExternalGuidance());
+    EXPECT_FALSE(navigation_->getGuidanceSnapshot().lateral);
+    EXPECT_FALSE(navigation_->getGuidanceSnapshot().vertical);
+    EXPECT_FALSE(fms_->hasRequiredExternalGuidance(true, true));
+    EXPECT_FALSE(fms_->computeLateralGuidance(state).guidance_valid);
+    EXPECT_EQ(fms_->getActiveFlightPlan().active_waypoint_index, 0U);
+    const auto withdrawn_version = fms_->getActivePlanVersion();
+    ASSERT_TRUE(withdrawn_version);
+    EXPECT_GT(withdrawn_version->generation, active_version->generation);
+
+    const auto errors_before = navigation_->getReceptionStats().sequence_errors;
+    sendGuidance(makeLateralGuidance(9.0), makeVerticalGuidance(), 2, 1);
+    ASSERT_TRUE(waitFor([this, errors_before] {
+        return navigation_->getReceptionStats().sequence_errors > errors_before;
+    }));
+    EXPECT_FALSE(navigation_->hasFreshExternalGuidance());
+    EXPECT_FALSE(fms_->computeLateralGuidance(state).guidance_valid);
+
+    sendGuidance(makeLateralGuidance(3.0), makeVerticalGuidance(), 3, 1);
+    ASSERT_TRUE(waitFor([this] { return navigation_->hasFreshExternalGuidance(); }));
+    EXPECT_TRUE(fms_->hasRequiredExternalGuidance(true, true));
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, ValidAxisRemainsAvailableWhenTheOtherIsWithdrawn) {
+    RecordProperty("requirements", "IR-AFDM-04 FR-AFDM-08");
+    sendPlan(makeFlightPlan("AXES"), 1);
+    ASSERT_TRUE(waitForPlan("AXES"));
+    sendGuidance(makeLateralGuidance(2.0), makeVerticalGuidance(), 1, 1);
+    ASSERT_TRUE(fms_->hasRequiredExternalGuidance(true, true));
+
+    FCCVerticalGuidance unavailable_vertical;
+    unavailable_vertical.target_altitude = std::numeric_limits<double>::quiet_NaN();
+    sendGuidance(makeLateralGuidance(3.0), unavailable_vertical, 2, 1);
+    auto guidance = navigation_->getGuidanceSnapshot();
+    ASSERT_TRUE(guidance.lateral);
+    EXPECT_NEAR(guidance.lateral->roll_steering_command_deg, 3.0, 0.001);
+    EXPECT_FALSE(guidance.vertical);
+    EXPECT_TRUE(fms_->hasRequiredExternalGuidance(true, false));
+    EXPECT_FALSE(fms_->hasRequiredExternalGuidance(false, true));
+
+    FCCLateralGuidance unavailable_lateral;
+    unavailable_lateral.target_heading = std::numeric_limits<double>::quiet_NaN();
+    sendGuidance(unavailable_lateral, makeVerticalGuidance(), 3, 1);
+    guidance = navigation_->getGuidanceSnapshot();
+    EXPECT_FALSE(guidance.lateral);
+    ASSERT_TRUE(guidance.vertical);
+    EXPECT_FALSE(fms_->hasRequiredExternalGuidance(true, false));
+    EXPECT_TRUE(fms_->hasRequiredExternalGuidance(false, true));
 }
 
 TEST_F(FCCFMSExternalAcquisitionTest, GuidanceFaultAndExpiryInvalidateFCCAndFlightDirector) {

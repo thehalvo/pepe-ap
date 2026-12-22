@@ -185,12 +185,15 @@ StatusCode FMSInterface::publishExternalNavigationGuidance(
     uint8_t active_waypoint_index,
     std::chrono::steady_clock::time_point received_at) {
     std::lock_guard<std::mutex> lock(mutex_);
+    const bool guidance_withdrawn =
+        !lateral.guidance_valid && !vertical.guidance_valid;
     if (!external_navigation_guidance_enabled_ || !active_plan_is_external_ ||
         plan_revision == 0 || plan_revision != active_external_plan_revision_ ||
         active_waypoint_index >= active_flight_plan_.waypoints.size() ||
         active_waypoint_index < active_flight_plan_.active_waypoint_index ||
         active_waypoint_index > active_flight_plan_.active_waypoint_index + 1U ||
-        (!lateral.guidance_valid && !vertical.guidance_valid)) {
+        (guidance_withdrawn &&
+         active_waypoint_index != active_flight_plan_.active_waypoint_index)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
 

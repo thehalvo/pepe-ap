@@ -1,6 +1,8 @@
 #include "afdm_fcc_command_interface.h"
 #include "director_process.h"
 #include "fcc_command_process.h"
+#include "fcc_fms_arinc429_protocol.h"
+#include "fms_interface.h"
 
 #include <gtest/gtest.h>
 
@@ -8,6 +10,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <fcntl.h>
 #include <functional>
@@ -271,6 +274,156 @@ StatusCode sendFreshInput(int descriptor, uint64_t& sequence, bool request_altit
     return sendDirectorInput(descriptor, freshInput(sequence, request_altitude_hold));
 }
 
+DirectorProcessInput freshLNavInput(uint64_t sequence, bool request_lnav) {
+    DirectorProcessInput input = freshInput(sequence, false);
+    input.state.nav_valid = true;
+    input.state.position.latitude = 34.0;
+    input.state.position.longitude = -118.0;
+    if (request_lnav) {
+        pilot_interfaces::MCPModeRequest selection;
+        selection.requested_mode = AutopilotMode::LNAV;
+        selection.target_type = pilot_interfaces::MCPModeTargetType::LATERAL;
+        selection.action = pilot_interfaces::MCPModeAction::ENGAGE;
+        selection.timestamp_ms = 0U;
+        input.selection = selection;
+    }
+    return input;
+}
+
+FlightPlan processFlightPlan(const std::string& identifier, bool revised = false) {
+    FlightPlan plan;
+    plan.flight_plan_id = identifier;
+    plan.departure_airport = "KAAA";
+    plan.arrival_airport = "KBBB";
+    plan.active_waypoint_index = 0;
+    plan.total_distance_nm = 150.0;
+    plan.total_flight_time = std::chrono::hours(1);
+    for (uint32_t index = 0; index < 3; ++index) {
+        Waypoint waypoint;
+        waypoint.identifier = "P" + std::to_string(index + 1) + "A";
+        waypoint.position = Position(
+            34.0 + index * 1.0, -118.0 + index * 1.0,
+            1000.0 + index * 1000.0, true);
+        waypoint.type = WaypointType::INTERSECTION;
+        waypoint.leg_type = index == 0
+            ? LegType::INITIAL_FIX : LegType::TRACK_TO_FIX;
+        waypoint.target_speed = 220.0;
+        waypoint.target_altitude = 8000.0 + index * 1000.0;
+        waypoint.course_to_waypoint = revised ? 135.0 : 125.0;
+        waypoint.distance_nm = 40.0 + index * 10.0;
+        plan.waypoints.push_back(waypoint);
+    }
+    return plan;
+}
+
+FCCLateralGuidance processLateralGuidance(double heading) {
+    FCCLateralGuidance guidance;
+    guidance.desired_track = heading;
+    guidance.target_heading = heading;
+    guidance.cross_track_error_nm = 0.1;
+    guidance.track_angle_error_deg = 0.5;
+    guidance.roll_steering_command_deg = 1.0;
+    guidance.waypoint_bearing = heading;
+    guidance.waypoint_distance_nm = 15.0;
+    guidance.guidance_valid = true;
+    return guidance;
+}
+
+FCCVerticalGuidance processVerticalGuidance() {
+    FCCVerticalGuidance guidance;
+    guidance.target_altitude = 12000.0;
+    guidance.target_vertical_speed_fpm = 500.0;
+    guidance.vertical_deviation_ft = 50.0;
+    guidance.flight_path_angle_deg = 1.0;
+    guidance.pitch_steering_command_deg = 1.0;
+    guidance.distance_to_tod_nm = 30.0;
+    guidance.guidance_valid = true;
+    return guidance;
+}
+
+struct DirectorNavigationFeed {
+    int descriptor;
+    AFDMFCCCommandInterface& receiver;
+    uint64_t input_sequence = 0;
+    uint64_t batch_sequence = 0;
+    uint16_t guidance_sequence = 0;
+    uint16_t revision = 0;
+    uint8_t leg = 0;
+
+    StatusCode sendWords(std::vector<avionics::ARINC429Word> words) {
+        const auto acquired = std::chrono::steady_clock::now();
+        for (auto& word : words) word.timestamp = acquired;
+        const auto limit = FCCFMSNavigationInterface::MAX_EXTERNAL_WORD_BATCH;
+        for (size_t offset = 0; offset < words.size(); offset += limit) {
+            auto end = words.begin() + std::min(offset + limit, words.size());
+            const auto result = sendDirectorFMSWords(
+                descriptor, ++batch_sequence, {words.begin() + offset, end});
+            if (result != StatusCode::OK) return result;
+        }
+        return StatusCode::OK;
+    }
+
+    StatusCode sendPlan(const FlightPlan& plan) {
+        leg = 0;
+        guidance_sequence = 0;
+        const auto words = fcc_fms_arinc429::encodeFlightPlan(plan, ++revision);
+        return words ? sendWords(*words) : StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    StatusCode sendGuidance(std::optional<double> heading, uint16_t sequence) {
+        const auto words = fcc_fms_arinc429::encodeGuidance(
+            heading ? processLateralGuidance(*heading) : FCCLateralGuidance{},
+            heading ? processVerticalGuidance() : FCCVerticalGuidance{},
+            sequence, revision, leg);
+        return words ? sendWords(*words) : StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    bool releaseHeadingHold() {
+        auto input = freshLNavInput(++input_sequence, false);
+        input.selection.emplace();
+        input.selection->action = pilot_interfaces::MCPModeAction::DISENGAGE;
+        return sendDirectorInput(descriptor, input) == StatusCode::OK &&
+               awaitMode(AutopilotMode::NONE);
+    }
+
+    // Supply independent measurements and guidance until the FCC sees the expected command.
+    bool awaitMode(AutopilotMode expected, std::optional<double> heading = std::nullopt,
+                   bool select_lnav = false) {
+        const auto start = std::chrono::steady_clock::now();
+        auto next_state = start;
+        auto next_guidance = start;
+        AFDMFCCCommandMessage message;
+        while (std::chrono::steady_clock::now() < start + 3s) {
+            const auto now = std::chrono::steady_clock::now();
+            if (heading && now >= next_guidance) {
+                if (sendGuidance(heading, ++guidance_sequence) != StatusCode::OK) return false;
+                next_guidance = now + 30ms;
+            }
+            if (now >= next_state) {
+                // Give the receiver time to assemble the route before the pilot selection.
+                const bool select = select_lnav && now >= start + 40ms;
+                if (sendDirectorInput(descriptor, freshLNavInput(++input_sequence, select)) !=
+                    StatusCode::OK) return false;
+                if (select) select_lnav = false;
+                next_state = now + 10ms;
+            }
+            if (receiver.receive(message, 5ms) != StatusCode::OK || select_lnav) continue;
+            const auto mode = static_cast<AutopilotMode>(message.active_mode);
+            if (mode != expected) continue;
+            if (mode == AutopilotMode::LNAV) {
+                if (!(message.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) ||
+                    !heading || std::abs(message.target_heading_deg - *heading) > 0.001) continue;
+            }
+            return true;
+        }
+        ADD_FAILURE() << "Expected mode " << static_cast<uint32_t>(expected)
+                      << " but received mode " << message.active_mode
+                      << " with heading " << message.target_heading_deg
+                      << " on revision " << revision;
+        return false;
+    }
+};
+
 }
 
 TEST(AFDMFCCProcessIntegrationTest, ExecRolesExchangeCommandsAndReportTimeoutAndRevoke) {
@@ -408,6 +561,109 @@ TEST(AFDMFCCProcessIntegrationTest, ExecRolesExchangeCommandsAndReportTimeoutAnd
     children.fcc = -1;
     ASSERT_TRUE(WIFEXITED(fcc_wait_status));
     EXPECT_EQ(WEXITSTATUS(fcc_wait_status), 0);
+}
+
+TEST(AFDMFCCProcessIntegrationTest, RejectsInvalidFMSBatchesBeforeTransmission) {
+    RecordProperty("requirements", "IR-AFDM-04 IR-FCC-06");
+    ChildProcessGuard endpoints;
+    int pair[2];
+    ASSERT_TRUE(makeDatagramPair(pair));
+    endpoints.input_descriptor = pair[0];
+    endpoints.status_descriptor = pair[1];
+    const auto frame = fcc_fms_arinc429::encodeGuidance(
+        processLateralGuidance(95.0), processVerticalGuidance(), 1, 1, 0);
+    ASSERT_TRUE(frame);
+    auto word = frame->front();
+    auto invalid = word;
+    const auto now = std::chrono::steady_clock::now();
+    word.timestamp = now;
+    EXPECT_EQ(sendDirectorFMSWords(pair[0], 0, {word}), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(sendDirectorFMSWords(pair[0], 1, {}), StatusCode::ERROR_INVALID_PARAMETER);
+    std::vector<avionics::ARINC429Word> oversized(
+        FCCFMSNavigationInterface::MAX_EXTERNAL_WORD_BATCH + 1, word);
+    EXPECT_EQ(sendDirectorFMSWords(pair[0], 1, oversized), StatusCode::ERROR_INVALID_PARAMETER);
+    for (auto timestamp : {TimePoint{}, now + 1s, now - 1ms}) {
+        invalid.timestamp = timestamp;
+        EXPECT_EQ(sendDirectorFMSWords(pair[0], 1, {word, invalid}),
+                  StatusCode::ERROR_INVALID_PARAMETER);
+    }
+    invalid.timestamp = now;
+    invalid.setLabel(0);
+    EXPECT_EQ(sendDirectorFMSWords(pair[0], 1, {invalid}), StatusCode::ERROR_INVALID_PARAMETER);
+    pollfd pending{pair[1], POLLIN, 0};
+    EXPECT_EQ(poll(&pending, 1, 0), 0);
+}
+
+TEST(AFDMFCCProcessIntegrationTest, DirectorReceivesSequencedFMSWordsAndWithdrawsGuidance) {
+    RecordProperty("requirements", "IR-AFDM-04 IR-FCC-06 SR-AFDM-06");
+    ASSERT_EQ(setenv("AP_HARDWARE_MODE", "simulation", 1), 0);
+    ASSERT_EQ(setenv("AP_AUDIO_BACKEND", "simulator", 1), 0);
+    ASSERT_EQ(setenv("SDL_AUDIODRIVER", "dummy", 1), 0);
+    ASSERT_EQ(setenv("SDL_VIDEODRIVER", "dummy", 1), 0);
+
+    ChildProcessGuard child;
+    int input_pair[2] = {-1, -1};
+    int director_output[2] = {-1, -1};
+    ASSERT_TRUE(makeDatagramPair(input_pair));
+    ASSERT_EQ(pipe(director_output), 0);
+    ASSERT_TRUE(setCloseOnExec(director_output[0]));
+    ASSERT_TRUE(setCloseOnExec(director_output[1]));
+
+    std::shared_ptr<AFDMFCCCommandInterface> publisher;
+    std::shared_ptr<AFDMFCCCommandInterface> receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(publisher, receiver),
+              StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    int publisher_descriptor = -1;
+    ASSERT_EQ(publisher->duplicateTransportDescriptor(false, publisher_descriptor),
+              StatusCode::OK);
+    ASSERT_EQ(spawnApplicationRole("director_process", publisher_descriptor,
+                                   input_pair[1], director_output[1], child.director), 0);
+    close(publisher_descriptor);
+    close(input_pair[1]);
+    input_pair[1] = -1;
+    close(director_output[1]);
+    director_output[1] = -1;
+    child.input_descriptor = input_pair[0];
+    input_pair[0] = -1;
+    child.director_output_descriptor = director_output[0];
+    director_output[0] = -1;
+    ASSERT_EQ(publisher->closeTransportDescriptor(), StatusCode::OK);
+    ASSERT_TRUE(waitForDirectorReady(child.director_output_descriptor, 5s));
+
+    DirectorNavigationFeed feed{child.input_descriptor, *receiver};
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::NONE, std::nullopt, true));
+    ASSERT_EQ(feed.sendPlan(processFlightPlan("SPLIT01")), StatusCode::OK);
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::LNAV, 95.0, true));
+
+    ASSERT_EQ(feed.sendPlan(processFlightPlan("SPLIT02", true)), StatusCode::OK);
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::HEADING_HOLD));
+    ASSERT_TRUE(feed.releaseHeadingHold());
+    feed.leg = 1;
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::LNAV, 135.0, true));
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::LNAV, 140.0));
+
+    // A missing batch interrupts the current transfer even without an abort word.
+    ++feed.batch_sequence;
+    const auto partial = fcc_fms_arinc429::encodeFlightPlan(processFlightPlan("SPLIT03"), 3);
+    ASSERT_TRUE(partial);
+    ASSERT_EQ(feed.sendWords({partial->front()}), StatusCode::OK);
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::HEADING_HOLD));
+    ASSERT_TRUE(feed.releaseHeadingHold());
+
+    ASSERT_EQ(feed.sendPlan(processFlightPlan("SPLIT03")), StatusCode::OK);
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::LNAV, 110.0, true));
+    ASSERT_EQ(feed.sendGuidance(std::nullopt, ++feed.guidance_sequence), StatusCode::OK);
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::HEADING_HOLD));
+    ASSERT_TRUE(feed.releaseHeadingHold());
+
+    // A replay cannot restore a withdrawn command. New guidance still needs pilot selection.
+    ASSERT_EQ(feed.sendGuidance(120.0, feed.guidance_sequence), StatusCode::OK);
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::NONE, std::nullopt, true));
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::NONE, 120.0));
+    ASSERT_TRUE(feed.awaitMode(AutopilotMode::LNAV, 120.0, true));
+    EXPECT_TRUE(ChildProcessGuard::stopAndReap(child.director));
 }
 
 }

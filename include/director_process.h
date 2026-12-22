@@ -2,12 +2,14 @@
 #define AP_DIRECTOR_PROCESS_H
 
 #include "afdm_fcc_command_interface.h"
+#include "arinc_429_interface.h"
 #include "pilot_input_sample.h"
 #include "pilot_interfaces/mode_control_panel.h"
 
 #include <csignal>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace ap {
 
@@ -21,6 +23,13 @@ struct DirectorProcessInput {
 };
 
 StatusCode sendDirectorInput(int descriptor, const DirectorProcessInput& input);
+
+// FMS words use a separate typed datagram so measurements and pilot events do
+// not renew navigation authority. Each batch keeps the original word times.
+StatusCode sendDirectorFMSWords(
+    int descriptor,
+    uint64_t sequence,
+    const std::vector<avionics::ARINC429Word>& words);
 
 int runDirectorProcess(const AircraftConfiguration& config,
                        std::shared_ptr<AFDMFCCCommandInterface> publisher,

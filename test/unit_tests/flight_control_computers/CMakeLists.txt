@@ -441,7 +441,7 @@ add_test(NAME afdm_fcc_process_integration_test
 set_tests_properties(afdm_fcc_process_integration_test PROPERTIES
     ENVIRONMENT "AP_HARDWARE_MODE=simulation;AP_AUDIO_BACKEND=simulator"
     TIMEOUT 30
-    LABELS "IR-AFDM-02;IR-FCC-03;process")
+    LABELS "IR-AFDM-02;IR-FCC-03;IR-AFDM-04;IR-FCC-06;process")
 
 # Failover deadline enforcer tests [SR-FCC-06: Real time 200ms deadline enforcement]
 add_executable(failover_deadline_enforcer_test

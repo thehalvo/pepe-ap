@@ -51,6 +51,8 @@ StatusCode FCCFMSNavigationInterface::initialize() {
     }
 
     if ((config_.external_guidance_required && !config_.enable_arinc429_interface) ||
+        (config_.enable_process_word_transport &&
+         !config_.external_guidance_required) ||
         config_.max_data_age.count() <= 0 ||
         config_.guidance_update_timeout.count() <= 0 ||
         config_.max_plan_transfer_duration.count() <= 0 ||
@@ -184,6 +186,9 @@ StatusCode FCCFMSNavigationInterface::connectARINC429(
                     "Invalid ARINC 429 interface provided");
         return StatusCode::INVALID_PARAMETER;
     }
+    if (config_.enable_process_word_transport) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
 
     if (!arinc429_interface->isInitialized()) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -245,6 +250,23 @@ StatusCode FCCFMSNavigationInterface::connectFMSInterface(
                 "Connected to FMS interface for navigation data reception");
 
     return StatusCode::OK;
+}
+
+StatusCode FCCFMSNavigationInterface::receiveExternalARINC429Words(
+    const std::vector<avionics::ARINC429Word>& words,
+    bool stream_gap_before) {
+    if (!initialized_ || !config_.enable_process_word_transport || !fms_interface_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    const auto status = fcc_fms_arinc429::validateWordBatch(words);
+    if (status != StatusCode::OK) return status;
+    return enqueueExternalWords(words.data(), words.size(), stream_gap_before);
+}
+
+void FCCFMSNavigationInterface::notifyExternalReceptionGap() {
+    if (initialized_ && config_.enable_process_word_transport && fms_interface_) {
+        enqueueExternalWords(nullptr, 0, true);
+    }
 }
 
 // Process incoming FMS navigation data
@@ -830,7 +852,7 @@ StatusCode FCCFMSNavigationInterface::registerARINC429Handlers() {
     }
 
     const auto receive_word = [this](const ARINC429Word& word) {
-        enqueueExternalWord(word);
+        enqueueExternalWords(&word, 1, false);
     };
     for (uint16_t value = static_cast<uint16_t>(ARINC429Label::FMS_PLAN_START);
          value <= static_cast<uint16_t>(ARINC429Label::FMS_PLAN_ABORT);
@@ -862,22 +884,26 @@ StatusCode FCCFMSNavigationInterface::registerARINC429Handlers() {
     return StatusCode::OK;
 }
 
-void FCCFMSNavigationInterface::enqueueExternalWord(
-    const avionics::ARINC429Word& word) {
-    std::lock_guard<std::mutex> lock(external_queue_mutex_);
-    if (external_receiver_stopping_) return;
-    if (external_queue_size_ == EXTERNAL_WORD_QUEUE_CAPACITY) {
-        external_queue_overflow_ = true;
-        external_plan_fault_ = true;
-        external_guidance_fault_ = true;
-        external_queue_head_ = external_queue_tail_;
-        external_queue_size_ = 0;
+StatusCode FCCFMSNavigationInterface::enqueueExternalWords(
+    const avionics::ARINC429Word* words, size_t count, bool stream_gap_before) {
+    {
+        std::lock_guard<std::mutex> lock(external_queue_mutex_);
+        if (external_receiver_stopping_) return StatusCode::ERROR_INVALID_STATE;
+        if (stream_gap_before || count > EXTERNAL_WORD_QUEUE_CAPACITY - external_queue_size_) {
+            external_queue_overflow_ = true;
+            external_plan_fault_ = true;
+            external_guidance_fault_ = true;
+            external_queue_head_ = external_queue_tail_;
+            external_queue_size_ = 0;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            external_word_queue_[external_queue_tail_] = words[i];
+            external_queue_tail_ = (external_queue_tail_ + 1) % EXTERNAL_WORD_QUEUE_CAPACITY;
+        }
+        external_queue_size_ += count;
     }
-    external_word_queue_[external_queue_tail_] = word;
-    external_queue_tail_ =
-        (external_queue_tail_ + 1) % EXTERNAL_WORD_QUEUE_CAPACITY;
-    ++external_queue_size_;
     external_queue_cv_.notify_one();
+    return StatusCode::OK;
 }
 
 void FCCFMSNavigationInterface::receiveExternalWords() {
@@ -892,6 +918,7 @@ void FCCFMSNavigationInterface::receiveExternalWords() {
                 std::chrono::milliseconds(50),
                 [this] {
                     return external_queue_size_ != 0 ||
+                           external_queue_overflow_ ||
                            external_receiver_stopping_;
                 });
             if (external_receiver_stopping_ && external_queue_size_ == 0) {
@@ -978,7 +1005,8 @@ void FCCFMSNavigationInterface::processExternalPlanWord(
     }
 
     if (external_plan_assembly_.empty()) return;
-    if (word.timestamp < external_plan_assembly_.back().timestamp ||
+    if (word.timestamp <= TimePoint{} ||
+        word.timestamp < external_plan_assembly_.back().timestamp ||
         word.timestamp > std::chrono::steady_clock::now() || !is_normal_word() ||
         external_plan_assembly_.size() >= fcc_fms_arinc429::MAX_PLAN_TRANSFER_WORDS) {
         external_plan_assembly_.clear();
@@ -1064,9 +1092,12 @@ void FCCFMSNavigationInterface::handleExternalGuidanceWord(
         if (word.getLabel() == start_label) {
             external_guidance_assembly_.clear();
             const uint32_t header = word.getData();
+            const auto now = std::chrono::steady_clock::now();
             if (!word.isValid() ||
                 word.getSSM() != static_cast<uint8_t>(
                     avionics::ARINC429SSM::NORMAL_OPERATION) ||
+                word.timestamp <= TimePoint{} || word.timestamp > now ||
+                now - word.timestamp > config_.guidance_update_timeout ||
                 ((header >> 16U) & 0x7U) !=
                     fcc_fms_arinc429::PROTOCOL_VERSION ||
                 (header & 0xFFFFU) == 0) {
@@ -1085,8 +1116,9 @@ void FCCFMSNavigationInterface::handleExternalGuidanceWord(
             if (!word.isValid() ||
                 word.getSSM() != static_cast<uint8_t>(
                     avionics::ARINC429SSM::NORMAL_OPERATION) ||
-                frame_start == std::chrono::steady_clock::time_point{} ||
-                now < frame_start || now - frame_start > config_.guidance_update_timeout ||
+                word.timestamp < external_guidance_assembly_.back().timestamp ||
+                word.timestamp > now ||
+                now - frame_start > config_.guidance_update_timeout ||
                 external_guidance_assembly_.size() >=
                     fcc_fms_arinc429::GUIDANCE_TRANSFER_WORD_COUNT) {
                 external_guidance_assembly_.clear();
@@ -1198,9 +1230,11 @@ void FCCFMSNavigationInterface::commitExternalGuidance(
 
     last_external_guidance_sequence_ = snapshot->sequence;
     last_external_guidance_revision_ = snapshot->plan_revision;
+    const bool guidance_available = lateral.guidance_valid || vertical.guidance_valid;
     {
         std::unique_lock<std::mutex> cache_lock(data_mutex_);
-        if (flight_plan_data_.active_waypoint_index != snapshot->active_waypoint_index) {
+        if (guidance_available &&
+            flight_plan_data_.active_waypoint_index != snapshot->active_waypoint_index) {
             // The reception lock keeps the leg stable while reading the FMS.
             cache_lock.unlock();
             const auto plan = fms_interface_->getActiveFlightPlan();
@@ -1209,8 +1243,8 @@ void FCCFMSNavigationInterface::commitExternalGuidance(
         }
         lateral_guidance_ = snapshot->lateral;
         vertical_guidance_ = snapshot->vertical;
-        last_external_guidance_reception_ = snapshot->lateral.timestamp;
-        external_guidance_seen_ = true;
+        last_external_guidance_reception_ = guidance_available ? snapshot->lateral.timestamp : TimePoint{};
+        external_guidance_seen_ = guidance_available;
         external_guidance_fault_ = false;
     }
     updateReceptionStats(true, frame_time_ms);

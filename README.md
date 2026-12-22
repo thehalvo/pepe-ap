@@ -119,6 +119,8 @@ Set the CMake variable `AP_FCC_BOARD_PACKAGE_SOURCE` to the source file that def
 
 Set `AP_FMS_ARINC429` to the dedicated FMS transceiver. Its sender must use the [project flight plan and guidance format](include/fcc_fms_arinc429_protocol.h). Send a complete plan with a new revision before sending guidance for that revision and its active waypoint. A partial revision leaves the current plan in place. The external FMS advances to the next waypoint by sending guidance for that leg. Skipping or revisiting a waypoint requires a new plan revision. Guidance expires after 100 ms, and a new plan requires fresh guidance. The simulator uses the local FMS by default.
 
+Set the lateral and vertical validity bits independently. To withdraw all guidance, send the next guidance sequence for the current revision and leg with both bits clear. This keeps the route in place and prevents an older update from restoring guidance.
+
 ## Architecture
 
 Start in [`src/main.cpp`](src/main.cpp). It connects the components, publishes the first aircraft state and registers work with the real time operating system (RTOS) scheduler. The main loop handles pilot input, alerts, displays and reporting. The FCC runs its own control loop.
@@ -193,6 +195,8 @@ autopilot_app fcc_command_process <command_fd> <status_fd> [aircraft]
 Use `createConnectedEndpoints` for the command pair and a separate private Unix datagram socket pair for each of the input and status connections. Pass the publisher descriptor to the director and the receiver descriptor to the FCC using `duplicateTransportDescriptor`. Each process should inherit only its two descriptors. The supervisor releases its command endpoints with `closeTransportDescriptor` after launch.
 
 Send fresh fused measurements and any new pilot or panel observations through [`sendDirectorInput`](include/director_process.h). Use increasing sequence numbers and preserve both acquisition timestamps. The director releases authority when the oldest contributing measurement reaches 50 ms. Read [`FCCCommandProcessStatusProtocol`](include/fcc_command_process.h) events from the status connection to observe accepted commands, loss of authority and shutdown. The separate FCC role processes mode commands only. The integrated application owns the actuator loop.
+
+When running the director separately, have the external supervisor forward FMS words through [`sendDirectorFMSWords`](include/director_process.h) on the same input socket. Send up to 64 words per datagram in bus order and preserve each word's monotonic acquisition time. Use a separate sequence starting at one and increment it for every FMS datagram. A gap discards partial transfers and invalidates guidance. FMS traffic never renews aircraft measurements or pilot inputs.
 
 The director publishes a cue from its captured measurement when that measurement remains fresh and validated through publication. A newer validated measurement does not cancel that calculation. The FCC checks the frame, sequence, command age and director authority before applying a selection. It clears socket guidance when the director releases authority or the stream is silent for 500 ms with the default configuration.
 
