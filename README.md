@@ -194,7 +194,7 @@ Use `createConnectedEndpoints` for the command pair and a separate private Unix 
 
 Send fresh fused measurements and any new pilot or panel observations through [`sendDirectorInput`](include/director_process.h). Use increasing sequence numbers and preserve both acquisition timestamps. The director releases authority when the oldest contributing measurement reaches 50 ms. Read [`FCCCommandProcessStatusProtocol`](include/fcc_command_process.h) events from the status connection to observe accepted commands, loss of authority and shutdown. The separate FCC role processes mode commands only. The integrated application owns the actuator loop.
 
-The director can skip a publication if the state changes during calculation. The FCC checks the frame, sequence, command age and director authority before applying a selection. It clears socket guidance when the director releases authority or the stream is silent for 500 ms with the default configuration.
+The director publishes a cue from its captured measurement when that measurement remains fresh and validated through publication. A newer validated measurement does not cancel that calculation. The FCC checks the frame, sequence, command age and director authority before applying a selection. It clears socket guidance when the director releases authority or the stream is silent for 500 ms with the default configuration.
 
 ### Pilot input
 

@@ -680,7 +680,7 @@ TEST_F(AutopilotRTOSSchedulerTest, AFDMTasksAreRegisteredWithActiveScheduler) {
 }
 
 TEST_F(AutopilotRTOSSchedulerTest, AFDMCallbacksExecuteFromCreatedFCCRuntimeTasks) {
-    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-03 FR-AFDM-04 FR-AFDM-06 FR-AFDM-07 DR-AFDM-04");
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-03 FR-AFDM-04 FR-AFDM-06 FR-AFDM-07 DR-AFDM-04 IR-AFDM-06");
     auto& scheduler = getAutopilotRTOSScheduler();
     ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
     ASSERT_TRUE(scheduler.configureTasks());
@@ -761,8 +761,41 @@ TEST_F(AutopilotRTOSSchedulerTest, AFDMCallbacksExecuteFromCreatedFCCRuntimeTask
         EXPECT_EQ(fusion_runs, 1U);
         run_periodic_task("autopilot_mode_manager");
         EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+
+        // Several measurements can arrive before the next guidance cycle.
+        const auto* fusion = scheduler.getTaskConfig("data_fusion");
+        const auto* guidance = scheduler.getTaskConfig("flight_director");
+        ASSERT_NE(fusion, nullptr);
+        ASSERT_NE(guidance, nullptr);
+        ASSERT_GT(fusion->period_ms, 0U);
+        ASSERT_GT(guidance->period_ms, fusion->period_ms);
+        auto validations = director.getSensorValidationStatistics().total_validations;
+        for (uint32_t elapsed = 0; elapsed < guidance->period_ms; elapsed += fusion->period_ms) {
+            state.timestamp = std::chrono::steady_clock::now();
+            ASSERT_EQ(director.updateScheduledInputSnapshot(state, pilot), StatusCode::OK);
+            EXPECT_TRUE(director.areSensorInputsValid());
+            ++validations;
+        }
+        const auto sent = link->getStatistics().published_messages;
         run_periodic_task("flight_director");
-        EXPECT_GT(link->getStatistics().published_messages, 0U);
+        EXPECT_GT(link->getStatistics().published_messages, sent);
+        EXPECT_EQ(director.getSensorValidationStatistics().total_validations, validations);
+
+        auto invalid = state;
+        invalid.timestamp = std::chrono::steady_clock::now();
+        invalid.airspeed = 700.0;
+        ASSERT_EQ(director.updateScheduledInputSnapshot(invalid, pilot), StatusCode::OK);
+        EXPECT_FALSE(director.areSensorInputsValid());
+        const auto before_rejection = link->getStatistics().published_messages;
+        run_periodic_task("flight_director");
+        EXPECT_EQ(link->getStatistics().published_messages, before_rejection);
+        EXPECT_EQ(director.getSensorValidationStatistics().total_validations, validations + 1);
+
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(director.updateScheduledInputSnapshot(state, pilot), StatusCode::OK);
+        run_periodic_task("flight_director");
+        EXPECT_GT(link->getStatistics().published_messages, before_rejection);
+        EXPECT_EQ(director.getSensorValidationStatistics().total_validations, validations + 2);
 
         pilot.elevator = 0.9;
         ASSERT_EQ(director.updateScheduledPilotInput(pilot), StatusCode::OK);

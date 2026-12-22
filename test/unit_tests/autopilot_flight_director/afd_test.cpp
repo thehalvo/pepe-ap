@@ -162,6 +162,53 @@ TEST_F(AutopilotFlightDirectorTest, ScheduledInputSnapshotAcceptsValidPilotContr
         StatusCode::OK);
 }
 
+TEST_F(AutopilotFlightDirectorTest, ScheduledSnapshotCachesValidationForTheAcceptedSample) {
+    RecordProperty("requirements", "IR-AFDM-06 SR-FCC-03 DR-SIF-01");
+    AircraftState state = createValidAircraftState();
+    state.timestamp = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_TRUE(flight_director->areSensorInputsValid());
+    EXPECT_GT(flight_director->getSensorDataConfidence(), 0.0);
+
+    AircraftState invalid_state = state;
+    invalid_state.timestamp = std::chrono::steady_clock::now();
+    invalid_state.airspeed = 700.0;
+    EXPECT_EQ(
+        flight_director->updateScheduledInputSnapshot(
+            invalid_state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_FALSE(flight_director->areSensorInputsValid());
+    EXPECT_DOUBLE_EQ(
+        flight_director->getSensorDataConfidence(),
+        flight_director->getSensorInputValidator()->getLastValidationResult().overall_confidence);
+
+    AircraftState recovered_state = createValidAircraftState();
+    recovered_state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(
+        flight_director->updateScheduledInputSnapshot(
+            recovered_state, createNeutralPilotInputs()),
+        StatusCode::OK);
+    EXPECT_TRUE(flight_director->areSensorInputsValid());
+    EXPECT_GT(flight_director->getSensorDataConfidence(), 0.0);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ScheduledSnapshotRejectsExpiredFusedMeasurement) {
+    RecordProperty("requirements", "IR-AFDM-06 SR-FCC-03");
+    AircraftState state = createValidAircraftState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(60);
+    state.oldest_contributing_sample = state.timestamp;
+
+    EXPECT_EQ(
+        flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+        StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_FALSE(flight_director->areSensorInputsValid());
+    EXPECT_DOUBLE_EQ(flight_director->getSensorDataConfidence(), 0.0);
+}
+
 TEST_F(AutopilotFlightDirectorTest, ScheduledInputSnapshotRejectsInvalidPilotControls) {
     const AircraftState state = createValidAircraftState();
     ControlCommands pilot_input = createNeutralPilotInputs();

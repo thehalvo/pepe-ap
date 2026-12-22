@@ -36,10 +36,15 @@ protected:
         pilot_input_.aileron = 0.0;
         pilot_input_.rudder = 0.0;
         pilot_input_.throttle = 0.5;
+    }
+
+    void engageWithCurrentSnapshot(AutopilotMode mode) {
         aircraft_state_.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(
             autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),
             StatusCode::OK);
+        ASSERT_TRUE(autopilot_->areSensorInputsValid());
+        ASSERT_EQ(autopilot_->engageMode(mode), StatusCode::OK);
     }
     
     void TearDown() override {
@@ -132,7 +137,7 @@ TEST_F(AdvancedPilotOverrideTest, BasicForceThresholdDetection) {
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
     // Engage altitude hold mode
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     EXPECT_EQ(StatusCode::OK, autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10500.0));
     
     // Verify autopilot is active
@@ -170,10 +175,7 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseAdaptiveThresholds) {
     transitionToApproach();
     aircraft_state_.airspeed = 180.0;
     aircraft_state_.flight_phase = FlightPhase::APPROACH;
-    ASSERT_EQ(
-        autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),
-        StatusCode::OK);
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::APPROACH));
     
     // Apply input that would be below cruise threshold but above approach threshold
     pilot_input_.elevator = 0.18;  // Below 0.2 but above 0.15 (approach threshold)
@@ -195,7 +197,7 @@ TEST_F(AdvancedPilotOverrideTest, GracefulTransitionBlending) {
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
     // Engage altitude hold
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     EXPECT_EQ(StatusCode::OK, autopilot_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10500.0));
     
     // Trigger override
@@ -333,7 +335,7 @@ TEST_F(AdvancedPilotOverrideTest, MultipleDetectionMethods) {
     EXPECT_EQ(StatusCode::OK, 
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     
     // Single axis input should not trigger override with multi-axis requirement
     pilot_input_.elevator = 0.25;
@@ -356,7 +358,7 @@ TEST_F(AdvancedPilotOverrideTest, RateBasedDetection) {
     EXPECT_EQ(StatusCode::OK, 
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::HEADING_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::HEADING_HOLD));
     
     // Start with small input
     pilot_input_.aileron = 0.1;
@@ -544,7 +546,7 @@ TEST_F(AdvancedPilotOverrideTest, TimingRequirementsCompliance) {
     EXPECT_EQ(StatusCode::OK, 
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     
     // Measure timing of override detection
     auto start_time = std::chrono::high_resolution_clock::now();
@@ -580,7 +582,7 @@ TEST_F(AdvancedPilotOverrideTest, OverrideRecoveryAndReengagement) {
     EXPECT_EQ(StatusCode::OK, 
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     
     // Trigger override
     pilot_input_.elevator = 0.3;
@@ -622,10 +624,7 @@ TEST_F(AdvancedPilotOverrideTest, EmergencyOverride) {
     aircraft_state_.radar_altitude = 3000.0;
     aircraft_state_.radio_altitude = 3000.0;
     aircraft_state_.airspeed = 180.0;
-    ASSERT_EQ(
-        autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),
-        StatusCode::OK);
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::APPROACH));
     
     // Simulate emergency disconnect switch
     // This should bypass graceful transition
@@ -649,7 +648,7 @@ TEST_F(AdvancedPilotOverrideTest, PerformanceMetricsCollection) {
     EXPECT_EQ(StatusCode::OK, 
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::HEADING_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::HEADING_HOLD));
     
     // Trigger multiple overrides to test metrics accumulation
     for (int i = 0; i < 3; ++i) {
@@ -684,7 +683,7 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
     
     // Start in cruise phase
     transitionToCruise();
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     
     // Use cruise threshold
     pilot_input_.elevator = 0.19;  // Below cruise threshold (0.2)
@@ -713,7 +712,7 @@ TEST_F(AdvancedPilotOverrideTest, ThreadSafety) {
     EXPECT_EQ(StatusCode::OK, 
               autopilot_->configureOverrideHandling(detection_config, transition_config));
     
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::ALTITUDE_HOLD));
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     
     std::atomic<bool> test_complete(false);
     std::atomic<int> successful_operations(0);

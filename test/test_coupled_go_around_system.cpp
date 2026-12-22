@@ -530,7 +530,7 @@ TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitud
     auto director = std::make_shared<AutopilotFlightDirector>(config);
     auto fcc = std::make_shared<FlightControlComputer>(config);
     auto state = createApproachState();
-    state.altitude = 2975.0;
+    state.altitude = config_.missed_approach_altitude_ft - 10.0;
     state.airspeed = state.ground_speed = 145.0;
     state.attitude.pitch = 10.0;
     ASSERT_NO_FATAL_FAILURE(connectApproach(director, fcc, state));
@@ -540,6 +540,7 @@ TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitud
         std::this_thread::sleep_for(elapsed);
         state.timestamp = std::chrono::steady_clock::now();
         const StatusCode state_status = director->updateScheduledInputSnapshot(state, {});
+        EXPECT_TRUE(director->areSensorInputsValid()) << director->generateSensorValidationReport();
         return state_status == StatusCode::OK
             ? integration_->update(state, createValidSensorData(state))
             : state_status;
@@ -549,6 +550,8 @@ TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitud
     ASSERT_EQ(update(115ms), StatusCode::OK);
     state.thrust_setting_pct = config_.toga_thrust_pct;
     ASSERT_EQ(update(25ms), StatusCode::OK);
+    // One degree of rotation at seven degrees per second.
+    std::this_thread::sleep_for(143ms);
     state.attitude.pitch = 11.0;
     state.pitch_rate = 7.0;
     state.vertical_speed = 2400.0;
@@ -557,8 +560,11 @@ TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitud
         << director->generateSensorValidationReport();
     ASSERT_EQ(director->getCurrentFlightPhase(), FlightPhase::CLIMB);
     ASSERT_EQ(director->getCurrentMode(), AutopilotMode::GO_AROUND);
+    state.pitch_rate = 0.0;
+    state.altitude += 1.0;
     ASSERT_EQ(update(25ms), StatusCode::OK);
     ASSERT_EQ(go_around_system_->getCurrentPhase(), CoupledGoAroundPhase::CLIMB_ESTABLISHED);
+    state.altitude += 8.0;
     ASSERT_EQ(update(210ms), StatusCode::OK);
     ASSERT_EQ(integration_->getState(), GoAroundIntegrationState::MONITORING);
     ASSERT_EQ(go_around_system_->getCurrentPhase(), CoupledGoAroundPhase::ALTITUDE_CAPTURE);
@@ -567,7 +573,6 @@ TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitud
     ASSERT_EQ(update(25ms), StatusCode::OK);
     EXPECT_EQ(integration_->getState(), GoAroundIntegrationState::MONITORING);
     state.vertical_speed = 0.0;
-    state.pitch_rate = 0.0;
     ASSERT_EQ(update(25ms), StatusCode::OK);
     ASSERT_EQ(integration_->getState(), GoAroundIntegrationState::TRANSITIONING);
     ASSERT_EQ(update(210ms), StatusCode::OK);

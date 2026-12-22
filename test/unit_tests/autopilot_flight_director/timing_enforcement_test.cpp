@@ -37,10 +37,14 @@ protected:
         neutral_input_.aileron = 0.0;
         neutral_input_.rudder = 0.0;
         neutral_input_.throttle = 0.5;
+    }
+
+    void submitInitialSnapshot() {
         test_state_.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(
             afd_->updateScheduledInputSnapshot(test_state_, neutral_input_),
             StatusCode::OK);
+        ASSERT_TRUE(afd_->areSensorInputsValid());
     }
     
     void TearDown() override {
@@ -60,6 +64,7 @@ protected:
  * "Engaging a new mode shall occur within 1 second after pilot selection"
  */
 TEST_F(TimingEnforcementTest, ModeEngagementTimingRequirement) {
+    ASSERT_NO_FATAL_FAILURE(submitInitialSnapshot());
     auto start_time = std::chrono::steady_clock::now();
     
     // Test direct mode engagement
@@ -86,6 +91,7 @@ TEST_F(TimingEnforcementTest, ModeEngagementTimingRequirement) {
  * @brief Test mode engagement request timing with pending processing
  */
 TEST_F(TimingEnforcementTest, ModeEngagementRequestTiming) {
+    ASSERT_NO_FATAL_FAILURE(submitInitialSnapshot());
     // Request mode engagement using timing-controlled process
     auto request_start = std::chrono::steady_clock::now();
     
@@ -134,6 +140,7 @@ TEST_F(TimingEnforcementTest, PendingModeRequestUsesMeasuredFlightPhase) {
  * "Pilot override shall be recognized immediately (< 100 ms)"
  */
 TEST_F(TimingEnforcementTest, PilotOverrideTimingRequirement) {
+    ASSERT_NO_FATAL_FAILURE(submitInitialSnapshot());
     // First engage a mode
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
@@ -186,7 +193,7 @@ TEST_F(TimingEnforcementTest, AnnunciationTimingRequirement) {
     
     // Wait a short time and then process to trigger annunciation processing
     std::this_thread::sleep_for(100ms);
-    result = afd_->processInputs(test_state_, neutral_input_);
+    result = submitCurrentAircraftState(*afd_, test_state_, neutral_input_);
     EXPECT_EQ(result, StatusCode::OK);
     
     auto annunciation_time = std::chrono::steady_clock::now() - start_time;
@@ -213,6 +220,7 @@ TEST_F(TimingEnforcementTest, AnnunciationTimingRequirement) {
  * @brief Test mode transition delay enforcement
  */
 TEST_F(TimingEnforcementTest, ModeTransitionDelayEnforcement) {
+    ASSERT_NO_FATAL_FAILURE(submitInitialSnapshot());
     // Engage first mode
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     
@@ -235,6 +243,7 @@ TEST_F(TimingEnforcementTest, ModeTransitionDelayEnforcement) {
  * @brief Test timing metrics collection for certification
  */
 TEST_F(TimingEnforcementTest, TimingMetricsCollection) {
+    ASSERT_NO_FATAL_FAILURE(submitInitialSnapshot());
     // Perform several operations to collect timing data
     ASSERT_EQ(afd_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     
@@ -311,7 +320,7 @@ TEST_F(TimingEnforcementTest, SimultaneousTimingRequirements) {
     // Immediately trigger pilot override
     ControlCommands override_input = neutral_input_;
     override_input.aileron = -0.5;
-    result = afd_->processInputs(test_state_, override_input);
+    result = submitCurrentAircraftState(*afd_, test_state_, override_input);
     EXPECT_EQ(result, StatusCode::OK);
     
     auto total_time = std::chrono::steady_clock::now() - test_start;

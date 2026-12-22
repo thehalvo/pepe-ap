@@ -801,7 +801,13 @@ StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
         pilot_input, std::chrono::steady_clock::now());
     scheduler_pilot_input_.commands.valid = true;
     queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
-    return acceptScheduledAircraftStateUnlocked(state);
+    const auto result = acceptScheduledAircraftStateUnlocked(state);
+    if (result == StatusCode::OK) {
+        // The return value acknowledges the snapshot. Cache even a failed
+        // validation so every task sees the same result for this measurement.
+        validateScheduledStateUnlocked();
+    }
+    return result;
 }
 
 StatusCode AutopilotFlightDirector::updateScheduledAircraftState(const AircraftState& state) {
@@ -1060,42 +1066,33 @@ void AutopilotFlightDirector::runScheduledModeManager() {
 }
 
 void AutopilotFlightDirector::runScheduledFlightDirector() {
-    AircraftState state;
-    ControlCommands pilot_input;
-    AutopilotMode mode;
-    uint64_t mode_generation = 0U;
+    StatusCode result;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (!fcc_command_interface_ || !refreshScheduledState(lock) ||
+        const auto link = fcc_command_interface_;
+        if (!link || !refreshScheduledState(lock) || link != fcc_command_interface_ ||
             validateScheduledStateUnlocked() != StatusCode::OK) {
             recordFlightDirectorCueUnlocked(ControlCommands{}, false);
             return;
         }
-        state = scheduler_aircraft_state_;
-        mode = active_mode_;
-        mode_generation = mode_generation_;
-        pilot_input = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
-    }
-    const ControlCommands commands = generateControlCommands(state, pilot_input);
-    const AutopilotState guidance_state = getCurrentState();
-    {
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (!refreshScheduledState(lock) || !sensor_input_validator_ ||
-            !sensor_input_validator_->isSampleCurrent(state) ||
-            state.timestamp != scheduler_aircraft_state_.timestamp ||
-            !scheduler_validation_ || !scheduler_validation_->all_valid ||
-            active_mode_ != mode || mode_generation_ != mode_generation ||
-            guidance_state.current_mode != mode ||
-            guidance_state.mode_generation != mode_generation) {
+        const auto state = scheduler_aircraft_state_;
+        const auto pilot = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
+        const auto commands = generateControlCommandsUnlocked(state, pilot);
+        const auto guidance = getCurrentStateUnlocked();
+
+        // Reading the FCC releases the director lock. Check any new publication
+        // independently and keep the original age limit for this calculation.
+        if ((scheduler_state_source_ &&
+             (!refreshScheduledState(lock) || link != fcc_command_interface_ ||
+              validateScheduledStateUnlocked() != StatusCode::OK)) ||
+            !sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) {
             recordFlightDirectorCueUnlocked(ControlCommands{}, false);
             return;
         }
-    }
-    const StatusCode result = publishCommandToFCC(
-        commands, guidance_state.current_mode, guidance_state);
-    if (result != StatusCode::OK) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        recordFlightDirectorCueUnlocked(ControlCommands{}, false);
+        result = publishCommandToFCCUnlocked(commands, guidance.current_mode, guidance);
+        if (result != StatusCode::OK) {
+            recordFlightDirectorCueUnlocked(ControlCommands{}, false);
+        }
     }
     if (result != StatusCode::OK && result != StatusCode::NOT_CONFIGURED) {
         AP_LOG_WARNING(
@@ -4268,13 +4265,17 @@ StatusCode AutopilotFlightDirector::processAdvancedPilotOverrideUnlocked(
 
 ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftState& state,
                                                                 const ControlCommands& pilot_input) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return generateControlCommandsUnlocked(state, pilot_input);
+}
+
+ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
+    const AircraftState& state, const ControlCommands& pilot_input) {
     // FR-AFDM-07: The system shall maintain flight director guidance cues consistent
     // with the active autopilot mode.
     // This function generates FD pitch/roll command bar outputs based on the currently
     // active autopilot mode. The generated cues are mode-specific and consistent with
     // the guidance requirements of each mode.
-
-    std::lock_guard<std::mutex> lock(mutex_);
 
     // FR-AFDM-07: If no autopilot engaged (override active), return pilot input
     // or neutral commands. FD cues should not provide misleading guidance.
@@ -4487,13 +4488,15 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     AutopilotMode active_mode,
     const AutopilotState& state) {
     synchronizeFCCCommunicationLoss();
-    std::shared_ptr<AFDMFCCCommandInterface> command_interface;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        command_interface = fcc_command_interface_;
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return publishCommandToFCCUnlocked(commands, active_mode, state);
+}
 
-    if (!command_interface) {
+StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
+    const ControlCommands& commands,
+    AutopilotMode active_mode,
+    const AutopilotState& state) {
+    if (!fcc_command_interface_) {
         return StatusCode::NOT_CONFIGURED;
     }
 
@@ -4559,10 +4562,6 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
     guidance.pitch_angle_command = commands.pitch_angle_command;
     guidance.bank_angle_command = commands.bank_angle_command;
     guidance.valid = commands.valid;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (fcc_command_interface_ != command_interface) {
-        return StatusCode::ERROR_ACCESS_DENIED;
-    }
     if (mode_generation_ == std::numeric_limits<uint64_t>::max()) {
         return StatusCode::ERROR_SEQUENCE_GAP;
     }
@@ -4618,7 +4617,7 @@ StatusCode AutopilotFlightDirector::publishCommandToFCC(
         guidance.roll_rate_command = std::clamp(guidance.roll_rate_command,
             -reference.roll_rate_limit_dps, reference.roll_rate_limit_dps);
     }
-    const auto published = command_interface->publishFromModeAuthority(
+    const auto published = fcc_command_interface_->publishFromModeAuthority(
         this, guidance, active_mode, context);
     if (published == StatusCode::OK && go_around && coupled_go_around_source_) {
         accepted_coupled_reference_ = go_around_reference_;
@@ -6724,6 +6723,10 @@ StateMachineCertificationEvidence AutopilotFlightDirector::getFormalStateMachine
 
 AutopilotState AutopilotFlightDirector::getCurrentState() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return getCurrentStateUnlocked();
+}
+
+AutopilotState AutopilotFlightDirector::getCurrentStateUnlocked() const {
     AutopilotState state;
     state.current_mode = active_mode_;
     state.mode_generation = mode_generation_;

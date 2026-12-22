@@ -2492,6 +2492,11 @@ private:
      * @return Control commands for current autopilot mode
      */
     ControlCommands generateAutopilotCommands(const AircraftState& state, AutopilotMode mode);
+    ControlCommands generateControlCommandsUnlocked(
+        const AircraftState& state, const ControlCommands& pilot_input);
+    AutopilotState getCurrentStateUnlocked() const;
+    StatusCode publishCommandToFCCUnlocked(
+        const ControlCommands& commands, AutopilotMode active_mode, const AutopilotState& state);
     void recordFlightDirectorCueUnlocked(const ControlCommands& commands,
                                          bool guidance_source_valid);
 
