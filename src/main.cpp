@@ -1247,8 +1247,8 @@ int main(int argc, char** argv) {
         stop_control_runtime();
         return 1;
     }
-    if (fcc->startWithRTOS() != StatusCode::OK) {
-        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL, "Failed to start flight control computer");
+    if (fcc->startWithRTOS() != StatusCode::OK || !afdm->areSchedulerTasksRunning()) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL, "Failed to start flight control and director tasks");
         stop_control_runtime();
         return 1;
     }

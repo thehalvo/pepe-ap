@@ -977,6 +977,7 @@ public:
         const ControlCommands& pilot_input);
 
     bool areSchedulerTasksRegistered() const;
+    bool areSchedulerTasksRunning() const;
     
     /**
      * @brief Process pilot inputs and current state to update modes

@@ -12,6 +12,7 @@
 #include <map>
 #include <string>
 #include <functional>
+#include <stdexcept>
 
 namespace ap {
 namespace test {
@@ -25,6 +26,11 @@ public:
                    RTOSPriority priority,
                    uint32_t stack_size,
                    std::function<void()> task_function) override {
+        auto action = std::move(next_create_action_);
+        next_create_action_ = {};
+        if (action) {
+            action();
+        }
         created_tasks_[name] = priority;
         wrappers_[name] = std::move(task_function);
         return true;
@@ -68,6 +74,9 @@ public:
 
     size_t getCreatedTaskCount() const { return created_tasks_.size(); }
     void setDeleteTaskSuccess(bool success) { delete_task_success_ = success; }
+    void setNextCreateAction(std::function<void()> action) {
+        next_create_action_ = std::move(action);
+    }
     bool hasTask(const std::string& name) const {
         return created_tasks_.find(name) != created_tasks_.end();
     }
@@ -80,6 +89,7 @@ public:
 private:
     std::map<std::string, std::function<void()>> wrappers_;
     std::map<std::string, RTOSPriority> created_tasks_;
+    std::function<void()> next_create_action_;
     bool delete_task_success_{true};
 };
 
@@ -231,6 +241,7 @@ public:
     RTOSMemoryInterface* getMemoryInterface() override { return memory_interface_.get(); }
     RTOSInterruptInterface* getInterruptInterface() override { return interrupt_interface_.get(); }
     RTOSTimeInterface* getTimeInterface() override { return time_interface_.get(); }
+    void removeTimeInterface() { time_interface_.reset(); }
 
     MockRTOSTaskInterface* getMockTaskInterface() {
         return static_cast<MockRTOSTaskInterface*>(task_interface_.get());
@@ -833,6 +844,137 @@ TEST_F(AutopilotRTOSSchedulerTest, DirectorRegistrationLeavesExistingCallbackInt
         EXPECT_FALSE(scheduler.hasTaskFunction("pilot_input_processing"));
     }
     EXPECT_TRUE(scheduler.unregisterTaskFunction("mode_transition_manager"));
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, DirectorRegistrationTracksSchedulerReinitializationAndOwnership) {
+    RecordProperty("requirements", "DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+
+    auto first_director = std::make_unique<AutopilotFlightDirector>(AircraftConfiguration{});
+    ASSERT_EQ(first_director->initialize(), StatusCode::OK);
+    ASSERT_TRUE(first_director->areSchedulerTasksRegistered());
+
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+
+    AutopilotFlightDirector second_director(AircraftConfiguration{});
+    ASSERT_EQ(second_director.initialize(), StatusCode::OK);
+    ASSERT_TRUE(second_director.areSchedulerTasksRegistered());
+    EXPECT_FALSE(first_director->areSchedulerTasksRegistered());
+
+    first_director.reset();
+    EXPECT_TRUE(second_director.areSchedulerTasksRegistered());
+    EXPECT_FALSE(second_director.areSchedulerTasksRunning());
+    EXPECT_FALSE(scheduler.unregisterTaskFunction("flight_director"));
+    EXPECT_FALSE(scheduler.unregisterTask("flight_director"));
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    EXPECT_TRUE(second_director.areSchedulerTasksRunning());
+    for (const char* name : {
+             "autopilot_mode_manager",
+             "flight_director",
+             "pilot_input_processing",
+             "mode_transition_manager"}) {
+        EXPECT_TRUE(mock_rtos_->getMockTaskInterface()->hasTask(name));
+    }
+    scheduler.stopTasks();
+    EXPECT_FALSE(second_director.areSchedulerTasksRunning());
+    EXPECT_TRUE(second_director.areSchedulerTasksRegistered());
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, DirectorRequiresClockServiceAtTaskStartup) {
+    RecordProperty("requirements", "DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    ASSERT_TRUE(director.areSchedulerTasksRunning());
+
+    mock_rtos_->removeTimeInterface();
+    mock_rtos_->getMockTaskInterface()->runTask("flight_director");
+    EXPECT_FALSE(director.areSchedulerTasksRunning());
+    scheduler.stopTasks();
+    EXPECT_FALSE(scheduler.createRTOSTasks());
+    EXPECT_EQ(mock_rtos_->getMockTaskInterface()->getCreatedTaskCount(), 0U);
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, RemovingTheDirectorDuringStartupCancelsCreation) {
+    RecordProperty("requirements", "DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    auto director = std::make_unique<AutopilotFlightDirector>(AircraftConfiguration{});
+    ASSERT_EQ(director->initialize(), StatusCode::OK);
+    auto* tasks = mock_rtos_->getMockTaskInterface();
+    tasks->setNextCreateAction([&] { director.reset(); });
+
+    EXPECT_FALSE(scheduler.createRTOSTasks());
+    EXPECT_FALSE(scheduler.areTasksRunning());
+    EXPECT_EQ(tasks->getCreatedTaskCount(), 0U);
+    EXPECT_FALSE(scheduler.hasTaskFunction("flight_director"));
+    AutopilotFlightDirector replacement(AircraftConfiguration{});
+    ASSERT_EQ(replacement.initialize(), StatusCode::OK);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    EXPECT_TRUE(replacement.areSchedulerTasksRunning());
+    scheduler.stopTasks();
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, StopDuringTaskCreationRejectsLateRegistration) {
+    RecordProperty("requirements", "DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    ASSERT_EQ(scheduler.registerTaskFunction("mode_transition_manager", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+
+    std::promise<void> create_entered;
+    std::promise<void> continue_create;
+    const auto continue_create_future = continue_create.get_future().share();
+    auto* const tasks = mock_rtos_->getMockTaskInterface();
+    tasks->setNextCreateAction([&] {
+        create_entered.set_value();
+        EXPECT_EQ(continue_create_future.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    });
+
+    auto creation = std::async(std::launch::async, [&] {
+        return scheduler.createRTOSTasks();
+    });
+    ASSERT_EQ(create_entered.get_future().wait_for(std::chrono::seconds(1)),
+              std::future_status::ready);
+
+    auto stopping = std::async(std::launch::async, [&] { scheduler.stopTasks(); });
+    ASSERT_EQ(stopping.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    stopping.get();
+    EXPECT_EQ(scheduler.registerTaskFunction("flight_control_computer", [] {}),
+              TaskRegistrationStatus::TASK_SET_ALREADY_CREATED);
+
+    continue_create.set_value();
+    EXPECT_FALSE(creation.get());
+    EXPECT_FALSE(tasks->hasTask("mode_transition_manager"));
+    EXPECT_FALSE(tasks->hasTask("flight_control_computer"));
+    EXPECT_FALSE(scheduler.hasTaskFunction("flight_control_computer"));
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, TaskCreationExceptionLeavesSchedulerSafeForRetry) {
+    RecordProperty("requirements", "DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    ASSERT_EQ(scheduler.registerTaskFunction("mode_transition_manager", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+    auto* const tasks = mock_rtos_->getMockTaskInterface();
+    tasks->setNextCreateAction([] { throw std::runtime_error("injected create failure"); });
+
+    EXPECT_FALSE(scheduler.createRTOSTasks());
+    EXPECT_FALSE(scheduler.areTasksRunning());
+    EXPECT_FALSE(tasks->hasTask("mode_transition_manager"));
+    EXPECT_EQ(scheduler.registerTaskFunction("flight_control_computer", [] {}),
+              TaskRegistrationStatus::SUCCESS);
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("mode_transition_manager"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
 }
 
 TEST_F(AutopilotRTOSSchedulerTest, RejectsTaskRegistrationAfterTaskSetCreation) {

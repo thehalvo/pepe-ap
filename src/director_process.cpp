@@ -322,7 +322,7 @@ int runDirectorProcess(const AircraftConfiguration& config,
     }
     pilot_interfaces::ModeControlPanel panel;
     if (!initializeRTOS() || director.registerWithScheduler() != StatusCode::OK ||
-        !startRTOS()) {
+        !startRTOS() || !director.areSchedulerTasksRunning()) {
         fms_navigation->shutdown();
         std::cerr << "Unable to start director processing" << std::endl;
         if (getRTOSIntegrationManager().isInitialized()) stopRTOS();

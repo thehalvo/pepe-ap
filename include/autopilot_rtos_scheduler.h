@@ -55,6 +55,7 @@
 #include <vector>
 #include <map>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
@@ -260,15 +261,20 @@ public:
     TaskRegistrationStatus registerTaskFunction(
         const std::string& name,
         AutopilotTaskFunction task_function,
-        std::optional<std::chrono::steady_clock::time_point> first_acquisition = std::nullopt);
+        std::optional<std::chrono::steady_clock::time_point> first_acquisition = std::nullopt,
+        const void* owner = nullptr);
     TaskRegistrationStatus registerTaskFunctions(
         const std::vector<std::pair<std::string, AutopilotTaskFunction>>& task_functions,
-        std::optional<std::chrono::steady_clock::time_point> first_acquisition = std::nullopt);
+        std::optional<std::chrono::steady_clock::time_point> first_acquisition = std::nullopt,
+        const void* owner = nullptr);
 
-    bool unregisterTaskFunction(const std::string& name);
-    bool unregisterTaskFunctions(const std::vector<std::string>& names);
+    bool unregisterTaskFunction(const std::string& name, const void* owner = nullptr);
+    bool unregisterTaskFunctions(const std::vector<std::string>& names,
+                                 const void* owner = nullptr);
 
     bool hasTaskFunction(const std::string& name) const;
+    bool ownsTaskFunctions(std::initializer_list<const char*> names, const void* owner,
+                           bool require_running) const;
 
     /**
      * @brief Unregister a task
@@ -344,13 +350,20 @@ private:
     void createMonitoringTasks();
     void createBackgroundTasks();
 
+    bool createRegisteredTasks(bool paired,
+        std::optional<std::chrono::steady_clock::time_point> first_acquisition);
+    void deleteCreatedTasks();
     void executeTask(const std::string& task_name);
     std::function<void()> createTaskWrapper(const RTOSTaskConfig& config,
                                             uint32_t epoch, bool coordinate_control);
 
     RTOSSystemInterface* rtos_;
     std::vector<RTOSTaskConfig> task_configs_;
-    std::map<std::string, AutopilotTaskFunction> task_functions_;
+    struct TaskBinding {
+        AutopilotTaskFunction callback;
+        const void* owner;
+    };
+    std::map<std::string, TaskBinding, std::less<>> task_functions_;
     std::optional<std::chrono::steady_clock::time_point> fusion_acquisition_;
     std::map<std::string, uint32_t> task_wcets_ms_;
     mutable std::mutex task_function_mutex_;
@@ -358,7 +371,8 @@ private:
     std::map<std::string, uint64_t> active_task_calls_;
     std::vector<std::string> created_task_names_;
     std::atomic<bool> tasks_running_{false};
-    bool task_set_active_{false};
+    enum class TaskSetState { OPEN, CREATING, CANCELLING, ACTIVE, STOPPING, DELETE_FAILED };
+    TaskSetState task_set_state_{TaskSetState::OPEN};
     bool initialized_;
     bool tasks_configured_;
 

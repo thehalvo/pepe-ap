@@ -26,7 +26,7 @@ AutopilotRTOSScheduler& AutopilotRTOSScheduler::getInstance() {
 
 bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
     std::lock_guard<std::mutex> lock(task_function_mutex_);
-    if (task_set_active_ ||
+    if (task_set_state_ != TaskSetState::OPEN ||
         std::any_of(active_task_calls_.begin(), active_task_calls_.end(),
                     [](const auto& call) { return call.second != 0U; })) {
         return false;
@@ -202,7 +202,7 @@ SchedulerComplianceStatus AutopilotRTOSScheduler::checkComplianceStatus() const 
 
 bool AutopilotRTOSScheduler::configureTasks() {
     std::lock_guard<std::mutex> lock(task_function_mutex_);
-    if (task_set_active_) {
+    if (task_set_state_ != TaskSetState::OPEN) {
         return false;
     }
     if (!initialized_) {
@@ -493,33 +493,48 @@ bool AutopilotRTOSScheduler::createRTOSTasks() {
         return false;
     }
 
-    RTOSTaskInterface* task_interface = rtos_->getTaskInterface();
-    if (!task_interface) {
-        AP_LOG_ERROR(Subsystem::RTOS,
-            "DR-AFDM-03 VIOLATION: Task interface not available from external RTOS");
-        return false;
-    }
-
-    AP_LOG_INFO(Subsystem::RTOS,
-        "Creating tasks in external RTOS (delegated per DR-AFDM-03)");
-
-    if (task_set_active_) {
-        registration_lock.unlock();
+    if (task_set_state_ != TaskSetState::OPEN) {
         AP_LOG_WARNING(Subsystem::RTOS, "RTOS task set is already active");
         return false;
     }
-    // Close registration before inspecting callbacks or asking the RTOS to create tasks.
-    task_set_active_ = true;
+
+    // Freeze the configuration before calling the RTOS. Only the creator can
+    // clean up these tasks until the entire set has been handed to the runtime.
+    created_task_names_.reserve(task_functions_.size());
+    task_set_state_ = TaskSetState::CREATING;
     tasks_running_.store(true, std::memory_order_release);
     const auto first_acquisition = fusion_acquisition_;
     const bool paired = task_functions_.count("data_fusion") &&
                         task_functions_.count("flight_control_computer");
     registration_lock.unlock();
-    created_task_names_.clear();
+
+    bool created = false;
+    try {
+        created = createRegisteredTasks(paired, first_acquisition);
+    } catch (const std::exception& error) {
+        AP_LOG_ERROR(Subsystem::RTOS, std::string("RTOS task creation failed: ") + error.what());
+    } catch (...) {
+        AP_LOG_ERROR(Subsystem::RTOS, "RTOS task creation failed");
+    }
+
+    registration_lock.lock();
+    if (created && task_set_state_ == TaskSetState::CREATING && tasks_running_.load()) {
+        task_set_state_ = TaskSetState::ACTIVE;
+        return true;
+    }
+    tasks_running_.store(false);
+    task_set_state_ = TaskSetState::STOPPING;
+    registration_lock.unlock();
+    deleteCreatedTasks();
+    return false;
+}
+
+bool AutopilotRTOSScheduler::createRegisteredTasks(
+    bool paired, std::optional<std::chrono::steady_clock::time_point> first_acquisition) {
+    auto* task_interface = rtos_->getTaskInterface();
     auto* clock = rtos_->getTimeInterface();
-    if (paired && !clock) {
-        stopTasks();
-        AP_LOG_ERROR(Subsystem::RTOS, "A common control and fusion clock is required");
+    if (!task_interface || !clock) {
+        AP_LOG_ERROR(Subsystem::RTOS, "RTOS task and clock services are required");
         return false;
     }
     uint32_t epoch = 0;
@@ -533,7 +548,6 @@ bool AutopilotRTOSScheduler::createRTOSTasks() {
             const auto* control = getTaskConfig("flight_control_computer");
             if (!fusion || !control || fusion->period_ms <= transfer_ms ||
                 fusion->period_ms != control->period_ms) {
-                stopTasks();
                 AP_LOG_ERROR(Subsystem::RTOS, "Incompatible acquisition and control periods");
                 return false;
             }
@@ -546,64 +560,60 @@ bool AutopilotRTOSScheduler::createRTOSTasks() {
             epoch -= clock->millisecondsToTicks(since_release);
         }
     }
-    bool all_tasks_created = true;
-
     for (const auto& config : task_configs_) {
-        if (!hasTaskFunction(config.name)) {
-            continue;
+        if (!tasks_running_.load()) return false;
+        if (!hasTaskFunction(config.name)) continue;
+        if (clock->millisecondsToTicks(config.period_ms) == 0) {
+            AP_LOG_ERROR(Subsystem::RTOS, "RTOS clock cannot represent period of " + config.name);
+            return false;
         }
-        auto task_wrapper = createTaskWrapper(config, epoch, paired);
 
-        AP_LOG_DEBUG(Subsystem::RTOS,
-            "Delegating task creation to external RTOS: " + config.name +
-            ", Priority: " + std::to_string(static_cast<uint8_t>(config.priority)) +
-            ", Period: " + std::to_string(config.period_ms) + "ms");
-
-        bool task_created = task_interface->createTask(
-            config.name,
-            config.priority,
-            config.stack_size,
-            task_wrapper
-        );
-
-        if (!task_created) {
-            AP_LOG_ERROR(Subsystem::RTOS,
-                "External RTOS failed to create task: " + config.name);
-            all_tasks_created = false;
-            break;
+        // Allocate the name before creation so that bookkeeping cannot fail
+        // after the RTOS has accepted a task.
+        auto name = config.name;
+        if (!task_interface->createTask(name, config.priority, config.stack_size,
+                                         createTaskWrapper(config, epoch, paired))) {
+            AP_LOG_ERROR(Subsystem::RTOS, "External RTOS failed to create task: " + name);
+            return false;
         }
-        created_task_names_.push_back(config.name);
+        created_task_names_.push_back(std::move(name));
     }
-
-    if (all_tasks_created) {
-        AP_LOG_INFO(Subsystem::RTOS,
-            "All tasks created in external RTOS. Preemption, context switching, "
-            "and real time enforcement delegated to external RTOS.");
-    } else {
-        stopTasks();
-    }
-
-    return all_tasks_created;
+    return true;
 }
 
 void AutopilotRTOSScheduler::stopTasks() {
+    std::unique_lock<std::mutex> lock(task_function_mutex_);
     tasks_running_.store(false);
-    auto* task_interface = rtos_ ? rtos_->getTaskInterface() : nullptr;
-    if (task_interface) {
-        // Keep failed deletions for a retry. Their callbacks cannot be rebound.
-        for (auto it = created_task_names_.end(); it != created_task_names_.begin();) {
-            --it;
-            if (task_interface->deleteTask(*it)) {
+    if (task_set_state_ == TaskSetState::CREATING) {
+        task_set_state_ = TaskSetState::CANCELLING;
+        return;
+    }
+    if (task_set_state_ != TaskSetState::ACTIVE &&
+        task_set_state_ != TaskSetState::DELETE_FAILED) return;
+    task_set_state_ = TaskSetState::STOPPING;
+    lock.unlock();
+    deleteCreatedTasks();
+}
+
+void AutopilotRTOSScheduler::deleteCreatedTasks() {
+    // Only the thread that entered STOPPING owns the list. Keep failed
+    // deletions for a retry and keep registration closed until they succeed.
+    for (auto it = created_task_names_.end(); it != created_task_names_.begin();) {
+        --it;
+        try {
+            auto* tasks = rtos_->getTaskInterface();
+            if (tasks && tasks->deleteTask(*it)) {
                 it = created_task_names_.erase(it);
-            } else {
-                AP_LOG_WARNING(Subsystem::RTOS, "Unable to delete RTOS task: " + *it);
+                continue;
             }
+        } catch (...) {
+            AP_LOG_ERROR(Subsystem::RTOS, "External RTOS threw while deleting task: " + *it);
         }
+        AP_LOG_WARNING(Subsystem::RTOS, "Unable to delete RTOS task: " + *it);
     }
-    if (created_task_names_.empty()) {
-        std::lock_guard<std::mutex> lock(task_function_mutex_);
-        task_set_active_ = false;
-    }
+    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    task_set_state_ = created_task_names_.empty()
+        ? TaskSetState::OPEN : TaskSetState::DELETE_FAILED;
 }
 
 bool AutopilotRTOSScheduler::areTasksRunning() const noexcept {
@@ -617,6 +627,7 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
         if (!time_interface) {
             AP_LOG_ERROR(Subsystem::RTOS,
                 "Time interface not available for task: " + config.name);
+            tasks_running_.store(false);
             return;
         }
 
@@ -685,7 +696,7 @@ void AutopilotRTOSScheduler::executeTask(const std::string& task_name) {
         std::lock_guard<std::mutex> lock(task_function_mutex_);
         const auto it = task_functions_.find(task_name);
         if (it != task_functions_.end()) {
-            task_function = it->second;
+            task_function = it->second.callback;
             if (task_function) {
                 ++active_task_calls_[task_name];
             }
@@ -746,7 +757,7 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTask(
         }
     }
 
-    if (task_set_active_) {
+    if (task_set_state_ != TaskSetState::OPEN) {
         return TaskRegistrationStatus::TASK_SET_ALREADY_CREATED;
     }
 
@@ -771,7 +782,7 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTask(
 
     task_configs_.push_back(config);
     task_wcets_ms_[name] = wcet_ms;
-    task_functions_[name] = std::move(task_function);
+    task_functions_[name] = {std::move(task_function), nullptr};
     lock.unlock();
 
     AP_LOG_INFO(Subsystem::RTOS,
@@ -783,7 +794,7 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTask(
 
 bool AutopilotRTOSScheduler::unregisterTask(const std::string& name) {
     std::unique_lock<std::mutex> lock(task_function_mutex_);
-    if (task_set_active_) {
+    if (task_set_state_ != TaskSetState::OPEN) {
         return false;
     }
 
@@ -794,6 +805,8 @@ bool AutopilotRTOSScheduler::unregisterTask(const std::string& name) {
         return false;
     }
 
+    const auto binding = task_functions_.find(name);
+    if (binding != task_functions_.end() && binding->second.owner) return false;
     task_configs_.erase(it);
     task_wcets_ms_.erase(name);
     task_functions_.erase(name);
@@ -807,13 +820,16 @@ bool AutopilotRTOSScheduler::unregisterTask(const std::string& name) {
 TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunction(
     const std::string& name,
     AutopilotTaskFunction task_function,
-    std::optional<std::chrono::steady_clock::time_point> first_acquisition) {
-    return registerTaskFunctions({{name, std::move(task_function)}}, first_acquisition);
+    std::optional<std::chrono::steady_clock::time_point> first_acquisition,
+    const void* owner) {
+    return registerTaskFunctions(
+        {{name, std::move(task_function)}}, first_acquisition, owner);
 }
 
 TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunctions(
     const std::vector<std::pair<std::string, AutopilotTaskFunction>>& task_functions,
-    std::optional<std::chrono::steady_clock::time_point> first_acquisition) {
+    std::optional<std::chrono::steady_clock::time_point> first_acquisition,
+    const void* owner) {
     std::unique_lock<std::mutex> lock(task_function_mutex_);
     if (!initialized_) {
         return TaskRegistrationStatus::RTOS_NOT_INITIALIZED;
@@ -845,21 +861,22 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunctions(
             return TaskRegistrationStatus::INVALID_PARAMETERS;
         }
         const auto function_it = task_functions_.find(name);
-        if (function_it != task_functions_.end() && function_it->second) {
+        if (function_it != task_functions_.end()) {
             return TaskRegistrationStatus::ALREADY_EXISTS;
         }
     }
 
-    if (task_set_active_) {
+    if (task_set_state_ != TaskSetState::OPEN) {
         return TaskRegistrationStatus::TASK_SET_ALREADY_CREATED;
     }
 
+    // Construct the whole batch before publishing any of its callbacks.
+    decltype(task_functions_) pending;
     for (const auto& [name, function] : task_functions) {
-        task_functions_[name] = function;
-        if (name == "data_fusion") {
-            fusion_acquisition_ = first_acquisition;
-        }
+        pending.emplace(name, TaskBinding{function, owner});
     }
+    if (pending.count("data_fusion")) fusion_acquisition_ = first_acquisition;
+    task_functions_.merge(pending);
     lock.unlock();
 
     for (const auto& task_function : task_functions) {
@@ -869,32 +886,40 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunctions(
     return TaskRegistrationStatus::SUCCESS;
 }
 
-bool AutopilotRTOSScheduler::unregisterTaskFunction(const std::string& name) {
-    return unregisterTaskFunctions({name});
+bool AutopilotRTOSScheduler::unregisterTaskFunction(
+    const std::string& name, const void* owner) {
+    return unregisterTaskFunctions({name}, owner);
 }
 
 bool AutopilotRTOSScheduler::unregisterTaskFunctions(
-    const std::vector<std::string>& names) {
+    const std::vector<std::string>& names,
+    const void* owner) {
     if (names.empty()) {
         return true;
     }
 
     std::unique_lock<std::mutex> lock(task_function_mutex_);
     bool all_registered = true;
+    std::vector<std::string> removed_names;
     for (const std::string& name : names) {
         const auto function_it = task_functions_.find(name);
-        if (function_it == task_functions_.end() || !function_it->second) {
+        if (function_it == task_functions_.end() || function_it->second.owner != owner) {
             all_registered = false;
             continue;
         }
         task_functions_.erase(function_it);
+        removed_names.push_back(name);
         if (name == "data_fusion") {
             fusion_acquisition_.reset();
         }
     }
+    if (!removed_names.empty() && task_set_state_ == TaskSetState::CREATING) {
+        task_set_state_ = TaskSetState::CANCELLING;
+        tasks_running_.store(false);
+    }
 
-    task_function_cv_.wait(lock, [this, &names]() {
-        for (const std::string& name : names) {
+    task_function_cv_.wait(lock, [this, &removed_names]() {
+        for (const std::string& name : removed_names) {
             const auto active_it = active_task_calls_.find(name);
             if (active_it != active_task_calls_.end() && active_it->second != 0) {
                 return false;
@@ -902,12 +927,12 @@ bool AutopilotRTOSScheduler::unregisterTaskFunctions(
         }
         return true;
     });
-    for (const std::string& name : names) {
+    for (const std::string& name : removed_names) {
         active_task_calls_.erase(name);
     }
     lock.unlock();
 
-    for (const std::string& name : names) {
+    for (const std::string& name : removed_names) {
         AP_LOG_INFO(Subsystem::RTOS,
                     "Unregistered task function: " + name);
     }
@@ -916,9 +941,26 @@ bool AutopilotRTOSScheduler::unregisterTaskFunctions(
 
 bool AutopilotRTOSScheduler::hasTaskFunction(const std::string& name) const {
     std::lock_guard<std::mutex> lock(task_function_mutex_);
-    const auto function_it = task_functions_.find(name);
-    return function_it != task_functions_.end() &&
-           static_cast<bool>(function_it->second);
+    return task_functions_.count(name) != 0;
+}
+
+bool AutopilotRTOSScheduler::ownsTaskFunctions(
+    std::initializer_list<const char*> names, const void* owner, bool require_running) const {
+    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    if (names.size() == 0) return false;
+    if (require_running &&
+        (task_set_state_ != TaskSetState::ACTIVE || !tasks_running_.load())) {
+        return false;
+    }
+    for (const auto* name : names) {
+        if (!name) return false;
+        const auto it = task_functions_.find(name);
+        if (it == task_functions_.end() || it->second.owner != owner) return false;
+        if (require_running &&
+            std::find(created_task_names_.begin(), created_task_names_.end(), name) ==
+                created_task_names_.end()) return false;
+    }
+    return true;
 }
 
 ScheduleAnalysisResult AutopilotRTOSScheduler::analyzeSchedulability() const {

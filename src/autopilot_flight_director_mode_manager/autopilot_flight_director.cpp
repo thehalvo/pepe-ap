@@ -853,8 +853,15 @@ void AutopilotFlightDirector::invalidateScheduledApprovalUnlocked(
 }
 
 bool AutopilotFlightDirector::areSchedulerTasksRegistered() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return scheduler_tasks_registered_;
+    return getAutopilotRTOSScheduler().ownsTaskFunctions(
+        {kAutopilotModeManagerTask, kFlightDirectorTask, kPilotInputProcessingTask,
+         kModeTransitionManagerTask}, this, false);
+}
+
+bool AutopilotFlightDirector::areSchedulerTasksRunning() const {
+    return getAutopilotRTOSScheduler().ownsTaskFunctions(
+        {kAutopilotModeManagerTask, kFlightDirectorTask, kPilotInputProcessingTask,
+         kModeTransitionManagerTask}, this, true);
 }
 
 StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
@@ -862,21 +869,8 @@ StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
     if (scheduler.getRTOSInterface() == nullptr) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-
-    if (scheduler_tasks_registered_) {
-        const bool all_functions_registered =
-            scheduler.hasTaskFunction(kAutopilotModeManagerTask) &&
-            scheduler.hasTaskFunction(kFlightDirectorTask) &&
-            scheduler.hasTaskFunction(kPilotInputProcessingTask) &&
-            scheduler.hasTaskFunction(kModeTransitionManagerTask);
-        if (all_functions_registered) {
-            return StatusCode::OK;
-        }
-
-        AP_LOG_ERROR(
-            Subsystem::AUTOPILOT_DIRECTOR,
-            "AFDM scheduler task registration is incomplete. Stop the RTOS before restarting the director");
-        return StatusCode::ERROR_INVALID_STATE;
+    if (scheduler_tasks_registered_ && areSchedulerTasksRegistered()) {
+        return StatusCode::OK;
     }
 
     const std::vector<std::pair<std::string, AutopilotTaskFunction>> task_functions = {
@@ -886,7 +880,7 @@ StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
         {kModeTransitionManagerTask, [this]() { runScheduledModeTransition(); }}
     };
     const TaskRegistrationStatus registration_status =
-        scheduler.registerTaskFunctions(task_functions);
+        scheduler.registerTaskFunctions(task_functions, std::nullopt, this);
     if (registration_status != TaskRegistrationStatus::SUCCESS) {
         AP_LOG_ERROR(
             Subsystem::AUTOPILOT_DIRECTOR,
@@ -917,7 +911,7 @@ void AutopilotFlightDirector::unregisterSchedulerTasks() {
             kAutopilotModeManagerTask,
             kFlightDirectorTask,
             kPilotInputProcessingTask,
-            kModeTransitionManagerTask})) {
+            kModeTransitionManagerTask}, this)) {
         AP_LOG_WARNING(
             Subsystem::AUTOPILOT_DIRECTOR,
             "One or more AFDM scheduler callbacks were already missing during shutdown");
