@@ -3,30 +3,11 @@
 #include <iostream>
 #include <sstream>
 #include <iomanip>
-#include <cstring>
 #include <algorithm>
 #include <numeric>
+#include <optional>
 
 namespace ap {
-
-namespace {
-
-::flight_control::PartitionType mapToFlightControlPartitionType(AFDPartitionType type) {
-    switch (type) {
-        case AFDPartitionType::MODE_MANAGEMENT:
-        case AFDPartitionType::FMS_INTERFACE:
-            return ::flight_control::PartitionType::MODE_MANAGEMENT;
-        case AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE:
-        case AFDPartitionType::PILOT_INPUT:
-            return ::flight_control::PartitionType::FLIGHT_CRITICAL_CONTROL;
-        case AFDPartitionType::ANNUNCIATION:
-            return ::flight_control::PartitionType::ANNUNCIATION;
-        default:
-            return ::flight_control::PartitionType::MODE_MANAGEMENT;
-    }
-}
-
-} // anonymous namespace
 
 AFD_ARINC653_PartitionAdapter::AFD_ARINC653_PartitionAdapter(AutopilotFlightDirector& afd)
     : afd_(afd)
@@ -44,9 +25,6 @@ AFD_ARINC653_PartitionAdapter::AFD_ARINC653_PartitionAdapter(AutopilotFlightDire
     config_.annunciation_budget = std::chrono::milliseconds(10);
     config_.max_consecutive_deadline_misses = 3;
     config_.message_validity_ms = 100;
-
-    // Initialize certification data
-    std::memset(&certification_data_, 0, sizeof(certification_data_));
 }
 
 AFD_ARINC653_PartitionAdapter::~AFD_ARINC653_PartitionAdapter() {
@@ -75,21 +53,24 @@ StatusCode AFD_ARINC653_PartitionAdapter::initialize(const Configuration& config
 
     std::cout << "Initializing AFD ARINC 653 Partition Adapter..." << std::endl;
 
-    // Initialize partition integration manager
-    partition_integration_ = std::make_unique<autopilot::integration::PartitionIntegrationManager>();
-
-    autopilot::integration::PartitionIntegrationManager::IntegrationConfig int_config;
-    int_config.enable_spatial_partitioning = config_.enable_spatial_partitioning;
-    int_config.enable_temporal_partitioning = config_.enable_temporal_partitioning;
-    int_config.enable_arinc653_mode = true;
-    int_config.enable_mpu_protection = config_.enable_spatial_partitioning;
-    int_config.enable_adaptive_scheduling = false;
-    int_config.scheduling_policy = autopilot::scheduler::TimePartitionScheduler::SchedulingPolicy::STRICT_TIME_PARTITIONING;
-    int_config.timer_resolution = std::chrono::microseconds(100);
-    int_config.major_frame_duration = config_.major_frame_duration;
-
-    if (!partition_integration_->initialize(int_config)) {
-        std::cerr << "Failed to initialize partition integration manager" << std::endl;
+    partition_manager_ = std::make_unique<autopilot::arinc653::PartitionManager>();
+    autopilot::arinc653::PartitionSchedule schedule;
+    schedule.major_frame_duration = config_.major_frame_duration;
+    schedule.schedule_windows = {
+        {0U, std::chrono::microseconds::zero(), config_.mode_management_budget, true},
+        {1U, config_.mode_management_budget, config_.flight_director_budget, true},
+        {2U, config_.mode_management_budget + config_.flight_director_budget,
+         config_.annunciation_budget, true},
+        {3U, config_.mode_management_budget + config_.flight_director_budget +
+                 config_.annunciation_budget,
+         std::chrono::milliseconds(15), true},
+        {4U, config_.mode_management_budget + config_.flight_director_budget +
+                 config_.annunciation_budget + std::chrono::milliseconds(15),
+         std::chrono::milliseconds(5), true}
+    };
+    if (partition_manager_->initialize(schedule) != autopilot::arinc653::ErrorCode::NO_ERROR) {
+        partition_manager_.reset();
+        std::cerr << "Failed to initialize the APEX partition manager" << std::endl;
         return StatusCode::NOT_INITIALIZED;
     }
 
@@ -127,6 +108,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::initialize(const Configuration& config
     logCertificationEvent("ARINC 653 partition adapter initialized successfully");
 
     initialized_ = true;
+    arinc653_mode_enabled_.store(config_.enable_arinc653_mode, std::memory_order_release);
     std::cout << "AFD ARINC 653 Partition Adapter initialized successfully" << std::endl;
 
     return StatusCode::OK;
@@ -139,10 +121,14 @@ StatusCode AFD_ARINC653_PartitionAdapter::shutdown() {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
+    arinc653_mode_enabled_.store(false, std::memory_order_release);
     std::cout << "Shutting down AFD ARINC 653 Partition Adapter..." << std::endl;
 
-    if (partition_integration_) {
-        partition_integration_->shutdown();
+    if (partition_manager_) {
+        for (const auto& partition : partition_map_) {
+            partition_manager_->stop_partition(partition.second);
+        }
+        partition_manager_.reset();
     }
 
     partition_map_.clear();
@@ -156,7 +142,95 @@ StatusCode AFD_ARINC653_PartitionAdapter::shutdown() {
 }
 
 bool AFD_ARINC653_PartitionAdapter::isARINC653ModeEnabled() const {
-    return initialized_ && config_.enable_arinc653_mode;
+    return arinc653_mode_enabled_.load(std::memory_order_acquire);
+}
+
+StatusCode AFD_ARINC653_PartitionAdapter::executePartitioned(
+    AFDPartitionType partition_type,
+    const std::function<StatusCode()>& callback) {
+    AP_REQUIREMENT_TRACE(
+        "DR-AFDM-03",
+        "Scheduled director work executes only when its APEX partition is initialized and normal");
+
+    if (!callback) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::unique_lock<std::mutex> lock(adapter_mutex_);
+    if (!initialized_) return StatusCode::ERROR_NOT_INITIALIZED;
+    if (!config_.enable_arinc653_mode) {
+        lock.unlock();
+        return callback();
+    }
+    if (!partition_manager_) return StatusCode::ERROR_NOT_INITIALIZED;
+
+    auto apex = getAPEXInterface(partition_type);
+    const auto partition_id = mapAFDToARINCPartition(partition_type);
+    if (!apex || partition_id == UINT32_MAX) {
+        return StatusCode::ERROR_NOT_FOUND;
+    }
+
+    autopilot::arinc653::PartitionAttributes partition_status;
+    if (apex->GET_PARTITION_STATUS(partition_status) !=
+            autopilot::arinc653::ErrorCode::NO_ERROR ||
+        partition_status.operating_mode !=
+            autopilot::arinc653::PartitionOperatingMode::NORMAL) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    const auto health = partition_health_.find(partition_type);
+    if (health == partition_health_.end() || !health->second.is_healthy) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    {
+        std::lock_guard<std::mutex> context_lock(context_mutex_);
+        current_context_.partition_type = partition_type;
+        current_context_.arinc_partition_id = partition_id;
+        current_context_.process_id = 0U;
+        current_context_.budget_remaining = partition_status.duration;
+        current_context_.operating_mode = partition_status.operating_mode;
+        current_context_.is_active = true;
+        current_context_.activation_time = std::chrono::steady_clock::now();
+    }
+
+    StatusCode result = StatusCode::ERROR_GENERAL;
+    try {
+        result = callback();
+    } catch (...) {
+        std::lock_guard<std::mutex> context_lock(context_mutex_);
+        current_context_.is_active = false;
+        throw;
+    }
+
+    if (apex->GET_PARTITION_STATUS(partition_status) !=
+            autopilot::arinc653::ErrorCode::NO_ERROR ||
+        partition_status.operating_mode !=
+            autopilot::arinc653::PartitionOperatingMode::NORMAL) {
+        result = StatusCode::ERROR_INVALID_STATE;
+    }
+
+    {
+        std::lock_guard<std::mutex> certification_lock(certification_mutex_);
+        certification_data_.total_partition_switches++;
+    }
+    {
+        std::lock_guard<std::mutex> context_lock(context_mutex_);
+        current_context_.is_active = false;
+    }
+    updatePartitionHealth(partition_type);
+    auto observer = health_callback_;
+    const bool healthy = health->second.is_healthy;
+    std::optional<AFDPartitionHealthStatus> snapshot;
+    if (observer) snapshot = health->second;
+    lock.unlock();
+    if (!healthy) {
+        handlePartitionFault(partition_type, 0x100);
+        result = StatusCode::ERROR_INVALID_STATE;
+    }
+    // Observers may query the adapter while handling the notification.
+    if (observer) observer(partition_type, *snapshot);
+    return result;
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::createPartitions() {
@@ -214,31 +288,21 @@ StatusCode AFD_ARINC653_PartitionAdapter::createPartitions() {
         attrs.operating_mode = autopilot::arinc653::PartitionOperatingMode::IDLE;
         attrs.start_condition = autopilot::arinc653::PartitionStartCondition::NORMAL_START;
 
-        // Create memory map
-        autopilot::mpu::PartitionMemoryMap memory_map;
-        memory_map.partition_id = static_cast<uint32_t>(def.type);
-        memory_map.code_size = def.memory_size / 2;
-        memory_map.data_size = def.memory_size / 4;
-        memory_map.stack_size = def.memory_size / 8;
-        memory_map.heap_size = def.memory_size / 8;
-
-        // Calculate base addresses (platform-specific)
-        uintptr_t base = 0x20000000 + static_cast<uint32_t>(def.type) * 0x100000;
-        memory_map.code_base = base;
-        memory_map.data_base = base + memory_map.code_size;
-        memory_map.stack_base = memory_map.data_base + memory_map.data_size;
-        memory_map.heap_base = memory_map.stack_base + memory_map.stack_size;
-        memory_map.protection_key = static_cast<uint32_t>(def.type) << 16;
-
-        // Create integrated partition
-        if (!partition_integration_->create_integrated_partition(
-                mapToFlightControlPartitionType(def.type), attrs, memory_map)) {
+        autopilot::arinc653::MemoryRequirements memory_requirements;
+        memory_requirements.code_size = def.memory_size / 2;
+        memory_requirements.data_size = def.memory_size / 4;
+        memory_requirements.stack_size = def.memory_size / 8;
+        memory_requirements.heap_size = def.memory_size / 8;
+        memory_requirements.memory_protection_key = static_cast<uint32_t>(def.type) << 16;
+        autopilot::arinc653::PartitionId arinc_id = 0U;
+        if (!partition_manager_ ||
+            partition_manager_->create_partition(attrs, memory_requirements, arinc_id) !=
+                autopilot::arinc653::ErrorCode::NO_ERROR) {
             std::cerr << "Failed to create partition: " << def.name << std::endl;
             return StatusCode::NOT_INITIALIZED;
         }
 
-        // Store partition mapping
-        partition_map_[def.type] = static_cast<autopilot::arinc653::PartitionId>(def.type);
+        partition_map_[def.type] = arinc_id;
 
         // Initialize health status
         AFDPartitionHealthStatus health;
@@ -335,8 +399,9 @@ StatusCode AFD_ARINC653_PartitionAdapter::createCommunicationPorts() {
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::setupPartitionSchedule() {
-    // The schedule is set up by PartitionIntegrationManager
-    // This method can add AFD-specific schedule requirements
+    if (!partition_manager_ || partition_map_.size() != 5U) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
 
     std::cout << "AFD partition schedule configured with major frame: "
               << config_.major_frame_duration.count() << " us" << std::endl;
@@ -347,18 +412,23 @@ StatusCode AFD_ARINC653_PartitionAdapter::setupPartitionSchedule() {
 StatusCode AFD_ARINC653_PartitionAdapter::startPartitions() {
     // Start all AFD partitions
     for (const auto& [type, arinc_id] : partition_map_) {
-        auto logical_type = mapToFlightControlPartitionType(type);
-
-        // Start partition using logical type
-        if (!partition_integration_->start_partition(logical_type)) {
+        if (!partition_manager_ ||
+            partition_manager_->start_partition(arinc_id) !=
+                autopilot::arinc653::ErrorCode::NO_ERROR) {
             std::cerr << "Failed to start partition type: "
                       << static_cast<uint32_t>(type) << std::endl;
             return StatusCode::NOT_INITIALIZED;
         }
 
-        // Set partition to NORMAL mode
-        partition_integration_->switch_partition_mode(
-            logical_type, autopilot::arinc653::PartitionOperatingMode::NORMAL);
+        auto apex = getAPEXInterface(type);
+        autopilot::arinc653::PartitionAttributes status;
+        if (!apex || apex->GET_PARTITION_STATUS(status) !=
+                         autopilot::arinc653::ErrorCode::NO_ERROR ||
+            status.operating_mode != autopilot::arinc653::PartitionOperatingMode::NORMAL) {
+            std::cerr << "Partition did not enter normal mode: "
+                      << static_cast<uint32_t>(type) << std::endl;
+            return StatusCode::NOT_INITIALIZED;
+        }
     }
 
     std::cout << "All AFD partitions started successfully" << std::endl;
@@ -368,80 +438,16 @@ StatusCode AFD_ARINC653_PartitionAdapter::startPartitions() {
 // Partition-Aware Execution APIs
 
 StatusCode AFD_ARINC653_PartitionAdapter::executeModeEngagementPartitioned(AutopilotMode mode) {
-    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Partitioned mode engagement executes within ARINC 653 partition context with temporal and spatial isolation per DO-178C");
-
-    if (!isARINC653ModeEnabled()) {
-        // Fall back to non partitioned execution
-        return afd_.engageMode(mode);
-    }
-
-    std::lock_guard<std::mutex> lock(adapter_mutex_);
-
-    auto apex = getAPEXInterface(AFDPartitionType::MODE_MANAGEMENT);
-    if (!apex) {
-        return StatusCode::ERROR_NOT_FOUND;
-    }
-
-    // Update execution context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.partition_type = AFDPartitionType::MODE_MANAGEMENT;
-        current_context_.is_active = true;
-        current_context_.activation_time = std::chrono::steady_clock::now();
-    }
-
-    // Get remaining budget
-    autopilot::arinc653::SystemTime remaining_budget;
-    apex->GET_TIME(remaining_budget);
-
-    // Execute mode engagement within partition context
-    StatusCode result = afd_.engageMode(mode);
-
-    // Update health monitoring
-    updatePartitionHealth(AFDPartitionType::MODE_MANAGEMENT);
-
-    // Update certification metrics
-    {
-        std::lock_guard<std::mutex> cert_lock(certification_mutex_);
-        certification_data_.total_partition_switches++;
-    }
-
-    // Clear execution context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.is_active = false;
-    }
-
-    return result;
+    AP_REQUIREMENT_TRACE("SR-AFDM-02", "Mode engagement uses the mode management partition");
+    return executePartitioned(AFDPartitionType::MODE_MANAGEMENT,
+                              [this, mode] { return afd_.engageMode(mode); });
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::executeModeTransitionPartitioned(
     AutopilotMode from_mode, AutopilotMode to_mode) {
-
-    if (!isARINC653ModeEnabled()) {
-        return afd_.engageMode(to_mode);
-    }
-
-    std::lock_guard<std::mutex> lock(adapter_mutex_);
-
-    auto apex = getAPEXInterface(AFDPartitionType::MODE_MANAGEMENT);
-    if (!apex) {
-        return StatusCode::ERROR_NOT_FOUND;
-    }
-
-    // Set execution context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.partition_type = AFDPartitionType::MODE_MANAGEMENT;
-        current_context_.is_active = true;
-        current_context_.activation_time = std::chrono::steady_clock::now();
-    }
-
-    // Execute mode transition
-    StatusCode result = afd_.engageMode(to_mode);
-
-    // Broadcast mode status update via sampling port
-    if (result == StatusCode::OK) {
+    return executePartitioned(AFDPartitionType::MODE_MANAGEMENT, [this, to_mode] {
+        const auto result = afd_.engageMode(to_mode);
+        if (result != StatusCode::OK || !isARINC653ModeEnabled()) return result;
         const AutopilotState state = afd_.getCurrentState();
         AFDModeStatusMessage status_msg{};
         status_msg.current_mode = state.current_mode;
@@ -460,152 +466,38 @@ StatusCode AFD_ARINC653_PartitionAdapter::executeModeTransitionPartitioned(
         status_msg.sequence_number = message_sequence_counter_++;
         status_msg.checksum = calculateMessageChecksum(&status_msg, sizeof(status_msg) - sizeof(uint32_t));
 
-        writeModeStatus(status_msg);
-    }
-
-    // Update health
-    updatePartitionHealth(AFDPartitionType::MODE_MANAGEMENT);
-
-    // Clear context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.is_active = false;
-    }
-
-    return result;
+        return writeModeStatus(status_msg);
+    });
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::executePilotOverridePartitioned(
     const ControlCommands& pilot_input, const AircraftState& aircraft_state) {
-
-    if (!isARINC653ModeEnabled()) {
+    return executePartitioned(AFDPartitionType::PILOT_INPUT, [&] {
         return afd_.processAdvancedPilotOverride(pilot_input, aircraft_state);
-    }
-
-    std::lock_guard<std::mutex> lock(adapter_mutex_);
-
-    auto apex = getAPEXInterface(AFDPartitionType::PILOT_INPUT);
-    if (!apex) {
-        return StatusCode::ERROR_NOT_FOUND;
-    }
-
-    // Set execution context - PILOT_INPUT is highest priority
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.partition_type = AFDPartitionType::PILOT_INPUT;
-        current_context_.is_active = true;
-        current_context_.activation_time = std::chrono::steady_clock::now();
-    }
-
-    // Execute pilot override processing
-    StatusCode result = afd_.processAdvancedPilotOverride(pilot_input, aircraft_state);
-
-    // Update health
-    updatePartitionHealth(AFDPartitionType::PILOT_INPUT);
-
-    // Clear context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.is_active = false;
-    }
-
-    return result;
+    });
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::executeFlightDirectorGuidancePartitioned(
     const AircraftState& aircraft_state, ControlCommands& guidance_output) {
-
-    if (!isARINC653ModeEnabled()) {
-        // Generate commands directly
+    guidance_output = {};
+    return executePartitioned(AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE, [&] {
         guidance_output = afd_.generateControlCommands(aircraft_state, ControlCommands{});
-        return StatusCode::OK;
-    }
-
-    std::lock_guard<std::mutex> lock(adapter_mutex_);
-
-    auto apex = getAPEXInterface(AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE);
-    if (!apex) {
-        return StatusCode::ERROR_NOT_FOUND;
-    }
-
-    // Set execution context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.partition_type = AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE;
-        current_context_.is_active = true;
-        current_context_.activation_time = std::chrono::steady_clock::now();
-    }
-
-    // Read aircraft state from sampling port (if available)
-    AircraftStateMessage state_msg;
-    bool state_valid = false;
-    readAircraftState(state_msg, state_valid);
-
-    // Use provided state or port state
-    const AircraftState& effective_state = aircraft_state;
-
-    // Generate guidance commands
-    guidance_output = afd_.generateControlCommands(effective_state, ControlCommands{});
-
-    // Write guidance output to sampling port
-    auto it = port_handles_.find(AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE);
-    if (it != port_handles_.end()) {
-        apex->WRITE_SAMPLING_MESSAGE(
-            it->second.guidance_command_port,
-            &guidance_output,
-            sizeof(ControlCommands));
-    }
-
-    // Update health
-    updatePartitionHealth(AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE);
-
-    // Clear context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.is_active = false;
-    }
-
-    return StatusCode::OK;
+        if (!isARINC653ModeEnabled()) return StatusCode::OK;
+        auto* apex = getAPEXInterface(AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE);
+        const auto ports = port_handles_.find(AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE);
+        if (!apex || ports == port_handles_.end()) return StatusCode::ERROR_NOT_FOUND;
+        const auto result = apex->WRITE_SAMPLING_MESSAGE(
+            ports->second.guidance_command_port, &guidance_output, sizeof(ControlCommands));
+        return result == autopilot::arinc653::ErrorCode::NO_ERROR
+            ? StatusCode::OK : StatusCode::ERROR_GENERAL;
+    });
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::executeAnnunciationPartitioned(
     AutopilotMode mode, bool active, bool armed) {
-
-    if (!isARINC653ModeEnabled()) {
-        // Update annunciation directly through AFD
-        auto& annunc_manager = afd_.getAnnunciationManager();
-        return annunc_manager.requestModeAnnunciation(mode, active, armed);
-    }
-
-    std::lock_guard<std::mutex> lock(adapter_mutex_);
-
-    auto apex = getAPEXInterface(AFDPartitionType::ANNUNCIATION);
-    if (!apex) {
-        return StatusCode::ERROR_NOT_FOUND;
-    }
-
-    // Set execution context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.partition_type = AFDPartitionType::ANNUNCIATION;
-        current_context_.is_active = true;
-        current_context_.activation_time = std::chrono::steady_clock::now();
-    }
-
-    // Execute annunciation update
-    auto& annunc_manager = afd_.getAnnunciationManager();
-    StatusCode result = annunc_manager.requestModeAnnunciation(mode, active, armed);
-
-    // Update health
-    updatePartitionHealth(AFDPartitionType::ANNUNCIATION);
-
-    // Clear context
-    {
-        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.is_active = false;
-    }
-
-    return result;
+    return executePartitioned(AFDPartitionType::ANNUNCIATION, [&] {
+        return afd_.getAnnunciationManager().requestModeAnnunciation(mode, active, armed);
+    });
 }
 
 // Inter-Partition Communication APIs
@@ -950,6 +842,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::setPartitionMode(
     AFDPartitionType partition_type,
     autopilot::arinc653::PartitionOperatingMode mode) {
 
+    std::lock_guard<std::mutex> lock(adapter_mutex_);
     if (!isARINC653ModeEnabled()) {
         return StatusCode::OK;
     }
@@ -1029,14 +922,14 @@ std::string AFD_ARINC653_PartitionAdapter::generateComplianceReport() const {
     }
     report << "\n";
 
-    report << "6. DO-178C DAL B COMPLIANCE\n";
-    report << "---------------------------\n";
-    report << "SR-AFDM-02 (Partitioning): " <<
-           (certification_data_.arinc653_mode_enabled ? "COMPLIANT" : "N/A - Standalone Mode") << "\n";
-    report << "DR-AFDM-03 (ARINC 653): " <<
-           (certification_data_.arinc653_mode_enabled ? "COMPLIANT" : "N/A - Standalone Mode") << "\n";
-    report << "DR-AFDM-04 (Deterministic Scheduling): " <<
-           (config_.enable_temporal_partitioning ? "COMPLIANT" : "N/A") << "\n\n";
+    report << "6. ADAPTER VERIFICATION STATUS\n";
+    report << "-------------------------------\n";
+    report << "ARINC 653 mode: " <<
+           (certification_data_.arinc653_mode_enabled ? "ACTIVE" : "STANDALONE") << "\n";
+    report << "APEX partition status checks: " <<
+           (certification_data_.arinc653_mode_enabled ? "AVAILABLE" : "NOT RUN") << "\n";
+    report << "Temporal partition schedule: " <<
+           (config_.enable_temporal_partitioning ? "CONFIGURED" : "DISABLED") << "\n\n";
 
     report << "================================================================\n";
     report << "                    END OF COMPLIANCE REPORT                    \n";
@@ -1052,7 +945,7 @@ bool AFD_ARINC653_PartitionAdapter::performCertificationTests() {
     }
 
     bool all_passed = true;
-    logCertificationEvent("Starting ARINC 653 partition certification tests");
+    logCertificationEvent("Starting APEX partition status verification");
 
     // Test 1: Partition creation and startup
     bool partitions_ok = true;
@@ -1085,19 +978,32 @@ bool AFD_ARINC653_PartitionAdapter::performCertificationTests() {
         }
     }
 
-    // Test 3: Partition integration manager certification
-    if (partition_integration_ && partition_integration_->perform_certification_tests()) {
-        logCertificationEvent("PASS: Partition integration certification tests passed");
-    } else if (isARINC653ModeEnabled()) {
-        logCertificationEvent("FAIL: Partition integration certification tests failed");
-        all_passed = false;
+    if (isARINC653ModeEnabled()) {
+        bool apex_partitions_ok = partition_manager_ != nullptr;
+        for (const auto& [type, partition_id] : partition_map_) {
+            auto apex = getAPEXInterface(type);
+            autopilot::arinc653::PartitionAttributes status;
+            if (!apex || apex->GET_PARTITION_STATUS(status) !=
+                             autopilot::arinc653::ErrorCode::NO_ERROR ||
+                status.operating_mode !=
+                    autopilot::arinc653::PartitionOperatingMode::NORMAL ||
+                partition_id == UINT32_MAX) {
+                apex_partitions_ok = false;
+            }
+        }
+        if (apex_partitions_ok) {
+            logCertificationEvent("PASS: APEX partition status checks passed");
+        } else {
+            logCertificationEvent("FAIL: APEX partition status checks failed");
+            all_passed = false;
+        }
     }
 
     certification_data_.last_certification_check = std::chrono::steady_clock::now();
 
     logCertificationEvent(all_passed ?
-        "All certification tests PASSED" :
-        "Some certification tests FAILED");
+        "APEX partition status verification PASSED" :
+        "APEX partition status verification FAILED");
 
     return all_passed;
 }
@@ -1107,7 +1013,7 @@ bool AFD_ARINC653_PartitionAdapter::performCertificationTests() {
 autopilot::arinc653::APEX_Interface* AFD_ARINC653_PartitionAdapter::getAPEXInterface(
     AFDPartitionType partition_type) {
 
-    if (!partition_integration_) {
+    if (!partition_manager_) {
         return nullptr;
     }
 
@@ -1116,7 +1022,7 @@ autopilot::arinc653::APEX_Interface* AFD_ARINC653_PartitionAdapter::getAPEXInter
         return nullptr;
     }
 
-    return partition_integration_->get_apex_interface(mapToFlightControlPartitionType(partition_type));
+    return partition_manager_->get_apex_interface(it->second);
 }
 
 uint32_t AFD_ARINC653_PartitionAdapter::calculateMessageChecksum(const void* data, size_t size) const {
@@ -1144,11 +1050,14 @@ void AFD_ARINC653_PartitionAdapter::updatePartitionHealth(AFDPartitionType parti
     AFDPartitionHealthStatus& health = it->second;
 
     // Get metrics from ARINC 653 partition
-    auto arinc_id = mapAFDToARINCPartition(partition_type);
-    if (partition_integration_ && arinc_id != 0) {
-        auto stats = partition_integration_->get_partition_statistics(
-            mapToFlightControlPartitionType(partition_type));
-        health.metrics = stats.partition_metrics;
+    const auto arinc_id = mapAFDToARINCPartition(partition_type);
+    if (!partition_manager_ || arinc_id == UINT32_MAX ||
+        partition_manager_->get_partition_metrics(arinc_id, health.metrics) !=
+            autopilot::arinc653::ErrorCode::NO_ERROR) {
+        health.is_healthy = false;
+        health.status_message = "APEX metrics unavailable";
+        health.last_execution = std::chrono::steady_clock::now();
+        return;
     }
 
     // Update health status based on metrics
@@ -1177,14 +1086,8 @@ void AFD_ARINC653_PartitionAdapter::updatePartitionHealth(AFDPartitionType parti
 
     if (!health.is_healthy) {
         health.status_message = "Degraded - excessive timing violations";
-        handlePartitionFault(partition_type, 0x100);
     } else {
         health.status_message = "Healthy";
-    }
-
-    // Notify callback if registered
-    if (health_callback_) {
-        health_callback_(partition_type, health);
     }
 }
 
@@ -1198,7 +1101,7 @@ void AFD_ARINC653_PartitionAdapter::handlePartitionFault(
     logCertificationEvent(ss.str());
 
     // Notify AFD of partition fault
-    afd_.handlePartitionFault(static_cast<uint32_t>(partition_type), ss.str());
+    afd_.handlePartitionFault(logicalPartitionFor(partition_type), ss.str());
 }
 
 void AFD_ARINC653_PartitionAdapter::logCertificationEvent(const std::string& event) {
@@ -1220,21 +1123,19 @@ void AFD_ARINC653_PartitionAdapter::logCertificationEvent(const std::string& eve
     }
 }
 
-AFDPartitionType AFD_ARINC653_PartitionAdapter::mapLogicalToAFDPartition(
-    LogicalPartitionManager::PartitionId logical_id) const {
-
-    switch (logical_id) {
-        case LogicalPartitionManager::FLIGHT_CRITICAL_CONTROL:
-            return AFDPartitionType::PILOT_INPUT;
-        case LogicalPartitionManager::ENVELOPE_PROTECTION:
-            return AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE;
-        case LogicalPartitionManager::MODE_MANAGEMENT:
-            return AFDPartitionType::MODE_MANAGEMENT;
-        case LogicalPartitionManager::ANNUNCIATION:
-            return AFDPartitionType::ANNUNCIATION;
-        default:
-            return AFDPartitionType::MODE_MANAGEMENT;
+LogicalPartitionManager::PartitionId AFD_ARINC653_PartitionAdapter::logicalPartitionFor(
+    AFDPartitionType type) {
+    switch (type) {
+        case AFDPartitionType::PILOT_INPUT:
+        case AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE:
+            return LogicalPartitionManager::FLIGHT_CRITICAL_CONTROL;
+        case AFDPartitionType::ANNUNCIATION:
+            return LogicalPartitionManager::ANNUNCIATION;
+        case AFDPartitionType::MODE_MANAGEMENT:
+        case AFDPartitionType::FMS_INTERFACE:
+            return LogicalPartitionManager::MODE_MANAGEMENT;
     }
+    return static_cast<LogicalPartitionManager::PartitionId>(0U);
 }
 
 autopilot::arinc653::PartitionId AFD_ARINC653_PartitionAdapter::mapAFDToARINCPartition(

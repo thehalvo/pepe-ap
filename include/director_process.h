@@ -32,6 +32,7 @@ StatusCode sendDirectorFMSWords(
     const std::vector<avionics::ARINC429Word>& words);
 
 int runDirectorProcess(const AircraftConfiguration& config,
+                       bool enable_arinc653_partitioning,
                        std::shared_ptr<AFDMFCCCommandInterface> publisher,
                        int input_descriptor,
                        const volatile std::sig_atomic_t& shutdown_requested);

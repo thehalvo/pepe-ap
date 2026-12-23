@@ -18,6 +18,8 @@ struct ApplicationRuntimeConfiguration {
     AircraftConfiguration aircraft;
 
     RuntimeHardwareMode hardware_mode = RuntimeHardwareMode::PRODUCTION;
+    bool enable_arinc653_partitioning = false;
+    bool arinc653_mode_setting_valid = true;
     double fcc_update_rate_hz = 50.0;
     std::string primary_sensor_bus;
     std::string secondary_sensor_bus;

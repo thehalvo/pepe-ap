@@ -783,11 +783,16 @@ StatusCode AutopilotFlightDirector::processScheduledPilotOverrideSampleUnlocked(
         current_state.oldest_contributing_sample = {};
         current_state.sensor_validity_flags = 0U;
     }
-    if (override_manager_) {
-        return override_manager_->processInputSample(
-            current_state, sample, flight_phase_context_.current_phase, active_mode_);
-    }
-    return processAdvancedPilotOverrideUnlocked(pilot, current_state);
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = override_manager_
+        ? override_manager_->processInputSample(
+              current_state, sample, flight_phase_context_.current_phase, active_mode_)
+        : processAdvancedPilotOverrideUnlocked(pilot, current_state);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+    timing_metrics_["pilot_override_time_ms"] = elapsed_ms;
+    VALIDATE_AFD_PILOT_OVERRIDE(elapsed_ms, elapsed_ms);
+    return result;
 }
 
 StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
@@ -1023,29 +1028,51 @@ StatusCode AutopilotFlightDirector::validateScheduledStateUnlocked() {
 }
 
 void AutopilotFlightDirector::runScheduledModeManager() {
+    executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "mode_manager",
+        [this] { return runScheduledModeManagerBody(); });
+}
+
+StatusCode AutopilotFlightDirector::runScheduledModeManagerBody() {
     StatusCode result = StatusCode::OK;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (scheduler_state_source_) {
-            const bool valid_state = refreshScheduledState(lock) &&
-                validateScheduledStateUnlocked() == StatusCode::OK;
-            if (!valid_state && active_mode_ != AutopilotMode::NONE) {
-                if (mode_reversion_manager_ && mode_reversion_manager_initialized_) {
-                    const auto start = std::chrono::steady_clock::now();
-                    const auto status = mode_reversion_manager_->executeReversion(
-                        active_mode_, AutopilotMode::NONE,
-                        SystemFailureType::AIRCRAFT_STATE_UNAVAILABLE, FailureSeverity::HAZARDOUS);
-                    result = recordReversionResultUnlocked(
-                        status, AutopilotMode::NONE, start, std::chrono::milliseconds(100));
-                } else {
-                    result = disengageAllUnlocked();
-                }
-            } else if (!valid_state && (pending_mode_request_.is_pending ||
-                       std::any_of(armed_modes_.begin(), armed_modes_.end(),
-                                   [](const auto& mode) { return mode.second; }))) {
+        const bool valid_state = scheduler_state_source_
+            ? refreshScheduledState(lock) &&
+                  validateScheduledStateUnlocked() == StatusCode::OK
+            : scheduler_input_valid_ &&
+                  validateScheduledStateUnlocked() == StatusCode::OK;
+        const bool has_armed_mode = std::any_of(
+            armed_modes_.begin(), armed_modes_.end(),
+            [](const auto& mode) { return mode.second; });
+        if (!valid_state && active_mode_ != AutopilotMode::NONE) {
+            if (mode_reversion_manager_ && mode_reversion_manager_initialized_) {
+                const auto start = std::chrono::steady_clock::now();
+                const auto status = mode_reversion_manager_->executeReversion(
+                    active_mode_, AutopilotMode::NONE,
+                    SystemFailureType::AIRCRAFT_STATE_UNAVAILABLE, FailureSeverity::HAZARDOUS);
+                result = recordReversionResultUnlocked(
+                    status, AutopilotMode::NONE, start, std::chrono::milliseconds(100));
+            } else {
                 result = disengageAllUnlocked();
             }
+        } else if (!valid_state && scheduler_state_source_ &&
+                   (pending_mode_request_.is_pending || has_armed_mode)) {
+            result = disengageAllUnlocked();
         }
+
+        if (valid_state && mode_reversion_manager_initialized_) {
+            const auto failures = collectAutomaticReversionFailures(
+                scheduler_aircraft_state_);
+            const StatusCode reversion_result = checkModeReversionUnlocked(
+                scheduler_aircraft_state_, failures);
+            if (result == StatusCode::OK) {
+                result = reversion_result;
+            }
+        }
+
         const StatusCode timing_result = processTimingEnforcementUnlocked();
         if (result == StatusCode::OK) {
             result = timing_result;
@@ -1057,9 +1084,18 @@ void AutopilotFlightDirector::runScheduledModeManager() {
             "Scheduled AFDM mode manager cycle failed with status " +
                 std::to_string(static_cast<int>(result)));
     }
+    return result;
 }
 
 void AutopilotFlightDirector::runScheduledFlightDirector() {
+    executeScheduledPartitioned(
+        PartitionPrivilege::CRITICAL_CONTROL,
+        AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE,
+        "flight_director",
+        [this] { return runScheduledFlightDirectorBody(); });
+}
+
+StatusCode AutopilotFlightDirector::runScheduledFlightDirectorBody() {
     StatusCode result;
     {
         std::unique_lock<std::mutex> lock(mutex_);
@@ -1067,7 +1103,7 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
         if (!link || !refreshScheduledState(lock) || link != fcc_command_interface_ ||
             validateScheduledStateUnlocked() != StatusCode::OK) {
             recordFlightDirectorCueUnlocked(ControlCommands{}, false);
-            return;
+            return StatusCode::ERROR_INVALID_STATE;
         }
         const auto state = scheduler_aircraft_state_;
         const auto pilot = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
@@ -1081,7 +1117,7 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
               validateScheduledStateUnlocked() != StatusCode::OK)) ||
             !sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) {
             recordFlightDirectorCueUnlocked(ControlCommands{}, false);
-            return;
+            return StatusCode::ERROR_INVALID_STATE;
         }
         result = publishCommandToFCCUnlocked(commands, guidance.current_mode, guidance);
         if (result != StatusCode::OK) {
@@ -1094,13 +1130,22 @@ void AutopilotFlightDirector::runScheduledFlightDirector() {
             "Scheduled AFDM flight director cycle failed with status " +
                 std::to_string(static_cast<int>(result)));
     }
+    return result;
 }
 
 void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
+    executeScheduledPartitioned(
+        PartitionPrivilege::CRITICAL_CONTROL,
+        AFDPartitionType::PILOT_INPUT,
+        "pilot_input_processing",
+        [this] { return runScheduledPilotInputProcessingBody(); });
+}
+
+StatusCode AutopilotFlightDirector::runScheduledPilotInputProcessingBody() {
     StatusCode result = StatusCode::OK;
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        if (scheduler_pending_pilot_input_count_ == 0U) return;
+        if (scheduler_pending_pilot_input_count_ == 0U) return StatusCode::OK;
 
         const bool state_available = refreshScheduledState(lock);
         // Refresh may release the lock while reading the FCC.
@@ -1124,10 +1169,10 @@ void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
         }
         if (latest_valid_index == scheduler_pending_pilot_input_count_) {
             scheduler_pending_pilot_input_count_ = 0U;
-            return;
+            return StatusCode::OK;
         }
 
-        // Process earlier observations once and run the full AFDM cycle once.
+        // Process each pilot observation in the high priority override partition.
         for (std::size_t i = 0U; i < latest_valid_index; ++i) {
             if (!scheduler_pending_pilot_inputs_[i].current(
                     std::chrono::steady_clock::now()).valid) continue;
@@ -1139,10 +1184,8 @@ void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
             }
         }
 
-        const PilotInputSample& latest_sample =
-            scheduler_pending_pilot_inputs_[latest_valid_index];
-        const StatusCode latest_result = processInputsUnlocked(
-            state, latest_sample.current(std::chrono::steady_clock::now()), true);
+        const StatusCode latest_result = processScheduledPilotOverrideSampleUnlocked(
+            state, scheduler_pending_pilot_inputs_[latest_valid_index]);
         scheduler_pending_pilot_input_count_ = 0U;
         if (latest_result != StatusCode::OK && result == StatusCode::OK) {
             result = latest_result;
@@ -1154,14 +1197,23 @@ void AutopilotFlightDirector::runScheduledPilotInputProcessing() {
             "Scheduled AFDM pilot input cycle failed with status " +
                 std::to_string(static_cast<int>(result)));
     }
+    return result;
 }
 
 void AutopilotFlightDirector::runScheduledModeTransition() {
+    executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "mode_transition",
+        [this] { return runScheduledModeTransitionBody(); });
+}
+
+StatusCode AutopilotFlightDirector::runScheduledModeTransitionBody() {
     StatusCode result;
     {
         std::unique_lock<std::mutex> lock(mutex_);
         if (!refreshScheduledState(lock) || validateScheduledStateUnlocked() != StatusCode::OK) {
-            return;
+            return StatusCode::ERROR_INVALID_STATE;
         }
         const ControlCommands pilot_input =
             scheduler_pilot_input_.current(std::chrono::steady_clock::now());
@@ -1175,6 +1227,64 @@ void AutopilotFlightDirector::runScheduledModeTransition() {
             "Scheduled AFDM mode transition cycle failed with status " +
                 std::to_string(static_cast<int>(result)));
     }
+    return result;
+}
+
+StatusCode AutopilotFlightDirector::executeScheduledPartitioned(
+    PartitionPrivilege required_privilege,
+    AFDPartitionType arinc_partition_type,
+    const char* task_name,
+    const std::function<StatusCode()>& callback) {
+    AP_REQUIREMENT_TRACE(
+        "DR-AFDM-03",
+        "Every scheduled director callback is gated by its logical partition and required APEX partition");
+
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    bool arinc653_required = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
+        arinc653_required = arinc653_partitioning_required_;
+    }
+
+    StatusCode result = StatusCode::ERROR_NOT_INITIALIZED;
+    if (partition_manager_) {
+        const auto partition = AFD_ARINC653_PartitionAdapter::logicalPartitionFor(
+            arinc_partition_type);
+        // A logical partition permits one invocation at a time. Serialize coincident
+        // releases before entry so one periodic task cannot displace its sibling.
+        std::lock_guard<std::mutex> dispatch(
+            partition == LogicalPartitionManager::MODE_MANAGEMENT
+                ? scheduled_mode_mutex_ : scheduled_control_mutex_);
+        result = partition_manager_->executeInPartition(
+            partition,
+            required_privilege,
+            [&]() {
+                if (!arinc653_required) {
+                    return callback();
+                }
+                if (!adapter || !adapter->isARINC653ModeEnabled()) {
+                    return StatusCode::ERROR_NOT_INITIALIZED;
+                }
+                return adapter->executePartitioned(arinc_partition_type, callback);
+            });
+    }
+
+    const std::string metric_prefix =
+        std::string("scheduled_partition_") + task_name;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        timing_metrics_[metric_prefix + "_attempts"] += 1.0;
+        timing_metrics_[metric_prefix + (result == StatusCode::OK
+                             ? "_successes" : "_failures")] += 1.0;
+    }
+    if (result != StatusCode::OK && result != StatusCode::NOT_CONFIGURED) {
+        AP_LOG_WARNING(
+            Subsystem::AUTOPILOT_DIRECTOR,
+            "Scheduled director task failed for " + std::string(task_name) +
+                " with status " + std::to_string(static_cast<int>(result)));
+    }
+    return result;
 }
 
 StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, const ControlCommands& pilot_input) {
@@ -1186,11 +1296,6 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
 
     synchronizeFCCCommunicationLoss();
     std::lock_guard<std::mutex> lock(mutex_);
-    return processInputsUnlocked(state, pilot_input, false);
-}
-
-StatusCode AutopilotFlightDirector::processInputsUnlocked(
-    const AircraftState& state, const ControlCommands& pilot_input, bool scheduled) {
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
     auto timingValidator = TimingValidation::getInstance().createValidator(
         "AutopilotFlightDirector", "processInputs");
@@ -1198,9 +1303,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     // Record processing start time for pilot override detection
     timingValidator.recordPhase("input_processing_start");
     ControlCommands accepted_pilot_input = pilot_input;
-    if (!scheduled) {
-        accepted_pilot_input.valid = validPilotControls(pilot_input);
-    }
+    accepted_pilot_input.valid = validPilotControls(pilot_input);
 
     // =========================================================================
     // IR-AFDM-06: Independent Sensor Input Validation
@@ -1210,7 +1313,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     // =========================================================================
     const auto validation_start = std::chrono::steady_clock::now();
     const bool submitted_fused_sample =
-        !scheduled && !scheduler_state_source_ &&
+        !scheduler_state_source_ &&
         state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
     const bool rejected_fused_sample = submitted_fused_sample &&
         ((!sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) ||
@@ -1222,8 +1325,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     }
     const StatusCode sensor_validation_result = rejected_fused_sample
         ? StatusCode::ERROR_TIMING_VIOLATION
-        : scheduled && scheduler_input_valid_
-            ? validateScheduledStateUnlocked() : validateSensorStateUnlocked(state);
+        : validateSensorStateUnlocked(state);
     const auto validation_time = std::chrono::steady_clock::now() - validation_start;
     const double validationTimeMs =
         std::chrono::duration<double, std::milli>(validation_time).count();
@@ -1231,7 +1333,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
         sensor_validation_result == StatusCode::OK &&
         isCriticalSensorStateValidForModeLogicUnlocked() &&
         AircraftStatePublisher::isFreshForControl(state);
-    if (!scheduled && !scheduler_state_source_) {
+    if (!scheduler_state_source_) {
         scheduler_pilot_input_ = PilotInputSample::simultaneous(pilot_input, validation_start);
         scheduler_pilot_input_.commands.valid = accepted_pilot_input.valid;
         if (!rejected_fused_sample) {
@@ -1300,10 +1402,7 @@ StatusCode AutopilotFlightDirector::processInputsUnlocked(
     
     // Process advanced pilot override detection with timing validation per Section 2.1
     auto override_start_time = std::chrono::steady_clock::now();
-    const StatusCode override_result = scheduled && override_manager_
-        ? override_manager_->processInputSample(state, scheduler_pilot_input_,
-                                                flight_phase_context_.current_phase, active_mode_)
-        : processAdvancedPilotOverrideUnlocked(pilot_input, state);
+    const StatusCode override_result = processAdvancedPilotOverrideUnlocked(pilot_input, state);
     auto override_time = std::chrono::steady_clock::now() - override_start_time;
     double overrideTimeMs = std::chrono::duration<double, std::milli>(override_time).count();
     
@@ -6227,12 +6326,19 @@ void AutopilotFlightDirector::logInterferenceViolation(uint32_t source_partition
 // ARINC 653 Partition Integration Implementation (DR-AFDM-03)
 
 StatusCode AutopilotFlightDirector::initializeARINC653Partitioning(bool enable_arinc653_mode) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     std::cout << "Initializing ARINC 653 partitioning for AFD (DR-AFDM-03)" << std::endl;
 
-    // Create ARINC 653 partition adapter
-    arinc653_adapter_ = std::make_shared<AFD_ARINC653_PartitionAdapter>(*this);
+    auto adapter = std::make_shared<AFD_ARINC653_PartitionAdapter>(*this);
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> previous_adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        previous_adapter = std::move(arinc653_adapter_);
+        arinc653_adapter_ = adapter;
+        arinc653_partitioning_required_ = enable_arinc653_mode;
+    }
+    if (previous_adapter) {
+        previous_adapter->shutdown();
+    }
 
     // Configure adapter
     AFD_ARINC653_PartitionAdapter::Configuration config;
@@ -6247,13 +6353,14 @@ StatusCode AutopilotFlightDirector::initializeARINC653Partitioning(bool enable_a
     config.max_consecutive_deadline_misses = 3;
     config.message_validity_ms = 100;
 
-    StatusCode result = arinc653_adapter_->initialize(config);
+    StatusCode result = adapter->initialize(config);
 
     if (result == StatusCode::OK) {
         std::cout << "ARINC 653 partitioning initialized successfully" << std::endl;
 
         // Add certification evidence
-        certification_evidence_["dr_afdm_03_compliant"] = enable_arinc653_mode ? "true" : "false";
+        std::lock_guard<std::mutex> lock(mutex_);
+        certification_evidence_["arinc653_adapter_initialized"] = "true";
         certification_evidence_["arinc653_mode_enabled"] = enable_arinc653_mode ? "true" : "false";
         certification_evidence_["arinc653_initialization_timestamp"] = std::to_string(
             std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -6267,8 +6374,12 @@ StatusCode AutopilotFlightDirector::initializeARINC653Partitioning(bool enable_a
 }
 
 bool AutopilotFlightDirector::isARINC653ModeEnabled() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return arinc653_adapter_ && arinc653_adapter_->isARINC653ModeEnabled();
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
+    }
+    return adapter && adapter->isARINC653ModeEnabled();
 }
 
 StatusCode AutopilotFlightDirector::engageModeARINC653(AutopilotMode mode) {
@@ -6284,49 +6395,43 @@ StatusCode AutopilotFlightDirector::engageModeARINC653(AutopilotMode mode) {
 
 StatusCode AutopilotFlightDirector::processPilotOverrideARINC653(
     const ControlCommands& pilot_input, const AircraftState& aircraft_state) {
-
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!arinc653_adapter_) {
-        // Fall back to standard partitioned override processing
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
+    }
+    if (!adapter) {
         return processPilotOverridePartitioned(pilot_input, aircraft_state);
     }
-
-    // Execute pilot override processing via ARINC 653 partition adapter
-    return arinc653_adapter_->executePilotOverridePartitioned(pilot_input, aircraft_state);
+    return adapter->executePilotOverridePartitioned(pilot_input, aircraft_state);
 }
 
 StatusCode AutopilotFlightDirector::executeFlightDirectorGuidanceARINC653(
     const AircraftState& aircraft_state, ControlCommands& guidance_output) {
-
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!arinc653_adapter_) {
-        // Fall back to direct execution
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
+    }
+    if (!adapter) {
         guidance_output = generateControlCommands(aircraft_state, ControlCommands{});
         return StatusCode::OK;
     }
-
-    // Execute flight director guidance via ARINC 653 partition adapter
-    return arinc653_adapter_->executeFlightDirectorGuidancePartitioned(
-        aircraft_state, guidance_output);
+    return adapter->executeFlightDirectorGuidancePartitioned(aircraft_state, guidance_output);
 }
 
 StatusCode AutopilotFlightDirector::executeAnnunciationARINC653(
     AutopilotMode mode, bool active, bool armed) {
-
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!arinc653_adapter_) {
-        // Fall back to standard annunciation
-        if (annunciation_manager_) {
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
+        if (!adapter && annunciation_manager_) {
             return annunciation_manager_->requestModeAnnunciation(mode, active, armed);
         }
-        return StatusCode::ERROR_INVALID_STATE;
     }
-
-    // Execute annunciation via ARINC 653 partition adapter
-    return arinc653_adapter_->executeAnnunciationPartitioned(mode, active, armed);
+    return adapter ? adapter->executeAnnunciationPartitioned(mode, active, armed)
+                   : StatusCode::ERROR_INVALID_STATE;
 }
 
 AFD_ARINC653_PartitionAdapter* AutopilotFlightDirector::getARINC653Adapter() {
@@ -6338,29 +6443,35 @@ const AFD_ARINC653_PartitionAdapter* AutopilotFlightDirector::getARINC653Adapter
 }
 
 std::string AutopilotFlightDirector::generateARINC653ComplianceReport() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!arinc653_adapter_) {
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
+    }
+    if (!adapter) {
         return "ARINC 653 Partition Adapter not initialized.\n"
                "DR-AFDM-03 compliance: Not applicable (standalone mode)";
     }
-
-    return arinc653_adapter_->generateComplianceReport();
+    return adapter->generateComplianceReport();
 }
 
 bool AutopilotFlightDirector::performARINC653CertificationTests() {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!arinc653_adapter_) {
+    std::shared_ptr<AFD_ARINC653_PartitionAdapter> adapter;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        adapter = arinc653_adapter_;
+    }
+    if (!adapter) {
         std::cerr << "ARINC 653 certification tests skipped - adapter not initialized" << std::endl;
         return false;
     }
 
-    bool result = arinc653_adapter_->performCertificationTests();
+    const bool result = adapter->performCertificationTests();
 
     // Update certification evidence
-    certification_evidence_["arinc653_certification_tests_passed"] = result ? "true" : "false";
-    certification_evidence_["arinc653_certification_timestamp"] = std::to_string(
+    std::lock_guard<std::mutex> lock(mutex_);
+    certification_evidence_["arinc653_adapter_verification_passed"] = result ? "true" : "false";
+    certification_evidence_["arinc653_adapter_verification_timestamp"] = std::to_string(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
 

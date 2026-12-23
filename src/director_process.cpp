@@ -293,6 +293,7 @@ StatusCode sendDirectorFMSWords(
 }
 
 int runDirectorProcess(const AircraftConfiguration& config,
+                       bool enable_arinc653_partitioning,
                        std::shared_ptr<AFDMFCCCommandInterface> publisher,
                        int input_descriptor,
                        const volatile std::sig_atomic_t& shutdown_requested) {
@@ -318,6 +319,12 @@ int runDirectorProcess(const AircraftConfiguration& config,
         fms_navigation->connectFMSInterface(fms) != StatusCode::OK) {
         fms_navigation->shutdown();
         std::cerr << "Unable to initialize director FMS reception" << std::endl;
+        return 1;
+    }
+    if (director.initializeARINC653Partitioning(enable_arinc653_partitioning) !=
+        StatusCode::OK) {
+        fms_navigation->shutdown();
+        std::cerr << "Unable to initialize director ARINC 653 partitioning" << std::endl;
         return 1;
     }
     pilot_interfaces::ModeControlPanel panel;

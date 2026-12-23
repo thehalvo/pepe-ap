@@ -100,6 +100,10 @@ The named profiles share the supplied actuator limits. A JSON profile can includ
 
 [Runtime configuration](src/application_runtime_configuration.cpp) validates the bus names and device settings before [startup](src/main.cpp) connects the components.
 
+### Integrated modular avionics
+
+Set `AP_ARINC653_MODE=enabled` to activate the flight director ARINC 653 partition path. The setting applies to both the integrated application and the separate director process. Accepted values are `enabled`, `true`, `1`, `disabled`, `false` and `0`. An unset value keeps standalone startup.
+
 ```mermaid
 flowchart TD
     A["Load aircraft profile and environment"] --> B{"Hardware mode"}

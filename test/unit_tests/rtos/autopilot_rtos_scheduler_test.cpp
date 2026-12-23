@@ -1,5 +1,7 @@
 #include "autopilot_rtos_scheduler.h"
 #include "autopilot_flight_director.h"
+#include "afd_arinc653_partition_adapter.h"
+#include "advanced_fault_handling/arinc653_partition_manager.h"
 #include "afdm_fcc_command_interface.h"
 #include "rtos_integration_specification.h"
 #include "rtos_integration.h"
@@ -826,6 +828,135 @@ TEST_F(AutopilotRTOSSchedulerTest, AFDMCallbacksExecuteFromCreatedFCCRuntimeTask
     EXPECT_FALSE(scheduler.hasTaskFunction("autopilot_mode_manager"));
     EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
     EXPECT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredPartitions) {
+    RecordProperty("requirements", "DR-AFDM-03");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+
+    AircraftConfiguration aircraft_config;
+    aircraft_config.name = "Partitioned scheduled callback test";
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    MockRTOSTaskInterface* tasks = mock_rtos_->getMockTaskInterface();
+    MockRTOSTimeInterface* time = mock_rtos_->getMockTimeInterface();
+
+    {
+        AutopilotFlightDirector director(aircraft_config);
+        ASSERT_EQ(director.initialize(), StatusCode::OK);
+        ASSERT_EQ(director.initializeARINC653Partitioning(true), StatusCode::OK);
+        ASSERT_TRUE(director.isARINC653ModeEnabled());
+        ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+        auto* adapter = director.getARINC653Adapter();
+        ASSERT_NE(adapter, nullptr);
+        std::map<AFDPartitionType, size_t> notifications;
+        adapter->registerHealthCallback([&](AFDPartitionType type,
+                                            const AFDPartitionHealthStatus& health) {
+            EXPECT_EQ(adapter->getPartitionHealth(type).is_healthy, health.is_healthy);
+            ++notifications[type];
+        });
+
+        AircraftState state;
+        state.airspeed = 150.0;
+        state.altitude = 1350.0;
+        state.attitude.pitch = 10.0;
+        state.attitude.yaw = 90.0;
+        state.heading = 90.0;
+        state.track = 90.0;
+        state.track_valid = true;
+        state.angle_of_attack = 3.0;
+        state.radar_altitude = 1350.0;
+        state.ground_speed = 150.0;
+        state.gear_down = true;
+        state.sensor_validity_flags = 0x3FU;
+        state.sensor_status.aoa_primary_sensor_id = "left_vane";
+        state.sensor_status.aoa_secondary_sensor_id = "right_vane";
+        state.sensor_status.aoa_primary_reading_available = true;
+        state.sensor_status.aoa_secondary_reading_available = true;
+        state.sensor_status.aoa_primary_deg = 2.9;
+        state.sensor_status.aoa_secondary_deg = 3.1;
+        ControlCommands pilot;
+        pilot.valid = true;
+        ASSERT_EQ(director.updateScheduledInputSnapshot(state, pilot), StatusCode::OK);
+        ASSERT_EQ(director.requestModeEngagement(AutopilotMode::ALTITUDE_HOLD),
+                  StatusCode::OK);
+
+        const auto run_periodic_task = [&](const std::string& name) {
+            ASSERT_TRUE(scheduler.createRTOSTasks());
+            time->setNextDelayAction([&scheduler] { scheduler.stopTasks(); });
+            tasks->runTask(name);
+            EXPECT_FALSE(scheduler.areTasksRunning());
+        };
+
+        run_periodic_task("autopilot_mode_manager");
+        EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+        run_periodic_task("flight_director");
+        run_periodic_task("pilot_input_processing");
+        run_periodic_task("mode_transition_manager");
+
+        auto metrics = director.getTimingMetrics();
+        EXPECT_EQ(metrics["scheduled_partition_mode_manager_successes"], 1.0);
+        EXPECT_EQ(metrics["scheduled_partition_flight_director_successes"], 1.0);
+        EXPECT_EQ(metrics["scheduled_partition_pilot_input_processing_successes"], 1.0);
+        EXPECT_EQ(metrics["scheduled_partition_mode_transition_successes"], 1.0);
+
+        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 2U);
+        EXPECT_EQ(notifications[AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE], 1U);
+        EXPECT_EQ(notifications[AFDPartitionType::PILOT_INPUT], 1U);
+        ASSERT_EQ(adapter->setPartitionMode(
+                      AFDPartitionType::MODE_MANAGEMENT,
+                      autopilot::arinc653::PartitionOperatingMode::IDLE),
+                  StatusCode::OK);
+        run_periodic_task("autopilot_mode_manager");
+        EXPECT_EQ(director.engageModeARINC653(AutopilotMode::HEADING_HOLD),
+                  StatusCode::ERROR_INVALID_STATE);
+        EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 2U);
+        metrics = director.getTimingMetrics();
+        EXPECT_EQ(metrics["scheduled_partition_mode_manager_failures"], 1.0);
+        ASSERT_EQ(adapter->setPartitionMode(
+                      AFDPartitionType::MODE_MANAGEMENT,
+                      autopilot::arinc653::PartitionOperatingMode::WARM_START),
+                  StatusCode::OK);
+        ASSERT_EQ(adapter->setPartitionMode(
+                      AFDPartitionType::MODE_MANAGEMENT,
+                      autopilot::arinc653::PartitionOperatingMode::NORMAL),
+                  StatusCode::OK);
+        run_periodic_task("autopilot_mode_manager");
+        run_periodic_task("mode_transition_manager");
+        EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+
+        ASSERT_EQ(director.handlePartitionFault(
+                      LogicalPartitionManager::MODE_MANAGEMENT,
+                      "scheduled callback isolation regression"),
+                  StatusCode::OK);
+        run_periodic_task("autopilot_mode_manager");
+        run_periodic_task("mode_transition_manager");
+
+        pilot.elevator = 0.9;
+        ASSERT_EQ(director.updateScheduledPilotInput(pilot), StatusCode::OK);
+        run_periodic_task("pilot_input_processing");
+        EXPECT_TRUE(director.isPilotOverrideActive());
+        EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+
+        metrics = director.getTimingMetrics();
+        EXPECT_EQ(metrics["scheduled_partition_mode_manager_failures"], 2.0);
+        EXPECT_EQ(metrics["scheduled_partition_mode_transition_failures"], 1.0);
+        EXPECT_EQ(metrics["scheduled_partition_pilot_input_processing_successes"], 2.0);
+        EXPECT_EQ(metrics["scheduled_partition_mode_manager_successes"], 2.0);
+        EXPECT_EQ(metrics["scheduled_partition_mode_manager_attempts"], 4.0);
+        ASSERT_EQ(adapter->setPartitionMode(
+                      AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE,
+                      autopilot::arinc653::PartitionOperatingMode::IDLE),
+                  StatusCode::OK);
+        const auto sent = link->getStatistics().published_messages;
+        run_periodic_task("flight_director");
+        EXPECT_EQ(link->getStatistics().published_messages, sent);
+        EXPECT_EQ(director.getTimingMetrics()["scheduled_partition_flight_director_failures"], 1.0);
+        adapter->registerHealthCallback({});
+    }
 }
 
 TEST_F(AutopilotRTOSSchedulerTest, DirectorRegistrationLeavesExistingCallbackIntactOnConflict) {

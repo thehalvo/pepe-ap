@@ -2,11 +2,38 @@
 
 #include "application_runtime_configuration.h"
 
+#include <cstdlib>
 #include <limits>
 #include <string>
 
 namespace ap {
 namespace {
+
+class ScopedEnvironmentValue {
+public:
+    ScopedEnvironmentValue(const char* name, const char* value)
+        : name_(name), was_set_(std::getenv(name) != nullptr),
+          previous_(was_set_ ? std::getenv(name) : "") {
+        set(value);
+    }
+
+    ~ScopedEnvironmentValue() {
+        if (was_set_) {
+            setenv(name_.c_str(), previous_.c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+
+    bool set(const char* value) {
+        return setenv(name_.c_str(), value, 1) == 0;
+    }
+
+private:
+    std::string name_;
+    bool was_set_;
+    std::string previous_;
+};
 
 ApplicationRuntimeConfiguration simulationConfiguration(
     const AircraftConfiguration& aircraft) {
@@ -89,6 +116,29 @@ TEST(ApplicationRuntimeConfigurationTest, RequiresSensorHealthReporting) {
     EXPECT_FALSE(config.validate(error));
     EXPECT_EQ(error,
               "Sensor health reporting and prediction are required at startup");
+}
+
+TEST(ApplicationRuntimeConfigurationTest, ParsesARINC653ModeAtStartup) {
+    const AircraftConfiguration aircraft;
+    ScopedEnvironmentValue arinc653_mode("AP_ARINC653_MODE", "disabled");
+
+    ASSERT_TRUE(arinc653_mode.set("enabled"));
+    auto config = ApplicationRuntimeConfiguration::fromEnvironment(aircraft);
+    EXPECT_TRUE(config.enable_arinc653_partitioning);
+    EXPECT_TRUE(config.arinc653_mode_setting_valid);
+
+    ASSERT_TRUE(arinc653_mode.set("false"));
+    config = ApplicationRuntimeConfiguration::fromEnvironment(aircraft);
+    EXPECT_FALSE(config.enable_arinc653_partitioning);
+    EXPECT_TRUE(config.arinc653_mode_setting_valid);
+
+    for (const char* value : {"maybe", ""}) {
+        ASSERT_TRUE(arinc653_mode.set(value));
+        config = ApplicationRuntimeConfiguration::fromEnvironment(aircraft);
+        std::string error;
+        EXPECT_FALSE(config.validate(error));
+        EXPECT_EQ(error, "AP_ARINC653_MODE must be enabled or disabled");
+    }
 }
 
 }

@@ -386,7 +386,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         const int result = director
-            ? runDirectorProcess(aircraft_config, endpoint, process_launch.auxiliary_descriptor,
+            ? runDirectorProcess(aircraft_config,
+                                 runtime_config.enable_arinc653_partitioning, endpoint,
+                                 process_launch.auxiliary_descriptor,
                                  shutdown_requested)
             : runFCCCommandProcess(runtime_config, endpoint, process_launch.auxiliary_descriptor,
                                    shutdown_requested);
@@ -776,6 +778,13 @@ int main(int argc, char** argv) {
     if (afdm->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize autopilot flight director" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize autopilot flight director");
+        return 1;
+    }
+    if (afdm->initializeARINC653Partitioning(
+            runtime_config.enable_arinc653_partitioning) != StatusCode::OK) {
+        std::cerr << "Failed to initialize autopilot flight director partitioning" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "Failed to initialize autopilot flight director partitioning");
         return 1;
     }
 

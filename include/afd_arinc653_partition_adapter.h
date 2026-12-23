@@ -4,7 +4,6 @@
 #include "ap_types.h"
 #include "autopilot_flight_director.h"
 #include "arinc653_partition_manager.h"
-#include "advanced_fault_handling/partition_integration_manager.h"
 #include "certification.h"
 #include <memory>
 #include <map>
@@ -101,13 +100,14 @@ struct AircraftStateMessage {
  * @brief ARINC 653 execution context for AFD partition-aware operations
  */
 struct ARINC653ExecutionContext {
-    AFDPartitionType partition_type;
-    autopilot::arinc653::PartitionId arinc_partition_id;
-    autopilot::arinc653::ProcessId process_id;
-    autopilot::arinc653::SystemTime budget_remaining;
-    autopilot::arinc653::PartitionOperatingMode operating_mode;
-    bool is_active;
-    std::chrono::steady_clock::time_point activation_time;
+    AFDPartitionType partition_type{AFDPartitionType::MODE_MANAGEMENT};
+    autopilot::arinc653::PartitionId arinc_partition_id{0U};
+    autopilot::arinc653::ProcessId process_id{0U};
+    autopilot::arinc653::SystemTime budget_remaining{};
+    autopilot::arinc653::PartitionOperatingMode operating_mode{
+        autopilot::arinc653::PartitionOperatingMode::IDLE};
+    bool is_active{false};
+    std::chrono::steady_clock::time_point activation_time{};
 };
 
 /**
@@ -115,7 +115,7 @@ struct ARINC653ExecutionContext {
  */
 struct AFDPartitionHealthStatus {
     AFDPartitionType partition_type;
-    autopilot::arinc653::PartitionMetrics metrics;
+    autopilot::arinc653::PartitionMetrics metrics{};
     bool is_healthy;
     uint32_t consecutive_deadline_misses;
     uint32_t consecutive_budget_overruns;
@@ -127,16 +127,16 @@ struct AFDPartitionHealthStatus {
  * @brief Certification data for ARINC 653 partition integration
  */
 struct AFDPartitionCertificationData {
-    bool arinc653_mode_enabled;
-    uint32_t total_partition_switches;
-    uint32_t total_budget_overruns;
-    uint32_t total_deadline_misses;
-    uint32_t inter_partition_messages_sent;
-    uint32_t inter_partition_messages_received;
-    uint32_t message_integrity_failures;
+    bool arinc653_mode_enabled{false};
+    uint32_t total_partition_switches{0U};
+    uint32_t total_budget_overruns{0U};
+    uint32_t total_deadline_misses{0U};
+    uint32_t inter_partition_messages_sent{0U};
+    uint32_t inter_partition_messages_received{0U};
+    uint32_t message_integrity_failures{0U};
     std::vector<std::string> verification_logs;
-    std::chrono::steady_clock::time_point initialization_time;
-    std::chrono::steady_clock::time_point last_certification_check;
+    std::chrono::steady_clock::time_point initialization_time{};
+    std::chrono::steady_clock::time_point last_certification_check{};
 };
 
 /**
@@ -431,15 +431,21 @@ public:
     bool performCertificationTests();
 
 private:
+    friend class AutopilotFlightDirector;
+    StatusCode executePartitioned(
+        AFDPartitionType partition_type,
+        const std::function<StatusCode()>& callback);
+
     // Reference to AFD instance
     AutopilotFlightDirector& afd_;
 
     // Configuration
     Configuration config_;
     bool initialized_;
+    std::atomic<bool> arinc653_mode_enabled_{false};
 
     // ARINC 653 components
-    std::unique_ptr<autopilot::integration::PartitionIntegrationManager> partition_integration_;
+    std::unique_ptr<autopilot::arinc653::PartitionManager> partition_manager_;
 
     // Partition mappings
     std::map<AFDPartitionType, autopilot::arinc653::PartitionId> partition_map_;
@@ -487,8 +493,7 @@ private:
 
     void logCertificationEvent(const std::string& event);
 
-    AFDPartitionType mapLogicalToAFDPartition(
-        LogicalPartitionManager::PartitionId logical_id) const;
+    static LogicalPartitionManager::PartitionId logicalPartitionFor(AFDPartitionType type);
 
     autopilot::arinc653::PartitionId mapAFDToARINCPartition(
         AFDPartitionType afd_type) const;

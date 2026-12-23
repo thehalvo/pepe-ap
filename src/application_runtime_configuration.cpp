@@ -1,5 +1,7 @@
 #include "application_runtime_configuration.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -88,6 +90,23 @@ ApplicationRuntimeConfiguration ApplicationRuntimeConfiguration::fromEnvironment
         config.hardware_mode = RuntimeHardwareMode::INVALID;
     }
 
+    const auto* partition_setting = std::getenv("AP_ARINC653_MODE");
+    std::string arinc653_mode = partition_setting ? partition_setting : "disabled";
+    std::transform(arinc653_mode.begin(), arinc653_mode.end(), arinc653_mode.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    if (arinc653_mode == "enabled" || arinc653_mode == "true" ||
+        arinc653_mode == "1") {
+        config.enable_arinc653_partitioning = true;
+    } else if (arinc653_mode == "disabled" || arinc653_mode == "false" ||
+               arinc653_mode == "0") {
+        config.enable_arinc653_partitioning = false;
+    } else {
+        config.enable_arinc653_partitioning = false;
+        config.arinc653_mode_setting_valid = false;
+    }
+
     const bool simulation = config.hardware_mode == RuntimeHardwareMode::SIMULATION;
     config.primary_sensor_bus = environmentValue(
         "AP_SENSOR_ARINC429_PRIMARY",
@@ -113,6 +132,11 @@ bool ApplicationRuntimeConfiguration::validate(std::string& error) const {
     if (!validateControlSurfaces(aircraft, &error)) return false;
     if (hardware_mode == RuntimeHardwareMode::INVALID) {
         error = "Hardware mode must be production or simulation";
+        return false;
+    }
+
+    if (!arinc653_mode_setting_valid) {
+        error = "AP_ARINC653_MODE must be enabled or disabled";
         return false;
     }
 

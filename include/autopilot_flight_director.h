@@ -48,6 +48,7 @@ class VNAVPathFollowing;
 class VNAVAutopilotIntegration;
 class SmoothControlLawHandoverValidator;
 class AFD_ARINC653_PartitionAdapter;
+enum class AFDPartitionType : uint32_t;
 class WindshearEscapeGuidance;
 class CertificationTestModeManager;
 enum class CertificationTestType : uint8_t;
@@ -2522,9 +2523,6 @@ private:
     StatusCode acceptScheduledAircraftStateUnlocked(const AircraftState& state);
     StatusCode validateScheduledStateUnlocked();
     bool hasCurrentSensorValidationUnlocked() const;
-    StatusCode processInputsUnlocked(const AircraftState& state,
-                                     const ControlCommands& pilot_input,
-                                     bool scheduled);
     void queueScheduledPilotSampleUnlocked(const PilotInputSample& sample);
     StatusCode processScheduledPilotOverrideSampleUnlocked(
         const AircraftState& state, const PilotInputSample& sample);
@@ -2532,6 +2530,15 @@ private:
     void runScheduledFlightDirector();
     void runScheduledPilotInputProcessing();
     void runScheduledModeTransition();
+    StatusCode runScheduledModeManagerBody();
+    StatusCode runScheduledFlightDirectorBody();
+    StatusCode runScheduledPilotInputProcessingBody();
+    StatusCode runScheduledModeTransitionBody();
+    StatusCode executeScheduledPartitioned(
+        PartitionPrivilege required_privilege,
+        AFDPartitionType arinc_partition_type,
+        const char* task_name,
+        const std::function<StatusCode()>& callback);
 
     // Current mode state
     AutopilotMode active_mode_;
@@ -2604,6 +2611,8 @@ private:
     std::array<PilotInputSample, MAX_PENDING_PILOT_INPUTS> scheduler_pending_pilot_inputs_{};
     std::size_t scheduler_pending_pilot_input_count_{0U};
     mutable std::mutex scheduler_registration_mutex_;
+    std::mutex scheduled_mode_mutex_;
+    std::mutex scheduled_control_mutex_;
     
     // Mode engagement timing enforcement
     ModeEngagementRequest pending_mode_request_;
@@ -2686,6 +2695,7 @@ private:
 
     // ARINC 653 Partition Integration (DR-AFDM-03)
     std::shared_ptr<AFD_ARINC653_PartitionAdapter> arinc653_adapter_;
+    bool arinc653_partitioning_required_{false};
 
     // VNAV Integration
     std::shared_ptr<VNAVPathFollowing> vnav_path_following_;
