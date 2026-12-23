@@ -104,6 +104,16 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         return StatusCode::NOT_INITIALIZED;
     }
 
+    StatusCode registration_status = StatusCode::SUCCESS;
+    const auto register_parameter = [this, &registration_status](
+        const FDRParameter& parameter) {
+        const StatusCode status = fdr_interface_->registerParameter(parameter);
+        if (status != StatusCode::SUCCESS && status != StatusCode::ALREADY_EXISTS &&
+            registration_status == StatusCode::SUCCESS) {
+            registration_status = status;
+        }
+    };
+
     // Register mode transition event parameter
     FDRParameter transition_event = {
         ModeTransitionFDRParameters::MODE_TRANSITION_EVENT,
@@ -114,7 +124,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "DR-AFDM-02", "Event driven", true
     };
-    fdr_interface_->registerParameter(transition_event);
+    register_parameter(transition_event);
 
     // Register from mode parameter
     FDRParameter from_mode = {
@@ -126,7 +136,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 30.0f, 1.0f, 5, false,
         "DR-AFDM-02", "Event driven", true
     };
-    fdr_interface_->registerParameter(from_mode);
+    register_parameter(from_mode);
 
     // Register to mode parameter
     FDRParameter to_mode = {
@@ -138,7 +148,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 30.0f, 1.0f, 5, false,
         "DR-AFDM-02", "Event driven", true
     };
-    fdr_interface_->registerParameter(to_mode);
+    register_parameter(to_mode);
 
     // Register transition duration parameter
     FDRParameter duration = {
@@ -150,7 +160,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 5000.0f, 1.0f, 14, false,
         "PR-AFDM-01", "Computed value", true
     };
-    fdr_interface_->registerParameter(duration);
+    register_parameter(duration);
 
     // Register handover smoothness score
     FDRParameter smoothness = {
@@ -162,7 +172,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1.0f, 0.01f, 8, false,
         "PR-AFDM-02", "Computed value", true
     };
-    fdr_interface_->registerParameter(smoothness);
+    register_parameter(smoothness);
 
     // Register pitch deviation parameter
     FDRParameter pitch_dev = {
@@ -174,7 +184,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         -10.0f, 10.0f, 0.1f, 12, true,
         "PR-AFDM-02", "Computed value", true
     };
-    fdr_interface_->registerParameter(pitch_dev);
+    register_parameter(pitch_dev);
 
     // Register roll deviation parameter
     FDRParameter roll_dev = {
@@ -186,7 +196,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         -10.0f, 10.0f, 0.1f, 12, true,
         "PR-AFDM-02", "Computed value", true
     };
-    fdr_interface_->registerParameter(roll_dev);
+    register_parameter(roll_dev);
 
     // Register yaw deviation parameter
     FDRParameter yaw_dev = {
@@ -198,7 +208,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         -10.0f, 10.0f, 0.1f, 12, true,
         "PR-AFDM-02", "Computed value", true
     };
-    fdr_interface_->registerParameter(yaw_dev);
+    register_parameter(yaw_dev);
 
     // Register transition success parameter
     FDRParameter success = {
@@ -210,7 +220,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "DR-AFDM-02", "Event driven", true
     };
-    fdr_interface_->registerParameter(success);
+    register_parameter(success);
 
     // Register timing compliant parameter
     FDRParameter timing = {
@@ -222,7 +232,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "PR-AFDM-01", "Computed value", true
     };
-    fdr_interface_->registerParameter(timing);
+    register_parameter(timing);
 
     // Register flight phase parameter
     FDRParameter phase = {
@@ -234,7 +244,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 15.0f, 1.0f, 4, false,
         "DR-AFDM-02", "Event driven", true
     };
-    fdr_interface_->registerParameter(phase);
+    register_parameter(phase);
 
     // Register pilot override parameter
     FDRParameter pilot_override = {
@@ -246,7 +256,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "PR-AFDM-05", "Event driven", true
     };
-    fdr_interface_->registerParameter(pilot_override);
+    register_parameter(pilot_override);
 
     // Register mode reversion event parameter
     FDRParameter reversion = {
@@ -258,7 +268,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "FR-AFDM-08", "Event driven", true
     };
-    fdr_interface_->registerParameter(reversion);
+    register_parameter(reversion);
 
     // Register conflict detected parameter
     FDRParameter conflict = {
@@ -270,7 +280,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1.0f, 1.0f, 1, false,
         "SR-AFDM-03", "Event driven", true
     };
-    fdr_interface_->registerParameter(conflict);
+    register_parameter(conflict);
 
     // Register engagement time parameter
     FDRParameter engagement = {
@@ -282,7 +292,7 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 2000.0f, 1.0f, 12, false,
         "PR-AFDM-01", "Computed value", true
     };
-    fdr_interface_->registerParameter(engagement);
+    register_parameter(engagement);
 
     // Register annunciation time parameter
     FDRParameter annunciation = {
@@ -294,19 +304,22 @@ StatusCode ModeTransitionFDRLogger::registerModeTransitionParameters() {
         0.0f, 1000.0f, 1.0f, 10, false,
         "PR-AFDM-03", "Computed value", true
     };
-    fdr_interface_->registerParameter(annunciation);
+    register_parameter(annunciation);
 
     AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR,
                "Registered mode transition parameters with Flight Data Recorder");
 
-    return StatusCode::SUCCESS;
+    return registration_status;
 }
 
 StatusCode ModeTransitionFDRLogger::recordTransitionStart(
     AutopilotMode from_mode,
     AutopilotMode to_mode,
     FlightPhase flight_phase,
-    const AircraftState& aircraft_state) {
+    const AircraftState& aircraft_state,
+    const TimePoint& transition_timestamp,
+    uint64_t transition_sequence,
+    const std::string& transition_reason) {
 
     if (!initialized_ || !fdr_interface_) {
         return StatusCode::NOT_INITIALIZED;
@@ -330,12 +343,27 @@ StatusCode ModeTransitionFDRLogger::recordTransitionStart(
     description << "Mode transition started: " << autopilotModeToString(from_mode)
                 << " -> " << autopilotModeToString(to_mode)
                 << " (phase: " << flightPhaseToString(flight_phase) << ")";
+    if (!transition_reason.empty()) {
+        description << " (reason: " << transition_reason << ")";
+    }
 
     // Build metadata
     std::map<std::string, std::string> metadata = buildTransitionMetadata(from_mode, to_mode, flight_phase);
     auto state_metadata = buildAircraftStateMetadata(aircraft_state);
     metadata.insert(state_metadata.begin(), state_metadata.end());
     metadata["record_id"] = std::to_string(generateRecordId());
+    const TimePoint recorded_at = transition_timestamp == TimePoint{}
+        ? std::chrono::steady_clock::now() : transition_timestamp;
+    metadata["transition_status"] = transition_sequence != 0U ? "committed" : "started";
+    metadata["timestamp_us"] = std::to_string(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            recorded_at.time_since_epoch()).count());
+    if (transition_sequence != 0U) {
+        metadata["transition_sequence"] = std::to_string(transition_sequence);
+    }
+    if (!transition_reason.empty()) {
+        metadata["transition_reason"] = transition_reason;
+    }
 
     // Record event to FDR
     StatusCode status = fdr_interface_->recordEvent(
@@ -1053,6 +1081,9 @@ std::string ModeTransitionFDRLogger::autopilotModeToString(AutopilotMode mode) c
         case AutopilotMode::VERTICAL_SPEED: return "VERTICAL_SPEED";
         case AutopilotMode::FLIGHT_LEVEL_CHANGE: return "FLIGHT_LEVEL_CHANGE";
         case AutopilotMode::NAVIGATION: return "NAVIGATION";
+        case AutopilotMode::FPA: return "FPA";
+        case AutopilotMode::IAS_MACH_HOLD: return "IAS_MACH_HOLD";
+        case AutopilotMode::SPEED: return "SPEED";
         default: return "UNKNOWN";
     }
 }

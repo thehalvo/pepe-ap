@@ -157,7 +157,10 @@ public:
         AutopilotMode from_mode,
         AutopilotMode to_mode,
         FlightPhase flight_phase,
-        const AircraftState& aircraft_state);
+        const AircraftState& aircraft_state,
+        const TimePoint& transition_timestamp = TimePoint{},
+        uint64_t transition_sequence = 0U,
+        const std::string& transition_reason = {});
 
     /**
      * @brief Record successful mode transition completion to FDR

@@ -13,6 +13,8 @@
 
 namespace ap {
 
+class FlightDataRecorderInterface;
+
 // The supervisor supplies one accepted fusion publication per datagram.
 // Pilot and panel events are optional. An absent event never renews an input.
 struct DirectorProcessInput {
@@ -34,6 +36,7 @@ StatusCode sendDirectorFMSWords(
 int runDirectorProcess(const AircraftConfiguration& config,
                        bool enable_arinc653_partitioning,
                        std::shared_ptr<AFDMFCCCommandInterface> publisher,
+                       std::shared_ptr<FlightDataRecorderInterface> fdr_interface,
                        int input_descriptor,
                        const volatile std::sig_atomic_t& shutdown_requested);
 

@@ -4,6 +4,7 @@
 #include "aircraft_state_publisher.h"
 #include "fcc_fms_arinc429_protocol.h"
 #include "fcc_fms_navigation_interface.h"
+#include "flight_data_recorder_interface.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
 #include "rtos_integration.h"
@@ -295,6 +296,7 @@ StatusCode sendDirectorFMSWords(
 int runDirectorProcess(const AircraftConfiguration& config,
                        bool enable_arinc653_partitioning,
                        std::shared_ptr<AFDMFCCCommandInterface> publisher,
+                       std::shared_ptr<FlightDataRecorderInterface> fdr_interface,
                        int input_descriptor,
                        const volatile std::sig_atomic_t& shutdown_requested) {
     if (!publisher || !publisher->isActive() ||
@@ -305,6 +307,11 @@ int runDirectorProcess(const AircraftConfiguration& config,
         return 1;
     }
     AutopilotFlightDirector director(config);
+    if (!fdr_interface ||
+        director.setFlightDataRecorder(std::move(fdr_interface)) != StatusCode::OK) {
+        std::cerr << "Unable to initialize director mode transition recording" << std::endl;
+        return 1;
+    }
     auto fms = std::make_shared<FMSInterface>(config);
     auto navigation_database = std::make_shared<NavigationDatabaseManager>(config);
     FCCFMSNavigationInterface::Config fms_navigation_config;

@@ -385,13 +385,34 @@ int main(int argc, char** argv) {
             std::cerr << "Failed to initialize the AFDM command endpoint" << std::endl;
             return 1;
         }
-        const int result = director
-            ? runDirectorProcess(aircraft_config,
-                                 runtime_config.enable_arinc653_partitioning, endpoint,
-                                 process_launch.auxiliary_descriptor,
-                                 shutdown_requested)
-            : runFCCCommandProcess(runtime_config, endpoint, process_launch.auxiliary_descriptor,
-                                   shutdown_requested);
+        int result;
+        if (director) {
+            auto mode_transition_fdr =
+                std::make_shared<StandardFlightDataRecorderInterface>();
+            const StatusCode mode_transition_fdr_status =
+                mode_transition_fdr->initialize(FDRInterfaceConfig{});
+            if (mode_transition_fdr_status != StatusCode::SUCCESS ||
+                !mode_transition_fdr->isHealthy()) {
+                endpoint->shutdown();
+                close(process_launch.auxiliary_descriptor);
+                std::cerr << "Failed to initialize the director Flight Data Recorder"
+                          << std::endl;
+                return 1;
+            }
+            result = runDirectorProcess(
+                aircraft_config, runtime_config.enable_arinc653_partitioning,
+                endpoint, mode_transition_fdr,
+                process_launch.auxiliary_descriptor, shutdown_requested);
+            const StatusCode shutdown_status = mode_transition_fdr->shutdown();
+            if (shutdown_status != StatusCode::OK) {
+                std::cerr << "Director Flight Data Recorder shutdown failed" << std::endl;
+                result = 1;
+            }
+        } else {
+            result = runFCCCommandProcess(
+                runtime_config, endpoint, process_launch.auxiliary_descriptor,
+                shutdown_requested);
+        }
         endpoint->shutdown();
         close(process_launch.auxiliary_descriptor);
         return result;
@@ -483,6 +504,13 @@ int main(int argc, char** argv) {
     
     // Create autopilot flight director
     auto afdm = std::make_shared<AutopilotFlightDirector>(aircraft_config);
+    if (afdm->setFlightDataRecorder(flight_data_recorder) != StatusCode::OK) {
+        std::cerr << "Failed to connect AFDM mode transition recording to the Flight Data Recorder"
+                  << std::endl;
+        AP_LOG_CRITICAL(Subsystem::GENERAL,
+                        "Failed to connect AFDM mode transition recording to the Flight Data Recorder");
+        return 1;
+    }
     auto fms = std::make_shared<FMSInterface>(aircraft_config);
     auto navigation_database =
         std::make_shared<NavigationDatabaseManager>(aircraft_config);

@@ -6,6 +6,7 @@
 #include "afd_arinc653_partition_adapter.h"
 #include "timing_validation.h"
 #include "mode_transition_handler.h"
+#include "mode_transition_fdr_logger.h"
 #include "aural_alert_system.h"
 #include "aural_alert_timing_validator.h"
 #include "certification_test_mode_manager.h"
@@ -22,6 +23,7 @@
 #include <iterator>
 #include <limits>
 #include <sstream>
+#include <system_error>
 #include <utility>
 
 namespace ap {
@@ -169,6 +171,179 @@ StatusCode statusForTransitionResult(TransitionResult result) noexcept {
 }
 
 }
+
+class AutopilotFlightDirector::ModeTransitionFDRRecorder {
+public:
+    StatusCode initialize(std::shared_ptr<FlightDataRecorderInterface> fdr_interface) {
+        if (!fdr_interface) return StatusCode::INVALID_PARAMETER;
+
+        ModeTransitionFDRLoggerConfig config;
+        config.min_event_interval_ms = 0U;
+        logger_ = createModeTransitionFDRLogger(std::move(fdr_interface));
+        if (!logger_) return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+
+        const StatusCode status = logger_->initialize(config);
+        if (status != StatusCode::OK) return status;
+
+        try {
+            worker_ = std::thread([this] { processQueue(); });
+        } catch (const std::system_error& error) {
+            logger_->shutdown();
+            logger_.reset();
+            AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                         std::string("Unable to start mode transition FDR worker: ") +
+                             error.what());
+            return StatusCode::ERROR_GENERAL;
+        }
+        return StatusCode::OK;
+    }
+
+    ~ModeTransitionFDRRecorder() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        condition_.notify_one();
+        if (worker_.joinable()) worker_.join();
+        if (logger_) {
+            const StatusCode status = logger_->shutdown();
+            if (status != StatusCode::OK) {
+                recording_error_count_.fetch_add(1U, std::memory_order_relaxed);
+                AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                             "Mode transition FDR logger shutdown failed");
+            }
+        }
+    }
+
+    StatusCode enqueue(AutopilotMode from_mode,
+                       AutopilotMode to_mode,
+                       FlightPhase flight_phase,
+                       TimePoint timestamp,
+                       uint64_t sequence,
+                       const char* reason,
+                       double altitude,
+                       double airspeed,
+                       const Attitude& attitude,
+                       double vertical_speed,
+                       double heading) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_ || !worker_.joinable()) {
+            recording_error_count_.fetch_add(1U, std::memory_order_relaxed);
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        if (queue_size_ >= MAX_PENDING_TRANSITIONS) {
+            recording_error_count_.fetch_add(1U, std::memory_order_relaxed);
+            return StatusCode::ERROR_QUEUE_FULL;
+        }
+
+        PendingTransition transition;
+        transition.from_mode = from_mode;
+        transition.to_mode = to_mode;
+        transition.flight_phase = flight_phase;
+        transition.timestamp = timestamp;
+        transition.sequence = sequence;
+        copyReason(transition.reason, reason);
+        transition.altitude = altitude;
+        transition.airspeed = airspeed;
+        transition.attitude = attitude;
+        transition.vertical_speed = vertical_speed;
+        transition.heading = heading;
+        queue_[queue_tail_] = transition;
+        queue_tail_ = (queue_tail_ + 1U) % MAX_PENDING_TRANSITIONS;
+        ++queue_size_;
+        condition_.notify_one();
+        return StatusCode::OK;
+    }
+
+    uint64_t getRecordingErrorCount() const noexcept {
+        return recording_error_count_.load(std::memory_order_relaxed);
+    }
+
+private:
+    struct PendingTransition {
+        AutopilotMode from_mode;
+        AutopilotMode to_mode;
+        FlightPhase flight_phase;
+        TimePoint timestamp;
+        uint64_t sequence;
+        std::array<char, 96> reason{};
+        double altitude;
+        double airspeed;
+        Attitude attitude;
+        double vertical_speed;
+        double heading;
+    };
+
+    static constexpr std::size_t MAX_PENDING_TRANSITIONS = 256U;
+
+    static void copyReason(std::array<char, 96>& destination,
+                           const char* reason) noexcept {
+        const char* source = reason ? reason : "AFDM mode state changed";
+        std::size_t index = 0U;
+        for (; index + 1U < destination.size() && source[index] != '\0'; ++index) {
+            destination[index] = source[index];
+        }
+        destination[index] = '\0';
+    }
+
+    void processQueue() {
+        for (;;) {
+            PendingTransition transition;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                condition_.wait(lock, [this] { return stopping_ || queue_size_ != 0U; });
+                if (queue_size_ == 0U) {
+                    if (stopping_) return;
+                    continue;
+                }
+                transition = queue_[queue_head_];
+                queue_head_ = (queue_head_ + 1U) % MAX_PENDING_TRANSITIONS;
+                --queue_size_;
+            }
+
+            try {
+                AircraftState aircraft_state;
+                aircraft_state.timestamp = transition.timestamp;
+                aircraft_state.altitude = transition.altitude;
+                aircraft_state.airspeed = transition.airspeed;
+                aircraft_state.attitude = transition.attitude;
+                aircraft_state.vertical_speed = transition.vertical_speed;
+                aircraft_state.heading = transition.heading;
+                aircraft_state.flight_phase = transition.flight_phase;
+                const StatusCode status = logger_->recordTransitionStart(
+                    transition.from_mode, transition.to_mode, transition.flight_phase,
+                    aircraft_state, transition.timestamp, transition.sequence,
+                    std::string(transition.reason.data()));
+                if (status != StatusCode::OK) {
+                    recording_error_count_.fetch_add(1U, std::memory_order_relaxed);
+                    AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                                 "Mode transition FDR event write failed with status " +
+                                     std::to_string(static_cast<int>(status)));
+                }
+            } catch (const std::exception& error) {
+                recording_error_count_.fetch_add(1U, std::memory_order_relaxed);
+                AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                             std::string("Mode transition FDR event write threw: ") +
+                                 error.what());
+            } catch (...) {
+                recording_error_count_.fetch_add(1U, std::memory_order_relaxed);
+                AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                             "Mode transition FDR event write threw an unknown exception");
+            }
+        }
+    }
+
+    std::unique_ptr<ModeTransitionFDRLogger> logger_;
+    mutable std::mutex mutex_;
+    std::condition_variable condition_;
+    std::array<PendingTransition, MAX_PENDING_TRANSITIONS> queue_{};
+    std::thread worker_;
+    std::size_t queue_head_{0U};
+    std::size_t queue_tail_{0U};
+    std::size_t queue_size_{0U};
+    bool stopping_{false};
+    std::atomic<uint64_t> recording_error_count_{0U};
+};
 
 AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& config)
     : active_mode_(AutopilotMode::NONE),
@@ -462,6 +637,38 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
 AutopilotFlightDirector::~AutopilotFlightDirector() {
     unregisterSchedulerTasks();
     setFCCCommandInterface(nullptr);
+}
+
+StatusCode AutopilotFlightDirector::setFlightDataRecorder(
+    std::shared_ptr<FlightDataRecorderInterface> fdr_interface) {
+    AP_REQUIREMENT_TRACE("DR-AFDM-02", "Configure mode transition FDR recording");
+
+    std::unique_ptr<ModeTransitionFDRRecorder> recorder;
+    if (fdr_interface) {
+        recorder = std::make_unique<ModeTransitionFDRRecorder>();
+        const StatusCode status = recorder->initialize(std::move(fdr_interface));
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                         "Mode transition FDR recording initialization failed with status " +
+                             std::to_string(static_cast<int>(status)));
+            return status;
+        }
+    }
+
+    std::unique_ptr<ModeTransitionFDRRecorder> previous_recorder;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        previous_recorder = std::move(mode_transition_fdr_recorder_);
+        mode_transition_fdr_recorder_ = std::move(recorder);
+    }
+    previous_recorder.reset();
+    return StatusCode::OK;
+}
+
+uint64_t AutopilotFlightDirector::getModeTransitionRecordingErrorCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return mode_transition_fdr_recorder_
+        ? mode_transition_fdr_recorder_->getRecordingErrorCount() : 0U;
 }
 
 StatusCode AutopilotFlightDirector::setWarningSystem(
@@ -931,7 +1138,8 @@ void AutopilotFlightDirector::applyFCCCommunicationLossUnlocked(
         return;
     }
 
-    const StatusCode disengage_status = disengageAllUnlocked();
+    const StatusCode disengage_status =
+        disengageAllUnlocked("FCC communication loss");
     fcc_communication_loss_recovery_pending_ = true;
     last_fcc_loss_authority_generation_ = status.authority_generation;
     last_fcc_loss_epoch_ = status.epoch;
@@ -988,11 +1196,11 @@ StatusCode AutopilotFlightDirector::runScheduledModeManagerBody() {
                 result = recordReversionResultUnlocked(
                     status, AutopilotMode::NONE, start, std::chrono::milliseconds(100));
             } else {
-                result = disengageAllUnlocked();
+                result = disengageAllUnlocked("Aircraft state validation failed");
             }
         } else if (!valid_state && scheduler_state_source_ &&
                    (pending_mode_request_.is_pending || has_armed_mode)) {
-            result = disengageAllUnlocked();
+            result = disengageAllUnlocked("Aircraft state validation failed");
         }
 
         if (valid_state && mode_reversion_manager_initialized_) {
@@ -1467,7 +1675,7 @@ StatusCode AutopilotFlightDirector::executeModeReversionTransition(
     }
 
     if (to_mode == AutopilotMode::NONE) {
-        return disengageAllUnlocked();
+        return disengageAllUnlocked("Mode reversion to disengaged");
     }
 
     return engageModeUnlocked(to_mode, EngagementSource::REVERSION);
@@ -1530,7 +1738,7 @@ StatusCode AutopilotFlightDirector::checkModeReversionUnlocked(
     if (outcome != StatusCode::OK && active_mode_ == from_mode &&
         candidate.target_mode != AutopilotMode::NONE) {
         // A rejected fallback cannot leave the failed mode in control.
-        const auto disconnected = disengageAllUnlocked();
+        const auto disconnected = disengageAllUnlocked("Mode reversion rejected");
         if (disconnected != StatusCode::OK) return disconnected;
     }
     return outcome;
@@ -1948,7 +2156,25 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
         updateStoredHandoverAttitudeUnlocked(current_state);
     }
     const Attitude pre_transition_attitude = handover_state_.current_attitude;
-    StatusCode result = performTransition(mode, clear_pilot_override_on_commit);
+    const char* reason = "Requested mode engagement";
+    switch (source) {
+        case EngagementSource::REVERSION:
+            reason = "Mode reversion";
+            break;
+        case EngagementSource::FMS_REVERSION:
+            reason = "FMS guidance reversion";
+            break;
+        case EngagementSource::CLIMB_CAPTURE:
+            reason = "Automatic climb altitude capture";
+            break;
+        case EngagementSource::DESCENT_CAPTURE:
+            reason = "Automatic descent altitude capture";
+            break;
+        case EngagementSource::PILOT:
+        case EngagementSource::AUTOMATIC:
+            break;
+    }
+    StatusCode result = performTransition(mode, clear_pilot_override_on_commit, reason);
     timingValidator.recordPhase("mode_transition_complete");
 
     if (result != StatusCode::OK) {
@@ -2154,14 +2380,15 @@ StatusCode AutopilotFlightDirector::disengageAll() {
     return disengageAllUnlocked();
 }
 
-StatusCode AutopilotFlightDirector::disengageAllUnlocked() {
+StatusCode AutopilotFlightDirector::disengageAllUnlocked(
+    const char* transition_reason) {
     // Store the previous mode for notification
     AutopilotMode previous_mode = active_mode_;
 
     const StatusCode fms_status = configureFMSMode(AutopilotMode::NONE);
 
     // Set active mode to NONE
-    setActiveModeUnlocked(AutopilotMode::NONE);
+    setActiveModeUnlocked(AutopilotMode::NONE, transition_reason);
     if (previous_mode != AutopilotMode::NONE) {
         mode_transition_has_occurred_ = true;
         last_mode_change_time_ = std::chrono::steady_clock::now();
@@ -2411,7 +2638,7 @@ StatusCode AutopilotFlightDirector::processPilotOverrideUnlocked(bool override_a
         if (fms_status != StatusCode::OK) {
             return fms_status;
         }
-        setActiveModeUnlocked(AutopilotMode::NONE);
+        setActiveModeUnlocked(AutopilotMode::NONE, "Direct pilot override");
         
         // Update mode annunciations
         for (auto& pair : mode_annunciations_) {
@@ -2430,7 +2657,10 @@ StatusCode AutopilotFlightDirector::processPilotOverrideUnlocked(bool override_a
     return StatusCode::OK;
 }
 
-void AutopilotFlightDirector::setActiveModeUnlocked(AutopilotMode mode) {
+void AutopilotFlightDirector::setActiveModeUnlocked(
+    AutopilotMode mode, const char* transition_reason) {
+    const AutopilotMode previous_mode = active_mode_;
+    const bool mode_changed = previous_mode != mode;
     ++mode_request_sequence_;
     if (active_mode_ != mode && (isFMSLateralMode(active_mode_) || isFMSVerticalMode(active_mode_))) {
         // A computed reference belongs to the old navigation mode. Retaining it
@@ -2477,6 +2707,26 @@ void AutopilotFlightDirector::setActiveModeUnlocked(AutopilotMode mode) {
         go_around_reference_ = limitGoAroundReference(aircraft_config_);
     }
     active_mode_ = mode;
+    if (mode_changed) {
+        if (mode_transition_record_sequence_ < std::numeric_limits<uint64_t>::max()) {
+            ++mode_transition_record_sequence_;
+        }
+        if (mode_transition_fdr_recorder_) {
+            const auto transition_timestamp = std::chrono::steady_clock::now();
+            const StatusCode record_status = mode_transition_fdr_recorder_->enqueue(
+                previous_mode, mode, engagementPhaseForStateUnlocked(scheduler_aircraft_state_),
+                transition_timestamp, mode_transition_record_sequence_,
+                transition_reason, scheduler_aircraft_state_.altitude,
+                scheduler_aircraft_state_.airspeed, scheduler_aircraft_state_.attitude,
+                scheduler_aircraft_state_.vertical_speed,
+                scheduler_aircraft_state_.heading);
+            if (record_status != StatusCode::OK) {
+                AP_LOG_ERROR(Subsystem::AUTOPILOT_DIRECTOR,
+                             "Mode transition recording enqueue failed with status " +
+                                 std::to_string(static_cast<int>(record_status)));
+            }
+        }
+    }
 }
 
 GoAroundReference AutopilotFlightDirector::selectCoupledGoAroundReference(
@@ -3254,7 +3504,9 @@ StatusCode AutopilotFlightDirector::configureFMSMode(AutopilotMode mode) {
 }
 
 StatusCode AutopilotFlightDirector::performTransition(
-    AutopilotMode to_mode, bool clear_pilot_override_on_commit) {
+    AutopilotMode to_mode,
+    bool clear_pilot_override_on_commit,
+    const char* transition_reason) {
     // Note: No mutex lock here as this is called from methods that already have the lock
 
     const AutopilotMode previous_mode = active_mode_;
@@ -3314,7 +3566,9 @@ StatusCode AutopilotFlightDirector::performTransition(
             const StatusCode restore_result = configureFMSMode(previous_mode);
             if (restore_result != StatusCode::OK) {
                 configureFMSMode(AutopilotMode::NONE);
-                setActiveModeUnlocked(AutopilotMode::NONE);
+                setActiveModeUnlocked(
+                    AutopilotMode::NONE,
+                    "Transition rollback after FMS restoration failure");
             }
             return handover_result;
         }
@@ -3333,7 +3587,7 @@ StatusCode AutopilotFlightDirector::performTransition(
     }
 
     // Update the active mode
-    setActiveModeUnlocked(to_mode);
+    setActiveModeUnlocked(to_mode, transition_reason);
     
     // If the mode was armed, clear the armed state
     if (to_mode != AutopilotMode::NONE) {
@@ -4082,7 +4336,8 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
             std::cout << log_msg.str() << std::endl;
 
             // Perform the mode transition
-            StatusCode result = engageModeUnlocked(AutopilotMode::ALTITUDE_HOLD);
+            StatusCode result = engageModeUnlocked(
+                AutopilotMode::ALTITUDE_HOLD, EngagementSource::CLIMB_CAPTURE);
             if (result == StatusCode::OK) {
                 // Update flight phase to CRUISE if currently in CLIMB phase
                 if (use_formal_state_machine_ && formal_state_machine_ &&
@@ -4145,7 +4400,8 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
             std::cout << log_msg.str() << std::endl;
 
             // Perform the mode transition
-            StatusCode result = engageModeUnlocked(AutopilotMode::ALTITUDE_HOLD);
+            StatusCode result = engageModeUnlocked(
+                AutopilotMode::ALTITUDE_HOLD, EngagementSource::DESCENT_CAPTURE);
             if (result == StatusCode::OK) {
                 // Increment transition counter for traceability
                 automatic_mode_transition_count_++;
@@ -4258,7 +4514,8 @@ void AutopilotFlightDirector::updateModeAvailabilityForPhase(FlightPhase phase) 
     if (!isModeValidForPhase(active_mode_, phase)) {
         // Current mode is not valid for this phase, disengage
         AutopilotMode previous_mode = active_mode_;
-        setActiveModeUnlocked(AutopilotMode::NONE);
+        setActiveModeUnlocked(
+            AutopilotMode::NONE, "Mode invalid in current flight phase");
         
         // Update mode annunciations
         for (auto& pair : mode_annunciations_) {
@@ -5270,7 +5527,8 @@ void AutopilotFlightDirector::handleOverrideStateChange(const OverrideState& sta
             pilot_override_source_mode_ = active_mode_;
 
             if (active_mode_ != AutopilotMode::NONE) {
-                performTransition(AutopilotMode::NONE);
+                performTransition(AutopilotMode::NONE, false,
+                                  "Advanced pilot override");
             }
             
             // Update timing metrics
@@ -5504,7 +5762,7 @@ StatusCode AutopilotFlightDirector::rejectHandoverTransitionUnlocked(
         accepted_coupled_reference_ = outgoing_coupled_reference_;
         go_around_reference_ = accepted_coupled_reference_.value_or(limitGoAroundReference(aircraft_config_));
     }
-    setActiveModeUnlocked(restored_mode);
+    setActiveModeUnlocked(restored_mode, "Mode transition rollback");
     handover_state_.current_attitude = handover_state_.baseline_attitude;
     if (rejected_mode != AutopilotMode::NONE) {
         updateModeAnnunciation(

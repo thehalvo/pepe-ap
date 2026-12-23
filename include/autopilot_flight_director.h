@@ -41,6 +41,7 @@ class ModeTransitionHandler;
 class ModeAnnunciationManager;
 class AuralAlertSystem;
 class FlightControlComputer;
+class FlightDataRecorderInterface;
 class CoupledGoAroundSystem;
 class AuralAlertTimingValidator;
 class WarningSystem;
@@ -963,6 +964,15 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode initialize();
+
+    /**
+     * @brief Configure mode transition recording
+     * @requirement DR-AFDM-02
+     */
+    StatusCode setFlightDataRecorder(
+        std::shared_ptr<FlightDataRecorderInterface> fdr_interface);
+
+    uint64_t getModeTransitionRecordingErrorCount() const;
 
     StatusCode registerWithScheduler();
 
@@ -2156,10 +2166,14 @@ private:
      * @param to_mode Target mode
      * @return Status code indicating success or failure
      */
-    StatusCode performTransition(AutopilotMode to_mode,
-                                 bool clear_pilot_override_on_commit = false);
+    StatusCode performTransition(
+        AutopilotMode to_mode,
+        bool clear_pilot_override_on_commit = false,
+        const char* transition_reason = "Pilot mode request committed");
 
-    enum class EngagementSource { AUTOMATIC, PILOT, REVERSION };
+    enum class EngagementSource {
+        AUTOMATIC, PILOT, REVERSION, FMS_REVERSION, CLIMB_CAPTURE, DESCENT_CAPTURE
+    };
     StatusCode engageModeUnlocked(AutopilotMode mode,
                                   EngagementSource source = EngagementSource::AUTOMATIC);
     StatusCode processPilotOverrideUnlocked(bool override_active);
@@ -2454,7 +2468,9 @@ private:
         TimePoint timestamp,
         std::optional<FMSPlanVersion> fms_plan_version = std::nullopt) const;
 
-    void setActiveModeUnlocked(AutopilotMode mode);
+    void setActiveModeUnlocked(
+        AutopilotMode mode,
+        const char* transition_reason = "AFDM mode state changed");
     friend class CoupledGoAroundSystem;
     GoAroundReference selectCoupledGoAroundReference(
         const CoupledGoAroundSystem* source, GoAroundReference reference, bool initiating);
@@ -2513,7 +2529,8 @@ private:
     void handleOverrideStateChange(const OverrideState& state);
 
     StatusCode registerSchedulerTasksUnlocked();
-    StatusCode disengageAllUnlocked();
+    StatusCode disengageAllUnlocked(
+        const char* transition_reason = "Autopilot disengagement");
     void unregisterSchedulerTasks();
     bool refreshScheduledState(std::unique_lock<std::mutex>& director_lock);
     void synchronizeFCCCommunicationLoss();
@@ -2622,6 +2639,10 @@ private:
     // Pilot override state
     bool pilot_override_active_;
     AutopilotMode pilot_override_source_mode_{AutopilotMode::NONE};
+
+    class ModeTransitionFDRRecorder;
+    std::unique_ptr<ModeTransitionFDRRecorder> mode_transition_fdr_recorder_;
+    uint64_t mode_transition_record_sequence_{0U};
     
     // Advanced pilot override manager
     std::unique_ptr<PilotOverrideManager> override_manager_;

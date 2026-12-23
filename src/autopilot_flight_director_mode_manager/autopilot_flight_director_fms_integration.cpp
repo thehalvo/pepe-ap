@@ -341,7 +341,8 @@ StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state
                     return status;
                 }
             }
-            const auto status = engageModeUnlocked(*reversion_mode);
+            const auto status = engageModeUnlocked(
+                *reversion_mode, EngagementSource::FMS_REVERSION);
             if (status != StatusCode::OK) {
                 return status;
             }

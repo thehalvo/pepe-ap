@@ -562,6 +562,40 @@ TEST_F(ModeTransitionFDRLoggerTest, EventRateLimitingPreventsFlooding) {
     EXPECT_EQ(mock_fdr_->getEventCountByType(ModeTransitionEventTypes::MODE_TRANSITION_STARTED), 1u);
 }
 
+TEST_F(ModeTransitionFDRLoggerTest, ZeroIntervalKeepsRapidRepeatedModeTransitions) {
+    ModeTransitionFDRLoggerConfig config;
+    config.min_event_interval_ms = 0U;
+    ASSERT_EQ(logger_->initialize(config), StatusCode::OK);
+
+    const AircraftState state = createTestAircraftState();
+    const TimePoint first_timestamp = std::chrono::steady_clock::now();
+    const TimePoint second_timestamp = first_timestamp + std::chrono::milliseconds(1);
+    ASSERT_EQ(logger_->recordTransitionStart(
+                  AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD,
+                  FlightPhase::CRUISE, state, first_timestamp, 1U,
+                  "Pilot mode request committed"),
+              StatusCode::OK);
+    ASSERT_EQ(logger_->recordTransitionStart(
+                  AutopilotMode::DESCENT, AutopilotMode::HEADING_HOLD,
+                  FlightPhase::CRUISE, state, second_timestamp, 2U,
+                  "Mode reversion"),
+              StatusCode::OK);
+
+    const auto events = mock_fdr_->getEventRecords();
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[0].metadata.at("transition_sequence"), "1");
+    EXPECT_EQ(events[0].metadata.at("transition_reason"),
+              "Pilot mode request committed");
+    EXPECT_EQ(std::stoll(events[0].metadata.at("timestamp_us")),
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  first_timestamp.time_since_epoch()).count());
+    EXPECT_EQ(events[1].metadata.at("transition_sequence"), "2");
+    EXPECT_EQ(events[1].metadata.at("transition_reason"), "Mode reversion");
+    EXPECT_EQ(std::stoll(events[1].metadata.at("timestamp_us")),
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  second_timestamp.time_since_epoch()).count());
+}
+
 /**
  * @test DR-AFDM-02: Statistics tracking works correctly
  */

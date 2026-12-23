@@ -120,6 +120,14 @@ target_link_libraries(mode_transition_fdr_logger_test PRIVATE
     autopilot_system
 )
 
+add_executable(mode_transition_recording_test mode_transition_recording_test.cpp)
+target_link_libraries(mode_transition_recording_test PRIVATE
+    gtest
+    gtest_main
+    autopilot_flight_director
+    autopilot_system
+)
+
 # Mode Reversion Priority Matrix tests (FR-AFDM-08)
 add_executable(mode_reversion_priority_matrix_test mode_reversion_priority_matrix_test.cpp)
 target_link_libraries(mode_reversion_priority_matrix_test PRIVATE
@@ -154,6 +162,7 @@ add_test(NAME flight_director_cue_consistency_test COMMAND flight_director_cue_c
 add_test(NAME mode_status_integrity_validator_test COMMAND mode_status_integrity_validator_test)
 add_test(NAME mode_conflict_detection_test COMMAND mode_conflict_detection_test)
 add_test(NAME mode_transition_fdr_logger_test COMMAND mode_transition_fdr_logger_test)
+add_test(NAME mode_transition_recording_test COMMAND mode_transition_recording_test)
 add_test(NAME mode_reversion_priority_matrix_test COMMAND mode_reversion_priority_matrix_test)
 add_test(NAME automatic_mode_transition_test COMMAND automatic_mode_transition_test)
 
