@@ -467,7 +467,13 @@ TEST_F(AutopilotFlightDirectorTest, InvalidMeasurementCannotReuseLastAcceptedSam
     EXPECT_EQ(
         flight_director->getSensorInputValidator()->getStatistics().total_validations,
         validations_after_invalid);
-    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    const auto reversion_history = flight_director->getModeReversionHistory();
+    ASSERT_EQ(reversion_history.size(), 1U);
+    EXPECT_EQ(reversion_history[0].failure_type,
+              SystemFailureType::AIRCRAFT_STATE_UNAVAILABLE);
+    EXPECT_EQ(reversion_history[0].to_mode, AutopilotMode::NONE);
+    EXPECT_TRUE(reversion_history[0].successful);
 
     ASSERT_EQ(flight_director->disengageAll(), StatusCode::OK);
     ASSERT_EQ(
@@ -1112,7 +1118,8 @@ TEST_F(AutopilotFlightDirectorTest, ExplicitModeReversionUpdatesActiveMode) {
     EXPECT_DOUBLE_EQ(history[0].state_at_reversion.airspeed, state.airspeed);
 }
 
-TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
+TEST_F(AutopilotFlightDirectorTest, SensorFailureReversionUsesAcceptedLowAltitudeState) {
+    RecordProperty("requirements", "SR-AFDM-06");
     AircraftState state = createValidAircraftState();
     state.altitude = 500.0;
     state.radar_altitude = 500.0;
@@ -1124,15 +1131,13 @@ TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
         StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
 
-    ASSERT_EQ(
-        flight_director->processInputs(state, createNeutralPilotInputs()),
-        StatusCode::OK);
-
-    state.sensor_validity_flags = 0U;
-
-    EXPECT_EQ(
-        flight_director->processInputs(state, createNeutralPilotInputs()),
-        StatusCode::ERROR_INVALID_STATE);
+    AircraftState caller_state = state;
+    caller_state.altitude = 5000.0;
+    const std::map<SystemFailureType, FailureSeverity> failures{
+        {SystemFailureType::SENSOR_FAILURE, FailureSeverity::HAZARDOUS}
+    };
+    EXPECT_EQ(flight_director->checkModeReversion(caller_state, failures),
+              StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
 
     const auto history = flight_director->getModeReversionHistory();
@@ -1140,9 +1145,7 @@ TEST_F(AutopilotFlightDirectorTest, SensorReversionRunsDuringInputProcessing) {
     EXPECT_EQ(history[0].failure_type, SystemFailureType::SENSOR_FAILURE);
     EXPECT_EQ(history[0].to_mode, AutopilotMode::GO_AROUND);
     EXPECT_TRUE(history[0].successful);
-    EXPECT_EQ(
-        flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD),
-        StatusCode::ERROR_INVALID_STATE);
+    EXPECT_DOUBLE_EQ(history[0].state_at_reversion.altitude, 500.0);
 }
 
 TEST_F(AutopilotFlightDirectorTest, HandoverUsesStoredAttitudeWhenInputAttitudeIsInvalid) {
@@ -1393,6 +1396,7 @@ TEST_F(AutopilotFlightDirectorTest, PublicHandoverValidationFailureRejectsTransi
 }
 
 TEST_F(AutopilotFlightDirectorTest, FailedPendingHandoverValidationRejectsTransition) {
+    RecordProperty("requirements", "FR-AFDM-05 PR-AFDM-02 SR-AFDM-06");
     AircraftState state = createValidAircraftState();
     state.attitude = Attitude{2.0, 1.0, 45.0};
 
@@ -1406,19 +1410,28 @@ TEST_F(AutopilotFlightDirectorTest, FailedPendingHandoverValidationRejectsTransi
     ASSERT_EQ(
         flight_director->requestModeEngagement(AutopilotMode::HEADING_HOLD),
         StatusCode::OK);
+    ASSERT_EQ(flight_director->processTimingEnforcement(), StatusCode::OK);
+    ASSERT_TRUE(flight_director->getHandoverState().handover_in_progress);
 
+    // Keep the sensor observation consistent while exceeding the handover limit.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    const auto previous_time = state.timestamp;
+    state.timestamp = std::chrono::steady_clock::now();
     state.attitude.pitch += 6.0;
+    state.pitch_rate = 6.0 / std::chrono::duration<double>(state.timestamp - previous_time).count();
     const StatusCode result =
         flight_director->processInputs(state, createNeutralPilotInputs());
 
     EXPECT_NE(result, StatusCode::OK);
+    EXPECT_TRUE(flight_director->areSensorInputsValid());
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
 }
 
 TEST_F(AutopilotFlightDirectorTest, SensorFailureIsRejectedBeforePhaseProcessing) {
     ASSERT_EQ(
-        flight_director->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+        requestPhaseTransitionWithObservedState(
+            *flight_director, FlightPhase::TAKEOFF_ROLL),
         StatusCode::OK);
 
     Logger::getInstance().initialize(LogLevel::DEBUG, LogLevel::DEBUG);
@@ -1444,7 +1457,25 @@ TEST_F(AutopilotFlightDirectorTest, SensorFailureIsRejectedBeforePhaseProcessing
     EXPECT_NE(failure_log, logs.end());
 }
 
-TEST_F(AutopilotFlightDirectorTest, EnvelopeReversionRunsDuringInputProcessing) {
+TEST_F(AutopilotFlightDirectorTest, DescentNearSpeedLimitCanRevertToAltitudeHold) {
+    RecordProperty("requirements", "FR-AFDM-08 SR-AFDM-06");
+    auto state = createValidAircraftState();
+    state.flight_phase = FlightPhase::DESCENT;
+    state.vmo = state.airspeed + 5.0;
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::DESCENT), StatusCode::OK);
+
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    const auto history = flight_director->getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history[0].failure_type, SystemFailureType::ENVELOPE_VIOLATION);
+    EXPECT_EQ(history[0].to_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_TRUE(history[0].successful);
+}
+
+TEST_F(AutopilotFlightDirectorTest, EnvelopeReversionCannotBypassAltitudeHoldPreconditions) {
+    RecordProperty("requirements", "SR-AFDM-06");
     AircraftState state = createValidAircraftState();
     state.flight_phase = FlightPhase::CLIMB;
     state.altitude = 5000.0;
@@ -1464,8 +1495,15 @@ TEST_F(AutopilotFlightDirectorTest, EnvelopeReversionRunsDuringInputProcessing) 
     state.pitch_rate = 8.0;
     state.vertical_speed = 4500.0;
 
-    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()), StatusCode::OK);
-    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(flight_director->processInputs(state, createNeutralPilotInputs()),
+              StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+
+    const auto history = flight_director->getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history[0].failure_type, SystemFailureType::ENVELOPE_VIOLATION);
+    EXPECT_EQ(history[0].to_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(history[0].successful);
 }
 
 TEST_F(AutopilotFlightDirectorTest, ControlSurfaceReversionDisconnectsAutopilot) {

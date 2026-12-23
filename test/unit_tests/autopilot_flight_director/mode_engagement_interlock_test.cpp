@@ -12,7 +12,11 @@
 
 #include "mode_engagement_interlock.h"
 #include "autopilot_mode_conflict_detector.h"
+#include "autopilot_flight_director.h"
+#include "autopilot_flight_director_test_support.h"
 #include <gtest/gtest.h>
+#include <chrono>
+#include <map>
 #include <memory>
 
 namespace ap {
@@ -474,6 +478,150 @@ TEST_F(ModeEngagementInterlockTest, CustomDangerousCombinationCanBeAdded) {
 
     EXPECT_EQ(interlock_->addDangerousCombination(custom), StatusCode::OK);
     EXPECT_TRUE(interlock_->isDangerousCombination(AutopilotMode::NAVIGATION, AutopilotMode::VERTICAL_SPEED));
+}
+
+TEST_F(ModeEngagementInterlockTest, SR_AFDM_06_FlightPhasePreconditionUsesIndependentPhase) {
+    RecordProperty("requirements", "SR-AFDM-06");
+
+    ModePrecondition cruise_only{};
+    cruise_only.type = PreconditionType::FLIGHT_PHASE_REQUIRED;
+    cruise_only.min_value = static_cast<double>(FlightPhase::CRUISE);
+    cruise_only.required = true;
+    cruise_only.description = "Heading hold requires cruise for this regression";
+    ASSERT_EQ(interlock_->addModePrecondition(
+        AutopilotMode::HEADING_HOLD, cruise_only), StatusCode::OK);
+
+    valid_state_.flight_phase = FlightPhase::CRUISE;
+    const InterlockResult result = interlock_->evaluateEngagementInterlocks(
+        AutopilotMode::HEADING_HOLD,
+        AutopilotMode::NONE,
+        FlightPhase::CLIMB,
+        valid_state_);
+
+    EXPECT_FALSE(result.engagement_permitted);
+    EXPECT_EQ(result.status, InterlockStatus::BLOCKED_PRECONDITION_FAILED);
+    ASSERT_EQ(result.failed_preconditions.size(), 1U);
+    EXPECT_EQ(result.failed_preconditions.front().type,
+              PreconditionType::FLIGHT_PHASE_REQUIRED);
+}
+
+TEST_F(ModeEngagementInterlockTest, SR_AFDM_06_ManualPhaseRequiresAcceptedMeasurement) {
+    RecordProperty("requirements", "SR-AFDM-06 FR-AFDM-04");
+    AircraftConfiguration config;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    EXPECT_EQ(director.requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+              StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(director.getCurrentFlightPhase(), FlightPhase::TAXI);
+
+    AircraftState observation;
+    observation.flight_phase = FlightPhase::TAXI;
+    observation.altitude = 0.0;
+    observation.airspeed = 20.0;
+    observation.on_ground = true;
+    observation.gear_down = true;
+    observation.sensor_validity_flags = 0xFFFFU;
+    observation.sensor_status.aoa_primary_valid = true;
+    observation.sensor_status.airspeed_primary_valid = true;
+    observation.sensor_status.updateAggregateStatus();
+    ASSERT_EQ(submitCurrentAircraftState(director, observation), StatusCode::OK);
+
+    EXPECT_EQ(director.requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+              StatusCode::OK);
+    EXPECT_EQ(director.getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
+}
+
+TEST_F(ModeEngagementInterlockTest, PilotOverrideDuringMissingAircraftStateQueueOverflow) {
+    RecordProperty("requirements", "SR-AFDM-06 FR-AFDM-06");
+    AircraftConfiguration config;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    ControlCommands pilot_input{};
+    pilot_input.valid = true;
+    pilot_input.elevator = 0.5;
+    for (int index = 0; index < 65; ++index) {
+        ASSERT_EQ(director.updateScheduledPilotInput(pilot_input), StatusCode::OK);
+    }
+
+    EXPECT_TRUE(director.getPilotOverrideTransitionState().is_active);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(ModeEngagementInterlockTest, QueuedPilotOverrideIsProcessedBeforeEngagement) {
+    RecordProperty("requirements", "SR-AFDM-06 FR-AFDM-06");
+    AircraftConfiguration config;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    ControlCommands pilot_input{};
+    pilot_input.valid = true;
+    pilot_input.elevator = 0.5;
+    ASSERT_EQ(director.updateScheduledPilotInput(pilot_input), StatusCode::OK);
+    EXPECT_FALSE(director.isPilotOverrideActive());
+
+    EXPECT_EQ(director.engageMode(AutopilotMode::HEADING_HOLD),
+              StatusCode::ERROR_INVALID_STATE);
+    EXPECT_TRUE(director.isPilotOverrideActive());
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(ModeEngagementInterlockTest, SR_AFDM_06_ReversionUsesApprovedAircraftObservation) {
+    RecordProperty("requirements", "SR-AFDM-06");
+    AircraftConfiguration config;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    for (const FlightPhase phase : {FlightPhase::TAKEOFF_ROLL,
+                                    FlightPhase::INITIAL_CLIMB,
+                                    FlightPhase::CLIMB}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase),
+                  StatusCode::OK);
+    }
+    ASSERT_EQ(director.engageMode(AutopilotMode::CLIMB), StatusCode::OK);
+
+    AircraftState caller_state;
+    caller_state.attitude.pitch = 30.0;
+    caller_state.altitude = 12000.0;
+    const std::map<SystemFailureType, FailureSeverity> failures = {
+        {SystemFailureType::ENVELOPE_VIOLATION, FailureSeverity::MAJOR}};
+    ASSERT_EQ(director.checkModeReversion(caller_state, failures), StatusCode::OK);
+
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::CLIMB);
+    EXPECT_TRUE(director.getModeReversionHistory().empty());
+}
+
+TEST_F(ModeEngagementInterlockTest, SR_AFDM_06_LostObservationRecordsSafeDisengagement) {
+    RecordProperty("requirements", "SR-AFDM-06");
+    AircraftConfiguration config;
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+
+    for (const FlightPhase phase : {FlightPhase::TAKEOFF_ROLL,
+                                    FlightPhase::INITIAL_CLIMB,
+                                    FlightPhase::CLIMB}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase),
+                  StatusCode::OK);
+    }
+    ASSERT_EQ(director.engageMode(AutopilotMode::CLIMB), StatusCode::OK);
+
+    AircraftState invalid_observation;
+    invalid_observation.timestamp = std::chrono::steady_clock::now();
+    invalid_observation.sensor_validity_flags = 0U;
+    EXPECT_EQ(director.updateScheduledAircraftState(invalid_observation),
+              StatusCode::ERROR_INVALID_STATE);
+
+    AircraftState caller_state;
+    caller_state.attitude.pitch = 30.0;
+    caller_state.altitude = 12000.0;
+    EXPECT_EQ(director.checkModeReversion(caller_state, {}), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+
+    const auto history = director.getModeReversionHistory();
+    ASSERT_FALSE(history.empty());
+    EXPECT_EQ(history.back().from_mode, AutopilotMode::CLIMB);
+    EXPECT_EQ(history.back().to_mode, AutopilotMode::NONE);
 }
 
 } // namespace test

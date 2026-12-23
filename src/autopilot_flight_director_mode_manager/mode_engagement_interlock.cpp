@@ -601,7 +601,8 @@ InterlockResult ModeEngagementInterlock::evaluateEngagementInterlocks(
 
     // Check 5: Mode preconditions
     std::vector<ModePrecondition> failed_preconditions;
-    if (!validateModePreconditions(requested_mode, aircraft_state, failed_preconditions)) {
+    if (!validateModePreconditions(
+            requested_mode, aircraft_state, current_phase, failed_preconditions)) {
         result.status = InterlockStatus::BLOCKED_PRECONDITION_FAILED;
         result.engagement_permitted = false;
         result.failed_preconditions = failed_preconditions;
@@ -841,6 +842,7 @@ bool ModeEngagementInterlock::checkDangerousCombinations(AutopilotMode requested
 bool ModeEngagementInterlock::validateModePreconditions(
     AutopilotMode mode,
     const AircraftState& state,
+    FlightPhase current_phase,
     std::vector<ModePrecondition>& failed_preconditions) {
 
     failed_preconditions.clear();
@@ -854,7 +856,7 @@ bool ModeEngagementInterlock::validateModePreconditions(
     bool all_passed = true;
 
     for (const auto& precondition : it->second) {
-        if (!validateSinglePrecondition(precondition, state)) {
+        if (!validateSinglePrecondition(precondition, state, current_phase)) {
             if (precondition.required) {
                 failed_preconditions.push_back(precondition);
                 all_passed = false;
@@ -867,7 +869,8 @@ bool ModeEngagementInterlock::validateModePreconditions(
 
 bool ModeEngagementInterlock::validateSinglePrecondition(
     const ModePrecondition& precondition,
-    const AircraftState& state) {
+    const AircraftState& state,
+    FlightPhase current_phase) {
 
     // Use custom validator if provided
     if (precondition.custom_validator) {
@@ -926,8 +929,10 @@ bool ModeEngagementInterlock::validateSinglePrecondition(
             return state.engine_operating;
 
         case PreconditionType::FLIGHT_PHASE_REQUIRED:
-            // This is checked separately in phase validation
-            return true;
+            return isValidFlightPhase(current_phase) &&
+                   std::isfinite(precondition.min_value) &&
+                   static_cast<double>(static_cast<uint8_t>(current_phase)) ==
+                       precondition.min_value;
 
         case PreconditionType::NO_ACTIVE_PROTECTION:
             return !state.envelope_protection_active;

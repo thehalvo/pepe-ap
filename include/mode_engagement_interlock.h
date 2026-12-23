@@ -344,6 +344,7 @@ private:
      */
     bool validateModePreconditions(AutopilotMode mode,
                                     const AircraftState& state,
+                                    FlightPhase current_phase,
                                     std::vector<ModePrecondition>& failed_preconditions);
 
     /**
@@ -354,7 +355,8 @@ private:
      * @return True if precondition passes
      */
     bool validateSinglePrecondition(const ModePrecondition& precondition,
-                                     const AircraftState& state);
+                                     const AircraftState& state,
+                                     FlightPhase current_phase);
 
     /**
      * @brief Notify registered callbacks of interlock violation

@@ -7,6 +7,7 @@
 #include "rtos_integration.h"
 #include "logger.h"
 #include "error_management.h"
+#include "autopilot_flight_director_test_support.h"
 #include <gtest/gtest.h>
 #include <chrono>
 #include <future>
@@ -815,7 +816,7 @@ TEST_F(AutopilotRTOSSchedulerTest, AFDMCallbacksExecuteFromCreatedFCCRuntimeTask
         run_periodic_task("pilot_input_processing");
         EXPECT_TRUE(director.isPilotOverrideActive());
 
-        ASSERT_EQ(director.requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, FlightPhase::TAKEOFF_ROLL),
                   StatusCode::OK);
         state.on_ground = false;
         state.vertical_speed = 200.0;

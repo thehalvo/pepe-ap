@@ -6,6 +6,7 @@
 #include "mock_fadec_interface.h"
 #include "mock_autopilot_flight_director.h"
 #include "mock_flight_control_computer.h"
+#include "autopilot_flight_director_test_support.h"
 #include <thread>
 #include <chrono>
 #include <limits>
@@ -154,7 +155,8 @@ protected:
         for (const auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
                                  FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT,
                                  FlightPhase::APPROACH}) {
-            ASSERT_EQ(director->requestFlightPhaseTransition(phase), StatusCode::OK);
+            ASSERT_EQ(ap::test::requestPhaseTransitionWithObservedState(*director, phase),
+                      StatusCode::OK);
         }
         state.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(director->updateScheduledInputSnapshot(state, {}), StatusCode::OK);

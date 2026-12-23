@@ -28,6 +28,7 @@
 #include <chrono>
 #include <thread>
 #include "autopilot_flight_director.h"
+#include "autopilot_flight_director_test_support.h"
 #include "aircraft_configuration.h"
 #include "aural_alert_system.h"
 #include "aural_alert_timing_validator.h"
@@ -445,7 +446,7 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, GoAroundRetiresOnlyThePreviousDi
     for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
                        FlightPhase::CLIMB, FlightPhase::CRUISE,
                        FlightPhase::DESCENT, FlightPhase::APPROACH}) {
-        ASSERT_EQ(flight_director_->requestFlightPhaseTransition(phase), StatusCode::OK);
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(*flight_director_, phase), StatusCode::OK);
     }
     AircraftState approach_state;
     approach_state.flight_phase = FlightPhase::APPROACH;

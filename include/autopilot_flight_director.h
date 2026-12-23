@@ -2159,8 +2159,9 @@ private:
     StatusCode performTransition(AutopilotMode to_mode,
                                  bool clear_pilot_override_on_commit = false);
 
+    enum class EngagementSource { AUTOMATIC, PILOT, REVERSION };
     StatusCode engageModeUnlocked(AutopilotMode mode,
-                                  bool explicit_pilot_selection = false);
+                                  EngagementSource source = EngagementSource::AUTOMATIC);
     StatusCode processPilotOverrideUnlocked(bool override_active);
     StatusCode processAdvancedPilotOverrideUnlocked(
         const ControlCommands& pilot_input,
@@ -2178,7 +2179,6 @@ private:
     StatusCode configureFMSMode(AutopilotMode mode);
 
     StatusCode checkModeReversionUnlocked(
-        const AircraftState& state,
         const std::map<SystemFailureType, FailureSeverity>& active_failures);
     StatusCode recordReversionResultUnlocked(
         StatusCode result, AutopilotMode target, TimePoint start, std::chrono::milliseconds limit);
@@ -2524,8 +2524,8 @@ private:
     StatusCode validateScheduledStateUnlocked();
     bool hasCurrentSensorValidationUnlocked() const;
     void queueScheduledPilotSampleUnlocked(const PilotInputSample& sample);
-    StatusCode processScheduledPilotOverrideSampleUnlocked(
-        const AircraftState& state, const PilotInputSample& sample);
+    StatusCode processPendingPilotOverrideSamplesUnlocked();
+    StatusCode processScheduledPilotOverrideSampleUnlocked(const PilotInputSample& sample);
     void runScheduledModeManager();
     void runScheduledFlightDirector();
     void runScheduledPilotInputProcessing();

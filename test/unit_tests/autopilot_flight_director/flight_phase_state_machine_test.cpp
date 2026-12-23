@@ -92,17 +92,21 @@ protected:
         return state;
     }
 
+    StatusCode requestObservedPhase(FlightPhase phase) {
+        return requestPhaseTransitionWithObservedState(*afd_, phase);
+    }
+
     void transitionToCruise() {
-        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
-        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB), StatusCode::OK);
-        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CLIMB), StatusCode::OK);
-        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+        EXPECT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+        EXPECT_EQ(requestObservedPhase(FlightPhase::INITIAL_CLIMB), StatusCode::OK);
+        EXPECT_EQ(requestObservedPhase(FlightPhase::CLIMB), StatusCode::OK);
+        EXPECT_EQ(requestObservedPhase(FlightPhase::CRUISE), StatusCode::OK);
     }
 
     void transitionToApproach() {
         transitionToCruise();
-        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::DESCENT), StatusCode::OK);
-        EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+        EXPECT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+        EXPECT_EQ(requestObservedPhase(FlightPhase::APPROACH), StatusCode::OK);
         EXPECT_EQ(
             submitCurrentAircraftState(
                 *afd_, createStateForPhase(FlightPhase::APPROACH)),
@@ -132,7 +136,7 @@ TEST_F(FlightPhaseStateMachineTest, FormalStateMachineActiveAfterInitialization)
 }
 
 TEST_F(FlightPhaseStateMachineTest, ManualPhaseRequestRecordedByFormalStateMachine) {
-    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    ASSERT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
 
     const auto evidence = afd_->getFormalStateMachineEvidence();
     ASSERT_EQ(evidence.successful_transitions, 1U);
@@ -146,7 +150,7 @@ TEST_F(FlightPhaseStateMachineTest, ManualPhaseRequestRecordedByFormalStateMachi
 TEST_F(FlightPhaseStateMachineTest, FormalStateMachineCanBeExplicitlyDisabledAndReenabled) {
     ASSERT_EQ(afd_->enableFormalStateMachine(false), StatusCode::OK);
     ASSERT_FALSE(afd_->isFormalStateMachineEnabled());
-    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    ASSERT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
 
     ASSERT_EQ(afd_->enableFormalStateMachine(true), StatusCode::OK);
     ASSERT_TRUE(afd_->isFormalStateMachineEnabled());
@@ -160,7 +164,7 @@ TEST_F(FlightPhaseStateMachineTest, FormalStateMachineCanBeExplicitlyDisabledAnd
  */
 TEST_F(FlightPhaseStateMachineTest, AutomaticFlightPhaseTransitions) {
     RecordProperty("requirements", "FR-AFDM-04");
-    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    ASSERT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
     ASSERT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAKEOFF_ROLL);
 
     AircraftState takeoff_state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
@@ -423,13 +427,13 @@ TEST_F(FlightPhaseStateMachineTest, LegacyPhaseTrackDetectsAutomaticTaxiAndDesce
     auto legacy_cruise = std::make_unique<AutopilotFlightDirector>(config_);
     ASSERT_EQ(legacy_cruise->initialize(), StatusCode::OK);
     ASSERT_EQ(legacy_cruise->enableFormalStateMachine(false), StatusCode::OK);
-    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy_cruise, FlightPhase::TAKEOFF_ROLL),
               StatusCode::OK);
-    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB),
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy_cruise, FlightPhase::INITIAL_CLIMB),
               StatusCode::OK);
-    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::CLIMB),
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy_cruise, FlightPhase::CLIMB),
               StatusCode::OK);
-    ASSERT_EQ(legacy_cruise->requestFlightPhaseTransition(FlightPhase::CRUISE),
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy_cruise, FlightPhase::CRUISE),
               StatusCode::OK);
 
     AircraftState descent_state = createStateForPhase(FlightPhase::CRUISE);
@@ -461,7 +465,7 @@ TEST_F(FlightPhaseStateMachineTest, AutomaticDescentUsesMeasuredVerticalSpeed) {
 }
 
 TEST_F(FlightPhaseStateMachineTest, InvalidSensorStateDoesNotReachPhaseStateMachine) {
-    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    ASSERT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
 
     AircraftState invalid_state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
     invalid_state.altitude = 2000.0;
@@ -474,7 +478,7 @@ TEST_F(FlightPhaseStateMachineTest, InvalidSensorStateDoesNotReachPhaseStateMach
 }
 
 TEST_F(FlightPhaseStateMachineTest, ValidationFailureDoesNotReachPhaseStateMachine) {
-    ASSERT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    ASSERT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
 
     AircraftState invalid_state = createStateForPhase(FlightPhase::INITIAL_CLIMB);
     invalid_state.altitude = 2000.0;
@@ -497,10 +501,10 @@ TEST_F(FlightPhaseStateMachineTest, ModeAvailabilityByPhase) {
     EXPECT_TRUE(taxi_modes.empty());
     
     // Transition to CRUISE phase
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB), StatusCode::OK);
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CLIMB), StatusCode::OK);
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::INITIAL_CLIMB), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::CLIMB), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::CRUISE), StatusCode::OK);
     
     // Test CRUISE phase - altitude and heading hold available
     std::vector<AutopilotMode> cruise_modes = afd_->getValidModesForCurrentPhase();
@@ -509,8 +513,8 @@ TEST_F(FlightPhaseStateMachineTest, ModeAvailabilityByPhase) {
     EXPECT_TRUE(std::find(cruise_modes.begin(), cruise_modes.end(), AutopilotMode::HEADING_HOLD) != cruise_modes.end());
     
     // Test APPROACH phase - approach and go-around modes available
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::DESCENT), StatusCode::OK);
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::APPROACH), StatusCode::OK);
     
     std::vector<AutopilotMode> approach_modes = afd_->getValidModesForCurrentPhase();
     EXPECT_TRUE(std::find(approach_modes.begin(), approach_modes.end(), AutopilotMode::APPROACH) != approach_modes.end());
@@ -531,8 +535,8 @@ TEST_F(FlightPhaseStateMachineTest, ModeDisengagementOnPhaseChange) {
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     
     // Transition to approach phase - altitude hold should be disengaged
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::DESCENT), StatusCode::OK);
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::APPROACH), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::APPROACH), StatusCode::OK);
     EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
 }
 
@@ -556,11 +560,11 @@ TEST_F(FlightPhaseStateMachineTest, EmergencyTransitions) {
  */
 TEST_F(FlightPhaseStateMachineTest, FlightPhaseTransitionValidation) {
     // Try invalid transition from TAXI directly to CRUISE
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::CRUISE), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::CRUISE), StatusCode::ERROR_INVALID_PARAMETER);
     EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAXI);
     
     // Try invalid transition from LANDING to CLIMB
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::LANDING), StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::LANDING), StatusCode::ERROR_INVALID_PARAMETER);
     EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::TAXI);
 }
 
@@ -574,7 +578,7 @@ TEST_F(FlightPhaseStateMachineTest, FlightPhaseContext) {
     EXPECT_FALSE(initial_context.transition_in_progress);
     
     // Transition to takeoff roll
-    EXPECT_EQ(afd_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
+    EXPECT_EQ(requestObservedPhase(FlightPhase::TAKEOFF_ROLL), StatusCode::OK);
     
     FlightPhaseContext after_transition = afd_->getFlightPhaseContext();
     EXPECT_EQ(after_transition.current_phase, FlightPhase::TAKEOFF_ROLL);
@@ -658,7 +662,7 @@ TEST_F(FlightPhaseStateMachineTest, CompleteFlightProfile) {
     for (size_t i = 1; i < flight_profile.size(); ++i) {
         FlightPhase target_phase = flight_profile[i];
         
-        EXPECT_EQ(afd_->requestFlightPhaseTransition(target_phase), StatusCode::OK);
+        EXPECT_EQ(requestObservedPhase(target_phase), StatusCode::OK);
         EXPECT_EQ(afd_->getCurrentFlightPhase(), target_phase);
         
         // Verify we're in the expected phase (some transitions may be automatic)

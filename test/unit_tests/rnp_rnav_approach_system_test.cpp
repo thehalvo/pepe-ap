@@ -4,6 +4,7 @@
 #include "navigation_database.h"
 #include "fms_interface.h"
 #include "autopilot_flight_director.h"
+#include "autopilot_flight_director_test_support.h"
 #include "flight_control_computer.h"
 #include "sensors/gps_ins_integration.h"
 #include <cmath>
@@ -120,7 +121,7 @@ RNPApproachProcedure createIntegrationProcedure() {
     return procedure;
 }
 
-bool prepareAutopilotForApproach(AutopilotFlightDirector& autopilot) {
+bool prepareAutopilotForApproach(AutopilotFlightDirector& autopilot, AircraftState state) {
     for (const FlightPhase phase : {
              FlightPhase::TAKEOFF_ROLL,
              FlightPhase::INITIAL_CLIMB,
@@ -128,18 +129,18 @@ bool prepareAutopilotForApproach(AutopilotFlightDirector& autopilot) {
              FlightPhase::CRUISE,
              FlightPhase::DESCENT,
              FlightPhase::APPROACH}) {
-        if (autopilot.requestFlightPhaseTransition(phase) != StatusCode::OK) {
+        if (requestPhaseTransitionWithObservedState(autopilot, phase) != StatusCode::OK) {
             return false;
         }
     }
 
-    AircraftState state{};
-    ControlCommands pilot_input{};
-    state.altitude = 3000.0;
-    state.airspeed = 180.0;
     state.flight_phase = FlightPhase::APPROACH;
     state.approach_captured = true;
-    return autopilot.processInputs(state, pilot_input) == StatusCode::OK &&
+    state.sensor_validity_flags = 0xFFFFU;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.airspeed_primary_valid = true;
+    state.sensor_status.updateAggregateStatus();
+    return submitCurrentAircraftState(autopilot, state) == StatusCode::OK &&
            autopilot.getCurrentFlightPhase() == FlightPhase::APPROACH;
 }
 
@@ -493,7 +494,10 @@ TEST_F(RNPRNAVApproachSystemTest, AutopilotCouplingTest) {
     autopilot->initialize();
     ASSERT_EQ(autopilot->initializeFMSIntegration(fms_interface_, nav_database_),
               StatusCode::OK);
-    ASSERT_TRUE(prepareAutopilotForApproach(*autopilot));
+    AircraftState approach{};
+    approach.altitude = 3000.0;
+    approach.airspeed = 180.0;
+    ASSERT_TRUE(prepareAutopilotForApproach(*autopilot, approach));
     
     auto procedure = createTestProcedure();
     ASSERT_EQ(rnp_system_->loadApproachProcedure(procedure), StatusCode::SUCCESS);
@@ -715,21 +719,12 @@ TEST_F(RNPAutopilotIntegrationTest, GuidanceConversionTest) {
     state.flight_phase = FlightPhase::APPROACH;
     state.nav_valid = true;
     state.approach_captured = true;
+    state.sensor_validity_flags = 0xFFFFU;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.airspeed_primary_valid = true;
+    state.sensor_status.updateAggregateStatus();
 
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
-              StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB),
-              StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::CLIMB),
-              StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE),
-              StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT),
-              StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH),
-              StatusCode::OK);
-    ControlCommands pilot_input;
-    ASSERT_EQ(autopilot_->processInputs(state, pilot_input), StatusCode::OK);
+    ASSERT_TRUE(prepareAutopilotForApproach(*autopilot_, state));
     
     RNPModeSelection mode_selection;
     mode_selection.selected_approach_type = RNAVApproachType::LNAV_VNAV;

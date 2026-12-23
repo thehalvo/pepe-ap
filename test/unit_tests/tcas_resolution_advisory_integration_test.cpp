@@ -4,6 +4,7 @@
 #include "tcas_interface.h"
 #include "flight_control_computer.h"
 #include "autopilot_flight_director.h"
+#include "autopilot_flight_director_test_support.h"
 #include "timing_requirements_verification.h"
 #include "aural_alert_integration.h"
 #include <thread>
@@ -408,13 +409,13 @@ TEST_F(TCASResolutionAdvisoryIntegrationTest, PerformanceMetrics) {
 TEST_F(TCASResolutionAdvisoryIntegrationTest, AutopilotModeHandling) {
     ra_integration_->initialize();
 
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL),
+    ASSERT_EQ(ap::test::requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::TAKEOFF_ROLL),
               StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB),
+    ASSERT_EQ(ap::test::requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::INITIAL_CLIMB),
               StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::CLIMB),
+    ASSERT_EQ(ap::test::requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::CLIMB),
               StatusCode::OK);
-    ASSERT_EQ(autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE),
+    ASSERT_EQ(ap::test::requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::CRUISE),
               StatusCode::OK);
     test_aircraft_state_.timestamp = std::chrono::steady_clock::now();
     ControlCommands pilot_input;

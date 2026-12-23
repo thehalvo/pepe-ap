@@ -108,16 +108,16 @@ protected:
     }
 
     void transitionToCruise() {
-        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL));
-        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::INITIAL_CLIMB));
-        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::CLIMB));
-        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::CRUISE));
+        EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::TAKEOFF_ROLL));
+        EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::INITIAL_CLIMB));
+        EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::CLIMB));
+        EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::CRUISE));
     }
 
     void transitionToApproach() {
         transitionToCruise();
-        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT));
-        EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
+        EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::DESCENT));
+        EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::APPROACH));
     }
 
 protected:
@@ -675,6 +675,7 @@ TEST_F(AdvancedPilotOverrideTest, PerformanceMetricsCollection) {
 
 // Test integration with flight phase state machine
 TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
+    RecordProperty("requirements", "FR-AFDM-06 SR-AFDM-06");
     auto detection_config = createDetectionConfig();
     auto transition_config = createTransitionConfig();
     
@@ -685,23 +686,28 @@ TEST_F(AdvancedPilotOverrideTest, FlightPhaseIntegration) {
     transitionToCruise();
     ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::ALTITUDE_HOLD));
     
-    // Use cruise threshold
-    pilot_input_.elevator = 0.19;  // Below cruise threshold (0.2)
-    EXPECT_EQ(StatusCode::OK, 
-              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    // A movement of 0.19 over 400 ms stays below the rate threshold of 0.5.
+    const auto applyElevator = [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        pilot_input_.elevator = 0.19;
+        return submitCurrentAircraftState(*autopilot_, aircraft_state_, pilot_input_);
+    };
+    ASSERT_EQ(StatusCode::OK, applyElevator());
     EXPECT_FALSE(autopilot_->isPilotOverrideActive());
     
     // Transition to approach phase
-    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::DESCENT));
-    EXPECT_EQ(StatusCode::OK, autopilot_->requestFlightPhaseTransition(FlightPhase::APPROACH));
+    EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::DESCENT));
+    EXPECT_EQ(StatusCode::OK, requestPhaseTransitionWithObservedState(*autopilot_, FlightPhase::APPROACH));
     aircraft_state_.flight_phase = FlightPhase::APPROACH;
-    ASSERT_EQ(StatusCode::OK, autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_));
-    EXPECT_EQ(StatusCode::OK, autopilot_->engageMode(AutopilotMode::APPROACH));
+    aircraft_state_.altitude = 3000.0;
+    aircraft_state_.airspeed = 180.0;
+    pilot_input_.elevator = 0.0;
+    ASSERT_NO_FATAL_FAILURE(engageWithCurrentSnapshot(AutopilotMode::APPROACH));
     
     // Same input should now trigger override due to lower approach threshold
-    EXPECT_EQ(StatusCode::OK, 
-              autopilot_->processInputs(aircraft_state_, pilot_input_));
+    ASSERT_EQ(StatusCode::OK, applyElevator());
     EXPECT_TRUE(autopilot_->isPilotOverrideActive());
+    EXPECT_TRUE(autopilot_->getPilotOverrideTransitionState().force_threshold_exceeded);
 }
 
 // Test thread safety and concurrent access

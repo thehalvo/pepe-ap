@@ -140,96 +140,15 @@ std::optional<FlightPhaseEvent> eventForPhaseTransition(
     }
 }
 
-AircraftState stateForManualPhaseEvent(FlightPhaseEvent event) {
+AircraftState invalidAircraftStateForControl() {
     AircraftState state;
-    state.timestamp = std::chrono::steady_clock::now();
-    state.sensor_validity_flags = 0xFFFFU;
-    state.engine_operating = true;
-
-    switch (event) {
-        case FlightPhaseEvent::TAKEOFF_INITIATED:
-            state.altitude = 0.0;
-            state.radar_altitude = 0.0;
-            state.airspeed = 20.0;
-            state.on_ground = true;
-            state.gear_down = true;
-            break;
-        case FlightPhaseEvent::AIRBORNE:
-            state.altitude = 100.0;
-            state.radar_altitude = 100.0;
-            state.airspeed = 120.0;
-            state.vertical_speed = 1500.0;
-            state.on_ground = false;
-            break;
-        case FlightPhaseEvent::CLIMB_ESTABLISHED:
-            state.altitude = 2000.0;
-            state.radar_altitude = 2000.0;
-            state.airspeed = 180.0;
-            state.vertical_speed = 1000.0;
-            state.on_ground = false;
-            break;
-        case FlightPhaseEvent::CRUISE_ALTITUDE_REACHED:
-            state.altitude = 35000.0;
-            state.radar_altitude = 35000.0;
-            state.airspeed = 250.0;
-            state.vertical_speed = 0.0;
-            state.on_ground = false;
-            break;
-        case FlightPhaseEvent::DESCENT_INITIATED:
-            state.altitude = 15000.0;
-            state.radar_altitude = 15000.0;
-            state.airspeed = 250.0;
-            state.vertical_speed = -1000.0;
-            state.on_ground = false;
-            break;
-        case FlightPhaseEvent::APPROACH_CAPTURED:
-            state.altitude = 3000.0;
-            state.radar_altitude = 3000.0;
-            state.airspeed = 140.0;
-            state.vertical_speed = -500.0;
-            state.approach_captured = true;
-            state.on_ground = false;
-            break;
-        case FlightPhaseEvent::LANDING_THRESHOLD:
-            state.altitude = 30.0;
-            state.radar_altitude = 30.0;
-            state.airspeed = 100.0;
-            state.on_ground = false;
-            break;
-        case FlightPhaseEvent::TOUCHDOWN:
-            state.altitude = 0.0;
-            state.radar_altitude = 0.0;
-            state.airspeed = 80.0;
-            state.ground_speed = 80.0;
-            state.on_ground = true;
-            state.gear_down = true;
-            break;
-        case FlightPhaseEvent::TAXI_SPEED_REACHED:
-            state.altitude = 0.0;
-            state.radar_altitude = 0.0;
-            state.airspeed = 10.0;
-            state.ground_speed = 10.0;
-            state.on_ground = true;
-            state.gear_down = true;
-            break;
-        case FlightPhaseEvent::POSITIVE_CLIMB_RATE:
-            state.altitude = 500.0;
-            state.radar_altitude = 500.0;
-            state.airspeed = 160.0;
-            state.vertical_speed = 1000.0;
-            state.on_ground = false;
-            break;
-        case FlightPhaseEvent::EMERGENCY_DECLARED:
-        case FlightPhaseEvent::GO_AROUND_INITIATED:
-        default:
-            state.altitude = 2000.0;
-            state.radar_altitude = 2000.0;
-            state.airspeed = 160.0;
-            state.vertical_speed = 0.0;
-            state.on_ground = false;
-            break;
-    }
-
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = TimePoint{};
+    state.oldest_contributing_sample = TimePoint{};
+    state.sensor_validity_flags = 0U;
+    state.sensor_status.any_aoa_valid = false;
+    state.sensor_status.all_aoa_invalid = true;
+    state.sensor_status.any_airspeed_valid = false;
     return state;
 }
 
@@ -756,8 +675,10 @@ void AutopilotFlightDirector::queueScheduledPilotSampleUnlocked(
     const PilotInputSample& sample) {
     if (scheduler_pending_pilot_input_count_ == MAX_PENDING_PILOT_INPUTS) {
         // Process the oldest observation before reusing a full input buffer.
+        // Override detection remains active without aircraft data, but its
+        // predictive path must not observe the default scheduler state.
         const StatusCode result = processScheduledPilotOverrideSampleUnlocked(
-            scheduler_aircraft_state_, scheduler_pending_pilot_inputs_[0]);
+            scheduler_pending_pilot_inputs_[0]);
         if (result != StatusCode::OK && result != StatusCode::ERROR_TIMING_VIOLATION) {
             AP_LOG_WARNING(
                 Subsystem::AUTOPILOT_DIRECTOR,
@@ -773,16 +694,27 @@ void AutopilotFlightDirector::queueScheduledPilotSampleUnlocked(
     scheduler_pending_pilot_inputs_[scheduler_pending_pilot_input_count_++] = sample;
 }
 
+StatusCode AutopilotFlightDirector::processPendingPilotOverrideSamplesUnlocked() {
+    StatusCode result = StatusCode::OK;
+    const auto processing_time = std::chrono::steady_clock::now();
+    for (std::size_t i = 0U; i < scheduler_pending_pilot_input_count_; ++i) {
+        if (!scheduler_pending_pilot_inputs_[i].current(processing_time).valid) continue;
+        const StatusCode sample_result = processScheduledPilotOverrideSampleUnlocked(
+            scheduler_pending_pilot_inputs_[i]);
+        if (sample_result != StatusCode::OK && result == StatusCode::OK) {
+            result = sample_result;
+        }
+    }
+    scheduler_pending_pilot_input_count_ = 0U;
+    return result;
+}
+
 StatusCode AutopilotFlightDirector::processScheduledPilotOverrideSampleUnlocked(
-    const AircraftState& state, const PilotInputSample& sample) {
+    const PilotInputSample& sample) {
     const ControlCommands pilot = sample.current(std::chrono::steady_clock::now());
     if (!pilot.valid) return StatusCode::ERROR_TIMING_VIOLATION;
-    AircraftState current_state = state;
-    if (!sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) {
-        current_state.timestamp = {};
-        current_state.oldest_contributing_sample = {};
-        current_state.sensor_validity_flags = 0U;
-    }
+    const AircraftState current_state = validatedEngagementPhaseUnlocked()
+        ? scheduler_aircraft_state_ : invalidAircraftStateForControl();
     const auto started = std::chrono::steady_clock::now();
     const auto result = override_manager_
         ? override_manager_->processInputSample(
@@ -1066,8 +998,7 @@ StatusCode AutopilotFlightDirector::runScheduledModeManagerBody() {
         if (valid_state && mode_reversion_manager_initialized_) {
             const auto failures = collectAutomaticReversionFailures(
                 scheduler_aircraft_state_);
-            const StatusCode reversion_result = checkModeReversionUnlocked(
-                scheduler_aircraft_state_, failures);
+            const StatusCode reversion_result = checkModeReversionUnlocked(failures);
             if (result == StatusCode::OK) {
                 result = reversion_result;
             }
@@ -1147,49 +1078,9 @@ StatusCode AutopilotFlightDirector::runScheduledPilotInputProcessingBody() {
         std::unique_lock<std::mutex> lock(mutex_);
         if (scheduler_pending_pilot_input_count_ == 0U) return StatusCode::OK;
 
-        const bool state_available = refreshScheduledState(lock);
-        // Refresh may release the lock while reading the FCC.
-        AircraftState state = scheduler_aircraft_state_;
-        if (!state_available) {
-            // A loss of sensor input must still allow takeover and automatic
-            // reversion. Explicitly invalidate the previous observation.
-            state = previous_aircraft_state_;
-            state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
-            state.timestamp = {};
-            state.oldest_contributing_sample = {};
-            state.sensor_validity_flags = 0U;
-        }
-
-        std::size_t latest_valid_index = scheduler_pending_pilot_input_count_;
-        for (std::size_t i = 0U; i < scheduler_pending_pilot_input_count_; ++i) {
-            if (scheduler_pending_pilot_inputs_[i].current(
-                    std::chrono::steady_clock::now()).valid) {
-                latest_valid_index = i;
-            }
-        }
-        if (latest_valid_index == scheduler_pending_pilot_input_count_) {
-            scheduler_pending_pilot_input_count_ = 0U;
-            return StatusCode::OK;
-        }
-
-        // Process each pilot observation in the high priority override partition.
-        for (std::size_t i = 0U; i < latest_valid_index; ++i) {
-            if (!scheduler_pending_pilot_inputs_[i].current(
-                    std::chrono::steady_clock::now()).valid) continue;
-            const StatusCode sample_result =
-                processScheduledPilotOverrideSampleUnlocked(
-                    state, scheduler_pending_pilot_inputs_[i]);
-            if (sample_result != StatusCode::OK && result == StatusCode::OK) {
-                result = sample_result;
-            }
-        }
-
-        const StatusCode latest_result = processScheduledPilotOverrideSampleUnlocked(
-            state, scheduler_pending_pilot_inputs_[latest_valid_index]);
-        scheduler_pending_pilot_input_count_ = 0U;
-        if (latest_result != StatusCode::OK && result == StatusCode::OK) {
-            result = latest_result;
-        }
+        // Takeover must remain available when the aircraft observation is missing.
+        if (refreshScheduledState(lock)) validateScheduledStateUnlocked();
+        result = processPendingPilotOverrideSamplesUnlocked();
     }
     if (result != StatusCode::OK && result != StatusCode::ERROR_TIMEOUT) {
         AP_LOG_WARNING(
@@ -1287,15 +1178,20 @@ StatusCode AutopilotFlightDirector::executeScheduledPartitioned(
     return result;
 }
 
-StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, const ControlCommands& pilot_input) {
+StatusCode AutopilotFlightDirector::processInputs(
+    const AircraftState& submitted_state, const ControlCommands& pilot_input) {
     const StatusCode scheduler_result = registerWithScheduler();
     if (scheduler_result != StatusCode::OK &&
         scheduler_result != StatusCode::ERROR_NOT_INITIALIZED) {
         return scheduler_result;
     }
 
-    synchronizeFCCCommunicationLoss();
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+    // When connected, the FCC publication is the only source for mode decisions.
+    const bool from_fcc = scheduler_state_source_.has_value();
+    const bool available = !from_fcc || refreshScheduledState(lock);
+    const AircraftState state = !available ? invalidAircraftStateForControl()
+        : from_fcc ? scheduler_aircraft_state_ : submitted_state;
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
     auto timingValidator = TimingValidation::getInstance().createValidator(
         "AutopilotFlightDirector", "processInputs");
@@ -1313,8 +1209,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     // =========================================================================
     const auto validation_start = std::chrono::steady_clock::now();
     const bool submitted_fused_sample =
-        !scheduler_state_source_ &&
-        state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
+        !from_fcc && state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
     const bool rejected_fused_sample = submitted_fused_sample &&
         ((!sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) ||
          (scheduler_aircraft_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
@@ -1323,9 +1218,9 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         invalidateScheduledApprovalUnlocked(
             "Fused aircraft measurement is stale, future dated, or not newer than the accepted sample");
     }
-    const StatusCode sensor_validation_result = rejected_fused_sample
+    const StatusCode sensor_validation_result = rejected_fused_sample || !available
         ? StatusCode::ERROR_TIMING_VIOLATION
-        : validateSensorStateUnlocked(state);
+        : from_fcc ? validateScheduledStateUnlocked() : validateSensorStateUnlocked(state);
     const auto validation_time = std::chrono::steady_clock::now() - validation_start;
     const double validationTimeMs =
         std::chrono::duration<double, std::milli>(validation_time).count();
@@ -1333,7 +1228,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
         sensor_validation_result == StatusCode::OK &&
         isCriticalSensorStateValidForModeLogicUnlocked() &&
         AircraftStatePublisher::isFreshForControl(state);
-    if (!scheduler_state_source_) {
+    if (!from_fcc) {
         scheduler_pilot_input_ = PilotInputSample::simultaneous(pilot_input, validation_start);
         scheduler_pilot_input_.commands.valid = accepted_pilot_input.valid;
         if (!rejected_fused_sample) {
@@ -1402,7 +1297,9 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
     
     // Process advanced pilot override detection with timing validation per Section 2.1
     auto override_start_time = std::chrono::steady_clock::now();
-    const StatusCode override_result = processAdvancedPilotOverrideUnlocked(pilot_input, state);
+    const AircraftState override_state = sensor_state_valid
+        ? state : invalidAircraftStateForControl();
+    const auto override_result = processAdvancedPilotOverrideUnlocked(pilot_input, override_state);
     auto override_time = std::chrono::steady_clock::now() - override_start_time;
     double overrideTimeMs = std::chrono::duration<double, std::milli>(override_time).count();
     
@@ -1427,10 +1324,7 @@ StatusCode AutopilotFlightDirector::processInputs(const AircraftState& state, co
 
     if (mode_reversion_manager_initialized_) {
         const auto active_failures = collectAutomaticReversionFailures(state);
-        const AircraftState& reversion_state =
-            sensor_state_valid ? state : previous_aircraft_state_;
-        const StatusCode reversion_result =
-            checkModeReversionUnlocked(reversion_state, active_failures);
+        const StatusCode reversion_result = checkModeReversionUnlocked(active_failures);
         if (reversion_result != StatusCode::OK) {
             return reversion_result;
         }
@@ -1576,26 +1470,39 @@ StatusCode AutopilotFlightDirector::executeModeReversionTransition(
         return disengageAllUnlocked();
     }
 
-    return performTransition(to_mode);
+    return engageModeUnlocked(to_mode, EngagementSource::REVERSION);
 }
 
 StatusCode AutopilotFlightDirector::checkModeReversionUnlocked(
-    const AircraftState& state,
     const std::map<SystemFailureType, FailureSeverity>& active_failures) {
     if (!mode_reversion_manager_ || !mode_reversion_manager_initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    if (active_mode_ == AutopilotMode::NONE ||
-        pilot_override_active_ ||
-        active_failures.empty()) {
+    if (active_mode_ == AutopilotMode::NONE || pilot_override_active_) {
         return StatusCode::OK;
     }
+
+    // Reversion may only choose an engaged mode from the current approved
+    // scheduler observation. A missing observation leaves disengagement safe.
+    if (!validatedEngagementPhaseUnlocked(nullptr)) {
+        const auto start_time = std::chrono::steady_clock::now();
+        const StatusCode result = mode_reversion_manager_->executeReversion(
+            active_mode_, AutopilotMode::NONE,
+            SystemFailureType::AIRCRAFT_STATE_UNAVAILABLE,
+            FailureSeverity::HAZARDOUS);
+        return recordReversionResultUnlocked(
+            result, AutopilotMode::NONE, start_time, std::chrono::milliseconds(100));
+    }
+    if (active_failures.empty()) {
+        return StatusCode::OK;
+    }
+    const AircraftState& approved_state = scheduler_aircraft_state_;
 
     const AutopilotMode from_mode = active_mode_;
     const ReversionConflictAnalysis analysis =
         mode_reversion_manager_->analyzeReversionCandidates(
-            from_mode, state, active_failures);
+            from_mode, approved_state, active_failures);
     if (analysis.candidate_count == 0 ||
         analysis.selected_candidate.target_mode == from_mode) {
         return StatusCode::OK;
@@ -1608,15 +1515,25 @@ StatusCode AutopilotFlightDirector::checkModeReversionUnlocked(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    prepareReversionTarget(candidate.target_mode, state);
+    if (candidate.target_mode != AutopilotMode::NONE) {
+        prepareReversionTarget(candidate.target_mode, approved_state);
+    }
     const auto start_time = std::chrono::steady_clock::now();
     const StatusCode result = mode_reversion_manager_->executeReversion(
         from_mode,
         candidate.target_mode,
         candidate.triggering_failure,
         candidate.failure_severity,
-        state);
-    return recordReversionResultUnlocked(result, candidate.target_mode, start_time, candidate.max_time);
+        approved_state);
+    const auto outcome = recordReversionResultUnlocked(
+        result, candidate.target_mode, start_time, candidate.max_time);
+    if (outcome != StatusCode::OK && active_mode_ == from_mode &&
+        candidate.target_mode != AutopilotMode::NONE) {
+        // A rejected fallback cannot leave the failed mode in control.
+        const auto disconnected = disengageAllUnlocked();
+        if (disconnected != StatusCode::OK) return disconnected;
+    }
+    return outcome;
 }
 
 StatusCode AutopilotFlightDirector::recordReversionResultUnlocked(
@@ -1637,10 +1554,13 @@ StatusCode AutopilotFlightDirector::recordReversionResultUnlocked(
 }
 
 StatusCode AutopilotFlightDirector::checkModeReversion(
-    const AircraftState& state,
+    const AircraftState&,
     const std::map<SystemFailureType, FailureSeverity>& active_failures) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return checkModeReversionUnlocked(state, active_failures);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (scheduler_state_source_ && refreshScheduledState(lock)) {
+        validateScheduledStateUnlocked();
+    }
+    return checkModeReversionUnlocked(active_failures);
 }
 
 void AutopilotFlightDirector::logSensorValidationFailure(
@@ -1781,7 +1701,7 @@ StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
     if (!beginModeSelectionUnlocked(mode, lock)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
-    return engageModeUnlocked(mode, false);
+    return engageModeUnlocked(mode);
 }
 
 StatusCode AutopilotFlightDirector::selectMode(AutopilotMode mode) {
@@ -1789,11 +1709,18 @@ StatusCode AutopilotFlightDirector::selectMode(AutopilotMode mode) {
     if (!beginModeSelectionUnlocked(mode, lock)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
-    return engageModeUnlocked(mode, true);
+    return engageModeUnlocked(mode, EngagementSource::PILOT);
 }
 
 StatusCode AutopilotFlightDirector::engageModeUnlocked(
-    AutopilotMode mode, bool explicit_pilot_selection) {
+    AutopilotMode mode, EngagementSource source) {
+    if (mode != AutopilotMode::NONE) {
+        const StatusCode pending_override_result =
+            processPendingPilotOverrideSamplesUnlocked();
+        if (pending_override_result != StatusCode::OK) {
+            return pending_override_result;
+        }
+    }
     if (mode != AutopilotMode::NONE && fcc_communication_loss_recovery_pending_) {
         return StatusCode::ERROR_INVALID_STATE;
     }
@@ -1852,7 +1779,7 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
     const bool pilot_override_blocks_engagement =
         pilot_override_active_ || manager_override_active;
     const bool clear_pilot_override_on_commit =
-        explicit_pilot_selection && mode != AutopilotMode::NONE &&
+        source == EngagementSource::PILOT && mode != AutopilotMode::NONE &&
         active_mode_ == AutopilotMode::NONE && pilot_override_blocks_engagement &&
         override_manager_ && override_manager_->canReengageAutopilot(&scheduler_pilot_input_);
 
@@ -1944,7 +1871,12 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
     }
 
     // Check if the transition is valid
-    if (!isTransitionValid(active_mode_, mode, engagement_phase)) {
+    // The reversion manager has already authorized the specific transition
+    // against its failure rules. The current phase must still permit the target.
+    const bool transition_allowed = source == EngagementSource::REVERSION
+        ? isModeValidForPhase(mode, engagement_phase)
+        : isTransitionValid(active_mode_, mode, engagement_phase);
+    if (!transition_allowed) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     timingValidator.recordPhase("transition_validation_complete");
@@ -3639,14 +3571,23 @@ FlightPhase AutopilotFlightDirector::getCurrentFlightPhase() const {
 
 StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const AircraftState& state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    const StatusCode validation_result = validateSensorStateUnlocked(state);
-    if (validation_result != StatusCode::OK ||
-        !isCriticalSensorStateValidForModeLogicUnlocked()) {
+    if (scheduler_state_source_) {
+        if (!scheduler_input_valid_ ||
+            scheduler_aircraft_state_.origin != state.origin ||
+            scheduler_aircraft_state_.timestamp != state.timestamp ||
+            scheduler_aircraft_state_.oldest_contributing_sample !=
+                state.oldest_contributing_sample ||
+            validateScheduledStateUnlocked() != StatusCode::OK) {
+            timing_metrics_["flight_phase_state_rejections"] += 1.0;
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+    } else if (acceptScheduledAircraftStateUnlocked(state) != StatusCode::OK ||
+               validateScheduledStateUnlocked() != StatusCode::OK) {
         timing_metrics_["flight_phase_state_rejections"] += 1.0;
         return StatusCode::ERROR_INVALID_STATE;
     }
 
-    return processFlightPhaseStateMachineUnlocked(state);
+    return processFlightPhaseStateMachineUnlocked(scheduler_aircraft_state_);
 }
 
 StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
@@ -3768,7 +3709,18 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
 }
 
 StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase target_phase) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
+
+    if (scheduler_state_source_ && !refreshScheduledState(lock)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    if (!scheduler_input_valid_ || validateScheduledStateUnlocked() != StatusCode::OK) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    const AircraftState current_state = scheduler_aircraft_state_;
+    if (!validatedEngagementPhaseUnlocked(&current_state)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
 
     if (use_formal_state_machine_ && formal_state_machine_ &&
         formal_state_machine_->isInitialized()) {
@@ -3780,7 +3732,7 @@ StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase tar
 
         FlightPhaseEventContext context;
         context.event = event.value();
-        context.aircraft_state = stateForManualPhaseEvent(event.value());
+        context.aircraft_state = current_state;
         context.event_time = std::chrono::steady_clock::now();
         context.event_source = "requestFlightPhaseTransition";
         context.is_automatic = false;
@@ -3801,6 +3753,9 @@ StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase tar
         });
 
     if (transition == valid_flight_phase_transitions_.end()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    if (!meetsTransitionCriteria(current_state, *transition)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
@@ -4084,6 +4039,12 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticFlightPhaseTransitions(cons
 StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const AircraftState& state) {
     // Note: No mutex lock here as this is called from methods that already have the lock
 
+    if (!validatedEngagementPhaseUnlocked(&state)) {
+        altitude_capture_state_.reset();
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    const AircraftState& approved_state = scheduler_aircraft_state_;
+
     // Skip if pilot override is active
     if (pilot_override_active_) {
         altitude_capture_state_.reset();
@@ -4105,13 +4066,13 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
     }
 
     Feet target_altitude = configured_target_altitude;
-    Feet current_altitude = state.altitude;
-    double vertical_speed = state.vertical_speed;
+    Feet current_altitude = approved_state.altitude;
+    double vertical_speed = approved_state.vertical_speed;
 
     // Evaluate CLIMB to ALTITUDE_HOLD transition
     if (active_mode_ == AutopilotMode::CLIMB && altitude_capture_config_.auto_climb_to_altitude_hold_enabled) {
         // Check if we should trigger automatic transition
-        if (isAltitudeCaptureConditionMet(state, target_altitude)) {
+        if (isAltitudeCaptureConditionMet(approved_state, target_altitude)) {
             // Log the automatic transition for certification (DR-AFDM-02)
             std::ostringstream log_msg;
             log_msg << "FR-AFDM-04: Automatic CLIMB to ALTITUDE_HOLD transition triggered. "
@@ -4121,7 +4082,7 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
             std::cout << log_msg.str() << std::endl;
 
             // Perform the mode transition
-            StatusCode result = performTransition(AutopilotMode::ALTITUDE_HOLD);
+            StatusCode result = engageModeUnlocked(AutopilotMode::ALTITUDE_HOLD);
             if (result == StatusCode::OK) {
                 // Update flight phase to CRUISE if currently in CLIMB phase
                 if (use_formal_state_machine_ && formal_state_machine_ &&
@@ -4129,7 +4090,7 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
                     formal_state_machine_->getCurrentState() == FlightPhase::CLIMB) {
                     FlightPhaseEventContext context;
                     context.event = FlightPhaseEvent::CRUISE_ALTITUDE_REACHED;
-                    context.aircraft_state = state;
+                    context.aircraft_state = approved_state;
                     context.event_time = std::chrono::steady_clock::now();
                     context.event_source = "evaluateAutomaticModeTransitions";
                     context.is_automatic = true;
@@ -4174,7 +4135,7 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
     // Evaluate DESCENT to ALTITUDE_HOLD transition
     if (active_mode_ == AutopilotMode::DESCENT && altitude_capture_config_.auto_descent_to_altitude_hold_enabled) {
         // Check if we should trigger automatic transition
-        if (isAltitudeCaptureConditionMet(state, target_altitude)) {
+        if (isAltitudeCaptureConditionMet(approved_state, target_altitude)) {
             // Log the automatic transition for certification (DR-AFDM-02)
             std::ostringstream log_msg;
             log_msg << "FR-AFDM-04: Automatic DESCENT to ALTITUDE_HOLD transition triggered. "
@@ -4184,7 +4145,7 @@ StatusCode AutopilotFlightDirector::evaluateAutomaticModeTransitions(const Aircr
             std::cout << log_msg.str() << std::endl;
 
             // Perform the mode transition
-            StatusCode result = performTransition(AutopilotMode::ALTITUDE_HOLD);
+            StatusCode result = engageModeUnlocked(AutopilotMode::ALTITUDE_HOLD);
             if (result == StatusCode::OK) {
                 // Increment transition counter for traceability
                 automatic_mode_transition_count_++;
@@ -4228,13 +4189,9 @@ bool AutopilotFlightDirector::isAltitudeCaptureConditionMet(
     }
 
     // As in manual capture, the hold replaces climb or descent.
-    const FlightPhase phase = engagementPhaseForStateUnlocked(state);
-    return isValidFlightPhase(phase) &&
-           isTransitionValid(active_mode_, AutopilotMode::ALTITUDE_HOLD, phase) &&
-           mode_engagement_interlock_ && mode_engagement_interlock_->isInitialized() &&
-           mode_engagement_interlock_->evaluateEngagementInterlocks(
-               AutopilotMode::ALTITUDE_HOLD, AutopilotMode::NONE, phase, state,
-               pilot_override_active_).engagement_permitted;
+    const auto phase = validatedEngagementPhaseUnlocked(&state);
+    return phase && isValidFlightPhase(*phase) &&
+           isTransitionValid(active_mode_, AutopilotMode::ALTITUDE_HOLD, *phase);
 }
 
 bool AutopilotFlightDirector::meetsTransitionCriteria(const AircraftState& state, const FlightPhaseTransition& transition) const {
@@ -6755,11 +6712,14 @@ TransitionResult AutopilotFlightDirector::processFlightPhaseEvent(
     if (!isFormalStateMachineEnabled()) {
         return TransitionResult::INVALID_TRANSITION;
     }
+    if (!validatedEngagementPhaseUnlocked(&state)) {
+        return TransitionResult::GUARD_REJECTED;
+    }
 
     // Create event context with aircraft state
     FlightPhaseEventContext context;
     context.event = event;
-    context.aircraft_state = state;
+    context.aircraft_state = scheduler_aircraft_state_;
     context.event_time = std::chrono::steady_clock::now();
     context.event_source = "AutopilotFlightDirector";
     context.is_automatic = false;
