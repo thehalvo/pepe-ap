@@ -10,9 +10,11 @@ namespace {
 
 bool hasValidModeAxes(const ModeStatusMessage& message,
                       std::optional<AutopilotMode> primary = std::nullopt) {
-    return areAutopilotModeAxesValid(
+    const bool axes_valid = areAutopilotModeAxesValid(
         message.active_vertical_mode, message.active_lateral_mode,
         message.armed_vertical_mode, message.armed_lateral_mode, primary);
+    if (!axes_valid) return false;
+    return !primary || ((*primary == AutopilotMode::NONE) != message.autopilot_engaged);
 }
 
 }
@@ -411,7 +413,6 @@ StatusCode ModeStatusIntegrityValidator::validateReceivedMessage(
         recordViolation(violation);
         return StatusCode::ERROR_INVALID_MODE;
     }
-
     // Validate sequence number if enabled
     if (config_.enable_sequence_checking) {
         StatusCode seq_result = validateSequence(message);

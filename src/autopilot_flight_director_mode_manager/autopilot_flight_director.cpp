@@ -4820,21 +4820,13 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         !std::isfinite(state.selected_speed)) {
         return StatusCode::ERROR_DATA_INVALID;
     }
-    const AutopilotModeAxes reported_axes = getAutopilotModeAxes(active_mode);
-
     AFDMFCCCommandContext context;
     context.target_airspeed_kts = state.target_airspeed != 0.0 ? state.target_airspeed :
         (state.target_speed != 0.0 ? state.target_speed : state.selected_speed);
-    context.autopilot_engaged = state.engaged || active_mode != AutopilotMode::NONE;
+    context.autopilot_engaged = state.engaged;
     context.flight_director_active = state.fd_active || state.flight_director_on;
     context.active_vertical_mode = state.vertical_mode;
     context.active_lateral_mode = state.lateral_mode;
-    if (context.active_vertical_mode == AutopilotMode::NONE && reported_axes.vertical) {
-        context.active_vertical_mode = active_mode;
-    }
-    if (context.active_lateral_mode == AutopilotMode::NONE && reported_axes.lateral) {
-        context.active_lateral_mode = active_mode;
-    }
     const bool go_around = active_mode == AutopilotMode::GO_AROUND;
 
     if (state.altitude_target_available) {

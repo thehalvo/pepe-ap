@@ -1,4 +1,5 @@
 #include "afdm_fcc_command_interface.h"
+#include "afdm_wire.h"
 #include "autopilot_flight_director.h"
 #include "cockpit_display_status_interface.h"
 #include "data_fusion.h"
@@ -13,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <limits>
@@ -24,6 +26,55 @@
 
 namespace ap {
 namespace test {
+
+std::array<uint8_t, AFDMFCCCommandInterface::TRANSPORT_FRAME_SIZE>
+makeInvalidModeStatusTransportFrame(
+    uint64_t authority, const AFDMFCCCommandMessage& message) {
+    constexpr uint32_t wire_magic = 0x31434641U;
+    constexpr uint32_t wire_version = 2U;
+    constexpr uint32_t wire_command = 3U;
+    std::array<uint8_t, AFDMFCCCommandInterface::TRANSPORT_FRAME_SIZE> bytes{};
+    afdm_wire::WireWriter writer(bytes);
+    writer.uint32(wire_magic);
+    writer.uint32(wire_version);
+    writer.uint32(wire_command);
+    writer.uint64(authority);
+    writer.uint64(0U);
+    writer.uint64(0U);
+    writer.real(0.0);
+    writer.uint32(message.protocol_version);
+    writer.uint32(message.message_type);
+    writer.uint32(message.source_id);
+    writer.uint32(message.destination_id);
+    writer.uint64(message.sequence_number);
+    writer.uint64(message.timestamp_us);
+    writer.uint32(message.active_mode);
+    writer.uint32(message.active_vertical_mode);
+    writer.uint32(message.active_lateral_mode);
+    writer.uint32(message.armed_vertical_mode);
+    writer.uint32(message.armed_lateral_mode);
+    writer.uint32(message.current_flight_phase);
+    writer.byte(message.autothrottle_engaged ? 1U : 0U);
+    writer.byte(message.mode_transition_in_progress ? 1U : 0U);
+    writer.uint32(message.flags);
+    writer.real(message.target_altitude_ft);
+    writer.real(message.target_heading_deg);
+    writer.real(message.target_vertical_speed_fpm);
+    writer.real(message.target_airspeed_kts);
+    writer.real(message.guidance_commands.pitch);
+    writer.real(message.guidance_commands.roll);
+    writer.real(message.guidance_commands.yaw);
+    writer.real(message.guidance_commands.pitch_rate_command);
+    writer.real(message.guidance_commands.roll_rate_command);
+    writer.real(message.guidance_commands.yaw_rate_command);
+    writer.real(message.guidance_commands.speed_change_command);
+    writer.real(message.guidance_commands.pitch_angle_command);
+    writer.real(message.guidance_commands.bank_angle_command);
+    writer.byte(message.guidance_commands.valid ? 1U : 0U);
+    writer.uint32(message.checksum);
+    writer.uint32(afdm_wire::calculateWireCrc(bytes.data(), bytes.size() - sizeof(uint32_t)));
+    return bytes;
+}
 
 class AFDMFCCCommandInterfaceTest : public ::testing::Test {
 protected:
@@ -190,6 +241,124 @@ TEST_F(AFDMFCCCommandInterfaceTest, PublishesAndReceivesValidatedCommand) {
     EXPECT_EQ(statistics.published_messages, 1U);
     EXPECT_EQ(statistics.received_messages, 1U);
     EXPECT_EQ(statistics.last_received_sequence, 1U);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, ContextFlagsCannotAssertModeOrEngagementValidity) {
+    RecordProperty("requirements", "SR-AFDM-05");
+    AFDMFCCCommandContext context;
+    context.flags = AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID |
+        AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED |
+        AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE;
+
+    const auto message = AFDMFCCCommandInterface::createMessage(
+        createGuidanceCommands(), AutopilotMode::HEADING_HOLD, context, 1U);
+    const uint32_t protected_flags =
+        AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID |
+        AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED |
+        AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE;
+    EXPECT_EQ(message.flags & protected_flags, 0U);
+
+    ASSERT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::HEADING_HOLD, context),
+              StatusCode::OK);
+    AFDMFCCCommandMessage received;
+    ASSERT_EQ(command_interface_.receive(received), StatusCode::OK);
+    EXPECT_EQ(received.flags & protected_flags, 0U);
+
+    context.flags = 1U << 31U;
+    EXPECT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::HEADING_HOLD, context),
+              StatusCode::ERROR_INVALID_PARAMETER);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, ValidModeStatusRequiresMatchingEngagement) {
+    RecordProperty("requirements", "SR-AFDM-05");
+    AFDMFCCCommandContext context;
+    context.mode_status_valid = true;
+    context.active_lateral_mode = AutopilotMode::HEADING_HOLD;
+    EXPECT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::HEADING_HOLD, context),
+              StatusCode::ERROR_INVALID_MODE);
+
+    context.active_lateral_mode = AutopilotMode::NONE;
+    context.autopilot_engaged = true;
+    EXPECT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::NONE, context),
+              StatusCode::ERROR_INVALID_MODE);
+
+    context.active_lateral_mode = AutopilotMode::HEADING_HOLD;
+    EXPECT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::HEADING_HOLD, context),
+              StatusCode::OK);
+    AFDMFCCCommandMessage received;
+    ASSERT_EQ(command_interface_.receive(received), StatusCode::OK);
+    EXPECT_NE(received.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID, 0U);
+    EXPECT_NE(received.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED, 0U);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, FCCPreservesGuidanceWhenTransportModeStatusIsMissing) {
+    RecordProperty("requirements", "SR-AFDM-05 FR-FCC-05 IR-FCC-03");
+    AFDMFCCCommandInterface::Config config;
+    config.max_command_age = std::chrono::milliseconds(1000);
+    config.max_receive_silence = std::chrono::milliseconds(1000);
+    std::shared_ptr<AFDMFCCCommandInterface> publisher;
+    std::shared_ptr<AFDMFCCCommandInterface> receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(
+                  publisher, receiver, config), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+
+    FlightControlComputer fcc(AircraftConfiguration{});
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(receiver);
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+    ASSERT_EQ(director.processInputs(createValidatedSensorData("valid_transport_mode").state, {}),
+              StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::ALTITUDE_HOLD, 12000.0), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ControlCommands accepted_commands = createCommands();
+    accepted_commands.pitch = 3.25;
+    const AutopilotState accepted_state = director.getCurrentState();
+    ASSERT_EQ(director.publishCommandToFCC(
+                  accepted_commands, accepted_state.current_mode, accepted_state),
+              StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 3.25);
+
+    int descriptor = -1;
+    ASSERT_EQ(publisher->duplicateTransportDescriptor(false, descriptor), StatusCode::OK);
+    const auto before_invalid_status = receiver->getStatistics();
+    ASSERT_EQ(before_invalid_status.received_messages, 1U);
+    const AFDMFCCCommandContext invalid_context;
+    AFDMGuidanceCommands invalid_commands = createGuidanceCommands();
+    invalid_commands.pitch = -7.5;
+    const AFDMFCCCommandMessage invalid_status = AFDMFCCCommandInterface::createMessage(
+        invalid_commands, AutopilotMode::HEADING_HOLD, invalid_context, 2U);
+    ASSERT_EQ(invalid_status.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID, 0U);
+    const auto frame = makeInvalidModeStatusTransportFrame(
+        publisher->getStatistics().authority_generation, invalid_status);
+    ASSERT_EQ(send(descriptor, frame.data(), frame.size(), MSG_DONTWAIT),
+              static_cast<ssize_t>(frame.size()));
+
+    EXPECT_EQ(fcc.processAFDMCommandInterface(), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 3.25);
+    EXPECT_FALSE(fcc.getAFDMCommunicationLossStatus().latched);
+    const auto after_invalid_status = receiver->getStatistics();
+    EXPECT_EQ(after_invalid_status.received_messages, 1U);
+    EXPECT_EQ(after_invalid_status.last_received_sequence, 1U);
+    EXPECT_EQ(after_invalid_status.queue_depth, 0U);
+    EXPECT_GE(after_invalid_status.rejected_messages, 1U);
+    EXPECT_FALSE(after_invalid_status.receive_stream_silent);
+
+    close(descriptor);
+    fcc.setAFDMCommandInterface(nullptr);
+    ASSERT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
+    EXPECT_EQ(publisher->shutdown(), StatusCode::OK);
+    EXPECT_EQ(receiver->shutdown(), StatusCode::OK);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, ExplicitZeroTargetsRemainValidAndAbsentTargetsStayAbsent) {
@@ -499,6 +668,57 @@ TEST_F(AFDMFCCCommandInterfaceTest, TransportRejectsMalformedAndStaleFramesAndEx
 
     close(descriptor);
     EXPECT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, InvalidModeStatusTransportDoesNotRefreshAuthority) {
+    RecordProperty("requirements", "SR-AFDM-05 IR-FCC-03");
+    AFDMFCCCommandInterface::Config config;
+    config.max_command_age = std::chrono::milliseconds(1000);
+    config.max_receive_silence = std::chrono::milliseconds(250);
+    std::shared_ptr<AFDMFCCCommandInterface> publisher;
+    std::shared_ptr<AFDMFCCCommandInterface> receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(
+                  publisher, receiver, config), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+    const uint64_t authority = publisher->getStatistics().authority_generation;
+    ASSERT_NE(authority, 0U);
+    ASSERT_TRUE(receiver->isModeAuthorityClaimed());
+
+    int descriptor = -1;
+    ASSERT_EQ(publisher->duplicateTransportDescriptor(false, descriptor), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+
+    const AFDMFCCCommandContext context;
+    const AFDMFCCCommandMessage invalid_status = AFDMFCCCommandInterface::createMessage(
+        createGuidanceCommands(), AutopilotMode::ALTITUDE_HOLD, context, 1U);
+    ASSERT_EQ(invalid_status.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID, 0U);
+    const auto frame = makeInvalidModeStatusTransportFrame(authority, invalid_status);
+    ASSERT_EQ(send(descriptor, frame.data(), frame.size(), MSG_DONTWAIT),
+              static_cast<ssize_t>(frame.size()));
+
+    AFDMFCCCommandMessage received;
+    EXPECT_EQ(receiver->receiveLatest(received), StatusCode::ERROR_TIMEOUT);
+    EXPECT_TRUE(receiver->isModeAuthorityClaimed());
+    const auto before_expiry = receiver->getStatistics();
+    EXPECT_EQ(before_expiry.received_messages, 0U);
+    EXPECT_EQ(before_expiry.last_received_sequence, 0U);
+    EXPECT_EQ(before_expiry.queue_depth, 0U);
+    EXPECT_FALSE(before_expiry.has_received_message);
+    EXPECT_GE(before_expiry.rejected_messages, 1U);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(receiver->isModeAuthorityClaimed());
+    EXPECT_TRUE(receiver->getStatistics().receive_stream_silent);
+
+    close(descriptor);
+    EXPECT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
+    EXPECT_EQ(publisher->shutdown(), StatusCode::OK);
+    EXPECT_EQ(receiver->shutdown(), StatusCode::OK);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, RejectsChecksumAndSequenceErrors) {
@@ -1568,10 +1788,16 @@ TEST_F(AFDMFCCCommandInterfaceTest, DirectorRejectsConflictingAxesBeforePublishi
     invalid = current;
     invalid.armed_vertical_mode = AutopilotMode::HEADING_HOLD;
     reject();
+    invalid = current;
+    invalid.vertical_mode = AutopilotMode::NONE;
+    reject();
+    invalid = current;
+    invalid.engaged = false;
+    reject();
 
     const auto& statistics = director.getModeStatusIntegrityValidator()->getStatistics();
-    EXPECT_EQ(statistics.mode_value_errors.load(), 5U);
-    EXPECT_EQ(statistics.total_violations.load(), 5U);
+    EXPECT_EQ(statistics.mode_value_errors.load(), 7U);
+    EXPECT_EQ(statistics.total_violations.load(), 7U);
     ASSERT_EQ(director.publishCommandToFCC(createCommands(), current.current_mode, current),
               StatusCode::OK);
     EXPECT_EQ(link->getStatistics().published_messages, 1U);

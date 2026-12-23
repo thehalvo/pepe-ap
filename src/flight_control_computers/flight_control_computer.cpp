@@ -5739,6 +5739,13 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     uint64_t authority = 0U;
     AFDMFCCCommandInterface::Statistics stats;
     const auto receive_status = command_interface->receiveLatestForFCC(message, authority, stats);
+    if (receive_status == StatusCode::OK &&
+        (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) == 0U) {
+        pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
+        pilot_input_metrics_["last_afdm_command_interface_status"] =
+            static_cast<double>(static_cast<int>(StatusCode::ERROR_INVALID_STATE));
+        return StatusCode::ERROR_INVALID_STATE;
+    }
     const uint64_t current_authority = synchronizeDirectorAuthorityUnlocked();
     if (current_authority != authority) {
         pilot_input_metrics_["unauthorized_mode_write_attempts"] += 1.0;
@@ -5780,8 +5787,6 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     }
 
     const AutopilotMode active_mode = static_cast<AutopilotMode>(message.active_mode);
-    const bool mode_status_valid =
-        (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
     if (!AFDMFCCCommandInterface::hasValidModeAxes(message)) {
         pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
         pilot_input_metrics_["last_afdm_command_interface_status"] =
@@ -5804,7 +5809,7 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
             message.armed_vertical_mode == none && message.armed_lateral_mode == none;
         const bool permitted = loss_disarm_frame
             ? disarmed : afdm_communication_loss_.disarm_seen && engaged;
-        if (!fresh || !mode_status_valid || !permitted) {
+        if (!fresh || !permitted) {
             pilot_input_metrics_["afdm_command_interface_rejected_reengagements"] += 1.0;
             return StatusCode::ERROR_INVALID_STATE;
         }
@@ -5842,34 +5847,18 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
     pilot_input_metrics_[
         "afdm_command_interface_stream_silence_duration_ms"] = 0.0;
-    afdm_mode_status_valid_ = mode_status_valid;
+    afdm_mode_status_valid_ = true;
     afdm_autopilot_engaged_ =
         (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
     afdm_flight_director_active_ =
         (message.flags & AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE) != 0U;
-    afdm_autothrottle_engaged_ =
-        mode_status_valid && message.autothrottle_engaged;
-    afdm_mode_transition_in_progress_ =
-        mode_status_valid && message.mode_transition_in_progress;
-    if (mode_status_valid) {
-        active_lateral_mode_ = static_cast<AutopilotMode>(
-            message.active_lateral_mode);
-        active_vertical_mode_ = static_cast<AutopilotMode>(
-            message.active_vertical_mode);
-        armed_lateral_mode_ = static_cast<AutopilotMode>(
-            message.armed_lateral_mode);
-        armed_vertical_mode_ = static_cast<AutopilotMode>(
-            message.armed_vertical_mode);
-        afdm_current_flight_phase_ = static_cast<FlightPhase>(
-            message.current_flight_phase);
-    } else {
-        const AutopilotModeAxes axes = getAutopilotModeAxes(active_mode);
-        active_lateral_mode_ = axes.lateral ? active_mode : AutopilotMode::NONE;
-        active_vertical_mode_ = axes.vertical ? active_mode : AutopilotMode::NONE;
-        armed_lateral_mode_ = AutopilotMode::NONE;
-        armed_vertical_mode_ = AutopilotMode::NONE;
-        afdm_current_flight_phase_ = current_state_.flight_phase;
-    }
+    afdm_autothrottle_engaged_ = message.autothrottle_engaged;
+    afdm_mode_transition_in_progress_ = message.mode_transition_in_progress;
+    active_lateral_mode_ = static_cast<AutopilotMode>(message.active_lateral_mode);
+    active_vertical_mode_ = static_cast<AutopilotMode>(message.active_vertical_mode);
+    armed_lateral_mode_ = static_cast<AutopilotMode>(message.armed_lateral_mode);
+    armed_vertical_mode_ = static_cast<AutopilotMode>(message.armed_vertical_mode);
+    afdm_current_flight_phase_ = static_cast<FlightPhase>(message.current_flight_phase);
     if (!loss_disarm_frame) {
         if ((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U &&
             std::isfinite(message.target_altitude_ft)) {

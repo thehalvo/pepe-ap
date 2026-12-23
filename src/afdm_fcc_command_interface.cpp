@@ -894,7 +894,7 @@ AFDMFCCCommandMessage AFDMFCCCommandInterface::createMessage(
         context.current_flight_phase);
     message.autothrottle_engaged = context.autothrottle_engaged;
     message.mode_transition_in_progress = context.mode_transition_in_progress;
-    message.flags = context.flags & ~TARGET_VALIDITY_FLAGS;
+    message.flags = context.flags & ~KNOWN_FLAGS;
     if (context.autopilot_engaged) {
         message.flags |= FLAG_AUTOPILOT_ENGAGED;
     }
@@ -976,8 +976,16 @@ bool AFDMFCCCommandInterface::hasValidModeAxes(const AFDMFCCCommandMessage& mess
         !isModeValid(message.armed_lateral_mode)) {
         return false;
     }
+    const bool mode_status_valid = (message.flags & FLAG_MODE_STATUS_VALID) != 0U;
+    if (mode_status_valid) {
+        const bool autopilot_engaged = (message.flags & FLAG_AUTOPILOT_ENGAGED) != 0U;
+        if ((message.active_mode == static_cast<uint32_t>(AutopilotMode::NONE)) ==
+            autopilot_engaged) {
+            return false;
+        }
+    }
     std::optional<AutopilotMode> primary;
-    if ((message.flags & FLAG_MODE_STATUS_VALID) != 0U) {
+    if (mode_status_valid) {
         primary = static_cast<AutopilotMode>(message.active_mode);
     }
     return areAutopilotModeAxesValid(
@@ -1144,6 +1152,10 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
         recordValidationFailure(validation_status);
         return validation_status;
     }
+    if (authority && (candidate.flags & FLAG_MODE_STATUS_VALID) == 0U) {
+        recordValidationFailure(StatusCode::ERROR_INVALID_STATE);
+        return StatusCode::ERROR_INVALID_STATE;
+    }
 
     const StatusCode sequence_status = acceptSequence(candidate, use_latest);
     if (sequence_status != StatusCode::OK) {
@@ -1281,6 +1293,12 @@ void AFDMFCCCommandInterface::pollTransportLocked() {
              (frame.bank_first_sequence == 0U || frame.bank_expiration_us == 0U))) {
             ++statistics_.unauthorized_transport_frames;
             ++statistics_.rejected_messages;
+            continue;
+        }
+
+        if ((frame.message.flags & FLAG_MODE_STATUS_VALID) == 0U) {
+            ++statistics_.rejected_messages;
+            recordValidationFailure(StatusCode::ERROR_INVALID_STATE);
             continue;
         }
 
