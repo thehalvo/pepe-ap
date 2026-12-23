@@ -2198,6 +2198,7 @@ private:
                                                 AutopilotMode fallback_mode);
 
     StatusCode validateModeStatusIntegrityUnlocked(
+        AutopilotMode active_mode,
         AutopilotMode active_vertical_mode,
         AutopilotMode active_lateral_mode,
         AutopilotMode armed_vertical_mode,

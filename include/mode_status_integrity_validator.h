@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -298,7 +299,9 @@ public:
      * - Source system authentication
      * - Mode value range checking
      */
-    StatusCode validateReceivedMessage(ModeStatusMessage& message);
+    StatusCode validateReceivedMessage(
+        ModeStatusMessage& message,
+        std::optional<AutopilotMode> active_mode = std::nullopt);
 
     /**
      * @brief Compare two mode status messages for consistency

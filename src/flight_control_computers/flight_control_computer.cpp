@@ -5782,6 +5782,12 @@ StatusCode FlightControlComputer::processAFDMCommandInterface() {
     const AutopilotMode active_mode = static_cast<AutopilotMode>(message.active_mode);
     const bool mode_status_valid =
         (message.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID) != 0U;
+    if (!AFDMFCCCommandInterface::hasValidModeAxes(message)) {
+        pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
+        pilot_input_metrics_["last_afdm_command_interface_status"] =
+            static_cast<double>(static_cast<int>(StatusCode::ERROR_INVALID_MODE));
+        return StatusCode::ERROR_INVALID_MODE;
+    }
     const bool loss_disarm_frame = afdm_communication_loss_.latched &&
                                    active_mode == AutopilotMode::NONE;
     if (afdm_communication_loss_.latched) {

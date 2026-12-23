@@ -247,6 +247,7 @@ private:
     void markTransportDisconnectedLocked();
     void expireRemoteAuthorityLocked(TimePoint now);
     bool isTransportEndpoint() const;
+    static bool hasValidModeAxes(const AFDMFCCCommandMessage& message);
     StatusCode validateMessage(const AFDMFCCCommandMessage& message,
                                uint64_t now_us,
                                bool enforce_age) const;

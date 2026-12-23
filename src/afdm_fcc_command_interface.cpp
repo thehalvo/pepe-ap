@@ -970,6 +970,23 @@ bool AFDMFCCCommandInterface::isModeValid(uint32_t mode) {
     return mode < static_cast<uint32_t>(AutopilotMode::NUM_MODES);
 }
 
+bool AFDMFCCCommandInterface::hasValidModeAxes(const AFDMFCCCommandMessage& message) {
+    if (!isModeValid(message.active_mode) || !isModeValid(message.active_vertical_mode) ||
+        !isModeValid(message.active_lateral_mode) || !isModeValid(message.armed_vertical_mode) ||
+        !isModeValid(message.armed_lateral_mode)) {
+        return false;
+    }
+    std::optional<AutopilotMode> primary;
+    if ((message.flags & FLAG_MODE_STATUS_VALID) != 0U) {
+        primary = static_cast<AutopilotMode>(message.active_mode);
+    }
+    return areAutopilotModeAxesValid(
+        static_cast<AutopilotMode>(message.active_vertical_mode),
+        static_cast<AutopilotMode>(message.active_lateral_mode),
+        static_cast<AutopilotMode>(message.armed_vertical_mode),
+        static_cast<AutopilotMode>(message.armed_lateral_mode), primary);
+}
+
 StatusCode AFDMFCCCommandInterface::validateMessage(
     const AFDMFCCCommandMessage& message,
     uint64_t now_us,
@@ -989,13 +1006,7 @@ StatusCode AFDMFCCCommandInterface::validateMessage(
     if (message.sequence_number == 0U) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    if (!isModeValid(message.active_mode)) {
-        return StatusCode::ERROR_INVALID_MODE;
-    }
-    if (!isModeValid(message.active_vertical_mode) ||
-        !isModeValid(message.active_lateral_mode) ||
-        !isModeValid(message.armed_vertical_mode) ||
-        !isModeValid(message.armed_lateral_mode)) {
+    if (!hasValidModeAxes(message)) {
         return StatusCode::ERROR_INVALID_MODE;
     }
     if (message.current_flight_phase >=

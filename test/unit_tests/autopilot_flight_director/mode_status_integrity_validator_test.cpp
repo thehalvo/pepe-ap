@@ -153,6 +153,62 @@ TEST_F(ModeStatusIntegrityValidatorTest, ValidateReceivedMessageAcceptsValidMess
     EXPECT_TRUE(message.integrity_valid);
 }
 
+TEST_F(ModeStatusIntegrityValidatorTest, RejectsModesAssignedToTheWrongAxis) {
+    RecordProperty("requirements", "SR-AFDM-03");
+    ModeStatusMessage message = validator_->createModeStatusMessage(
+        AutopilotMode::HEADING_HOLD,
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::NONE,
+        AutopilotMode::NONE,
+        true,
+        true,
+        FlightPhase::CRUISE,
+        ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
+
+    EXPECT_EQ(StatusCode::ERROR_INVALID_MODE,
+              validator_->validateReceivedMessage(message));
+    EXPECT_FALSE(message.integrity_valid);
+    EXPECT_EQ(validator_->getStatistics().mode_value_errors.load(), 1U);
+    EXPECT_EQ(validator_->getStatistics().total_violations.load(), 1U);
+}
+
+TEST_F(ModeStatusIntegrityValidatorTest, RejectsSplitCoupledActiveModes) {
+    RecordProperty("requirements", "SR-AFDM-03");
+    ModeStatusMessage message = validator_->createModeStatusMessage(
+        AutopilotMode::APPROACH,
+        AutopilotMode::HEADING_HOLD,
+        AutopilotMode::NONE,
+        AutopilotMode::NONE,
+        true,
+        true,
+        FlightPhase::APPROACH,
+        ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
+
+    EXPECT_EQ(StatusCode::ERROR_INVALID_MODE,
+              validator_->validateReceivedMessage(message));
+    EXPECT_FALSE(message.integrity_valid);
+    EXPECT_EQ(validator_->getStatistics().mode_value_errors.load(), 1U);
+}
+
+TEST_F(ModeStatusIntegrityValidatorTest, RejectsPrimaryModeAxisMismatchAndCountsViolation) {
+    RecordProperty("requirements", "SR-AFDM-03");
+    ModeStatusMessage message = validator_->createModeStatusMessage(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::HEADING_HOLD,
+        AutopilotMode::APPROACH,
+        AutopilotMode::LNAV,
+        true,
+        true,
+        FlightPhase::CRUISE,
+        ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR);
+
+    EXPECT_EQ(StatusCode::ERROR_INVALID_MODE,
+              validator_->validateReceivedMessage(message, AutopilotMode::CLIMB));
+    EXPECT_FALSE(message.integrity_valid);
+    EXPECT_EQ(validator_->getStatistics().mode_value_errors.load(), 1U);
+    EXPECT_EQ(validator_->getStatistics().total_violations.load(), 1U);
+}
+
 TEST_F(ModeStatusIntegrityValidatorTest, ValidateReceivedMessageRejectsCRCMismatch) {
     ModeStatusMessage message = validator_->createModeStatusMessage(
         AutopilotMode::ALTITUDE_HOLD,
@@ -621,9 +677,10 @@ TEST_F(ModeStatusIntegrityValidatorTest, HandleAllAutopilotModes) {
     };
 
     for (AutopilotMode mode : modes) {
+        const AutopilotModeAxes axes = getAutopilotModeAxes(mode);
         ModeStatusMessage msg = validator_->createModeStatusMessage(
-            mode,
-            mode,
+            axes.vertical ? mode : AutopilotMode::NONE,
+            axes.lateral ? mode : AutopilotMode::NONE,
             AutopilotMode::NONE,
             AutopilotMode::NONE,
             true,

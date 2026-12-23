@@ -4439,6 +4439,7 @@ bool AutopilotFlightDirector::isFCCCommandInterfaceConnected() const {
 }
 
 StatusCode AutopilotFlightDirector::validateModeStatusIntegrityUnlocked(
+    AutopilotMode active_mode,
     AutopilotMode active_vertical_mode,
     AutopilotMode active_lateral_mode,
     AutopilotMode armed_vertical_mode,
@@ -4464,7 +4465,8 @@ StatusCode AutopilotFlightDirector::validateModeStatusIntegrityUnlocked(
             ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR,
             autothrottle_engaged,
             mode_transition_in_progress);
-        result = mode_status_integrity_validator_->validateReceivedMessage(message);
+        result = mode_status_integrity_validator_->validateReceivedMessage(
+            message, active_mode);
     }
 
     last_mode_status_message_ = message;
@@ -4527,10 +4529,6 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         context.active_lateral_mode = active_mode;
     }
     const bool go_around = active_mode == AutopilotMode::GO_AROUND;
-    if ((context.active_vertical_mode == AutopilotMode::GO_AROUND) != go_around ||
-        (context.active_lateral_mode == AutopilotMode::GO_AROUND) != go_around) {
-        return StatusCode::ERROR_INVALID_MODE;
-    }
 
     if (state.altitude_target_available) {
         context.target_altitude_ft = state.target_altitude;
@@ -4585,6 +4583,7 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
     }
     ModeStatusMessage mode_status_message;
     const StatusCode mode_status_result = validateModeStatusIntegrityUnlocked(
+        active_mode,
         context.active_vertical_mode,
         context.active_lateral_mode,
         context.armed_vertical_mode,

@@ -6,6 +6,17 @@
 
 namespace ap {
 
+namespace {
+
+bool hasValidModeAxes(const ModeStatusMessage& message,
+                      std::optional<AutopilotMode> primary = std::nullopt) {
+    return areAutopilotModeAxesValid(
+        message.active_vertical_mode, message.active_lateral_mode,
+        message.armed_vertical_mode, message.armed_lateral_mode, primary);
+}
+
+}
+
 // Static member initialization
 std::array<uint16_t, 256> ModeStatusIntegrityValidator::crc_table_;
 bool ModeStatusIntegrityValidator::crc_table_initialized_ = false;
@@ -211,6 +222,11 @@ StatusCode ModeStatusIntegrityValidator::prepareMessageForTransmission(ModeStatu
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
+    if (!hasValidModeAxes(message)) {
+        message.integrity_valid = false;
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+
     message.timestamp_ms = getCurrentTimestampMs();
 
     if (message.sequence_number == 0) {
@@ -266,14 +282,16 @@ ModeStatusMessage ModeStatusIntegrityValidator::createModeStatusMessage(
 
     message.integrity_version = 1;
     message.integrity_code = calculateIntegrityCode(message);
-    message.integrity_valid = true;
+    message.integrity_valid = hasValidModeAxes(message);
 
     statistics_.messages_transmitted++;
 
     return message;
 }
 
-StatusCode ModeStatusIntegrityValidator::validateReceivedMessage(ModeStatusMessage& message) {
+StatusCode ModeStatusIntegrityValidator::validateReceivedMessage(
+    ModeStatusMessage& message,
+    std::optional<AutopilotMode> active_mode) {
     if (!initialized_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
@@ -374,6 +392,24 @@ StatusCode ModeStatusIntegrityValidator::validateReceivedMessage(ModeStatusMessa
             recordViolation(violation);
             return StatusCode::ERROR_CHECKSUM_MISMATCH;
         }
+    }
+
+    if (!hasValidModeAxes(message, active_mode)) {
+        statistics_.mode_value_errors++;
+        statistics_.total_violations++;
+
+        ModeStatusIntegrityViolation violation;
+        violation.type = ModeStatusIntegrityViolationType::MODE_VALUE_INVALID;
+        violation.source_system_id = message.source_system_id;
+        violation.sequence_number = message.sequence_number;
+        violation.timestamp_ms = message.timestamp_ms;
+        violation.expected_crc = 0;
+        violation.received_crc = message.integrity_code;
+        violation.detection_time = std::chrono::steady_clock::now();
+        violation.description = "Invalid mode axis assignment";
+
+        recordViolation(violation);
+        return StatusCode::ERROR_INVALID_MODE;
     }
 
     // Validate sequence number if enabled
@@ -537,6 +573,24 @@ StatusCode ModeStatusIntegrityValidator::verifyModeConsistency(
     // Verify both messages have valid integrity
     if (!source_message.integrity_valid || !display_message.integrity_valid) {
         return StatusCode::ERROR_INTEGRITY_VIOLATION;
+    }
+
+    if (!hasValidModeAxes(source_message) || !hasValidModeAxes(display_message)) {
+        statistics_.mode_value_errors++;
+        statistics_.total_violations++;
+
+        ModeStatusIntegrityViolation violation;
+        violation.type = ModeStatusIntegrityViolationType::MODE_VALUE_INVALID;
+        violation.source_system_id = source_message.source_system_id;
+        violation.sequence_number = source_message.sequence_number;
+        violation.timestamp_ms = source_message.timestamp_ms;
+        violation.expected_crc = source_message.integrity_code;
+        violation.received_crc = display_message.integrity_code;
+        violation.detection_time = std::chrono::steady_clock::now();
+        violation.description = "Mode status contains invalid axis assignments";
+
+        recordViolation(violation);
+        return StatusCode::ERROR_INVALID_MODE;
     }
 
     // Compare all mode fields

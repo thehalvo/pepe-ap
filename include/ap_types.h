@@ -159,6 +159,30 @@ constexpr AutopilotModeAxes getAutopilotModeAxes(AutopilotMode mode) noexcept {
     return {false, false};
 }
 
+// Armed selections can wait independently. A coupled active mode must
+// control both axes, and the primary mode must be one of the active selections.
+constexpr bool areAutopilotModeAxesValid(
+    AutopilotMode vertical, AutopilotMode lateral,
+    AutopilotMode armed_vertical, AutopilotMode armed_lateral,
+    std::optional<AutopilotMode> primary = std::nullopt) noexcept {
+    const auto vertical_axes = getAutopilotModeAxes(vertical);
+    const auto lateral_axes = getAutopilotModeAxes(lateral);
+    if ((vertical != AutopilotMode::NONE && !vertical_axes.vertical) ||
+        (lateral != AutopilotMode::NONE && !lateral_axes.lateral) ||
+        (armed_vertical != AutopilotMode::NONE && !getAutopilotModeAxes(armed_vertical).vertical) ||
+        (armed_lateral != AutopilotMode::NONE && !getAutopilotModeAxes(armed_lateral).lateral)) {
+        return false;
+    }
+    if (vertical != lateral && (vertical_axes.lateral || lateral_axes.vertical)) {
+        return false;
+    }
+    if (!primary) return true;
+    if (*primary == AutopilotMode::NONE) {
+        return vertical == AutopilotMode::NONE && lateral == AutopilotMode::NONE;
+    }
+    return *primary == vertical || *primary == lateral;
+}
+
 /**
  * @brief Enum for development assurance levels as per DO-178C
  */

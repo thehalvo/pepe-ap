@@ -593,6 +593,51 @@ TEST_F(AFDMFCCCommandInterfaceTest, AFDMPublishesThroughConnectedInterface) {
     ASSERT_EQ(interface->shutdown(), StatusCode::OK);
 }
 
+TEST_F(AFDMFCCCommandInterfaceTest, EnforcesAxisAndCoupledModeRelationships) {
+    RecordProperty("requirements", "SR-AFDM-03");
+    AFDMFCCCommandContext context;
+    context.mode_status_valid = true;
+    context.autopilot_engaged = true;
+    context.flight_director_active = true;
+    context.current_flight_phase = FlightPhase::CRUISE;
+
+    context.active_vertical_mode = AutopilotMode::HEADING_HOLD;
+    context.active_lateral_mode = AutopilotMode::ALTITUDE_HOLD;
+    EXPECT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::ALTITUDE_HOLD, context),
+              StatusCode::ERROR_INVALID_MODE);
+
+    context.active_vertical_mode = AutopilotMode::APPROACH;
+    context.active_lateral_mode = AutopilotMode::HEADING_HOLD;
+    EXPECT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::HEADING_HOLD, context),
+              StatusCode::ERROR_INVALID_MODE);
+
+    context.active_vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    context.active_lateral_mode = AutopilotMode::HEADING_HOLD;
+    context.armed_vertical_mode = AutopilotMode::APPROACH;
+    context.armed_lateral_mode = AutopilotMode::LNAV;
+    ASSERT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::ALTITUDE_HOLD, context),
+              StatusCode::OK);
+
+    AFDMFCCCommandMessage received;
+    ASSERT_EQ(command_interface_.receive(received), StatusCode::OK);
+    EXPECT_EQ(received.active_vertical_mode,
+              static_cast<uint32_t>(AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_EQ(received.active_lateral_mode,
+              static_cast<uint32_t>(AutopilotMode::HEADING_HOLD));
+    EXPECT_EQ(received.armed_vertical_mode,
+              static_cast<uint32_t>(AutopilotMode::APPROACH));
+    EXPECT_EQ(received.armed_lateral_mode,
+              static_cast<uint32_t>(AutopilotMode::LNAV));
+
+    context.active_vertical_mode = AutopilotMode::CLIMB;
+    EXPECT_EQ(command_interface_.publish(
+                  createGuidanceCommands(), AutopilotMode::ALTITUDE_HOLD, context),
+              StatusCode::ERROR_INVALID_MODE);
+}
+
 TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
     RecordProperty("requirements", "FR-FCC-05 IR-FCC-03");
     auto interface = std::make_shared<AFDMFCCCommandInterface>();
@@ -1486,6 +1531,51 @@ TEST_F(AFDMFCCCommandInterfaceTest, RejectsUnownedCommandsAndDuplicateModeOwner)
 
     fcc.setAFDMCommandInterface(nullptr);
     ASSERT_EQ(interface->shutdown(), StatusCode::OK);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, DirectorRejectsConflictingAxesBeforePublishing) {
+    RecordProperty("requirements", "SR-AFDM-03 SR-AFDM-05");
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    ASSERT_EQ(director.processInputs(createValidatedSensorData("axes").state, {}), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
+    const auto current = director.getCurrentState();
+    auto invalid = current;
+    const auto reject = [&] {
+        EXPECT_EQ(director.publishCommandToFCC(createCommands(), current.current_mode, invalid),
+                  StatusCode::ERROR_INVALID_MODE);
+        EXPECT_EQ(director.getLastModeStatusIntegrityStatus(), StatusCode::ERROR_INVALID_MODE);
+        EXPECT_FALSE(director.getLastModeStatusMessage().integrity_valid);
+        EXPECT_EQ(link->getStatistics().published_messages, 0U);
+        EXPECT_EQ(link->getStatistics().rejected_messages, 0U);
+    };
+    invalid.vertical_mode = AutopilotMode::HEADING_HOLD;
+    invalid.lateral_mode = AutopilotMode::ALTITUDE_HOLD;
+    reject();
+    invalid = current;
+    invalid.lateral_mode = AutopilotMode::GO_AROUND;
+    reject();
+    invalid = current;
+    invalid.vertical_mode = AutopilotMode::CLIMB;
+    reject();
+    invalid = current;
+    invalid.armed_lateral_mode = AutopilotMode::ALTITUDE_HOLD;
+    reject();
+    invalid = current;
+    invalid.armed_vertical_mode = AutopilotMode::HEADING_HOLD;
+    reject();
+
+    const auto& statistics = director.getModeStatusIntegrityValidator()->getStatistics();
+    EXPECT_EQ(statistics.mode_value_errors.load(), 5U);
+    EXPECT_EQ(statistics.total_violations.load(), 5U);
+    ASSERT_EQ(director.publishCommandToFCC(createCommands(), current.current_mode, current),
+              StatusCode::OK);
+    EXPECT_EQ(link->getStatistics().published_messages, 1U);
+    EXPECT_TRUE(director.getLastModeStatusMessage().integrity_valid);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, AFDValidatesModeStatusBeforePublication) {
