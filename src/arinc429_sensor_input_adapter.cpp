@@ -1024,14 +1024,18 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     const auto received_at = std::chrono::steady_clock::now();
     const bool invalid_time = word.timestamp == ap::TimePoint{} || word.timestamp > received_at ||
                               word.timestamp < received_at - config_.stale_data_timeout;
-    const bool test_or_fault = word.getSSM() != static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION);
-    if (invalid_time || test_or_fault || !isWordValid(word)) {
+    if (invalid_time || !isWordValid(word)) {
+        const bool test_or_fault = word.getSSM() != static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION);
+        const bool parity_error = !word.validateParity();
+        if (test_or_fault && !invalid_time && !parity_error) {
+            invalidateRateForNonNormalWord(interface_name, word);
+        }
         std::lock_guard<std::mutex> lock(stats_mutex_);
         const auto entry = label_statistics_.find(word.getLabel());
         if (entry != label_statistics_.end()) {
             if (invalid_time) entry->second.stale_data_events.fetch_add(1);
             if (test_or_fault) entry->second.ssm_failures.fetch_add(1);
-            if (!word.validateParity()) entry->second.parity_errors.fetch_add(1);
+            if (parity_error) entry->second.parity_errors.fetch_add(1);
         }
         return;
     }
@@ -1041,6 +1045,45 @@ void ARINC429SensorInputAdapter::processReceivedWord(
 
     updateLabelStatistics(static_cast<ARINC429Label>(label), word);
     updateSensorDataFromWord(interface_name, word);
+}
+
+void ARINC429SensorInputAdapter::invalidateRateForNonNormalWord(
+    const std::string& interface_name,
+    const ARINC429Word& word) {
+    const uint8_t label = word.getLabel();
+    std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+    const auto source = source_sensor_data_.find(interface_name);
+    if (source == source_sensor_data_.end()) {
+        return;
+    }
+
+    SensorDataMapping& mapping = source->second;
+    const auto invalidate_rate = [&word](bool& rate_valid, ap::TimePoint& rate_timestamp) {
+        if (word.timestamp < rate_timestamp) {
+            return;
+        }
+        // A normal word must be strictly newer to restore this component.
+        rate_valid = false;
+        rate_timestamp = word.timestamp;
+    };
+    switch (label) {
+        case static_cast<uint8_t>(ARINC429Label::PITCH_RATE):
+            invalidate_rate(mapping.pitch_rate_from_arinc, mapping.pitch_rate_timestamp);
+            break;
+        case static_cast<uint8_t>(ARINC429Label::ROLL_RATE):
+            invalidate_rate(mapping.roll_rate_from_arinc, mapping.roll_rate_timestamp);
+            break;
+        case static_cast<uint8_t>(ARINC429Label::YAW_RATE):
+            invalidate_rate(mapping.yaw_rate_from_arinc, mapping.yaw_rate_timestamp);
+            break;
+        default:
+            return;
+    }
+
+    mapping.rates_from_arinc = mapping.pitch_rate_from_arinc &&
+                               mapping.roll_rate_from_arinc &&
+                               mapping.yaw_rate_from_arinc;
+    mapping.sensor_data.rates_valid = mapping.rates_from_arinc;
 }
 
 StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
@@ -3053,23 +3096,9 @@ void ARINC429SensorInputAdapter::checkComplianceStatus() {
 }
 
 bool ARINC429SensorInputAdapter::isWordValid(const ARINC429Word& word) const {
-    if (!word.isValid()) {
-        return false;
-    }
-
-    if (config_.enable_data_validation) {
-        if (!word.validateParity()) {
-            return false;
-        }
-
-        uint8_t ssm = word.getSSM();
-        if (ssm == static_cast<uint8_t>(ARINC429SSM::FAILURE_WARNING) ||
-            ssm == static_cast<uint8_t>(ARINC429SSM::NO_COMPUTED_DATA)) {
-            return false;
-        }
-    }
-
-    return true;
+    // Transport accepts functional tests for diagnostics. Operational inputs require normal status.
+    return word.getSSM() == static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION) &&
+           word.isValid();
 }
 
 ap::SensorData ARINC429SensorInputAdapter::assembleSensorData() const {

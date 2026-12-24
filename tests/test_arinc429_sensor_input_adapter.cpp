@@ -595,6 +595,147 @@ TEST_F(ARINC429SensorInputAdapterTest, MapsGpsPositionAndInertialVelocity) {
     ASSERT_EQ(arinc_interface->shutdown(), StatusCode::OK);
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, RejectsNonNormalAngularRatesAndPreservesTimestampOrdering) {
+    RecordProperty("requirements", "FR-SIF-06 FR-SIF-07");
+    using Clock = std::chrono::steady_clock;
+
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = std::chrono::seconds(5);
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary = std::shared_ptr<ARINC429Interface>(createARINC429Interface(bus_config));
+    auto healthy_peer = std::shared_ptr<ARINC429Interface>(createARINC429Interface(bus_config));
+    ASSERT_NE(primary, nullptr);
+    ASSERT_NE(healthy_peer, nullptr);
+    ASSERT_EQ(primary->initialize(), StatusCode::OK);
+    ASSERT_EQ(healthy_peer->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("primary", primary), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("healthy_peer", healthy_peer), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto wait_until = [](auto&& ready) {
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        while (Clock::now() < deadline) {
+            if (ready()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return ready();
+    };
+    const auto make_rate_word = [](ARINC429Label label,
+                                   double value,
+                                   ARINC429SSM ssm,
+                                   Clock::time_point timestamp) {
+        ARINC429Word word;
+        word.setLabel(static_cast<uint8_t>(label));
+        word.setData(ARINC429Interface::encodeFloatToARINC429(
+            static_cast<float>(value)));
+        word.setSSM(static_cast<uint8_t>(ssm));
+        word.calculateParity();
+        word.timestamp = timestamp;
+        return word;
+    };
+    const auto transmit_rate = [&](ARINC429Label label, double value,
+                                   ARINC429SSM status, Clock::time_point timestamp) {
+        const auto before = adapter.getLabelStatistics(label);
+        ASSERT_EQ(primary->transmitWord(make_rate_word(label, value, status, timestamp)),
+                  StatusCode::OK);
+        const bool normal = status == ARINC429SSM::NORMAL_OPERATION;
+        ASSERT_TRUE(wait_until([&] {
+            const auto current = adapter.getLabelStatistics(label);
+            return normal ? current.words_received.load() > before.words_received.load()
+                          : current.ssm_failures.load() > before.ssm_failures.load();
+        }));
+        const auto after = adapter.getLabelStatistics(label);
+        EXPECT_EQ(after.words_received.load(), before.words_received.load() + (normal ? 1 : 0));
+        EXPECT_EQ(after.ssm_failures.load(), before.ssm_failures.load() + (normal ? 0 : 1));
+    };
+    const auto expect_rate = [&](double ap::AircraftState::*field, double expected) {
+        ASSERT_TRUE(wait_until([&] {
+            const auto data = adapter.getValidatedSensorDataForSource("primary");
+            return data && data->state.*field == expected;
+        }));
+    };
+
+    transmit(healthy_peer, 217.0);
+    ASSERT_TRUE(wait_until([&] {
+        return adapter.getValidatedSensorDataForSource("healthy_peer").has_value();
+    }));
+    ASSERT_EQ(primary->transmitAirspeed(215.0), StatusCode::OK);
+    ASSERT_EQ(primary->transmitAltitude(12000.0), StatusCode::OK);
+    ASSERT_EQ(primary->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+    ASSERT_EQ(primary->transmitAngleOfAttack(5.0), StatusCode::OK);
+
+    constexpr auto normal = ARINC429SSM::NORMAL_OPERATION;
+    constexpr auto test = ARINC429SSM::FUNCTIONAL_TEST;
+    constexpr auto pitch = ARINC429Label::PITCH_RATE;
+    ASSERT_NO_FATAL_FAILURE(transmit_rate(ARINC429Label::ROLL_RATE, -2.0, normal, Clock::now()));
+    ASSERT_NO_FATAL_FAILURE(transmit_rate(ARINC429Label::YAW_RATE, 3.0, normal, Clock::now()));
+    const auto first_pitch = Clock::now();
+    ASSERT_NO_FATAL_FAILURE(transmit_rate(pitch, 1.0, test, first_pitch));
+    EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
+    ASSERT_NO_FATAL_FAILURE(transmit_rate(pitch, 9.0, normal,
+                                          first_pitch - std::chrono::milliseconds(1)));
+    EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
+    ASSERT_NO_FATAL_FAILURE(transmit_rate(pitch, 1.0, normal, Clock::now()));
+    ASSERT_NO_FATAL_FAILURE(expect_rate(&ap::AircraftState::pitch_rate, 1.0));
+
+    struct Rate {
+        ARINC429Label label;
+        double ap::AircraftState::*field;
+        double value;
+    };
+    const Rate rates[] = {
+        {pitch, &ap::AircraftState::pitch_rate, 1.0},
+        {ARINC429Label::ROLL_RATE, &ap::AircraftState::roll_rate, -2.0},
+        {ARINC429Label::YAW_RATE, &ap::AircraftState::yaw_rate, 3.0}
+    };
+    for (const auto& rate : rates) {
+        SCOPED_TRACE(static_cast<int>(rate.label));
+        const auto timestamp = Clock::now();
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, rate.value, test, timestamp));
+            EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
+            EXPECT_TRUE(adapter.getValidatedSensorDataForSource("healthy_peer"));
+            EXPECT_TRUE(adapter.getCurrentSensorData().sensor_data.rates_valid);
+        }
+
+        ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, rate.value + 10.0, normal,
+                                              timestamp - std::chrono::milliseconds(1)));
+        EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
+        const double recovered = rate.value + 1.0;
+        const auto recovery = Clock::now();
+        ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, recovered, normal, recovery));
+        ASSERT_NO_FATAL_FAILURE(expect_rate(rate.field, recovered));
+
+        ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, rate.value, test, timestamp));
+        ASSERT_NO_FATAL_FAILURE(expect_rate(rate.field, recovered));
+        const auto before = adapter.getLabelStatistics(rate.label);
+        ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, rate.value, test,
+                                              Clock::now() - std::chrono::seconds(10)));
+        EXPECT_EQ(adapter.getLabelStatistics(rate.label).stale_data_events.load(),
+                  before.stale_data_events.load() + 1);
+        ASSERT_NO_FATAL_FAILURE(expect_rate(rate.field, recovered));
+
+        // Conflicting status at the same acquisition time must fail closed.
+        ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, recovered, test, recovery));
+        EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
+        ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, recovered, normal, recovery));
+        EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
+        ASSERT_NO_FATAL_FAILURE(transmit_rate(rate.label, rate.value, normal, Clock::now()));
+        ASSERT_NO_FATAL_FAILURE(expect_rate(rate.field, rate.value));
+        EXPECT_TRUE(adapter.getValidatedSensorDataForSource("healthy_peer"));
+    }
+    EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(adapter.shutdown(), StatusCode::OK);
+    EXPECT_EQ(primary->shutdown(), StatusCode::OK);
+    EXPECT_EQ(healthy_peer->shutdown(), StatusCode::OK);
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, SendsValidatedChannelInputToFCC) {
     ARINC429SensorInputAdapter::Config adapter_config;
     adapter_config.authoritative_source_priority = {"fcc_primary", "fcc_secondary"};
