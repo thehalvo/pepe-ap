@@ -165,7 +165,8 @@ protected:
             sample.altitude_ft = sample.state.altitude;
             sample.state.attitude.pitch = 2.0 + static_cast<double>(index) * 0.4;
             sample.attitude = sample.state.attitude;
-            sample.state.roll_rate = 0.1 + static_cast<double>(index) * 0.2;
+            // Roll is held constant through the communication loss and recovery.
+            sample.state.roll_rate = 0.0;
             sample.state.vertical_speed = -420.0;
             sample.state.ground_speed = 150.0;
             sample.state.mach_number = 0.24;

@@ -695,8 +695,8 @@ StatusCode AutomatedKalmanFilterTuner::performAutomatedTuning(
     
     // Get current noise matrices
     // Note: In practice, these would be retrieved from the filter
-    int state_size = 19;  // From KalmanFilter implementation
-    int meas_size = 13;
+    int state_size = KalmanFilter::STATE_SIZE;
+    int meas_size = KalmanFilter::MEASUREMENT_SIZE;
     
     Eigen::MatrixXd Q = Eigen::MatrixXd::Identity(state_size, state_size) * 0.01;
     Eigen::MatrixXd R = Eigen::MatrixXd::Identity(meas_size, meas_size) * 0.1;

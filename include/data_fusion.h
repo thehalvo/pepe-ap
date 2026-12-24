@@ -68,15 +68,16 @@ public:
  * - Timing constraints (40Hz update rate, <50ms latency)
  * - Redundancy management and data quality assessment
  * 
- * State vector: [position(3), velocity(3), attitude_q(4), bias_gyro(3), bias_accel(3)]
- * Total: 16 states
+ * State vector: [position(3), velocity(3), attitude_q(4), bias_gyro(3),
+ * bias_accel(3), air data(4), magnetic heading(1), angular rates(3)]
+ * Total: 24 states
  * 
  * DAL: B (hazardous failure condition)
  */
 class KalmanFilter : public DataFusionFilter {
 public:
-    static constexpr int STATE_SIZE = 16;
-    static constexpr int MEASUREMENT_SIZE = 19;
+    static constexpr int STATE_SIZE = 24;
+    static constexpr int MEASUREMENT_SIZE = 20;
     static constexpr double MAX_UPDATE_INTERVAL = 0.1; // 100ms max between updates
     static constexpr double MIN_UPDATE_INTERVAL = 0.001; // 1ms min between updates
     static constexpr double FAULT_DETECTION_THRESHOLD = 3.0; // 3-sigma fault detection
@@ -92,13 +93,13 @@ public:
     
     /**
      * @brief Set process noise covariance matrix
-     * @param Q Process noise covariance matrix (16x16)
+     * @param Q Process noise covariance matrix (24x24)
      */
     void setProcessNoiseMatrix(const Eigen::MatrixXd& Q);
     
     /**
      * @brief Set measurement noise covariance matrix
-     * @param R Measurement noise covariance matrix (19x19)
+     * @param R Measurement noise covariance matrix (20x20)
      */
     void setMeasurementNoiseMatrix(const Eigen::MatrixXd& R);
     
@@ -206,12 +207,12 @@ public:
 
 private:
     // Kalman filter matrices
-    Eigen::VectorXd x_;           // State vector (16x1)
-    Eigen::MatrixXd P_;           // Error covariance matrix (16x16)
-    Eigen::MatrixXd Q_;           // Process noise covariance (16x16)
-    Eigen::MatrixXd R_;           // Measurement noise covariance (13x13)
-    Eigen::MatrixXd F_;           // State transition matrix (16x16)
-    Eigen::MatrixXd H_;           // Observation matrix (13x16)
+    Eigen::VectorXd x_;           // State vector (24x1)
+    Eigen::MatrixXd P_;           // Error covariance matrix (24x24)
+    Eigen::MatrixXd Q_;           // Process noise covariance (24x24)
+    Eigen::MatrixXd R_;           // Measurement noise covariance (20x20)
+    Eigen::MatrixXd F_;           // State transition matrix (24x24)
+    Eigen::MatrixXd H_;           // Observation matrix (20x24)
     
     // Filter state
     AircraftState filtered_state_;
@@ -241,8 +242,6 @@ private:
     std::vector<double> angular_rate_history_;
     std::vector<double> innovation_magnitude_history_;
     
-    // Last measured angular rates for prediction step
-    double last_wx_, last_wy_, last_wz_;
     bool gps_available_;
     bool gps_position_initialized_;
     bool velocity_initialized_;
@@ -289,13 +288,14 @@ private:
     // Measurement vector indices for coupling reference
     enum MeasurementIndex {
         MEAS_PITCH = 0, MEAS_ROLL = 1, MEAS_YAW = 2,
-        MEAS_P = 3, MEAS_Q = 4, MEAS_R = 5,
+        MEAS_ROLL_RATE = 3, MEAS_PITCH_RATE = 4, MEAS_YAW_RATE = 5,
         MEAS_AIRSPEED = 6, MEAS_ALTITUDE = 7,
         MEAS_AOA = 8, MEAS_SIDESLIP = 9,
         MEAS_AX = 10, MEAS_AY = 11, MEAS_AZ = 12,
         MEAS_POSITION_X = 13, MEAS_POSITION_Y = 14,
         MEAS_POSITION_Z = 15, MEAS_VELOCITY_X = 16,
-        MEAS_VELOCITY_Y = 17, MEAS_VELOCITY_Z = 18
+        MEAS_VELOCITY_Y = 17, MEAS_VELOCITY_Z = 18,
+        MEAS_HEADING = 19
     };
     
     // State vector indices
@@ -304,7 +304,9 @@ private:
         VEL_X = 3, VEL_Y = 4, VEL_Z = 5,
         QUAT_W = 6, QUAT_X = 7, QUAT_Y = 8, QUAT_Z = 9,
         BIAS_GX = 10, BIAS_GY = 11, BIAS_GZ = 12,
-        BIAS_AX = 13, BIAS_AY = 14, BIAS_AZ = 15
+        BIAS_AX = 13, BIAS_AY = 14, BIAS_AZ = 15,
+        AIRSPEED = 16, ALTITUDE = 17, AOA = 18, SIDESLIP = 19,
+        HEADING = 20, RATE_ROLL = 21, RATE_PITCH = 22, RATE_YAW = 23
     };
     
     // Sensor fault flags

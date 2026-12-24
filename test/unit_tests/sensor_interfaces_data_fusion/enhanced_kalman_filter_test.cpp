@@ -3,6 +3,8 @@
 #include "data_fusion.h"
 #include "sensor_coordinate_transform.h"
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <thread>
 
 namespace ap {
@@ -29,6 +31,7 @@ protected:
         valid_sensor_data_.attitude_valid = true;
         valid_sensor_data_.rates_valid = true;
         valid_sensor_data_.aoa_valid = true;
+        valid_sensor_data_.sideslip_valid = true;
         valid_sensor_data_.gps_valid = true;
         
         valid_sensor_data_.state.attitude.pitch = 5.0;    // degrees
@@ -118,6 +121,183 @@ TEST_F(EnhancedKalmanFilterTest, ValidSensorDataUpdateTest) {
     EXPECT_EQ(1, metrics.total_updates);
     EXPECT_GT(metrics.last_update_latency_ms, 0.0);
     EXPECT_LT(metrics.last_update_latency_ms, 50.0); // Should meet timing requirement
+}
+
+TEST_F(EnhancedKalmanFilterTest, FiltersAirDataRatesAndMagneticHeadingWithoutVelocity) {
+    RecordProperty("requirements", "FR-SIF-05");
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->initialize());
+    KalmanFilter::DynamicAdjustmentConfig config;
+    config.enable_aoa_sideslip_coupling = false;
+    kalman_filter_->setDynamicAdjustmentConfig(config);
+
+    SensorData first = valid_sensor_data_;
+    first.gps_valid = false;
+    first.inertial_velocity_valid = false;
+    first.state.heading = 70.0;
+    first.state.sensor_status.aoa_primary_sensor_id = "probe_alpha";
+    first.state.velocity_x = std::numeric_limits<double>::quiet_NaN();
+    first.state.velocity_y = std::numeric_limits<double>::quiet_NaN();
+    first.state.velocity_z = std::numeric_limits<double>::quiet_NaN();
+    first.state.position_x = std::numeric_limits<double>::quiet_NaN();
+    first.state.position_y = std::numeric_limits<double>::quiet_NaN();
+
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(first));
+    const AircraftState initial_state = kalman_filter_->getFilteredState();
+    EXPECT_DOUBLE_EQ(initial_state.airspeed, first.state.airspeed);
+    EXPECT_DOUBLE_EQ(initial_state.altitude, first.state.altitude);
+    EXPECT_DOUBLE_EQ(initial_state.angle_of_attack, first.state.angle_of_attack);
+    EXPECT_DOUBLE_EQ(initial_state.sideslip_angle, first.state.sideslip_angle);
+    EXPECT_DOUBLE_EQ(initial_state.heading, first.state.heading);
+    EXPECT_DOUBLE_EQ(initial_state.roll_rate, first.state.roll_rate);
+    EXPECT_DOUBLE_EQ(initial_state.pitch_rate, first.state.pitch_rate);
+    EXPECT_DOUBLE_EQ(initial_state.yaw_rate, first.state.yaw_rate);
+
+    SensorData next = first;
+    next.timestamp = std::chrono::steady_clock::now();
+    next.state.airspeed = 190.0;
+    next.state.altitude = 6000.0;
+    next.state.angle_of_attack = 12.0;
+    next.state.sideslip_angle = -5.0;
+    next.state.heading = 120.0;
+    next.state.attitude.pitch = 5.4;
+    next.state.attitude.roll = 1.7;
+    next.state.attitude.yaw = 45.4;
+    next.state.pitch_rate = 5.0;
+    next.state.roll_rate = -4.0;
+    next.state.yaw_rate = 3.0;
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(next));
+
+    const AircraftState filtered_state = kalman_filter_->getFilteredState();
+    EXPECT_GT(filtered_state.airspeed, initial_state.airspeed);
+    EXPECT_LT(filtered_state.airspeed, next.state.airspeed);
+    EXPECT_GT(filtered_state.altitude, initial_state.altitude);
+    EXPECT_LT(filtered_state.altitude, next.state.altitude);
+    EXPECT_GT(filtered_state.angle_of_attack, initial_state.angle_of_attack);
+    EXPECT_LT(filtered_state.angle_of_attack, next.state.angle_of_attack);
+    EXPECT_GT(filtered_state.sideslip_angle, next.state.sideslip_angle);
+    EXPECT_LT(filtered_state.sideslip_angle, initial_state.sideslip_angle);
+    EXPECT_GT(filtered_state.heading, initial_state.heading);
+    EXPECT_LT(filtered_state.heading, next.state.heading);
+    EXPECT_GT(filtered_state.pitch_rate, initial_state.pitch_rate);
+    EXPECT_LT(filtered_state.pitch_rate, next.state.pitch_rate);
+    EXPECT_GT(filtered_state.roll_rate, next.state.roll_rate);
+    EXPECT_LT(filtered_state.roll_rate, initial_state.roll_rate);
+    EXPECT_GT(filtered_state.yaw_rate, initial_state.yaw_rate);
+    EXPECT_LT(filtered_state.yaw_rate, next.state.yaw_rate);
+    EXPECT_GT(filtered_state.attitude.pitch, initial_state.attitude.pitch);
+    EXPECT_LT(filtered_state.attitude.pitch, next.state.attitude.pitch);
+    EXPECT_LT(filtered_state.attitude.roll, initial_state.attitude.roll);
+    EXPECT_GT(filtered_state.attitude.roll, next.state.attitude.roll);
+    EXPECT_GT(filtered_state.attitude.yaw, initial_state.attitude.yaw);
+    EXPECT_LT(filtered_state.attitude.yaw, next.state.attitude.yaw);
+    EXPECT_NEAR(filtered_state.bank_angle, filtered_state.attitude.roll, 1.0e-9);
+    EXPECT_EQ("probe_alpha", filtered_state.sensor_status.aoa_primary_sensor_id);
+}
+
+TEST_F(EnhancedKalmanFilterTest, WrapsAttitudeYawAndMagneticHeadingInnovations) {
+    RecordProperty("requirements", "FR-SIF-05");
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->initialize());
+    SensorData first = valid_sensor_data_;
+    first.gps_valid = false;
+    first.inertial_velocity_valid = false;
+    first.state.attitude.yaw = 359.0;
+    first.state.heading = 359.0;
+    first.state.pitch_rate = 0.0;
+    first.state.roll_rate = 0.0;
+    first.state.yaw_rate = 0.0;
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(first));
+
+    SensorData next = first;
+    next.timestamp = std::chrono::steady_clock::now();
+    next.state.attitude.yaw = 1.0;
+    next.state.heading = 1.0;
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(next));
+
+    const AircraftState filtered_state = kalman_filter_->getFilteredState();
+    EXPECT_LT(std::abs(std::remainder(filtered_state.attitude.yaw, 360.0)), 2.0);
+    EXPECT_LT(std::abs(std::remainder(filtered_state.heading, 360.0)), 2.0);
+}
+
+TEST_F(EnhancedKalmanFilterTest, OptionalAirDataDropoutRecoversAndKeepsSourceStatus) {
+    RecordProperty("requirements", "FR-SIF-05");
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->initialize());
+    KalmanFilter::DynamicAdjustmentConfig config;
+    config.enable_aoa_sideslip_coupling = false;
+    kalman_filter_->setDynamicAdjustmentConfig(config);
+
+    SensorData missing = valid_sensor_data_;
+    missing.gps_valid = false;
+    missing.inertial_velocity_valid = false;
+    missing.aoa_valid = false;
+    missing.sideslip_valid = false;
+    missing.state.angle_of_attack = std::numeric_limits<double>::quiet_NaN();
+    missing.state.sideslip_angle = std::numeric_limits<double>::quiet_NaN();
+    missing.state.sensor_status.aoa_primary_valid = false;
+    missing.state.sensor_status.aoa_secondary_valid = false;
+    missing.state.sensor_status.aoa_computed_valid = false;
+    missing.state.sensor_status.any_aoa_valid = false;
+    missing.state.sensor_status.all_aoa_invalid = true;
+    missing.state.sensor_status.aoa_primary_sensor_id = "probe_alpha";
+
+    for (int i = 0; i < 3; ++i) {
+        missing.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(StatusCode::OK, kalman_filter_->update(missing));
+    }
+    const AircraftState missing_state = kalman_filter_->getFilteredState();
+    EXPECT_FALSE(missing_state.sensor_status.any_aoa_valid);
+    EXPECT_TRUE(missing_state.sensor_status.all_aoa_invalid);
+    EXPECT_EQ("probe_alpha", missing_state.sensor_status.aoa_primary_sensor_id);
+
+    SensorData restored = missing;
+    restored.timestamp = std::chrono::steady_clock::now();
+    restored.aoa_valid = true;
+    restored.sideslip_valid = true;
+    restored.state.angle_of_attack = 12.0;
+    restored.state.sideslip_angle = -4.0;
+    restored.state.sensor_status.aoa_primary_valid = true;
+    restored.state.sensor_status.any_aoa_valid = true;
+    restored.state.sensor_status.all_aoa_invalid = false;
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(restored));
+
+    const AircraftState recovered_state = kalman_filter_->getFilteredState();
+    EXPECT_GT(recovered_state.angle_of_attack, missing_state.angle_of_attack);
+    EXPECT_LT(recovered_state.angle_of_attack, restored.state.angle_of_attack);
+    EXPECT_LT(recovered_state.sideslip_angle, missing_state.sideslip_angle);
+    EXPECT_GT(recovered_state.sideslip_angle, restored.state.sideslip_angle);
+    EXPECT_TRUE(recovered_state.sensor_status.any_aoa_valid);
+    EXPECT_FALSE(recovered_state.sensor_status.all_aoa_invalid);
+}
+
+TEST_F(EnhancedKalmanFilterTest, MeasurementCovarianceControlsCorrectionWeight) {
+    RecordProperty("requirements", "FR-SIF-05");
+    KalmanFilter trusted_measurement_filter;
+    KalmanFilter trusted_prediction_filter;
+    ASSERT_EQ(StatusCode::OK, trusted_measurement_filter.initialize());
+    ASSERT_EQ(StatusCode::OK, trusted_prediction_filter.initialize());
+
+    Eigen::MatrixXd low_noise = Eigen::MatrixXd::Identity(
+        KalmanFilter::MEASUREMENT_SIZE, KalmanFilter::MEASUREMENT_SIZE) * 0.01;
+    Eigen::MatrixXd high_noise = Eigen::MatrixXd::Identity(
+        KalmanFilter::MEASUREMENT_SIZE, KalmanFilter::MEASUREMENT_SIZE) * 100.0;
+    trusted_measurement_filter.setMeasurementNoiseMatrix(low_noise);
+    trusted_prediction_filter.setMeasurementNoiseMatrix(high_noise);
+
+    SensorData first = valid_sensor_data_;
+    first.gps_valid = false;
+    first.inertial_velocity_valid = false;
+    ASSERT_EQ(StatusCode::OK, trusted_measurement_filter.update(first));
+    ASSERT_EQ(StatusCode::OK, trusted_prediction_filter.update(first));
+
+    SensorData next = first;
+    next.timestamp = std::chrono::steady_clock::now();
+    next.state.airspeed = 200.0;
+    ASSERT_EQ(StatusCode::OK, trusted_measurement_filter.update(next));
+    ASSERT_EQ(StatusCode::OK, trusted_prediction_filter.update(next));
+
+    const double trusted_speed = trusted_measurement_filter.getFilteredState().airspeed;
+    const double conservative_speed = trusted_prediction_filter.getFilteredState().airspeed;
+    EXPECT_GT(trusted_speed, conservative_speed + 30.0);
+    EXPECT_NEAR(trusted_speed, next.state.airspeed, 0.1);
 }
 
 TEST_F(EnhancedKalmanFilterTest, FusesGpsPositionWithInertialVelocity) {

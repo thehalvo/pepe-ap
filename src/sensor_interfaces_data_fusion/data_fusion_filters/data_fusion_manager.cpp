@@ -817,8 +817,8 @@ AircraftState DataFusionManager::combineStates(
 
     combined.attitude.pitch = fuse_linear(
         [](const AircraftState& state) { return state.attitude.pitch; }, 2.0);
-    combined.attitude.roll = fuse_linear(
-        [](const AircraftState& state) { return state.attitude.roll; }, 2.0);
+    combined.attitude.roll = std::remainder(fuse_circular(
+        [](const AircraftState& state) { return state.attitude.roll; }, 2.0), 360.0);
     combined.attitude.yaw = fuse_circular(
         [](const AircraftState& state) { return state.attitude.yaw; }, 2.0);
     combined.pitch_rate = fuse_linear(

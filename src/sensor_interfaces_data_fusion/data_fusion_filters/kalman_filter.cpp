@@ -8,7 +8,21 @@
 
 namespace ap {
 
-constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
+namespace {
+
+double wrapAngleRadians(double angle) {
+    return std::remainder(angle, 2.0 * M_PI);
+}
+
+double normalizeHeadingDegrees(double heading) {
+    heading = std::fmod(heading, 360.0);
+    if (heading < 0.0) {
+        heading += 360.0;
+    }
+    return heading;
+}
+
+}
 
 KalmanFilter::KalmanFilter()
     : x_(STATE_SIZE),
@@ -74,10 +88,6 @@ KalmanFilter::KalmanFilter()
     temperature_history_.reserve(TEMPERATURE_HISTORY_SIZE);
     temperature_timestamps_.reserve(TEMPERATURE_HISTORY_SIZE);
     
-    // Initialize last angular rates
-    last_wx_ = 0.0;
-    last_wy_ = 0.0;
-    last_wz_ = 0.0;
     gps_available_ = false;
     gps_position_initialized_ = false;
     velocity_initialized_ = false;
@@ -106,6 +116,12 @@ StatusCode KalmanFilter::initialize() {
     P_.block<4,4>(QUAT_W, QUAT_W) *= 0.1;     // Attitude uncertainty: 0.1rad²
     P_.block<3,3>(BIAS_GX, BIAS_GX) *= 0.01;  // Gyro bias uncertainty: 0.01(rad/s)²
     P_.block<3,3>(BIAS_AX, BIAS_AX) *= 0.1;   // Accel bias uncertainty: 0.1(m/s²)²
+    P_(AIRSPEED, AIRSPEED) = 9.0;
+    P_(ALTITUDE, ALTITUDE) = 100.0;
+    P_(AOA, AOA) = 0.1;
+    P_(SIDESLIP, SIDESLIP) = 0.1;
+    P_(HEADING, HEADING) = 0.1;
+    P_.block<3, 3>(RATE_ROLL, RATE_ROLL) = Eigen::Matrix3d::Identity() * 0.1;
     
     // Reset performance metrics
     metrics_.total_updates = 0;
@@ -117,9 +133,6 @@ StatusCode KalmanFilter::initialize() {
     latency_history_.clear();
     innovation_history_.clear();
     sensor_fault_status_ = 0;
-    last_wx_ = 0.0;
-    last_wy_ = 0.0;
-    last_wz_ = 0.0;
     gps_available_ = false;
     gps_position_initialized_ = false;
     velocity_initialized_ = false;
@@ -267,6 +280,17 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
         if (quat_norm > 1e-6) {
             x_.segment<4>(QUAT_W) /= quat_norm;
         }
+
+        x_(AIRSPEED) = sensor_data.state.airspeed;
+        x_(ALTITUDE) = sensor_data.state.altitude;
+        x_(AOA) = sensor_data.aoa_valid
+            ? sensor_data.state.angle_of_attack * M_PI / 180.0 : 0.0;
+        x_(SIDESLIP) = sensor_data.sideslip_valid
+            ? sensor_data.state.sideslip_angle * M_PI / 180.0 : 0.0;
+        x_(HEADING) = sensor_data.state.heading * M_PI / 180.0;
+        x_(RATE_ROLL) = sensor_data.state.roll_rate * M_PI / 180.0;
+        x_(RATE_PITCH) = sensor_data.state.pitch_rate * M_PI / 180.0;
+        x_(RATE_YAW) = sensor_data.state.yaw_rate * M_PI / 180.0;
         
         // Initialize sensor bias states from the acceleration observation model
         x_.segment<3>(BIAS_GX).setZero();
@@ -348,11 +372,10 @@ void KalmanFilter::predict(double dt) {
     // Quaternion prediction using angular rates (proper integration)
     double qw = x_(QUAT_W), qx = x_(QUAT_X), qy = x_(QUAT_Y), qz = x_(QUAT_Z);
     
-    // Angular rates come from measurements, not states
-    // Use last measured angular rates with bias correction for prediction
-    double wx = last_wx_ - x_(BIAS_GX);
-    double wy = last_wy_ - x_(BIAS_GY);
-    double wz = last_wz_ - x_(BIAS_GZ);
+    // Correct filtered body rates for gyro bias before attitude prediction
+    double wx = x_(RATE_ROLL) - x_(BIAS_GX);
+    double wy = x_(RATE_PITCH) - x_(BIAS_GY);
+    double wz = x_(RATE_YAW) - x_(BIAS_GZ);
     
     // Quaternion derivative: dq/dt = 0.5 * Omega(w) * q
     double qw_dot = 0.5 * (-qx * wx - qy * wy - qz * wz);
@@ -398,6 +421,7 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
 
     // Create observation matrix
     H_ = createObservationMatrix();
+    Eigen::MatrixXd measurement_noise = R_;
 
     const bool position_measurement_available = sensor_data.gps_valid;
     const bool velocity_measurement_available =
@@ -408,9 +432,10 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
         const int velocity_measurement = MEAS_VELOCITY_X + axis;
         H_.row(position_measurement).setZero();
         H_.row(velocity_measurement).setZero();
-        R_(position_measurement, position_measurement) = 1.0e12;
-        R_(velocity_measurement, velocity_measurement) = 1.0e12;
-        if (position_measurement_available) {
+        measurement_noise(position_measurement, position_measurement) = 1.0e12;
+        measurement_noise(velocity_measurement, velocity_measurement) = 1.0e12;
+        if (position_measurement_available &&
+            (axis < 2 || sensor_data.state.position_ecef_valid)) {
             H_(position_measurement, POS_X + axis) = 1.0;
             const double horizontal_sigma =
                 sensor_data.gps_horizontal_accuracy_valid &&
@@ -420,33 +445,65 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
                     : 10.0;
             const double vertical_sigma = std::max(10.0, horizontal_sigma);
             const double sigma = axis == 2 ? vertical_sigma : horizontal_sigma;
-            R_(position_measurement, position_measurement) = sigma * sigma;
+            measurement_noise(position_measurement, position_measurement) = sigma * sigma;
         }
         if (velocity_measurement_available) {
             H_(velocity_measurement, VEL_X + axis) = 1.0;
-            R_(velocity_measurement, velocity_measurement) = 1.0;
+            measurement_noise(velocity_measurement, velocity_measurement) = 1.0;
         }
     }
-    if (filtered_state_.position_ecef_valid) {
-        H_.row(MEAS_ALTITUDE).setZero();
-        R_(MEAS_ALTITUDE, MEAS_ALTITUDE) = 1.0e12;
+    if (!sensor_data.aoa_valid) {
         H_.row(MEAS_AOA).setZero();
+        measurement_noise.row(MEAS_AOA).setZero();
+        measurement_noise.col(MEAS_AOA).setZero();
+        measurement_noise(MEAS_AOA, MEAS_AOA) = 1.0e12;
+    }
+    if (!sensor_data.sideslip_valid) {
         H_.row(MEAS_SIDESLIP).setZero();
+        measurement_noise.row(MEAS_SIDESLIP).setZero();
+        measurement_noise.col(MEAS_SIDESLIP).setZero();
+        measurement_noise(MEAS_SIDESLIP, MEAS_SIDESLIP) = 1.0e12;
     }
 
     // Apply AoA sideslip aerodynamic coupling per DR-SIF-01
     if (dynamic_config_.enable_aoa_sideslip_coupling &&
-        !filtered_state_.position_ecef_valid) {
+        sensor_data.aoa_valid && sensor_data.sideslip_valid) {
         applyAoaSideslipCoupling(H_, sensor_data);
         updateCouplingMetrics(sensor_data);
     }
 
     // Calculate innovation: y = z - H * x
-    Eigen::VectorXd y = z - H_ * x_;
+    Eigen::VectorXd expected_measurement = H_ * x_;
+    const double qw = x_(QUAT_W);
+    const double qx = x_(QUAT_X);
+    const double qy = x_(QUAT_Y);
+    const double qz = x_(QUAT_Z);
+    expected_measurement(MEAS_PITCH) = std::asin(std::clamp(
+        2.0 * (qw * qy - qz * qx), -1.0, 1.0));
+    expected_measurement(MEAS_ROLL) = std::atan2(
+        2.0 * (qw * qx + qy * qz),
+        1.0 - 2.0 * (qx * qx + qy * qy));
+    expected_measurement(MEAS_YAW) = std::atan2(
+        2.0 * (qw * qz + qx * qy),
+        1.0 - 2.0 * (qy * qy + qz * qz));
+    Eigen::VectorXd y = z - expected_measurement;
+    y(MEAS_PITCH) = wrapAngleRadians(y(MEAS_PITCH));
+    y(MEAS_ROLL) = wrapAngleRadians(y(MEAS_ROLL));
+    y(MEAS_YAW) = wrapAngleRadians(y(MEAS_YAW));
+    y(MEAS_AOA) = wrapAngleRadians(y(MEAS_AOA));
+    y(MEAS_SIDESLIP) = wrapAngleRadians(y(MEAS_SIDESLIP));
+    y(MEAS_HEADING) = wrapAngleRadians(y(MEAS_HEADING));
+
+    if (!sensor_data.aoa_valid) {
+        y(MEAS_AOA) = 0.0;
+    }
+    if (!sensor_data.sideslip_valid) {
+        y(MEAS_SIDESLIP) = 0.0;
+    }
     
     // Reuse one covariance factorization for the fault check, gain and innovation metric.
     const Eigen::MatrixXd projected_covariance = H_ * P_;
-    const Eigen::MatrixXd S = projected_covariance * H_.transpose() + R_;
+    const Eigen::MatrixXd S = projected_covariance * H_.transpose() + measurement_noise;
     AP_REQUIREMENT_TRACE("SENSOR-3.1", "Sensor fault detection within 200ms requirement");
     const auto detection_start = std::chrono::steady_clock::now();
     const Eigen::LDLT<Eigen::MatrixXd> innovation_factor(S);
@@ -489,11 +546,6 @@ StatusCode KalmanFilter::correct(const SensorData& sensor_data) {
         innovation_history_.erase(innovation_history_.begin());
     }
     
-    // Update last measured angular rates for next prediction step
-    last_wx_ = sensor_data.state.pitch_rate * M_PI / 180.0;
-    last_wy_ = sensor_data.state.roll_rate * M_PI / 180.0;
-    last_wz_ = sensor_data.state.yaw_rate * M_PI / 180.0;
-    
     return StatusCode::OK;
 }
 
@@ -504,16 +556,19 @@ bool KalmanFilter::validateSensorData(const SensorData& sensor_data) {
         return false;
     }
     const auto& state = sensor_data.state;
-    const auto measurements = {
+    const auto required_measurements = {
         state.airspeed, state.altitude, state.attitude.pitch, state.attitude.roll,
-        state.attitude.yaw, state.pitch_rate, state.roll_rate, state.yaw_rate,
-        state.angle_of_attack, state.sideslip_angle, state.nx, state.ny, state.nz};
-    if (!std::all_of(measurements.begin(), measurements.end(),
+        state.attitude.yaw, state.heading, state.pitch_rate, state.roll_rate,
+        state.yaw_rate, state.nx, state.ny, state.nz};
+    if (!std::all_of(required_measurements.begin(), required_measurements.end(),
                      [](double value) { return std::isfinite(value); }) ||
+        (sensor_data.aoa_valid && !std::isfinite(state.angle_of_attack)) ||
+        (sensor_data.sideslip_valid && !std::isfinite(state.sideslip_angle)) ||
         (sensor_data.gps_valid &&
          (!std::isfinite(state.position_x) || !std::isfinite(state.position_y) ||
           (state.position_ecef_valid && !std::isfinite(state.position_z)))) ||
-        ((sensor_data.inertial_velocity_valid || sensor_data.gps_valid) &&
+        ((sensor_data.inertial_velocity_valid ||
+          (sensor_data.gps_valid && !state.position_ecef_valid)) &&
          (!std::isfinite(state.velocity_x) || !std::isfinite(state.velocity_y) ||
           !std::isfinite(state.velocity_z)))) {
         return false;
@@ -544,7 +599,7 @@ bool KalmanFilter::validateSensorData(const SensorData& sensor_data) {
     }
     
     // AoA limits for stall protection coordination
-    if (abs(sensor_data.state.angle_of_attack) > 45.0) {
+    if (sensor_data.aoa_valid && abs(sensor_data.state.angle_of_attack) > 45.0) {
         return false; // AoA out of reasonable range
     }
     
@@ -564,11 +619,12 @@ void KalmanFilter::detectSensorFaults(const Eigen::VectorXd& normalized_innovati
     double threshold_sq = FAULT_DETECTION_THRESHOLD * FAULT_DETECTION_THRESHOLD;
     double critical_threshold_sq = 9.0;  // 3-sigma for critical sensors
     
-    // Measurement indices: [pitch, roll, yaw, p, q, r, airspeed, altitude, aoa, sideslip, ax, ay, az]
-    
     // Attitude fault detection (critical for flight safety)
     double attitude_chi_sq = normalized_innovation.segment<3>(0).squaredNorm();
-    if (attitude_chi_sq > critical_threshold_sq) {
+    const double heading_chi_sq = normalized_innovation(MEAS_HEADING) *
+                                  normalized_innovation(MEAS_HEADING);
+    if (attitude_chi_sq > critical_threshold_sq ||
+        heading_chi_sq > critical_threshold_sq) {
         sensor_fault_status_ |= FAULT_ATTITUDE;
     }
     
@@ -689,28 +745,34 @@ void KalmanFilter::updatePerformanceMetrics(double latency_ms) {
 Eigen::VectorXd KalmanFilter::createMeasurementVector(const SensorData& sensor_data) {
     Eigen::VectorXd z(MEASUREMENT_SIZE);
     
-    // Measurement vector: [pitch, roll, yaw, p, q, r, airspeed, altitude, aoa, sideslip, ax, ay, az]
-    z(0) = sensor_data.state.attitude.pitch * M_PI / 180.0;
-    z(1) = sensor_data.state.attitude.roll * M_PI / 180.0;
-    z(2) = sensor_data.state.attitude.yaw * M_PI / 180.0;
-    z(3) = sensor_data.state.pitch_rate * M_PI / 180.0;
-    z(4) = sensor_data.state.roll_rate * M_PI / 180.0;
-    z(5) = sensor_data.state.yaw_rate * M_PI / 180.0;
-    z(6) = sensor_data.state.airspeed * METERS_PER_SECOND_PER_KNOT;
-    z(7) = sensor_data.state.altitude;
-    z(8) = sensor_data.state.angle_of_attack * M_PI / 180.0;
-    z(9) = sensor_data.state.sideslip_angle * M_PI / 180.0;
-    z(10) = sensor_data.state.nx * 9.81;  // Convert g to m/s²
-    z(11) = sensor_data.state.ny * 9.81;
-    z(12) = sensor_data.state.nz * 9.81;
+    z(MEAS_PITCH) = sensor_data.state.attitude.pitch * M_PI / 180.0;
+    z(MEAS_ROLL) = sensor_data.state.attitude.roll * M_PI / 180.0;
+    z(MEAS_YAW) = sensor_data.state.attitude.yaw * M_PI / 180.0;
+    z(MEAS_ROLL_RATE) = sensor_data.state.roll_rate * M_PI / 180.0;
+    z(MEAS_PITCH_RATE) = sensor_data.state.pitch_rate * M_PI / 180.0;
+    z(MEAS_YAW_RATE) = sensor_data.state.yaw_rate * M_PI / 180.0;
+    z(MEAS_AIRSPEED) = sensor_data.state.airspeed;
+    z(MEAS_ALTITUDE) = sensor_data.state.altitude;
+    z(MEAS_AOA) = sensor_data.aoa_valid
+        ? sensor_data.state.angle_of_attack * M_PI / 180.0 : 0.0;
+    z(MEAS_SIDESLIP) = sensor_data.sideslip_valid
+        ? sensor_data.state.sideslip_angle * M_PI / 180.0 : 0.0;
+    z(MEAS_AX) = sensor_data.state.nx * 9.81;
+    z(MEAS_AY) = sensor_data.state.ny * 9.81;
+    z(MEAS_AZ) = sensor_data.state.nz * 9.81;
+    z(MEAS_HEADING) = sensor_data.state.heading * M_PI / 180.0;
 
-    z(MEAS_POSITION_X) = sensor_data.state.position_x;
-    z(MEAS_POSITION_Y) = sensor_data.state.position_y;
-    z(MEAS_POSITION_Z) = sensor_data.state.position_ecef_valid
-        ? sensor_data.state.position_z
-        : sensor_data.state.altitude;
+    z(MEAS_POSITION_X) = sensor_data.gps_valid
+        ? sensor_data.state.position_x : 0.0;
+    z(MEAS_POSITION_Y) = sensor_data.gps_valid
+        ? sensor_data.state.position_y : 0.0;
+    z(MEAS_POSITION_Z) = sensor_data.gps_valid && sensor_data.state.position_ecef_valid
+        ? sensor_data.state.position_z : 0.0;
 
-    if (sensor_data.inertial_velocity_valid &&
+    const bool velocity_measurement_available =
+        sensor_data.inertial_velocity_valid ||
+        (sensor_data.gps_valid && !sensor_data.state.position_ecef_valid);
+    if (velocity_measurement_available && sensor_data.inertial_velocity_valid &&
         filtered_state_.position_ecef_valid) {
         const double latitude = sensor_data.state.position_ecef_valid &&
                                         std::isfinite(sensor_data.state.position.latitude) &&
@@ -739,46 +801,45 @@ Eigen::VectorXd KalmanFilter::createMeasurementVector(const SensorData& sensor_d
             z(MEAS_VELOCITY_Y) = 0.0;
             z(MEAS_VELOCITY_Z) = 0.0;
         }
-    } else {
+    } else if (velocity_measurement_available) {
         z(MEAS_VELOCITY_X) = sensor_data.state.velocity_x;
         z(MEAS_VELOCITY_Y) = sensor_data.state.velocity_y;
         z(MEAS_VELOCITY_Z) = sensor_data.state.velocity_z;
+    } else {
+        z(MEAS_VELOCITY_X) = 0.0;
+        z(MEAS_VELOCITY_Y) = 0.0;
+        z(MEAS_VELOCITY_Z) = 0.0;
     }
     
     return z;
 }
 
 void KalmanFilter::updateStateFromVector() {
-    // Convert quaternion to Euler angles
     double qw = x_(QUAT_W), qx = x_(QUAT_X), qy = x_(QUAT_Y), qz = x_(QUAT_Z);
-    
-    // Roll (x-axis rotation)
     double sinr_cosp = 2 * (qw * qx + qy * qz);
     double cosr_cosp = 1 - 2 * (qx * qx + qy * qy);
     filtered_state_.attitude.roll = atan2(sinr_cosp, cosr_cosp) * 180.0 / M_PI;
-    
-    // Pitch (y-axis rotation)
     double sinp = 2 * (qw * qy - qz * qx);
     if (abs(sinp) >= 1) {
         filtered_state_.attitude.pitch = copysign(M_PI / 2, sinp) * 180.0 / M_PI;
     } else {
         filtered_state_.attitude.pitch = asin(sinp) * 180.0 / M_PI;
     }
-    
-    // Yaw (z-axis rotation)
     double siny_cosp = 2 * (qw * qz + qx * qy);
     double cosy_cosp = 1 - 2 * (qy * qy + qz * qz);
-    filtered_state_.attitude.yaw = atan2(siny_cosp, cosy_cosp) * 180.0 / M_PI;
-    
-    // Normalize yaw to [0, 360) range
-    while (filtered_state_.attitude.yaw < 0.0) {
-        filtered_state_.attitude.yaw += 360.0;
-    }
-    while (filtered_state_.attitude.yaw >= 360.0) {
-        filtered_state_.attitude.yaw -= 360.0;
-    }
-    
-    // Position and velocity
+    filtered_state_.attitude.yaw = normalizeHeadingDegrees(
+        atan2(siny_cosp, cosy_cosp) * 180.0 / M_PI);
+    filtered_state_.bank_angle = filtered_state_.attitude.roll;
+
+    filtered_state_.pitch_rate = (x_(RATE_PITCH) - x_(BIAS_GY)) * 180.0 / M_PI;
+    filtered_state_.roll_rate = (x_(RATE_ROLL) - x_(BIAS_GX)) * 180.0 / M_PI;
+    filtered_state_.yaw_rate = (x_(RATE_YAW) - x_(BIAS_GZ)) * 180.0 / M_PI;
+    filtered_state_.airspeed = x_(AIRSPEED);
+    filtered_state_.altitude = x_(ALTITUDE);
+    filtered_state_.angle_of_attack = x_(AOA) * 180.0 / M_PI;
+    filtered_state_.sideslip_angle = x_(SIDESLIP) * 180.0 / M_PI;
+    filtered_state_.heading = normalizeHeadingDegrees(x_(HEADING) * 180.0 / M_PI);
+
     filtered_state_.position_x = x_(POS_X);
     filtered_state_.position_y = x_(POS_Y);
     filtered_state_.position_z = x_(POS_Z);
@@ -788,9 +849,8 @@ void KalmanFilter::updateStateFromVector() {
                 {x_(POS_X), x_(POS_Y), x_(POS_Z)}, position)) {
             filtered_state_.position.latitude = position.latitude_deg;
             filtered_state_.position.longitude = position.longitude_deg;
-            filtered_state_.altitude =
+            filtered_state_.position.altitude =
                 position.altitude_m / sensor_coordinates::METERS_PER_FOOT;
-            filtered_state_.position.altitude = filtered_state_.altitude;
         }
         sensor_coordinates::Vector3 velocity_ned;
         if (sensor_coordinates::ecefVelocityToNed(
@@ -802,227 +862,122 @@ void KalmanFilter::updateStateFromVector() {
             filtered_state_.velocity_z = velocity_ned.z;
         }
     } else {
-        filtered_state_.altitude = x_(POS_Z);
         filtered_state_.velocity_x = x_(VEL_X);
         filtered_state_.velocity_y = x_(VEL_Y);
         filtered_state_.velocity_z = x_(VEL_Z);
     }
-    
-    // Calculate airspeed from velocity vector
-    filtered_state_.airspeed = sqrt(x_(VEL_X)*x_(VEL_X) + x_(VEL_Y)*x_(VEL_Y) + x_(VEL_Z)*x_(VEL_Z)) /
-                               METERS_PER_SECOND_PER_KNOT;
-    
-    // Angular rates are measured inputs because the state vector does not contain rate states.
-    filtered_state_.pitch_rate = (last_wx_ - x_(BIAS_GX)) * 180.0 / M_PI;
-    filtered_state_.roll_rate = (last_wy_ - x_(BIAS_GY)) * 180.0 / M_PI;
-    filtered_state_.yaw_rate = (last_wz_ - x_(BIAS_GZ)) * 180.0 / M_PI;
-    
-    // Estimate AoA and sideslip from velocity vector
-    filtered_state_.angle_of_attack = atan2(x_(VEL_Z), x_(VEL_X)) * 180.0 / M_PI;
-    filtered_state_.sideslip_angle = atan2(x_(VEL_Y), sqrt(x_(VEL_X)*x_(VEL_X) + x_(VEL_Z)*x_(VEL_Z))) * 180.0 / M_PI;
-    
-    // Accelerations (with bias compensation)
-    filtered_state_.nx = (x_(10) - x_(BIAS_AX)) / 9.81;  // Convert back to g
-    filtered_state_.ny = (x_(11) - x_(BIAS_AY)) / 9.81;
-    filtered_state_.nz = (x_(12) - x_(BIAS_AZ)) / 9.81;
+
+    if (velocity_initialized_ || gps_available_) {
+        filtered_state_.track_valid = sensor_coordinates::groundTrackDegrees(
+            filtered_state_.velocity_x, filtered_state_.velocity_y,
+            filtered_state_.track);
+    }
 }
 
 void KalmanFilter::reconcileStateWithMeasurements(const SensorData& sensor_data) {
     gps_available_ = sensor_data.gps_valid;
-    // Retain configuration, sensor status and measured quantities outside
-    // the filter vector. Navigation keeps its own reference during GPS loss.
-    const auto position = filtered_state_.position;
-    const bool ecef_valid = filtered_state_.position_ecef_valid;
+    const auto previous_position = filtered_state_.position;
+    const bool ecef_valid = filtered_state_.position_ecef_valid ||
+                            sensor_data.state.position_ecef_valid;
     filtered_state_ = sensor_data.state;
-    filtered_state_.position = position;
-    filtered_state_.position_ecef_valid = ecef_valid || sensor_data.state.position_ecef_valid;
-
-    if (sensor_data.gps_valid && !sensor_data.state.position_ecef_valid &&
-        !filtered_state_.position_ecef_valid) {
-        x_(POS_X) = sensor_data.state.position_x;
-        x_(POS_Y) = sensor_data.state.position_y;
-        x_(POS_Z) = sensor_data.state.altitude;
-        x_(VEL_X) = sensor_data.state.velocity_x;
-        x_(VEL_Y) = sensor_data.state.velocity_y;
-        x_(VEL_Z) = sensor_data.state.velocity_z;
-    } else if (sensor_data.altitude_valid &&
-               !filtered_state_.position_ecef_valid) {
-        x_(POS_Z) = sensor_data.state.altitude;
-    }
-
-    if (sensor_data.attitude_valid) {
-        const double phi = sensor_data.state.attitude.roll * M_PI / 180.0;
-        const double theta = sensor_data.state.attitude.pitch * M_PI / 180.0;
-        const double psi = sensor_data.state.attitude.yaw * M_PI / 180.0;
-
-        const double c_phi = std::cos(phi / 2.0);
-        const double s_phi = std::sin(phi / 2.0);
-        const double c_theta = std::cos(theta / 2.0);
-        const double s_theta = std::sin(theta / 2.0);
-        const double c_psi = std::cos(psi / 2.0);
-        const double s_psi = std::sin(psi / 2.0);
-
-        x_(QUAT_W) = c_phi * c_theta * c_psi + s_phi * s_theta * s_psi;
-        x_(QUAT_X) = s_phi * c_theta * c_psi - c_phi * s_theta * s_psi;
-        x_(QUAT_Y) = c_phi * s_theta * c_psi + s_phi * c_theta * s_psi;
-        x_(QUAT_Z) = c_phi * c_theta * s_psi - s_phi * s_theta * c_psi;
-
-        const double quaternion_norm = x_.segment<4>(QUAT_W).norm();
-        if (std::isfinite(quaternion_norm) && quaternion_norm > 1.0e-9) {
-            x_.segment<4>(QUAT_W) /= quaternion_norm;
-        }
-    }
-
-    if (sensor_data.rates_valid) {
-        last_wx_ = sensor_data.state.pitch_rate * M_PI / 180.0;
-        last_wy_ = sensor_data.state.roll_rate * M_PI / 180.0;
-        last_wz_ = sensor_data.state.yaw_rate * M_PI / 180.0;
+    filtered_state_.position_ecef_valid = ecef_valid;
+    if (!sensor_data.gps_valid) {
+        filtered_state_.position = previous_position;
     }
 
     updateStateFromVector();
 
     filtered_state_.timestamp = sensor_data.timestamp;
-    if (sensor_data.inertial_velocity_valid) {
-        filtered_state_.track_valid = sensor_coordinates::groundTrackDegrees(
-            sensor_data.state.velocity_x, sensor_data.state.velocity_y, filtered_state_.track);
-    }
-    if (!filtered_state_.position_ecef_valid) {
-        filtered_state_.position_z = sensor_data.state.position_z;
-    }
-
-    if (sensor_data.attitude_valid) {
-        filtered_state_.attitude = sensor_data.state.attitude;
-        filtered_state_.heading = sensor_data.state.heading;
-    }
-    if (sensor_data.rates_valid) {
-        filtered_state_.pitch_rate = sensor_data.state.pitch_rate;
-        filtered_state_.roll_rate = sensor_data.state.roll_rate;
-        filtered_state_.yaw_rate = sensor_data.state.yaw_rate;
-    }
-    if (sensor_data.airspeed_valid) {
-        filtered_state_.airspeed = sensor_data.state.airspeed;
-    }
-    if (sensor_data.altitude_valid) {
-        filtered_state_.altitude = sensor_data.state.altitude;
-    }
-    if (sensor_data.aoa_valid) {
-        filtered_state_.angle_of_attack = sensor_data.state.angle_of_attack;
-    }
-    if (sensor_data.sideslip_valid) {
-        filtered_state_.sideslip_angle = sensor_data.state.sideslip_angle;
-    }
     if (sensor_data.gps_valid && !filtered_state_.position_ecef_valid) {
-        filtered_state_.position_x = sensor_data.state.position_x;
-        filtered_state_.position_y = sensor_data.state.position_y;
-        filtered_state_.position_z = sensor_data.state.position_z;
-        filtered_state_.velocity_x = sensor_data.state.velocity_x;
-        filtered_state_.velocity_y = sensor_data.state.velocity_y;
-        filtered_state_.velocity_z = sensor_data.state.velocity_z;
         filtered_state_.position = sensor_data.state.position;
     }
-    if (sensor_data.altitude_valid &&
-        !filtered_state_.position_ecef_valid) {
-        filtered_state_.position.altitude = sensor_data.state.altitude;
+    if (!filtered_state_.position_ecef_valid) {
+        filtered_state_.position.altitude = filtered_state_.altitude;
     }
-
-    filtered_state_.nx = sensor_data.state.nx;
-    filtered_state_.ny = sensor_data.state.ny;
-    filtered_state_.nz = sensor_data.state.nz;
 }
 
 Eigen::MatrixXd KalmanFilter::createStateTransitionMatrix(double dt) {
     Eigen::MatrixXd F = Eigen::MatrixXd::Identity(STATE_SIZE, STATE_SIZE);
-    
-    // Position prediction: pos = pos + vel * dt
     F.block<3,3>(POS_X, VEL_X) = Eigen::Matrix3d::Identity() * dt;
-    
-    // Quaternion prediction using angular rates
-    // This is a linearized model - in practice, you'd use the quaternion update equation
-    F(QUAT_W, BIAS_GX) = -0.5 * dt;
-    F(QUAT_W, BIAS_GY) = -0.5 * dt;
-    F(QUAT_W, BIAS_GZ) = -0.5 * dt;
-    
-    // Bias states remain constant (random walk model)
-    // Already set to identity in the bias diagonal blocks
+
+    const double qw = x_(QUAT_W);
+    const double qx = x_(QUAT_X);
+    const double qy = x_(QUAT_Y);
+    const double qz = x_(QUAT_Z);
+    const double rate_derivatives[4][3] = {
+        {-0.5 * qx, -0.5 * qy, -0.5 * qz},
+        { 0.5 * qw, -0.5 * qz,  0.5 * qy},
+        { 0.5 * qz,  0.5 * qw, -0.5 * qx},
+        {-0.5 * qy,  0.5 * qx,  0.5 * qw}
+    };
+    const int rate_indices[3] = {RATE_ROLL, RATE_PITCH, RATE_YAW};
+    const int bias_indices[3] = {BIAS_GX, BIAS_GY, BIAS_GZ};
+    for (int quaternion_axis = 0; quaternion_axis < 4; ++quaternion_axis) {
+        for (int rate_axis = 0; rate_axis < 3; ++rate_axis) {
+            const double derivative = rate_derivatives[quaternion_axis][rate_axis] * dt;
+            F(QUAT_W + quaternion_axis, rate_indices[rate_axis]) = derivative;
+            F(QUAT_W + quaternion_axis, bias_indices[rate_axis]) = -derivative;
+        }
+    }
     
     return F;
 }
 
 Eigen::MatrixXd KalmanFilter::createObservationMatrix() {
     Eigen::MatrixXd H = Eigen::MatrixXd::Zero(MEASUREMENT_SIZE, STATE_SIZE);
-    
-    // Quaternion to Euler angle conversion Jacobian (linearized around current state)
-    double qw = x_(QUAT_W), qx = x_(QUAT_X), qy = x_(QUAT_Y), qz = x_(QUAT_Z);
-    
-    // Jacobian of pitch angle with respect to quaternion
-    double denom_pitch = 1.0 - 2.0 * (qx*qx + qy*qy);
-    if (abs(denom_pitch) > 1e-6) {
-        H(0, QUAT_W) = 2.0 * qy / sqrt(denom_pitch);
-        H(0, QUAT_X) = -2.0 * qz / sqrt(denom_pitch);
-        H(0, QUAT_Y) = 2.0 * qw / sqrt(denom_pitch);
-        H(0, QUAT_Z) = -2.0 * qx / sqrt(denom_pitch);
+
+    const double qw = x_(QUAT_W);
+    const double qx = x_(QUAT_X);
+    const double qy = x_(QUAT_Y);
+    const double qz = x_(QUAT_Z);
+    const double sin_pitch = std::clamp(2.0 * (qw * qy - qz * qx), -1.0, 1.0);
+    const double pitch_denominator = std::sqrt(
+        std::max(1.0e-12, 1.0 - sin_pitch * sin_pitch));
+    if (pitch_denominator > 1.0e-6) {
+        H(MEAS_PITCH, QUAT_W) = 2.0 * qy / pitch_denominator;
+        H(MEAS_PITCH, QUAT_X) = -2.0 * qz / pitch_denominator;
+        H(MEAS_PITCH, QUAT_Y) = 2.0 * qw / pitch_denominator;
+        H(MEAS_PITCH, QUAT_Z) = -2.0 * qx / pitch_denominator;
     }
-    
-    // Jacobian of roll angle with respect to quaternion
-    double sinr_cosp = 2.0 * (qw * qx + qy * qz);
-    double cosr_cosp = 1.0 - 2.0 * (qx * qx + qy * qy);
-    double denom_roll = sinr_cosp*sinr_cosp + cosr_cosp*cosr_cosp;
-    if (denom_roll > 1e-6) {
-        H(1, QUAT_W) = 2.0 * (qx * cosr_cosp - qy * qz * 2.0) / denom_roll;
-        H(1, QUAT_X) = 2.0 * (qw * cosr_cosp - qx * qy * 2.0) / denom_roll;
-        H(1, QUAT_Y) = 2.0 * (qz * cosr_cosp - qy * qx * 2.0) / denom_roll;
-        H(1, QUAT_Z) = 2.0 * (qy * cosr_cosp) / denom_roll;
+
+    const double sin_roll = 2.0 * (qw * qx + qy * qz);
+    const double cos_roll = 1.0 - 2.0 * (qx * qx + qy * qy);
+    const double roll_denominator = sin_roll * sin_roll + cos_roll * cos_roll;
+    if (roll_denominator > 1.0e-12) {
+        const double d_sin_roll[4] = {2.0 * qx, 2.0 * qw, 2.0 * qz, 2.0 * qy};
+        const double d_cos_roll[4] = {0.0, -4.0 * qx, -4.0 * qy, 0.0};
+        for (int axis = 0; axis < 4; ++axis) {
+            H(MEAS_ROLL, QUAT_W + axis) =
+                (cos_roll * d_sin_roll[axis] - sin_roll * d_cos_roll[axis]) /
+                roll_denominator;
+        }
     }
-    
-    // Jacobian of yaw angle with respect to quaternion
-    double siny_cosp = 2.0 * (qw * qz + qx * qy);
-    double cosy_cosp = 1.0 - 2.0 * (qy * qy + qz * qz);
-    double denom_yaw = siny_cosp*siny_cosp + cosy_cosp*cosy_cosp;
-    if (denom_yaw > 1e-6) {
-        H(2, QUAT_W) = 2.0 * (qz * cosy_cosp) / denom_yaw;
-        H(2, QUAT_X) = 2.0 * (qy * cosy_cosp) / denom_yaw;
-        H(2, QUAT_Y) = 2.0 * (qx * cosy_cosp - qy * qz * 2.0) / denom_yaw;
-        H(2, QUAT_Z) = 2.0 * (qw * cosy_cosp - qz * qy * 2.0) / denom_yaw;
+
+    const double sin_yaw = 2.0 * (qw * qz + qx * qy);
+    const double cos_yaw = 1.0 - 2.0 * (qy * qy + qz * qz);
+    const double yaw_denominator = sin_yaw * sin_yaw + cos_yaw * cos_yaw;
+    if (yaw_denominator > 1.0e-12) {
+        const double d_sin_yaw[4] = {2.0 * qz, 2.0 * qy, 2.0 * qx, 2.0 * qw};
+        const double d_cos_yaw[4] = {0.0, 0.0, -4.0 * qy, -4.0 * qz};
+        for (int axis = 0; axis < 4; ++axis) {
+            H(MEAS_YAW, QUAT_W + axis) =
+                (cos_yaw * d_sin_yaw[axis] - sin_yaw * d_cos_yaw[axis]) /
+                yaw_denominator;
+        }
     }
-    
-    // Angular rates observation (measurement = true_rate - bias, so H maps bias to negative measurement)
-    H(3, BIAS_GX) = -1.0;  // p rate measurement = p_true - bias_gx
-    H(4, BIAS_GY) = -1.0;  // q rate measurement = q_true - bias_gy  
-    H(5, BIAS_GZ) = -1.0;  // r rate measurement = r_true - bias_gz
-    
-    // Airspeed observation (magnitude of velocity vector)
-    double vx = x_(VEL_X), vy = x_(VEL_Y), vz = x_(VEL_Z);
-    double v_mag = sqrt(vx*vx + vy*vy + vz*vz);
-    if (v_mag > 1e-6) {
-        H(6, VEL_X) = vx / v_mag;
-        H(6, VEL_Y) = vy / v_mag;  
-        H(6, VEL_Z) = vz / v_mag;
-    } else {
-        H(6, VEL_X) = 1.0;  // Fallback for zero velocity
-    }
-    
-    // Altitude observation (direct)
-    H(7, POS_Z) = 1.0;
-    
-    // Angle of attack observation (nonlinear: atan2(vz, vx))
-    double vx_hor = sqrt(vx*vx + vz*vz);
-    if (vx_hor > 1e-6) {
-        H(8, VEL_X) = -vz / (vx*vx + vz*vz);
-        H(8, VEL_Z) = vx / (vx*vx + vz*vz);
-    }
-    
-    // Sideslip angle observation (nonlinear: atan2(vy, sqrt(vx^2 + vz^2)))
-    if (vx_hor > 1e-6) {
-        H(9, VEL_X) = -vy * vx / (vx_hor * (vx_hor*vx_hor + vy*vy));
-        H(9, VEL_Y) = vx_hor / (vx_hor*vx_hor + vy*vy);
-        H(9, VEL_Z) = -vy * vz / (vx_hor * (vx_hor*vx_hor + vy*vy));
-    }
-    
-    // Acceleration observations (measurement = true_accel - bias)
-    H(10, BIAS_AX) = -1.0;  // ax measurement = ax_true - bias_ax
-    H(11, BIAS_AY) = -1.0;  // ay measurement = ay_true - bias_ay
-    H(12, BIAS_AZ) = -1.0;  // az measurement = az_true - bias_az
-    
+
+    H(MEAS_ROLL_RATE, RATE_ROLL) = 1.0;
+    H(MEAS_PITCH_RATE, RATE_PITCH) = 1.0;
+    H(MEAS_YAW_RATE, RATE_YAW) = 1.0;
+    H(MEAS_AIRSPEED, AIRSPEED) = 1.0;
+    H(MEAS_ALTITUDE, ALTITUDE) = 1.0;
+    H(MEAS_AOA, AOA) = 1.0;
+    H(MEAS_SIDESLIP, SIDESLIP) = 1.0;
+    H(MEAS_AX, BIAS_AX) = -1.0;
+    H(MEAS_AY, BIAS_AY) = -1.0;
+    H(MEAS_AZ, BIAS_AZ) = -1.0;
+    H(MEAS_HEADING, HEADING) = 1.0;
+
     return H;
 }
 
@@ -1034,15 +989,22 @@ void KalmanFilter::initializeMatrices() {
     Q_.block<4,4>(QUAT_W, QUAT_W) = Eigen::Matrix4d::Identity() * 0.001;   // Attitude process noise
     Q_.block<3,3>(BIAS_GX, BIAS_GX) = Eigen::Matrix3d::Identity() * 1e-6;  // Gyro bias process noise
     Q_.block<3,3>(BIAS_AX, BIAS_AX) = Eigen::Matrix3d::Identity() * 1e-5;  // Accel bias process noise
+    Q_(AIRSPEED, AIRSPEED) = 0.25;
+    Q_(ALTITUDE, ALTITUDE) = 0.25;
+    Q_(AOA, AOA) = 0.001;
+    Q_(SIDESLIP, SIDESLIP) = 0.001;
+    Q_(HEADING, HEADING) = 0.001;
+    Q_.block<3, 3>(RATE_ROLL, RATE_ROLL) = Eigen::Matrix3d::Identity() * 0.0001;
 
     // Initialize measurement noise covariance R
     R_.setZero();
     R_.block<3,3>(0, 0) = Eigen::Matrix3d::Identity() * 0.01;      // Attitude measurement noise (rad²)
     R_.block<3,3>(3, 3) = Eigen::Matrix3d::Identity() * 0.001;     // Angular rate measurement noise (rad²/s²)
-    R_(6, 6) = 1.0;                                                // Airspeed measurement noise (m²/s²)
-    R_(7, 7) = 10.0;                                               // Altitude measurement noise (m²)
+    R_(MEAS_AIRSPEED, MEAS_AIRSPEED) = 4.0;
+    R_(MEAS_ALTITUDE, MEAS_ALTITUDE) = 10.0;
     R_(MEAS_AOA, MEAS_AOA) = 0.01;                                 // AoA measurement noise (rad²)
     R_(MEAS_SIDESLIP, MEAS_SIDESLIP) = 0.01;                       // Sideslip measurement noise (rad²)
+    R_(MEAS_HEADING, MEAS_HEADING) = 0.01;
 
     // AoA and sideslip cross covariance per DR-SIF-01
     // Models the correlated measurement errors due to aerodynamic coupling
@@ -1604,107 +1566,34 @@ void KalmanFilter::applyTemperatureCovarianceAdjustment(double temp_scale) {
 }
 
 void KalmanFilter::applyAoaSideslipCoupling(Eigen::MatrixXd& H, const SensorData& sensor_data) {
-    // Implements aerodynamic coupling between AoA and sideslip measurements per DR-SIF-01
-    // Real aerodynamic coupling where sideslip influences AoA measurement and vice versa
-    //
-    // Physical basis:
-    // When the aircraft has sideslip (beta), the AoA vane sees an apparent AoA change
-    // because the airflow is no longer aligned with the aircraft longitudinal axis.
-    // Similarly, AoA affects the sideslip measurement due to flow field interactions.
-    //
-    // Measurement model with coupling:
-    //   alpha_measured = alpha_true + K_ab * beta_true
-    //   beta_measured  = beta_true  + K_ba * alpha_true
-    //
-    // For the observation matrix H, we need to add the coupling Jacobian terms:
-    //   d(alpha_measured)/d(beta) = K_ab
-    //   d(beta_measured)/d(alpha) = K_ba
-    //
-    // Since alpha and beta are computed from velocity components, we chain the derivatives.
-
-    // Calculate current airspeed dependent coupling scale factor
-    double airspeed_kts = sensor_data.state.airspeed;
-    double coupling_scale = calculateCouplingScaleFactor(airspeed_kts);
-
-    // Get current state velocities for Jacobian computation
-    double vx = x_(VEL_X);
-    double vy = x_(VEL_Y);
-    double vz = x_(VEL_Z);
-    double v_horizontal = sqrt(vx * vx + vz * vz);
-    double v_total = sqrt(vx * vx + vy * vy + vz * vz);
-
-    // Avoid division by zero
-    if (v_horizontal < 1.0 || v_total < 1.0) {
-        dynamic_metrics_.aoa_sideslip_coupling_active = false;
-        return;
-    }
-
-    // Get coupling coefficients with current scaling
+    const double coupling_scale =
+        calculateCouplingScaleFactor(sensor_data.state.airspeed);
     double k_ab = dynamic_config_.aoa_sideslip_coupling_k * coupling_scale;
     double k_ba = dynamic_config_.sideslip_aoa_coupling_k * coupling_scale;
 
-    // Apply high AoA scaling if above threshold
-    double current_aoa_deg = sensor_data.state.angle_of_attack;
-    if (std::abs(current_aoa_deg) > dynamic_config_.coupling_high_aoa_threshold) {
-        double aoa_excess = std::abs(current_aoa_deg) - dynamic_config_.coupling_high_aoa_threshold;
-        double aoa_scale = 1.0 + (dynamic_config_.coupling_high_aoa_scale - 1.0) *
-                           std::min(1.0, aoa_excess / 8.0);  // Gradual increase over 8 degrees
+    if (std::abs(sensor_data.state.angle_of_attack) >
+        dynamic_config_.coupling_high_aoa_threshold) {
+        const double aoa_excess = std::abs(sensor_data.state.angle_of_attack) -
+                                  dynamic_config_.coupling_high_aoa_threshold;
+        const double aoa_scale = 1.0 +
+            (dynamic_config_.coupling_high_aoa_scale - 1.0) *
+            std::min(1.0, aoa_excess / 8.0);
         k_ab *= aoa_scale;
         k_ba *= aoa_scale;
     }
 
-    // Store effective coupling coefficients in metrics
+    H(MEAS_AOA, SIDESLIP) = k_ab;
+    H(MEAS_SIDESLIP, AOA) = k_ba;
     dynamic_metrics_.current_aoa_sideslip_coupling_k = k_ab;
     dynamic_metrics_.current_sideslip_aoa_coupling_k = k_ba;
     dynamic_metrics_.coupling_scale_factor = coupling_scale;
-
-    // Compute coupling Jacobian terms
-    // AoA is computed as: alpha = atan2(vz, vx)
-    // Sideslip is computed as: beta = atan2(vy, sqrt(vx^2 + vz^2))
-    //
-    // The coupling model adds cross terms to relate:
-    //   d(alpha_measured)/d(vy) includes contribution from sideslip coupling
-    //   d(beta_measured)/d(vz) includes contribution from AoA coupling
-
-    // Compute sideslip partial derivatives with respect to velocity
-    // beta = atan2(vy, v_horizontal)
-    double denom_beta = vy * vy + v_horizontal * v_horizontal;
-    double dbeta_dvx = -vy * vx / (v_horizontal * denom_beta);
-    double dbeta_dvy = v_horizontal / denom_beta;
-    double dbeta_dvz = -vy * vz / (v_horizontal * denom_beta);
-
-    // Compute AoA partial derivatives with respect to velocity
-    // alpha = atan2(vz, vx)
-    double denom_alpha = vx * vx + vz * vz;
-    double dalpha_dvx = -vz / denom_alpha;
-    double dalpha_dvz = vx / denom_alpha;
-
-    // Add coupling terms to the observation matrix
-    // Row MEAS_AOA: add coupling from sideslip effect
-    // d(alpha_meas)/d(vx) += k_ab * d(beta)/d(vx)
-    // d(alpha_meas)/d(vy) += k_ab * d(beta)/d(vy)
-    // d(alpha_meas)/d(vz) += k_ab * d(beta)/d(vz)
-    H(MEAS_AOA, VEL_X) += k_ab * dbeta_dvx;
-    H(MEAS_AOA, VEL_Y) += k_ab * dbeta_dvy;
-    H(MEAS_AOA, VEL_Z) += k_ab * dbeta_dvz;
-
-    // Row MEAS_SIDESLIP: add coupling from AoA effect
-    // d(beta_meas)/d(vx) += k_ba * d(alpha)/d(vx)
-    // d(beta_meas)/d(vz) += k_ba * d(alpha)/d(vz)
-    H(MEAS_SIDESLIP, VEL_X) += k_ba * dalpha_dvx;
-    H(MEAS_SIDESLIP, VEL_Z) += k_ba * dalpha_dvz;
-
-    // Calculate approximate measurement corrections for metrics
-    double beta_rad = sensor_data.state.sideslip_angle * M_PI / 180.0;
-    double alpha_rad = sensor_data.state.angle_of_attack * M_PI / 180.0;
-    dynamic_metrics_.aoa_measurement_correction_rad = k_ab * beta_rad;
-    dynamic_metrics_.sideslip_measurement_correction_rad = k_ba * alpha_rad;
-
-    // Mark coupling as active
+    dynamic_metrics_.aoa_measurement_correction_rad = k_ab *
+        sensor_data.state.sideslip_angle * M_PI / 180.0;
+    dynamic_metrics_.sideslip_measurement_correction_rad = k_ba *
+        sensor_data.state.angle_of_attack * M_PI / 180.0;
     dynamic_metrics_.aoa_sideslip_coupling_active = true;
     dynamic_metrics_.coupling_adjustments_count++;
 
-    // Log coupling application for certification evidence
     AP_REQUIREMENT_TRACE("DR-SIF-01", "Applied AoA sideslip aerodynamic coupling to observation matrix");
 }
 

@@ -37,6 +37,7 @@ protected:
         sensor_data_.attitude_valid = true;
         sensor_data_.rates_valid = true;
         sensor_data_.aoa_valid = true;
+        sensor_data_.sideslip_valid = true;
         sensor_data_.gps_valid = true;
         sensor_data_.timestamp = std::chrono::steady_clock::now();
 
