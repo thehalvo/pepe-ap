@@ -20,6 +20,7 @@
 #include "pilot_interfaces/mode_control_panel.h"
 #include "pilot_control_input_adapter.h"
 #include "rtos_integration.h"
+#include "stall_protection.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -1921,6 +1922,45 @@ TEST_F(FCCPublishedStateTest, IsolatesFailedSourceBeforeFilteringAndResumesDualV
     ASSERT_NO_FATAL_FAILURE(waitForVote(2, 1));
     ASSERT_EQ(fcc.stop(), StatusCode::OK);
     ASSERT_EQ(architecture->stopAll(), StatusCode::OK);
+}
+
+TEST_F(FCCPublishedStateTest, ExcludedProbeCannotVoteAtStallProtectionUntilItRecovers) {
+    RecordProperty("requirements", "FR-SIF-04 FR-SIF-05 FR-SIF-06 FR-FCC-02 SR-SP-05");
+    FlightControlComputer fcc(config);
+    StandardSPS sps(config);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+    for (auto& channel : channels) {
+        channel.state.roll_rate = 0.0;
+        channel.state.sensor_status = SensorStatus{};
+    }
+
+    const auto deliver = [&](double primary_aoa, int expected_probes) {
+        channels[0].aoa_deg = channels[0].state.angle_of_attack = primary_aoa;
+        ASSERT_NO_FATAL_FAILURE(publish(0ms, true, true));
+        ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+        const auto state = fcc.getPublishedAircraftState();
+        ASSERT_TRUE(state);
+        ASSERT_EQ(sps.update(*state), StatusCode::OK);
+        EXPECT_EQ(sps.getFusedSensorData().valid_aoa_sensor_count, expected_probes);
+        const auto vote = sps.getAoASensorVotingResult();
+        EXPECT_EQ(vote.valid_sensor_count, expected_probes);
+        EXPECT_EQ(vote.primary_contributed, expected_probes == 2);
+        EXPECT_TRUE(vote.secondary_contributed);
+        EXPECT_FALSE(vote.tertiary_contributed);
+        EXPECT_EQ(state->sensor_status.aoa_primary_reading_available, expected_probes == 2);
+        EXPECT_TRUE(state->sensor_status.aoa_secondary_reading_available);
+        EXPECT_EQ(state->sensor_status.aoa_secondary_sensor_id, "right_vane");
+        EXPECT_DOUBLE_EQ(state->sensor_status.aoa_secondary_deg, channels[1].aoa_deg);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(deliver(2.9, 2));
+    ASSERT_NO_FATAL_FAILURE(deliver(20.0, 1));
+    EXPECT_EQ(publication.metadata.rejected_sources, std::vector<std::string>{sources[0]});
+    EXPECT_EQ(publication.metadata.contributing_sources, std::vector<std::string>{sources[1]});
+    EXPECT_DOUBLE_EQ(sps.getFusedSensorData().aoa_deg, channels[1].aoa_deg);
+    ASSERT_NO_FATAL_FAILURE(deliver(2.9, 2));
+    EXPECT_TRUE(publication.metadata.rejected_sources.empty());
 }
 
 TEST_F(FCCPublishedStateTest, LosingTheNewestSourceCannotRepublishAnOlderSurvivor) {

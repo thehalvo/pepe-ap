@@ -576,6 +576,204 @@ protected:
     MockDataFusionFilter* filter2_ptr;
 };
 
+namespace {
+
+DataFusionManager::SensorChannelInput makeIndependentInput(
+    const std::string& source_id, double angle_of_attack, TimePoint timestamp) {
+    SensorData data;
+    data.airspeed_valid = true;
+    data.altitude_valid = true;
+    data.attitude_valid = true;
+    data.aoa_valid = true;
+    data.rates_valid = true;
+    data.state.airspeed = 220.0;
+    data.airspeed_knots = data.state.airspeed;
+    data.state.altitude = 12000.0;
+    data.altitude_ft = data.state.altitude;
+    data.state.attitude.pitch = 1.0;
+    data.state.attitude.roll = 0.5;
+    data.state.attitude.yaw = 45.0;
+    data.attitude = data.state.attitude;
+    data.state.heading = 45.0;
+    data.state.angle_of_attack = angle_of_attack;
+    data.aoa_deg = angle_of_attack;
+    data.state.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.timestamp = timestamp;
+    data.state.timestamp = timestamp;
+    data.fusion_metadata.source_id = source_id;
+    data.fusion_metadata.contributing_sources = {source_id};
+    data.fusion_metadata.valid = true;
+    data.fusion_metadata.quality_factor = 1.0;
+    data.fusion_metadata.confidence = 1.0;
+    data.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.fusion_metadata.fusion_time = timestamp;
+    return {source_id, data, true};
+}
+
+}
+
+TEST(DataFusionManagerDefaultConfigurationTest,
+     RejectsAmbiguousStartupPairBeforeUpdatingFilters) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-06");
+    auto primary_filter = std::make_unique<MockDataFusionFilter>();
+    auto secondary_filter = std::make_unique<MockDataFusionFilter>();
+    auto* primary_filter_ptr = primary_filter.get();
+    auto* secondary_filter_ptr = secondary_filter.get();
+    DataFusionManager manager;
+    ASSERT_EQ(manager.addFilter(std::move(primary_filter)), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::move(secondary_filter)), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    const auto timestamp = std::chrono::steady_clock::now();
+    auto primary = makeIndependentInput("PRIMARY", 2.9, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.sensor_data.state.airspeed = 210.0;
+    primary.sensor_data.airspeed_knots = 210.0;
+    secondary.sensor_data.state.airspeed = 230.0;
+    secondary.sensor_data.airspeed_knots = 230.0;
+
+    EXPECT_EQ(manager.updateWithIndependentSources({primary, secondary}),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(manager.getCrossValidationMetrics().filters_consistent);
+    EXPECT_EQ(manager.getCrossValidationMetrics().num_valid_filters, 2);
+    EXPECT_FALSE(manager.getLatestPublishedState().has_value());
+    EXPECT_TRUE(primary_filter_ptr->getLastInput().fusion_metadata.source_id.empty());
+    EXPECT_TRUE(secondary_filter_ptr->getLastInput().fusion_metadata.source_id.empty());
+}
+
+TEST(DataFusionManagerDefaultConfigurationTest,
+     ExcludesIdentifiedTwoSourceAoAOutlierAndRecoversWithoutFilterContamination) {
+    RecordProperty("requirements", "FR-SIF-04 FR-SIF-05 FR-SIF-06 DR-SIF-02");
+    auto primary_filter = std::make_unique<MockDataFusionFilter>();
+    auto secondary_filter = std::make_unique<MockDataFusionFilter>();
+    auto* primary_filter_ptr = primary_filter.get();
+    auto* secondary_filter_ptr = secondary_filter.get();
+    DataFusionManager manager;
+    ASSERT_EQ(manager.addFilter(std::move(primary_filter)), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::move(secondary_filter)), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    auto timestamp = std::chrono::steady_clock::now();
+    auto primary = makeIndependentInput("PRIMARY", 2.9, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+    const auto initial = manager.getLatestPublishedState();
+    ASSERT_TRUE(initial.has_value());
+    ASSERT_EQ(initial->metadata.contributing_sources,
+              (std::vector<std::string>{"PRIMARY", "SECONDARY"}));
+
+    timestamp = std::chrono::steady_clock::now();
+    primary = makeIndependentInput("PRIMARY", 20.0, timestamp);
+    secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    ASSERT_EQ(manager.updateWithIndependentSources({secondary, primary}), StatusCode::OK);
+    const auto first_exclusion = manager.getLatestPublishedState();
+    ASSERT_TRUE(first_exclusion.has_value());
+    EXPECT_EQ(first_exclusion->metadata.contributing_sources,
+              std::vector<std::string>{"SECONDARY"});
+    EXPECT_EQ(first_exclusion->metadata.rejected_sources,
+              std::vector<std::string>{"PRIMARY"});
+    EXPECT_DOUBLE_EQ(first_exclusion->state.angle_of_attack, 3.0);
+    EXPECT_EQ(first_exclusion->state.timestamp, timestamp);
+    EXPECT_EQ(first_exclusion->state.oldest_contributing_sample, timestamp);
+    EXPECT_EQ(primary_filter_ptr->getLastInput().fusion_metadata.source_id,
+              "PRIMARY");
+    EXPECT_EQ(primary_filter_ptr->getLastInput().timestamp,
+              initial->state.timestamp);
+    EXPECT_EQ(secondary_filter_ptr->getLastInput().timestamp, timestamp);
+
+    timestamp = std::chrono::steady_clock::now();
+    primary = makeIndependentInput("PRIMARY", 20.0, timestamp);
+    secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+    const auto repeated_exclusion = manager.getLatestPublishedState();
+    ASSERT_TRUE(repeated_exclusion.has_value());
+    EXPECT_EQ(repeated_exclusion->metadata.contributing_sources,
+              std::vector<std::string>{"SECONDARY"});
+    EXPECT_EQ(repeated_exclusion->metadata.rejected_sources,
+              std::vector<std::string>{"PRIMARY"});
+    EXPECT_EQ(secondary_filter_ptr->getLastInput().timestamp, timestamp);
+
+    secondary.valid = false;
+    EXPECT_EQ(manager.updateWithIndependentSources({primary, secondary}),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_EQ(manager.updateWithIndependentSources({primary}),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    const auto held = manager.getLatestPublishedState();
+    ASSERT_TRUE(held);
+    EXPECT_EQ(held->sequence_number, repeated_exclusion->sequence_number);
+    EXPECT_EQ(primary_filter_ptr->getLastInput().timestamp, initial->state.timestamp);
+
+    timestamp = std::chrono::steady_clock::now();
+    primary = makeIndependentInput("PRIMARY", 2.9, timestamp);
+    secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+    const auto recovered = manager.getLatestPublishedState();
+    ASSERT_TRUE(recovered.has_value());
+    EXPECT_EQ(recovered->metadata.contributing_sources,
+              (std::vector<std::string>{"PRIMARY", "SECONDARY"}));
+    EXPECT_TRUE(recovered->metadata.rejected_sources.empty());
+    EXPECT_DOUBLE_EQ(primary_filter_ptr->getLastInput().state.angle_of_attack, 2.9);
+    EXPECT_EQ(primary_filter_ptr->getLastInput().timestamp, timestamp);
+}
+
+TEST_F(DataFusionManagerTest, DoesNotChooseBetweenTwoDivergentMeasurementsByWeight) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-06 DR-SIF-03");
+    ASSERT_EQ(data_fusion_manager->setFilterWeight(1, 5.0), StatusCode::OK);
+    auto timestamp = std::chrono::steady_clock::now();
+    auto first = makeIndependentInput("A", 3.0, timestamp);
+    auto second = makeIndependentInput("B", 3.0, timestamp);
+    ASSERT_EQ(data_fusion_manager->updateWithIndependentSources({first, second}), StatusCode::OK);
+    const auto previous = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(previous);
+
+    timestamp = std::chrono::steady_clock::now();
+    first = makeIndependentInput("A", 3.0, timestamp);
+    second = makeIndependentInput("B", 3.0, timestamp);
+    first.sensor_data.airspeed_knots = first.sensor_data.state.airspeed = 250.0;
+    second.sensor_data.airspeed_knots = second.sensor_data.state.airspeed = 280.0;
+    first.sensor_data.attitude.roll = first.sensor_data.state.attitude.roll = 0.0;
+    second.sensor_data.attitude.roll = second.sensor_data.state.attitude.roll = 12.0;
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources({first, second}),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    const auto metrics = data_fusion_manager->getCrossValidationMetrics();
+    EXPECT_FALSE(metrics.filters_consistent);
+    EXPECT_DOUBLE_EQ(metrics.max_attitude_disagreement, 12.0);
+    const auto current = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->sequence_number, previous->sequence_number);
+    EXPECT_EQ(current->published_at, previous->published_at);
+    EXPECT_EQ(filter1_ptr->getLastInput().timestamp, previous->state.timestamp);
+    EXPECT_EQ(filter2_ptr->getLastInput().timestamp, previous->state.timestamp);
+}
+
+TEST(DataFusionManagerDefaultConfigurationTest,
+     PublishesOneFreshSourceAndRecordsTheMissingPeer) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-06");
+    DataFusionManager manager;
+    ASSERT_EQ(manager.addFilter(std::make_unique<MockDataFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::make_unique<MockDataFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    auto timestamp = std::chrono::steady_clock::now();
+    auto primary = makeIndependentInput("PRIMARY", 2.9, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+
+    timestamp = std::chrono::steady_clock::now();
+    primary.valid = false;
+    secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+    const auto publication = manager.getLatestPublishedState();
+    ASSERT_TRUE(publication.has_value());
+    EXPECT_EQ(publication->metadata.contributing_sources,
+              std::vector<std::string>{"SECONDARY"});
+    EXPECT_EQ(publication->metadata.rejected_sources,
+              std::vector<std::string>{"PRIMARY"});
+    EXPECT_EQ(publication->state.timestamp, timestamp);
+    EXPECT_EQ(publication->state.oldest_contributing_sample, timestamp);
+}
+
 TEST(DataFusionManagerDefaultConfigurationTest, CreatesRedundantKalmanFilters) {
     DataFusionManager data_fusion_manager;
     ASSERT_EQ(data_fusion_manager.initialize(), StatusCode::OK);

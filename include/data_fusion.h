@@ -488,6 +488,12 @@ public:
     CrossValidationMetrics getCrossValidationMetrics() const;
 
 private:
+    struct IndependentSourceEvidence {
+        std::string source_id;
+        std::optional<SensorData> last_accepted;
+        TimePoint excluded_at{};
+    };
+
     /**
      * @brief Combine states from multiple filters
      * @param states Vector of aircraft states from different filters
@@ -527,6 +533,7 @@ private:
     AircraftStatePublisher state_publisher_;
     SensorAccuracyValidation gps_accuracy_validator_;
     bool nominal_independent_pair_published_{false};
+    std::array<IndependentSourceEvidence, 2> independent_sources_{};
     bool initialized_;
     mutable std::mutex mutex_;
     
