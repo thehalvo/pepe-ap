@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <numeric>
+#include <optional>
 #include <limits>
 
 namespace ap {
@@ -386,7 +387,7 @@ public:
     }
     
     void reset() override {
-        // Reset to default values
+        output_override_.reset();
         filtered_state_ = AircraftState();
     }
     
@@ -397,10 +398,9 @@ public:
 
         last_input_ = sensor_data;
         
-        // In a real filter, this would apply filtering logic
-        // For the mock, we'll just copy the state
         if (sensor_data.attitude_valid && sensor_data.airspeed_valid && sensor_data.altitude_valid) {
-            filtered_state_ = sensor_data.state;
+            filtered_state_ = output_override_.value_or(sensor_data.state);
+            filtered_state_.timestamp = sensor_data.timestamp;
             return StatusCode::OK;
         }
         
@@ -421,7 +421,7 @@ public:
     }
     
     void setFilteredState(const AircraftState& state) {
-        filtered_state_ = state;
+        output_override_ = state;
     }
 
     SensorData getLastInput() const {
@@ -433,6 +433,7 @@ private:
     bool initialized_;
     AircraftState filtered_state_;
     SensorData last_input_;
+    std::optional<AircraftState> output_override_;
 };
 
 /**
@@ -1548,6 +1549,132 @@ TEST_F(DataFusionManagerTest, CrossValidationMetrics) {
     std::cout << "  Max attitude disagreement: " << metrics.max_attitude_disagreement << " deg" << std::endl;
     std::cout << "  Max velocity disagreement: " << metrics.max_velocity_disagreement << " m/s" << std::endl;
     std::cout << "  Filters consistent: " << (metrics.filters_consistent ? "YES" : "NO") << std::endl;
+}
+
+TEST_F(DataFusionManagerTest, RejectsInconsistentFiltersAcrossUpdatePathsAndRecovers) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-06");
+    SensorData data = createValidSensorData();
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto prior = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(prior.has_value());
+
+    auto divergent = data.state;
+    divergent.airspeed = 280.0;
+    divergent.attitude.roll = 12.0;
+    filter2_ptr->setFilteredState(divergent);
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    EXPECT_EQ(data_fusion_manager->update(data), StatusCode::ERROR_SENSOR_FAILURE);
+    auto metrics = data_fusion_manager->getCrossValidationMetrics();
+    EXPECT_FALSE(metrics.filters_consistent);
+    EXPECT_DOUBLE_EQ(metrics.max_attitude_disagreement, 12.0);
+
+    auto current = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(current.has_value());
+    EXPECT_EQ(current->sequence_number, prior->sequence_number);
+    EXPECT_EQ(current->published_at, prior->published_at);
+    EXPECT_EQ(current->state.airspeed, prior->state.airspeed);
+    EXPECT_EQ(current->state.attitude.roll, prior->state.attitude.roll);
+
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources(
+                  {{"primary", data, true}, {"secondary", data, true}}),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    current = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->sequence_number, prior->sequence_number);
+    EXPECT_EQ(current->published_at, prior->published_at);
+    EXPECT_DOUBLE_EQ(data_fusion_manager->getCrossValidationMetrics().max_attitude_disagreement,
+                     12.0);
+
+    SynchronizedSensorData synchronized_data;
+    synchronized_data.sync_quality_acceptable = true;
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    synchronized_data.sync_timestamp = data.timestamp;
+    synchronized_data.fused_data = data;
+    EXPECT_EQ(data_fusion_manager->updateWithSynchronizedData(synchronized_data),
+              StatusCode::ERROR_SENSOR_FAILURE);
+
+    current = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(current.has_value());
+    EXPECT_EQ(current->sequence_number, prior->sequence_number);
+    EXPECT_EQ(current->published_at, prior->published_at);
+
+    divergent.attitude.roll = 0.0;
+    filter2_ptr->setFilteredState(divergent);
+    EXPECT_EQ(data_fusion_manager->update(data), StatusCode::ERROR_SENSOR_FAILURE);
+    current = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->sequence_number, prior->sequence_number);
+    EXPECT_FALSE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+
+    filter2_ptr->setFilteredState(data.state);
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    synchronized_data.sync_timestamp = data.timestamp;
+    synchronized_data.fused_data = data;
+    ASSERT_EQ(data_fusion_manager->updateWithSynchronizedData(synchronized_data),
+              StatusCode::OK);
+    current = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(current.has_value());
+    EXPECT_GT(current->sequence_number, prior->sequence_number);
+    EXPECT_TRUE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+}
+
+TEST_F(DataFusionManagerTest, RejectsBadSynchronizationTimingBeforeUpdatingFilters) {
+    RecordProperty("requirements", "FR-SIF-06 PR-SIF-04");
+    SynchronizedSensorData sample;
+    sample.sync_quality_acceptable = true;
+    sample.fused_data = createValidSensorData();
+    for (double offset : {-1.0, 50.0, std::numeric_limits<double>::quiet_NaN()}) {
+        sample.max_time_offset_ms = offset;
+        EXPECT_EQ(data_fusion_manager->updateWithSynchronizedData(sample),
+                  StatusCode::ERROR_TIMING_VIOLATION);
+        EXPECT_FALSE(filter1_ptr->getLastInput().airspeed_valid);
+        EXPECT_FALSE(filter2_ptr->getLastInput().airspeed_valid);
+        EXPECT_FALSE(data_fusion_manager->getLatestPublishedState());
+    }
+}
+
+TEST_F(DataFusionManagerTest, CrossValidationHandlesWrappedAngles) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-06");
+    SensorData data = createValidSensorData();
+    data.state.attitude.yaw = 359.0;
+    data.state.heading = 359.0;
+    data.state.attitude.roll = 179.75;
+    auto opposite = data.state;
+    opposite.attitude.yaw = opposite.heading = 1.0;
+    opposite.attitude.roll = -179.75;
+    filter2_ptr->setFilteredState(opposite);
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto metrics = data_fusion_manager->getCrossValidationMetrics();
+    EXPECT_TRUE(metrics.filters_consistent);
+    EXPECT_DOUBLE_EQ(metrics.max_attitude_disagreement, 2.0);
+    EXPECT_NEAR(data_fusion_manager->getFusedState().attitude.yaw, 0.0, 1.0e-9);
+    EXPECT_NEAR(data_fusion_manager->getFusedState().heading, 0.0, 1.0e-9);
+    EXPECT_NEAR(std::abs(data_fusion_manager->getFusedState().attitude.roll), 180.0, 1.0e-9);
+}
+
+TEST_F(DataFusionManagerTest, RejectsNonfiniteRatesAndAoaFromAnyFilter) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-06");
+    SensorData data = createValidSensorData();
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto prior = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(prior.has_value());
+
+    for (auto field : {&AircraftState::roll_rate, &AircraftState::angle_of_attack}) {
+        auto invalid = data.state;
+        invalid.*field = std::numeric_limits<double>::quiet_NaN();
+        filter2_ptr->setFilteredState(invalid);
+        data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+        EXPECT_EQ(data_fusion_manager->update(data), StatusCode::ERROR_SENSOR_FAILURE);
+        const auto current = data_fusion_manager->getLatestPublishedState();
+        ASSERT_TRUE(current.has_value());
+        EXPECT_EQ(current->sequence_number, prior->sequence_number);
+        EXPECT_FALSE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+    }
 }
 
 } // namespace test

@@ -52,6 +52,37 @@ double circularDelta(double value, double reference) {
     return delta;
 }
 
+double angularDifferenceDegrees(double first, double second) {
+    if (!std::isfinite(first) || !std::isfinite(second)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return std::abs(std::remainder(first - second, 360.0));
+}
+
+bool hasFiniteFusionState(const ap::AircraftState& state) {
+    const auto finite_values = {
+        state.airspeed,
+        state.altitude,
+        state.attitude.pitch,
+        state.attitude.roll,
+        state.attitude.yaw,
+        state.pitch_rate,
+        state.roll_rate,
+        state.yaw_rate,
+        state.angle_of_attack,
+        state.aoa_rate_deg_per_sec,
+        state.sideslip_angle,
+        state.heading,
+        state.position_x,
+        state.position_y,
+        state.position_z,
+        state.velocity_x,
+        state.velocity_y,
+        state.velocity_z};
+    return std::all_of(finite_values.begin(), finite_values.end(),
+                       [](double value) { return std::isfinite(value); });
+}
+
 ap::SensorFusionMetadata metadataForSensorData(
     const ap::SensorData& sensor_data,
     const std::vector<std::string>& additional_sources,
@@ -173,6 +204,7 @@ StatusCode DataFusionManager::initialize() {
     initialized_ = all_initialized;
     nominal_independent_pair_published_ = false;
     state_publisher_.reset();
+    cross_validation_metrics_ = CrossValidationMetrics{};
     
     return all_initialized ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
@@ -430,32 +462,60 @@ StatusCode DataFusionManager::validateAndPublish(
     const SensorFusionMetadata& metadata,
     const std::vector<AircraftState>& states,
     TimePoint update_start,
-    TimePoint filters_complete) {
+    TimePoint filters_complete,
+    double synchronization_offset_ms) {
     const auto fusion_complete = std::chrono::steady_clock::now();
-    performCrossValidation(states);
+    auto cross_validation = performCrossValidation(states);
     const auto cross_check_complete = std::chrono::steady_clock::now();
-    validateAccuracyRequirements(combined_state, states);
+    cross_validation.filters_consistent = cross_validation.filters_consistent &&
+        validateAccuracyRequirements(combined_state, states);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cross_validation_metrics_ = cross_validation;
+    }
     const auto accuracy_complete = std::chrono::steady_clock::now();
 
     using DurationMs = std::chrono::duration<double, std::milli>;
-    const double latency = DurationMs(accuracy_complete - update_start).count();
+    const double processing_latency =
+        DurationMs(accuracy_complete - update_start).count();
+    const double latency = processing_latency + synchronization_offset_ms;
     if (latency >= 50.0) {
         std::cerr << "Data fusion missed the 50 ms deadline. Total " << latency
                   << " ms. Input and filters " << DurationMs(filters_complete - update_start).count()
                   << " ms. State fusion " << DurationMs(fusion_complete - filters_complete).count()
                   << " ms. Cross validation " << DurationMs(cross_check_complete - fusion_complete).count()
                   << " ms. Accuracy validation " << DurationMs(accuracy_complete - cross_check_complete).count()
+                  << " ms. Synchronization offset " << synchronization_offset_ms
                   << " ms." << std::endl;
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
     if (latency > 40.0) {
         std::cerr << "Data fusion approaching the 50 ms deadline at " << latency << " ms." << std::endl;
     }
+    if (!cross_validation.filters_consistent) {
+        std::cerr << "Data fusion rejected inconsistent filters. Maximum differences were "
+                  << cross_validation.max_attitude_disagreement << " degrees, "
+                  << cross_validation.max_position_disagreement << " m and "
+                  << cross_validation.max_velocity_disagreement << " m/s." << std::endl;
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
     return state_publisher_.publish(combined_state, metadata);
 }
 
 StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data) {
-    auto update_start = std::chrono::steady_clock::now();
+    const auto update_start = std::chrono::steady_clock::now();
+    if (!std::isfinite(synchronized_data.max_time_offset_ms) ||
+        synchronized_data.max_time_offset_ms < 0.0 ||
+        synchronized_data.max_time_offset_ms >= 50.0) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    if (!synchronized_data.sync_quality_acceptable) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    if (synchronized_data.max_time_offset_ms > 5.0) {
+        std::cerr << "Time synchronization offset was "
+                  << synchronized_data.max_time_offset_ms << " ms." << std::endl;
+    }
     SensorData rejected_sensor_data;
     const SensorData* fusion_input = &synchronized_data.fused_data;
     if (hasGPSAccuracyViolation(synchronized_data.fused_data)) {
@@ -468,11 +528,6 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     {
         std::lock_guard<std::mutex> lock(mutex_);
         configured_weights = filter_weights_;
-    }
-    
-    if (!synchronized_data.sync_quality_acceptable) {
-        std::cerr << "WARNING: Received synchronized data with poor quality" << std::endl;
-        return StatusCode::ERROR_SENSOR_FAILURE;
     }
     
     // Update all filters with the synchronized sensor data
@@ -498,6 +553,8 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
             }
         }
     }
+
+    const auto filters_complete = std::chrono::steady_clock::now();
     
     // Check if we have any valid states
     if (states.empty()) {
@@ -515,47 +572,8 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     applyStateQuality(fused_metadata, combined_state);
     fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
-    // Perform cross-validation between filters
-    performCrossValidation(states);
-    
-    // ENHANCED END-TO-END LATENCY VERIFICATION with synchronized data monitoring
-    auto update_end = std::chrono::steady_clock::now();
-    double latency = std::chrono::duration<double, std::milli>(update_end - update_start).count();
-    
-    // Calculate total pipeline latency including synchronization overhead
-    double total_sync_latency = latency + synchronized_data.max_time_offset_ms;
-    
-    // Detailed timing analysis for certification compliance
-    std::cout << "Synchronized Data Fusion Pipeline: Processing=" << latency 
-              << "ms, Sync_Offset=" << synchronized_data.max_time_offset_ms 
-              << "ms, Total=" << total_sync_latency << "ms" << std::endl;
-    
-    if (total_sync_latency > 50.0) {
-        std::cerr << "CRITICAL: Total synchronized data fusion latency violated 50ms requirement: " 
-                  << total_sync_latency << "ms (processing: " << latency 
-                  << "ms, sync offset: " << synchronized_data.max_time_offset_ms << "ms)" << std::endl;
-        std::cerr << "  This violates DO-178C Section 3.2 end-to-end pipeline requirement" << std::endl;
-        return StatusCode::ERROR_TIMING_VIOLATION;
-    }
-    
-    // Validate synchronization quality impact on timing
-    if (synchronized_data.max_time_offset_ms > 5.0) {
-        std::cout << "WARNING: Time synchronization offset high: " << synchronized_data.max_time_offset_ms 
-                  << "ms (may impact timing compliance)" << std::endl;
-    }
-
-    const StatusCode publish_status =
-        state_publisher_.publish(combined_state, fused_metadata);
-    if (publish_status != StatusCode::OK) {
-        return publish_status;
-    }
-    
-    // Certification compliance logging
-    std::cout << "Data fusion timing compliance verified - synchronized data from " 
-              << synchronized_data.contributing_sensors.size() << " sensors, "
-              << "pipeline latency: " << total_sync_latency << "ms (≤50ms requirement)" << std::endl;
-    
-    return StatusCode::OK;
+    return validateAndPublish(combined_state, fused_metadata, states, update_start,
+                              filters_complete, synchronized_data.max_time_offset_ms);
 }
 
 AircraftState DataFusionManager::getFusedState() const {
@@ -756,6 +774,19 @@ AircraftState DataFusionManager::combineStates(
             return std::isfinite(fallback) ? fallback : 0.0;
         }
 
+        if (samples.size() == 1) {
+            return samples.front().first;
+        }
+        if (samples.size() == 2) {
+            // A pair has no majority. Equal weights must not favor the smaller value.
+            const auto& first = samples[0];
+            const auto& second = samples[1];
+            const double scale_weight = std::max(first.second, second.second);
+            const double a = first.second / scale_weight;
+            const double b = second.second / scale_weight;
+            return (a * first.first + b * second.first) / (a + b);
+        }
+
         const double reference = weighted_median(samples);
         std::vector<std::pair<double, double>> deviations;
         deviations.reserve(samples.size());
@@ -771,7 +802,7 @@ AircraftState DataFusionManager::combineStates(
         double fused_weight = 0.0;
         for (const auto& sample : samples) {
             const double residual = std::abs(sample.first - reference);
-            if (samples.size() > 2 && residual > rejection_limit) {
+            if (residual > rejection_limit) {
                 continue;
             }
             const double consistency_weight =
@@ -1028,72 +1059,73 @@ AircraftState DataFusionManager::combineStates(
     return combined;
 }
 
-void DataFusionManager::performCrossValidation(const std::vector<AircraftState>& states) {
-    if (states.size() < 2) {
-        // Cannot perform cross-validation with less than 2 filters
-        cross_validation_metrics_.filters_consistent = true;
-        cross_validation_metrics_.num_valid_filters = static_cast<int>(states.size());
-        return;
+DataFusionManager::CrossValidationMetrics DataFusionManager::performCrossValidation(
+    const std::vector<AircraftState>& states) {
+    CrossValidationMetrics metrics{};
+    metrics.num_valid_filters = static_cast<int>(states.size());
+    metrics.filters_consistent = !states.empty();
+
+    for (const AircraftState& state : states) {
+        if (!hasFiniteFusionState(state)) {
+            metrics.filters_consistent = false;
+            metrics.max_attitude_disagreement =
+                std::numeric_limits<double>::infinity();
+            metrics.max_position_disagreement =
+                std::numeric_limits<double>::infinity();
+            metrics.max_velocity_disagreement =
+                std::numeric_limits<double>::infinity();
+            return metrics;
+        }
     }
-    
-    // Initialize metrics
-    cross_validation_metrics_.max_attitude_disagreement = 0.0;
-    cross_validation_metrics_.max_position_disagreement = 0.0;
-    cross_validation_metrics_.max_velocity_disagreement = 0.0;
-    cross_validation_metrics_.num_valid_filters = static_cast<int>(states.size());
-    
-    // Compare all pairs of filter outputs
+
     for (size_t i = 0; i < states.size(); ++i) {
         for (size_t j = i + 1; j < states.size(); ++j) {
             const AircraftState& state1 = states[i];
             const AircraftState& state2 = states[j];
-            
-            // Check attitude disagreement
-            double pitch_diff = abs(state1.attitude.pitch - state2.attitude.pitch);
-            double roll_diff = abs(state1.attitude.roll - state2.attitude.roll);
-            
-            // Handle yaw wrap-around
-            double yaw_diff = abs(state1.attitude.yaw - state2.attitude.yaw);
-            if (yaw_diff > 180.0) {
-                yaw_diff = 360.0 - yaw_diff;
-            }
-            
-            double max_attitude_diff = std::max({pitch_diff, roll_diff, yaw_diff});
-            cross_validation_metrics_.max_attitude_disagreement = 
-                std::max(cross_validation_metrics_.max_attitude_disagreement, max_attitude_diff);
-            
-            // Check position disagreement
-            double pos_diff = sqrt(pow(state1.position_x - state2.position_x, 2) +
-                                  pow(state1.position_y - state2.position_y, 2) +
-                                  pow(state1.altitude - state2.altitude, 2));
-            cross_validation_metrics_.max_position_disagreement = 
-                std::max(cross_validation_metrics_.max_position_disagreement, pos_diff);
-            
-            // Check velocity disagreement
-            double vel_diff = sqrt(pow(state1.velocity_x - state2.velocity_x, 2) +
-                                  pow(state1.velocity_y - state2.velocity_y, 2) +
-                                  pow(state1.velocity_z - state2.velocity_z, 2));
-            cross_validation_metrics_.max_velocity_disagreement = 
-                std::max(cross_validation_metrics_.max_velocity_disagreement, vel_diff);
+
+            const double pitch_diff =
+                std::abs(state1.attitude.pitch - state2.attitude.pitch);
+            const double roll_diff = angularDifferenceDegrees(
+                state1.attitude.roll, state2.attitude.roll);
+            const double yaw_diff = angularDifferenceDegrees(
+                state1.attitude.yaw, state2.attitude.yaw);
+            const double heading_diff = angularDifferenceDegrees(
+                state1.heading, state2.heading);
+            const double max_attitude_diff =
+                std::max({pitch_diff, roll_diff, yaw_diff, heading_diff});
+            metrics.max_attitude_disagreement =
+                std::max(metrics.max_attitude_disagreement, max_attitude_diff);
+
+            const double altitude_diff_meters =
+                (state1.position_ecef_valid && state2.position_ecef_valid)
+                    ? state1.position_z - state2.position_z
+                    : (state1.altitude - state2.altitude) * sensor_coordinates::METERS_PER_FOOT;
+            const double pos_diff = std::hypot(
+                std::hypot(state1.position_x - state2.position_x,
+                           state1.position_y - state2.position_y),
+                altitude_diff_meters);
+            metrics.max_position_disagreement =
+                std::max(metrics.max_position_disagreement, pos_diff);
+
+            const double vel_diff = std::hypot(
+                std::hypot(state1.velocity_x - state2.velocity_x,
+                           state1.velocity_y - state2.velocity_y),
+                state1.velocity_z - state2.velocity_z);
+            metrics.max_velocity_disagreement =
+                std::max(metrics.max_velocity_disagreement, vel_diff);
         }
     }
-    
-    // Determine if filters are consistent based on thresholds
+
     const double ATTITUDE_TOLERANCE = 5.0;   // 5 degrees
     const double POSITION_TOLERANCE = 50.0;  // 50 meters
     const double VELOCITY_TOLERANCE = 10.0;  // 10 m/s
-    
-    cross_validation_metrics_.filters_consistent = 
-        (cross_validation_metrics_.max_attitude_disagreement <= ATTITUDE_TOLERANCE) &&
-        (cross_validation_metrics_.max_position_disagreement <= POSITION_TOLERANCE) &&
-        (cross_validation_metrics_.max_velocity_disagreement <= VELOCITY_TOLERANCE);
-    
-    if (!cross_validation_metrics_.filters_consistent) {
-        std::cerr << "WARNING: Filter cross-validation failed - filters disagree beyond tolerance" << std::endl;
-        std::cerr << "  Max attitude disagreement: " << cross_validation_metrics_.max_attitude_disagreement << " deg" << std::endl;
-        std::cerr << "  Max position disagreement: " << cross_validation_metrics_.max_position_disagreement << " m" << std::endl;
-        std::cerr << "  Max velocity disagreement: " << cross_validation_metrics_.max_velocity_disagreement << " m/s" << std::endl;
-    }
+    metrics.filters_consistent =
+        metrics.filters_consistent &&
+        metrics.max_attitude_disagreement <= ATTITUDE_TOLERANCE &&
+        metrics.max_position_disagreement <= POSITION_TOLERANCE &&
+        metrics.max_velocity_disagreement <= VELOCITY_TOLERANCE;
+
+    return metrics;
 }
 
 DataFusionManager::CrossValidationMetrics DataFusionManager::getCrossValidationMetrics() const {
@@ -1101,46 +1133,76 @@ DataFusionManager::CrossValidationMetrics DataFusionManager::getCrossValidationM
     return cross_validation_metrics_;
 }
 
-void DataFusionManager::validateAccuracyRequirements(const AircraftState& fused_state, const std::vector<AircraftState>& individual_states) {
+bool DataFusionManager::validateAccuracyRequirements(
+    const AircraftState& fused_state,
+    const std::vector<AircraftState>& individual_states) const {
     static constexpr double AIRSPEED_TOLERANCE_KNOTS = 3.0;  // ±3 knots per Section 3.2
     static constexpr double GPS_POSITION_TOLERANCE_METERS = 10.0;  // ±10m per Section 3.2
-    static constexpr double ATTITUDE_TOLERANCE_DEGREES = 2.0;  // ±2° for attitude accuracy
-    
-    // If we have multiple states, check accuracy against individual filter outputs
-    if (individual_states.size() > 1) {
-        for (const auto& state : individual_states) {
-            // Check airspeed accuracy
-            double airspeed_error = std::abs(fused_state.airspeed - state.airspeed);
-            if (airspeed_error > AIRSPEED_TOLERANCE_KNOTS) {
-                std::cerr << "WARNING: Fused airspeed accuracy violation: " << airspeed_error 
-                          << " knots exceeds ±" << AIRSPEED_TOLERANCE_KNOTS << " knots tolerance" << std::endl;
+    static constexpr double ATTITUDE_TOLERANCE_DEGREES = 0.5;
+    static constexpr double HEADING_TOLERANCE_DEGREES = 1.0;
+
+    if (!hasFiniteFusionState(fused_state)) {
+        return false;
+    }
+
+    bool accuracy_valid = true;
+    for (const auto& state : individual_states) {
+        const double airspeed_error = std::abs(fused_state.airspeed - state.airspeed);
+        if (airspeed_error > AIRSPEED_TOLERANCE_KNOTS) {
+            std::cerr << "WARNING: Fused airspeed accuracy violation: " << airspeed_error
+                      << " knots exceeds ±" << AIRSPEED_TOLERANCE_KNOTS
+                      << " knots tolerance" << std::endl;
+            accuracy_valid = false;
+        }
+
+        const double altitude_error_m =
+            std::abs(fused_state.altitude - state.altitude) * sensor_coordinates::METERS_PER_FOOT;
+        if (altitude_error_m > GPS_POSITION_TOLERANCE_METERS) {
+            std::cerr << "WARNING: Fused GPS/altitude accuracy violation: "
+                      << altitude_error_m << " meters exceeds ±"
+                      << GPS_POSITION_TOLERANCE_METERS << " meters tolerance"
+                      << std::endl;
+            accuracy_valid = false;
+        }
+
+        if (fused_state.position_x != 0.0 || fused_state.position_y != 0.0 ||
+            state.position_x != 0.0 || state.position_y != 0.0) {
+            const double horizontal_error = std::hypot(
+                fused_state.position_x - state.position_x,
+                fused_state.position_y - state.position_y);
+            if (horizontal_error > GPS_POSITION_TOLERANCE_METERS) {
+                std::cerr << "WARNING: Fused horizontal position accuracy violation: "
+                          << horizontal_error << " meters exceeds ±"
+                          << GPS_POSITION_TOLERANCE_METERS << " meters tolerance"
+                          << std::endl;
+                accuracy_valid = false;
             }
-            
-            // Check GPS/position accuracy (convert altitude from feet to meters)
-            double altitude_error_m = std::abs(fused_state.altitude - state.altitude) * 0.3048;
-            if (altitude_error_m > GPS_POSITION_TOLERANCE_METERS) {
-                std::cerr << "WARNING: Fused GPS/altitude accuracy violation: " << altitude_error_m 
-                          << " meters exceeds ±" << GPS_POSITION_TOLERANCE_METERS << " meters tolerance" << std::endl;
-            }
-            
-            // Check horizontal position accuracy if available
-            if (fused_state.position_x != 0.0 || fused_state.position_y != 0.0) {
-                double horizontal_error = sqrt(pow(fused_state.position_x - state.position_x, 2) + 
-                                              pow(fused_state.position_y - state.position_y, 2));
-                if (horizontal_error > GPS_POSITION_TOLERANCE_METERS) {
-                    std::cerr << "WARNING: Fused horizontal position accuracy violation: " << horizontal_error 
-                              << " meters exceeds ±" << GPS_POSITION_TOLERANCE_METERS << " meters tolerance" << std::endl;
-                }
-            }
-            
-            // Check attitude accuracy
-            double pitch_error = std::abs(fused_state.attitude.pitch - state.attitude.pitch);
-            double roll_error = std::abs(fused_state.attitude.roll - state.attitude.roll);
-            
-            if (pitch_error > ATTITUDE_TOLERANCE_DEGREES || roll_error > ATTITUDE_TOLERANCE_DEGREES) {
-                std::cerr << "WARNING: Fused attitude accuracy violation - Pitch: " << pitch_error 
-                          << "°, Roll: " << roll_error << "° (tolerance: ±" << ATTITUDE_TOLERANCE_DEGREES << "°)" << std::endl;
-            }
+        }
+
+        const double pitch_error =
+            std::abs(fused_state.attitude.pitch - state.attitude.pitch);
+        const double roll_error = angularDifferenceDegrees(
+            fused_state.attitude.roll, state.attitude.roll);
+        const double yaw_error = angularDifferenceDegrees(
+            fused_state.attitude.yaw, state.attitude.yaw);
+        const double heading_error = angularDifferenceDegrees(
+            fused_state.heading, state.heading);
+
+        if (pitch_error > ATTITUDE_TOLERANCE_DEGREES ||
+            roll_error > ATTITUDE_TOLERANCE_DEGREES) {
+            std::cerr << "WARNING: Fused attitude accuracy violation. Pitch: "
+                      << pitch_error << " deg, roll: " << roll_error
+                      << " deg. Tolerance: " << ATTITUDE_TOLERANCE_DEGREES
+                      << " deg." << std::endl;
+            accuracy_valid = false;
+        }
+        if (yaw_error > HEADING_TOLERANCE_DEGREES ||
+            heading_error > HEADING_TOLERANCE_DEGREES) {
+            std::cerr << "WARNING: Fused heading accuracy violation. Yaw: "
+                      << yaw_error << " deg, heading: " << heading_error
+                      << " deg. Tolerance: " << HEADING_TOLERANCE_DEGREES
+                      << " deg." << std::endl;
+            accuracy_valid = false;
         }
     }
     
@@ -1157,6 +1219,7 @@ void DataFusionManager::validateAccuracyRequirements(const AircraftState& fused_
         std::cerr << "WARNING: Fused attitude outside normal range - Pitch: " << fused_state.attitude.pitch 
                   << "°, Roll: " << fused_state.attitude.roll << "°" << std::endl;
     }
+    return accuracy_valid;
 }
 
 } // namespace ap

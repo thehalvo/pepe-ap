@@ -478,11 +478,11 @@ public:
      * @return Metrics indicating filter agreement and potential failures
      */
     struct CrossValidationMetrics {
-        double max_attitude_disagreement;     // Maximum attitude difference between filters (degrees)
-        double max_position_disagreement;     // Maximum position difference between filters (meters)
-        double max_velocity_disagreement;     // Maximum velocity difference between filters (m/s)
-        bool filters_consistent;              // True if all filters agree within tolerance
-        int num_valid_filters;               // Number of currently valid filters
+        double max_attitude_disagreement{0.0};
+        double max_position_disagreement{0.0};
+        double max_velocity_disagreement{0.0};
+        bool filters_consistent{false};
+        int num_valid_filters{0};
     };
     
     CrossValidationMetrics getCrossValidationMetrics() const;
@@ -501,20 +501,23 @@ private:
      * @brief Perform cross-validation between multiple filter outputs
      * @param states Vector of aircraft states from different filters
      */
-    void performCrossValidation(const std::vector<AircraftState>& states);
+    CrossValidationMetrics performCrossValidation(
+        const std::vector<AircraftState>& states);
     
     /**
      * @brief Validate accuracy requirements per DO-178C Section 3.2
      * @param fused_state The combined fused state
      * @param individual_states Individual filter states for comparison
      */
-    void validateAccuracyRequirements(const AircraftState& fused_state, const std::vector<AircraftState>& individual_states);
+    bool validateAccuracyRequirements(const AircraftState& fused_state,
+                                      const std::vector<AircraftState>& individual_states) const;
 
     StatusCode validateAndPublish(const AircraftState& combined_state,
                                   const SensorFusionMetadata& metadata,
                                   const std::vector<AircraftState>& states,
                                   TimePoint update_start,
-                                  TimePoint filters_complete);
+                                  TimePoint filters_complete,
+                                  double synchronization_offset_ms = 0.0);
 
     bool hasGPSAccuracyViolation(const SensorData& sensor_data);
     void rejectGPSInput(SensorData& sensor_data);
