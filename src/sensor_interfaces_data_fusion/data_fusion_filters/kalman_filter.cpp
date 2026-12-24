@@ -1276,7 +1276,12 @@ FlightPhase KalmanFilter::detectFlightPhase(const SensorData& sensor_data) {
     // Simple flight phase detection based on altitude, airspeed, and vertical speed
     double altitude = sensor_data.state.altitude;
     double airspeed = sensor_data.state.airspeed;
-    double vertical_speed = sensor_data.state.velocity_z;  // Assuming z is vertical
+    constexpr double meters_per_second_per_foot_per_minute = 0.3048 / 60.0;
+    const bool has_velocity = sensor_data.inertial_velocity_valid ||
+        (sensor_data.gps_valid && !sensor_data.state.position_ecef_valid);
+    const double vertical_speed = has_velocity
+        ? -sensor_data.state.velocity_z / meters_per_second_per_foot_per_minute
+        : sensor_data.state.vertical_speed;
     
     // Ground operations
     if (altitude < 100.0 && airspeed < 50.0) {

@@ -130,7 +130,7 @@ TEST_F(DynamicFilterTest, FlightPhaseAdaptation) {
     // Test takeoff phase - low altitude, moderate speed
     sensor_data_.state.altitude = 50.0;
     sensor_data_.state.airspeed = 80.0;
-    sensor_data_.state.velocity_z = 1000.0;  // High climb rate
+    sensor_data_.state.velocity_z = -5.08;  // Climbing at 1000 feet per minute
     
     for (int i = 0; i < 15; ++i) {
         filter_->update(sensor_data_);
@@ -154,7 +154,7 @@ TEST_F(DynamicFilterTest, FlightPhaseAdaptation) {
     
     // Test approach phase - descending, moderate altitude
     sensor_data_.state.altitude = 1000.0;
-    sensor_data_.state.velocity_z = -600.0;  // Descent rate
+    sensor_data_.state.velocity_z = 3.048;  // Descending at 600 feet per minute
     
     for (int i = 0; i < 15; ++i) {
         filter_->update(sensor_data_);

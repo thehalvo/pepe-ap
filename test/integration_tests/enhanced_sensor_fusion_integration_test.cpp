@@ -525,14 +525,17 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
     
     // Phase 3: Approach phase with changing conditions (final 100 updates)
     std::cout << "Phase 3: Approach phase" << std::endl;
+    const auto approach_start = sensor_interface_->getSensorData().state;
+    constexpr double descent_fpm = 300.0;
     for (int i = 200; i < NUM_UPDATES; ++i) {
         double time_sec = i * UPDATE_INTERVAL;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
-        // Simulate approach - descending, slowing down
-        sensor_data.state.altitude = 5000.0 - (i - 200) * 10.0;  // Descending
-        sensor_data.state.airspeed = 200.0 - (i - 200) * 0.5;    // Slowing
-        sensor_data.state.velocity_z = -300.0;                   // Descent rate
+        const double elapsed_seconds = (i - 199) * UPDATE_INTERVAL;
+        sensor_data.state.altitude = approach_start.altitude - descent_fpm * elapsed_seconds / 60.0;
+        sensor_data.state.airspeed = approach_start.airspeed - elapsed_seconds;
+        sensor_data.state.vertical_speed = -descent_fpm;
+        sensor_data.state.velocity_z = descent_fpm * 0.3048 / 60.0;
         
         waitForNextUpdate();
         auto start_time = std::chrono::steady_clock::now();
