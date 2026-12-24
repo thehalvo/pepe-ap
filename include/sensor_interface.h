@@ -363,6 +363,8 @@ public:
         std::string interface_name;
         SensorData sensor_data;
         std::optional<TimePoint> air_data_timestamp{};
+        std::optional<TimePoint> aoa_timestamp{};
+        bool aoa_rejected{false};
     };
 
     struct SensorSourceRuntimeStatus {

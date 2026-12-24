@@ -2084,6 +2084,7 @@ StatusCode SensorInterface::updateFromRedundantSources(
     const auto now = std::chrono::steady_clock::now();
     std::vector<std::string> sample_interfaces;
     std::vector<std::string> valid_source_ids;
+    SensorData runtime_data = fused_sensor_data;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2107,11 +2108,18 @@ StatusCode SensorInterface::updateFromRedundantSources(
             sample_interfaces.push_back(sample.interface_name);
         }
 
+        auto& aoa_status = runtime_data.state.sensor_status;
+        const auto aoa_channels = aoa_status.physicalAoAChannels();
+        size_t aoa_slot_count = 0;
+
         for (const auto& registration : source_registrations_) {
             if (registration.kind != SensorSourceKind::BUS ||
                 !registration.critical) {
                 continue;
             }
+
+            const bool is_aoa_source =
+                registration.type == SensorSourceType::ANGLE_OF_ATTACK;
 
             auto runtime_status = source_runtime_status_.find(
                 registration.source_id);
@@ -2135,19 +2143,50 @@ StatusCode SensorInterface::updateFromRedundantSources(
             bool valid = false;
             bool fresh = false;
             bool new_measurement = false;
+            TimePoint sample_timestamp{};
             if (sample != source_samples.end()) {
-                const auto timestamp = registration.type == SensorSourceType::AIR_DATA
+                sample_timestamp = registration.type == SensorSourceType::AIR_DATA
                     ? sample->air_data_timestamp.value_or(sample->sensor_data.timestamp)
-                    : sample->sensor_data.timestamp;
-                fresh = freshBusSample(timestamp, now) &&
-                        timestamp <= sample->sensor_data.timestamp &&
-                        timestamp >= runtime_status->second.last_update;
+                    : registration.type == SensorSourceType::ANGLE_OF_ATTACK
+                        ? sample->aoa_timestamp.value_or(sample->sensor_data.timestamp)
+                        : sample->sensor_data.timestamp;
+                fresh = freshBusSample(sample_timestamp, now) &&
+                        sample_timestamp <= sample->sensor_data.timestamp &&
+                        sample_timestamp >= runtime_status->second.last_update;
                 valid = fresh && sourceSampleCoversType(
                     sample->sensor_data, registration.type);
-                if (fresh && timestamp > runtime_status->second.last_update) {
+                if (fresh && sample_timestamp > runtime_status->second.last_update) {
                     new_measurement = true;
-                    runtime_status->second.last_update = timestamp;
+                    runtime_status->second.last_update = sample_timestamp;
                 }
+            }
+
+            if (is_aoa_source) {
+                const bool reading_available =
+                    sample != source_samples.end() && fresh &&
+                    sample->sensor_data.aoa_valid &&
+                    std::isfinite(sample->sensor_data.state.angle_of_attack);
+                const double quality = reading_available
+                    ? clampSensorQuality(sample->sensor_data.signalQuality)
+                    : 0.0;
+                const bool aoa_rejected = sample != source_samples.end() &&
+                                          sample->aoa_rejected;
+                valid = valid && quality > 0.0 && !aoa_rejected;
+                if (aoa_slot_count == 0) {
+                    for (const auto& channel : aoa_channels) channel.clear();
+                }
+                if (aoa_slot_count < aoa_channels.size()) {
+                    const auto& channel = aoa_channels[aoa_slot_count];
+                    channel.sensor_id = registration.physical_sensor_id;
+                    channel.timestamp = sample_timestamp;
+                    channel.reading_available = reading_available;
+                    channel.valid = valid;
+                    channel.quality = quality;
+                    if (reading_available) {
+                        channel.value = sample->sensor_data.state.angle_of_attack;
+                    }
+                }
+                ++aoa_slot_count;
             }
 
             runtime_status->second.configured = true;
@@ -2161,6 +2200,12 @@ StatusCode SensorInterface::updateFromRedundantSources(
             } else {
                 ++runtime_status->second.rejected_updates;
             }
+        }
+
+        if (aoa_slot_count != 0) {
+            aoa_status.aoa_degraded =
+                aoa_slot_count > aoa_channels.size() || aoa_status.countValidPhysicalAoASensors() < 2;
+            aoa_status.updateAggregateStatus();
         }
 
         runtime_bus_sensor_redundancy_compliant_ = hasFreshBusRedundancy(now);
@@ -2188,7 +2233,6 @@ StatusCode SensorInterface::updateFromRedundantSources(
         runtime_redundancy_compliant = runtime_bus_sensor_redundancy_compliant_;
     }
 
-    SensorData runtime_data = fused_sensor_data;
     runtime_data.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     runtime_data.state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     runtime_data.fusion_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;

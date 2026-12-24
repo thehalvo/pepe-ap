@@ -9,6 +9,7 @@
 #include "data_fusion.h"
 #include "stick_pusher_force_calibration.h"
 #include "sensor_voting_algorithms.h"
+#include "sensor_fusion_metadata.h"
 #include "sensor_redundancy.h"
 #include "logger.h"
 #include <algorithm>
@@ -478,6 +479,14 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
 
     AircraftState validated_state = input_state;
     auto& validated_aoa_status = validated_state.sensor_status;
+    const auto aoa_sample_time = std::chrono::steady_clock::now();
+    for (const auto& channel : validated_aoa_status.physicalAoAChannels()) {
+        if (!isFreshSPSSensorTimestamp(channel.timestamp, aoa_sample_time,
+                                       sensor_fusion_contract_.max_data_age_ms)) {
+            channel.valid = false;
+            channel.reading_available = false;
+        }
+    }
     const bool has_explicit_aoa_reading =
         validated_aoa_status.aoa_primary_reading_available ||
         validated_aoa_status.aoa_secondary_reading_available ||
@@ -4290,11 +4299,15 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
         result.confidence = 0.0;
         result.fault_description = "Insufficient valid AoA sensors for voting";
 
-        // Use single available sensor if any
-        for (const auto& m : measurements) {
+        // Report the physical channel used for the degraded estimate.
+        for (size_t index = 0; index < measurements.size(); ++index) {
+            const auto& m = measurements[index];
             if (m.is_valid && m.health != SensorHealth::FAILED) {
                 result.voted_aoa_deg = m.value;
                 result.confidence = 0.5;  // Reduced confidence for single sensor
+                result.primary_contributed = index == 0;
+                result.secondary_contributed = index == 1;
+                result.tertiary_contributed = index == 2;
                 break;
             }
         }
@@ -4419,14 +4432,32 @@ std::vector<SensorMeasurement> StandardSPS::buildAoASensorMeasurements(
     std::vector<SensorMeasurement> measurements;
     const auto& ss = state.sensor_status;
     auto now = std::chrono::steady_clock::now();
+    const bool primary_valid = ss.aoa_primary_valid &&
+        std::isfinite(ss.aoa_primary_deg) && ss.aoa_primary_deg >= -20.0 &&
+        ss.aoa_primary_deg <= 40.0 &&
+        clampSensorQuality(ss.aoa_primary_quality) > 0.0 &&
+        isFreshSPSSensorTimestamp(ss.aoa_primary_timestamp, now,
+                                  sensor_fusion_contract_.max_data_age_ms);
+    const bool secondary_valid = ss.aoa_secondary_valid &&
+        std::isfinite(ss.aoa_secondary_deg) && ss.aoa_secondary_deg >= -20.0 &&
+        ss.aoa_secondary_deg <= 40.0 &&
+        clampSensorQuality(ss.aoa_secondary_quality) > 0.0 &&
+        isFreshSPSSensorTimestamp(ss.aoa_secondary_timestamp, now,
+                                  sensor_fusion_contract_.max_data_age_ms);
+    const bool tertiary_valid = ss.aoa_tertiary_valid &&
+        std::isfinite(ss.aoa_tertiary_deg) && ss.aoa_tertiary_deg >= -20.0 &&
+        ss.aoa_tertiary_deg <= 40.0 &&
+        clampSensorQuality(ss.aoa_tertiary_quality) > 0.0 &&
+        isFreshSPSSensorTimestamp(ss.aoa_tertiary_timestamp, now,
+                                  sensor_fusion_contract_.max_data_age_ms);
 
     const std::string primary_id = aoaSensorIdentity(ss.aoa_primary_sensor_id);
     const std::string secondary_id = aoaSensorIdentity(ss.aoa_secondary_sensor_id);
     const std::string tertiary_id = aoaSensorIdentity(ss.aoa_tertiary_sensor_id);
     const bool has_identified_valid_sensor =
-        (ss.aoa_primary_valid && !ss.aoa_primary_sensor_id.empty()) ||
-        (ss.aoa_secondary_valid && !ss.aoa_secondary_sensor_id.empty()) ||
-        (ss.aoa_tertiary_valid && !ss.aoa_tertiary_sensor_id.empty());
+        (primary_valid && !ss.aoa_primary_sensor_id.empty()) ||
+        (secondary_valid && !ss.aoa_secondary_sensor_id.empty()) ||
+        (tertiary_valid && !ss.aoa_tertiary_sensor_id.empty());
     std::vector<std::string> used_sensor_ids;
     bool unknown_sensor_used = false;
     const auto unique_sensor_is_valid = [&](bool channel_valid,
@@ -4456,10 +4487,11 @@ std::vector<SensorMeasurement> StandardSPS::buildAoASensorMeasurements(
     primary.sensor_id = primary_id;
     primary.value = ss.aoa_primary_deg;
     primary.uncertainty = 0.5;  // Typical uncertainty +/- 0.5 deg
-    primary.health = ss.aoa_primary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-    primary.timestamp = now;
+    primary.health = primary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+    primary.timestamp = ss.aoa_primary_timestamp == TimePoint{}
+        ? now : ss.aoa_primary_timestamp;
     primary.quality_factor = ss.aoa_primary_quality;
-    primary.is_valid = unique_sensor_is_valid(ss.aoa_primary_valid,
+    primary.is_valid = unique_sensor_is_valid(primary_valid,
                                               ss.aoa_primary_sensor_id);
     measurements.push_back(primary);
 
@@ -4468,23 +4500,25 @@ std::vector<SensorMeasurement> StandardSPS::buildAoASensorMeasurements(
     secondary.sensor_id = secondary_id;
     secondary.value = ss.aoa_secondary_deg;
     secondary.uncertainty = 0.5;
-    secondary.health = ss.aoa_secondary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-    secondary.timestamp = now;
+    secondary.health = secondary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+    secondary.timestamp = ss.aoa_secondary_timestamp == TimePoint{}
+        ? now : ss.aoa_secondary_timestamp;
     secondary.quality_factor = ss.aoa_secondary_quality;
-    secondary.is_valid = unique_sensor_is_valid(ss.aoa_secondary_valid,
+    secondary.is_valid = unique_sensor_is_valid(secondary_valid,
                                                 ss.aoa_secondary_sensor_id);
     measurements.push_back(secondary);
 
     // Tertiary AoA sensor (if installed)
-    if (ss.aoa_tertiary_valid || ss.aoa_tertiary_quality > 0.0) {
+    if (tertiary_valid || ss.aoa_tertiary_quality > 0.0) {
         SensorMeasurement tertiary;
         tertiary.sensor_id = tertiary_id;
         tertiary.value = ss.aoa_tertiary_deg;
         tertiary.uncertainty = 0.5;
-        tertiary.health = ss.aoa_tertiary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
-        tertiary.timestamp = now;
+        tertiary.health = tertiary_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
+        tertiary.timestamp = ss.aoa_tertiary_timestamp == TimePoint{}
+            ? now : ss.aoa_tertiary_timestamp;
         tertiary.quality_factor = ss.aoa_tertiary_quality;
-        tertiary.is_valid = unique_sensor_is_valid(ss.aoa_tertiary_valid,
+        tertiary.is_valid = unique_sensor_is_valid(tertiary_valid,
                                                    ss.aoa_tertiary_sensor_id);
         measurements.push_back(tertiary);
     }

@@ -126,28 +126,32 @@ void applyBusSensorStatus(
     const std::vector<ap::DataFusionManager::SensorChannelInput>& sources,
     const std::array<bool, 2>& accepted) {
     auto& status = state.sensor_status;
-    const auto assign = [&](size_t index, bool& aoa_valid, bool& reading_available,
-                            std::string& id, double& angle, double& quality,
-                            bool& airspeed_valid, double& speed) {
+    const auto probes = status.physicalAoAChannels();
+    for (const auto& probe : probes) probe.clear();
+    const auto assign = [&](size_t index, bool& airspeed_valid, double& speed) {
         const auto& source = sources[index];
         const auto& data = source.sensor_data;
         const auto& health = data.state.sensor_status;
-        id = source.physical_aoa_sensor_id;
-        aoa_valid = accepted[index] && data.aoa_valid && health.any_aoa_valid &&
-                    !health.all_aoa_invalid && std::isfinite(data.state.angle_of_attack);
-        reading_available = aoa_valid;
-        angle = aoa_valid ? data.state.angle_of_attack : 0.0;
-        quality = aoa_valid ? ap::clampSensorQuality(data.signalQuality) : 0.0;
+        const auto& probe = probes[index];
+        probe.sensor_id = source.physical_aoa_sensor_id;
+        if (accepted[index] && data.aoa_valid && health.any_aoa_valid &&
+            !health.all_aoa_invalid && data.state.angle_of_attack >= -20.0 &&
+            data.state.angle_of_attack <= 30.0 && ap::clampSensorQuality(data.signalQuality) > 0.0) {
+            probe.valid = true;
+            probe.reading_available = true;
+            probe.value = data.state.angle_of_attack;
+            probe.quality = ap::clampSensorQuality(data.signalQuality);
+            // Each validated bus supplies one probe before the physical slots are assigned.
+            probe.timestamp = health.aoa_primary_reading_available &&
+                              health.aoa_primary_timestamp != ap::TimePoint{}
+                ? health.aoa_primary_timestamp : data.timestamp;
+        }
         airspeed_valid = accepted[index] && data.airspeed_valid && health.any_airspeed_valid &&
                          std::isfinite(data.state.airspeed);
         speed = airspeed_valid ? data.state.airspeed : std::numeric_limits<double>::quiet_NaN();
     };
-    assign(0, status.aoa_primary_valid, status.aoa_primary_reading_available,
-           status.aoa_primary_sensor_id, status.aoa_primary_deg, status.aoa_primary_quality,
-           status.airspeed_primary_valid, status.airspeed_primary_kts);
-    assign(1, status.aoa_secondary_valid, status.aoa_secondary_reading_available,
-           status.aoa_secondary_sensor_id, status.aoa_secondary_deg, status.aoa_secondary_quality,
-           status.airspeed_secondary_valid, status.airspeed_secondary_kts);
+    assign(0, status.airspeed_primary_valid, status.airspeed_primary_kts);
+    assign(1, status.airspeed_secondary_valid, status.airspeed_secondary_kts);
     status.independent_quality_available = true;
     status.airspeed_primary_quality = status.airspeed_primary_valid
         ? ap::clampSensorQuality(sources[0].sensor_data.signalQuality) : 0.0;
@@ -156,7 +160,7 @@ void applyBusSensorStatus(
     status.airspeed_standby_installed = false;
     status.airspeed_standby_valid = false;
     status.airspeed_standby_kts = std::numeric_limits<double>::quiet_NaN();
-    status.aoa_degraded = status.aoa_degraded || !status.aoa_primary_valid || !status.aoa_secondary_valid;
+    status.aoa_degraded = status.countValidPhysicalAoASensors() < 2;
     status.airspeed_degraded = status.airspeed_degraded ||
                               !status.airspeed_primary_valid || !status.airspeed_secondary_valid;
     status.updateAggregateStatus();

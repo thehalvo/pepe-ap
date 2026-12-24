@@ -457,7 +457,8 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
         SPSSensorSource source_type,
         double value,
         bool declared_valid,
-        double quality_factor) {
+        double quality_factor,
+        TimePoint timestamp) {
         SPSSensorChannelData channel;
         channel.sensor_id = sensor_id;
         channel.source_type = source_type;
@@ -465,12 +466,15 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
         channel.filtered_value = value;
         channel.uncertainty = 0.5;
         channel.quality_factor = clampQuality(quality_factor);
+        const bool fresh = isFreshSPSSensorTimestamp(
+            timestamp, now, contract_.max_data_age_ms);
         channel.is_valid = declared_valid &&
+                           fresh &&
                            isValidAoAValue(value) &&
                            channel.quality_factor > 0.0;
         channel.health = channel.is_valid ? SensorHealth::HEALTHY : SensorHealth::FAILED;
         channel.contributed_to_fusion = false;
-        channel.timestamp = now;
+        channel.timestamp = timestamp == TimePoint{} ? now : timestamp;
         channel.latency_ms = 0.0;
         aoa_channels_.push_back(channel);
     };
@@ -480,14 +484,16 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
                        SPSSensorSource::PRIMARY,
                        sensor_status.aoa_primary_deg,
                        sensor_status.aoa_primary_valid,
-                       sensor_status.aoa_primary_quality);
+                       sensor_status.aoa_primary_quality,
+                       sensor_status.aoa_primary_timestamp);
 
     // Secondary AoA sensor
     addPhysicalChannel(aoaSensorIdentity(sensor_status.aoa_secondary_sensor_id),
                        SPSSensorSource::SECONDARY,
                        sensor_status.aoa_secondary_deg,
                        sensor_status.aoa_secondary_valid,
-                       sensor_status.aoa_secondary_quality);
+                       sensor_status.aoa_secondary_quality,
+                       sensor_status.aoa_secondary_timestamp);
 
     // Tertiary AoA sensor (if available)
     if (sensor_status.aoa_tertiary_valid || sensor_status.aoa_tertiary_quality > 0.0) {
@@ -495,7 +501,8 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
                            SPSSensorSource::TERTIARY,
                            sensor_status.aoa_tertiary_deg,
                            sensor_status.aoa_tertiary_valid,
-                           sensor_status.aoa_tertiary_quality);
+                           sensor_status.aoa_tertiary_quality,
+                           sensor_status.aoa_tertiary_timestamp);
     }
 
     // Computed AoA supplied by the sensor interface

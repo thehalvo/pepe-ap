@@ -14,6 +14,19 @@
 
 namespace ap {
 
+inline bool isFreshSPSSensorTimestamp(TimePoint timestamp,
+                                     TimePoint now,
+                                     double maximum_age_ms) {
+    if (timestamp == TimePoint{}) {
+        return true;
+    }
+    if (timestamp > now || maximum_age_ms < 0.0) {
+        return false;
+    }
+    return std::chrono::duration<double, std::milli>(now - timestamp).count() <=
+           maximum_age_ms;
+}
+
 // Forward declarations
 class KalmanFilter;
 class DataFusionManager;

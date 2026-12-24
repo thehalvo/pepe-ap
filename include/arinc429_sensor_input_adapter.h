@@ -147,6 +147,7 @@ public:
         bool pitch_from_arinc{false};
         bool roll_from_arinc{false};
         bool aoa_from_arinc{false};
+        std::vector<std::string> aoa_rejected_sources;
         bool rates_from_arinc{false};
         bool pitch_rate_from_arinc{false};
         bool roll_rate_from_arinc{false};

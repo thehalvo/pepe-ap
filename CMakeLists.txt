@@ -115,6 +115,7 @@ set_tests_properties(
 
 add_executable(test_arinc429_sensor_input_adapter
   tests/test_arinc429_sensor_input_adapter.cpp
+  tests/test_arinc429_aoa_sps_flow.cpp
 )
 target_link_libraries(test_arinc429_sensor_input_adapter
   PRIVATE

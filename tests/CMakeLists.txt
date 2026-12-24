@@ -136,6 +136,7 @@ add_test(NAME ARINCBusInterfaceTests COMMAND test_arinc_bus_interfaces)
 # Test executable for ARINC 429 Sensor Input Adapter (IR-FCC-01)
 add_executable(test_arinc429_sensor_input_adapter
     test_arinc429_sensor_input_adapter.cpp
+    test_arinc429_aoa_sps_flow.cpp
 )
 
 target_link_libraries(test_arinc429_sensor_input_adapter

@@ -464,6 +464,20 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
         ap::clampSensorQuality(sensor_data.signalQuality);
     sensor_data.fusion_metadata.confidence =
         sensor_data.fusion_metadata.quality_factor;
+    auto& aoa_status = sensor_data.state.sensor_status;
+    const auto probes = aoa_status.physicalAoAChannels();
+    for (const auto& probe : probes) probe.clear();
+    const auto& probe = probes.front();
+    probe.value = sensor_data.state.angle_of_attack;
+    probe.quality = sensor_data.fusion_metadata.quality_factor;
+    probe.timestamp = mapping.aoa_timestamp;
+    probe.reading_available = std::isfinite(probe.value);
+    probe.valid = probe.reading_available && probe.value >= -20.0 &&
+                  probe.value <= 30.0 && probe.quality > 0.0;
+    if (!probe.valid) {
+        return std::nullopt;
+    }
+    aoa_status.updateAggregateStatus();
     sensor_data.timestamp = std::min({
         mapping.airspeed_timestamp,
         mapping.altitude_timestamp,
@@ -2319,6 +2333,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
         fused.sensor_data.aoa_valid = true;
         fused.aoa_from_arinc = true;
     }
+    fused.aoa_rejected_sources = aoa.rejected_sources;
 
     const FusionValue vertical_speed = fuse_scalar(
         [](const SensorDataMapping& source) {
@@ -2768,6 +2783,11 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
             sample.sensor_data = entry.second.sensor_data;
             sample.air_data_timestamp = std::min(entry.second.airspeed_timestamp,
                                                  entry.second.altitude_timestamp);
+            sample.aoa_timestamp = entry.second.aoa_timestamp;
+            sample.aoa_rejected = std::find(
+                fused_mapping.aoa_rejected_sources.begin(),
+                fused_mapping.aoa_rejected_sources.end(), entry.first) !=
+                fused_mapping.aoa_rejected_sources.end();
             source_samples.push_back(std::move(sample));
         }
         sort_source_names(fcc_source_names);

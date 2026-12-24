@@ -290,6 +290,9 @@ struct SensorStatus {
     std::string aoa_primary_sensor_id;
     std::string aoa_secondary_sensor_id;
     std::string aoa_tertiary_sensor_id;
+    TimePoint aoa_primary_timestamp{};
+    TimePoint aoa_secondary_timestamp{};
+    TimePoint aoa_tertiary_timestamp{};
 
     // Triplex AOA sensor values for voting per SR-SP-05
     // @requirement [SR-SP-05] Redundant AoA sensing for stall detection
@@ -329,6 +332,35 @@ struct SensorStatus {
 
     bool hasValidStandbyAirspeed() const {
         return airspeed_standby_installed && airspeed_standby_valid;
+    }
+
+    struct AoAChannel {
+        bool& valid;
+        bool& reading_available;
+        std::string& sensor_id;
+        double& value;
+        double& quality;
+        TimePoint& timestamp;
+
+        void clear() const {
+            valid = false;
+            reading_available = false;
+            sensor_id.clear();
+            value = 0.0;
+            quality = 0.0;
+            timestamp = {};
+        }
+    };
+
+    std::array<AoAChannel, 3> physicalAoAChannels() & {
+        return {{
+            {aoa_primary_valid, aoa_primary_reading_available, aoa_primary_sensor_id,
+             aoa_primary_deg, aoa_primary_quality, aoa_primary_timestamp},
+            {aoa_secondary_valid, aoa_secondary_reading_available, aoa_secondary_sensor_id,
+             aoa_secondary_deg, aoa_secondary_quality, aoa_secondary_timestamp},
+            {aoa_tertiary_valid, aoa_tertiary_reading_available, aoa_tertiary_sensor_id,
+             aoa_tertiary_deg, aoa_tertiary_quality, aoa_tertiary_timestamp}
+        }};
     }
 
     int countValidPhysicalAoASensors() const {
