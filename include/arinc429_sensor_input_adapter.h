@@ -228,13 +228,14 @@ public:
      */
     StatusCode disconnectARINC429Interface(const std::string& name);
 
-    enum class FCCConnection { DIRECT_INPUT, MONITORING_ONLY };
+    enum class FCCConnection { DIRECT_INPUT, MONITORING_ONLY, SCHEDULED_FUSION };
 
     /**
      * @brief Connect to Flight Control Computer for sensor data delivery
      *
-     * Both modes supply independent envelope monitoring. With a state
-     * publisher the fusion task exclusively delivers control inputs.
+     * All modes supply independent envelope monitoring. Scheduled fusion
+     * validates the bus inputs when the fusion task calls acquireForFusion.
+     * Only direct input delivers control samples without a publisher.
      *
      * @param fcc Flight Control Computer instance
      * @param connection Whether to also supply direct control inputs
@@ -246,6 +247,13 @@ public:
         std::shared_ptr<ap::FlightControlComputer> fcc,
         FCCConnection connection = FCCConnection::DIRECT_INPUT);
 
+    // A single immutable acquisition binds the publication to its validated channels.
+    using ValidatedAcquisition = std::shared_ptr<const std::vector<ap::SensorData>>;
+    ValidatedAcquisition acquireForFusion();
+    ValidatedAcquisition getValidatedAcquisition() const;
+    StatusCode updateFCCWithPublishedState(
+        const ap::AircraftStatePublication& publication,
+        const ValidatedAcquisition& acquisition);
     StatusCode updateFCCWithPublishedState(
         const ap::AircraftStatePublication& publication,
         const std::vector<ap::SensorData>& channel_data);
@@ -412,8 +420,16 @@ private:
 
     std::weak_ptr<ap::SensorInterface> sensor_interface_;
     mutable std::mutex sensor_interface_mutex_;
+    bool sensor_interface_required_{false};
+    ValidatedAcquisition validated_acquisition_;
+    uint64_t connection_revision_{0};
+    void invalidateAcquisition();
+    StatusCode submitPublishedState(const ap::AircraftStatePublication& publication,
+                                    const std::vector<ap::SensorData>& channel_data);
 
     mutable std::mutex sensor_data_mutex_;
+    std::mutex scheduled_acquisition_mutex_;
+    bool awaiting_first_frame_{true};
     std::unordered_map<std::string, SensorDataMapping> source_sensor_data_;
     std::unique_ptr<ap::SensorVotingAlgorithms> sensor_voting_algorithms_;
     std::chrono::steady_clock::time_point last_fcc_update_;
@@ -447,7 +463,7 @@ private:
     void updateSensorDataFromWord(
         const std::string& interface_name,
         const ARINC429Word& word);
-    void deliverSensorDataToFCC(bool& awaiting_first_frame);
+    void deliverSensorDataToFCC(bool scheduled);
     void calculateUpdateRate();
     bool recordAcceptedSensorSample(const ap::SensorData& sample);
     bool recordAcceptedPublishedState(
@@ -462,11 +478,17 @@ private:
     void checkComplianceStatus();
     bool isWordValid(const ARINC429Word& word) const;
     ap::SensorData assembleSensorData() const;
-    SensorDataMapping fuseSensorMappingsLocked() const;
+    SensorDataMapping fuseSensorMappingsLocked(
+        const std::vector<std::string>& source_ids = {}) const;
     SensorDataMapping selectAuthoritativeSensorMappingLocked(
         const std::vector<std::string>& rejected_sources) const;
     std::vector<ap::SensorData> selectFCCSensorInputs(
-        const std::vector<std::string>& source_candidates) const;
+        const std::vector<std::string>& source_candidates,
+        const std::vector<std::optional<ap::SensorData>>& source_snapshot) const;
+    std::optional<ap::SensorData> getValidatedSensorDataForSourceLocked(
+        const std::string& interface_name,
+        const SensorDataMapping& mapping,
+        ap::TimePoint now) const;
     bool hasRedundantSourcesLocked(size_t& active_source_count) const;
 
     static bool isAirDataLabel(uint8_t label);

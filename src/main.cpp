@@ -174,7 +174,7 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
 }
 
 bool waitForSensorInputReady(
-    const avionics::ARINC429SensorInputAdapter& adapter,
+    avionics::ARINC429SensorInputAdapter& adapter,
     const SensorInterface& sensors,
     const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>& buses,
     const std::array<std::string, 2>& source_ids) {
@@ -199,15 +199,17 @@ bool waitForSensorInputReady(
             mapping.attitude_from_arinc && mapping.aoa_from_arinc &&
             mapping.rates_from_arinc && mapping.heading_from_arinc;
 
+        const auto acquisition = adapter.acquireForFusion();
         const auto now = std::chrono::steady_clock::now();
-        const auto source_ready = [now](const auto& sample) {
-            return sample && sample->timestamp != TimePoint() &&
-                   now >= sample->timestamp &&
-                   now - sample->timestamp < FlightControlComputer::maximum_publication_age;
+        const auto source_ready = [&](std::size_t index) {
+            const auto& sample = (*acquisition)[index];
+            return sample.fusion_metadata.valid &&
+                   sample.fusion_metadata.source_id == source_ids[index] &&
+                   sample.timestamp != TimePoint{} && now >= sample.timestamp &&
+                   now - sample.timestamp < FlightControlComputer::maximum_publication_age;
         };
-        const bool independent_sources_ready =
-            source_ready(adapter.getValidatedSensorDataForSource(source_ids[0])) &&
-            source_ready(adapter.getValidatedSensorDataForSource(source_ids[1]));
+        const bool independent_sources_ready = acquisition &&
+            acquisition->size() == source_ids.size() && source_ready(0) && source_ready(1);
 
         if (buses_healthy && compliance.all_labels_receiving &&
             compliance.data_valid && compliance.redundant_sources_available &&
@@ -896,7 +898,7 @@ int main(int argc, char** argv) {
             runtime_config.secondary_sensor_bus, secondary_sensor_bus) != StatusCode::OK ||
         arinc_sensor_adapter->connectSensorInterface(sensor_interface) != StatusCode::OK ||
         arinc_sensor_adapter->connectFCC(
-            fcc, avionics::ARINC429SensorInputAdapter::FCCConnection::MONITORING_ONLY) !=
+            fcc, avionics::ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION) !=
             StatusCode::OK) {
         std::cerr << "Failed to connect ARINC sensor input path" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to connect ARINC sensor input path");
@@ -1104,8 +1106,10 @@ int main(int argc, char** argv) {
     }
 
     constexpr auto maximum_fusion_pipeline_age = FlightControlComputer::maximum_publication_age;
-    const auto collect_independent_fusion_inputs = [&]() {
+    const auto collect_independent_fusion_inputs = [&](const auto& acquisition) {
         std::vector<DataFusionManager::SensorChannelInput> source_inputs;
+        if (!acquisition || acquisition->size() != fusion_source_ids.size()) return source_inputs;
+        const auto now = std::chrono::steady_clock::now();
         source_inputs.reserve(fusion_source_ids.size());
         for (std::size_t index = 0; index < fusion_source_ids.size(); ++index) {
             const auto& source_id = fusion_source_ids[index];
@@ -1113,23 +1117,18 @@ int main(int argc, char** argv) {
             channel.source_id = source_id;
             channel.physical_aoa_sensor_id = index == 0
                 ? runtime_config.primary_aoa_sensor_id : runtime_config.secondary_aoa_sensor_id;
-            channel.sensor_data.fusion_metadata.source_id = source_id;
-            const auto source_data =
-                arinc_sensor_adapter->getValidatedSensorDataForSource(source_id);
-            if (source_data) {
-                const auto now = std::chrono::steady_clock::now();
-                channel.sensor_data = *source_data;
-                channel.valid = source_data->timestamp != TimePoint() &&
-                    now >= source_data->timestamp &&
-                    now - source_data->timestamp < maximum_fusion_pipeline_age;
-            }
+            channel.sensor_data = (*acquisition)[index];
+            const auto& sample = channel.sensor_data;
+            if (sample.fusion_metadata.source_id != source_id) return decltype(source_inputs){};
+            channel.valid = sample.fusion_metadata.valid && sample.timestamp != TimePoint{} &&
+                now >= sample.timestamp && now - sample.timestamp < maximum_fusion_pipeline_age;
             source_inputs.push_back(std::move(channel));
         }
         return source_inputs;
     };
     // The fusion task is the only writer. Pair its publication with the
     // exact bus samples used by that update before readers can consume it.
-    const auto publish_control_state = [&](const auto& inputs) {
+    const auto publish_control_state = [&](const auto& inputs, const auto& acquisition) {
         const auto status = data_fusion->updateWithIndependentSources(inputs);
         if (status != StatusCode::OK) {
             return status;
@@ -1138,15 +1137,10 @@ int main(int argc, char** argv) {
         if (!publication) {
             return StatusCode::ERROR_INVALID_STATE;
         }
-        std::vector<SensorData> channels;
-        channels.reserve(inputs.size());
-        for (const auto& input : inputs) {
-            channels.push_back(input.sensor_data);
-        }
-        return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, channels);
+        return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, acquisition);
     };
-    const std::vector<DataFusionManager::SensorChannelInput>
-        initial_fusion_inputs = collect_independent_fusion_inputs();
+    const auto initial_acquisition = arinc_sensor_adapter->getValidatedAcquisition();
+    const auto initial_fusion_inputs = collect_independent_fusion_inputs(initial_acquisition);
     const auto initial_fusion_time = std::chrono::steady_clock::now();
     bool initial_fusion_inputs_fresh = initial_fusion_inputs.size() == 2;
     TimePoint initial_fusion_timestamp{};
@@ -1163,7 +1157,7 @@ int main(int argc, char** argv) {
         initial_fusion_time - initial_fusion_timestamp <
             maximum_fusion_pipeline_age;
     const StatusCode initial_fusion_status = initial_fusion_inputs_fresh
-        ? publish_control_state(initial_fusion_inputs)
+        ? publish_control_state(initial_fusion_inputs, initial_acquisition)
         : StatusCode::ERROR_TIMING_VIOLATION;
     if (initial_fusion_status != StatusCode::OK ||
         !fcc->getPublishedAircraftState()) {
@@ -1192,7 +1186,8 @@ int main(int argc, char** argv) {
     StatusCode previous_fusion_status = StatusCode::OK;
     const TaskRegistrationStatus fusion_task_registration =
         rtos_scheduler.registerTaskFunction("data_fusion", [&]() {
-            const auto source_inputs = collect_independent_fusion_inputs();
+            const auto acquisition = arinc_sensor_adapter->acquireForFusion();
+            const auto source_inputs = collect_independent_fusion_inputs(acquisition);
             TimePoint newest_source_timestamp{};
             for (const auto& channel : source_inputs) {
                 if (channel.valid) {
@@ -1212,7 +1207,7 @@ int main(int argc, char** argv) {
                 fusion_start_time - newest_source_timestamp <
                     maximum_fusion_pipeline_age;
             const StatusCode fusion_status = input_is_fresh
-                ? publish_control_state(source_inputs)
+                ? publish_control_state(source_inputs, acquisition)
                 : StatusCode::ERROR_TIMING_VIOLATION;
 
             if (fusion_status != previous_fusion_status) {

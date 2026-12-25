@@ -1463,7 +1463,8 @@ StatusCode SensorInterface::processExternalSensorData(
     const SensorData& sensor_data,
     const SensorData* reference_data,
     SensorValidationManager::AirspeedEncoding encoding,
-    std::optional<TimePoint> airspeed_timestamp) {
+    std::optional<TimePoint> airspeed_timestamp,
+    InputValidationResult* result) {
     const auto update_start_time = std::chrono::steady_clock::now();
     SensorData normalized_data = normalizeExternalSensorData(sensor_data);
     std::optional<SensorData> normalized_reference;
@@ -1988,11 +1989,25 @@ StatusCode SensorInterface::processExternalSensorData(
     }
 
     runCrossSensorValidation(processed_data);
+    if (result) {
+        // A substituted reading may keep the interface available, but does
+        // not validate the original measurement for another consumer.
+        result->current_airspeed_accepted = airspeed_primary.airspeed_valid &&
+            processed_data.airspeed_valid &&
+            processed_data.state.airspeed == airspeed_primary.state.airspeed;
+        result->current_control_inputs_accepted = !fallback_used &&
+            result->current_airspeed_accepted && altitude_primary.altitude_valid &&
+            attitude_primary.attitude_valid && aoa_primary.aoa_valid && rates_primary.rates_valid;
+        result->data = std::move(processed_data);
+    }
     return StatusCode::OK;
 }
 
-StatusCode SensorInterface::update(const SensorData& sensor_data) {
-    return processExternalSensorData(sensor_data);
+StatusCode SensorInterface::update(const SensorData& sensor_data,
+                                   InputValidationResult* result) {
+    if (result) *result = {};
+    return processExternalSensorData(sensor_data, nullptr,
+        SensorValidationManager::AirspeedEncoding::DIRECT, std::nullopt, result);
 }
 
 StatusCode SensorInterface::update(const SensorData& sensor_data,
@@ -2087,7 +2102,9 @@ bool SensorInterface::sourceSampleCoversType(
 StatusCode SensorInterface::updateFromRedundantSources(
     const std::vector<RedundantSourceSample>& source_samples,
     const SensorData& fused_sensor_data,
-    std::optional<TimePoint> airspeed_timestamp) {
+    std::optional<TimePoint> airspeed_timestamp,
+    InputValidationResult* result) {
+    if (result) *result = {};
     const auto now = std::chrono::steady_clock::now();
     std::vector<std::string> sample_interfaces;
     std::vector<std::string> valid_source_ids;
@@ -2209,6 +2226,9 @@ StatusCode SensorInterface::updateFromRedundantSources(
                 valid_source_ids.push_back(registration.source_id);
             } else {
                 ++runtime_status->second.rejected_updates;
+                if (result && registration.type != SensorSourceType::POSITION) {
+                    result->rejected_control_interfaces.push_back(registration.interface_name);
+                }
             }
         }
 
@@ -2271,7 +2291,7 @@ StatusCode SensorInterface::updateFromRedundantSources(
     }
 
     return processExternalSensorData(runtime_data, nullptr,
-        SensorValidationManager::AirspeedEncoding::ARINC429, airspeed_timestamp);
+        SensorValidationManager::AirspeedEncoding::ARINC429, airspeed_timestamp, result);
 }
 
 std::vector<SensorInterface::SensorSourceRuntimeStatus>

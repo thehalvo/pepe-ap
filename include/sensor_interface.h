@@ -370,6 +370,14 @@ public:
         std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
     };
 
+    // These decisions belong to the same acquisition as the returned data.
+    struct InputValidationResult {
+        SensorData data;
+        std::vector<std::string> rejected_control_interfaces;
+        bool current_airspeed_accepted{false};
+        bool current_control_inputs_accepted{false};
+    };
+
     struct SensorSourceRuntimeStatus {
         std::string source_id;
         std::string interface_name;
@@ -415,7 +423,8 @@ public:
      * @param sensor_data Complete sensor sample to publish
      * @return Status code indicating success or failure
      */
-    StatusCode update(const SensorData& sensor_data);
+    StatusCode update(const SensorData& sensor_data,
+                      InputValidationResult* result = nullptr);
 
     /**
      * @brief Process an input sample and compare it with reference data
@@ -513,7 +522,8 @@ public:
     StatusCode updateFromRedundantSources(
         const std::vector<RedundantSourceSample>& source_samples,
         const SensorData& fused_sensor_data,
-        std::optional<TimePoint> airspeed_timestamp = std::nullopt);
+        std::optional<TimePoint> airspeed_timestamp = std::nullopt,
+        InputValidationResult* result = nullptr);
 
     std::vector<SensorSourceRuntimeStatus> getSensorSourceRuntimeStatus() const;
 
@@ -994,7 +1004,8 @@ private:
         const SensorData* reference_data = nullptr,
         SensorValidationManager::AirspeedEncoding encoding =
             SensorValidationManager::AirspeedEncoding::DIRECT,
-        std::optional<TimePoint> airspeed_timestamp = std::nullopt);
+        std::optional<TimePoint> airspeed_timestamp = std::nullopt,
+        InputValidationResult* result = nullptr);
     int countFreshBusSources(SensorSourceType type, TimePoint now) const;
     bool hasFreshBusRedundancy(TimePoint now) const;
     static bool sourceSampleCoversType(

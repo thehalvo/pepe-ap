@@ -1089,15 +1089,22 @@ TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
 }
 
 TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
+    RecordProperty("requirements", "FR-SIF-07 DR-SP-04");
+    SensorInterface::InputValidationResult decision;
     const SensorData valid_input = createExternalSensorData();
-    ASSERT_EQ(sensor_interface->update(valid_input), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->update(valid_input, &decision), StatusCode::OK);
+    ASSERT_TRUE(decision.current_control_inputs_accepted);
+    ASSERT_TRUE(decision.current_airspeed_accepted);
 
     SensorData invalid_input = valid_input;
     invalid_input.timestamp = std::chrono::steady_clock::now();
     invalid_input.state.airspeed = 600.0;
     invalid_input.state.attitude.pitch = 95.0;
 
-    ASSERT_EQ(sensor_interface->update(invalid_input), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->update(invalid_input, &decision), StatusCode::OK);
+    EXPECT_FALSE(decision.current_control_inputs_accepted);
+    EXPECT_FALSE(decision.current_airspeed_accepted);
+    EXPECT_DOUBLE_EQ(decision.data.state.airspeed, valid_input.state.airspeed);
 
     const SensorData output = sensor_interface->getSensorData();
     EXPECT_DOUBLE_EQ(output.state.airspeed, valid_input.state.airspeed);
@@ -1110,10 +1117,14 @@ TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
 }
 
 TEST_F(SensorInterfaceTest, ExternalUpdateRejectsInvalidDataWithoutFallback) {
+    RecordProperty("requirements", "FR-SIF-07");
     SensorData invalid_input = createExternalSensorData();
     invalid_input.state.attitude.pitch = 95.0;
 
-    EXPECT_EQ(sensor_interface->update(invalid_input), StatusCode::ERROR_SENSOR_FAILURE);
+    SensorInterface::InputValidationResult decision;
+    EXPECT_EQ(sensor_interface->update(invalid_input, &decision), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(decision.current_control_inputs_accepted);
+    EXPECT_FALSE(decision.current_airspeed_accepted);
     EXPECT_FALSE(sensor_interface->getSensorData().attitude_valid);
 }
 

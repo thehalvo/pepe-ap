@@ -966,7 +966,7 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsConfiguredSecondaryInputAfterPrimary
     EXPECT_NEAR(selected_airspeed->second.actual_value, 217.0, 0.5);
 }
 
-TEST_F(ARINC429SensorInputAdapterTest, FCCInputContinuesWhenSensorInterfaceRejectsItsSources) {
+TEST_F(ARINC429SensorInputAdapterTest, FCCStopsAndRecoversWhenSensorInterfaceRejectsItsSources) {
     ARINC429SensorInputAdapter::Config adapter_config;
     adapter_config.authoritative_source_priority = {
         "fcc_primary", "fcc_secondary"};
@@ -998,8 +998,30 @@ TEST_F(ARINC429SensorInputAdapterTest, FCCInputContinuesWhenSensorInterfaceRejec
     ASSERT_EQ(priority_adapter.startReception(), StatusCode::OK);
 
     RecordProperty("requirements", "FR-FCC-02 FR-SIF-07");
-    ASSERT_NO_FATAL_FAILURE(deliverValidatedPair(
-        priority_adapter, primary_interface, secondary_interface, fcc));
+    bool both_sources_ready = false;
+    for (int attempt = 0; attempt < 40 && !both_sources_ready; ++attempt) {
+        transmit(primary_interface, 215.0);
+        transmit(secondary_interface, 217.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        both_sources_ready =
+            priority_adapter.getValidatedSensorDataForSource("fcc_primary").has_value() &&
+            priority_adapter.getValidatedSensorDataForSource("fcc_secondary").has_value();
+    }
+    ASSERT_TRUE(both_sources_ready);
+    ASSERT_EQ(priority_adapter.connectFCC(fcc), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    EXPECT_EQ(priority_adapter.getComplianceStatus().total_fcc_updates, 0U);
+    ASSERT_EQ(sensor_interface->registerBusSensorSource(
+                  "registered_secondary", "fcc_secondary",
+                  ap::SensorInterface::SensorSourceType::AIR_DATA,
+                  50.0, "FCC_TEST"), StatusCode::OK);
+    for (int attempt = 0; attempt < 40 &&
+         priority_adapter.getComplianceStatus().total_fcc_updates == 0; ++attempt) {
+        transmit(primary_interface, 215.0);
+        transmit(secondary_interface, 217.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
 
     EXPECT_GT(priority_adapter.getComplianceStatus().total_fcc_updates, 0U);
     const auto reasonableness_results = fcc->getLastReasonablenessResults();
@@ -1012,6 +1034,24 @@ TEST_F(ARINC429SensorInputAdapterTest, FCCInputContinuesWhenSensorInterfaceRejec
     primary_interface->shutdown();
     secondary_interface->shutdown();
     fcc->stop();
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, PublishedFCCUpdateRequiresTheValidatedAcquisitionSnapshot) {
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFCC(
+                  fcc_, ARINC429SensorInputAdapter::FCCConnection::MONITORING_ONLY),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+
+    RecordProperty("requirements", "FR-SIF-07 FR-SIF-08");
+    ap::AircraftStatePublication publication;
+    std::vector<ap::SensorData> unrelated_channels(1);
+    unrelated_channels.front().fusion_metadata.source_id = "unrelated_source";
+
+    EXPECT_EQ(adapter_->updateFCCWithPublishedState(publication, unrelated_channels),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_EQ(adapter_->getComplianceStatus().total_fcc_updates, 0U);
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, StopsSendingStaleSensorFieldsToFCC) {

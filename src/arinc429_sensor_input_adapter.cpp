@@ -215,6 +215,8 @@ StatusCode ARINC429SensorInputAdapter::shutdown() {
     {
         std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
         sensor_interface_.reset();
+        sensor_interface_required_ = false;
+        validated_acquisition_.reset();
     }
 
     {
@@ -264,6 +266,7 @@ StatusCode ARINC429SensorInputAdapter::connectARINC429Interface(
         std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
         source_sensor_data_.try_emplace(name);
     }
+    invalidateAcquisition();
 
     return StatusCode::OK;
 }
@@ -283,6 +286,7 @@ StatusCode ARINC429SensorInputAdapter::disconnectARINC429Interface(const std::st
         std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
         source_sensor_data_.erase(name);
     }
+    invalidateAcquisition();
     return StatusCode::OK;
 }
 
@@ -296,18 +300,71 @@ StatusCode ARINC429SensorInputAdapter::connectFCC(
     std::lock_guard<std::mutex> lock(fcc_mutex_);
     fcc_ = fcc;
     fcc_connection_ = connection;
+    invalidateAcquisition();
 
     return StatusCode::OK;
 }
 
+void ARINC429SensorInputAdapter::invalidateAcquisition() {
+    std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+    ++connection_revision_;
+    validated_acquisition_.reset();
+}
+
+ARINC429SensorInputAdapter::ValidatedAcquisition
+ARINC429SensorInputAdapter::acquireForFusion() {
+    // Validate on the fusion release. Sampling on a separate timer can add
+    // a whole control period before a fresh frame reaches the FCC.
+    std::unique_lock<std::mutex> lock(scheduled_acquisition_mutex_, std::try_to_lock);
+    if (!lock || !receiving_.load()) return {};
+    deliverSensorDataToFCC(true);
+    return getValidatedAcquisition();
+}
+
+ARINC429SensorInputAdapter::ValidatedAcquisition
+ARINC429SensorInputAdapter::getValidatedAcquisition() const {
+    std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+    if (!receiving_.load() || !validated_acquisition_ ||
+        (sensor_interface_required_ && sensor_interface_.expired())) {
+        return {};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& sample : *validated_acquisition_) {
+        if (sample.fusion_metadata.valid &&
+            (sample.timestamp > now || now - sample.timestamp > config_.stale_data_timeout)) {
+            return {};
+        }
+    }
+    return validated_acquisition_;
+}
+
 StatusCode ARINC429SensorInputAdapter::updateFCCWithPublishedState(
+    const ap::AircraftStatePublication& publication,
+    const ValidatedAcquisition& acquisition) {
+    if (!acquisition || acquisition != getValidatedAcquisition()) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    return submitPublishedState(publication, *acquisition);
+}
+
+StatusCode ARINC429SensorInputAdapter::updateFCCWithPublishedState(
+    const ap::AircraftStatePublication& publication,
+    const std::vector<ap::SensorData>& channel_data) {
+    {
+        std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+        if (sensor_interface_required_) return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    return submitPublishedState(publication, channel_data);
+}
+
+StatusCode ARINC429SensorInputAdapter::submitPublishedState(
     const ap::AircraftStatePublication& publication,
     const std::vector<ap::SensorData>& channel_data) {
     std::shared_ptr<ap::FlightControlComputer> fcc;
     {
         std::lock_guard<std::mutex> lock(fcc_mutex_);
         fcc = fcc_.lock();
-        if (fcc_connection_ != FCCConnection::MONITORING_ONLY) {
+        if (fcc_connection_ == FCCConnection::DIRECT_INPUT) {
             return StatusCode::ERROR_INVALID_STATE;
         }
     }
@@ -331,16 +388,22 @@ StatusCode ARINC429SensorInputAdapter::connectSensorInterface(
 
     std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
     sensor_interface_ = std::move(sensor_interface);
+    sensor_interface_required_ = true;
+    ++connection_revision_;
+    validated_acquisition_.reset();
     return StatusCode::OK;
 }
 
 StatusCode ARINC429SensorInputAdapter::disconnectSensorInterface() {
     std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
-    if (sensor_interface_.expired()) {
+    if (!sensor_interface_required_) {
         return StatusCode::NOT_FOUND;
     }
 
     sensor_interface_.reset();
+    sensor_interface_required_ = false;
+    ++connection_revision_;
+    validated_acquisition_.reset();
     return StatusCode::OK;
 }
 
@@ -374,6 +437,10 @@ StatusCode ARINC429SensorInputAdapter::startReception() {
         last_fcc_update_ = {};
         first_fcc_update_ = {};
     }
+    {
+        std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+        awaiting_first_frame_ = true;
+    }
     shutdown_requested_.store(false);
     receiving_.store(true);
 
@@ -393,6 +460,7 @@ StatusCode ARINC429SensorInputAdapter::stopReception() {
     if (update_thread_.joinable()) {
         update_thread_.join();
     }
+    invalidateAcquisition();
 
     return StatusCode::OK;
 }
@@ -416,8 +484,15 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
         return std::nullopt;
     }
 
-    const SensorDataMapping& mapping = source->second;
-    const auto now = std::chrono::steady_clock::now();
+    return getValidatedSensorDataForSourceLocked(
+        interface_name, source->second, std::chrono::steady_clock::now());
+}
+
+std::optional<ap::SensorData>
+ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
+    const std::string& interface_name,
+    const SensorDataMapping& mapping,
+    ap::TimePoint now) const {
     const auto is_fresh = [now, this](std::chrono::steady_clock::time_point timestamp) {
         return timestamp != std::chrono::steady_clock::time_point{} &&
                now >= timestamp && now - timestamp <= config_.stale_data_timeout;
@@ -522,7 +597,8 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
 
 std::vector<ap::SensorData>
 ARINC429SensorInputAdapter::selectFCCSensorInputs(
-    const std::vector<std::string>& source_candidates) const {
+    const std::vector<std::string>& source_candidates,
+    const std::vector<std::optional<ap::SensorData>>& source_snapshot) const {
     std::vector<std::string> distinct_candidates;
     distinct_candidates.reserve(source_candidates.size());
     for (const auto& source_id : source_candidates) {
@@ -539,6 +615,8 @@ ARINC429SensorInputAdapter::selectFCCSensorInputs(
 
     const auto make_invalid_sample = [](const std::string& source_id) {
         ap::SensorData sample;
+        sample.timestamp = ap::TimePoint{};
+        sample.state.timestamp = ap::TimePoint{};
         sample.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
         sample.state.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
         sample.fusion_metadata.origin =
@@ -549,10 +627,13 @@ ARINC429SensorInputAdapter::selectFCCSensorInputs(
 
     std::vector<ap::SensorData> selected_samples;
     selected_samples.reserve(2);
-    for (const auto& source_id : distinct_candidates) {
-        auto sample = getValidatedSensorDataForSource(source_id);
+    for (size_t index = 0; index < distinct_candidates.size(); ++index) {
+        const auto& source_id = distinct_candidates[index];
+        const auto sample = index < source_snapshot.size()
+            ? source_snapshot[index]
+            : std::optional<ap::SensorData>{};
         if (sample) {
-            selected_samples.push_back(std::move(*sample));
+            selected_samples.push_back(*sample);
         } else if (distinct_candidates.size() == 2) {
             // A missing source in a fixed pair still owns its channel slot.
             selected_samples.push_back(make_invalid_sample(source_id));
@@ -991,11 +1072,10 @@ void ARINC429SensorInputAdapter::updateThreadFunction() {
     const auto update_period = std::chrono::milliseconds(
         static_cast<int>(1000.0 / config_.minimum_update_rate_hz));
 
-    bool awaiting_first_frame = true;
     bool has_completed_cycle = false;
     uint64_t previous_accepted_updates = total_fcc_updates_.load();
     while (!shutdown_requested_.load() && receiving_.load()) {
-        deliverSensorDataToFCC(awaiting_first_frame);
+        deliverSensorDataToFCC(false);
         calculateUpdateRate();
         checkComplianceStatus();
 
@@ -1874,7 +1954,8 @@ ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
 }
 
 ARINC429SensorInputAdapter::SensorDataMapping
-ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
+ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
+    const std::vector<std::string>& source_ids) const {
     const auto now = std::chrono::steady_clock::now();
     const auto zero_time = std::chrono::steady_clock::time_point{};
     const auto is_fresh_sample = [now, zero_time, this](
@@ -1888,6 +1969,11 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked() const {
     source_names.reserve(source_sensor_data_.size());
 
     for (const auto& entry : source_sensor_data_) {
+        if (!source_ids.empty() &&
+            std::find(source_ids.begin(), source_ids.end(), entry.first) ==
+                source_ids.end()) {
+            continue;
+        }
         const SensorDataMapping& source = entry.second;
         const bool has_data = source.airspeed_from_arinc ||
                               source.altitude_from_arinc ||
@@ -2749,27 +2835,33 @@ bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
            longitude_sources >= 2;
 }
 
-void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_frame) {
+void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
     std::shared_ptr<ap::FlightControlComputer> fcc;
     FCCConnection connection;
     {
         std::lock_guard<std::mutex> lock(fcc_mutex_);
         fcc = fcc_.lock();
         connection = fcc_connection_;
+        if (scheduled != (connection == FCCConnection::SCHEDULED_FUSION)) return;
     }
 
     std::shared_ptr<ap::SensorInterface> sensor_interface;
+    bool sensor_interface_required = false;
+    uint64_t revision;
     {
         std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
         sensor_interface = sensor_interface_.lock();
+        sensor_interface_required = sensor_interface_required_;
+        revision = connection_revision_;
     }
 
-    if (!fcc && !sensor_interface) {
+    if (!fcc && !sensor_interface && !sensor_interface_required) {
         return;
     }
 
     SensorDataMapping fused_mapping;
     std::vector<ap::SensorInterface::RedundantSourceSample> source_samples;
+    std::vector<std::optional<ap::SensorData>> validated_source_samples;
     std::vector<std::string> expected_fep_source_names;
     std::vector<std::string> fcc_source_names;
     const auto sort_source_names = [this](std::vector<std::string>& names) {
@@ -2809,44 +2901,74 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
         sort_source_names(expected_fep_source_names);
     }
 
+    if (fcc) {
+        const auto configured_sources = fcc->getConfiguredSensorSourceIds();
+        if (configured_sources) {
+            fcc_source_names.assign(configured_sources->begin(),
+                                    configured_sources->end());
+        }
+    }
+
     std::vector<ap::AircraftState> fep_channel_states;
     bool fep_source_activity = false;
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
-        if (awaiting_first_frame && connection == FCCConnection::MONITORING_ONLY) {
-            // The first poll can occur partway through a transfer. Allow one
-            // period to complete it, then report missing channels as usual.
+        if (awaiting_first_frame_ && connection != FCCConnection::DIRECT_INPUT) {
             size_t active = 0;
             const bool complete = hasRedundantSourcesLocked(active);
-            if (active != 0) awaiting_first_frame = false;
+            if (active != 0) awaiting_first_frame_ = false;
             if (!complete) return;
         }
-        fused_mapping = fuseSensorMappingsLocked();
-        source_samples.reserve(source_sensor_data_.size());
-        for (const auto& entry : source_sensor_data_) {
-            fcc_source_names.push_back(entry.first);
+
+        if (fcc_source_names.empty()) {
+            fcc_source_names.reserve(source_sensor_data_.size());
+            for (const auto& entry : source_sensor_data_) {
+                fcc_source_names.push_back(entry.first);
+            }
+            sort_source_names(fcc_source_names);
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        validated_source_samples.reserve(fcc_source_names.size());
+        source_samples.reserve(fcc_source_names.size());
+        for (const auto& source_id : fcc_source_names) {
+            const auto source = source_sensor_data_.find(source_id);
+            std::optional<ap::SensorData> validated_sample;
+            if (source != source_sensor_data_.end()) {
+                validated_sample = getValidatedSensorDataForSourceLocked(
+                    source_id, source->second, now);
+            }
+            validated_source_samples.push_back(validated_sample);
+
             ap::SensorInterface::RedundantSourceSample sample;
-            sample.interface_name = entry.first;
-            sample.sensor_data = entry.second.sensor_data;
-            sample.air_data_timestamp = std::min(entry.second.airspeed_timestamp,
-                                                 entry.second.altitude_timestamp);
-            // A rejected word blocks replay but is not a new measurement.
-            sample.aoa_timestamp = entry.second.aoa_from_arinc
-                ? entry.second.aoa_timestamp : ap::TimePoint{};
+            sample.interface_name = source_id;
             sample.freshness_timeout = config_.stale_data_timeout;
-            sample.aoa_rejected = std::find(
-                fused_mapping.aoa_rejected_sources.begin(),
-                fused_mapping.aoa_rejected_sources.end(), entry.first) !=
-                fused_mapping.aoa_rejected_sources.end();
+            if (source != source_sensor_data_.end()) {
+                sample.sensor_data = source->second.sensor_data;
+                sample.air_data_timestamp = std::min(
+                    source->second.airspeed_timestamp,
+                    source->second.altitude_timestamp);
+                sample.aoa_timestamp = source->second.aoa_from_arinc
+                    ? source->second.aoa_timestamp
+                    : ap::TimePoint{};
+            } else {
+                sample.sensor_data.timestamp = ap::TimePoint{};
+                sample.sensor_data.state.timestamp = ap::TimePoint{};
+            }
             source_samples.push_back(std::move(sample));
         }
-        sort_source_names(fcc_source_names);
+        fused_mapping = fuseSensorMappingsLocked(fcc_source_names);
+        for (auto& sample : source_samples) {
+            sample.aoa_rejected = std::find(
+                fused_mapping.aoa_rejected_sources.begin(),
+                fused_mapping.aoa_rejected_sources.end(), sample.interface_name) !=
+                fused_mapping.aoa_rejected_sources.end();
+        }
 
         if (expected_fep_source_names.empty()) {
             expected_fep_source_names = fcc_source_names;
         }
 
-        const auto now = std::chrono::steady_clock::now();
         const auto zero_time = std::chrono::steady_clock::time_point{};
         const auto is_fresh = [now, zero_time, this](
                                   std::chrono::steady_clock::time_point timestamp) {
@@ -2900,16 +3022,50 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
         }
     }
     ap::SensorData sensor_data = fused_mapping.sensor_data;
-
+    ap::SensorInterface::InputValidationResult decision;
+    bool accepted = !sensor_interface_required;
+    bool control_accepted = accepted;
     if (sensor_interface) {
-        const ap::StatusCode sensor_status =
-            sensor_interface->getRegisteredBusSensorSourceCount() > 0
-                ? sensor_interface->updateFromRedundantSources(
-                      source_samples, sensor_data, fused_mapping.airspeed_timestamp)
-                : sensor_interface->update(sensor_data);
-        if (sensor_status == ap::StatusCode::OK) {
-            sensor_data = sensor_interface->getSensorData();
+        const auto status = sensor_interface->getRegisteredBusSensorSourceCount() > 0
+            ? sensor_interface->updateFromRedundantSources(
+                  source_samples, sensor_data, fused_mapping.airspeed_timestamp, &decision)
+            : sensor_interface->update(sensor_data, &decision);
+        accepted = status == ap::StatusCode::OK;
+        control_accepted = accepted && decision.current_control_inputs_accepted;
+        if (accepted) sensor_data = std::move(decision.data);
+        const auto& rejected = decision.rejected_control_interfaces;
+        for (size_t i = 0; i < fcc_source_names.size(); ++i) {
+            if (std::find(rejected.begin(), rejected.end(), fcc_source_names[i]) != rejected.end()) {
+                validated_source_samples[i].reset();
+            }
         }
+    }
+
+    std::vector<ap::SensorData> selected_samples;
+    if (fcc && control_accepted &&
+        (!config_.require_redundant_sources || fcc_source_names.size() >= 2)) {
+        selected_samples = selectFCCSensorInputs(fcc_source_names, validated_source_samples);
+    }
+    {
+        std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+        if (revision != connection_revision_) return;
+        if (connection != FCCConnection::DIRECT_INPUT && !selected_samples.empty()) {
+            validated_acquisition_ = std::make_shared<const std::vector<ap::SensorData>>(
+                std::move(selected_samples));
+        } else {
+            validated_acquisition_.reset();
+        }
+    }
+
+    if (!accepted) {
+        sensor_data.airspeed_valid = false;
+        sensor_data.altitude_valid = false;
+        sensor_data.attitude_valid = false;
+        sensor_data.aoa_valid = false;
+        sensor_data.rates_valid = false;
+        sensor_data.gps_valid = false;
+        sensor_data.fusion_metadata.valid = false;
+        sensor_data.fusion_metadata.contributing_sources.clear();
     }
 
     if (fcc && fep_source_activity) {
@@ -2925,17 +3081,6 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
     }
 
     if (fcc && connection == FCCConnection::DIRECT_INPUT) {
-        // A disconnected bus must not shift another source into its slot.
-        if (const auto sources = fcc->getConfiguredSensorSourceIds()) {
-            fcc_source_names.assign(sources->begin(), sources->end());
-        }
-        const bool enough_sources_for_redundancy =
-            !config_.require_redundant_sources || fcc_source_names.size() >= 2;
-        const std::vector<ap::SensorData> selected_samples =
-            enough_sources_for_redundancy
-                ? selectFCCSensorInputs(fcc_source_names)
-                : std::vector<ap::SensorData>{};
-
         if (selected_samples.size() == 1) {
             const ap::StatusCode result =
                 fcc->updateSensorData(selected_samples.front());
