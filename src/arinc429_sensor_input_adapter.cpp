@@ -2178,6 +2178,13 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
               });
 
     SensorDataMapping fused;
+    auto& aoa_status = fused.sensor_data.state.sensor_status;
+    const auto aoa_channels = aoa_status.physicalAoAChannels();
+    for (const auto& channel : aoa_channels) {
+        channel.clear();
+    }
+    aoa_status.aoa_degraded = true;
+    aoa_status.updateAggregateStatus();
     if (active_sources.empty()) {
         return fused;
     }
@@ -2616,13 +2623,17 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
     fused.attitude_from_arinc = fused.pitch_from_arinc && fused.roll_from_arinc;
     fused.sensor_data.attitude_valid = fused.attitude_from_arinc;
 
+    const auto usable_aoa = [&](const SensorDataMapping& source) {
+        const double value = source.sensor_data.state.angle_of_attack;
+        return source.aoa_from_arinc && source.sensor_data.aoa_valid &&
+               value >= -20.0 && value <= 30.0 &&
+               sensor_quality(source.sensor_data) > 0.0;
+    };
     const FusionValue aoa = fuse_scalar(
         [](const SensorDataMapping& source) {
             return source.aoa_from_arinc;
         },
-        [](const SensorDataMapping& source) {
-            return source.aoa_from_arinc && source.sensor_data.aoa_valid;
-        },
+        usable_aoa,
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.angle_of_attack;
         },
@@ -2639,6 +2650,65 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
         fused.aoa_from_arinc = true;
     }
     fused.aoa_rejected_sources = aoa.rejected_sources;
+
+    std::shared_ptr<ap::SensorInterface> sensor_interface;
+    {
+        std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+        sensor_interface = sensor_interface_.lock();
+    }
+    size_t channel_index = 0;
+    const auto populate_probe = [&](const std::string& source_name, const std::string& probe_id) {
+        if (channel_index >= aoa_channels.size()) return;
+        const auto& channel = aoa_channels[channel_index++];
+        channel.sensor_id = probe_id;
+        if (!source_ids.empty() &&
+            std::find(source_ids.begin(), source_ids.end(), source_name) ==
+                source_ids.end()) {
+            return;
+        }
+
+        const auto source = source_sensor_data_.find(source_name);
+        if (source == source_sensor_data_.end()) {
+            return;
+        }
+
+        const SensorDataMapping& mapping = source->second;
+        const double value = mapping.sensor_data.state.angle_of_attack;
+        const bool has_reading = mapping.aoa_from_arinc &&
+            mapping.sensor_data.aoa_valid && std::isfinite(value);
+        const bool reading_available = has_reading &&
+            is_fresh_sample(mapping.aoa_timestamp);
+        const double quality = reading_available
+            ? sensor_quality(mapping.sensor_data)
+            : 0.0;
+        const bool rejected = std::find(
+            aoa.rejected_sources.begin(), aoa.rejected_sources.end(), source_name) !=
+            aoa.rejected_sources.end();
+        channel.reading_available = reading_available;
+        channel.valid = reading_available && usable_aoa(mapping) && !rejected;
+        channel.value = has_reading ? value : 0.0;
+        channel.quality = quality;
+        channel.timestamp = mapping.aoa_timestamp;
+    };
+    if (sensor_interface) {
+        for (const auto& registration : sensor_interface->getRegisteredSensorSources()) {
+            if (registration.kind == ap::SensorInterface::SensorSourceKind::BUS &&
+                registration.type == ap::SensorInterface::SensorSourceType::ANGLE_OF_ATTACK &&
+                registration.critical) {
+                populate_probe(registration.interface_name, registration.physical_sensor_id);
+            }
+        }
+    }
+    if (channel_index == 0) {
+        // Preserve slots for quiet buses without assuming they use distinct probes.
+        std::vector<std::string> names;
+        names.reserve(source_sensor_data_.size());
+        for (const auto& entry : source_sensor_data_) names.push_back(entry.first);
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) populate_probe(name, {});
+    }
+    aoa_status.aoa_degraded = aoa_status.countValidPhysicalAoASensors() < 2;
+    aoa_status.updateAggregateStatus();
 
     const FusionValue vertical_speed = fuse_scalar(
         [](const SensorDataMapping& source) {

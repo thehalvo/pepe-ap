@@ -1379,6 +1379,9 @@ TEST(SensorInterfaceVotingTest, UsesTriplexVoteForDriverAggregation) {
     air_data_sensor1->setAirspeed(250.0);
     air_data_sensor2->setAirspeed(251.0);
     air_data_sensor3->setAirspeed(450.0);
+    air_data_sensor1->setAngleOfAttack(2.0);
+    air_data_sensor2->setAngleOfAttack(2.1);
+    air_data_sensor3->setAngleOfAttack(20.0);
 
     ASSERT_EQ(sensor_interface.addAirDataSensor(std::move(air_data_sensor1)),
               StatusCode::OK);
@@ -1419,6 +1422,37 @@ TEST(SensorInterfaceVotingTest, UsesTriplexVoteForDriverAggregation) {
               data.fusion_metadata.contributing_sources.end());
     EXPECT_GT(data.fusion_metadata.quality_factor, 0.0);
     EXPECT_GT(data.fusion_metadata.confidence, 0.0);
+    EXPECT_TRUE(data.state.sensor_status.aoa_primary_reading_available);
+    EXPECT_TRUE(data.state.sensor_status.aoa_secondary_reading_available);
+    EXPECT_TRUE(data.state.sensor_status.aoa_tertiary_reading_available);
+    EXPECT_TRUE(data.state.sensor_status.aoa_primary_valid);
+    EXPECT_TRUE(data.state.sensor_status.aoa_secondary_valid);
+    EXPECT_FALSE(data.state.sensor_status.aoa_tertiary_valid);
+    EXPECT_DOUBLE_EQ(data.state.sensor_status.aoa_tertiary_deg, 20.0);
+}
+
+TEST_F(SensorInterfaceTest, PreservesIndividualDirectAoAReadingsAndValidity) {
+    air_data_sensor1_ptr->setValid(false);
+    air_data_sensor1_ptr->setAngleOfAttack(7.0);
+    air_data_sensor2_ptr->setAngleOfAttack(9.0);
+
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+
+    const SensorData data = sensor_interface->getSensorData();
+    ASSERT_TRUE(data.aoa_valid);
+    const auto& status = data.state.sensor_status;
+    EXPECT_EQ(status.aoa_primary_sensor_id, "Air Data 1");
+    EXPECT_EQ(status.aoa_secondary_sensor_id, "Air Data 2");
+    EXPECT_TRUE(status.aoa_primary_reading_available);
+    EXPECT_TRUE(status.aoa_secondary_reading_available);
+    EXPECT_FALSE(status.aoa_primary_valid);
+    EXPECT_TRUE(status.aoa_secondary_valid);
+    EXPECT_DOUBLE_EQ(status.aoa_primary_deg, 7.0);
+    EXPECT_DOUBLE_EQ(status.aoa_secondary_deg, 9.0);
+    EXPECT_EQ(status.aoa_primary_timestamp, air_data_sensor1_ptr->getLastUpdateTime());
+    EXPECT_EQ(status.aoa_secondary_timestamp, air_data_sensor2_ptr->getLastUpdateTime());
+    EXPECT_EQ(status.countValidPhysicalAoASensors(), 1);
+    EXPECT_DOUBLE_EQ(data.state.angle_of_attack, 9.0);
 }
 
 TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {

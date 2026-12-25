@@ -41,6 +41,7 @@ struct AirDataDriverSample {
     bool airspeed_valid{false};
     bool altitude_valid{false};
     bool angle_of_attack_valid{false};
+    bool angle_of_attack_reading_available{false};
     bool sideslip_valid{false};
 };
 
@@ -487,31 +488,43 @@ StatusCode SensorInterface::update() {
         auto single_sensor_start = std::chrono::steady_clock::now();
 
         // Read the sensor
-        const bool sensor_valid = sensor->read() == StatusCode::OK && sensor->isValid();
+        const bool read_succeeded = sensor->read() == StatusCode::OK;
+        const bool sensor_valid = read_succeeded && sensor->isValid();
         AirDataDriverSample driver_sample;
         driver_sample.sensor_id = sensor->getName();
         driver_sample.timestamp = sensor->getLastUpdateTime();
-        if (sensor_valid) {
+        const auto sample_validation_time = std::chrono::steady_clock::now();
+        const bool timestamp_fresh = driver_sample.timestamp != TimePoint{} &&
+            driver_sample.timestamp <= sample_validation_time &&
+            sample_validation_time - driver_sample.timestamp <= MAX_BUS_SOURCE_AGE;
+        if (read_succeeded) {
             driver_sample.airspeed = sensor->getAirspeed();
             driver_sample.altitude = sensor->getAltitude();
             driver_sample.angle_of_attack = sensor->getAngleOfAttack();
             driver_sample.sideslip = sensor->getSideslipAngle();
+            driver_sample.angle_of_attack_reading_available =
+                timestamp_fresh && std::isfinite(driver_sample.angle_of_attack);
             driver_sample.airspeed_valid =
+                sensor_valid &&
                 std::isfinite(driver_sample.airspeed) &&
                 driver_sample.airspeed >= 40.0 && driver_sample.airspeed <= 500.0;
             driver_sample.altitude_valid =
+                sensor_valid &&
                 std::isfinite(driver_sample.altitude) &&
                 driver_sample.altitude >= 0.0 && driver_sample.altitude <= 50000.0;
             driver_sample.angle_of_attack_valid =
+                sensor_valid && timestamp_fresh &&
                 std::isfinite(driver_sample.angle_of_attack) &&
                 driver_sample.angle_of_attack >= -20.0 &&
                 driver_sample.angle_of_attack <= 30.0;
             driver_sample.sideslip_valid =
+                sensor_valid &&
                 std::isfinite(driver_sample.sideslip) &&
                 driver_sample.sideslip >= -30.0 &&
                 driver_sample.sideslip <= 30.0;
-            if (!driver_sample.airspeed_valid || !driver_sample.altitude_valid ||
-                !driver_sample.angle_of_attack_valid || !driver_sample.sideslip_valid) {
+            if (sensor_valid &&
+                (!driver_sample.airspeed_valid || !driver_sample.altitude_valid ||
+                 !driver_sample.angle_of_attack_valid || !driver_sample.sideslip_valid)) {
                 raw_sensor_data_valid = false;
             }
         }
@@ -1012,6 +1025,36 @@ StatusCode SensorInterface::update() {
         new_sensor_data.aoa_deg = angle_of_attack.value;
         new_sensor_data.aoa_valid = true;
     }
+
+    auto& aoa_status = new_sensor_data.state.sensor_status;
+    const auto aoa_channels = aoa_status.physicalAoAChannels();
+    for (const auto& channel : aoa_channels) {
+        channel.clear();
+    }
+    const auto aoa_status_time = std::chrono::steady_clock::now();
+    for (size_t index = 0; index < air_data_samples.size() &&
+                            index < aoa_channels.size(); ++index) {
+        const auto& sample = air_data_samples[index];
+        const auto& channel = aoa_channels[index];
+        const bool timestamp_fresh = sample.timestamp != TimePoint{} &&
+            sample.timestamp <= aoa_status_time &&
+            aoa_status_time - sample.timestamp <= MAX_BUS_SOURCE_AGE;
+        const bool rejected = std::find(
+            angle_of_attack.rejected_sources.begin(),
+            angle_of_attack.rejected_sources.end(), sample.sensor_id) !=
+            angle_of_attack.rejected_sources.end();
+        channel.sensor_id = sample.sensor_id;
+        channel.timestamp = sample.timestamp;
+        channel.reading_available = sample.angle_of_attack_reading_available &&
+                                    timestamp_fresh;
+        channel.valid = sample.angle_of_attack_valid && timestamp_fresh && !rejected;
+        channel.value = sample.angle_of_attack_reading_available
+            ? sample.angle_of_attack : 0.0;
+        channel.quality = channel.valid ? 1.0 : 0.0;
+    }
+    aoa_status.aoa_degraded = aoa_status.countValidPhysicalAoASensors() < 2;
+    aoa_status.updateAggregateStatus();
+
     if (sideslip.valid) {
         new_sensor_data.state.sideslip_angle = sideslip.value;
         new_sensor_data.sideslip_valid = true;

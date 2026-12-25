@@ -104,6 +104,102 @@ void initializeSps(ap::StandardSPS& sps) {
 
 }
 
+TEST(ARINC429AoASPSFlowTest, CurrentFusionSnapshotPreservesRegisteredProbeSlots) {
+    RecordProperty("requirements", "IR-SIF-03 SR-SIF-06");
+    auto sensor_interface = std::make_shared<SensorInterface>();
+    registerAoAInputs(*sensor_interface, "AOA_PROBE_A", "AOA_PROBE_B");
+
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = 80ms;
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    auto secondary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    ASSERT_NE(primary_bus, nullptr);
+    ASSERT_NE(secondary_bus, nullptr);
+    ASSERT_EQ(primary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("primary", primary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("secondary", secondary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.connectSensorInterface(sensor_interface), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto empty_snapshot = adapter.getCurrentSensorData();
+    EXPECT_FALSE(empty_snapshot.sensor_data.state.sensor_status.aoa_primary_valid);
+    EXPECT_FALSE(empty_snapshot.sensor_data.state.sensor_status.aoa_secondary_valid);
+    EXPECT_FALSE(empty_snapshot.sensor_data.state.sensor_status.any_aoa_valid);
+
+    const auto wait_for_snapshot = [&](double primary_aoa, double secondary_aoa) {
+        ARINC429SensorInputAdapter::SensorDataMapping snapshot;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            transmitCompleteFrame(primary_bus, primary_aoa);
+            transmitCompleteFrame(secondary_bus, secondary_aoa);
+            snapshot = adapter.getCurrentSensorData();
+            const auto& status = snapshot.sensor_data.state.sensor_status;
+            if (status.aoa_primary_reading_available &&
+                status.aoa_secondary_reading_available &&
+                std::abs(status.aoa_primary_deg - primary_aoa) < 0.1 &&
+                std::abs(status.aoa_secondary_deg - secondary_aoa) < 0.1) {
+                return snapshot;
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        return adapter.getCurrentSensorData();
+    };
+
+    auto snapshot = wait_for_snapshot(4.0, 6.0);
+    const auto& initial_status = snapshot.sensor_data.state.sensor_status;
+    ASSERT_TRUE(initial_status.aoa_primary_reading_available);
+    ASSERT_TRUE(initial_status.aoa_secondary_reading_available);
+    EXPECT_EQ(initial_status.aoa_primary_sensor_id, "AOA_PROBE_A");
+    EXPECT_EQ(initial_status.aoa_secondary_sensor_id, "AOA_PROBE_B");
+    EXPECT_TRUE(initial_status.aoa_primary_valid);
+    EXPECT_TRUE(initial_status.aoa_secondary_valid);
+    EXPECT_DOUBLE_EQ(initial_status.aoa_primary_deg, 4.0);
+    EXPECT_DOUBLE_EQ(initial_status.aoa_secondary_deg, 6.0);
+    EXPECT_NE(initial_status.aoa_primary_timestamp, ap::TimePoint{});
+    EXPECT_NE(initial_status.aoa_secondary_timestamp, ap::TimePoint{});
+    EXPECT_NE(initial_status.aoa_primary_timestamp,
+              initial_status.aoa_secondary_timestamp);
+    EXPECT_EQ(initial_status.countValidPhysicalAoASensors(), 2);
+    EXPECT_TRUE(snapshot.sensor_data.aoa_valid);
+
+    const auto quiet_bus_deadline = std::chrono::steady_clock::now() + 120ms;
+    while (std::chrono::steady_clock::now() < quiet_bus_deadline) {
+        transmitCompleteFrame(secondary_bus, 6.0);
+        std::this_thread::sleep_for(10ms);
+    }
+    snapshot = adapter.getCurrentSensorData();
+    const auto& quiet_status = snapshot.sensor_data.state.sensor_status;
+    EXPECT_EQ(quiet_status.aoa_primary_sensor_id, "AOA_PROBE_A");
+    EXPECT_EQ(quiet_status.aoa_secondary_sensor_id, "AOA_PROBE_B");
+    EXPECT_FALSE(quiet_status.aoa_primary_reading_available);
+    EXPECT_FALSE(quiet_status.aoa_primary_valid);
+    EXPECT_TRUE(quiet_status.aoa_secondary_reading_available);
+    EXPECT_TRUE(quiet_status.aoa_secondary_valid);
+    EXPECT_DOUBLE_EQ(quiet_status.aoa_secondary_deg, 6.0);
+
+    snapshot = wait_for_snapshot(35.0, 5.0);
+    EXPECT_TRUE(snapshot.sensor_data.state.sensor_status.aoa_primary_reading_available);
+    EXPECT_FALSE(snapshot.sensor_data.state.sensor_status.aoa_primary_valid);
+    EXPECT_TRUE(snapshot.sensor_data.state.sensor_status.aoa_secondary_valid);
+    EXPECT_DOUBLE_EQ(snapshot.sensor_data.state.sensor_status.aoa_primary_deg, 35.0);
+    EXPECT_DOUBLE_EQ(snapshot.sensor_data.state.sensor_status.aoa_secondary_deg, 5.0);
+    ASSERT_TRUE(snapshot.sensor_data.aoa_valid);
+    EXPECT_DOUBLE_EQ(snapshot.sensor_data.state.angle_of_attack, 5.0);
+    EXPECT_TRUE(snapshot.sensor_data.state.sensor_status.aoa_degraded);
+
+    EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
+    EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
+}
+
 TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
     auto sensor_interface = std::make_shared<SensorInterface>();
     ASSERT_EQ(ap::registerApplicationBusSensors(
