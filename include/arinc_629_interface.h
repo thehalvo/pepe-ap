@@ -15,6 +15,7 @@
 #include <set>
 #include "ap_types.h"
 #include "sensor_interface.h"
+#include "arinc_transport_timing.h"
 
 namespace avionics {
 
@@ -158,7 +159,10 @@ struct ARINC629MessageHandler {
     
     bool isDataStale() const {
         auto now = std::chrono::steady_clock::now();
-        return (now - last_received) > max_age;
+        return last_received != std::chrono::steady_clock::time_point{} &&
+               !transport_timing::isLatencyWithinBudget(
+                   now - last_received,
+                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(max_age));
     }
 };
 
@@ -193,6 +197,7 @@ public:
     static constexpr std::chrono::microseconds MIN_MESSAGE_GAP{10}; // 10μs
     static constexpr std::chrono::microseconds MAX_MESSAGE_TRANSMISSION_TIME{1000}; // 1ms
     static constexpr std::chrono::milliseconds MESSAGE_TIMEOUT{100};
+    static constexpr std::chrono::milliseconds MAX_FAULT_DETECTION_TIMEOUT{200};
     
     struct Config {
         uint8_t terminal_id{1};
@@ -262,6 +267,8 @@ public:
         std::atomic<uint64_t> timeout_errors{0};
         std::atomic<uint64_t> stale_data_warnings{0};
         std::atomic<uint64_t> bus_utilization_violations{0};
+        std::atomic<uint64_t> timing_violations{0};
+        std::atomic<int64_t> max_transport_latency_us{0};
         std::chrono::steady_clock::time_point last_reset;
         
         double getErrorRate() const;
@@ -324,7 +331,11 @@ private:
     
     // Buffers
     std::queue<ARINC629Message> rx_buffer_;
-    std::queue<ARINC629Message> tx_buffer_;
+    struct QueuedMessage {
+        ARINC629Message message;
+        std::chrono::steady_clock::time_point enqueued_at;
+    };
+    std::queue<QueuedMessage> tx_buffer_;
     
     // Message handlers and scheduling
     std::unordered_map<uint16_t, ARINC629MessageHandler> message_handlers_;
@@ -332,6 +343,9 @@ private:
     
     // Performance monitoring
     mutable PerformanceMetrics metrics_;
+    std::atomic<bool> latest_timing_compliant_{true};
+    std::atomic<std::chrono::steady_clock::time_point> critical_expiry_{
+        std::chrono::steady_clock::time_point::max()};
     
     // Fault tracking
     mutable std::mutex fault_mutex_;
@@ -353,6 +367,8 @@ private:
     bool validateMessage(const ARINC629Message& message) const;
     void updatePerformanceMetrics(bool transmission_success, 
                                 const std::string& error_type = "");
+    void updateTransportLatency(std::chrono::steady_clock::duration latency,
+                                bool transport_completed);
     void checkDataStaleness();
     void checkBusUtilization();
     

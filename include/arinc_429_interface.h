@@ -13,6 +13,7 @@
 #include <queue>
 #include "ap_types.h"
 #include "sensor_interface.h"
+#include "arinc_transport_timing.h"
 
 namespace avionics {
 
@@ -207,7 +208,10 @@ struct ARINC429LabelHandler {
     
     bool isDataStale() const {
         auto now = std::chrono::steady_clock::now();
-        return (now - last_received) > max_age;
+        return last_received != std::chrono::steady_clock::time_point{} &&
+               !transport_timing::isLatencyWithinBudget(
+                   now - last_received,
+                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(max_age));
     }
 };
 
@@ -218,6 +222,7 @@ public:
     static constexpr size_t TX_BUFFER_SIZE = 1024;
     static constexpr std::chrono::milliseconds WORD_TIMEOUT{100};
     static constexpr std::chrono::milliseconds STALE_DATA_TIMEOUT{1000};
+    static constexpr std::chrono::milliseconds MAX_FAULT_DETECTION_TIMEOUT{200};
     
     struct Config {
         ARINC429DataRate data_rate{ARINC429DataRate::LOW_SPEED};
@@ -269,6 +274,8 @@ public:
         std::atomic<uint64_t> parity_errors{0};
         std::atomic<uint64_t> timeout_errors{0};
         std::atomic<uint64_t> stale_data_warnings{0};
+        std::atomic<uint64_t> timing_violations{0};
+        std::atomic<int64_t> max_transport_latency_us{0};
         std::chrono::steady_clock::time_point last_reset;
         
         double getErrorRate() const;
@@ -315,13 +322,20 @@ private:
     
     // Buffers
     std::queue<ARINC429Word> rx_buffer_;
-    std::queue<ARINC429Word> tx_buffer_;
+    struct QueuedWord {
+        ARINC429Word word;
+        std::chrono::steady_clock::time_point enqueued_at;
+    };
+    std::queue<QueuedWord> tx_buffer_;
     
     // Label handlers
     std::unordered_map<uint8_t, ARINC429LabelHandler> label_handlers_;
     
     // Performance monitoring
     mutable PerformanceMetrics metrics_;
+    std::atomic<bool> latest_timing_compliant_{true};
+    std::atomic<std::chrono::steady_clock::time_point> critical_expiry_{
+        std::chrono::steady_clock::time_point::max()};
     
     // Fault tracking
     mutable std::mutex fault_mutex_;
@@ -337,6 +351,8 @@ private:
     void processReceivedWord(const ARINC429Word& word);
     bool validateWord(const ARINC429Word& word) const;
     void updatePerformanceMetrics(bool transmission_success, bool parity_error = false);
+    void updateTransportLatency(std::chrono::steady_clock::duration latency,
+                                bool transport_completed);
     void checkDataStaleness();
     
     // DO-178C compliance helpers

@@ -151,6 +151,8 @@ void ARINC629Interface::PerformanceMetrics::reset() {
     timeout_errors.store(0);
     stale_data_warnings.store(0);
     bus_utilization_violations.store(0);
+    timing_violations.store(0);
+    max_transport_latency_us.store(0);
     last_reset = std::chrono::steady_clock::now();
 }
 
@@ -618,7 +620,14 @@ ARINC629Interface::~ARINC629Interface() {
 
 StatusCode ARINC629Interface::initialize() {
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
-    if (!config_.tx_buffer_size || !config_.rx_buffer_size || config_.message_timeout.count() <= 0) {
+    if (!config_.tx_buffer_size || !config_.rx_buffer_size ||
+        config_.message_timeout.count() <= 0 ||
+        config_.bus_cycle_time.count() <= 0 || config_.message_gap < MIN_MESSAGE_GAP ||
+        config_.message_gap > config_.bus_cycle_time ||
+        config_.fault_detection_timeout.count() <= 0 ||
+        config_.fault_detection_timeout > MAX_FAULT_DETECTION_TIMEOUT ||
+        !std::isfinite(config_.max_bus_utilization) || config_.max_bus_utilization <= 0.0 ||
+        config_.max_bus_utilization > 1.0) {
         return StatusCode::INVALID_PARAMETER;
     }
     if (initialized_.load()) {
@@ -628,6 +637,15 @@ StatusCode ARINC629Interface::initialize() {
     StatusCode status = hardware_->initialize(config_);
     if (status != StatusCode::SUCCESS) {
         return status;
+    }
+
+    latest_timing_compliant_.store(true);
+    critical_expiry_.store(std::chrono::steady_clock::time_point::max());
+    {
+        std::lock_guard<std::mutex> handler_lock(handler_mutex_);
+        for (auto& handler_pair : message_handlers_) {
+            handler_pair.second.last_received = {};
+        }
     }
     
     shutdown_requested_.store(false);
@@ -688,6 +706,16 @@ StatusCode ARINC629Interface::transmitMessage(const ARINC629Message& message) {
         updatePerformanceMetrics(false, "validation_error");
         return StatusCode::INVALID_PARAMETER;
     }
+
+    const auto transmission_time = calculateTransmissionTime(message);
+    const auto cycle_utilization_budget = std::chrono::microseconds(
+        static_cast<int64_t>(config_.bus_cycle_time.count() * config_.max_bus_utilization));
+    if (transmission_time > MAX_MESSAGE_TRANSMISSION_TIME ||
+        transmission_time > config_.bus_cycle_time ||
+        transmission_time > cycle_utilization_budget) {
+        updateTransportLatency(transmission_time, false);
+        return StatusCode::INVALID_PARAMETER;
+    }
     
     std::unique_lock<std::mutex> lock(tx_mutex_);
     if (!initialized_ || shutdown_requested_) {
@@ -697,7 +725,7 @@ StatusCode ARINC629Interface::transmitMessage(const ARINC629Message& message) {
         return StatusCode::ERROR_GENERAL;
     }
     
-    tx_buffer_.push(message);
+    tx_buffer_.push(QueuedMessage{message, std::chrono::steady_clock::now()});
     lock.unlock();
     
     tx_cv_.notify_one();
@@ -709,11 +737,19 @@ StatusCode ARINC629Interface::transmitWords(
     if (!words || count == 0) {
         return StatusCode::INVALID_PARAMETER;
     }
-    constexpr size_t wire_bytes = DATA_RATE_BPS * MAX_MESSAGE_TRANSMISSION_TIME.count() /
-                                  (8ULL * 1000000ULL);
+    if (!initialized_.load() || shutdown_requested_.load()) {
+        return StatusCode::NOT_INITIALIZED;
+    }
+    const auto cycle_utilization_budget = std::chrono::microseconds(
+        static_cast<int64_t>(config_.bus_cycle_time.count() * config_.max_bus_utilization));
+    const auto transmission_budget = std::min(MAX_MESSAGE_TRANSMISSION_TIME, cycle_utilization_budget);
+    const size_t wire_bytes = DATA_RATE_BPS * transmission_budget.count() /
+                              (8ULL * 1000000ULL);
     constexpr size_t overhead = ARINC629Message::HEADER_LENGTH + ARINC629Message::CRC_LENGTH;
-    static_assert(wire_bytes >= overhead + sizeof(uint32_t));
-    constexpr size_t words_per_message = std::min<size_t>(
+    if (wire_bytes < overhead + sizeof(uint32_t)) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    const size_t words_per_message = std::min<size_t>(
         ARINC629Message::MAX_ENCODED_LENGTH, wire_bytes - overhead) / sizeof(uint32_t);
     const size_t messages = 1 + (count - 1) / words_per_message;
     std::unique_lock<std::mutex> lock(tx_mutex_);
@@ -734,7 +770,7 @@ StatusCode ARINC629Interface::transmitWords(
         message.header.sequence_number = sequence++;
         std::memcpy(message.data.data(), words, message.header.data_length);
         message.calculateCRC();
-        tx_buffer_.push(message);
+        tx_buffer_.push(QueuedMessage{message, std::chrono::steady_clock::now()});
         words += chunk;
         count -= chunk;
     }
@@ -771,8 +807,12 @@ StatusCode ARINC629Interface::receiveMessage(ARINC629Message& message,
 
 StatusCode ARINC629Interface::registerMessageHandler(ARINC629MessageID message_id, 
                                                     const ARINC629MessageHandler& handler) {
+    if (!handler.handler || (handler.is_critical && handler.max_age.count() <= 0)) {
+        return StatusCode::INVALID_PARAMETER;
+    }
     std::lock_guard<std::mutex> lock(handler_mutex_);
     message_handlers_[static_cast<uint16_t>(message_id)] = handler;
+    critical_expiry_.store(transport_timing::firstExpiry(message_handlers_));
     
     logComplianceEvent("Message handler registered for ID " + 
                       std::to_string(static_cast<uint16_t>(message_id)));
@@ -784,6 +824,7 @@ StatusCode ARINC629Interface::unregisterMessageHandler(ARINC629MessageID message
     auto it = message_handlers_.find(static_cast<uint16_t>(message_id));
     if (it != message_handlers_.end()) {
         message_handlers_.erase(it);
+        critical_expiry_.store(transport_timing::firstExpiry(message_handlers_));
         logComplianceEvent("Message handler unregistered for ID " + 
                           std::to_string(static_cast<uint16_t>(message_id)));
         return StatusCode::SUCCESS;
@@ -934,6 +975,7 @@ bool ARINC629Interface::isHealthy() const {
 }
 
 StatusCode ARINC629Interface::detectFaults() {
+    const bool timing_within_constraints = checkTimingConstraints();
     std::lock_guard<std::mutex> lock(fault_mutex_);
     active_faults_.clear();
     
@@ -949,7 +991,7 @@ StatusCode ARINC629Interface::detectFaults() {
         active_faults_.push_back("Bus utilization exceeds threshold");
     }
     
-    if (!checkTimingConstraints()) {
+    if (!timing_within_constraints) {
         active_faults_.push_back("Timing constraints violated");
     }
     
@@ -973,7 +1015,6 @@ void ARINC629Interface::clearFaults() {
 
 bool ARINC629Interface::isWithinPerformanceConstraints() const {
     return getPerformanceMetrics().getErrorRate() <= config_.max_error_rate &&
-           getCurrentBusUtilization() <= config_.max_bus_utilization &&
            checkTimingConstraints();
 }
 
@@ -991,6 +1032,8 @@ StatusCode ARINC629Interface::generateComplianceReport() const {
     report << "  Error Rate: " << std::fixed << std::setprecision(6) << metrics.getErrorRate() << "\n";
     report << "  CRC Errors: " << metrics.crc_errors.load() << "\n";
     report << "  Collision Errors: " << metrics.collision_errors.load() << "\n";
+    report << "  Timing Violations: " << metrics.timing_violations.load() << "\n";
+    report << "  Maximum Transport Latency (us): " << metrics.max_transport_latency_us.load() << "\n";
     report << "  Bus Utilization: " << std::fixed << std::setprecision(3) << getCurrentBusUtilization() << "\n";
     
     report << "Compliance Status:\n";
@@ -1032,23 +1075,36 @@ void ARINC629Interface::transmitThreadFunction() {
             delivery_status_ = StatusCode::ERROR_TIMEOUT;
             return;
         }
-        const ARINC629Message message = tx_buffer_.front();
+        const QueuedMessage queued_message = tx_buffer_.front();
         tx_buffer_.pop();
         lock.unlock();
 
-        // A busy bus must not reorder or discard part of a recorder frame.
-        const auto deadline = std::chrono::steady_clock::now() + config_.message_timeout;
+        const ARINC629Message& message = queued_message.message;
+        const auto started_at = std::chrono::steady_clock::now();
+        const auto duration = calculateTransmissionTime(message);
+        const auto deadline = started_at + config_.message_timeout;
         const auto priority = arinc629_utils::getMessagePriority(
             static_cast<ARINC629MessageID>(message.header.message_id));
-        const auto duration = calculateTransmissionTime(message);
         StatusCode status = StatusCode::ERROR_TIMEOUT;
+        bool transport_latency_recorded = false;
         while (std::chrono::steady_clock::now() < deadline) {
             if (bus_arbitrator_->requestBusAccess(priority, duration)) {
+                const auto transmit_started_at = std::chrono::steady_clock::now();
                 status = hardware_->transmitMessage(message);
+                const auto transmit_latency = std::chrono::steady_clock::now() - transmit_started_at;
                 bus_arbitrator_->releaseBusAccess();
+                const auto total_latency = transmit_started_at - queued_message.enqueued_at +
+                    std::max(transmit_latency,
+                             std::chrono::duration_cast<std::chrono::steady_clock::duration>(duration));
+                updateTransportLatency(total_latency, status == StatusCode::SUCCESS);
+                transport_latency_recorded = true;
                 break;
             }
             std::this_thread::sleep_for(std::chrono::microseconds{100});
+        }
+        if (status == StatusCode::ERROR_TIMEOUT && !transport_latency_recorded) {
+            const auto failed_latency = std::chrono::steady_clock::now() - queued_message.enqueued_at;
+            updateTransportLatency(failed_latency, false);
         }
         if (status != StatusCode::OK) {
             delivery_status_.store(status);
@@ -1087,8 +1143,8 @@ void ARINC629Interface::monitorThreadFunction() {
         lock.unlock();
         
         if (config_.enable_performance_monitoring) {
-            detectFaults();
             checkDataStaleness();
+            detectFaults();
             checkBusUtilization();
         }
     }
@@ -1116,6 +1172,9 @@ void ARINC629Interface::processReceivedMessage(const ARINC629Message& message) {
     auto it = message_handlers_.find(message.header.message_id);
     if (it != message_handlers_.end()) {
         it->second.last_received = std::chrono::steady_clock::now();
+        if (it->second.is_critical) {
+            critical_expiry_.store(transport_timing::firstExpiry(message_handlers_));
+        }
         it->second.handler(message);
     }
 }
@@ -1143,9 +1202,14 @@ void ARINC629Interface::updatePerformanceMetrics(bool transmission_success,
     }
 }
 
+void ARINC629Interface::updateTransportLatency(
+    std::chrono::steady_clock::duration latency, bool transport_completed) {
+    latest_timing_compliant_.store(transport_timing::recordLatency(
+        metrics_, latency, config_.message_timeout, transport_completed));
+}
+
 void ARINC629Interface::checkDataStaleness() {
     std::lock_guard<std::mutex> lock(handler_mutex_);
-    
     for (const auto& handler_pair : message_handlers_) {
         const auto& handler = handler_pair.second;
         if (handler.is_critical && handler.isDataStale()) {
@@ -1182,7 +1246,13 @@ void ARINC629Interface::logComplianceEvent(const std::string& event) const {
 }
 
 bool ARINC629Interface::checkTimingConstraints() const {
-    return true;
+    if (!initialized_.load() || !latest_timing_compliant_.load() ||
+        std::chrono::steady_clock::now() > critical_expiry_.load()) {
+        return false;
+    }
+    const double utilization = getCurrentBusUtilization();
+    return std::isfinite(utilization) && utilization >= 0.0 &&
+           utilization <= config_.max_bus_utilization;
 }
 
 bool ARINC629Interface::checkRedundancyStatus() const {
