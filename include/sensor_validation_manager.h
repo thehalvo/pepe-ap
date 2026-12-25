@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "sensor_reasonableness_bounds.h"
+#include "sensor_timing_validation.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -30,6 +31,10 @@ class SensorValidationManager {
 public:
     // Maximum time to flag invalid data per requirement
     static constexpr double MAX_FAULT_DETECTION_TIME_MS = 200.0;
+    static constexpr double FROZEN_DETECTION_INTERVAL_MS =
+        MAX_FAULT_DETECTION_TIME_MS - SensorTimingValidation::MAX_PERIOD_MS -
+        SensorTimingValidation::MAX_PIPELINE_LATENCY_MS;
+    static_assert(FROZEN_DETECTION_INTERVAL_MS > 0.0);
     static constexpr double MAX_CREW_ALERT_TIME_MS = 500.0;
     static constexpr size_t FAULT_TIMING_HISTORY_SIZE = 50000;
     enum class AirspeedEncoding { DIRECT, ARINC429 };
@@ -67,9 +72,9 @@ public:
      * @brief Timing evidence for one detected sensor fault
      *
      * The occurrence time is the injected fault time when supplied by the
-     * source. Otherwise it is the first invalid sample time and is marked as
-     * estimated. A crew alert is recorded only after the alert publisher
-     * confirms that the alert reached its crew facing output.
+     * source. Otherwise the estimate uses the start of the unchanged interval
+     * for frozen readings or the first invalid sample for other faults. A crew
+     * alert is recorded only after the publisher confirms delivery.
      */
     struct FaultTimingRecord {
         uint64_t event_id{0};
@@ -182,6 +187,7 @@ public:
      * @param sensor_type Type of sensor
      * @param current_data Current sensor reading
      * @param timestamp Reading timestamp
+     * @param motion_data Motion channels from the same acquisition as the isolated field
      * @return Validation result
      */
     ValidationResult validateSensorData(const std::string& sensor_id,
@@ -189,7 +195,8 @@ public:
                                        const SensorData& current_data,
                                        std::chrono::steady_clock::time_point timestamp = std::chrono::steady_clock::now(),
                                        std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time = std::nullopt,
-                                       AirspeedEncoding encoding = AirspeedEncoding::DIRECT);
+                                       AirspeedEncoding encoding = AirspeedEncoding::DIRECT,
+                                       const SensorData* motion_data = nullptr);
     
     /**
      * @brief Batch validate multiple sensors
@@ -348,7 +355,6 @@ private:
         std::array<Sample, 20> samples{};
         size_t count{0};
         size_t next{0};
-        std::optional<Sample> unchanged_since;
 
         struct Trend {
             double expected;
@@ -365,13 +371,20 @@ private:
                                  double value, double threshold, AirspeedEncoding encoding) const;
     ValidationResult detectNoise(double rms, double threshold) const;
 
-    /**
-     * @brief Detect frozen sensor values
-     */
-    ValidationResult detectFrozenValue(const std::string& sensor_id,
+    struct FrozenMeasurement {
+        std::array<double, 3> values{};
+        TimePoint unchanged_since{};
+        std::optional<double> inertial_speed_knots;
+        bool flagged{false};
+    };
+
+    ValidationResult detectFrozenValue(FrozenMeasurement& anchor,
+                                       const std::string& sensor_type,
                                        const SensorData& current_data,
-                                       TimePoint timestamp, double threshold_ms);
-    
+                                       TimePoint timestamp, double threshold_ms,
+                                       AirspeedEncoding encoding,
+                                       const SensorData& motion_data) const;
+
     /**
      * @brief Perform cross-sensor validation
      */
@@ -385,6 +398,7 @@ private:
     void updateValidationState(const std::string& sensor_id,
                               const ValidationResult& result,
                               std::optional<TimePoint> fault_occurrence_time,
+                              std::optional<TimePoint> inferred_occurrence_time,
                               int failures_allowed, bool revised_vote);
     
     // Configuration storage
@@ -400,7 +414,8 @@ private:
     struct ReadingHistory {
         std::optional<Reading> latest;
         std::optional<Reading> previous;
-        std::optional<MovingStatistics::Sample> prior_frozen_anchor;
+        FrozenMeasurement frozen;
+        FrozenMeasurement prior_frozen;
     };
     std::unordered_map<std::string, ReadingHistory> previous_readings_;
     

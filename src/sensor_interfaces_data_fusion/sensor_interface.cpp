@@ -1583,7 +1583,8 @@ StatusCode SensorInterface::processExternalSensorData(
             field_data,
             field_data.timestamp,
             normalized_data.fault_occurrence_time,
-            encoding);
+            encoding,
+            &normalized_data);
         return result.is_valid;
     };
 
@@ -3531,7 +3532,8 @@ void SensorInterface::enable200msValidation(bool enable) {
         airspeed_config.enable_frozen_detection = true;
         airspeed_config.spike_threshold_sigma = 3.0;
         airspeed_config.noise_threshold_rms = 2.0;  // knots RMS
-        airspeed_config.frozen_time_threshold_ms = 1000.0;
+        airspeed_config.frozen_time_threshold_ms =
+            SensorValidationManager::FROZEN_DETECTION_INTERVAL_MS;
         airspeed_config.consecutive_failures_allowed = 3;
         validation_manager_->configureValidation(airspeed_config);
         
@@ -3544,7 +3546,8 @@ void SensorInterface::enable200msValidation(bool enable) {
         altitude_config.enable_frozen_detection = true;
         altitude_config.spike_threshold_sigma = 3.0;
         altitude_config.noise_threshold_rms = 10.0;  // feet RMS
-        altitude_config.frozen_time_threshold_ms = 1500.0;
+        altitude_config.frozen_time_threshold_ms =
+            SensorValidationManager::FROZEN_DETECTION_INTERVAL_MS;
         altitude_config.consecutive_failures_allowed = 3;
         validation_manager_->configureValidation(altitude_config);
         
@@ -3557,7 +3560,8 @@ void SensorInterface::enable200msValidation(bool enable) {
         attitude_config.enable_frozen_detection = true;
         attitude_config.spike_threshold_sigma = 3.0;
         attitude_config.noise_threshold_rms = 0.5;  // degrees RMS
-        attitude_config.frozen_time_threshold_ms = 500.0;
+        attitude_config.frozen_time_threshold_ms =
+            SensorValidationManager::FROZEN_DETECTION_INTERVAL_MS;
         attitude_config.consecutive_failures_allowed = 2;
         validation_manager_->configureValidation(attitude_config);
     } else {

@@ -1,4 +1,5 @@
 #include "sensor_validation_manager.h"
+#include "sensor_interface.h"
 #include "arinc_429_interface.h"
 
 #include <gtest/gtest.h>
@@ -10,6 +11,34 @@
 
 namespace ap {
 namespace {
+
+struct FrozenSampleCase {
+    const char* type;
+    double value;
+};
+
+constexpr std::array<FrozenSampleCase, 3> frozen_samples{{
+    {"airspeed", 240.0},
+    {"altitude", 10000.0},
+    {"attitude", 2.0}
+}};
+
+SensorData makeFrozenSample(const std::string& sensor_type, TimePoint timestamp, double value) {
+    SensorData data{};
+    data.timestamp = timestamp;
+    data.state.timestamp = timestamp;
+    if (sensor_type == "airspeed") {
+        data.airspeed_valid = true;
+        data.state.airspeed = data.airspeed_knots = value;
+    } else if (sensor_type == "altitude") {
+        data.altitude_valid = true;
+        data.state.altitude = data.altitude_ft = value;
+    } else if (sensor_type == "attitude") {
+        data.attitude_valid = true;
+        data.state.attitude = data.attitude = Attitude{value, 0.0, 90.0};
+    }
+    return data;
+}
 
 TEST(SensorValidationConfiguration, PartialSettingsHaveDefinedValuesBeforeRegistration) {
     RecordProperty("requirements", "FR-FCC-02 FR-SIF-06 DR-SIF-01");
@@ -299,6 +328,162 @@ TEST_F(SensorFaultTimingTest, FrozenAirspeedUsesTheDurationOfRepeatedAcquisition
     EXPECT_EQ(frozen.failure_type, SensorValidationManager::ValidationFailureType::FROZEN_VALUE);
     EXPECT_TRUE(checkAirspeed("drifting", 240.025, limit).is_valid);
     EXPECT_TRUE(checkAirspeed("frozen", 240.125, limit + std::chrono::milliseconds(20)).is_valid);
+}
+
+TEST(SensorFrozenTiming, ConfiguredCriticalMeasurementsFlagAtTheDetectionThreshold) {
+    RecordProperty("requirements", "PR-SIF-05 FR-SIF-06");
+    SensorInterface sensor_interface;
+    sensor_interface.enable200msValidation(true);
+    auto& manager = sensor_interface.getValidationManager();
+
+
+    for (const auto& sensor : frozen_samples) {
+        const std::string sensor_type = sensor.type;
+        const double value = sensor.value;
+        const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(150);
+        const std::string sensor_id = sensor_type + "_frozen";
+        const auto validate = [&](TimePoint timestamp, double reading) {
+            const auto sample = makeFrozenSample(sensor_type, timestamp, reading);
+            return manager.validateSensorData(sensor_id, sensor_type, sample, timestamp);
+        };
+
+        ASSERT_TRUE(validate(start, value).is_valid) << sensor_type;
+        for (int elapsed_ms = 25; elapsed_ms <= 100; elapsed_ms += 25) {
+            ASSERT_TRUE(validate(start + std::chrono::milliseconds(elapsed_ms), value).is_valid)
+                << sensor_type << " at " << elapsed_ms << " ms";
+        }
+
+        const auto repeated_poll_time = start + std::chrono::milliseconds(100);
+        ASSERT_TRUE(validate(repeated_poll_time, value).is_valid) << sensor_type;
+        ASSERT_TRUE(validate(start + std::chrono::milliseconds(124), value).is_valid)
+            << sensor_type;
+
+        const auto frozen = validate(start + std::chrono::milliseconds(125), value);
+        EXPECT_FALSE(frozen.is_valid) << sensor_type;
+        EXPECT_EQ(frozen.failure_type,
+                  SensorValidationManager::ValidationFailureType::FROZEN_VALUE)
+            << sensor_type;
+
+        const auto state = manager.getValidationState(sensor_id);
+        EXPECT_FALSE(state.is_currently_valid) << sensor_type;
+        EXPECT_TRUE(state.occurrence_time_is_estimated) << sensor_type;
+        EXPECT_EQ(state.failure_detection_start, start) << sensor_type;
+        EXPECT_GE(state.time_to_flag_ms, 150.0) << sensor_type;
+        EXPECT_LE(state.time_to_flag_ms, SensorValidationManager::MAX_FAULT_DETECTION_TIME_MS)
+            << sensor_type;
+
+        const auto duplicate = validate(start + std::chrono::milliseconds(125), value);
+        EXPECT_FALSE(duplicate.is_valid) << sensor_type;
+        EXPECT_EQ(duplicate.failure_type,
+                  SensorValidationManager::ValidationFailureType::FROZEN_VALUE)
+            << sensor_type;
+        EXPECT_FALSE(manager.getValidationState(sensor_id).is_currently_valid) << sensor_type;
+
+        const auto out_of_order = validate(start + std::chrono::milliseconds(124), value);
+        EXPECT_FALSE(out_of_order.is_valid) << sensor_type;
+        EXPECT_EQ(out_of_order.failure_type,
+                  SensorValidationManager::ValidationFailureType::TIMING_VIOLATION)
+            << sensor_type;
+        EXPECT_FALSE(manager.getValidationState(sensor_id).is_currently_valid) << sensor_type;
+
+        const auto recovered = validate(start + std::chrono::milliseconds(150), value + 0.002);
+        EXPECT_TRUE(recovered.is_valid) << sensor_type;
+        EXPECT_TRUE(manager.getValidationState(sensor_id).is_currently_valid) << sensor_type;
+    }
+}
+
+TEST(SensorFrozenTiming, BatchUsesAcquisitionTimesAndRecordsTheReportedOnset) {
+    RecordProperty("requirements", "PR-SIF-05");
+    SensorValidationManager manager;
+    const auto now = std::chrono::steady_clock::now();
+    const auto start = now - std::chrono::milliseconds(150);
+    auto sample = makeFrozenSample("altitude", start, 10000.0);
+    ASSERT_TRUE(manager.validateBatch({{"barometer", sample}}).at("barometer").is_valid);
+    sample.timestamp = sample.state.timestamp = start + std::chrono::milliseconds(125);
+    sample.fault_occurrence_time = start - std::chrono::milliseconds(5);
+    const auto result = manager.validateBatch({{"barometer", sample}}).at("barometer");
+    EXPECT_EQ(result.failure_type, SensorValidationManager::ValidationFailureType::FROZEN_VALUE);
+    const auto state = manager.getValidationState("barometer");
+    EXPECT_FALSE(state.is_currently_valid);
+    EXPECT_FALSE(state.occurrence_time_is_estimated);
+    EXPECT_EQ(state.failure_detection_start, *sample.fault_occurrence_time);
+}
+
+TEST(SensorFrozenTiming, ChangedMeasurementRestartsTheDetectionInterval) {
+    RecordProperty("requirements", "PR-SIF-05");
+    SensorInterface sensor_interface;
+    sensor_interface.enable200msValidation(true);
+    auto& manager = sensor_interface.getValidationManager();
+
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
+    const auto validate = [&](TimePoint timestamp, double value) {
+        const auto sample = makeFrozenSample("airspeed", timestamp, value);
+        return manager.validateSensorData("recovering_pitot", "airspeed", sample, timestamp);
+    };
+
+    ASSERT_TRUE(validate(start, 240.0).is_valid);
+    ASSERT_TRUE(validate(start + std::chrono::milliseconds(100), 240.0).is_valid);
+    ASSERT_TRUE(validate(start + std::chrono::milliseconds(100), 240.125).is_valid);
+    ASSERT_TRUE(validate(start + std::chrono::milliseconds(224), 240.125).is_valid);
+
+    const auto frozen = validate(start + std::chrono::milliseconds(225), 240.125);
+    EXPECT_FALSE(frozen.is_valid);
+    EXPECT_EQ(frozen.failure_type,
+              SensorValidationManager::ValidationFailureType::FROZEN_VALUE);
+    const auto state = manager.getValidationState("recovering_pitot");
+    EXPECT_TRUE(state.occurrence_time_is_estimated);
+    EXPECT_LE(state.time_to_flag_ms, SensorValidationManager::MAX_FAULT_DETECTION_TIME_MS);
+
+    const auto recovered = validate(start + std::chrono::milliseconds(250), 240.0);
+    EXPECT_TRUE(recovered.is_valid);
+    EXPECT_TRUE(manager.getValidationState("recovering_pitot").is_currently_valid);
+}
+
+TEST(SensorFrozenTiming, QuantizedBusPlateausUseValidMotionContext) {
+    RecordProperty("requirements", "PR-SIF-05 FR-SIF-06");
+    SensorInterface sensor_interface;
+    sensor_interface.enable200msValidation(true);
+    auto& manager = sensor_interface.getValidationManager();
+    constexpr auto bus = SensorValidationManager::AirspeedEncoding::ARINC429;
+
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(175);
+    for (const auto& sensor : frozen_samples) {
+        const std::string sensor_type = sensor.type;
+        const double value = sensor.value;
+        const auto check = [&](const std::string& id, int elapsed_ms, bool moving) {
+            const auto timestamp = start + std::chrono::milliseconds(elapsed_ms);
+            const auto sample = makeFrozenSample(sensor_type, timestamp, value);
+            SensorData motion{};
+            motion.timestamp = timestamp;
+            motion.inertial_velocity_valid = true;
+            motion.rates_valid = true;
+            // Ground speed stays in one whole knot bin while INS velocity advances.
+            const double speed_knots = 240.0 + (moving ? (elapsed_ms / 40) * 0.125 : 0.0);
+            motion.state.ground_speed = 240.0;
+            motion.state.velocity_y = speed_knots * 1852.0 / 3600.0;
+            // During nominal cruise the two pressure readings held their vote
+            // at 169 feet per minute despite the changing inertial altitude.
+            motion.state.velocity_z = -(moving ? 300.0 : 169.0) * 0.3048 / 60.0;
+            motion.state.pitch_rate = moving ? 1.0 : 0.0;
+            return manager.validateSensorData(id, sensor_type, sample, timestamp,
+                                              std::nullopt, bus, &motion);
+        };
+
+        const std::string steady_id = sensor_type + "_quantized_plateau";
+        const std::string moving_id = sensor_type + "_frozen_in_motion";
+        for (int elapsed_ms = 0; elapsed_ms < 125; elapsed_ms += 25) {
+            ASSERT_TRUE(check(steady_id, elapsed_ms, false).is_valid) << sensor_type;
+            ASSERT_TRUE(check(moving_id, elapsed_ms, true).is_valid) << sensor_type;
+        }
+        ASSERT_TRUE(check(steady_id, 125, false).is_valid) << sensor_type;
+        ASSERT_TRUE(check(moving_id, 124, true).is_valid) << sensor_type;
+        const auto frozen = check(moving_id, 125, true);
+        EXPECT_FALSE(frozen.is_valid) << sensor_type;
+        EXPECT_EQ(frozen.failure_type, SensorValidationManager::ValidationFailureType::FROZEN_VALUE)
+            << sensor_type;
+        EXPECT_FALSE(check(moving_id, 150, false).is_valid) << sensor_type;
+        EXPECT_TRUE(check(steady_id, 175, false).is_valid) << sensor_type;
+    }
 }
 
 TEST_F(SensorFaultTimingTest, MeasuresFromFirstInvalidSampleThroughDetection) {

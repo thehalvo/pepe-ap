@@ -1,5 +1,6 @@
 #include "sensor_validation_manager.h"
 #include "arinc_429_interface.h"
+#include "arinc429_ins_gps_labels.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include "certification.h"
@@ -88,7 +89,8 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     const SensorData& current_data,
     std::chrono::steady_clock::time_point timestamp,
     std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time,
-    AirspeedEncoding encoding) {
+    AirspeedEncoding encoding,
+    const SensorData* motion_data) {
     
     auto validation_start = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(mutex_);
@@ -97,19 +99,20 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     // the first word for this acquisition. Recheck it against the same
     // preceding sample, without counting another acquisition.
     auto& history = previous_readings_[sensor_id];
-    const bool bus_airspeed = encoding == AirspeedEncoding::ARINC429 &&
-                              current_data.airspeed_valid;
-    if (bus_airspeed && (timestamp == TimePoint{} || timestamp > validation_start ||
+    const bool timed_measurement = current_data.airspeed_valid || current_data.altitude_valid ||
+                                   current_data.attitude_valid;
+    const bool bus_measurement = encoding == AirspeedEncoding::ARINC429 && timed_measurement;
+    if (timed_measurement && (timestamp == TimePoint{} || timestamp > validation_start ||
         (history.latest && timestamp < history.latest->timestamp))) {
         ValidationResult rejected;
         rejected.is_valid = false;
         rejected.validation_time = timestamp;
         rejected.failure_type = ValidationFailureType::TIMING_VIOLATION;
         rejected.confidence_factor = 0.0;
-        rejected.failure_details = "Invalid airspeed acquisition time";
+        rejected.failure_details = "Invalid sensor acquisition time";
         return rejected;
     }
-    const bool revised_vote = bus_airspeed && history.latest &&
+    const bool revised_vote = bus_measurement && history.latest &&
                               timestamp == history.latest->timestamp;
     real_time_metrics_.active_validations++;
     
@@ -149,7 +152,7 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
         default_config.enable_cross_check = false;
         default_config.spike_threshold_sigma = 3.0;
         default_config.noise_threshold_rms = 0.1;
-        default_config.frozen_time_threshold_ms = 1000.0;
+        default_config.frozen_time_threshold_ms = FROZEN_DETECTION_INTERVAL_MS;
         default_config.consecutive_failures_allowed = 3;
         validation_configs_[sensor_type] = default_config;
         config_it = validation_configs_.find(sensor_type);
@@ -159,6 +162,7 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     
     // Perform various validation checks
     std::vector<ValidationResult> check_results;
+    std::optional<TimePoint> inferred_fault_occurrence_time;
     
     // 1. Range validation using reasonableness bounds
     if (config.enable_range_check && reasonableness_bounds_) {
@@ -201,21 +205,20 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
 
     // 5. Frozen value detection
     if (config.enable_frozen_detection) {
-        if (bus_airspeed) {
-            auto& anchor = sensor_statistics_[sensor_id].unchanged_since;
-            if (revised_vote) {
-                anchor = history.prior_frozen_anchor;
-            } else {
-                history.prior_frozen_anchor = anchor;
-            }
+        if (revised_vote) {
+            history.frozen = history.prior_frozen;
+        } else if (bus_measurement) {
+            history.prior_frozen = history.frozen;
         }
-        auto frozen_result = detectFrozenValue(sensor_id, current_data, timestamp,
-                                               config.frozen_time_threshold_ms);
+        const auto frozen_result = detectFrozenValue(
+            history.frozen, sensor_type, current_data, timestamp, config.frozen_time_threshold_ms,
+            encoding, motion_data ? *motion_data : current_data);
         if (!frozen_result.is_valid) {
             check_results.push_back(frozen_result);
+            inferred_fault_occurrence_time = history.frozen.unchanged_since;
         }
     }
-    
+
     // Combine validation results
     if (!check_results.empty()) {
         // Take the most severe failure
@@ -239,6 +242,7 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     // Update validation state with timing enforcement
     const bool was_valid_before_update = state.is_currently_valid;
     updateValidationState(sensor_id, result, fault_occurrence_time,
+                          inferred_fault_occurrence_time,
                           config.consecutive_failures_allowed, revised_vote);
 
     std::optional<FaultTimingRecord> detected_fault;
@@ -255,7 +259,7 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     result.validation_latency_ms = std::chrono::duration<double, std::milli>(validation_duration).count();
     
     // Store current reading for next validation
-    if (bus_airspeed && !revised_vote) {
+    if (bus_measurement && !revised_vote) {
         history.previous = std::move(history.latest);
     }
     history.latest = Reading{current_data, timestamp};
@@ -308,7 +312,8 @@ std::unordered_map<std::string, SensorValidationManager::ValidationResult> Senso
         else if (sensor_data.altitude_valid) sensor_type = "altitude";
         else if (sensor_data.attitude_valid) sensor_type = "attitude";
         
-        results[sensor_id] = validateSensorData(sensor_id, sensor_type, sensor_data);
+        results[sensor_id] = validateSensorData(sensor_id, sensor_type, sensor_data,
+                                                sensor_data.timestamp, sensor_data.fault_occurrence_time);
     }
     
     // Update validations per second metric
@@ -694,33 +699,97 @@ SensorValidationManager::ValidationResult SensorValidationManager::detectNoise(
 }
 
 SensorValidationManager::ValidationResult SensorValidationManager::detectFrozenValue(
-    const std::string& sensor_id, const SensorData& current_data,
-    TimePoint timestamp, double threshold_ms) {
+    FrozenMeasurement& anchor, const std::string& sensor_type, const SensorData& current_data,
+    TimePoint timestamp, double threshold_ms, AirspeedEncoding encoding,
+    const SensorData& motion_data) const {
     ValidationResult result;
-    auto& anchor = sensor_statistics_[sensor_id].unchanged_since;
-    const double value = current_data.state.airspeed;
-    if (!current_data.airspeed_valid || !std::isfinite(value)) {
-        anchor.reset();
-    } else if (!anchor || std::abs(value - anchor->value) >= 0.001) {
-        anchor = MovingStatistics::Sample{timestamp, value};
+    const bool bus = encoding == AirspeedEncoding::ARINC429;
+    const auto& state = current_data.state;
+    const auto& motion = motion_data.state;
+    std::array<double, 3> values{};
+    std::optional<double> inertial_speed_knots;
+    double resolution = 0.0;
+
+    if (sensor_type == "airspeed" && current_data.airspeed_valid) {
+        values[0] = state.airspeed;
+        resolution = 1.0 / avionics::arinc429_utils::AIRSPEED_COUNTS_PER_KNOT;
+        if (bus && motion_data.inertial_velocity_valid &&
+            std::isfinite(motion.velocity_x) && std::isfinite(motion.velocity_y)) {
+            inertial_speed_knots = std::hypot(motion.velocity_x, motion.velocity_y) * 3600.0 / 1852.0;
+        }
+    } else if (sensor_type == "altitude" && current_data.altitude_valid) {
+        values[0] = state.altitude;
+        resolution = 1.0 / 4.0;
+    } else if (sensor_type == "attitude" && current_data.attitude_valid) {
+        values = {state.attitude.pitch, state.attitude.roll, state.attitude.yaw};
+        resolution = 1.0 / 512.0;
     } else {
-        // Repeated callbacks do not advance the interval. New acquisitions
-        // with the same reading must accumulate against the original sample.
-        const double elapsed_ms =
-            std::chrono::duration<double, std::milli>(timestamp - anchor->timestamp).count();
-        if (elapsed_ms >= threshold_ms) {
-            result.is_valid = false;
-            result.failure_type = ValidationFailureType::FROZEN_VALUE;
-            result.confidence_factor = 0.2;
-            result.failure_details = "Value frozen for " + std::to_string(elapsed_ms) + " ms";
+        anchor = {};
+        return result;
+    }
+    for (double value : values) {
+        if (!std::isfinite(value)) {
+            anchor = {};
+            return result;
         }
     }
+
+    // A vote from two buses can move by half a transmitted count.
+    const double tolerance = bus ? resolution * 0.5 : 0.001;
+    if (anchor.unchanged_since == TimePoint{} ||
+        std::abs(values[0] - anchor.values[0]) >= tolerance ||
+        std::abs(values[1] - anchor.values[1]) >= tolerance ||
+        std::abs(std::remainder(values[2] - anchor.values[2], 360.0)) >= tolerance) {
+        anchor = {values, timestamp, inertial_speed_knots, false};
+        return result;
+    }
+
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        timestamp - anchor.unchanged_since).count();
+    if (elapsed_ms < threshold_ms) {
+        return result;
+    }
+
+    // Fresh bus words can repeat during steady flight. The encoder truncates
+    // each observation, so allow one count at each end of the interval.
+    if (bus && !anchor.flagged) {
+        const double window_seconds = threshold_ms / 1000.0;
+        const double endpoint_allowance = 2.0 * resolution;
+        bool below_resolution = false;
+        if (inertial_speed_knots && anchor.inertial_speed_knots) {
+            // Both horizontal velocity components are quantized at each endpoint.
+            constexpr double step = ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS;
+            below_resolution = std::abs(*inertial_speed_knots - *anchor.inertial_speed_knots) <
+                               resolution + std::hypot(step, step);
+        } else if (sensor_type == "altitude" && motion_data.inertial_velocity_valid &&
+                   std::isfinite(motion.velocity_z)) {
+            const double vertical_fps = std::abs(motion.velocity_z) / 0.3048;
+            below_resolution = vertical_fps * window_seconds < endpoint_allowance;
+        } else if (sensor_type == "attitude" && motion_data.rates_valid &&
+                   std::isfinite(motion.pitch_rate) && std::isfinite(motion.roll_rate) &&
+                   std::isfinite(motion.yaw_rate)) {
+            const double rate = std::max({std::abs(motion.pitch_rate), std::abs(motion.roll_rate),
+                                          std::abs(motion.yaw_rate)});
+            below_resolution = rate * window_seconds < endpoint_allowance;
+        }
+        if (below_resolution) {
+            anchor = {values, timestamp, inertial_speed_knots, false};
+            return result;
+        }
+    }
+
+    anchor.flagged = true;
+    result.is_valid = false;
+    result.failure_type = ValidationFailureType::FROZEN_VALUE;
+    result.confidence_factor = 0.2;
+    result.failure_details = "Value frozen for " + std::to_string(elapsed_ms) + " ms";
     return result;
 }
 
 void SensorValidationManager::updateValidationState(const std::string& sensor_id,
                                                    const ValidationResult& result,
                                                    std::optional<TimePoint> fault_occurrence_time,
+                                                   std::optional<TimePoint> inferred_occurrence_time,
                                                    int failures_allowed, bool revised_vote) {
     auto& state = validation_states_[sensor_id];
     const bool replace = revised_vote && !state.recent_validations.empty();
@@ -765,11 +834,14 @@ void SensorValidationManager::updateValidationState(const std::string& sensor_id
             const auto sample_time = result.validation_time <= detection_time
                 ? result.validation_time
                 : detection_time;
-            const auto supplied_occurrence = fault_occurrence_time.value_or(sample_time);
             const bool supplied_time_is_valid = fault_occurrence_time.has_value() &&
-                supplied_occurrence <= detection_time;
+                *fault_occurrence_time <= detection_time;
+            const bool inferred_time_is_valid = inferred_occurrence_time.has_value() &&
+                *inferred_occurrence_time <= detection_time;
 
-            state.failure_detection_start = supplied_time_is_valid ? supplied_occurrence : sample_time;
+            state.failure_detection_start = supplied_time_is_valid
+                ? *fault_occurrence_time
+                : (inferred_time_is_valid ? *inferred_occurrence_time : sample_time);
             state.occurrence_time_is_estimated = !supplied_time_is_valid;
         }
 
@@ -777,7 +849,10 @@ void SensorValidationManager::updateValidationState(const std::string& sensor_id
             ++state.consecutive_failures;
         }
         
-        if (state.is_currently_valid && state.consecutive_failures >= failures_allowed) {
+        const int required_failures = result.failure_type == ValidationFailureType::FROZEN_VALUE
+            ? 1
+            : std::max(1, failures_allowed);
+        if (state.is_currently_valid && state.consecutive_failures >= required_failures) {
             // Transition from valid to invalid
             state.is_currently_valid = false;
             state.current_failure = result.failure_type;

@@ -101,6 +101,7 @@ if __name__ == "__main__":
                 lines = console.read_text(errors="replace").splitlines()
                 diagnostic = re.compile(
                     r"\[(?:ERROR|CRITICAL)\]|\blate\b.{0,40}\bcycle\b|"
+                    r"Validation rejected|Frozen value detected|Primary sensor failure detected|"
                     r"\bcycle\b.{0,40}\blate\b|\bcontrol\b.{0,40}\bunavailable\b|"
                     r"\bunavailable\b.{0,40}\bcontrol\b|Simulation recorded|"
                     r"FCC (?:accepted|received|transmitted)|failed|violation",
