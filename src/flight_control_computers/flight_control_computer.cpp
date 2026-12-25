@@ -1607,22 +1607,37 @@ AutopilotMode FlightControlComputer::getMode() const {
 }
 
 // Update sensor data
-StatusCode FlightControlComputer::updateSensorData(const SensorData& data) {
+StatusCode FlightControlComputer::updateSensorData(
+    const SensorData& data, std::optional<PublicationEvidence> evidence) {
     // Start performance tracking
     auto tracker = PerformanceMetricsManager::getInstance().trackExecution(
         "updateSensorData", "FlightControlComputer");
 
     std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
 
-    if (publication_required_) {
-        return StatusCode::ERROR_INVALID_SOURCE;
-    }
     if (sensorDataIsFusedEstimate(data)) {
-        AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
-                     "Fused input requires a publication with independent sources");
-        AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
-                         "FlightControlComputer", "rejectedFusedEstimate");
-        return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+        const auto& state = data.state;
+        const auto& metadata = data.fusion_metadata;
+        if (!evidence || data.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+            state.origin != data.origin || metadata.origin != data.origin ||
+            data.timestamp != state.timestamp || !isSensorDataStructurallyValid(data) ||
+            !(data.signalQuality > 0.0 && data.signalQuality <= 1.0) ||
+            metadata.quality_factor > data.signalQuality ||
+            data.airspeed_knots != state.airspeed || data.altitude_ft != state.altitude ||
+            data.aoa_deg != state.angle_of_attack || data.attitude.pitch != state.attitude.pitch ||
+            data.attitude.roll != state.attitude.roll || data.attitude.yaw != state.attitude.yaw ||
+            (data.gps_valid && (data.gps_latitude_deg != state.position.latitude ||
+                                data.gps_longitude_deg != state.position.longitude))) {
+            AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
+                             "FlightControlComputer", "rejectedFusedEstimate");
+            return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
+        }
+        return acceptPublicationLocked(
+            {state, metadata, evidence->sequence_number, evidence->published_at},
+            evidence->channels, &data);
+    }
+    if (publication_required_ || evidence) {
+        return StatusCode::ERROR_INVALID_SOURCE;
     }
 
     SensorData data_copy = data;
@@ -1860,11 +1875,18 @@ void FlightControlComputer::invalidateControlInputUnlocked() {
     }
 }
 
-StatusCode FlightControlComputer::updatePublishedAircraftState(
+StatusCode FlightControlComputer::updateSensorData(
     const AircraftStatePublication& publication,
     const std::vector<SensorData>& channel_data) {
-    AP_REQUIREMENT_TRACE("FR-FCC-02", "Validate the published control state and its sources");
     std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    return acceptPublicationLocked(publication, channel_data);
+}
+
+StatusCode FlightControlComputer::acceptPublicationLocked(
+    const AircraftStatePublication& publication,
+    const std::vector<SensorData>& channel_data,
+    const SensorData* input) {
+    AP_REQUIREMENT_TRACE("FR-FCC-02", "Validate the published control state and its sources");
     publication_required_ = true;
     const auto& state = publication.state;
     const auto& metadata = publication.metadata;
@@ -2007,6 +2029,12 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
         control.timestamp != state.oldest_contributing_sample) {
         return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
     }
+    if (input) {
+        control.gps_valid &= input->gps_valid;
+        control.inertial_velocity_valid &= input->inertial_velocity_valid;
+        control.sideslip_valid &= input->sideslip_valid;
+        control.temperature_valid &= input->temperature_valid;
+    }
     if (std::find(metadata.rejected_sources.begin(), metadata.rejected_sources.end(),
                   "GPS_POSITION") != metadata.rejected_sources.end()) {
         control.gps_valid = false;
@@ -2065,6 +2093,12 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
     sensor_input_rejected_ = false;
     capturePendingTargetsUnlocked();
     return StatusCode::OK;
+}
+
+StatusCode FlightControlComputer::updatePublishedAircraftState(
+    const AircraftStatePublication& publication,
+    const std::vector<SensorData>& channel_data) {
+    return updateSensorData(publication, channel_data);
 }
 
 StatusCode FlightControlComputer::updateStallProtectionBackupInput(

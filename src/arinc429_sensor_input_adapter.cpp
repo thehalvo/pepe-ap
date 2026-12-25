@@ -471,7 +471,7 @@ StatusCode ARINC429SensorInputAdapter::submitPublishedState(
         return StatusCode::NOT_CONFIGURED;
     }
 
-    const StatusCode status = fcc->updatePublishedAircraftState(publication, channel_data);
+    const StatusCode status = fcc->updateSensorData(publication, channel_data);
     if (status == StatusCode::OK) {
         recordAcceptedPublishedState(publication, channel_data);
     }

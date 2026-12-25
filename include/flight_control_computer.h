@@ -372,12 +372,19 @@ public:
      */
     AutopilotMode getMode() const;
     
-    /**
-     * @brief Update sensor data
-     * @param data New sensor data
-     * @return Status code indicating success or failure
-     */
-    StatusCode updateSensorData(const SensorData& data);
+    // Fused measurements need the original publication and channel evidence.
+    struct PublicationEvidence {
+        uint64_t sequence_number;
+        TimePoint published_at;
+        const std::vector<SensorData>& channels;
+    };
+
+    StatusCode updateSensorData(
+        const SensorData& data,
+        std::optional<PublicationEvidence> evidence = std::nullopt);
+    StatusCode updateSensorData(
+        const AircraftStatePublication& publication,
+        const std::vector<SensorData>& channel_data);
     StatusCode updateRedundantSensorData(
         const std::vector<SensorData>& channel_data,
         SensorData* accepted_sample = nullptr);
@@ -1485,6 +1492,10 @@ private:
      * @return Status code indicating success or failure
      */
     StatusCode processSensorData(const SensorData& sensor_data);
+    StatusCode acceptPublicationLocked(
+        const AircraftStatePublication& publication,
+        const std::vector<SensorData>& channel_data,
+        const SensorData* input = nullptr);
 
     struct CycleProtection {
         std::shared_ptr<FlightEnvelopeProtection> fep;

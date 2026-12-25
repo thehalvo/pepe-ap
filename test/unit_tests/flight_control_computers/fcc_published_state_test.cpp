@@ -1177,6 +1177,90 @@ TEST_F(FCCPublishedStateTest, RejectsBadProvenanceStatusQualityAndIndependentMea
     ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
 }
 
+TEST_F(FCCPublishedStateTest, NormalSensorInputAcceptsValidatedFusedPublication) {
+    RecordProperty("requirements", "IR-SIF-04 FR-SIF-08 FR-FCC-02");
+    for (auto& channel : channels) {
+        channel.gps_valid = true;
+        channel.inertial_velocity_valid = true;
+        channel.gps_latitude_deg = channel.state.position.latitude = 37.62;
+        channel.gps_longitude_deg = channel.state.position.longitude = -122.38;
+        channel.state.position.altitude = 1350.0;
+        channel.state.position_x = 1234.0;
+        channel.state.position_y = 2345.0;
+        channel.state.position_z = 3456.0;
+        channel.state.velocity_x = 102.0;
+        channel.state.velocity_y = 4.5;
+        channel.state.velocity_z = -1.2;
+        channel.state.pitch_rate = 0.75;
+        channel.state.roll_rate = 1.25;
+        channel.state.yaw_rate = -0.5;
+    }
+
+    FlightControlComputer fcc(config);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    ASSERT_EQ(fcc.updateSensorData(publication, channels), StatusCode::OK);
+
+    const auto accepted = fcc.getPublishedAircraftState();
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(accepted->origin, SensorDataOrigin::FUSED_STATE_ESTIMATE);
+    EXPECT_EQ(accepted->sensor_status.countValidPhysicalAoASensors(), 2);
+    EXPECT_DOUBLE_EQ(accepted->position.latitude, publication.state.position.latitude);
+    EXPECT_DOUBLE_EQ(accepted->position.longitude, publication.state.position.longitude);
+    EXPECT_DOUBLE_EQ(accepted->position_x, publication.state.position_x);
+    EXPECT_DOUBLE_EQ(accepted->position_y, publication.state.position_y);
+    EXPECT_DOUBLE_EQ(accepted->position_z, publication.state.position_z);
+    EXPECT_DOUBLE_EQ(accepted->velocity_x, publication.state.velocity_x);
+    EXPECT_DOUBLE_EQ(accepted->velocity_y, publication.state.velocity_y);
+    EXPECT_DOUBLE_EQ(accepted->velocity_z, publication.state.velocity_z);
+    EXPECT_DOUBLE_EQ(accepted->attitude.pitch, publication.state.attitude.pitch);
+    EXPECT_DOUBLE_EQ(accepted->attitude.roll, publication.state.attitude.roll);
+    EXPECT_DOUBLE_EQ(accepted->attitude.yaw, publication.state.attitude.yaw);
+    EXPECT_DOUBLE_EQ(accepted->pitch_rate, publication.state.pitch_rate);
+    EXPECT_DOUBLE_EQ(accepted->roll_rate, publication.state.roll_rate);
+    EXPECT_DOUBLE_EQ(accepted->yaw_rate, publication.state.yaw_rate);
+    EXPECT_DOUBLE_EQ(accepted->airspeed, publication.state.airspeed);
+    EXPECT_DOUBLE_EQ(accepted->altitude, publication.state.altitude);
+
+    EXPECT_EQ(fcc.updateSensorData(publication, channels), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_FALSE(fcc.getPublishedAircraftState());
+
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    SensorData fused_input;
+    fused_input.state = publication.state;
+    fused_input.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    fused_input.fusion_metadata = publication.metadata;
+    fused_input.timestamp = publication.state.timestamp;
+    fused_input.airspeed_valid = true;
+    fused_input.altitude_valid = true;
+    fused_input.attitude_valid = true;
+    fused_input.aoa_valid = true;
+    fused_input.rates_valid = true;
+    fused_input.gps_valid = true;
+    fused_input.inertial_velocity_valid = true;
+    fused_input.airspeed_knots = publication.state.airspeed;
+    fused_input.altitude_ft = publication.state.altitude;
+    fused_input.attitude = publication.state.attitude;
+    fused_input.gps_latitude_deg = publication.state.position.latitude;
+    fused_input.gps_longitude_deg = publication.state.position.longitude;
+    fused_input.aoa_deg = publication.state.angle_of_attack;
+    fused_input.signalQuality = publication.metadata.quality_factor;
+    const FlightControlComputer::PublicationEvidence evidence{
+        publication.sequence_number, publication.published_at, channels};
+    ASSERT_EQ(fcc.updateSensorData(fused_input, evidence), StatusCode::OK);
+    const auto fused_input_state = fcc.getPublishedAircraftState();
+    ASSERT_TRUE(fused_input_state);
+    EXPECT_DOUBLE_EQ(fused_input_state->position.latitude, publication.state.position.latitude);
+    EXPECT_DOUBLE_EQ(fused_input_state->velocity_x, publication.state.velocity_x);
+    EXPECT_DOUBLE_EQ(fused_input_state->pitch_rate, publication.state.pitch_rate);
+
+    auto inconsistent = fused_input;
+    inconsistent.gps_longitude_deg += 1.0;
+    EXPECT_EQ(fcc.updateSensorData(inconsistent, evidence), StatusCode::ERROR_INVALID_SOURCE);
+    EXPECT_FALSE(fcc.getPublishedAircraftState());
+    EXPECT_EQ(fcc.updateSensorData(fused_input), StatusCode::ERROR_INVALID_SOURCE);
+}
+
 TEST_F(FCCPublishedStateTest, ReportsLatencyWhenPublishedInputMismatchIsRejectedBeforeControlLoop) {
     RecordProperty("requirements", "SR-FCC-03 FR-FCC-02");
     FlightControlComputer fcc(config);
