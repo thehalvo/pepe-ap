@@ -161,6 +161,9 @@ struct PFDFlightDirectorPayload {
 
 static_assert(sizeof(PFDFlightDirectorPayload) == 24U);
 
+// The fifth airspeed field can expire independently of pitot data.
+inline constexpr uint8_t PFD_AIRSPEED_AOA_VALID = 0x10;
+
 /**
  * @brief PFD airspeed data payload
  */

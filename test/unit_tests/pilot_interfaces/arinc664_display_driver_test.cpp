@@ -284,6 +284,7 @@ public:
     uint64_t getMessagesSent() const { return messages_sent_; }
     uint64_t getBytesSent() const { return bytes_sent_; }
     const std::vector<uint8_t>& getLastMessage() const { return last_message_; }
+    const std::vector<uint8_t>& getLastAirspeedMessage() const { return last_airspeed_message_; }
     const std::vector<uint8_t>& getLastFlightDirectorMessage() const {
         return last_flight_director_message_;
     }
@@ -323,6 +324,10 @@ private:
         }
         DisplayMessageHeader header{};
         std::memcpy(&header, data.data(), sizeof(header));
+        if (header.message_type == static_cast<uint8_t>(DisplayMessageType::PFD_AIRSPEED_DATA)) {
+            last_airspeed_message_ = data;
+            return;
+        }
         if (header.message_type ==
             static_cast<uint8_t>(DisplayMessageType::PFD_FLIGHT_DIRECTOR_DATA)) {
             last_flight_director_message_ = data;
@@ -355,6 +360,7 @@ private:
     uint64_t bytes_sent_ = 0;
     std::vector<uint8_t> last_message_;
     std::vector<uint8_t> last_flight_director_message_;
+    std::vector<uint8_t> last_airspeed_message_;
     std::atomic<uint8_t> last_autopilot_channel_status_{0xFFU};
     std::atomic<bool> last_autopilot_engaged_{false};
     std::atomic<bool> last_autothrottle_armed_{false};
@@ -667,6 +673,31 @@ TEST_F(ARINC664DisplayDriverTest,
     ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
     ASSERT_EQ(driver_->shutdown(), StatusCode::SUCCESS);
     ASSERT_EQ(status_interface->shutdown(), StatusCode::SUCCESS);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       AngleOfAttackValidityCanChangeWithoutInvalidatingAirspeed) {
+    RecordProperty("requirements", "IR-SIF-05");
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+    pilot_interfaces::PFDData data{};
+    data.status.data_valid = true;
+    data.airspeed.indicated_airspeed = 245.0f;
+    data.airspeed.angle_of_attack = 3.0f;
+    for (const bool valid : {true, false, true}) {
+        data.airspeed.angle_of_attack_valid = valid;
+        ASSERT_EQ(driver_->transmitPFDData(data), StatusCode::SUCCESS);
+        const auto& message = mock_hal_->getLastAirspeedMessage();
+        PFDAirspeedPayload payload{};
+        ASSERT_GE(message.size(), DisplayMessageHeader::HEADER_SIZE + sizeof(payload));
+        std::memcpy(&payload, message.data() + DisplayMessageHeader::HEADER_SIZE, sizeof(payload));
+        EXPECT_EQ((payload.data_valid_flags & PFD_AIRSPEED_AOA_VALID) != 0, valid);
+        EXPECT_NE(payload.data_valid_flags, 0U);
+        EXPECT_FLOAT_EQ(payload.angle_of_attack_deg, valid ? 3.0f : 0.0f);
+        EXPECT_FLOAT_EQ(payload.indicated_airspeed_kts, 245.0f);
+    }
+    EXPECT_EQ(driver_->stop(), StatusCode::SUCCESS);
+    EXPECT_EQ(driver_->shutdown(), StatusCode::SUCCESS);
 }
 
 TEST_F(ARINC664DisplayDriverTest,

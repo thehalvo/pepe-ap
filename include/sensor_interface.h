@@ -373,6 +373,8 @@ public:
         std::optional<TimePoint> aoa_timestamp{};
         bool aoa_rejected{false};
         std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
+        std::optional<TimePoint> inertial_timestamp{};
+        std::optional<TimePoint> position_timestamp{};
     };
 
     // These decisions belong to the same acquisition as the returned data.
@@ -540,6 +542,9 @@ public:
         InputValidationResult* result = nullptr);
 
     std::vector<SensorSourceRuntimeStatus> getSensorSourceRuntimeStatus() const;
+
+    static bool sourceSampleCoversType(
+        const SensorData& sensor_data, SensorSourceType type);
 
     StatusCode recordBusDiagnosticStatus(const std::string& interface_name,
                                          bool built_in_test_passed,
@@ -1033,9 +1038,8 @@ private:
         std::optional<TimePoint> airspeed_timestamp = std::nullopt,
         InputValidationResult* result = nullptr);
     int countFreshBusSources(SensorSourceType type, TimePoint now) const;
+    void applyMeasurementFreshnessLocked(SensorData& data, TimePoint now) const;
     bool hasFreshBusRedundancy(TimePoint now) const;
-    static bool sourceSampleCoversType(
-        const SensorData& sensor_data, SensorSourceType type);
     void runCrossSensorValidation(const SensorData& sensor_data);
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;

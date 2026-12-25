@@ -1400,6 +1400,110 @@ TEST_F(ARINC429SensorInputAdapterTest, StopsSendingStaleSensorFieldsToFCC) {
     fcc->stop();
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, LongerAdapterTimeoutCannotExtendProbeLifetime) {
+    RecordProperty("requirements", "IR-SIF-05 IR-SIF-06 PR-SIF-05");
+    using namespace std::chrono_literals;
+    ARINC429SensorInputAdapter::Config config;
+    config.stale_data_timeout = 5s;
+    ARINC429SensorInputAdapter adapter(config);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+    ARINC429LabelHandler probe;
+    EXPECT_CALL(*mock_interface_, registerLabelHandler(_, _))
+        .WillRepeatedly([&](ARINC429Label label, const ARINC429LabelHandler& handler) {
+            if (label == ARINC429Label::ANGLE_OF_ATTACK) probe = handler;
+            return StatusCode::OK;
+        });
+    EXPECT_CALL(*mock_interface_, unregisterLabelHandler(_))
+        .WillRepeatedly(Return(StatusCode::OK));
+    ASSERT_EQ(adapter.connectARINC429Interface("primary", mock_interface_), StatusCode::OK);
+    ASSERT_TRUE(probe.handler);
+
+    auto word = arinc429_utils::encodeAngleOfAttack(3.5);
+    word.timestamp = std::chrono::steady_clock::now() -
+        ap::SensorInterface::MAX_BUS_SOURCE_AGE - 1ms;
+    probe.handler(word);
+    EXPECT_EQ(adapter.getLabelStatistics(ARINC429Label::ANGLE_OF_ATTACK)
+                  .stale_data_events.load(), 1U);
+    EXPECT_FALSE(adapter.getCurrentSensorData().sensor_data.aoa_valid);
+    EXPECT_EQ(adapter.getComplianceStatus().active_source_count, 0U);
+
+    word.timestamp = std::chrono::steady_clock::now();
+    probe.handler(word);
+    EXPECT_TRUE(adapter.getCurrentSensorData().sensor_data.aoa_valid);
+    EXPECT_EQ(adapter.getComplianceStatus().active_source_count, 1U);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, ActiveSourceCountIgnoresUnrelatedTrafficAfterExpiry) {
+    RecordProperty("requirements", "IR-SIF-05 IR-SIF-06");
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = std::chrono::milliseconds(80);
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config arinc_config;
+    arinc_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(arinc_config));
+    auto secondary = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(arinc_config));
+    ASSERT_NE(primary, nullptr);
+    ASSERT_NE(secondary, nullptr);
+    ASSERT_EQ(primary->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("primary", primary), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("secondary", secondary), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const uint64_t initial_words = adapter.getLabelStatistics(
+        ARINC429Label::COMPUTED_AIRSPEED).words_received.load();
+    ASSERT_EQ(primary->transmitAirspeed(215.0), StatusCode::OK);
+    ASSERT_EQ(secondary->transmitAirspeed(217.0), StatusCode::OK);
+    const auto airspeed_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(200);
+    while (std::chrono::steady_clock::now() < airspeed_deadline &&
+           adapter.getLabelStatistics(ARINC429Label::COMPUTED_AIRSPEED)
+                   .words_received.load() < initial_words + 2U) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_GE(adapter.getLabelStatistics(ARINC429Label::COMPUTED_AIRSPEED)
+                  .words_received.load(), initial_words + 2U);
+    const auto active = adapter.getComplianceStatus();
+    EXPECT_EQ(active.active_source_count, 2U);
+    EXPECT_FALSE(active.data_valid);
+    EXPECT_FALSE(active.redundant_sources_available);
+
+    std::this_thread::sleep_for(adapter_config.stale_data_timeout +
+                                std::chrono::milliseconds(20));
+    for (int index = 0; index < 5; ++index) {
+        ASSERT_EQ(primary->transmitVerticalSpeed(100.0), StatusCode::OK);
+        ASSERT_EQ(secondary->transmitVerticalSpeed(100.0), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto expired = adapter.getComplianceStatus();
+    EXPECT_EQ(expired.active_source_count, 0U);
+    EXPECT_FALSE(expired.redundant_sources_available);
+    EXPECT_FALSE(expired.data_valid);
+
+    const uint64_t recovered_words = adapter.getLabelStatistics(
+        ARINC429Label::COMPUTED_AIRSPEED).words_received.load();
+    ASSERT_EQ(primary->transmitAirspeed(216.0), StatusCode::OK);
+    ASSERT_EQ(secondary->transmitAirspeed(218.0), StatusCode::OK);
+    const auto recovery_deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(200);
+    while (std::chrono::steady_clock::now() < recovery_deadline &&
+           adapter.getLabelStatistics(ARINC429Label::COMPUTED_AIRSPEED)
+                   .words_received.load() < recovered_words + 2U) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_GE(adapter.getLabelStatistics(ARINC429Label::COMPUTED_AIRSPEED)
+                  .words_received.load(), recovered_words + 2U);
+    EXPECT_EQ(adapter.getComplianceStatus().active_source_count, 2U);
+
+    EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(primary->shutdown(), StatusCode::OK);
+    EXPECT_EQ(secondary->shutdown(), StatusCode::OK);
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, FCCDeliveryRateFallsForMissingAoAAndRecovers) {
     ARINC429SensorInputAdapter::Config adapter_config;
     adapter_config.stale_data_timeout = std::chrono::milliseconds(100);

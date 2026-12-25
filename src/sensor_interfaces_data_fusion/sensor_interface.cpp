@@ -191,6 +191,9 @@ SensorInterface::SensorInterface()
     current_sensor_data_.weather_radar_valid = false;
     current_sensor_data_.radio_altimeter_valid = false;
     current_sensor_data_.windshear_detection_valid = false;
+    auto& status = current_sensor_data_.state.sensor_status;
+    for (const auto& channel : status.physicalAoAChannels()) channel.clear();
+    status.updateAggregateStatus();
     
     // Initialize performance metrics
     performance_metrics_.current_update_rate_hz = 0.0;
@@ -1983,7 +1986,7 @@ StatusCode SensorInterface::processExternalSensorData(
 
     const auto validation_end = std::chrono::steady_clock::now();
     const auto oldest = processed_data.state.oldest_contributing_sample;
-    const bool current_airspeed = airspeed_primary.airspeed_valid &&
+    bool current_airspeed = airspeed_primary.airspeed_valid &&
         processed_data.airspeed_valid &&
         processed_data.state.airspeed == airspeed_primary.state.airspeed &&
         freshRateMeasurement(airspeed_primary.timestamp, validation_end);
@@ -1991,7 +1994,7 @@ StatusCode SensorInterface::processExternalSensorData(
         current_airspeed && altitude_primary.altitude_valid &&
         attitude_primary.attitude_valid && aoa_primary.aoa_valid &&
         rates_primary.rates_valid && !fallback_used;
-    const bool current_inputs = complete_primary_measurement &&
+    bool current_inputs = complete_primary_measurement &&
         oldest <= sensor_data.timestamp && freshRateMeasurement(oldest, validation_end);
     // A partial delivery can still carry fresh airspeed for stall protection.
     const bool airspeed_only = !current_inputs && current_airspeed &&
@@ -2024,6 +2027,13 @@ StatusCode SensorInterface::processExternalSensorData(
         if (!data_valid) sensor_fault_status_ |= FAULT_DATA_QUALITY;
         if (!latency_compliant) sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
         if (data_valid && latency_compliant) {
+            if (encoding == SensorValidationManager::AirspeedEncoding::ARINC429) {
+                applyMeasurementFreshnessLocked(processed_data, validation_end);
+                current_airspeed = current_airspeed && processed_data.airspeed_valid;
+                current_inputs = current_inputs && current_airspeed &&
+                    processed_data.altitude_valid && processed_data.attitude_valid &&
+                    processed_data.rates_valid && processed_data.aoa_valid;
+            }
             previous_sensor_data_ = current_sensor_data_;
             previous_data_time_ = current_sensor_data_.timestamp;
             current_sensor_data_ = processed_data;
@@ -2235,7 +2245,9 @@ StatusCode SensorInterface::updateFromRedundantSources(
                     ? sample->air_data_timestamp.value_or(sample->sensor_data.timestamp)
                     : registration.type == SensorSourceType::ANGLE_OF_ATTACK
                         ? sample->aoa_timestamp.value_or(sample->sensor_data.timestamp)
-                        : sample->sensor_data.timestamp;
+                        : registration.type == SensorSourceType::INERTIAL
+                            ? sample->inertial_timestamp.value_or(sample->sensor_data.timestamp)
+                            : sample->position_timestamp.value_or(sample->sensor_data.timestamp);
                 fresh = freshBusSample(sample_timestamp, now,
                                        sample->freshness_timeout) &&
                         sample_timestamp <= sample->sensor_data.timestamp &&
@@ -2471,7 +2483,95 @@ bool SensorInterface::isRuntimeBusSensorRedundancyCompliant() const {
 
 SensorData SensorInterface::getSensorData() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return current_sensor_data_;
+    SensorData data = current_sensor_data_;
+    applyMeasurementFreshnessLocked(data, std::chrono::steady_clock::now());
+    return data;
+}
+
+void SensorInterface::applyMeasurementFreshnessLocked(SensorData& data, TimePoint now) const {
+    auto& status = data.state.sensor_status;
+    const auto has_bus_registration = [this](SensorSourceType type) {
+        return std::any_of(
+            source_registrations_.begin(), source_registrations_.end(),
+            [type](const SensorSourceRegistration& registration) {
+                return registration.critical && registration.kind == SensorSourceKind::BUS &&
+                       registration.type == type;
+            });
+    };
+
+    if (has_bus_registration(SensorSourceType::AIR_DATA) &&
+        countFreshBusSources(SensorSourceType::AIR_DATA, now) == 0) {
+        data.airspeed_valid = false;
+        data.altitude_valid = false;
+    }
+    if (has_bus_registration(SensorSourceType::INERTIAL) &&
+        countFreshBusSources(SensorSourceType::INERTIAL, now) == 0) {
+        data.attitude_valid = false;
+        data.rates_valid = false;
+        data.inertial_velocity_valid = false;
+        data.state.track_valid = false;
+    }
+    if (has_bus_registration(SensorSourceType::POSITION) &&
+        countFreshBusSources(SensorSourceType::POSITION, now) == 0) {
+        data.gps_valid = false;
+        data.gps_horizontal_accuracy_valid = false;
+        data.state.position_ecef_valid = false;
+    }
+
+    const bool bus_probes = has_bus_registration(SensorSourceType::ANGLE_OF_ATTACK);
+    auto channels = status.physicalAoAChannels();
+    const bool direct_probes = !air_data_sensors_.empty() && std::any_of(
+        channels.begin(), channels.end(),
+        [](const auto& channel) { return channel.timestamp != TimePoint{}; });
+    if (bus_probes) {
+        size_t channel_index = 0;
+        for (const auto& registration : source_registrations_) {
+            if (registration.kind != SensorSourceKind::BUS ||
+                registration.type != SensorSourceType::ANGLE_OF_ATTACK ||
+                !registration.critical) {
+                continue;
+            }
+            if (channel_index >= channels.size()) {
+                break;
+            }
+            const auto runtime_status = source_runtime_status_.find(registration.source_id);
+            auto& channel = channels[channel_index++];
+            const bool same_source_measurement =
+                runtime_status != source_runtime_status_.end() &&
+                channel.sensor_id == registration.physical_sensor_id &&
+                channel.timestamp == runtime_status->second.last_update;
+            const bool fresh = same_source_measurement && runtime_status->second.fresh &&
+                freshBusSample(channel.timestamp, now,
+                               runtime_status->second.freshness_timeout);
+            channel.valid = channel.valid && fresh && runtime_status->second.valid;
+            if (!fresh) {
+                channel.reading_available = false;
+                channel.quality = 0.0;
+            }
+        }
+        while (channel_index < channels.size()) channels[channel_index++].clear();
+    } else if (direct_probes) {
+        for (const auto& channel : channels) {
+            if (!freshBusSample(channel.timestamp, now)) {
+                channel.valid = false;
+                channel.reading_available = false;
+                channel.quality = 0.0;
+            }
+        }
+    }
+    if (bus_probes || direct_probes) {
+        status.aoa_degraded = status.aoa_degraded || status.countValidPhysicalAoASensors() < 2;
+    }
+    if (!data.airspeed_valid) {
+        status.airspeed_primary_valid = false;
+        status.airspeed_secondary_valid = false;
+        status.airspeed_standby_valid = false;
+        status.airspeed_degraded = true;
+    }
+    const TimePoint last_status_update = status.last_update;
+    status.updateAggregateStatus();
+    status.last_update = last_status_update;
+    data.aoa_valid = data.aoa_valid && status.any_aoa_valid;
 }
 
 StatusCode SensorInterface::addAirDataSensor(std::unique_ptr<AirDataSensor> sensor) {

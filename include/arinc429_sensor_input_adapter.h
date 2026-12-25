@@ -504,7 +504,13 @@ private:
         const std::string& interface_name,
         const SensorDataMapping& mapping,
         ap::TimePoint now) const;
-    bool hasRedundantSourcesLocked(size_t& active_source_count) const;
+    struct SourceActivity {
+        size_t active_count{0};
+        bool data_valid{false};
+        bool redundant{false};
+    };
+    SourceActivity assessSourcesLocked(const SensorDataMapping& fused) const;
+    bool hasControlMeasurements(const SensorDataMapping& source, ap::TimePoint now) const;
 
     static bool isAirDataLabel(uint8_t label);
     static bool isAHRSLabel(uint8_t label);

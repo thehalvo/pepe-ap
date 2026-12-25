@@ -245,6 +245,9 @@ void PrimaryFlightDisplay::updatePrimaryData() {
     display_data_.airspeed.true_airspeed = sensor_data.state.ground_speed;
     display_data_.airspeed.mach_number = sensor_data.state.mach_number;
     display_data_.airspeed.angle_of_attack = sensor_data.aoa_deg;
+    display_data_.airspeed.angle_of_attack_valid =
+        sensor_data.aoa_valid && sensor_data.state.sensor_status.any_aoa_valid &&
+        std::isfinite(sensor_data.aoa_deg);
     
     // Update altitude
     display_data_.altitude.pressure_altitude = sensor_data.altitude_ft;
@@ -253,8 +256,11 @@ void PrimaryFlightDisplay::updatePrimaryData() {
     display_data_.altitude.baro_setting = 29.92f;
     
     // Validate data
-    display_data_.status.data_valid = validateAttitude() &&
-                                     validateAirspeedData() && 
+    display_data_.status.data_valid = sensor_data.attitude_valid &&
+                                     sensor_data.airspeed_valid &&
+                                     sensor_data.altitude_valid &&
+                                     validateAttitude() &&
+                                     validateAirspeedData() &&
                                      validateAltitudeData();
 }
 

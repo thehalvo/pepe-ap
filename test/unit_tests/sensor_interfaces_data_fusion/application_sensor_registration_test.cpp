@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <gtest/gtest.h>
+#include <map>
 #include <utility>
 #include <vector>
 #include <thread>
@@ -150,6 +151,60 @@ TEST(ApplicationSensorRegistrationTest, ConnectsHealthReportsToMaintenance) {
     EXPECT_EQ(maintenance_interface->shutdown(), StatusCode::SUCCESS);
 }
 
+TEST(ApplicationSensorRegistrationTest, MaintenanceTracksEachBusMeasurementThroughExpiryAndRecovery) {
+    RecordProperty("requirements", "IR-SIF-05 IR-SIF-06");
+    using namespace std::chrono_literals;
+    class RecordingMaintenance final : public StandardMaintenanceComputerInterface {
+    public:
+        StatusCode updateSystemHealth(const SystemHealthSnapshot& snapshot) override {
+            latest[snapshot.system_id] = snapshot;
+            return StatusCode::OK;
+        }
+        std::map<std::string, SystemHealthSnapshot> latest;
+    };
+
+    SensorInterface sensors;
+    ASSERT_EQ(registerApplicationBusSensors(sensors, "left", "right", "probe_a", "probe_b"),
+              StatusCode::OK);
+    ASSERT_EQ(sensors.initialize(), StatusCode::OK);
+    ASSERT_EQ(sensors.initializeCrossSensorValidation(), StatusCode::OK);
+    auto computer = std::make_shared<RecordingMaintenance>();
+    auto health = std::make_shared<autopilot::SensorHealthMaintenanceInterface>();
+    autopilot::SensorHealthMaintenanceConfig config;
+    config.health_update_interval = 0ms;
+    ASSERT_EQ(initializeApplicationSensorHealthReporting(sensors, computer, health, {}, config),
+              StatusCode::OK);
+
+    const auto primary = config.system_id + "_ARINC429_PRIMARY_ANGLE_OF_ATTACK";
+    const auto secondary = config.system_id + "_ARINC429_SECONDARY_ANGLE_OF_ATTACK";
+    const auto data = makeBusSourceData(215.0, 40.0);
+    SensorInterface::RedundantSourceSample left{"left", data};
+    left.aoa_timestamp = data.timestamp - 25ms;
+    left.freshness_timeout = 110ms;
+    SensorInterface::RedundantSourceSample right{"right", data};
+    ASSERT_EQ(sensors.updateFromRedundantSources({left, right}, data), StatusCode::OK);
+    ASSERT_EQ(health->updatePeriodicHealthStatus(&sensors), StatusCode::OK);
+    ASSERT_EQ(computer->latest.size(), 8U);
+    EXPECT_TRUE(computer->latest.at(primary).operational);
+    EXPECT_TRUE(computer->latest.at(secondary).operational);
+    EXPECT_EQ(computer->latest.at(primary).counters.at("accepted_updates"), 1U);
+
+    std::this_thread::sleep_until(data.timestamp + 95ms);
+    ASSERT_EQ(health->updatePeriodicHealthStatus(&sensors), StatusCode::OK);
+    EXPECT_FALSE(computer->latest.at(primary).operational);
+    EXPECT_FALSE(computer->latest.at(primary).active_faults.empty());
+    EXPECT_TRUE(computer->latest.at(secondary).operational);
+    EXPECT_TRUE(computer->latest.at(config.system_id + "_ARINC429_PRIMARY_AIR_DATA").operational);
+
+    const auto fresh = makeBusSourceData(215.0, 40.0);
+    ASSERT_EQ(sensors.updateFromRedundantSources({{"left", fresh}, {"right", fresh}}, fresh),
+              StatusCode::OK);
+    ASSERT_EQ(health->updatePeriodicHealthStatus(&sensors), StatusCode::OK);
+    EXPECT_TRUE(computer->latest.at(primary).operational);
+    EXPECT_TRUE(computer->latest.at(primary).active_faults.empty());
+    EXPECT_EQ(computer->latest.at(primary).counters.at("accepted_updates"), 2U);
+}
+
 TEST(ApplicationSensorRegistrationTest, RequiresHealthPredictionForMaintenanceSetup) {
     SensorInterface sensor_interface;
     auto maintenance_interface =
@@ -293,6 +348,183 @@ TEST(ApplicationSensorRegistrationTest, PublishesAndTracksRedundantBusSources) {
     ASSERT_EQ(aoa_physical_sensor_ids.size(), 2U);
     EXPECT_TRUE(aoa_physical_sensor_ids[0].empty());
     EXPECT_TRUE(aoa_physical_sensor_ids[1].empty());
+}
+
+TEST(ApplicationSensorRegistrationTest, UsesMeasurementTimesForInertialAndPositionStatus) {
+    RecordProperty("requirements", "IR-SIF-05 IR-SIF-06 FR-FCC-02");
+    SensorInterface sensor_interface;
+    ASSERT_EQ(registerApplicationBusSensors(
+                  sensor_interface, "primary", "secondary", "AOA_LEFT", "AOA_RIGHT"),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto stale = now - std::chrono::milliseconds(250);
+    const auto make_sample = [&](double airspeed, double latitude) {
+        SensorInterface::RedundantSourceSample sample;
+        sample.sensor_data = makeBusSourceData(airspeed, latitude);
+        sample.sensor_data.timestamp = now;
+        sample.sensor_data.state.timestamp = now;
+        sample.air_data_timestamp = now;
+        sample.aoa_timestamp = now;
+        sample.inertial_timestamp = stale;
+        sample.position_timestamp = stale;
+        sample.freshness_timeout = SensorInterface::MAX_BUS_SOURCE_AGE;
+        return sample;
+    };
+    auto primary = make_sample(215.0, 40.0);
+    auto secondary = make_sample(215.5, 40.001);
+    primary.interface_name = "primary";
+    secondary.interface_name = "secondary";
+    auto fused = makeBusSourceData(215.25, 40.0005);
+    fused.timestamp = fused.state.timestamp = now;
+    fused.state.oldest_contributing_sample = now;
+
+    SensorInterface::InputValidationResult decision;
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(
+                  {primary, secondary}, fused, now, &decision), StatusCode::OK);
+    EXPECT_FALSE(decision.current_control_inputs_accepted);
+    EXPECT_TRUE(decision.current_airspeed_accepted);
+    EXPECT_FALSE(decision.data.attitude_valid);
+    EXPECT_FALSE(decision.data.rates_valid);
+    EXPECT_FALSE(decision.data.gps_valid);
+    const auto find_status = [&](SensorInterface::SensorSourceType type,
+                                 const std::string& source_id) {
+        const auto statuses = sensor_interface.getSensorSourceRuntimeStatus();
+        const auto found = std::find_if(statuses.begin(), statuses.end(),
+            [&](const auto& value) {
+                return value.type == type && value.source_id == source_id;
+            });
+        return found == statuses.end()
+            ? SensorInterface::SensorSourceRuntimeStatus{}
+            : *found;
+    };
+    EXPECT_TRUE(find_status(SensorInterface::SensorSourceType::AIR_DATA,
+                            "ARINC429_PRIMARY_AIR_DATA").valid);
+    EXPECT_TRUE(find_status(SensorInterface::SensorSourceType::ANGLE_OF_ATTACK,
+                            "ARINC429_PRIMARY_ANGLE_OF_ATTACK").valid);
+    EXPECT_FALSE(find_status(SensorInterface::SensorSourceType::INERTIAL,
+                             "ARINC429_PRIMARY_INERTIAL").valid);
+    EXPECT_FALSE(find_status(SensorInterface::SensorSourceType::POSITION,
+                             "ARINC429_PRIMARY_POSITION").valid);
+    const auto partial = sensor_interface.getSensorData();
+    EXPECT_TRUE(partial.airspeed_valid);
+    EXPECT_TRUE(partial.aoa_valid);
+    EXPECT_FALSE(partial.attitude_valid);
+    EXPECT_FALSE(partial.rates_valid);
+    EXPECT_FALSE(partial.gps_valid);
+
+    const auto recovered_time = std::chrono::steady_clock::now();
+    const auto recover = [&](const std::string& interface_name, double airspeed,
+                             double latitude) {
+        auto sample = makeBusSourceData(airspeed, latitude);
+        sample.timestamp = sample.state.timestamp = recovered_time;
+        SensorInterface::RedundantSourceSample result;
+        result.interface_name = interface_name;
+        result.sensor_data = sample;
+        result.air_data_timestamp = recovered_time;
+        result.aoa_timestamp = recovered_time;
+        result.inertial_timestamp = recovered_time;
+        result.position_timestamp = recovered_time;
+        return result;
+    };
+    const auto recovered_primary = recover("primary", 215.0, 40.0);
+    const auto recovered_secondary = recover("secondary", 215.5, 40.001);
+    auto recovered_fused = makeBusSourceData(215.25, 40.0005);
+    recovered_fused.timestamp = recovered_fused.state.timestamp = recovered_time;
+    recovered_fused.state.oldest_contributing_sample = recovered_time;
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(
+                  {recovered_primary, recovered_secondary}, recovered_fused),
+              StatusCode::OK);
+    EXPECT_TRUE(find_status(SensorInterface::SensorSourceType::INERTIAL,
+                            "ARINC429_PRIMARY_INERTIAL").valid);
+    EXPECT_TRUE(find_status(SensorInterface::SensorSourceType::POSITION,
+                            "ARINC429_PRIMARY_POSITION").valid);
+    const auto recovered_data = sensor_interface.getSensorData();
+    EXPECT_TRUE(recovered_data.attitude_valid);
+    EXPECT_TRUE(recovered_data.rates_valid);
+    EXPECT_TRUE(recovered_data.gps_valid);
+}
+
+TEST(ApplicationSensorRegistrationTest, CachedAoAStatusExpiresWithoutAReplacementSample) {
+    RecordProperty("requirements", "IR-SIF-05 IR-SIF-06");
+    SensorInterface sensor_interface;
+    ASSERT_EQ(sensor_interface.registerBusSensorSource(
+                  "primary_aoa", "primary", SensorInterface::SensorSourceType::ANGLE_OF_ATTACK,
+                  50.0, "AOA_BUS", "AOA_LEFT"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface.registerBusSensorSource(
+                  "secondary_aoa", "secondary", SensorInterface::SensorSourceType::ANGLE_OF_ATTACK,
+                  50.0, "AOA_BUS", "AOA_RIGHT"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const auto timestamp = std::chrono::steady_clock::now();
+    SensorInterface::RedundantSourceSample primary;
+    primary.interface_name = "primary";
+    primary.sensor_data = makeBusSourceData(215.0, 40.0);
+    primary.sensor_data.timestamp = primary.sensor_data.state.timestamp = timestamp;
+    primary.aoa_timestamp = timestamp;
+    primary.freshness_timeout = std::chrono::milliseconds(40);
+    SensorInterface::RedundantSourceSample secondary = primary;
+    secondary.interface_name = "secondary";
+    secondary.sensor_data = makeBusSourceData(215.5, 40.001);
+    secondary.sensor_data.timestamp = secondary.sensor_data.state.timestamp = timestamp;
+    auto fused = makeBusSourceData(215.25, 40.0005);
+    fused.timestamp = fused.state.timestamp = timestamp;
+    fused.state.oldest_contributing_sample = timestamp;
+
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(
+                  {primary, secondary}, fused), StatusCode::OK);
+    ASSERT_TRUE(sensor_interface.getSensorData().aoa_valid);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+    const auto expired = sensor_interface.getSensorData();
+    EXPECT_FALSE(expired.aoa_valid);
+    EXPECT_TRUE(expired.state.sensor_status.aoa_degraded);
+    EXPECT_FALSE(expired.state.sensor_status.aoa_primary_valid);
+    EXPECT_FALSE(expired.state.sensor_status.aoa_secondary_valid);
+    EXPECT_FALSE(expired.state.sensor_status.aoa_primary_reading_available);
+    EXPECT_FALSE(expired.state.sensor_status.aoa_secondary_reading_available);
+    EXPECT_EQ(expired.state.sensor_status.aoa_primary_timestamp, timestamp);
+    EXPECT_EQ(expired.state.sensor_status.aoa_secondary_timestamp, timestamp);
+}
+
+TEST(ApplicationSensorRegistrationTest, PreservesRejectedAoAReadingsWithoutCountingThemAsValid) {
+    RecordProperty("requirements", "IR-SIF-03 IR-SIF-05");
+    SensorInterface sensor_interface;
+    ASSERT_EQ(sensor_interface.registerBusSensorSource(
+                  "primary_aoa", "primary", SensorInterface::SensorSourceType::ANGLE_OF_ATTACK,
+                  50.0, "AOA_BUS", "AOA_LEFT"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface.registerBusSensorSource(
+                  "secondary_aoa", "secondary", SensorInterface::SensorSourceType::ANGLE_OF_ATTACK,
+                  50.0, "AOA_BUS", "AOA_RIGHT"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+
+    const auto timestamp = std::chrono::steady_clock::now();
+    SensorInterface::RedundantSourceSample primary;
+    primary.interface_name = "primary";
+    primary.sensor_data = makeBusSourceData(215.0, 40.0);
+    primary.sensor_data.timestamp = primary.sensor_data.state.timestamp = timestamp;
+    primary.aoa_timestamp = timestamp;
+    SensorInterface::RedundantSourceSample secondary = primary;
+    secondary.interface_name = "secondary";
+    secondary.sensor_data = makeBusSourceData(215.5, 40.001);
+    secondary.sensor_data.timestamp = secondary.sensor_data.state.timestamp = timestamp;
+    secondary.sensor_data.state.angle_of_attack = 8.0;
+    secondary.aoa_rejected = true;
+    auto fused = makeBusSourceData(215.0, 40.0);
+    fused.timestamp = fused.state.timestamp = timestamp;
+    fused.state.oldest_contributing_sample = timestamp;
+
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(
+                  {primary, secondary}, fused), StatusCode::OK);
+    const auto data = sensor_interface.getSensorData();
+    EXPECT_TRUE(data.state.sensor_status.aoa_primary_valid);
+    EXPECT_TRUE(data.state.sensor_status.aoa_secondary_reading_available);
+    EXPECT_FALSE(data.state.sensor_status.aoa_secondary_valid);
+    EXPECT_EQ(data.state.sensor_status.aoa_secondary_sensor_id, "AOA_RIGHT");
+    EXPECT_DOUBLE_EQ(data.state.sensor_status.aoa_secondary_deg, 8.0);
+    EXPECT_TRUE(data.aoa_valid);
+    EXPECT_FALSE(sensor_interface.isRuntimeBusSensorRedundancyCompliant());
 }
 
 TEST(ApplicationSensorRegistrationTest, TracksConfiguredIndependentAoAProbesAtRuntime) {

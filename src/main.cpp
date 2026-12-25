@@ -1398,7 +1398,7 @@ int main(int argc, char** argv) {
         const auto cycle_start_time = std::chrono::steady_clock::now();
         if (cycle_start_time >= next_sensor_health_update_time) {
             const StatusCode health_update_status =
-                sensor_health_maintenance_interface->updatePeriodicHealthStatus();
+                sensor_health_maintenance_interface->updatePeriodicHealthStatus(sensor_interface.get());
             if (health_update_status != StatusCode::SUCCESS) {
                 AP_LOG_WARNING_FMT(
                     Subsystem::GENERAL,

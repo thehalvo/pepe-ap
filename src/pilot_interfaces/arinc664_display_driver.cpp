@@ -360,6 +360,11 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     airspeed_payload.vref_kts = pfd_data.v_speeds.vref;
     airspeed_payload.vmo_kts = pfd_data.v_speeds.vmo;
     airspeed_payload.data_valid_flags = pfd_data.status.data_valid ? 0xFF : 0x00;
+    if (!pfd_data.airspeed.angle_of_attack_valid ||
+        !std::isfinite(airspeed_payload.angle_of_attack_deg)) {
+        airspeed_payload.data_valid_flags &= ~PFD_AIRSPEED_AOA_VALID;
+        airspeed_payload.angle_of_attack_deg = 0.0f;
+    }
 
     buffer.clear();
     encodeMessage(DisplayMessageType::PFD_AIRSPEED_DATA,

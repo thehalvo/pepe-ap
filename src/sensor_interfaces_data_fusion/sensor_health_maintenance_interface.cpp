@@ -13,6 +13,7 @@
  */
 
 #include "sensor_health_maintenance_interface.h"
+#include "sensor_interface.h"
 #include "logger.h"
 #include <sstream>
 #include <iomanip>
@@ -312,7 +313,8 @@ ap::StatusCode SensorHealthMaintenanceInterface::processHealthIndicators(
     return result;
 }
 
-ap::StatusCode SensorHealthMaintenanceInterface::updatePeriodicHealthStatus() {
+ap::StatusCode SensorHealthMaintenanceInterface::updatePeriodicHealthStatus(
+    const ap::SensorInterface* sensors) {
     if (!initialized_) {
         return ap::StatusCode::NOT_INITIALIZED;
     }
@@ -339,16 +341,7 @@ ap::StatusCode SensorHealthMaintenanceInterface::updatePeriodicHealthStatus() {
             }
 
             ap::StatusCode result = ap::StatusCode::SUCCESS;
-            for (const auto& summary : summaries) {
-                ap::SystemHealthSnapshot snapshot;
-                snapshot.timestamp = ap::TimePoint::clock::now();
-                snapshot.system_id = config_.system_id + "_" + summary.sensor_name;
-                snapshot.operational = (summary.health_status != "FAILED");
-                snapshot.health_score = summary.health_score;
-                snapshot.vital_parameters["rul_hours"] = summary.remaining_useful_life_hours;
-                snapshot.vital_parameters["failure_prob_24h"] = summary.failure_probability_24h;
-                snapshot.active_faults = summary.active_anomalies;
-
+            const auto send = [&](const ap::SystemHealthSnapshot& snapshot) {
                 const auto start_time = std::chrono::steady_clock::now();
                 const ap::StatusCode update_status =
                     maintenance_interface_->updateSystemHealth(snapshot);
@@ -363,6 +356,41 @@ ap::StatusCode SensorHealthMaintenanceInterface::updatePeriodicHealthStatus() {
                     metrics_.health_updates_sent++;
                 } else if (result == ap::StatusCode::SUCCESS) {
                     result = update_status;
+                }
+            };
+            for (const auto& summary : summaries) {
+                ap::SystemHealthSnapshot snapshot{};
+                snapshot.timestamp = now;
+                snapshot.system_id = config_.system_id + "_" + summary.sensor_name;
+                snapshot.operational = (summary.health_status != "FAILED");
+                snapshot.health_score = summary.health_score;
+                snapshot.vital_parameters["rul_hours"] = summary.remaining_useful_life_hours;
+                snapshot.vital_parameters["failure_prob_24h"] = summary.failure_probability_24h;
+                snapshot.active_faults = summary.active_anomalies;
+                send(snapshot);
+            }
+
+            // Bus measurements can expire between publications, including after a total loss.
+            if (sensors) {
+                const auto sources = sensors->getSensorSourceRuntimeStatus();
+                const auto assessed = std::chrono::steady_clock::now();
+                for (const auto& source : sources) {
+                    ap::SystemHealthSnapshot snapshot{};
+                    snapshot.timestamp = assessed;
+                    snapshot.system_id = config_.system_id + "_" + source.source_id;
+                    snapshot.operational = source.configured && source.fresh && source.valid;
+                    snapshot.health_score = snapshot.operational ? 1.0 : 0.0;
+                    snapshot.counters["accepted_updates"] = source.accepted_updates;
+                    snapshot.counters["rejected_updates"] = source.rejected_updates;
+                    if (source.last_update != ap::TimePoint{}) {
+                        snapshot.vital_parameters["sample_age_ms"] =
+                            std::chrono::duration<double, std::milli>(assessed - source.last_update).count();
+                    }
+                    if (!snapshot.operational) {
+                        snapshot.active_faults.push_back(source.fresh
+                            ? "Measurement rejected" : "No fresh measurement");
+                    }
+                    send(snapshot);
                 }
             }
 

@@ -114,6 +114,7 @@ struct PFDData {
         float mach_number;
         float speed_trend;        // knots/min
         float angle_of_attack;    // degrees
+        bool angle_of_attack_valid{false};
     } airspeed;
     
     struct {

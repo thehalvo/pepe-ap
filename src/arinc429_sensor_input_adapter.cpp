@@ -220,6 +220,8 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         config_.stale_data_timeout.count() <= 0) {
         return StatusCode::INVALID_PARAMETER;
     }
+    config_.stale_data_timeout = std::min(
+        config_.stale_data_timeout, ap::SensorInterface::MAX_BUS_SOURCE_AGE);
     const auto required_history =
         static_cast<size_t>(std::ceil(config_.minimum_update_rate_hz)) + 1;
     config_.max_rate_history_samples =
@@ -587,34 +589,44 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
         interface_name, source->second, std::chrono::steady_clock::now());
 }
 
+bool ARINC429SensorInputAdapter::hasControlMeasurements(
+    const SensorDataMapping& mapping, ap::TimePoint now) const {
+    using Sensor = ap::SensorInterface;
+    using Type = Sensor::SensorSourceType;
+    const auto is_fresh = [now, this](std::chrono::steady_clock::time_point timestamp) {
+        return timestamp != std::chrono::steady_clock::time_point{} &&
+               now >= timestamp && now - timestamp <= config_.stale_data_timeout;
+    };
+    return Sensor::sourceSampleCoversType(mapping.sensor_data, Type::AIR_DATA) &&
+        Sensor::sourceSampleCoversType(mapping.sensor_data, Type::INERTIAL) &&
+        Sensor::sourceSampleCoversType(mapping.sensor_data, Type::ANGLE_OF_ATTACK) &&
+        ap::clampSensorQuality(mapping.sensor_data.signalQuality) > 0.0 &&
+        mapping.airspeed_from_arinc &&
+        is_fresh(mapping.airspeed_timestamp) &&
+        mapping.altitude_from_arinc &&
+        is_fresh(mapping.altitude_timestamp) &&
+        mapping.attitude_from_arinc &&
+        mapping.pitch_from_arinc && is_fresh(mapping.pitch_timestamp) &&
+        mapping.roll_from_arinc && is_fresh(mapping.roll_timestamp) &&
+        mapping.heading_from_arinc && is_fresh(mapping.heading_timestamp) &&
+        mapping.aoa_from_arinc &&
+        is_fresh(mapping.aoa_timestamp) &&
+        mapping.rates_from_arinc &&
+        mapping.pitch_rate_from_arinc && is_fresh(mapping.pitch_rate_timestamp) &&
+        mapping.roll_rate_from_arinc && is_fresh(mapping.roll_rate_timestamp) &&
+        mapping.yaw_rate_from_arinc && is_fresh(mapping.yaw_rate_timestamp);
+}
+
 std::optional<ap::SensorData>
 ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
     const std::string& interface_name,
     const SensorDataMapping& mapping,
     ap::TimePoint now) const {
+    if (!hasControlMeasurements(mapping, now)) return std::nullopt;
     const auto is_fresh = [now, this](std::chrono::steady_clock::time_point timestamp) {
         return timestamp != std::chrono::steady_clock::time_point{} &&
                now >= timestamp && now - timestamp <= config_.stale_data_timeout;
     };
-    const bool required_fields_valid =
-        mapping.airspeed_from_arinc && mapping.sensor_data.airspeed_valid &&
-        is_fresh(mapping.airspeed_timestamp) &&
-        mapping.altitude_from_arinc && mapping.sensor_data.altitude_valid &&
-        is_fresh(mapping.altitude_timestamp) &&
-        mapping.attitude_from_arinc && mapping.sensor_data.attitude_valid &&
-        mapping.pitch_from_arinc && is_fresh(mapping.pitch_timestamp) &&
-        mapping.roll_from_arinc && is_fresh(mapping.roll_timestamp) &&
-        mapping.heading_from_arinc && is_fresh(mapping.heading_timestamp) &&
-        mapping.aoa_from_arinc && mapping.sensor_data.aoa_valid &&
-        is_fresh(mapping.aoa_timestamp) &&
-        mapping.rates_from_arinc && mapping.sensor_data.rates_valid &&
-        mapping.pitch_rate_from_arinc && is_fresh(mapping.pitch_rate_timestamp) &&
-        mapping.roll_rate_from_arinc && is_fresh(mapping.roll_rate_timestamp) &&
-        mapping.yaw_rate_from_arinc && is_fresh(mapping.yaw_rate_timestamp);
-    if (!required_fields_valid) {
-        return std::nullopt;
-    }
-
     ap::SensorData sensor_data = mapping.sensor_data;
     const bool gps_position_fresh = mapping.latitude_from_arinc &&
         mapping.longitude_from_arinc &&
@@ -795,16 +807,10 @@ ARINC429SensorInputAdapter::getComplianceStatus() const {
 
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
-        const SensorDataMapping fused = fuseSensorMappingsLocked();
-        status.data_valid = fused.airspeed_from_arinc &&
-                            fused.altitude_from_arinc &&
-                            fused.attitude_from_arinc &&
-                            fused.aoa_from_arinc &&
-                            fused.rates_from_arinc &&
-                            fused.sensor_data.aoa_valid &&
-                            fused.sensor_data.rates_valid;
-        status.redundant_sources_available =
-            hasRedundantSourcesLocked(status.active_source_count);
+        const auto activity = assessSourcesLocked(fuseSensorMappingsLocked());
+        status.data_valid = activity.data_valid;
+        status.active_source_count = activity.active_count;
+        status.redundant_sources_available = activity.redundant;
         status.degraded_redundancy = config_.require_redundant_sources &&
                                       status.active_source_count > 0 &&
                                       !status.redundant_sources_available;
@@ -850,27 +856,9 @@ bool ARINC429SensorInputAdapter::isIRFCC01Compliant() const {
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lock(sensor_data_mutex_);
-        const SensorDataMapping fused = fuseSensorMappingsLocked();
-        if (!fused.airspeed_from_arinc ||
-            !fused.altitude_from_arinc ||
-            !fused.attitude_from_arinc ||
-            !fused.aoa_from_arinc ||
-            !fused.rates_from_arinc ||
-            !fused.sensor_data.aoa_valid ||
-            !fused.sensor_data.rates_valid) {
-            return false;
-        }
-        if (config_.require_redundant_sources) {
-            size_t active_source_count = 0;
-            if (!hasRedundantSourcesLocked(active_source_count)) {
-                return false;
-            }
-        }
-    }
-
-    return true;
+    std::lock_guard<std::mutex> lock(sensor_data_mutex_);
+    const auto activity = assessSourcesLocked(fuseSensorMappingsLocked());
+    return activity.data_valid && (!config_.require_redundant_sources || activity.redundant);
 }
 
 ARINC429SensorInputAdapter::LabelStatistics
@@ -2996,95 +2984,57 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
     return fused;
 }
 
-bool ARINC429SensorInputAdapter::hasRedundantSourcesLocked(
-    size_t& active_source_count) const {
+ARINC429SensorInputAdapter::SourceActivity
+ARINC429SensorInputAdapter::assessSourcesLocked(const SensorDataMapping& fused) const {
+    using Sensor = ap::SensorInterface;
+    using Type = Sensor::SensorSourceType;
     const auto now = std::chrono::steady_clock::now();
-    const auto zero_time = std::chrono::steady_clock::time_point{};
-    const auto is_fresh_sample = [now, zero_time, this](
-                                     std::chrono::steady_clock::time_point timestamp) {
-        return timestamp != zero_time && now >= timestamp &&
-               now - timestamp <= config_.stale_data_timeout;
+    const auto fresh = [&](ap::TimePoint time) {
+        return time != ap::TimePoint{} && time <= now && now - time <= config_.stale_data_timeout;
     };
-    std::vector<const SensorDataMapping*> active_sources;
-    active_sources.reserve(source_sensor_data_.size());
+    SourceActivity result;
+    size_t control_sources = 0;
+    size_t position_sources = 0;
+    for (const auto& [name, source] : source_sensor_data_) {
+        const auto& data = source.sensor_data;
+        const auto& state = data.state;
+        const bool rejected = std::find(fused.aoa_rejected_sources.begin(),
+            fused.aoa_rejected_sources.end(), name) != fused.aoa_rejected_sources.end();
+        const bool control = !rejected && hasControlMeasurements(source, now);
+        const bool position = source.latitude_from_arinc && source.longitude_from_arinc &&
+            fresh(source.latitude_timestamp) && fresh(source.longitude_timestamp) &&
+            Sensor::sourceSampleCoversType(data, Type::POSITION);
+        if (control) ++control_sources;
+        if (position) ++position_sources;
 
-    for (const auto& entry : source_sensor_data_) {
-        const SensorDataMapping& source = entry.second;
-        const bool has_data = source.airspeed_from_arinc ||
-                              source.altitude_from_arinc ||
-                              source.attitude_from_arinc ||
-                              source.aoa_from_arinc ||
-                              source.rates_from_arinc ||
-                              source.latitude_from_arinc ||
-                              source.longitude_from_arinc ||
-                              source.north_velocity_from_arinc ||
-                              source.east_velocity_from_arinc ||
-                              source.down_velocity_from_arinc;
-        const bool fresh = is_fresh_sample(source.mapping_timestamp);
-        if (has_data && fresh) {
-            active_sources.push_back(&source);
+        // An individual field can still be useful when its control channel is incomplete.
+        const bool airspeed = source.airspeed_from_arinc && data.airspeed_valid &&
+            fresh(source.airspeed_timestamp) && state.airspeed >= 40.0 && state.airspeed <= 500.0;
+        const bool altitude = source.altitude_from_arinc && data.altitude_valid &&
+            fresh(source.altitude_timestamp) && state.altitude >= 0.0 && state.altitude <= 50000.0;
+        const bool aoa = !rejected && source.aoa_from_arinc && fresh(source.aoa_timestamp) &&
+            ap::clampSensorQuality(data.signalQuality) > 0.0 &&
+            Sensor::sourceSampleCoversType(data, Type::ANGLE_OF_ATTACK);
+        const bool inertial = source.attitude_from_arinc && source.heading_from_arinc &&
+            source.rates_from_arinc && fresh(source.pitch_timestamp) &&
+            fresh(source.roll_timestamp) && fresh(source.heading_timestamp) &&
+            fresh(source.pitch_rate_timestamp) && fresh(source.roll_rate_timestamp) &&
+            fresh(source.yaw_rate_timestamp) && Sensor::sourceSampleCoversType(data, Type::INERTIAL);
+        if (airspeed || altitude || aoa || inertial || position ||
+            hasHorizontalVelocity(source, now, config_.stale_data_timeout) ||
+            hasDownVelocity(source, now, config_.stale_data_timeout)) {
+            ++result.active_count;
         }
     }
 
-    active_source_count = active_sources.size();
-    if (active_sources.size() < 2) {
-        return false;
-    }
-
-    const auto count_sources = [&](const auto& predicate) {
-        return static_cast<size_t>(std::count_if(
-            active_sources.begin(), active_sources.end(), predicate));
-    };
-
-    const size_t airspeed_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->airspeed_from_arinc &&
-                   source->sensor_data.airspeed_valid &&
-                   is_fresh_sample(source->airspeed_timestamp);
-        });
-    const size_t altitude_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->altitude_from_arinc &&
-                   source->sensor_data.altitude_valid &&
-                   is_fresh_sample(source->altitude_timestamp);
-        });
-    const size_t pitch_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->pitch_from_arinc &&
-                   is_fresh_sample(source->pitch_timestamp);
-        });
-    const size_t roll_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->roll_from_arinc &&
-                   is_fresh_sample(source->roll_timestamp);
-        });
-    const size_t aoa_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->aoa_from_arinc && source->sensor_data.aoa_valid &&
-                   is_fresh_sample(source->aoa_timestamp);
-        });
-    const size_t rates_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->rates_from_arinc && source->sensor_data.rates_valid &&
-                   is_fresh_sample(source->pitch_rate_timestamp) &&
-                   is_fresh_sample(source->roll_rate_timestamp) &&
-                   is_fresh_sample(source->yaw_rate_timestamp);
-        });
-    const size_t latitude_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->latitude_from_arinc &&
-                   is_fresh_sample(source->latitude_timestamp);
-        });
-    const size_t longitude_sources = count_sources(
-        [&is_fresh_sample](const SensorDataMapping* source) {
-            return source->longitude_from_arinc &&
-                   is_fresh_sample(source->longitude_timestamp);
-        });
-
-    return airspeed_sources >= 2 && altitude_sources >= 2 &&
-           pitch_sources >= 2 && roll_sources >= 2 && aoa_sources >= 2 &&
-           rates_sources >= 2 && latitude_sources >= 2 &&
-           longitude_sources >= 2;
+    const auto& data = fused.sensor_data;
+    result.data_valid = control_sources > 0 && fused.heading_from_arinc &&
+        Sensor::sourceSampleCoversType(data, Type::AIR_DATA) &&
+        Sensor::sourceSampleCoversType(data, Type::INERTIAL) &&
+        Sensor::sourceSampleCoversType(data, Type::ANGLE_OF_ATTACK);
+    result.redundant = result.data_valid && control_sources >= 2 && position_sources >= 2 &&
+        data.state.sensor_status.countValidPhysicalAoASensors() >= 2;
+    return result;
 }
 
 void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
@@ -3166,10 +3116,9 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
         if (awaiting_first_frame_ && connection != FCCConnection::DIRECT_INPUT) {
-            size_t active = 0;
-            const bool complete = hasRedundantSourcesLocked(active);
-            if (active != 0) awaiting_first_frame_ = false;
-            if (!complete) return;
+            const auto activity = assessSourcesLocked(fuseSensorMappingsLocked());
+            if (activity.active_count != 0) awaiting_first_frame_ = false;
+            if (!activity.redundant) return;
         }
 
         if (fcc_source_names.empty()) {
@@ -3203,9 +3152,21 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
                 sample.aoa_timestamp = source->second.aoa_from_arinc
                     ? source->second.aoa_timestamp
                     : ap::TimePoint{};
+                sample.inertial_timestamp = std::min({
+                    source->second.pitch_timestamp,
+                    source->second.roll_timestamp,
+                    source->second.heading_timestamp,
+                    source->second.pitch_rate_timestamp,
+                    source->second.roll_rate_timestamp,
+                    source->second.yaw_rate_timestamp});
+                sample.position_timestamp = std::min(
+                    source->second.latitude_timestamp,
+                    source->second.longitude_timestamp);
             } else {
                 sample.sensor_data.timestamp = ap::TimePoint{};
                 sample.sensor_data.state.timestamp = ap::TimePoint{};
+                sample.inertial_timestamp = ap::TimePoint{};
+                sample.position_timestamp = ap::TimePoint{};
             }
             source_samples.push_back(std::move(sample));
         }

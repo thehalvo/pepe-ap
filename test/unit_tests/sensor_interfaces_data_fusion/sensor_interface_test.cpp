@@ -1432,6 +1432,7 @@ TEST(SensorInterfaceVotingTest, UsesTriplexVoteForDriverAggregation) {
 }
 
 TEST_F(SensorInterfaceTest, PreservesIndividualDirectAoAReadingsAndValidity) {
+    RecordProperty("requirements", "IR-SIF-03 IR-SIF-05 SR-SIF-06");
     air_data_sensor1_ptr->setValid(false);
     air_data_sensor1_ptr->setAngleOfAttack(7.0);
     air_data_sensor2_ptr->setAngleOfAttack(9.0);
@@ -1453,6 +1454,14 @@ TEST_F(SensorInterfaceTest, PreservesIndividualDirectAoAReadingsAndValidity) {
     EXPECT_EQ(status.aoa_secondary_timestamp, air_data_sensor2_ptr->getLastUpdateTime());
     EXPECT_EQ(status.countValidPhysicalAoASensors(), 1);
     EXPECT_DOUBLE_EQ(data.state.angle_of_attack, 9.0);
+
+    std::this_thread::sleep_until(status.aoa_secondary_timestamp +
+        SensorInterface::MAX_BUS_SOURCE_AGE + std::chrono::milliseconds(1));
+    const auto stale = sensor_interface->getSensorData();
+    EXPECT_FALSE(stale.aoa_valid);
+    EXPECT_FALSE(stale.state.sensor_status.aoa_primary_reading_available);
+    EXPECT_FALSE(stale.state.sensor_status.aoa_secondary_reading_available);
+    EXPECT_TRUE(stale.state.sensor_status.all_aoa_invalid);
 }
 
 TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {

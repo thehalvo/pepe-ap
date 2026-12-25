@@ -33,6 +33,8 @@
 #include <vector>
 #include <string>
 
+namespace ap { class SensorInterface; }
+
 namespace autopilot {
 
 // Forward declarations
@@ -197,7 +199,7 @@ public:
      * @brief Update periodic health status to maintenance computer
      * @return Status code indicating success or failure
      */
-    ap::StatusCode updatePeriodicHealthStatus();
+    ap::StatusCode updatePeriodicHealthStatus(const ap::SensorInterface* sensors = nullptr);
 
     /**
      * @brief Report sensor anomaly to maintenance computer

@@ -136,6 +136,37 @@ TEST_F(CockpitSensorFailureAnnunciationTest,
 }
 
 TEST_F(CockpitSensorFailureAnnunciationTest,
+       ExpiredProbesInvalidateTheDisplayedAngleUntilRecovery) {
+    RecordProperty("requirements", "IR-SIF-05 SR-SIF-07");
+    using namespace std::chrono_literals;
+    auto data = makeValidSensorData();
+    SensorInterface::RedundantSourceSample left{"BUS_PRIMARY", data};
+    SensorInterface::RedundantSourceSample right{"BUS_SECONDARY", data};
+    left.aoa_timestamp = right.aoa_timestamp = data.timestamp - 25ms;
+    left.freshness_timeout = right.freshness_timeout = 120ms;
+    ASSERT_EQ(sensor_interface_.updateFromRedundantSources({left, right}, data), StatusCode::OK);
+    cockpit_.update(0.02);
+    const auto* pfd = cockpit_.getPFD();
+    ASSERT_NE(pfd, nullptr);
+    ASSERT_TRUE(pfd->getDisplayData().airspeed.angle_of_attack_valid);
+    EXPECT_FLOAT_EQ(pfd->getDisplayData().airspeed.angle_of_attack, 3.0f);
+
+    std::this_thread::sleep_until(data.timestamp + 105ms);
+    cockpit_.update(0.02);
+    EXPECT_TRUE(hasAlert("PRIMARY AOA SENSOR FAIL"));
+    EXPECT_TRUE(hasAlert("SECONDARY AOA SENSOR FAIL"));
+    EXPECT_FALSE(pfd->getDisplayData().airspeed.angle_of_attack_valid);
+    EXPECT_TRUE(pfd->getDisplayData().status.data_valid);
+
+    std::this_thread::sleep_for(40ms);
+    publishSamples(true);
+    cockpit_.update(0.02);
+    EXPECT_TRUE(pfd->getDisplayData().airspeed.angle_of_attack_valid);
+    EXPECT_FALSE(hasAlert("PRIMARY AOA SENSOR FAIL"));
+    EXPECT_FALSE(hasAlert("SECONDARY AOA SENSOR FAIL"));
+}
+
+TEST_F(CockpitSensorFailureAnnunciationTest,
        SourcesThatNeverReportAreAnnunciatedAfterStartupGrace) {
     cockpit_.update(0.02);
     EXPECT_FALSE(hasAlert("PRIMARY AIR DATA SENSOR FAIL"));
