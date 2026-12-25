@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <atomic>
 #include <chrono>
@@ -140,6 +141,14 @@ public:
      * @brief ARINC 429 to SensorData mapping result
      */
     struct SensorDataMapping {
+        struct GPSPositionTransaction {
+            uint8_t next_word_index{0};
+            uint8_t sdi{0};
+            ap::TimePoint start_timestamp{};
+            ap::TimePoint last_timestamp{};
+            std::array<int32_t, 4> components{};
+        };
+
         ap::SensorData sensor_data;
         bool airspeed_from_arinc{false};
         bool altitude_from_arinc{false};
@@ -161,6 +170,11 @@ public:
         bool east_velocity_from_arinc{false};
         bool down_velocity_from_arinc{false};
         bool mach_from_arinc{false};
+        uint8_t gps_position_sdi{0};
+        uint8_t gps_horizontal_accuracy_sdi{0};
+        bool high_precision_gps_position_valid{false};
+        bool gps_horizontal_accuracy_input_valid{false};
+        GPSPositionTransaction gps_position_transaction;
         std::chrono::steady_clock::time_point mapping_timestamp;
         std::chrono::steady_clock::time_point airspeed_timestamp;
         std::chrono::steady_clock::time_point altitude_timestamp;
@@ -179,6 +193,7 @@ public:
         std::chrono::steady_clock::time_point east_velocity_timestamp;
         std::chrono::steady_clock::time_point down_velocity_timestamp;
         std::chrono::steady_clock::time_point gps_horizontal_accuracy_timestamp;
+        std::chrono::steady_clock::time_point gps_position_completion_timestamp;
         std::chrono::steady_clock::time_point mach_timestamp;
     };
 

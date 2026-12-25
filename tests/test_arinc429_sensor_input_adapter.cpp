@@ -14,6 +14,8 @@
 #include <thread>
 #include <chrono>
 #include <cmath>
+#include <array>
+#include <cstdint>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -24,6 +26,118 @@ using namespace testing;
 using ap::StatusCode;
 using ap::SensorData;
 using ap::FlightControlComputer;
+
+namespace {
+
+StatusCode transmitGPSPosition(
+    ARINC429Interface& interface,
+    double latitude_deg,
+    double longitude_deg,
+    std::chrono::steady_clock::time_point acquired =
+        std::chrono::steady_clock::now(),
+    uint8_t sdi = 0,
+    std::chrono::milliseconds word_spacing = std::chrono::milliseconds{0},
+    std::chrono::milliseconds final_word_offset = std::chrono::milliseconds{0}) {
+    ap::ARINC429GPSCoordinateCodec::PositionWords words;
+    if (!ap::ARINC429GPSCoordinateCodec::encodePosition(latitude_deg, longitude_deg, words, sdi)) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    for (size_t index = 0; index < words.size(); ++index) {
+        auto& word = words[index];
+        word.timestamp = acquired + word_spacing * static_cast<int64_t>(index);
+        if (index + 1 == words.size()) word.timestamp += final_word_offset;
+        if (word.timestamp > std::chrono::steady_clock::now()) {
+            std::this_thread::sleep_until(word.timestamp);
+        }
+        const StatusCode status = interface.transmitWord(word);
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    }
+    return StatusCode::OK;
+}
+
+}
+
+TEST(ARINC429GPSCoordinateCodecTest, RetainsSubMillidegreeDifferencesAcrossTheGlobe) {
+    RecordProperty("requirements", "PR-SIF-03 IR-SIF-02");
+    const std::array<double, 8> latitudes = {
+        -90.0, -89.999999, -40.0009, -0.000001, 0.0, 40.0009, 89.999999, 90.0};
+    for (const double latitude : latitudes) {
+        ap::ARINC429GPSCoordinateComponents components;
+        ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::encodeLatitude(latitude, components));
+        const uint32_t coarse_data = ARINC429Interface::encodeIntToARINC429(
+            components.whole_degrees);
+        const uint32_t fine_data = ARINC429Interface::encodeIntToARINC429(
+            components.fractional_counts);
+        double decoded = 0.0;
+        ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::decodeLatitude(
+            ARINC429Interface::decodeARINC429ToInt(coarse_data),
+            ARINC429Interface::decodeARINC429ToInt(fine_data), decoded));
+        EXPECT_LT(std::abs(decoded - latitude) * 111320.0, 0.22);
+    }
+
+    const std::array<double, 8> longitudes = {
+        -180.0, -179.999999, -122.4194, -0.000001,
+        0.0, 73.9991, 179.999999, 180.0};
+    for (const double longitude : longitudes) {
+        ap::ARINC429GPSCoordinateComponents components;
+        ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::encodeLongitude(longitude, components));
+        double decoded = 0.0;
+        ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::decodeLongitude(
+            ARINC429Interface::decodeARINC429ToInt(
+                ARINC429Interface::encodeIntToARINC429(components.whole_degrees)),
+            ARINC429Interface::decodeARINC429ToInt(
+                ARINC429Interface::encodeIntToARINC429(components.fractional_counts)),
+            decoded));
+        EXPECT_LT(std::abs(decoded - longitude) * 111320.0, 0.22);
+    }
+
+}
+
+TEST(ARINC429GPSCoordinateCodecTest, DistinguishesAllTenReadingsInOneLegacyIncrement) {
+    RecordProperty("requirements", "PR-SIF-03 IR-SIF-02");
+    double previous = 39.9999;
+    for (int i = 0; i < 10; ++i) {
+        const double latitude = 40.0 + i * 0.0001;
+        const double longitude = -74.0 - i * 0.0001;
+        ap::ARINC429GPSCoordinateCodec::PositionWords words;
+        ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::encodePosition(latitude, longitude, words, 2));
+        for (size_t j = 0; j < words.size(); ++j) {
+            EXPECT_EQ(words[j].getLabel(), ap::arinc429_gps_labels::GPS_POSITION_WORD_LABELS[j]);
+            EXPECT_EQ(words[j].getSDI(), 2);
+            EXPECT_TRUE(words[j].validateParity());
+        }
+        const auto value = [&](size_t index) {
+            return ARINC429Interface::decodeARINC429ToInt(words[index].getData());
+        };
+        double decoded_latitude = 0.0;
+        double decoded_longitude = 0.0;
+        ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::decodeLatitude(value(0), value(1), decoded_latitude));
+        ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::decodeLongitude(value(2), value(3), decoded_longitude));
+        EXPECT_GT(decoded_latitude, previous);
+        EXPECT_NEAR(decoded_latitude, latitude, 2.0e-6);
+        EXPECT_NEAR(decoded_longitude, longitude, 2.0e-6);
+        previous = decoded_latitude;
+    }
+}
+
+TEST(ARINC429GPSCoordinateCodecTest, RejectsOutOfRangeAndNoncanonicalWireComponents) {
+    RecordProperty("requirements", "PR-SIF-03 DR-SIF-01");
+    ap::ARINC429GPSCoordinateCodec::PositionWords words;
+    EXPECT_FALSE(ap::ARINC429GPSCoordinateCodec::encodePosition(40.0, -74.0, words, 4));
+    ap::ARINC429GPSCoordinateComponents components;
+    EXPECT_FALSE(ap::ARINC429GPSCoordinateCodec::encodeLatitude(90.0001, components));
+    EXPECT_FALSE(ap::ARINC429GPSCoordinateCodec::encodeLongitude(-180.0001, components));
+    EXPECT_FALSE(ap::ARINC429GPSCoordinateCodec::encodeLatitude(
+        std::numeric_limits<double>::infinity(), components));
+
+    double decoded = 0.0;
+    EXPECT_FALSE(ap::ARINC429GPSCoordinateCodec::decodeLatitude(40, -1, decoded));
+    EXPECT_FALSE(ap::ARINC429GPSCoordinateCodec::decodeLongitude(-74, 1, decoded));
+    EXPECT_FALSE(ap::ARINC429GPSCoordinateCodec::decodeLongitude(
+        0, std::numeric_limits<int32_t>::min(), decoded));
+}
 
 TEST(ARINC429InterfaceLifecycleTest, RejectsEmptyQueueCapacities) {
     RecordProperty("requirements", "IR-FCC-01");
@@ -370,13 +484,10 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
     ASSERT_EQ(arinc_interface->transmitAirspeed(215.0), StatusCode::OK);
     ASSERT_EQ(arinc_interface->transmitAltitude(12000.0), StatusCode::OK);
     ASSERT_EQ(arinc_interface->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
-    ASSERT_EQ(arinc_interface->transmitLabel(
-                  ARINC429Label::PRESENT_POSITION_LATITUDE,
-                  ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F)),
-              StatusCode::OK);
-    ASSERT_EQ(arinc_interface->transmitLabel(
-                  ARINC429Label::PRESENT_POSITION_LONGITUDE,
-                  ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F)),
+    ASSERT_EQ(transmitGPSPosition(
+                  *arinc_interface, 40.0009, -73.9991,
+                  std::chrono::steady_clock::now(), 0,
+                  std::chrono::milliseconds{2}),
               StatusCode::OK);
     ap::ARINC429GPSWord gps_hpl_word;
     gps_hpl_word.setLabel(ap::arinc429_gps_labels::GPS_HPL);
@@ -388,15 +499,7 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
     bool data_received = false;
     for (int attempt = 0; attempt < 50; ++attempt) {
         if (attempt % 2 == 0) {
-            ASSERT_EQ(arinc_interface->transmitLabel(
-                          ARINC429Label::PRESENT_POSITION_LATITUDE,
-                          ARINC429Interface::encodeFloatToARINC429(
-                              40.0F, 1000.0F)),
-                      StatusCode::OK);
-            ASSERT_EQ(arinc_interface->transmitLabel(
-                          ARINC429Label::PRESENT_POSITION_LONGITUDE,
-                          ARINC429Interface::encodeFloatToARINC429(
-                              -74.0F, 1000.0F)),
+            ASSERT_EQ(transmitGPSPosition(*arinc_interface, 40.0009, -73.9991),
                       StatusCode::OK);
             ASSERT_EQ(arinc_interface->transmitWord(gps_hpl_word),
                       StatusCode::OK);
@@ -410,8 +513,8 @@ TEST_F(ARINC429SensorInputAdapterTest, ActiveAdapterPublishesToSensorInterface) 
             EXPECT_NEAR(data.state.altitude, 12000.0, 1.0);
             EXPECT_NEAR(data.state.attitude.pitch, 2.0, 0.1);
             EXPECT_NEAR(data.state.attitude.roll, 1.0, 0.1);
-            EXPECT_NEAR(data.gps_latitude_deg, 40.0, 0.001);
-            EXPECT_NEAR(data.gps_longitude_deg, -74.0, 0.001);
+            EXPECT_NEAR(data.gps_latitude_deg, 40.0009, 2.0e-6);
+            EXPECT_NEAR(data.gps_longitude_deg, -73.9991, 2.0e-6);
             EXPECT_NEAR(data.gps_horizontal_accuracy_meters, 5.0, 0.01);
             EXPECT_EQ(data.origin, ap::SensorDataOrigin::FUSED_STATE_ESTIMATE);
             EXPECT_EQ(data.fusion_metadata.origin,
@@ -532,13 +635,7 @@ TEST_F(ARINC429SensorInputAdapterTest, MapsGpsPositionAndInertialVelocity) {
                       label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
                   StatusCode::OK);
     }
-    ASSERT_EQ(arinc_interface->transmitLabel(
-                  ARINC429Label::PRESENT_POSITION_LATITUDE,
-                  ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F)),
-              StatusCode::OK);
-    ASSERT_EQ(arinc_interface->transmitLabel(
-                  ARINC429Label::PRESENT_POSITION_LONGITUDE,
-                  ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F)),
+    ASSERT_EQ(transmitGPSPosition(*arinc_interface, 40.0009, -73.9991),
               StatusCode::OK);
 
     const auto transmit_velocity = [&arinc_interface](uint8_t label,
@@ -581,8 +678,8 @@ TEST_F(ARINC429SensorInputAdapterTest, MapsGpsPositionAndInertialVelocity) {
     ASSERT_TRUE(source_data->gps_valid);
     ASSERT_TRUE(source_data->state.position_ecef_valid);
     ASSERT_TRUE(source_data->inertial_velocity_valid);
-    EXPECT_NEAR(source_data->state.position.latitude, 40.0, 0.001);
-    EXPECT_NEAR(source_data->state.position.longitude, -74.0, 0.001);
+    EXPECT_NEAR(source_data->state.position.latitude, 40.0009, 2.0e-6);
+    EXPECT_NEAR(source_data->state.position.longitude, -73.9991, 2.0e-6);
     EXPECT_TRUE(std::isfinite(source_data->state.position_x));
     EXPECT_TRUE(std::isfinite(source_data->state.position_y));
     EXPECT_TRUE(std::isfinite(source_data->state.position_z));
@@ -593,6 +690,192 @@ TEST_F(ARINC429SensorInputAdapterTest, MapsGpsPositionAndInertialVelocity) {
 
     ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
     ASSERT_EQ(arinc_interface->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, RejectsIncoherentGPSPositionTransactions) {
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ARINC429Interface::Config config;
+    config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::shared_ptr<ARINC429Interface>(createARINC429Interface(config));
+    ASSERT_NE(bus, nullptr);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("navigation_source", bus),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    const auto acquired = std::chrono::steady_clock::now() -
+        std::chrono::milliseconds{30};
+    ASSERT_EQ(transmitGPSPosition(*bus, 40.0009, -73.9991, acquired, 0,
+                                  std::chrono::milliseconds{0},
+                                  std::chrono::milliseconds{20}),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    const auto rejected = adapter_->getCurrentSensorData();
+    EXPECT_FALSE(rejected.high_precision_gps_position_valid);
+    EXPECT_FALSE(rejected.sensor_data.gps_valid);
+    EXPECT_FALSE(rejected.sensor_data.gps_horizontal_accuracy_valid);
+
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    ASSERT_EQ(bus->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, RequiresOrderedGPSWordsFromOneSDI) {
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ARINC429Interface::Config config;
+    config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::shared_ptr<ARINC429Interface>(createARINC429Interface(config));
+    ASSERT_NE(bus, nullptr);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("navigation_source", bus),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    ap::ARINC429GPSCoordinateComponents latitude;
+    ap::ARINC429GPSCoordinateComponents longitude;
+    ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::encodeLatitude(40.0009, latitude));
+    ASSERT_TRUE(ap::ARINC429GPSCoordinateCodec::encodeLongitude(-73.9991, longitude));
+    const auto transmit_component = [&](uint8_t label, int32_t value, uint8_t sdi) {
+        ARINC429Word word;
+        word.setLabel(label);
+        word.setSDI(sdi);
+        word.setData(ARINC429Interface::encodeIntToARINC429(value));
+        word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+        word.calculateParity();
+        word.timestamp = std::chrono::steady_clock::now();
+        return bus->transmitWord(word);
+    };
+
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LATITUDE_COARSE,
+                                 latitude.whole_degrees, 1), StatusCode::OK);
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LATITUDE_FINE,
+                                 latitude.fractional_counts, 1), StatusCode::OK);
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LONGITUDE_COARSE,
+                                 longitude.whole_degrees, 2), StatusCode::OK);
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LONGITUDE_FINE,
+                                 longitude.fractional_counts, 2), StatusCode::OK);
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LATITUDE_COARSE,
+                                 latitude.whole_degrees, 1), StatusCode::OK);
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LONGITUDE_COARSE,
+                                 longitude.whole_degrees, 1), StatusCode::OK);
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LATITUDE_FINE,
+                                 latitude.fractional_counts, 1), StatusCode::OK);
+    ASSERT_EQ(transmit_component(ap::arinc429_gps_labels::GPS_POSITION_LONGITUDE_FINE,
+                                 longitude.fractional_counts, 1), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    const auto rejected = adapter_->getCurrentSensorData();
+    EXPECT_FALSE(rejected.high_precision_gps_position_valid);
+    EXPECT_FALSE(rejected.sensor_data.gps_valid);
+
+    ASSERT_EQ(transmitGPSPosition(*bus, 40.0009, -73.9991,
+                                  std::chrono::steady_clock::now(), 1),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    const auto accepted = adapter_->getCurrentSensorData();
+    EXPECT_TRUE(accepted.high_precision_gps_position_valid);
+    EXPECT_TRUE(accepted.sensor_data.gps_valid);
+    EXPECT_NEAR(accepted.sensor_data.gps_latitude_deg, 40.0009, 2.0e-6);
+    EXPECT_NEAR(accepted.sensor_data.gps_longitude_deg, -73.9991, 2.0e-6);
+
+    const auto replay_time = std::chrono::steady_clock::now() -
+        std::chrono::milliseconds{20};
+    ASSERT_EQ(transmitGPSPosition(*bus, 39.5, -72.5, replay_time, 1),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    const auto after_replay = adapter_->getCurrentSensorData();
+    EXPECT_TRUE(after_replay.high_precision_gps_position_valid);
+    EXPECT_NEAR(after_replay.sensor_data.gps_latitude_deg, 40.0009, 2.0e-6);
+    EXPECT_NEAR(after_replay.sensor_data.gps_longitude_deg, -73.9991, 2.0e-6);
+
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    ASSERT_EQ(bus->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, LegacyCoordinateWordsDoNotClaimTenMetreAccuracy) {
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ARINC429Interface::Config config;
+    config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::shared_ptr<ARINC429Interface>(createARINC429Interface(config));
+    ASSERT_NE(bus, nullptr);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("navigation_source", bus),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    const uint32_t legacy_first = ARINC429Interface::encodeFloatToARINC429(
+        40.0000F, 1000.0F);
+    const uint32_t legacy_second = ARINC429Interface::encodeFloatToARINC429(
+        40.0009F, 1000.0F);
+    EXPECT_EQ(legacy_first, legacy_second);
+    EXPECT_FLOAT_EQ(ARINC429Interface::decodeARINC429ToFloat(legacy_second, 1000.0F),
+                    40.0F);
+
+    ASSERT_EQ(bus->transmitLabel(
+                  ARINC429Label::PRESENT_POSITION_LATITUDE,
+                  legacy_first),
+              StatusCode::OK);
+    ASSERT_EQ(bus->transmitLabel(
+                  ARINC429Label::PRESENT_POSITION_LONGITUDE,
+                  ARINC429Interface::encodeFloatToARINC429(-74.0F, 1000.0F)),
+              StatusCode::OK);
+    ap::ARINC429GPSWord hpl;
+    hpl.setLabel(ap::arinc429_gps_labels::GPS_HPL);
+    hpl.setProtectionLevels(5.0, 0.0);
+    hpl.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    hpl.calculateParity();
+    ASSERT_EQ(bus->transmitWord(hpl), StatusCode::OK);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    const auto mapping = adapter_->getCurrentSensorData();
+    EXPECT_TRUE(mapping.sensor_data.gps_valid);
+    EXPECT_FALSE(mapping.high_precision_gps_position_valid);
+    EXPECT_FALSE(mapping.sensor_data.gps_horizontal_accuracy_valid);
+    EXPECT_NEAR(mapping.sensor_data.gps_latitude_deg, 40.0, 0.001);
+    EXPECT_NEAR(mapping.sensor_data.gps_longitude_deg, -74.0, 0.001);
+
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    ASSERT_EQ(bus->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, RequiresAccuracyForEveryPrecisionPositionSource) {
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ARINC429Interface::Config config;
+    config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto first_bus = std::shared_ptr<ARINC429Interface>(createARINC429Interface(config));
+    auto second_bus = std::shared_ptr<ARINC429Interface>(createARINC429Interface(config));
+    ASSERT_NE(first_bus, nullptr);
+    ASSERT_NE(second_bus, nullptr);
+    ASSERT_EQ(first_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(second_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("first_navigation", first_bus),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("second_navigation", second_bus),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+    ASSERT_EQ(transmitGPSPosition(*first_bus, 40.0009, -73.9991), StatusCode::OK);
+    ASSERT_EQ(transmitGPSPosition(*second_bus, 40.000901, -73.999099), StatusCode::OK);
+
+    const auto transmit_hpl = [](ARINC429Interface& bus, double hpl_m) {
+        ap::ARINC429GPSWord hpl;
+        hpl.setLabel(ap::arinc429_gps_labels::GPS_HPL);
+        hpl.setProtectionLevels(hpl_m, 0.0);
+        hpl.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+        hpl.calculateParity();
+        return bus.transmitWord(hpl);
+    };
+    ASSERT_EQ(transmit_hpl(*first_bus, 5.0), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    EXPECT_FALSE(adapter_->getCurrentSensorData().sensor_data.gps_horizontal_accuracy_valid);
+
+    ASSERT_EQ(transmit_hpl(*second_bus, 6.0), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    const auto fused = adapter_->getCurrentSensorData();
+    EXPECT_TRUE(fused.high_precision_gps_position_valid);
+    EXPECT_TRUE(fused.sensor_data.gps_horizontal_accuracy_valid);
+    EXPECT_NEAR(fused.sensor_data.gps_horizontal_accuracy_meters, 6.0, 0.01);
+
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    ASSERT_EQ(first_bus->shutdown(), StatusCode::OK);
+    ASSERT_EQ(second_bus->shutdown(), StatusCode::OK);
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, RejectsNonNormalAngularRatesAndPreservesTimestampOrdering) {

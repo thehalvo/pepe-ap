@@ -13,6 +13,12 @@ class AircraftStatePublisher {
 public:
     static constexpr auto maximum_control_state_age = std::chrono::milliseconds(50);
 
+    static TimePoint oldestContributingSample(const SensorData& sample) noexcept;
+
+    static bool isFreshSensorSample(
+        const SensorData& sample,
+        TimePoint now = std::chrono::steady_clock::now()) noexcept;
+
     static bool isFreshForControl(
         const AircraftState& state, TimePoint now = std::chrono::steady_clock::now()) {
         return state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||

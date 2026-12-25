@@ -914,7 +914,6 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     ControlCommands pilot_input;
     const AircraftState nominal_cruise_state = cruise_data.state;
     const double simulated_seconds_per_cycle = 0.2;
-    const auto first_sensor_timestamp = steady_clock::now();
 
     for (int i = 0; i < total_cycles; ++i) {
         // Add very light turbulence and sensor noise
@@ -925,7 +924,8 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
         cruise_data.state.attitude.pitch += noise_dist(random_gen_) * 0.1;
         cruise_data.state.attitude.roll += noise_dist(random_gen_) * 0.1;
         cruise_data.state.attitude.yaw += noise_dist(random_gen_) * 0.05;
-        cruise_data.timestamp = first_sensor_timestamp + milliseconds(i * 20);
+        // The simulated flight clock advances independently of sensor acquisition.
+        cruise_data.timestamp = steady_clock::now();
         cruise_data.state.timestamp = cruise_data.timestamp;
 
         // Update systems

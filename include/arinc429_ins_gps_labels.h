@@ -111,6 +111,20 @@ namespace arinc429_gps_labels {
     constexpr uint8_t GPS_LATITUDE_FINE = 0111;                   // Label 111: GPS Latitude (fine)
     constexpr uint8_t GPS_LONGITUDE_COARSE = 0112;                // Label 112: GPS Longitude (coarse)
     constexpr uint8_t GPS_LONGITUDE_FINE = 0113;                  // Label 113: GPS Longitude (fine)
+    // These project labels carry one ordered four word position transaction.
+    constexpr uint8_t GPS_POSITION_LATITUDE_COARSE = 192;
+    constexpr uint8_t GPS_POSITION_LATITUDE_FINE = 193;
+    constexpr uint8_t GPS_POSITION_LONGITUDE_COARSE = 194;
+    constexpr uint8_t GPS_POSITION_LONGITUDE_FINE = 195;
+    constexpr std::array<uint8_t, 4> GPS_POSITION_WORD_LABELS = {
+        GPS_POSITION_LATITUDE_COARSE,
+        GPS_POSITION_LATITUDE_FINE,
+        GPS_POSITION_LONGITUDE_COARSE,
+        GPS_POSITION_LONGITUDE_FINE};
+    constexpr bool isGPSPositionWordLabel(uint8_t label) {
+        return label >= GPS_POSITION_LATITUDE_COARSE &&
+               label <= GPS_POSITION_LONGITUDE_FINE;
+    }
     constexpr uint8_t GPS_ALTITUDE_HAE = 0076;                    // Label 076: GPS Height Above Ellipsoid
     constexpr uint8_t GPS_ALTITUDE_MSL = 0370;                    // Label 370: GPS Altitude above MSL
     constexpr uint8_t GPS_GEOMETRIC_ALTITUDE = 0371;              // Label 371: GPS Geometric Altitude
@@ -250,6 +264,7 @@ struct ARINC429INSGPSValidityRequirements {
     static constexpr uint32_t MAX_RATE_AGE_MS = 20;
     static constexpr uint32_t MAX_GPS_POSITION_AGE_MS = 200;
     static constexpr uint32_t MAX_GPS_FIX_AGE_MS = 1000;
+    static constexpr uint32_t MAX_POSITION_WORD_SKEW_MS = 20;
 
     // Minimum update rates (Hz) per PR-SIF-01
     static constexpr double MIN_POSITION_RATE_HZ = 10.0;
@@ -361,6 +376,43 @@ struct ARINC429GPSWord : public avionics::ARINC429Word {
     bool isGPSDataValid() const;
     bool isGPSIntegrityValid() const;
     bool isRAIMAvailable() const;
+};
+
+struct ARINC429GPSCoordinateComponents {
+    int32_t whole_degrees{0};
+    int32_t fractional_counts{0};
+};
+
+class ARINC429GPSCoordinateCodec {
+public:
+    using PositionWords = std::array<avionics::ARINC429Word,
+                                     arinc429_gps_labels::GPS_POSITION_WORD_LABELS.size()>;
+    // Fractional values use signed counts with 18 binary places per degree.
+    static constexpr int32_t FRACTIONAL_COUNTS_PER_DEGREE = 1 << 18;
+
+    static bool encodePosition(double latitude_deg, double longitude_deg,
+                               PositionWords& words, uint8_t sdi = 0) noexcept;
+    static bool encodeLatitude(double latitude_deg,
+                               ARINC429GPSCoordinateComponents& components) noexcept;
+    static bool encodeLongitude(double longitude_deg,
+                                ARINC429GPSCoordinateComponents& components) noexcept;
+    static bool decodeLatitude(int32_t whole_degrees,
+                               int32_t fractional_counts,
+                               double& latitude_deg) noexcept;
+    static bool decodeLongitude(int32_t whole_degrees,
+                                int32_t fractional_counts,
+                                double& longitude_deg) noexcept;
+
+private:
+    static bool encode(double coordinate_deg,
+                       double minimum_deg,
+                       double maximum_deg,
+                       ARINC429GPSCoordinateComponents& components) noexcept;
+    static bool decode(int32_t whole_degrees,
+                       int32_t fractional_counts,
+                       double minimum_deg,
+                       double maximum_deg,
+                       double& coordinate_deg) noexcept;
 };
 
 // INS/GPS sensor input adapter interface for IR-SIF-02 compliance

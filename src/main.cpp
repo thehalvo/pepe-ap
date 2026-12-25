@@ -15,6 +15,7 @@
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc_429_interface.h"
 #include "sensor_interface.h"
+#include "sensor_fusion_metadata.h"
 #include "sensor_health_maintenance_interface.h"
 #include "maintenance_computer_interface.h"
 #include "data_fusion.h"
@@ -91,6 +92,30 @@ struct SimulationSensorSource {
     ~SimulationSensorSource() { stop(); }
 };
 
+double simulatedCruiseIndicatedAirspeed(double cruise_knots, double seconds) {
+    constexpr double pi = 3.14159265358979323846;
+    constexpr double speed_frequency = 2.0 * pi / 12.0;
+    return cruise_knots + 2.5 * std::sin(speed_frequency * seconds);
+}
+
+SensorData makeSimulatedCruiseReference(TimePoint timestamp,
+                                        TimePoint simulation_started,
+                                        double cruise_knots) {
+    SensorData reference;
+    const double seconds = std::chrono::duration<double>(
+        timestamp - simulation_started).count();
+    const double indicated_airspeed =
+        simulatedCruiseIndicatedAirspeed(cruise_knots, seconds);
+    reference.timestamp = timestamp;
+    reference.state.timestamp = timestamp;
+    reference.state.airspeed = indicated_airspeed;
+    reference.airspeed_knots = indicated_airspeed;
+    reference.airspeed_valid = true;
+    reference.origin = SensorDataOrigin::DIRECT_SENSOR_CHANNEL;
+    prepareSensorFusionMetadata(reference, "SIMULATED_REFERENCE_INSTRUMENT");
+    return reference;
+}
+
 // Replay a shallow cruise oscillation through the same receiver used by the aircraft.
 // Both buses sample the same trajectory with separate pressure measurement errors.
 StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
@@ -105,7 +130,9 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
     constexpr double height_frequency = 2.0 * pi / 20.0;
     constexpr double latitude = 40.0;
     constexpr double aoa = 3.0;
-    const double ground_speed = cruise_knots + 2.5 * std::sin(speed_frequency * seconds);
+    const double indicated_airspeed =
+        simulatedCruiseIndicatedAirspeed(cruise_knots, seconds);
+    const double ground_speed = indicated_airspeed;
     const double distance_nm = (cruise_knots * seconds +
         2.5 * (1.0 - std::cos(speed_frequency * seconds)) / speed_frequency) / 3600.0;
     const double longitude = std::remainder(
@@ -133,6 +160,10 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
         word.calculateParity();
         return word;
     };
+    ARINC429GPSCoordinateCodec::PositionWords position;
+    if (!ARINC429GPSCoordinateCodec::encodePosition(latitude, longitude, position)) {
+        return StatusCode::INVALID_PARAMETER;
+    }
     ARINC429GPSWord accuracy;
     accuracy.setLabel(arinc429_gps_labels::GPS_HPL);
     accuracy.setProtectionLevels(5.0, 0.0);
@@ -146,8 +177,8 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
 
     constexpr float velocity_scale =
         static_cast<float>(1.0 / ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS);
-    std::array<ARINC429Word, 17> words{{
-        encode::encodeAirspeed(ground_speed + airspeed_error),
+    std::array<ARINC429Word, 19> words{{
+        encode::encodeAirspeed(indicated_airspeed + airspeed_error),
         encode::encodeAltitude(altitude + altitude_error),
         encode::encodeAttitude(pitch, ARINC429Label::PITCH_ANGLE),
         encode::encodeAttitude(0.0, ARINC429Label::ROLL_ANGLE),
@@ -158,8 +189,7 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
         scaledWord(ARINC429Label::ROLL_RATE, 0.0, 1.0F),
         scaledWord(ARINC429Label::YAW_RATE, 0.0, 1.0F),
         scaledWord(ARINC429Label::GROUND_SPEED, ground_speed, 1.0F),
-        scaledWord(ARINC429Label::PRESENT_POSITION_LATITUDE, latitude, 1000.0F),
-        scaledWord(ARINC429Label::PRESENT_POSITION_LONGITUDE, longitude, 1000.0F),
+        position[0], position[1], position[2], position[3],
         accuracy,
         scaledWord(arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY, 0.0, velocity_scale),
         scaledWord(arinc429_ins_labels::INS_EAST_WEST_VELOCITY, ground_speed, velocity_scale),
@@ -205,8 +235,7 @@ bool waitForSensorInputReady(
             const auto& sample = (*acquisition)[index];
             return sample.fusion_metadata.valid &&
                    sample.fusion_metadata.source_id == source_ids[index] &&
-                   sample.timestamp != TimePoint{} && now >= sample.timestamp &&
-                   now - sample.timestamp < FlightControlComputer::maximum_publication_age;
+                   AircraftStatePublisher::isFreshSensorSample(sample, now);
         };
         const bool independent_sources_ready = acquisition &&
             acquisition->size() == source_ids.size() && source_ready(0) && source_ready(1);
@@ -1048,24 +1077,32 @@ int main(int argc, char** argv) {
             std::chrono::duration<double>(1.0 / application_update_rate_hz));
 
     SimulationSensorSource simulation_source;
+    TimePoint simulation_started{};
+    double simulation_cruise_knots = 0.0;
     if (simulation_mode) {
+        const auto& limits = aircraft_config.envelope_limits;
+        simulation_cruise_knots =
+            0.5 * (limits.min_speed_knots.soft_limit +
+                   limits.max_speed_knots.soft_limit);
+        simulation_started = std::chrono::steady_clock::now();
         simulation_source.running.store(true);
         try {
             simulation_source.worker = std::thread([&]() {
 #if defined(__APPLE__)
                 pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-                const auto& limits = aircraft_config.envelope_limits;
-                const double cruise = 0.5 * (limits.min_speed_knots.soft_limit +
-                                             limits.max_speed_knots.soft_limit);
-                const auto started = std::chrono::steady_clock::now();
-                auto next_transmission = started;
+                auto next_transmission = simulation_started;
                 while (simulation_source.running.load()) {
                     const auto acquired = std::chrono::steady_clock::now();
-                    const double seconds = std::chrono::duration<double>(acquired - started).count();
-                    if (transmitSimulatedCruiseSample(*primary_sensor_bus, acquired, seconds, cruise, false) !=
+                    const double seconds = std::chrono::duration<double>(
+                        acquired - simulation_started).count();
+                    if (transmitSimulatedCruiseSample(
+                            *primary_sensor_bus, acquired, seconds,
+                            simulation_cruise_knots, false) !=
                             StatusCode::OK ||
-                        transmitSimulatedCruiseSample(*secondary_sensor_bus, acquired, seconds, cruise, true) !=
+                        transmitSimulatedCruiseSample(
+                            *secondary_sensor_bus, acquired, seconds,
+                            simulation_cruise_knots, true) !=
                             StatusCode::OK) {
                         std::cerr << "ARINC sensor source transmission failed" << std::endl;
                         AP_LOG_ERROR(Subsystem::GENERAL, "ARINC sensor source transmission failed");
@@ -1105,7 +1142,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    constexpr auto maximum_fusion_pipeline_age = FlightControlComputer::maximum_publication_age;
     const auto collect_independent_fusion_inputs = [&](const auto& acquisition) {
         std::vector<DataFusionManager::SensorChannelInput> source_inputs;
         if (!acquisition || acquisition->size() != fusion_source_ids.size()) return source_inputs;
@@ -1120,8 +1156,8 @@ int main(int argc, char** argv) {
             channel.sensor_data = (*acquisition)[index];
             const auto& sample = channel.sensor_data;
             if (sample.fusion_metadata.source_id != source_id) return decltype(source_inputs){};
-            channel.valid = sample.fusion_metadata.valid && sample.timestamp != TimePoint{} &&
-                now >= sample.timestamp && now - sample.timestamp < maximum_fusion_pipeline_age;
+            channel.valid = sample.fusion_metadata.valid &&
+                AircraftStatePublisher::isFreshSensorSample(sample, now);
             source_inputs.push_back(std::move(channel));
         }
         return source_inputs;
@@ -1129,7 +1165,25 @@ int main(int argc, char** argv) {
     // The fusion task is the only writer. Pair its publication with the
     // exact bus samples used by that update before readers can consume it.
     const auto publish_control_state = [&](const auto& inputs, const auto& acquisition) {
-        const auto status = data_fusion->updateWithIndependentSources(inputs);
+        SensorData simulated_reference;
+        const SensorData* accuracy_reference = nullptr;
+        if (simulation_mode) {
+            TimePoint reference_timestamp{};
+            for (const auto& input : inputs) {
+                if (input.valid && input.sensor_data.timestamp > reference_timestamp) {
+                    reference_timestamp = input.sensor_data.timestamp;
+                }
+            }
+            if (reference_timestamp != TimePoint{} &&
+                reference_timestamp >= simulation_started) {
+                simulated_reference = makeSimulatedCruiseReference(
+                    reference_timestamp, simulation_started,
+                    simulation_cruise_knots);
+                accuracy_reference = &simulated_reference;
+            }
+        }
+        const auto status = data_fusion->updateWithIndependentSources(
+            inputs, accuracy_reference);
         if (status != StatusCode::OK) {
             return status;
         }
@@ -1137,11 +1191,14 @@ int main(int argc, char** argv) {
         if (!publication) {
             return StatusCode::ERROR_INVALID_STATE;
         }
+        if (!AircraftStatePublisher::isFreshForControl(
+                publication->state, publication->published_at)) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
         return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, acquisition);
     };
     const auto initial_acquisition = arinc_sensor_adapter->getValidatedAcquisition();
     const auto initial_fusion_inputs = collect_independent_fusion_inputs(initial_acquisition);
-    const auto initial_fusion_time = std::chrono::steady_clock::now();
     bool initial_fusion_inputs_fresh = initial_fusion_inputs.size() == 2;
     TimePoint initial_fusion_timestamp{};
     for (const auto& channel : initial_fusion_inputs) {
@@ -1151,11 +1208,6 @@ int main(int argc, char** argv) {
                 initial_fusion_timestamp, channel.sensor_data.timestamp);
         }
     }
-    initial_fusion_inputs_fresh = initial_fusion_inputs_fresh &&
-        initial_fusion_timestamp != TimePoint() &&
-        initial_fusion_time >= initial_fusion_timestamp &&
-        initial_fusion_time - initial_fusion_timestamp <
-            maximum_fusion_pipeline_age;
     const StatusCode initial_fusion_status = initial_fusion_inputs_fresh
         ? publish_control_state(initial_fusion_inputs, initial_acquisition)
         : StatusCode::ERROR_TIMING_VIOLATION;
@@ -1200,15 +1252,8 @@ int main(int argc, char** argv) {
             }
 
             last_fused_sensor_timestamp = newest_source_timestamp;
-            const auto fusion_start_time = std::chrono::steady_clock::now();
-            const bool input_is_fresh =
-                newest_source_timestamp != TimePoint() &&
-                fusion_start_time >= newest_source_timestamp &&
-                fusion_start_time - newest_source_timestamp <
-                    maximum_fusion_pipeline_age;
-            const StatusCode fusion_status = input_is_fresh
-                ? publish_control_state(source_inputs, acquisition)
-                : StatusCode::ERROR_TIMING_VIOLATION;
+            const StatusCode fusion_status =
+                publish_control_state(source_inputs, acquisition);
 
             if (fusion_status != previous_fusion_status) {
                 if (fusion_status != StatusCode::OK) {
@@ -1217,17 +1262,6 @@ int main(int argc, char** argv) {
                                      std::to_string(static_cast<int>(fusion_status)));
                 }
                 previous_fusion_status = fusion_status;
-            }
-
-            if (fusion_status == StatusCode::OK) {
-                const auto fusion_completion_time =
-                    std::chrono::steady_clock::now();
-                if (fusion_completion_time < newest_source_timestamp ||
-                    fusion_completion_time - newest_source_timestamp >=
-                        maximum_fusion_pipeline_age) {
-                    AP_LOG_CRITICAL(Subsystem::GENERAL,
-                                    "Scheduled fused state exceeded the 50 ms sensor pipeline limit");
-                }
             }
         }, initial_fusion_timestamp);
     if (fusion_task_registration != TaskRegistrationStatus::SUCCESS) {
@@ -1388,7 +1422,9 @@ int main(int argc, char** argv) {
                     ", actuator_fault_mask=" + std::to_string(delivery.actuator_fault_mask) +
                     ", input_sequence=" + std::to_string(delivery.input_sequence) +
                     ", last_publication_age_ms=" + std::to_string(
-                        last_publication ? elapsed_ms(last_publication->state.timestamp) : -1.0) +
+                        last_publication
+                            ? elapsed_ms(last_publication->state.oldest_contributing_sample)
+                            : -1.0) +
                     ", accepted_sensor_hz=" +
                         std::to_string(arinc_sensor_adapter->getCurrentUpdateRateHz()) +
                     ", safe_state_condition=" +

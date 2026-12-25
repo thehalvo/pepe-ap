@@ -247,6 +247,29 @@ TEST_F(TimeSynchronizationTest, DataCombinationWeighting) {
               sync_data.fused_data.fusion_metadata.contributing_sources.end());
 }
 
+TEST_F(TimeSynchronizationTest, PreservesTheOldestSelectedAcquisitionTime) {
+    RecordProperty("requirements", "PR-SIF-04 FR-SIF-05");
+    ASSERT_EQ(StatusCode::OK, sync_manager_->registerSensor("air_data_1", 40.0));
+    ASSERT_EQ(StatusCode::OK, sync_manager_->registerSensor("inertial_1", 50.0));
+
+    const auto base_time = std::chrono::steady_clock::now();
+    auto air_data = createTestSensorData("air_data_1", base_time);
+    air_data.data.state.oldest_contributing_sample =
+        base_time - std::chrono::milliseconds(15);
+    auto inertial_data = createTestSensorData(
+        "inertial_1", base_time + std::chrono::milliseconds(5));
+
+    ASSERT_EQ(StatusCode::OK, sync_manager_->addSensorData(air_data));
+    ASSERT_EQ(StatusCode::OK, sync_manager_->addSensorData(inertial_data));
+    const auto synchronized = sync_manager_->getSynchronizedData(base_time);
+
+    ASSERT_TRUE(synchronized.sync_quality_acceptable);
+    EXPECT_EQ(synchronized.fused_data.timestamp,
+              base_time + std::chrono::milliseconds(5));
+    EXPECT_EQ(synchronized.fused_data.state.oldest_contributing_sample,
+              base_time - std::chrono::milliseconds(15));
+}
+
 TEST_F(TimeSynchronizationTest, CircularYawFusionAtWrapBoundary) {
     ASSERT_EQ(StatusCode::OK, sync_manager_->registerSensor("sensor_1", 40.0));
     ASSERT_EQ(StatusCode::OK, sync_manager_->registerSensor("sensor_2", 40.0));

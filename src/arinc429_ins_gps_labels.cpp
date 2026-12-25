@@ -290,6 +290,97 @@ void ARINC429GPSWord::setGPSLatitudeDeg(double lat_deg) {
     setData(static_cast<uint32_t>(encoded) & 0xFFFFF);
 }
 
+bool ARINC429GPSCoordinateCodec::encodePosition(
+    double latitude_deg, double longitude_deg, PositionWords& words, uint8_t sdi) noexcept {
+    ARINC429GPSCoordinateComponents latitude;
+    ARINC429GPSCoordinateComponents longitude;
+    if (sdi > 3 || !encodeLatitude(latitude_deg, latitude) ||
+        !encodeLongitude(longitude_deg, longitude)) {
+        return false;
+    }
+    const std::array<int32_t, 4> values{
+        latitude.whole_degrees, latitude.fractional_counts,
+        longitude.whole_degrees, longitude.fractional_counts};
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        auto& word = words[i];
+        word = {};
+        word.setLabel(arinc429_gps_labels::GPS_POSITION_WORD_LABELS[i]);
+        word.setSDI(sdi);
+        word.setData(avionics::ARINC429Interface::encodeIntToARINC429(values[i]));
+        word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+        word.calculateParity();
+    }
+    return true;
+}
+
+bool ARINC429GPSCoordinateCodec::encode(
+    double coordinate_deg,
+    double minimum_deg,
+    double maximum_deg,
+    ARINC429GPSCoordinateComponents& components) noexcept {
+    if (!std::isfinite(coordinate_deg) || coordinate_deg < minimum_deg ||
+        coordinate_deg > maximum_deg) {
+        return false;
+    }
+
+    const int64_t total_counts = std::llround(
+        coordinate_deg * FRACTIONAL_COUNTS_PER_DEGREE);
+    components.whole_degrees = static_cast<int32_t>(
+        total_counts / FRACTIONAL_COUNTS_PER_DEGREE);
+    components.fractional_counts = static_cast<int32_t>(
+        total_counts % FRACTIONAL_COUNTS_PER_DEGREE);
+    return true;
+}
+
+bool ARINC429GPSCoordinateCodec::decode(
+    int32_t whole_degrees,
+    int32_t fractional_counts,
+    double minimum_deg,
+    double maximum_deg,
+    double& coordinate_deg) noexcept {
+    if (whole_degrees < minimum_deg || whole_degrees > maximum_deg ||
+        fractional_counts <= -FRACTIONAL_COUNTS_PER_DEGREE ||
+        fractional_counts >= FRACTIONAL_COUNTS_PER_DEGREE ||
+        (whole_degrees > 0 && fractional_counts < 0) ||
+        (whole_degrees < 0 && fractional_counts > 0)) {
+        return false;
+    }
+
+    const double decoded = static_cast<double>(whole_degrees) +
+        static_cast<double>(fractional_counts) / FRACTIONAL_COUNTS_PER_DEGREE;
+    if (!std::isfinite(decoded) || decoded < minimum_deg || decoded > maximum_deg) {
+        return false;
+    }
+    coordinate_deg = decoded;
+    return true;
+}
+
+bool ARINC429GPSCoordinateCodec::encodeLatitude(
+    double latitude_deg,
+    ARINC429GPSCoordinateComponents& components) noexcept {
+    return encode(latitude_deg, -90.0, 90.0, components);
+}
+
+bool ARINC429GPSCoordinateCodec::encodeLongitude(
+    double longitude_deg,
+    ARINC429GPSCoordinateComponents& components) noexcept {
+    return encode(longitude_deg, -180.0, 180.0, components);
+}
+
+bool ARINC429GPSCoordinateCodec::decodeLatitude(
+    int32_t whole_degrees,
+    int32_t fractional_counts,
+    double& latitude_deg) noexcept {
+    return decode(whole_degrees, fractional_counts, -90.0, 90.0, latitude_deg);
+}
+
+bool ARINC429GPSCoordinateCodec::decodeLongitude(
+    int32_t whole_degrees,
+    int32_t fractional_counts,
+    double& longitude_deg) noexcept {
+    return decode(whole_degrees, fractional_counts, -180.0, 180.0, longitude_deg);
+}
+
 void ARINC429GPSWord::setGPSLongitudeDeg(double lon_deg) {
     while (lon_deg < -180.0) lon_deg += 360.0;
     while (lon_deg > 180.0) lon_deg -= 360.0;

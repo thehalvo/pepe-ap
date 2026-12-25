@@ -273,12 +273,17 @@ StatusCode DataFusionManager::initialize() {
     independent_sources_ = {};
     state_publisher_.reset();
     cross_validation_metrics_ = CrossValidationMetrics{};
+    airspeed_accuracy_metrics_ = AirspeedAccuracyMetrics{};
     
     return all_initialized ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }
 
-StatusCode DataFusionManager::update(const SensorData& sensor_data) {
+StatusCode DataFusionManager::update(const SensorData& sensor_data,
+                                     const SensorData* accuracy_reference) {
     auto update_start = std::chrono::steady_clock::now();
+    if (!AircraftStatePublisher::isFreshSensorSample(sensor_data, update_start)) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
     SensorData rejected_sensor_data;
     const SensorData* fusion_input = &sensor_data;
     if (hasGPSAccuracyViolation(sensor_data)) {
@@ -329,17 +334,21 @@ StatusCode DataFusionManager::update(const SensorData& sensor_data) {
     const auto filters_complete = std::chrono::steady_clock::now();
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
-    combined_state.oldest_contributing_sample = fusion_input->timestamp;
+    combined_state.timestamp = fusion_input->timestamp;
+    combined_state.oldest_contributing_sample =
+        AircraftStatePublisher::oldestContributingSample(*fusion_input);
     SensorFusionMetadata fused_metadata = metadataForSensorData(
         *fusion_input, {}, fusion_input->timestamp);
     applyStateQuality(fused_metadata, combined_state);
     fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
 
-    return validateAndPublish(combined_state, fused_metadata, states, update_start, filters_complete);
+    return validateAndPublish(combined_state, fused_metadata, states, update_start,
+                              filters_complete, 0.0, accuracy_reference);
 }
 
 StatusCode DataFusionManager::updateWithIndependentSources(
-    const std::vector<SensorChannelInput>& source_inputs) {
+    const std::vector<SensorChannelInput>& source_inputs,
+    const SensorData* accuracy_reference) {
     const auto update_start = std::chrono::steady_clock::now();
     std::array<bool, 2> accepted_sources{};
     const bool bus_probes = std::any_of(source_inputs.begin(), source_inputs.end(),
@@ -397,10 +406,19 @@ StatusCode DataFusionManager::updateWithIndependentSources(
         const auto& channel = *channels[i];
         const auto& id = channel.sensor_data.fusion_metadata.source_id;
         if (!channel.valid || (!id.empty() && id != channel.source_id) ||
-            (i < configured_weights.size() && configured_weights[i] <= 0.0) ||
-            (bus_probes && AircraftStatePublisher::validateControlSource(
-                channel.sensor_data, channel.source_id, update_start) != StatusCode::OK)) {
+            (i < configured_weights.size() && configured_weights[i] <= 0.0)) {
             first_filter_error = StatusCode::ERROR_SENSOR_FAILURE;
+            continue;
+        }
+        if (bus_probes) {
+            const auto status = AircraftStatePublisher::validateControlSource(
+                channel.sensor_data, channel.source_id, update_start);
+            if (status != StatusCode::OK) {
+                first_filter_error = status;
+                continue;
+            }
+        } else if (!AircraftStatePublisher::isFreshSensorSample(channel.sensor_data, update_start)) {
+            first_filter_error = StatusCode::ERROR_TIMING_VIOLATION;
             continue;
         }
         auto& input = prepared_inputs[i].emplace(channel.sensor_data);
@@ -556,7 +574,8 @@ StatusCode DataFusionManager::updateWithIndependentSources(
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     combined_state.timestamp = accepted_inputs.front().timestamp;
-    combined_state.oldest_contributing_sample = combined_state.timestamp;
+    combined_state.oldest_contributing_sample =
+        AircraftStatePublisher::oldestContributingSample(accepted_inputs.front());
     if (bus_probes) {
         applyBusSensorStatus(combined_state, channels, accepted_sources);
     }
@@ -564,8 +583,9 @@ StatusCode DataFusionManager::updateWithIndependentSources(
     SensorFusionMetadata fused_metadata;
     for (const SensorData& input : accepted_inputs) {
         combined_state.timestamp = std::max(combined_state.timestamp, input.timestamp);
-        combined_state.oldest_contributing_sample =
-            std::min(combined_state.oldest_contributing_sample, input.timestamp);
+        combined_state.oldest_contributing_sample = std::min(
+            combined_state.oldest_contributing_sample,
+            AircraftStatePublisher::oldestContributingSample(input));
         SensorData normalized_input = input;
         prepareSensorFusionMetadata(normalized_input);
         mergeSensorFusionMetadata(fused_metadata,
@@ -588,7 +608,8 @@ StatusCode DataFusionManager::updateWithIndependentSources(
     fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
 
     const StatusCode publication_status = validateAndPublish(
-        combined_state, fused_metadata, states, update_start, filters_complete);
+        combined_state, fused_metadata, states, update_start, filters_complete,
+        0.0, accuracy_reference);
     if (publication_status == StatusCode::OK && dual) {
         const bool accepted_pair = accepted_sources[0] && accepted_sources[1];
         for (size_t i = 0; i < history.size(); ++i) {
@@ -612,34 +633,56 @@ StatusCode DataFusionManager::validateAndPublish(
     const std::vector<AircraftState>& states,
     TimePoint update_start,
     TimePoint filters_complete,
-    double synchronization_offset_ms) {
+    double synchronization_offset_ms,
+    const SensorData* accuracy_reference) {
     const auto fusion_complete = std::chrono::steady_clock::now();
     auto cross_validation = performCrossValidation(states);
     const auto cross_check_complete = std::chrono::steady_clock::now();
     cross_validation.filters_consistent = cross_validation.filters_consistent &&
-        validateAccuracyRequirements(combined_state, states);
+        validateFilterConsistencyRequirements(combined_state, states);
+    auto airspeed_accuracy = validateAirspeedAccuracy(
+        combined_state, metadata, accuracy_reference);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         cross_validation_metrics_ = cross_validation;
+        airspeed_accuracy.validation_count =
+            airspeed_accuracy_metrics_.validation_count;
+        airspeed_accuracy.violation_count =
+            airspeed_accuracy_metrics_.violation_count;
+        if (airspeed_accuracy.status == AirspeedAccuracyStatus::WITHIN_TOLERANCE ||
+            airspeed_accuracy.status == AirspeedAccuracyStatus::OUTSIDE_TOLERANCE) {
+            ++airspeed_accuracy.validation_count;
+            if (airspeed_accuracy.status == AirspeedAccuracyStatus::OUTSIDE_TOLERANCE) {
+                ++airspeed_accuracy.violation_count;
+            }
+        }
+        airspeed_accuracy_metrics_ = airspeed_accuracy;
     }
     const auto accuracy_complete = std::chrono::steady_clock::now();
 
     using DurationMs = std::chrono::duration<double, std::milli>;
     const double processing_latency =
         DurationMs(accuracy_complete - update_start).count();
-    const double latency = processing_latency + synchronization_offset_ms;
-    if (latency >= 50.0) {
-        std::cerr << "Data fusion missed the 50 ms deadline. Total " << latency
+    const bool valid_contributing_timestamp =
+        combined_state.oldest_contributing_sample != TimePoint{} &&
+        combined_state.oldest_contributing_sample <= combined_state.timestamp &&
+        combined_state.timestamp <= accuracy_complete;
+    const double pipeline_latency = valid_contributing_timestamp
+        ? DurationMs(accuracy_complete - combined_state.oldest_contributing_sample).count()
+        : std::numeric_limits<double>::infinity();
+    if (!AircraftStatePublisher::isFreshForControl(combined_state, accuracy_complete)) {
+        std::cerr << "Data fusion missed the 50 ms deadline. Total " << pipeline_latency
                   << " ms. Input and filters " << DurationMs(filters_complete - update_start).count()
                   << " ms. State fusion " << DurationMs(fusion_complete - filters_complete).count()
                   << " ms. Cross validation " << DurationMs(cross_check_complete - fusion_complete).count()
                   << " ms. Accuracy validation " << DurationMs(accuracy_complete - cross_check_complete).count()
+                  << " ms. Processing " << processing_latency
                   << " ms. Synchronization offset " << synchronization_offset_ms
                   << " ms." << std::endl;
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
-    if (latency > 40.0) {
-        std::cerr << "Data fusion approaching the 50 ms deadline at " << latency << " ms." << std::endl;
+    if (pipeline_latency > 40.0) {
+        std::cerr << "Data fusion approaching the 50 ms deadline at " << pipeline_latency << " ms." << std::endl;
     }
     if (!cross_validation.filters_consistent) {
         std::cerr << "Data fusion rejected inconsistent filters. Maximum differences were "
@@ -648,10 +691,19 @@ StatusCode DataFusionManager::validateAndPublish(
                   << cross_validation.max_velocity_disagreement << " m/s." << std::endl;
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
+    if (airspeed_accuracy.status == AirspeedAccuracyStatus::OUTSIDE_TOLERANCE) {
+        std::cerr << "Data fusion rejected an airspeed accuracy error of "
+                  << *airspeed_accuracy.absolute_error_knots
+                  << " knots against independent reference "
+                  << airspeed_accuracy.reference_source_id << "." << std::endl;
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
     return state_publisher_.publish(combined_state, metadata);
 }
 
-StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data) {
+StatusCode DataFusionManager::updateWithSynchronizedData(
+    const SynchronizedSensorData& synchronized_data,
+    const SensorData* accuracy_reference) {
     const auto update_start = std::chrono::steady_clock::now();
     if (!std::isfinite(synchronized_data.max_time_offset_ms) ||
         synchronized_data.max_time_offset_ms < 0.0 ||
@@ -660,6 +712,23 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     }
     if (!synchronized_data.sync_quality_acceptable) {
         return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    if (!AircraftStatePublisher::isFreshSensorSample(
+            synchronized_data.fused_data, update_start)) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    TimePoint oldest = AircraftStatePublisher::oldestContributingSample(
+        synchronized_data.fused_data);
+    if (synchronized_data.fused_data.state.oldest_contributing_sample == TimePoint{} &&
+        synchronized_data.max_time_offset_ms > 0.0) {
+        // External synchronizers may supply only a bound on the sample times.
+        const auto offset = std::chrono::ceil<TimePoint::duration>(
+            std::chrono::duration<double, std::milli>(synchronized_data.max_time_offset_ms));
+        const auto target = synchronized_data.sync_timestamp;
+        if (target <= update_start - AircraftStatePublisher::maximum_control_state_age + offset) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        oldest = std::min(oldest, target - offset);
     }
     if (synchronized_data.max_time_offset_ms > 5.0) {
         std::cerr << "Time synchronization offset was "
@@ -713,7 +782,8 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     // Combine states from all valid filters
     AircraftState combined_state = combineStates(states, weights);
     combined_state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
-    combined_state.oldest_contributing_sample = fusion_input->timestamp;
+    combined_state.timestamp = fusion_input->timestamp;
+    combined_state.oldest_contributing_sample = oldest;
     SensorFusionMetadata fused_metadata = metadataForSensorData(
         *fusion_input,
         synchronized_data.contributing_sensors,
@@ -722,7 +792,8 @@ StatusCode DataFusionManager::updateWithSynchronizedData(const SynchronizedSenso
     fused_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     
     return validateAndPublish(combined_state, fused_metadata, states, update_start,
-                              filters_complete, synchronized_data.max_time_offset_ms);
+                              filters_complete, synchronized_data.max_time_offset_ms,
+                              accuracy_reference);
 }
 
 AircraftState DataFusionManager::getFusedState() const {
@@ -1282,10 +1353,68 @@ DataFusionManager::CrossValidationMetrics DataFusionManager::getCrossValidationM
     return cross_validation_metrics_;
 }
 
-bool DataFusionManager::validateAccuracyRequirements(
+DataFusionManager::AirspeedAccuracyMetrics
+DataFusionManager::getAirspeedAccuracyMetrics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return airspeed_accuracy_metrics_;
+}
+
+DataFusionManager::AirspeedAccuracyMetrics
+DataFusionManager::validateAirspeedAccuracy(
+    const AircraftState& fused_state,
+    const SensorFusionMetadata& fused_metadata,
+    const SensorData* reference) const {
+    AirspeedAccuracyMetrics metrics;
+    metrics.timestamp = std::chrono::steady_clock::now();
+    if (!reference) {
+        return metrics;
+    }
+
+    const auto reference_assessment = SensorAccuracyValidation::assessReferenceSample(
+        *reference, fused_metadata, fused_state.timestamp, metrics.timestamp);
+    metrics.reference_source_id = reference_assessment.source_id;
+    if (reference_assessment.status != SensorAccuracyValidation::ReferenceStatus::VALID) {
+        switch (reference_assessment.status) {
+            case SensorAccuracyValidation::ReferenceStatus::INVALID:
+                metrics.status = AirspeedAccuracyStatus::INVALID_REFERENCE;
+                break;
+            case SensorAccuracyValidation::ReferenceStatus::STALE:
+                metrics.status = AirspeedAccuracyStatus::STALE_REFERENCE;
+                break;
+            case SensorAccuracyValidation::ReferenceStatus::NON_INDEPENDENT:
+                metrics.status = AirspeedAccuracyStatus::NON_INDEPENDENT_REFERENCE;
+                break;
+            case SensorAccuracyValidation::ReferenceStatus::UNAVAILABLE:
+            case SensorAccuracyValidation::ReferenceStatus::VALID:
+                metrics.status = AirspeedAccuracyStatus::INVALID_REFERENCE;
+                break;
+        }
+        return metrics;
+    }
+
+    if (!reference->airspeed_valid || !std::isfinite(reference->state.airspeed) ||
+        reference->state.airspeed < 40.0 || reference->state.airspeed > 500.0 ||
+        !std::isfinite(fused_state.airspeed)) {
+        metrics.status = AirspeedAccuracyStatus::INVALID_REFERENCE;
+        return metrics;
+    }
+
+    metrics.fused_airspeed_knots = fused_state.airspeed;
+    metrics.reference_airspeed_knots = reference->state.airspeed;
+    metrics.absolute_error_knots =
+        std::abs(fused_state.airspeed - reference->state.airspeed);
+    metrics.status = *metrics.absolute_error_knots <=
+        SensorAccuracyValidation::AIRSPEED_ACCURACY_TOLERANCE_KNOTS
+        ? AirspeedAccuracyStatus::WITHIN_TOLERANCE
+        : AirspeedAccuracyStatus::OUTSIDE_TOLERANCE;
+    return metrics;
+}
+
+bool DataFusionManager::validateFilterConsistencyRequirements(
     const AircraftState& fused_state,
     const std::vector<AircraftState>& individual_states) const {
-    static constexpr double AIRSPEED_TOLERANCE_KNOTS = 3.0;  // ±3 knots per Section 3.2
+    static constexpr double AIRSPEED_CONSISTENCY_TOLERANCE_KNOTS =
+        SensorAccuracyValidation::AIRSPEED_ACCURACY_TOLERANCE_KNOTS;
     static constexpr double GPS_POSITION_TOLERANCE_METERS = 10.0;  // ±10m per Section 3.2
     static constexpr double ATTITUDE_TOLERANCE_DEGREES = 0.5;
     static constexpr double HEADING_TOLERANCE_DEGREES = 1.0;
@@ -1294,14 +1423,16 @@ bool DataFusionManager::validateAccuracyRequirements(
         return false;
     }
 
-    bool accuracy_valid = true;
+    bool consistency_valid = true;
     for (const auto& state : individual_states) {
-        const double airspeed_error = std::abs(fused_state.airspeed - state.airspeed);
-        if (airspeed_error > AIRSPEED_TOLERANCE_KNOTS) {
-            std::cerr << "WARNING: Fused airspeed accuracy violation: " << airspeed_error
-                      << " knots exceeds ±" << AIRSPEED_TOLERANCE_KNOTS
-                      << " knots tolerance" << std::endl;
-            accuracy_valid = false;
+        const double airspeed_disagreement =
+            std::abs(fused_state.airspeed - state.airspeed);
+        if (airspeed_disagreement > AIRSPEED_CONSISTENCY_TOLERANCE_KNOTS) {
+            std::cerr << "WARNING: Fused airspeed disagrees with a filter estimate by "
+                      << airspeed_disagreement << " knots, exceeding the "
+                      << AIRSPEED_CONSISTENCY_TOLERANCE_KNOTS
+                      << " knot consistency bound" << std::endl;
+            consistency_valid = false;
         }
 
         const double altitude_error_m =
@@ -1311,7 +1442,7 @@ bool DataFusionManager::validateAccuracyRequirements(
                       << altitude_error_m << " meters exceeds ±"
                       << GPS_POSITION_TOLERANCE_METERS << " meters tolerance"
                       << std::endl;
-            accuracy_valid = false;
+            consistency_valid = false;
         }
 
         if (fused_state.position_x != 0.0 || fused_state.position_y != 0.0 ||
@@ -1324,7 +1455,7 @@ bool DataFusionManager::validateAccuracyRequirements(
                           << horizontal_error << " meters exceeds ±"
                           << GPS_POSITION_TOLERANCE_METERS << " meters tolerance"
                           << std::endl;
-                accuracy_valid = false;
+                consistency_valid = false;
             }
         }
 
@@ -1343,7 +1474,7 @@ bool DataFusionManager::validateAccuracyRequirements(
                       << pitch_error << " deg, roll: " << roll_error
                       << " deg. Tolerance: " << ATTITUDE_TOLERANCE_DEGREES
                       << " deg." << std::endl;
-            accuracy_valid = false;
+            consistency_valid = false;
         }
         if (yaw_error > HEADING_TOLERANCE_DEGREES ||
             heading_error > HEADING_TOLERANCE_DEGREES) {
@@ -1351,7 +1482,7 @@ bool DataFusionManager::validateAccuracyRequirements(
                       << yaw_error << " deg, heading: " << heading_error
                       << " deg. Tolerance: " << HEADING_TOLERANCE_DEGREES
                       << " deg." << std::endl;
-            accuracy_valid = false;
+            consistency_valid = false;
         }
     }
     
@@ -1368,7 +1499,7 @@ bool DataFusionManager::validateAccuracyRequirements(
         std::cerr << "WARNING: Fused attitude outside normal range - Pitch: " << fused_state.attitude.pitch 
                   << "°, Roll: " << fused_state.attitude.roll << "°" << std::endl;
     }
-    return accuracy_valid;
+    return consistency_valid;
 }
 
 } // namespace ap

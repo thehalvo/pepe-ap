@@ -25,6 +25,11 @@ bool freshBusSample(TimePoint timestamp, TimePoint now,
            now - timestamp <= effective_timeout;
 }
 
+bool freshRateMeasurement(TimePoint timestamp, TimePoint now) {
+    return timestamp != TimePoint{} && timestamp <= now &&
+           timestamp > now - SensorInterface::MAX_RATE_SAMPLE_AGE;
+}
+
 
 struct AirDataDriverSample {
     std::string sensor_id;
@@ -200,12 +205,19 @@ SensorInterface::SensorInterface()
     performance_metrics_.timing_compliance = false;
     performance_metrics_.accuracy_compliance = false;
     performance_metrics_.max_airspeed_error_knots = 0.0;
+    performance_metrics_.airspeed_consensus_available = false;
+    performance_metrics_.airspeed_consensus_compliance = false;
+    performance_metrics_.max_airspeed_disagreement_knots = 0.0;
     performance_metrics_.max_position_error_m = 0.0;
     performance_metrics_.accuracy_measurement_available = false;
     performance_metrics_.airspeed_accuracy_measurement_available = false;
     performance_metrics_.position_accuracy_measurement_available = false;
     performance_metrics_.reference_accuracy_measurement_available = false;
     performance_metrics_.reference_accuracy_compliance = false;
+    performance_metrics_.accuracy_reference_status =
+        SensorAccuracyValidation::ReferenceStatus::UNAVAILABLE;
+    performance_metrics_.airspeed_accuracy_measurement_timestamp = TimePoint{};
+    performance_metrics_.validated_airspeed_knots.reset();
     performance_metrics_.reference_accuracy_validation_count = 0;
     performance_metrics_.reference_accuracy_violation_count = 0;
     performance_metrics_.accuracy_reference_source_id.clear();
@@ -442,7 +454,6 @@ StatusCode SensorInterface::update() {
 
     auto update_start_time = std::chrono::steady_clock::now();
     
-    bool rate_compliant = true;
     bool raw_sensor_data_valid = true;
     bool reference_accuracy_failed = false;
     std::optional<SensorData> active_reference_data;
@@ -476,9 +487,7 @@ StatusCode SensorInterface::update() {
         auto single_sensor_start = std::chrono::steady_clock::now();
 
         // Read the sensor
-        sensor->read();
-
-        const bool sensor_valid = sensor->isValid();
+        const bool sensor_valid = sensor->read() == StatusCode::OK && sensor->isValid();
         AirDataDriverSample driver_sample;
         driver_sample.sensor_id = sensor->getName();
         driver_sample.timestamp = sensor->getLastUpdateTime();
@@ -554,9 +563,7 @@ StatusCode SensorInterface::update() {
         auto single_sensor_start = std::chrono::steady_clock::now();
 
         // Read the sensor
-        sensor->read();
-
-        const bool sensor_valid = sensor->isValid();
+        const bool sensor_valid = sensor->read() == StatusCode::OK && sensor->isValid();
         InertialDriverSample driver_sample;
         driver_sample.sensor_id = sensor->getName();
         driver_sample.timestamp = sensor->getLastUpdateTime();
@@ -1146,6 +1153,59 @@ StatusCode SensorInterface::update() {
     record_driver_fusion(ny);
     record_driver_fusion(nz);
 
+    std::optional<std::chrono::steady_clock::time_point> complete_measurement_time;
+    std::optional<std::chrono::steady_clock::time_point> latest_measurement_time;
+    bool complete_measurement_timestamps_valid = true;
+    const auto acquisition_complete = std::chrono::steady_clock::now();
+    const auto include_measurement_sources = [&](const auto& samples,
+                                                 const DriverFusionValue& fusion) {
+        if (!fusion.valid || fusion.contributing_sources.empty()) {
+            complete_measurement_timestamps_valid = false;
+            return;
+        }
+
+        for (const auto& source_id : fusion.contributing_sources) {
+            const auto sample = std::find_if(
+                samples.begin(), samples.end(),
+                [&source_id](const auto& candidate) {
+                    return sourceIdFromMeasurementId(candidate.sensor_id) == source_id;
+                });
+            if (sample == samples.end() ||
+                sample->timestamp == TimePoint{} || sample->timestamp > acquisition_complete) {
+                complete_measurement_timestamps_valid = false;
+                continue;
+            }
+            if (!complete_measurement_time ||
+                sample->timestamp < *complete_measurement_time) {
+                complete_measurement_time = sample->timestamp;
+            }
+            if (!latest_measurement_time ||
+                sample->timestamp > *latest_measurement_time) {
+                latest_measurement_time = sample->timestamp;
+            }
+        }
+    };
+    include_measurement_sources(air_data_samples, airspeed);
+    include_measurement_sources(air_data_samples, altitude);
+    include_measurement_sources(air_data_samples, angle_of_attack);
+    if (sideslip.valid) include_measurement_sources(air_data_samples, sideslip);
+    include_measurement_sources(inertial_samples, pitch);
+    include_measurement_sources(inertial_samples, roll);
+    include_measurement_sources(inertial_samples, yaw);
+    include_measurement_sources(inertial_samples, pitch_rate);
+    include_measurement_sources(inertial_samples, roll_rate);
+    include_measurement_sources(inertial_samples, yaw_rate);
+    if (nx.valid) include_measurement_sources(inertial_samples, nx);
+    if (ny.valid) include_measurement_sources(inertial_samples, ny);
+    if (nz.valid) include_measurement_sources(inertial_samples, nz);
+    if (complete_measurement_time) {
+        new_sensor_data.state.oldest_contributing_sample = *complete_measurement_time;
+    }
+    if (latest_measurement_time) {
+        new_sensor_data.timestamp = *latest_measurement_time;
+        new_sensor_data.state.timestamp = *latest_measurement_time;
+    }
+
     if (new_sensor_data.fusion_metadata.valid) {
         new_sensor_data.fusion_metadata.fusion_time = new_sensor_data.timestamp;
         new_sensor_data.signalQuality =
@@ -1257,7 +1317,7 @@ StatusCode SensorInterface::update() {
         sensor_fault_status_ |= FAULT_FAULT_DETECTION_TIME;
     }
 
-    bool dataValid = raw_sensor_data_valid && validateSensorData(new_sensor_data) && rate_compliant;
+    bool dataValid = raw_sensor_data_valid && validateSensorData(new_sensor_data);
     auto validation_end = std::chrono::steady_clock::now();
     current_measurement.pipeline_end = validation_end;
     
@@ -1276,56 +1336,7 @@ StatusCode SensorInterface::update() {
     timingValidator.recordPhase("validation_complete");
     timingValidator.recordMetric("validation_time_ms", validationTimeMs);
     
-    // COMPLETE END-TO-END PIPELINE LATENCY VERIFICATION per Section 3.2 (≤ 50ms)
-    auto pipeline_complete_time = std::chrono::steady_clock::now();
-    auto total_latency = pipeline_complete_time - update_start_time;
-    double totalLatencyMs = std::chrono::duration<double, std::milli>(total_latency).count();
-    
-    // Complete the latency measurement
-    current_measurement.pipeline_end = pipeline_complete_time;
-    current_measurement.total_latency_ms = totalLatencyMs;
-    current_measurement.meets_requirement = (totalLatencyMs <= MAX_PIPELINE_LATENCY_MS);
-    
-    // FORMAL PIPELINE LATENCY VERIFICATION - Critical for DO-178C Section 3.2 compliance
-    bool latency_compliant = verifyPipelineLatency(current_measurement);
-    
-    // Validate total pipeline latency per DO-178C Section 3.2 (≤ 50ms)
-    VALIDATE_SENSOR_LATENCY("SensorInterface", totalLatencyMs);
-
-    rate_compliant = validate40HzProcessingRate(update_start_time);
-    if (!rate_compliant) {
-        std::cerr << "CRITICAL: 40Hz processing rate requirement violated" << std::endl;
-        sensor_fault_status_ |= FAULT_UPDATE_RATE;
-    }
-
-    if (!latency_compliant) {
-        std::cerr << "CRITICAL: End-to-end pipeline latency requirement violated: " << totalLatencyMs 
-                  << "ms exceeds " << MAX_PIPELINE_LATENCY_MS << "ms requirement (Section 3.2)" << std::endl;
-        std::cerr << "  Breakdown - Sensor Read: " << current_measurement.sensor_read_latency_ms 
-                  << "ms, Fusion: " << current_measurement.fusion_latency_ms 
-                  << "ms, Validation: " << current_measurement.validation_latency_ms << "ms" << std::endl;
-        sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
-        performance_metrics_.latency_violations++;
-    }
-    
-    timingValidator.recordMetric("total_latency_ms", totalLatencyMs);
-    
-    // Final 40Hz processing rate validation (already performed at start, but record for metrics)
-    double currentRateHz = rate_monitor_.current_rate_hz;
-    if (rate_monitor_.total_updates <= 1 && currentRateHz <= 0.0) {
-        currentRateHz = MIN_UPDATE_RATE_HZ;
-    }
-    double periodMs = (currentRateHz > 0.0) ? 1000.0 / currentRateHz : 0.0;
-    
-    // Record the current rate for metrics (already validated in validate40HzProcessingRate)
-    performance_metrics_.current_update_rate_hz = currentRateHz;
-    
-    // Update performance metrics
-    updatePerformanceMetrics(totalLatencyMs, currentRateHz, validationTimeMs);
-
-    timingValidator.recordMetric("update_period_ms", periodMs);
-    timingValidator.recordMetric("update_rate_hz", currentRateHz);
-    
+    auto current_time = std::chrono::steady_clock::now();
     if (dataValid) {
         // Perform additional validation with new components
         
@@ -1340,7 +1351,7 @@ StatusCode SensorInterface::update() {
         }
         
         // 2. Reasonableness bounds checking
-        auto current_time = std::chrono::steady_clock::now();
+        current_time = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(current_time - previous_data_time_).count();
         if (dt > 0.0 && previous_sensor_data_.airspeed_valid &&
             previous_sensor_data_.altitude_valid &&
@@ -1388,39 +1399,44 @@ StatusCode SensorInterface::update() {
             }
         }
         
-        // Update the current sensor data if all validations pass
-        if (dataValid) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                previous_sensor_data_ = current_sensor_data_;
-                previous_data_time_ = current_time;
-                current_sensor_data_ = new_sensor_data;
-            }
+    }
 
-            runCrossSensorValidation(new_sensor_data);
-            return StatusCode::OK;
-        } else {
-            // Update fault status
-            sensor_fault_status_ |= FAULT_DATA_QUALITY;
-            if (!reference_accuracy_failed) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                previous_sensor_data_ = current_sensor_data_;
-                previous_data_time_ = update_start_time;
-                current_sensor_data_ = new_sensor_data;
-            }
-            return StatusCode::ERROR_SENSOR_FAILURE;
-        }
-    } else {
-        // Invalid sensor data - fault detected
-        sensor_fault_status_ |= FAULT_DATA_QUALITY;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
+    const auto completed = std::chrono::steady_clock::now();
+    const auto acquired = complete_measurement_time.value_or(update_start_time);
+    current_measurement.sensor_read_start = acquired;
+    current_measurement.pipeline_end = completed;
+    current_measurement.validation_latency_ms =
+        std::chrono::duration<double, std::milli>(completed - validation_start).count();
+    const double totalLatencyMs =
+        std::chrono::duration<double, std::milli>(completed - acquired).count();
+    current_measurement.total_latency_ms = totalLatencyMs;
+    current_measurement.meets_requirement = totalLatencyMs < MAX_PIPELINE_LATENCY_MS;
+    const bool latency_compliant = verifyPipelineLatency(current_measurement) &&
+        complete_measurement_timestamps_valid && complete_measurement_time.has_value();
+    VALIDATE_SENSOR_LATENCY("SensorInterface", totalLatencyMs);
+    timingValidator.recordMetric("total_latency_ms", totalLatencyMs);
+
+    double current_rate_hz;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!dataValid) sensor_fault_status_ |= FAULT_DATA_QUALITY;
+        if (!latency_compliant) sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
+        if (!reference_accuracy_failed && (latency_compliant || !dataValid)) {
             previous_sensor_data_ = current_sensor_data_;
-            previous_data_time_ = update_start_time;
+            previous_data_time_ = dataValid ? current_time : update_start_time;
             current_sensor_data_ = new_sensor_data;
         }
-        return StatusCode::ERROR_SENSOR_FAILURE;
+        const bool accepted = dataValid && latency_compliant;
+        current_rate_hz = updatePerformanceMetricsLocked(
+            totalLatencyMs, current_measurement.validation_latency_ms,
+            accepted ? acquired : TimePoint{});
     }
+    timingValidator.recordMetric("update_period_ms", current_rate_hz > 0.0 ? 1000.0 / current_rate_hz : 0.0);
+    timingValidator.recordMetric("update_rate_hz", current_rate_hz);
+    if (!dataValid) return StatusCode::ERROR_SENSOR_FAILURE;
+    if (!latency_compliant) return StatusCode::ERROR_TIMING_VIOLATION;
+    runCrossSensorValidation(new_sensor_data);
+    return StatusCode::OK;
 }
 
 SensorData SensorInterface::normalizeExternalSensorData(const SensorData& sensor_data) const {
@@ -1466,36 +1482,24 @@ StatusCode SensorInterface::processExternalSensorData(
     std::optional<TimePoint> airspeed_timestamp,
     InputValidationResult* result) {
     const auto update_start_time = std::chrono::steady_clock::now();
+    if (sensor_data.timestamp == TimePoint{} || sensor_data.timestamp > update_start_time ||
+        sensor_data.state.oldest_contributing_sample > sensor_data.timestamp) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
     SensorData normalized_data = normalizeExternalSensorData(sensor_data);
-    std::optional<SensorData> normalized_reference;
-    std::string reference_source_id;
+    std::optional<SensorData> configured_reference;
     SensorData previous_data;
-    bool fallback_enabled = false;
-    bool validation_enabled = false;
-
+    bool fallback_enabled;
+    bool validation_enabled;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         previous_data = current_sensor_data_;
         fallback_enabled = fallback_management_enabled_;
         validation_enabled = validation_manager_enabled_;
-        if (reference_data) {
-            normalized_reference = normalizeExternalSensorData(*reference_data);
-            reference_source_id = reference_data->fusion_metadata.source_id;
-        } else if (accuracy_reference_data_) {
-            normalized_reference = accuracy_reference_data_;
-            reference_source_id = accuracy_reference_source_id_;
+        if (!reference_data && accuracy_reference_data_) {
+            configured_reference = accuracy_reference_data_;
+            reference_data = &*configured_reference;
         }
-    }
-
-    if (normalized_reference) {
-        if (reference_source_id.empty()) {
-            reference_source_id = normalized_reference->fusion_metadata.source_id;
-        }
-        if (reference_source_id.empty() || reference_source_id == "EXTERNAL_SENSOR_DATA") {
-            reference_source_id = "REFERENCE_INSTRUMENT";
-        }
-        normalized_reference->fusion_metadata.source_id = reference_source_id;
-        prepareSensorFusionMetadata(*normalized_reference, reference_source_id);
     }
 
     const auto validation_start = std::chrono::steady_clock::now();
@@ -1650,6 +1654,11 @@ StatusCode SensorInterface::processExternalSensorData(
     bool fallback_used = false;
 
     const auto merge_source_metadata = [&](const SensorData& source) {
+        auto& oldest = processed_data.state.oldest_contributing_sample;
+        const auto prior = source.state.oldest_contributing_sample;
+        const auto acquired = prior == TimePoint{} ? source.timestamp
+                                                    : std::min(prior, source.timestamp);
+        if (oldest == TimePoint{} || acquired < oldest) oldest = acquired;
         SensorData source_with_metadata = source;
         prepareSensorFusionMetadata(source_with_metadata, "EXTERNAL_SENSOR_DATA");
         mergeSensorFusionMetadata(processed_data.fusion_metadata,
@@ -1700,13 +1709,6 @@ StatusCode SensorInterface::processExternalSensorData(
         processed_data.state.airspeed = source.state.airspeed;
         processed_data.airspeed_knots = source.state.airspeed;
         processed_data.airspeed_valid = source.airspeed_valid;
-        if (airspeed_timestamp) {
-            auto& oldest = processed_data.state.oldest_contributing_sample;
-            const auto prior = source.state.oldest_contributing_sample;
-            const auto acquired = prior == TimePoint{} ? source.timestamp
-                                                        : std::min(prior, source.timestamp);
-            if (oldest == TimePoint{} || acquired < oldest) oldest = acquired;
-        }
         merge_source_metadata(source);
     };
     const auto copy_altitude = [&](const SensorData& source) {
@@ -1866,33 +1868,6 @@ StatusCode SensorInterface::processExternalSensorData(
     processed_data.fusion_metadata.fusion_time = processed_data.timestamp;
     prepareSensorFusionMetadata(processed_data, "EXTERNAL_SENSOR_DATA");
 
-    const auto validation_end = std::chrono::steady_clock::now();
-    const double validation_latency_ms =
-        std::chrono::duration<double, std::milli>(validation_end - validation_start).count();
-    const double total_latency_ms =
-        std::chrono::duration<double, std::milli>(validation_end - update_start_time).count();
-
-    PipelineLatencyMonitor::LatencyMeasurement measurement{};
-    measurement.sensor_read_start = update_start_time;
-    measurement.fusion_start = validation_start;
-    measurement.validation_start = validation_start;
-    measurement.pipeline_end = validation_end;
-    measurement.sensor_read_latency_ms = 0.0;
-    measurement.fusion_latency_ms =
-        std::chrono::duration<double, std::milli>(validation_start - update_start_time).count();
-    measurement.validation_latency_ms = validation_latency_ms;
-    measurement.total_latency_ms = total_latency_ms;
-    measurement.meets_requirement = total_latency_ms <= MAX_PIPELINE_LATENCY_MS;
-
-    const bool latency_compliant = verifyPipelineLatency(measurement);
-    const bool rate_compliant = validate40HzProcessingRate(update_start_time);
-    double current_rate_hz = 0.0;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        current_rate_hz = rate_monitor_.current_rate_hz;
-    }
-    updatePerformanceMetrics(total_latency_ms, current_rate_hz, validation_latency_ms);
-
     const auto validate_external_data = [&](const SensorData& data) {
         bool field_present = false;
         bool fields_valid = true;
@@ -1957,34 +1932,66 @@ StatusCode SensorInterface::processExternalSensorData(
         (!normalized_data.rates_valid || processed_data.rates_valid) &&
         (!normalized_data.sideslip_valid || processed_data.sideslip_valid) &&
         (!normalized_data.gps_valid || processed_data.gps_valid);
-    const bool reference_accuracy_valid = normalized_reference
-        ? validateSensorAccuracy(processed_data, &*normalized_reference)
-        : validateSensorAccuracy(processed_data, nullptr);
+    const bool reference_accuracy_valid = validateSensorAccuracy(processed_data, reference_data);
     const bool data_valid = provided_fields_recovered &&
         validate_external_data(processed_data) &&
-        (!normalized_reference || reference_accuracy_valid);
+        (!reference_data || reference_accuracy_valid);
+
+    const auto validation_end = std::chrono::steady_clock::now();
+    const auto oldest = processed_data.state.oldest_contributing_sample;
+    const bool current_airspeed = airspeed_primary.airspeed_valid &&
+        processed_data.airspeed_valid &&
+        processed_data.state.airspeed == airspeed_primary.state.airspeed &&
+        freshRateMeasurement(airspeed_primary.timestamp, validation_end);
+    const bool complete_primary_measurement =
+        current_airspeed && altitude_primary.altitude_valid &&
+        attitude_primary.attitude_valid && aoa_primary.aoa_valid &&
+        rates_primary.rates_valid && !fallback_used;
+    const bool current_inputs = complete_primary_measurement &&
+        oldest <= sensor_data.timestamp && freshRateMeasurement(oldest, validation_end);
+    // A partial delivery can still carry fresh airspeed for stall protection.
+    const bool airspeed_only = !current_inputs && current_airspeed &&
+        (airspeed_timestamp.has_value() || !complete_primary_measurement);
+    const auto acquired = airspeed_only ? airspeed_primary.timestamp : oldest;
+    const auto pipeline_start = acquired != TimePoint{} && acquired <= update_start_time
+        ? acquired : update_start_time;
+    const double validation_latency_ms =
+        std::chrono::duration<double, std::milli>(validation_end - validation_start).count();
+    const double total_latency_ms =
+        std::chrono::duration<double, std::milli>(validation_end - pipeline_start).count();
+
+    PipelineLatencyMonitor::LatencyMeasurement measurement{};
+    measurement.sensor_read_start = pipeline_start;
+    measurement.fusion_start = validation_start;
+    measurement.validation_start = validation_start;
+    measurement.pipeline_end = validation_end;
+    measurement.sensor_read_latency_ms =
+        std::chrono::duration<double, std::milli>(update_start_time - pipeline_start).count();
+    measurement.fusion_latency_ms =
+        std::chrono::duration<double, std::milli>(validation_start - update_start_time).count();
+    measurement.validation_latency_ms = validation_latency_ms;
+    measurement.total_latency_ms = total_latency_ms;
+    measurement.meets_requirement = total_latency_ms < MAX_PIPELINE_LATENCY_MS;
+
+    const bool latency_compliant = verifyPipelineLatency(measurement);
+
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!data_valid || !rate_compliant || !latency_compliant) {
-            sensor_fault_status_ |= FAULT_DATA_QUALITY;
-        }
-        if (!rate_compliant) {
-            sensor_fault_status_ |= FAULT_UPDATE_RATE;
-        }
-        if (!latency_compliant) {
-            sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
-        }
-        if (data_valid && rate_compliant && latency_compliant) {
+        if (!data_valid) sensor_fault_status_ |= FAULT_DATA_QUALITY;
+        if (!latency_compliant) sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
+        if (data_valid && latency_compliant) {
             previous_sensor_data_ = current_sensor_data_;
             previous_data_time_ = current_sensor_data_.timestamp;
             current_sensor_data_ = processed_data;
         }
+        updatePerformanceMetricsLocked(total_latency_ms, validation_latency_ms,
+            data_valid && latency_compliant && current_inputs ? oldest : TimePoint{});
     }
 
     if (!data_valid) {
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
-    if (!rate_compliant || !latency_compliant) {
+    if (!latency_compliant) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
 
@@ -1992,12 +1999,8 @@ StatusCode SensorInterface::processExternalSensorData(
     if (result) {
         // A substituted reading may keep the interface available, but does
         // not validate the original measurement for another consumer.
-        result->current_airspeed_accepted = airspeed_primary.airspeed_valid &&
-            processed_data.airspeed_valid &&
-            processed_data.state.airspeed == airspeed_primary.state.airspeed;
-        result->current_control_inputs_accepted = !fallback_used &&
-            result->current_airspeed_accepted && altitude_primary.altitude_valid &&
-            attitude_primary.attitude_valid && aoa_primary.aoa_valid && rates_primary.rates_valid;
+        result->current_airspeed_accepted = current_airspeed;
+        result->current_control_inputs_accepted = current_inputs;
         result->data = std::move(processed_data);
     }
     return StatusCode::OK;
@@ -2018,29 +2021,42 @@ StatusCode SensorInterface::update(const SensorData& sensor_data,
 StatusCode SensorInterface::setAccuracyReferenceData(
     const SensorData& reference_data,
     const std::string& reference_source_id) {
-    SensorData normalized_reference = normalizeExternalSensorData(reference_data);
-    if (!sensorDataHasValidFields(normalized_reference)) {
+    const auto& metadata = reference_data.fusion_metadata;
+    if (!sensorDataHasValidFields(reference_data) || reference_data.timestamp == TimePoint{} ||
+        (metadata.source_id.empty() && reference_source_id.empty()) ||
+        (!metadata.source_id.empty() && !reference_source_id.empty() &&
+         metadata.source_id != reference_source_id)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    const std::string source_id = reference_source_id.empty()
-        ? "REFERENCE_INSTRUMENT"
-        : reference_source_id;
-    normalized_reference.fusion_metadata.source_id = source_id;
-    prepareSensorFusionMetadata(normalized_reference, source_id);
-
+    SensorData reference = reference_data;
+    if (metadata.source_id.empty()) {
+        reference.fusion_metadata.source_id = reference_source_id;
+        prepareSensorFusionMetadata(reference, reference_source_id);
+    }
     std::lock_guard<std::mutex> lock(mutex_);
-    accuracy_reference_data_ = std::move(normalized_reference);
-    accuracy_reference_source_id_ = source_id;
+    accuracy_reference_data_ = std::move(reference);
+    resetReferenceMetricsLocked();
     return StatusCode::OK;
 }
 
 void SensorInterface::clearAccuracyReferenceData() {
     std::lock_guard<std::mutex> lock(mutex_);
     accuracy_reference_data_.reset();
-    accuracy_reference_source_id_.clear();
+    resetReferenceMetricsLocked();
+}
+
+void SensorInterface::resetReferenceMetricsLocked() {
     performance_metrics_.reference_accuracy_measurement_available = false;
     performance_metrics_.reference_accuracy_compliance = false;
+    performance_metrics_.accuracy_reference_status =
+        SensorAccuracyValidation::ReferenceStatus::UNAVAILABLE;
+    performance_metrics_.airspeed_accuracy_measurement_available = false;
+    performance_metrics_.airspeed_accuracy_compliance = false;
+    performance_metrics_.accuracy_measurement_available = false;
+    performance_metrics_.accuracy_compliance = false;
+    performance_metrics_.airspeed_accuracy_measurement_timestamp = TimePoint{};
+    performance_metrics_.validated_airspeed_knots.reset();
     performance_metrics_.accuracy_reference_source_id.clear();
 }
 
@@ -2224,6 +2240,13 @@ StatusCode SensorInterface::updateFromRedundantSources(
                     ++runtime_status->second.accepted_updates;
                 }
                 valid_source_ids.push_back(registration.source_id);
+                // The adapter carries the exact acquisition times of accepted fields.
+                // For callers without that detail, retain the earliest valid bus input.
+                if (fused_sensor_data.state.oldest_contributing_sample == TimePoint{} &&
+                    registration.type != SensorSourceType::POSITION) {
+                    auto& oldest = runtime_data.state.oldest_contributing_sample;
+                    if (oldest == TimePoint{} || sample_timestamp < oldest) oldest = sample_timestamp;
+                }
             } else {
                 ++runtime_status->second.rejected_updates;
                 if (result && registration.type != SensorSourceType::POSITION) {
@@ -2821,9 +2844,16 @@ TimeSynchronizationManager::SyncPerformanceMetrics SensorInterface::getTimeSyncM
     return time_sync_manager_->getPerformanceMetrics();
 }
 
-void SensorInterface::updatePerformanceMetrics(double latency_ms, double rate_hz, double fault_detection_latency_ms) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
+double SensorInterface::updatePerformanceMetricsLocked(
+    double latency_ms, double fault_detection_latency_ms, TimePoint accepted_sample) {
+    const auto now = std::chrono::steady_clock::now();
+    const bool complete_measurement_accepted = recordCompleteMeasurementLocked(accepted_sample, now);
+    const double rate_hz = getCurrentValidatedRateHzLocked(now);
+    if (complete_measurement_accepted) {
+        if (rate_monitor_.rate_compliant) sensor_fault_status_ &= ~FAULT_UPDATE_RATE;
+        else sensor_fault_status_ |= FAULT_UPDATE_RATE;
+    }
+    performance_metrics_.latency_violations = latency_monitor_.latency_violations;
     performance_metrics_.total_updates++;
     performance_metrics_.current_update_rate_hz = rate_hz;
     performance_metrics_.fault_detection_latency_ms = fault_detection_latency_ms;
@@ -2843,55 +2873,107 @@ void SensorInterface::updatePerformanceMetrics(double latency_ms, double rate_hz
     }
     performance_metrics_.avg_pipeline_latency_ms = sum_latency / latency_history_.size();
     
-    // Update rate metrics
-    update_rate_history_.push_back(rate_hz);
-    if (update_rate_history_.size() > TIMING_HISTORY_SIZE) { // Keep last N samples
-        update_rate_history_.erase(update_rate_history_.begin());
+    if (complete_measurement_accepted && rate_hz > 0.0) {
+        update_rate_history_.push_back(rate_hz);
+        if (update_rate_history_.size() > TIMING_HISTORY_SIZE) {
+            update_rate_history_.erase(update_rate_history_.begin());
+        }
+
+        performance_metrics_.min_update_rate_hz = std::min(
+            performance_metrics_.min_update_rate_hz, rate_hz);
+
+        double sum_rate = 0.0;
+        for (double rate : update_rate_history_) {
+            sum_rate += rate;
+        }
+        performance_metrics_.avg_update_rate_hz =
+            sum_rate / update_rate_history_.size();
     }
-    
-    performance_metrics_.min_update_rate_hz = std::min(performance_metrics_.min_update_rate_hz, rate_hz);
-    
-    double sum_rate = 0.0;
-    for (double rate : update_rate_history_) {
-        sum_rate += rate;
-    }
-    performance_metrics_.avg_update_rate_hz = sum_rate / update_rate_history_.size();
-    
-    // Update compliance flags with enhanced monitoring data
-    performance_metrics_.timing_compliance = 
-        rate_monitor_.rate_compliant &&
+
+    performance_metrics_.timing_compliance = isCurrentValidatedRateCompliantLocked(now) &&
         latency_monitor_.latency_compliant &&
-        (performance_metrics_.fault_detection_latency_ms <= MAX_FAULT_DETECTION_TIME_MS);
-    
-    // Sync enhanced monitoring data to main metrics
+        fault_detection_latency_ms <= MAX_FAULT_DETECTION_TIME_MS;
     performance_metrics_.rate_monitor = rate_monitor_;
     performance_metrics_.latency_monitor = latency_monitor_;
-    
-    performance_metrics_.last_update_time = std::chrono::steady_clock::now();
+    performance_metrics_.last_update_time = now;
+    return rate_hz;
+}
+
+double SensorInterface::getCurrentValidatedRateHzLocked(
+    std::chrono::steady_clock::time_point now) const {
+    if (rate_monitor_.last_complete_delivery_time ==
+            std::chrono::steady_clock::time_point{} ||
+        now < rate_monitor_.last_complete_delivery_time ||
+        rate_monitor_.current_rate_hz <= 0.0) {
+        return 0.0;
+    }
+
+    const auto age = now - rate_monitor_.last_complete_delivery_time;
+    const std::chrono::duration<double, std::milli> dropout_limit(
+        MAX_ACCEPTABLE_PERIOD_MS * MAX_CONSECUTIVE_RATE_VIOLATIONS);
+    if (age >= dropout_limit) {
+        return 0.0;
+    }
+
+    const double age_ms = std::chrono::duration<double, std::milli>(age).count();
+    if (age_ms <= 0.0) {
+        return rate_monitor_.current_rate_hz;
+    }
+    return std::min(rate_monitor_.current_rate_hz, 1000.0 / age_ms);
+}
+
+bool SensorInterface::isCurrentValidatedRateCompliantLocked(
+    std::chrono::steady_clock::time_point now) const {
+    const auto last_delivery = rate_monitor_.last_complete_delivery_time;
+    return rate_monitor_.rate_compliant && rate_monitor_.total_updates >= 2 &&
+           now >= last_delivery && now - last_delivery <=
+               std::chrono::duration<double, std::milli>(MAX_ACCEPTABLE_PERIOD_MS);
 }
 
 SensorInterface::SensorPerformanceMetrics SensorInterface::getPerformanceMetrics() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return performance_metrics_;
+    SensorPerformanceMetrics metrics = performance_metrics_;
+    const auto now = std::chrono::steady_clock::now();
+    metrics.current_update_rate_hz = getCurrentValidatedRateHzLocked(now);
+    if (update_rate_history_.empty()) {
+        metrics.min_update_rate_hz = 0.0;
+    }
+    if (metrics.rate_monitor.total_updates < 2) {
+        metrics.rate_monitor.min_rate_hz = 0.0;
+    }
+    metrics.rate_monitor.current_rate_hz = metrics.current_update_rate_hz;
+    metrics.rate_monitor.rate_compliant = isCurrentValidatedRateCompliantLocked(now);
+    metrics.timing_compliance = metrics.rate_monitor.rate_compliant &&
+        latency_monitor_.latency_compliant &&
+        metrics.fault_detection_latency_ms <= MAX_FAULT_DETECTION_TIME_MS;
+    return metrics;
 }
 
 bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, const SensorData* reference_data) const {
     SensorData measured = normalizeExternalSensorData(sensor_data);
     std::optional<SensorData> reference;
+    auto reference_status =
+        SensorAccuracyValidation::ReferenceStatus::UNAVAILABLE;
+    std::string reference_source_id;
     if (reference_data) {
-        reference = normalizeExternalSensorData(*reference_data);
-        reference->fusion_metadata.source_id =
-            reference_data->fusion_metadata.source_id.empty()
-                ? "REFERENCE_INSTRUMENT"
-                : reference_data->fusion_metadata.source_id;
+        const auto assessment = SensorAccuracyValidation::assessReferenceSample(
+            *reference_data, measured.fusion_metadata, sensor_data.timestamp,
+            std::chrono::steady_clock::now());
+        reference_status = assessment.status;
+        reference_source_id = assessment.source_id;
+        if (reference_status == SensorAccuracyValidation::ReferenceStatus::VALID) {
+            reference = normalizeExternalSensorData(*reference_data);
+        }
     }
 
     bool accuracy_ok = true;
-    bool reference_complete = true;
+    bool consensus_ok = true;
     bool reference_comparison_performed = false;
     bool airspeed_accuracy_measurement_available = false;
+    bool airspeed_consensus_available = false;
     bool position_accuracy_measurement_available = false;
     double max_airspeed_error_knots = 0.0;
+    double max_airspeed_disagreement_knots = 0.0;
     double max_position_error_m = 0.0;
     const auto fault_detection_start = std::chrono::steady_clock::now();
 
@@ -2911,26 +2993,29 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
             }
 
             if (airspeed_readings.size() >= 2) {
-                airspeed_accuracy_measurement_available = true;
+                airspeed_consensus_available = true;
                 const double mean_airspeed = std::accumulate(
                     airspeed_readings.begin(), airspeed_readings.end(), 0.0) /
                     static_cast<double>(airspeed_readings.size());
                 for (size_t index = 0; index < airspeed_readings.size(); ++index) {
                     const double error = std::abs(airspeed_readings[index] - mean_airspeed);
-                    max_airspeed_error_knots = std::max(max_airspeed_error_knots, error);
+                    max_airspeed_disagreement_knots = std::max(
+                        max_airspeed_disagreement_knots, error);
                     if (error > MIN_AIRSPEED_ACCURACY_KNOTS) {
-                        std::cerr << "CRITICAL: Airspeed cross sensor accuracy violation on sensor "
+                        std::cerr << "CRITICAL: Airspeed cross sensor disagreement on sensor "
                                   << index << ": " << error << " knots" << std::endl;
-                        accuracy_ok = false;
-                        set_fault(FAULT_AIRSPEED_ACCURACY);
+                        consensus_ok = false;
+                        set_fault(FAULT_AIRSPEED_DISAGREEMENT);
                     }
                 }
             }
         }
 
-        if (reference) {
-            if (!reference->airspeed_valid) {
-                reference_complete = false;
+        if (reference && reference->airspeed_valid) {
+            if (!std::isfinite(measured.state.airspeed) ||
+                !std::isfinite(reference->state.airspeed) ||
+                reference->state.airspeed < 40.0 || reference->state.airspeed > 500.0) {
+                reference_status = SensorAccuracyValidation::ReferenceStatus::INVALID;
             } else {
                 reference_comparison_performed = true;
                 airspeed_accuracy_measurement_available = true;
@@ -2977,29 +3062,22 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
             }
         }
 
-        if (reference) {
-            if (!reference->altitude_valid) {
-                reference_complete = false;
-            } else {
-                reference_comparison_performed = true;
-                const bool valid = accuracy_validator_->validateAltitudeAccuracy(
-                    measured.state.altitude, reference->state.altitude);
-                if (!valid) {
-                    std::cerr << "CRITICAL: Altitude reference accuracy violation: "
-                              << std::abs(measured.state.altitude - reference->state.altitude)
-                              << " feet" << std::endl;
-                    accuracy_ok = false;
-                    set_fault(FAULT_ALTITUDE_ACCURACY);
-                }
+        if (reference && reference->altitude_valid) {
+            reference_comparison_performed = true;
+            const bool valid = accuracy_validator_->validateAltitudeAccuracy(
+                measured.state.altitude, reference->state.altitude);
+            if (!valid) {
+                std::cerr << "CRITICAL: Altitude reference accuracy violation: "
+                          << std::abs(measured.state.altitude - reference->state.altitude)
+                          << " feet" << std::endl;
+                accuracy_ok = false;
+                set_fault(FAULT_ALTITUDE_ACCURACY);
             }
         }
     }
 
     if (measured.gps_valid) {
-        if (reference) {
-            if (!reference->gps_valid) {
-                reference_complete = false;
-            } else {
+        if (reference && reference->gps_valid) {
                 SensorAccuracyValidation::GPSPosition measured_position{};
                 measured_position.latitude_deg = measured.gps_latitude_deg;
                 measured_position.longitude_deg = measured.gps_longitude_deg;
@@ -3019,42 +3097,33 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
                     accuracy_ok = false;
                     set_fault(FAULT_GPS_ACCURACY);
                 }
-            }
         }
     }
 
     if (measured.attitude_valid) {
-        if (reference) {
-            if (!reference->attitude_valid) {
-                reference_complete = false;
-            } else {
-                const bool roll_valid = accuracy_validator_->validateRollAccuracy(
-                    measured.state.attitude.roll, reference->state.attitude.roll);
-                const bool pitch_valid = accuracy_validator_->validatePitchAccuracy(
-                    measured.state.attitude.pitch, reference->state.attitude.pitch);
-                const bool heading_valid = accuracy_validator_->validateHeadingAccuracy(
-                    measured.state.attitude.yaw, reference->state.attitude.yaw);
-                reference_comparison_performed = true;
-                if (!roll_valid || !pitch_valid || !heading_valid) {
-                    std::cerr << "CRITICAL: Attitude reference accuracy violation" << std::endl;
-                    accuracy_ok = false;
-                }
+        if (reference && reference->attitude_valid) {
+            const bool roll_valid = accuracy_validator_->validateRollAccuracy(
+                measured.state.attitude.roll, reference->state.attitude.roll);
+            const bool pitch_valid = accuracy_validator_->validatePitchAccuracy(
+                measured.state.attitude.pitch, reference->state.attitude.pitch);
+            const bool heading_valid = accuracy_validator_->validateHeadingAccuracy(
+                measured.state.attitude.yaw, reference->state.attitude.yaw);
+            reference_comparison_performed = true;
+            if (!roll_valid || !pitch_valid || !heading_valid) {
+                std::cerr << "CRITICAL: Attitude reference accuracy violation" << std::endl;
+                accuracy_ok = false;
             }
         }
     }
 
     if (measured.aoa_valid) {
-        if (reference) {
-            if (!reference->aoa_valid) {
-                reference_complete = false;
-            } else {
-                reference_comparison_performed = true;
-                const bool valid = accuracy_validator_->validateAoAAccuracy(
-                    measured.state.angle_of_attack, reference->state.angle_of_attack);
-                if (!valid) {
-                    std::cerr << "CRITICAL: Angle of attack reference accuracy violation" << std::endl;
-                    accuracy_ok = false;
-                }
+        if (reference && reference->aoa_valid) {
+            reference_comparison_performed = true;
+            const bool valid = accuracy_validator_->validateAoAAccuracy(
+                measured.state.angle_of_attack, reference->state.angle_of_attack);
+            if (!valid) {
+                std::cerr << "CRITICAL: Angle of attack reference accuracy violation" << std::endl;
+                accuracy_ok = false;
             }
         }
     }
@@ -3069,44 +3138,60 @@ bool SensorInterface::validateSensorAccuracy(const SensorData& sensor_data, cons
         accuracy_ok = false;
     }
 
-    const bool reference_compliant = reference.has_value() &&
-        reference_complete && reference_comparison_performed && accuracy_ok;
+    const bool reference_compliant = reference_comparison_performed && accuracy_ok &&
+        (!measured.airspeed_valid || airspeed_accuracy_measurement_available);
     {
         std::lock_guard<std::mutex> lock(mutable_interface->mutex_);
         auto& metrics = mutable_interface->performance_metrics_;
         metrics.fault_detection_latency_ms = fault_detection_ms;
         mutable_interface->fault_detection_times_.push_back(fault_detection_end);
+        metrics.airspeed_consensus_available = airspeed_consensus_available;
+        metrics.airspeed_consensus_compliance =
+            airspeed_consensus_available && consensus_ok;
+        if (airspeed_consensus_available) {
+            metrics.max_airspeed_disagreement_knots = std::max(
+                metrics.max_airspeed_disagreement_knots,
+                max_airspeed_disagreement_knots);
+        }
         if (airspeed_accuracy_measurement_available) {
             metrics.max_airspeed_error_knots = std::max(
                 metrics.max_airspeed_error_knots, max_airspeed_error_knots);
-            metrics.airspeed_accuracy_measurement_available = true;
+        }
+        metrics.airspeed_accuracy_measurement_available =
+            airspeed_accuracy_measurement_available;
+        metrics.airspeed_accuracy_compliance = airspeed_accuracy_measurement_available &&
+            max_airspeed_error_knots <= SensorAccuracyValidation::AIRSPEED_ACCURACY_TOLERANCE_KNOTS;
+        metrics.airspeed_accuracy_measurement_timestamp =
+            airspeed_accuracy_measurement_available ? measured.timestamp : TimePoint{};
+        if (airspeed_accuracy_measurement_available) {
+            metrics.validated_airspeed_knots = measured.state.airspeed;
+        } else {
+            metrics.validated_airspeed_knots.reset();
         }
         if (position_accuracy_measurement_available) {
             metrics.max_position_error_m = std::max(
                 metrics.max_position_error_m, max_position_error_m);
-            metrics.position_accuracy_measurement_available = true;
         }
-        if (airspeed_accuracy_measurement_available ||
-            position_accuracy_measurement_available || reference_comparison_performed) {
-            metrics.accuracy_measurement_available = true;
-        }
+        metrics.position_accuracy_measurement_available =
+            position_accuracy_measurement_available;
+        metrics.accuracy_measurement_available =
+            airspeed_accuracy_measurement_available ||
+            position_accuracy_measurement_available || reference_comparison_performed;
+        metrics.reference_accuracy_measurement_available =
+            reference_comparison_performed;
         if (reference_comparison_performed) {
-            metrics.reference_accuracy_measurement_available = true;
             metrics.reference_accuracy_validation_count++;
-            if (!reference_compliant) {
+            if (!accuracy_ok) {
                 metrics.reference_accuracy_violation_count++;
             }
         }
         metrics.reference_accuracy_compliance = reference_compliant;
         metrics.accuracy_compliance = reference_compliant;
-        if (reference) {
-            metrics.accuracy_reference_source_id = reference->fusion_metadata.source_id;
-        } else {
-            metrics.accuracy_reference_source_id.clear();
-        }
+        metrics.accuracy_reference_status = reference_status;
+        metrics.accuracy_reference_source_id = reference_source_id;
     }
 
-    return reference ? reference_compliant : accuracy_ok;
+    return accuracy_ok && consensus_ok;
 }
 
 bool SensorInterface::checkDALARedundancyCompliance() const {
@@ -3152,64 +3237,33 @@ uint32_t SensorInterface::getSensorFaultStatus() const {
 
 bool SensorInterface::enforce40HzRateValidation() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Check current rate compliance from rate monitor
-    bool rate_compliant = rate_monitor_.rate_compliant;
-    bool current_rate_ok = rate_monitor_.current_rate_hz >= MIN_UPDATE_RATE_HZ;
+    const double current_rate_hz =
+        getCurrentValidatedRateHzLocked(std::chrono::steady_clock::now());
+    const bool rate_compliant =
+        isCurrentValidatedRateCompliantLocked(std::chrono::steady_clock::now());
+    const bool current_rate_ok = current_rate_hz >= MIN_UPDATE_RATE_HZ;
     
     if (!rate_compliant || !current_rate_ok) {
         std::cerr << "ENFORCEMENT: 40Hz rate validation FAILED - Current rate: " 
-                  << rate_monitor_.current_rate_hz << "Hz, Minimum required: " 
+                  << current_rate_hz << "Hz, Minimum required: "
                   << MIN_UPDATE_RATE_HZ << "Hz (Section 3.2)" << std::endl;
         return false;
     }
     
     std::cout << "ENFORCEMENT: 40Hz rate validation PASSED - Current rate: " 
-              << rate_monitor_.current_rate_hz << "Hz" << std::endl;
+              << current_rate_hz << "Hz" << std::endl;
     return true;
 }
 
 bool SensorInterface::enforceAirspeedAccuracyValidation(const SensorData& sensor_data) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    // Check if airspeed accuracy fault is present
-    bool accuracy_violated = (sensor_fault_status_ & FAULT_AIRSPEED_ACCURACY) != 0;
-    
-    if (accuracy_violated) {
-        std::cerr << "ENFORCEMENT: ±3 knots airspeed accuracy validation FAILED - " 
-                  << "Accuracy violation detected (Section 3.2)" << std::endl;
-        return false;
-    }
-    
-    // Additional real-time validation
-    if (sensor_data.airspeed_valid && air_data_sensors_.size() >= 2) {
-        std::vector<double> airspeed_readings;
-        for (const auto& sensor : air_data_sensors_) {
-            if (sensor->isValid()) {
-                airspeed_readings.push_back(sensor->getAirspeed());
-            }
-        }
-        
-        if (airspeed_readings.size() >= 2) {
-            double mean_airspeed = 0.0;
-            for (double speed : airspeed_readings) {
-                mean_airspeed += speed;
-            }
-            mean_airspeed /= airspeed_readings.size();
-            
-            for (double speed : airspeed_readings) {
-                double error = std::abs(speed - mean_airspeed);
-                if (error > MIN_AIRSPEED_ACCURACY_KNOTS) {
-                    std::cerr << "ENFORCEMENT: ±3 knots airspeed accuracy validation FAILED - " 
-                              << "Error: " << error << " knots (Section 3.2)" << std::endl;
-                    return false;
-                }
-            }
-        }
-    }
-    
-    std::cout << "ENFORCEMENT: ±3 knots airspeed accuracy validation PASSED" << std::endl;
-    return true;
+    const auto& metrics = performance_metrics_;
+    return sensor_data.airspeed_valid && std::isfinite(sensor_data.state.airspeed) &&
+           freshRateMeasurement(sensor_data.timestamp, std::chrono::steady_clock::now()) &&
+           metrics.airspeed_accuracy_compliance &&
+           metrics.accuracy_reference_status == SensorAccuracyValidation::ReferenceStatus::VALID &&
+           metrics.airspeed_accuracy_measurement_timestamp == sensor_data.timestamp &&
+           metrics.validated_airspeed_knots == sensor_data.state.airspeed;
 }
 
 bool SensorInterface::enforceGPSAccuracyValidation(const SensorData& sensor_data) const {
@@ -3281,28 +3335,20 @@ bool SensorInterface::enforce200msFaultDetectionTiming() const {
     return true;
 }
 
-bool SensorInterface::validate40HzProcessingRate(
-    std::chrono::steady_clock::time_point update_time) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (rate_monitor_.last_update_time == std::chrono::steady_clock::time_point{}) {
-        rate_monitor_.last_update_time = update_time;
-        rate_monitor_.total_updates++;
-        return true;
-    }
-
-    const double period_ms = std::chrono::duration<double, std::milli>(
-        update_time - rate_monitor_.last_update_time).count();
-    if (period_ms <= 0.0) {
-        rate_monitor_.consecutive_violations++;
-        rate_monitor_.rate_violations++;
-        rate_monitor_.rate_compliant =
-            rate_monitor_.consecutive_violations < MAX_CONSECUTIVE_RATE_VIOLATIONS;
-        std::cerr << "40Hz RATE VIOLATION: Nonpositive sensor update interval="
-                  << period_ms << "ms" << std::endl;
+bool SensorInterface::recordCompleteMeasurementLocked(TimePoint acquisition, TimePoint delivery) {
+    if (!freshRateMeasurement(acquisition, delivery) ||
+        acquisition <= rate_monitor_.last_update_time ||
+        delivery <= rate_monitor_.last_complete_delivery_time) {
         return false;
     }
+    const auto last_delivery = rate_monitor_.last_complete_delivery_time;
+    rate_monitor_.last_update_time = acquisition;
+    rate_monitor_.last_complete_delivery_time = delivery;
+    ++rate_monitor_.total_updates;
+    if (last_delivery == TimePoint{}) return true;
 
+    const double period_ms = std::chrono::duration<double, std::milli>(
+        delivery - last_delivery).count();
     const double current_rate = 1000.0 / period_ms;
     rate_monitor_.current_rate_hz = current_rate;
     
@@ -3327,8 +3373,15 @@ bool SensorInterface::validate40HzProcessingRate(
     bool current_compliant = period_acceptable && rate_acceptable;
     
     if (!current_compliant) {
-        rate_monitor_.consecutive_violations++;
-        rate_monitor_.rate_violations++;
+        const std::chrono::duration<double, std::milli> dropout_limit(
+            MAX_ACCEPTABLE_PERIOD_MS * MAX_CONSECUTIVE_RATE_VIOLATIONS);
+        const int missed_intervals = period_ms > dropout_limit.count()
+            ? MAX_CONSECUTIVE_RATE_VIOLATIONS
+            : 1;
+        rate_monitor_.consecutive_violations = std::min(
+            MAX_CONSECUTIVE_RATE_VIOLATIONS,
+            rate_monitor_.consecutive_violations + missed_intervals);
+        rate_monitor_.rate_violations += missed_intervals;
         
         std::cerr << "40Hz RATE VIOLATION: Period=" << period_ms << "ms (max " << MAX_ACCEPTABLE_PERIOD_MS 
                   << "ms), Rate=" << current_rate << "Hz (min " << MIN_UPDATE_RATE_HZ << "Hz)" << std::endl;
@@ -3337,17 +3390,15 @@ bool SensorInterface::validate40HzProcessingRate(
     }
     
     // Determine overall compliance status
-    rate_monitor_.rate_compliant = (rate_monitor_.consecutive_violations < MAX_CONSECUTIVE_RATE_VIOLATIONS);
+    rate_monitor_.rate_compliant =
+        rate_monitor_.consecutive_violations < MAX_CONSECUTIVE_RATE_VIOLATIONS;
     
     if (!rate_monitor_.rate_compliant) {
         std::cerr << "CRITICAL: 40Hz processing rate consistently violated (" 
                   << rate_monitor_.consecutive_violations << " consecutive violations)" << std::endl;
     }
     
-    rate_monitor_.last_update_time = update_time;
-    rate_monitor_.total_updates++;
-    
-    return rate_monitor_.rate_compliant;
+    return true;
 }
 
 bool SensorInterface::verifyPipelineLatency(const PipelineLatencyMonitor::LatencyMeasurement& measurement) {
@@ -3399,8 +3450,14 @@ SensorInterface::TimingComplianceReport SensorInterface::generateTimingComplianc
     auto current_time = std::chrono::steady_clock::now();
     
     // Rate compliance
-    report.rate_compliant = rate_monitor_.rate_compliant;
-    report.min_achieved_rate_hz = rate_monitor_.min_rate_hz;
+    const double current_rate_hz = getCurrentValidatedRateHzLocked(current_time);
+    report.rate_compliant = rate_monitor_.total_updates >= 2 &&
+        isCurrentValidatedRateCompliantLocked(current_time) &&
+        current_rate_hz >= MIN_UPDATE_RATE_HZ;
+    report.min_achieved_rate_hz = rate_monitor_.min_rate_hz ==
+            std::numeric_limits<double>::max()
+        ? 0.0
+        : rate_monitor_.min_rate_hz;
     report.total_rate_violations = rate_monitor_.rate_violations;
     
     // Latency compliance
@@ -3608,8 +3665,10 @@ bool SensorInterface::isSensorTimingCompliant() const {
 
     // Also check our internal timing compliance
     std::lock_guard<std::mutex> lock(mutex_);
-    bool internal_compliant = performance_metrics_.timing_compliance &&
-                             rate_monitor_.rate_compliant &&
+    const auto now = std::chrono::steady_clock::now();
+    const bool internal_compliant = performance_metrics_.timing_compliance &&
+                             isCurrentValidatedRateCompliantLocked(now) &&
+                             getCurrentValidatedRateHzLocked(now) >= MIN_UPDATE_RATE_HZ &&
                              latency_monitor_.latency_compliant;
 
     return system_compliant && internal_compliant;
@@ -3620,8 +3679,8 @@ bool SensorInterface::isSensorTimingCompliant() const {
 // Sensor adapter class to bridge ap::Sensor to autopilot::Sensor interface
 class SensorInterface::SensorAdapter : public autopilot::Sensor {
 public:
-    SensorAdapter(ap::Sensor* sensor, const std::string& type)
-        : sensor_(sensor), type_(type) {}
+    SensorAdapter(ap::Sensor* sensor, const std::string& type, double delivery_rate)
+        : sensor_(sensor), type_(type), delivery_rate_(delivery_rate) {}
 
     StatusCode initialize() override {
         return sensor_->initialize();
@@ -3675,7 +3734,8 @@ public:
         // Signal quality and noise level would need to be extracted from sensor specific interfaces
         data.signalQuality = data.valid ? 0.9 : 0.0;
         data.noiseLevel = 0.01;
-        data.updateRate = 50.0;
+        data.updateRate = data.valid && freshRateMeasurement(
+            data.timestamp, std::chrono::steady_clock::now()) ? delivery_rate_ : 0.0;
 
         return data;
     }
@@ -3683,6 +3743,7 @@ public:
 private:
     ap::Sensor* sensor_;
     std::string type_;
+    double delivery_rate_;
 };
 
 class SensorInterface::SensorDataAdapter : public autopilot::Sensor {
@@ -3745,16 +3806,15 @@ SensorInterface::createSensorAdapter(Sensor* sensor) const {
         type = "windshear";
     }
 
-    return std::make_shared<SensorAdapter>(sensor, type);
+    return std::make_shared<SensorAdapter>(
+        sensor, type, getCurrentValidatedRateHzLocked(std::chrono::steady_clock::now()));
 }
 
 std::vector<std::shared_ptr<autopilot::Sensor>>
 SensorInterface::createCurrentSensorDataAdapters() const {
     std::vector<std::shared_ptr<autopilot::Sensor>> adapters;
     const SensorData& source = current_sensor_data_;
-    const double update_rate = performance_metrics_.current_update_rate_hz > 0.0
-        ? performance_metrics_.current_update_rate_hz
-        : 50.0;
+    const double update_rate = getCurrentValidatedRateHzLocked(std::chrono::steady_clock::now());
 
     const auto add_adapter = [&](const char* name,
                                  const char* type,
@@ -3942,7 +4002,7 @@ SensorInterface::performCrossSensorValidation(autopilot::FlightPhase flightPhase
     result.timestamp = std::chrono::steady_clock::now();
 
     // Convert sensors to shared_ptr format
-    auto sharedSensors = getAllSensorsAsSharedPtrs();
+    auto sharedSensors = getAllSensorsAsSharedPtrsLocked();
     auto anomalySensors = createCurrentSensorDataAdapters();
     if (anomalySensors.empty()) {
         anomalySensors = sharedSensors;
@@ -4130,7 +4190,7 @@ void SensorInterface::trainAnomalyModels(
 
     // Find the sensor
     std::shared_ptr<autopilot::Sensor> targetSensor;
-    auto sharedSensors = getAllSensorsAsSharedPtrs();
+    auto sharedSensors = getAllSensorsAsSharedPtrsLocked();
 
     for (const auto& sensor : sharedSensors) {
         if (sensor->getName() == sensorName) {
@@ -4203,6 +4263,12 @@ std::string SensorInterface::generateCrossSensorValidationReport() const {
 
 std::vector<std::shared_ptr<autopilot::Sensor>>
 SensorInterface::getAllSensorsAsSharedPtrs() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return getAllSensorsAsSharedPtrsLocked();
+}
+
+std::vector<std::shared_ptr<autopilot::Sensor>>
+SensorInterface::getAllSensorsAsSharedPtrsLocked() const {
     std::vector<std::shared_ptr<autopilot::Sensor>> sharedSensors;
 
     // Convert air data sensors

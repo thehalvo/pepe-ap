@@ -4,8 +4,24 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 namespace ap {
+
+TimePoint AircraftStatePublisher::oldestContributingSample(
+    const SensorData& sample) noexcept {
+    const auto oldest = sample.state.oldest_contributing_sample;
+    return oldest == TimePoint{} ? sample.timestamp : oldest;
+}
+
+bool AircraftStatePublisher::isFreshSensorSample(
+    const SensorData& sample,
+    TimePoint now) noexcept {
+    const TimePoint oldest = oldestContributingSample(sample);
+    return sample.timestamp != TimePoint{} && oldest != TimePoint{} &&
+           oldest <= sample.timestamp && sample.timestamp <= now &&
+           oldest > now - maximum_control_state_age;
+}
 
 StatusCode AircraftStatePublisher::publish(
     const AircraftState& state,
@@ -14,8 +30,7 @@ StatusCode AircraftStatePublisher::publish(
         return StatusCode::ERROR_INVALID_STATE;
     }
 
-    const TimePoint published_at = std::chrono::steady_clock::now();
-
+    AircraftStatePublication candidate{state, metadata, 0, {}};
     std::lock_guard<std::mutex> lock(mutex_);
     if (latest_publication_ &&
         state.timestamp < latest_publication_->state.timestamp) {
@@ -25,8 +40,12 @@ StatusCode AircraftStatePublisher::publish(
         return StatusCode::ERROR_GENERAL;
     }
 
-    latest_publication_ = AircraftStatePublication{
-        state, metadata, next_sequence_number_++, published_at};
+    candidate.published_at = std::chrono::steady_clock::now();
+    if (!isFreshForControl(state, candidate.published_at)) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    candidate.sequence_number = next_sequence_number_++;
+    latest_publication_ = std::move(candidate);
     return StatusCode::OK;
 }
 
@@ -54,9 +73,7 @@ bool AircraftStatePublisher::isFresh(
     }
 
     const auto& state = latest_publication_->state;
-    const auto oldest = state.oldest_contributing_sample == TimePoint{}
-        ? state.timestamp : state.oldest_contributing_sample;
-    return oldest <= state.timestamp && now - oldest <= maximum_age;
+    return now - state.oldest_contributing_sample < maximum_age;
 }
 
 void AircraftStatePublisher::reset() {
@@ -170,9 +187,9 @@ StatusCode AircraftStatePublisher::validateControlSource(
             source.rejected_sources.end()) {
         return StatusCode::ERROR_INVALID_SOURCE;
     }
-    if (sample.timestamp == TimePoint{} || sample.timestamp > now ||
-        sample.timestamp != sample.state.timestamp || sample.timestamp != source.fusion_time ||
-        sample.timestamp <= now - maximum_control_state_age) {
+    if (sample.timestamp != sample.state.timestamp ||
+        sample.timestamp != source.fusion_time ||
+        !isFreshSensorSample(sample, now)) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
     const auto valid_weight = [](double value) {
@@ -224,6 +241,8 @@ bool AircraftStatePublisher::isValidPublication(
 
     return finiteAircraftState(state) && state.timestamp != TimePoint() &&
            state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+           state.oldest_contributing_sample != TimePoint() &&
+           state.oldest_contributing_sample <= state.timestamp &&
            valid_metadata;
 }
 

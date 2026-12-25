@@ -349,6 +349,7 @@ public:
     };
 
     static constexpr std::chrono::milliseconds MAX_BUS_SOURCE_AGE{200};
+    static constexpr std::chrono::milliseconds MAX_RATE_SAMPLE_AGE{50};
 
     struct SensorSourceRegistration {
         std::string source_id;
@@ -443,7 +444,7 @@ public:
      */
     StatusCode setAccuracyReferenceData(
         const SensorData& reference_data,
-        const std::string& reference_source_id = "REFERENCE_INSTRUMENT");
+        const std::string& reference_source_id = {});
 
     /**
      * @brief Remove the configured accuracy reference
@@ -589,6 +590,7 @@ public:
      */
     struct ProcessingRateMonitor {
         std::chrono::steady_clock::time_point last_update_time;
+        std::chrono::steady_clock::time_point last_complete_delivery_time;
         std::vector<double> recent_periods_ms;
         double current_rate_hz;
         double min_rate_hz;
@@ -603,6 +605,7 @@ public:
                                  avg_rate_hz(0.0), consecutive_violations(0), rate_compliant(true),
                                  total_updates(0), rate_violations(0) {
             last_update_time = std::chrono::steady_clock::time_point{};
+            last_complete_delivery_time = std::chrono::steady_clock::time_point{};
             monitoring_start_time = std::chrono::steady_clock::now();
             recent_periods_ms.reserve(100); // Reserve space for recent periods
         }
@@ -655,12 +658,19 @@ public:
         bool timing_compliance;
         bool accuracy_compliance;
         double max_airspeed_error_knots;
+        bool airspeed_consensus_available;
+        bool airspeed_consensus_compliance;
+        double max_airspeed_disagreement_knots;
         double max_position_error_m;
         bool accuracy_measurement_available;
         bool airspeed_accuracy_measurement_available;
+        bool airspeed_accuracy_compliance{false};
         bool position_accuracy_measurement_available;
         bool reference_accuracy_measurement_available;
         bool reference_accuracy_compliance;
+        SensorAccuracyValidation::ReferenceStatus accuracy_reference_status;
+        TimePoint airspeed_accuracy_measurement_timestamp{};
+        std::optional<double> validated_airspeed_knots;
         uint64_t reference_accuracy_validation_count;
         uint64_t reference_accuracy_violation_count;
         std::string accuracy_reference_source_id;
@@ -976,21 +986,14 @@ private:
      */
     bool validateSensorData(const SensorData& sensor_data) const;
     
-    /**
-     * @brief Update performance metrics for certification compliance
-     * @param latency_ms Current pipeline latency in milliseconds
-     * @param rate_hz Current update rate in Hz
-     * @param fault_detection_latency_ms Fault detection latency in milliseconds
-     */
-    void updatePerformanceMetrics(double latency_ms, double rate_hz, double fault_detection_latency_ms);
-    
-    /**
-     * @brief Validate the observed interval between sensor interface updates
-     * @param update_time Timestamp captured when the current update began
-     * @return true unless the observed cadence has three consecutive violations
-     */
-    bool validate40HzProcessingRate(std::chrono::steady_clock::time_point update_time);
-    
+    // Record a delivery in the same critical section that publishes it.
+    double updatePerformanceMetricsLocked(double latency_ms,
+                                          double fault_detection_latency_ms,
+                                          TimePoint accepted_sample);
+    bool recordCompleteMeasurementLocked(TimePoint acquisition, TimePoint delivery);
+    double getCurrentValidatedRateHzLocked(TimePoint now) const;
+    bool isCurrentValidatedRateCompliantLocked(TimePoint now) const;
+
     /**
      * @brief Perform end-to-end pipeline latency verification
      * @param measurement Complete latency measurement data
@@ -1070,7 +1073,7 @@ private:
     std::chrono::steady_clock::time_point previous_data_time_;
 
     std::optional<SensorData> accuracy_reference_data_;
-    std::string accuracy_reference_source_id_;
+    void resetReferenceMetricsLocked();
 
     mutable std::mutex mutex_;
 
@@ -1102,7 +1105,8 @@ private:
         FAULT_PIPELINE_LATENCY = 0x10,
         FAULT_FAULT_DETECTION_TIME = 0x20,
         FAULT_REDUNDANCY_LOSS = 0x40,
-        FAULT_DATA_QUALITY = 0x80
+        FAULT_DATA_QUALITY = 0x80,
+        FAULT_AIRSPEED_DISAGREEMENT = 0x100
     };
 
     /**
@@ -1111,6 +1115,7 @@ private:
      */
     class SensorAdapter;
     std::shared_ptr<SensorAdapter> createSensorAdapter(Sensor* sensor) const;
+    std::vector<std::shared_ptr<autopilot::Sensor>> getAllSensorsAsSharedPtrsLocked() const;
 
     class SensorDataAdapter;
     std::vector<std::shared_ptr<autopilot::Sensor>>

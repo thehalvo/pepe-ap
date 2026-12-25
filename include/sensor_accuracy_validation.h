@@ -7,6 +7,8 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace ap {
 
@@ -29,6 +31,27 @@ public:
     static constexpr double ALTITUDE_ACCURACY_TOLERANCE_FEET = 50.0;
     static constexpr double HEADING_ACCURACY_TOLERANCE_DEGREES = 1.0;
     static constexpr double AOA_ACCURACY_TOLERANCE_DEGREES = 0.5;
+    static constexpr std::chrono::milliseconds MAX_REFERENCE_AGE{50};
+    static constexpr std::chrono::milliseconds MAX_REFERENCE_SKEW{25};
+
+    enum class ReferenceStatus {
+        UNAVAILABLE,
+        VALID,
+        INVALID,
+        STALE,
+        NON_INDEPENDENT
+    };
+
+    struct ReferenceAssessment {
+        ReferenceStatus status{ReferenceStatus::UNAVAILABLE};
+        std::string source_id;
+    };
+
+    static ReferenceAssessment assessReferenceSample(
+        const SensorData& reference,
+        const SensorFusionMetadata& measured,
+        TimePoint measured_timestamp,
+        TimePoint now);
 
     // PR-SIF-06: Attitude estimation accuracy of +/- 0.5 degrees for roll and pitch
     static constexpr double ATTITUDE_ACCURACY_TOLERANCE_DEGREES = 0.5;

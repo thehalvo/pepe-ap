@@ -30,6 +30,8 @@ namespace avionics {
 
 namespace {
 
+namespace Labels = ap::arinc429_gps_labels;
+
 constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
 constexpr double METERS_PER_SECOND_PER_FOOT_PER_MINUTE = 0.3048 / 60.0;
 
@@ -76,6 +78,103 @@ bool hasHorizontalVelocity(const SourceMapping& source, ap::TimePoint now,
                          source.north_velocity_timestamp, now, maximum_age) &&
            freshVelocity(source.east_velocity_from_arinc, state.velocity_y,
                          source.east_velocity_timestamp, now, maximum_age);
+}
+
+void updateHighPrecisionGPSAccuracyValidity(
+    SourceMapping& mapping,
+    ap::TimePoint now,
+    std::chrono::milliseconds maximum_position_age) {
+    const auto position_maximum_age = std::min(
+        maximum_position_age,
+        std::chrono::milliseconds(
+            ap::ARINC429INSGPSValidityRequirements::MAX_GPS_POSITION_AGE_MS));
+    const bool position_fresh = mapping.high_precision_gps_position_valid &&
+        mapping.latitude_timestamp != ap::TimePoint{} &&
+        mapping.longitude_timestamp != ap::TimePoint{} &&
+        mapping.latitude_timestamp <= now && mapping.longitude_timestamp <= now &&
+        now - mapping.latitude_timestamp <= position_maximum_age &&
+        now - mapping.longitude_timestamp <= position_maximum_age;
+    const bool accuracy_fresh = mapping.gps_horizontal_accuracy_timestamp != ap::TimePoint{} &&
+        mapping.gps_horizontal_accuracy_timestamp <= now &&
+        now - mapping.gps_horizontal_accuracy_timestamp <= std::chrono::milliseconds(
+            ap::ARINC429INSGPSValidityRequirements::MAX_GPS_FIX_AGE_MS);
+    mapping.sensor_data.gps_horizontal_accuracy_valid =
+        position_fresh && mapping.gps_horizontal_accuracy_input_valid && accuracy_fresh &&
+        mapping.gps_position_sdi == mapping.gps_horizontal_accuracy_sdi &&
+        std::isfinite(mapping.sensor_data.gps_horizontal_accuracy_meters) &&
+        mapping.sensor_data.gps_horizontal_accuracy_meters >= 0.0;
+}
+
+void clearHighPrecisionGPSPosition(SourceMapping& mapping) {
+    mapping.high_precision_gps_position_valid = false;
+    mapping.latitude_from_arinc = false;
+    mapping.longitude_from_arinc = false;
+    mapping.sensor_data.gps_valid = false;
+    mapping.sensor_data.state.position_ecef_valid = false;
+    mapping.sensor_data.gps_horizontal_accuracy_valid = false;
+}
+
+bool processGPSPositionTransactionWord(
+    SourceMapping& mapping,
+    const ARINC429Word& word,
+    ap::TimePoint received_at,
+    std::chrono::milliseconds maximum_age) {
+    constexpr auto labels = Labels::GPS_POSITION_WORD_LABELS;
+    constexpr auto maximum_skew = std::chrono::milliseconds(
+        ap::ARINC429INSGPSValidityRequirements::MAX_POSITION_WORD_SKEW_MS);
+    auto& transaction = mapping.gps_position_transaction;
+    if (word.timestamp <= mapping.gps_position_completion_timestamp ||
+        word.timestamp < transaction.last_timestamp) {
+        return false;
+    }
+
+    if (word.getLabel() == labels.front()) {
+        transaction = {};
+        transaction.start_timestamp = word.timestamp;
+        transaction.sdi = word.getSDI();
+    }
+    if (transaction.start_timestamp == ap::TimePoint{} ||
+        transaction.next_word_index >= transaction.components.size() ||
+        word.getLabel() != labels[transaction.next_word_index] ||
+        word.getSDI() != transaction.sdi ||
+        word.timestamp - transaction.start_timestamp >= maximum_skew ||
+        received_at - transaction.start_timestamp >
+            std::min(maximum_age, std::chrono::milliseconds(
+                ap::ARINC429INSGPSValidityRequirements::MAX_GPS_POSITION_AGE_MS))) {
+        transaction = {};
+        return false;
+    }
+
+    transaction.last_timestamp = word.timestamp;
+    transaction.components[transaction.next_word_index++] =
+        ARINC429Interface::decodeARINC429ToInt(word.getData());
+    if (transaction.next_word_index != labels.size()) return false;
+
+    const auto& parts = transaction.components;
+    double latitude_deg = 0.0;
+    double longitude_deg = 0.0;
+    if (!ap::ARINC429GPSCoordinateCodec::decodeLatitude(parts[0], parts[1], latitude_deg) ||
+        !ap::ARINC429GPSCoordinateCodec::decodeLongitude(parts[2], parts[3], longitude_deg)) {
+        clearHighPrecisionGPSPosition(mapping);
+        transaction = {};
+        return false;
+    }
+
+    const ap::TimePoint position_timestamp = transaction.start_timestamp;
+    mapping.latitude_from_arinc = true;
+    mapping.longitude_from_arinc = true;
+    mapping.latitude_timestamp = position_timestamp;
+    mapping.longitude_timestamp = position_timestamp;
+    mapping.gps_position_completion_timestamp = word.timestamp;
+    mapping.gps_position_sdi = transaction.sdi;
+    mapping.sensor_data.state.position.latitude = latitude_deg;
+    mapping.sensor_data.state.position.longitude = longitude_deg;
+    mapping.sensor_data.gps_latitude_deg = latitude_deg;
+    mapping.sensor_data.gps_longitude_deg = longitude_deg;
+    mapping.high_precision_gps_position_valid = true;
+    updateHighPrecisionGPSAccuracyValidity(mapping, received_at, maximum_age);
+    transaction = {};
+    return true;
 }
 
 bool hasDownVelocity(const SourceMapping& source, ap::TimePoint now,
@@ -522,6 +621,10 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
         is_fresh(mapping.latitude_timestamp) &&
         is_fresh(mapping.longitude_timestamp);
     sensor_data.gps_valid = sensor_data.gps_valid && gps_position_fresh;
+    sensor_data.gps_horizontal_accuracy_valid =
+        sensor_data.gps_horizontal_accuracy_valid &&
+        mapping.high_precision_gps_position_valid && gps_position_fresh &&
+        is_fresh(mapping.gps_horizontal_accuracy_timestamp);
     if (sensor_data.gps_valid) {
         updateEcefPosition(sensor_data);
     } else {
@@ -1146,7 +1249,45 @@ void ARINC429SensorInputAdapter::invalidateSensorComponentForInvalidWord(
         available = false;
         timestamp = word.timestamp;
     };
+    if (ap::arinc429_gps_labels::isGPSPositionWordLabel(label)) {
+        if (word.timestamp > mapping.gps_position_completion_timestamp &&
+            word.timestamp >= mapping.gps_position_transaction.last_timestamp) {
+            mapping.gps_position_transaction = {};
+            if (mapping.high_precision_gps_position_valid) {
+                clearHighPrecisionGPSPosition(mapping);
+                mapping.gps_position_completion_timestamp = word.timestamp;
+            }
+        }
+        return;
+    }
     switch (label) {
+        case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LATITUDE):
+            if (mapping.gps_position_completion_timestamp == ap::TimePoint{} &&
+                word.timestamp >= mapping.latitude_timestamp) {
+                mapping.latitude_from_arinc = false;
+                mapping.high_precision_gps_position_valid = false;
+                mapping.sensor_data.gps_valid = false;
+                mapping.sensor_data.state.position_ecef_valid = false;
+                mapping.sensor_data.gps_horizontal_accuracy_valid = false;
+            }
+            break;
+        case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LONGITUDE):
+            if (mapping.gps_position_completion_timestamp == ap::TimePoint{} &&
+                word.timestamp >= mapping.longitude_timestamp) {
+                mapping.longitude_from_arinc = false;
+                mapping.high_precision_gps_position_valid = false;
+                mapping.sensor_data.gps_valid = false;
+                mapping.sensor_data.state.position_ecef_valid = false;
+                mapping.sensor_data.gps_horizontal_accuracy_valid = false;
+            }
+            break;
+        case ap::arinc429_gps_labels::GPS_HPL:
+            if (word.timestamp >= mapping.gps_horizontal_accuracy_timestamp) {
+                mapping.gps_horizontal_accuracy_input_valid = false;
+                mapping.sensor_data.gps_horizontal_accuracy_valid = false;
+                mapping.gps_horizontal_accuracy_timestamp = word.timestamp;
+            }
+            break;
         case static_cast<uint8_t>(ARINC429Label::PITCH_RATE):
             invalidate(mapping.pitch_rate_from_arinc, mapping.pitch_rate_timestamp);
             break;
@@ -1205,6 +1346,19 @@ StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
         }
     }
 
+    for (const uint8_t label : ap::arinc429_gps_labels::GPS_POSITION_WORD_LABELS) {
+        const StatusCode status = interface->registerLabelHandler(
+            static_cast<ARINC429Label>(label),
+            ARINC429LabelHandler(
+                handler_func,
+                std::chrono::milliseconds(
+                    ap::ARINC429INSGPSValidityRequirements::MAX_GPS_POSITION_AGE_MS),
+                false));
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    }
+
     ARINC429LabelHandler gps_hpl_handler(
         handler_func, std::chrono::milliseconds{200}, false);
     const StatusCode gps_hpl_status = interface->registerLabelHandler(
@@ -1247,6 +1401,10 @@ void ARINC429SensorInputAdapter::unregisterLabelHandlers(
     }
 
     for (uint16_t label = 100; label <= 119; ++label) {
+        interface->unregisterLabelHandler(static_cast<ARINC429Label>(label));
+    }
+
+    for (const uint8_t label : ap::arinc429_gps_labels::GPS_POSITION_WORD_LABELS) {
         interface->unregisterLabelHandler(static_cast<ARINC429Label>(label));
     }
 
@@ -1429,6 +1587,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LATITUDE): {
+            if (current_sensor_data_.gps_position_completion_timestamp != ap::TimePoint{}) return;
             if (now <= current_sensor_data_.latitude_timestamp) return;
             const double latitude = ARINC429Interface::decodeARINC429ToFloat(
                 word.getData(), 1000.0f);
@@ -1437,11 +1596,14 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
                 current_sensor_data_.sensor_data.gps_latitude_deg = latitude;
                 current_sensor_data_.latitude_from_arinc = true;
                 current_sensor_data_.latitude_timestamp = now;
+                current_sensor_data_.high_precision_gps_position_valid = false;
+                current_sensor_data_.sensor_data.gps_horizontal_accuracy_valid = false;
             }
             break;
         }
 
         case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LONGITUDE): {
+            if (current_sensor_data_.gps_position_completion_timestamp != ap::TimePoint{}) return;
             if (now <= current_sensor_data_.longitude_timestamp) return;
             const double longitude = ARINC429Interface::decodeARINC429ToFloat(
                 word.getData(), 1000.0f);
@@ -1450,6 +1612,8 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
                 current_sensor_data_.sensor_data.gps_longitude_deg = longitude;
                 current_sensor_data_.longitude_from_arinc = true;
                 current_sensor_data_.longitude_timestamp = now;
+                current_sensor_data_.high_precision_gps_position_valid = false;
+                current_sensor_data_.sensor_data.gps_horizontal_accuracy_valid = false;
             }
             break;
         }
@@ -1509,11 +1673,13 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             const bool valid_accuracy = normal_operation &&
                 std::isfinite(horizontal_protection_level_m) &&
                 horizontal_protection_level_m >= 0.0;
-            current_sensor_data_.sensor_data.gps_horizontal_accuracy_valid =
-                valid_accuracy;
+            current_sensor_data_.gps_horizontal_accuracy_input_valid = valid_accuracy;
+            current_sensor_data_.gps_horizontal_accuracy_sdi = word.getSDI();
             current_sensor_data_.sensor_data.gps_horizontal_accuracy_meters =
                 valid_accuracy ? horizontal_protection_level_m : 0.0;
             current_sensor_data_.gps_horizontal_accuracy_timestamp = now;
+            updateHighPrecisionGPSAccuracyValidity(
+                current_sensor_data_, received_at, config_.stale_data_timeout);
             break;
         }
 
@@ -1527,7 +1693,12 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
         }
 
         default:
-            return;
+            if (!Labels::isGPSPositionWordLabel(label) ||
+                !processGPSPositionTransactionWord(
+                    current_sensor_data_, word, received_at, config_.stale_data_timeout)) {
+                return;
+            }
+            break;
     }
 
     current_sensor_data_.attitude_from_arinc =
@@ -1578,6 +1749,7 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             break;
         case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LATITUDE):
         case static_cast<uint8_t>(ARINC429Label::PRESENT_POSITION_LONGITUDE):
+        case Labels::GPS_POSITION_LONGITUDE_FINE:
             type = SourceType::POSITION;
             interval = std::minmax({sample.latitude_timestamp, sample.longitude_timestamp});
             break;
@@ -2625,13 +2797,25 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
         }
     }
 
+    const auto has_fresh_high_precision_position = [&](const SensorDataMapping& source) {
+        return source.high_precision_gps_position_valid &&
+            source.latitude_from_arinc && source.longitude_from_arinc &&
+            is_fresh_sample(source.latitude_timestamp) &&
+            is_fresh_sample(source.longitude_timestamp);
+    };
+    const bool high_precision_position_available = std::any_of(
+        active_sources.begin(), active_sources.end(),
+        [&](const SensorDataMapping* source) {
+            return has_fresh_high_precision_position(*source);
+        });
+    const auto gps_position_source_available = [&](const SensorDataMapping& source) {
+        return source.latitude_from_arinc && source.longitude_from_arinc &&
+            (!high_precision_position_available ||
+             has_fresh_high_precision_position(source));
+    };
     const FusionValue latitude = fuse_scalar(
-        [](const SensorDataMapping& source) {
-            return source.latitude_from_arinc;
-        },
-        [](const SensorDataMapping& source) {
-            return source.latitude_from_arinc;
-        },
+        gps_position_source_available,
+        gps_position_source_available,
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.position.latitude;
         },
@@ -2641,12 +2825,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
         "latitude",
         0.001);
     const FusionValue longitude = fuse_scalar(
-        [](const SensorDataMapping& source) {
-            return source.longitude_from_arinc;
-        },
-        [](const SensorDataMapping& source) {
-            return source.longitude_from_arinc;
-        },
+        gps_position_source_available,
+        gps_position_source_available,
         [](const SensorDataMapping& source) {
             return source.sensor_data.state.position.longitude;
         },
@@ -2663,34 +2843,36 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
         fused.sensor_data.gps_latitude_deg = latitude.value;
         fused.sensor_data.gps_longitude_deg = longitude.value;
         fused.sensor_data.gps_valid = true;
+        fused.high_precision_gps_position_valid =
+            high_precision_position_available;
+        fused.latitude_from_arinc = fused.longitude_from_arinc = true;
+        fused.latitude_timestamp = latitude.latest_acquisition;
+        fused.longitude_timestamp = longitude.latest_acquisition;
         updateEcefPosition(fused.sensor_data);
 
+        bool accuracy_valid = high_precision_position_available;
         double horizontal_accuracy_m = 0.0;
-        bool horizontal_accuracy_available = false;
+        auto oldest_accuracy_time = now;
         for (const SensorDataMapping* source : active_sources) {
-            if (!source->latitude_from_arinc ||
-                !source->longitude_from_arinc ||
-                !is_fresh_sample(source->latitude_timestamp) ||
-                !is_fresh_sample(source->longitude_timestamp) ||
-                !is_fresh_sample(source->gps_horizontal_accuracy_timestamp) ||
+            if (!has_fresh_high_precision_position(*source)) continue;
+            if (!is_fresh_sample(source->gps_horizontal_accuracy_timestamp) ||
                 !source->sensor_data.gps_valid ||
-                !source->sensor_data.gps_horizontal_accuracy_valid ||
-                !std::isfinite(
-                    source->sensor_data.gps_horizontal_accuracy_meters) ||
-                source->sensor_data.gps_horizontal_accuracy_meters < 0.0) {
-                continue;
+                !source->sensor_data.gps_horizontal_accuracy_valid) {
+                accuracy_valid = false;
+                break;
             }
-
-            horizontal_accuracy_m = horizontal_accuracy_available
-                ? std::max(horizontal_accuracy_m,
-                           source->sensor_data.gps_horizontal_accuracy_meters)
-                : source->sensor_data.gps_horizontal_accuracy_meters;
-            horizontal_accuracy_available = true;
+            horizontal_accuracy_m = std::max(
+                horizontal_accuracy_m, source->sensor_data.gps_horizontal_accuracy_meters);
+            oldest_accuracy_time = std::min(
+                oldest_accuracy_time, source->gps_horizontal_accuracy_timestamp);
         }
-
-        fused.sensor_data.gps_horizontal_accuracy_meters = horizontal_accuracy_m;
-        fused.sensor_data.gps_horizontal_accuracy_valid =
-            horizontal_accuracy_available;
+        if (accuracy_valid) {
+            fused.sensor_data.gps_horizontal_accuracy_valid = true;
+            fused.sensor_data.gps_horizontal_accuracy_meters = horizontal_accuracy_m;
+            fused.gps_horizontal_accuracy_timestamp = oldest_accuracy_time;
+            auto& oldest = fused.sensor_data.state.oldest_contributing_sample;
+            oldest = std::min(oldest, oldest_accuracy_time);
+        }
     }
 
     const FusionValue mach = fuse_scalar(
@@ -3147,8 +3329,7 @@ bool ARINC429SensorInputAdapter::isCompleteFreshSensorSample(
         metadata.contributing_sources.size() != 1 ||
         metadata.contributing_sources.front() != metadata.source_id ||
         metadata.fusion_time != sample.timestamp ||
-        sample.timestamp == ap::TimePoint{} || sample.timestamp > now ||
-        sample.timestamp <= now - ap::FlightControlComputer::maximum_publication_age ||
+        !ap::AircraftStatePublisher::isFreshSensorSample(sample, now) ||
         !sample.airspeed_valid || !sample.altitude_valid ||
         !sample.attitude_valid || !sample.aoa_valid || !sample.rates_valid) {
         return false;

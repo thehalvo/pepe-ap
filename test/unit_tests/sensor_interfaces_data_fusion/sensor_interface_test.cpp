@@ -2,6 +2,7 @@
 #include "sensor_fallback_manager.h"
 #include "sensor_timing_validation.h"
 #include "data_fusion.h"
+#include "sensor_fusion_metadata.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -664,6 +665,125 @@ TEST(DataFusionManagerDefaultConfigurationTest,
     EXPECT_DOUBLE_EQ(publication->state.sensor_degradation, 0.25);
 }
 
+TEST_F(DataFusionManagerTest, ChecksIndependentAirspeedOnDirectAndSynchronizedUpdates) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    const auto now = std::chrono::steady_clock::now();
+    auto sample = makeIndependentInput("PITOT", 3.0, now).sensor_data;
+    auto reference = makeIndependentInput("INSTRUMENT", 3.0, now).sensor_data;
+    reference.state.airspeed = reference.airspeed_knots = sample.state.airspeed + 4.0;
+    prepareSensorFusionMetadata(reference, "INSTRUMENT");
+    EXPECT_EQ(data_fusion_manager->update(sample, &reference),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(data_fusion_manager->getLatestPublishedState());
+
+    SynchronizedSensorData synchronized;
+    synchronized.fused_data = sample;
+    synchronized.sync_timestamp = now;
+    synchronized.contributing_sensors = {"PITOT"};
+    synchronized.sync_quality_acceptable = true;
+    EXPECT_EQ(data_fusion_manager->updateWithSynchronizedData(synchronized, &reference),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(data_fusion_manager->getLatestPublishedState());
+    const auto metrics = data_fusion_manager->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(metrics.violation_count, 2U);
+    EXPECT_EQ(metrics.validation_count, 2U);
+}
+
+TEST_F(DataFusionManagerTest, DetectsCommonAirspeedBiasAgainstIndependentReference) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    const auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto primary = makeIndependentInput("PRIMARY", 3.0, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.sensor_data.state.airspeed = primary.sensor_data.airspeed_knots = 160.0;
+    secondary.sensor_data.state.airspeed = secondary.sensor_data.airspeed_knots = 160.0;
+    auto reference = makeIndependentInput("REFERENCE_INSTRUMENT", 3.0, timestamp).sensor_data;
+    reference.state.airspeed = reference.airspeed_knots = 150.0;
+    prepareSensorFusionMetadata(reference, "REFERENCE_INSTRUMENT");
+
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources(
+                  {primary, secondary}, &reference),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_TRUE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+    const auto accuracy = data_fusion_manager->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(accuracy.status,
+              DataFusionManager::AirspeedAccuracyStatus::OUTSIDE_TOLERANCE);
+    ASSERT_TRUE(accuracy.absolute_error_knots.has_value());
+    EXPECT_NEAR(*accuracy.absolute_error_knots, 10.0, 1e-9);
+    EXPECT_EQ(accuracy.validation_count, 1U);
+    EXPECT_EQ(accuracy.violation_count, 1U);
+}
+
+TEST_F(DataFusionManagerTest, AcceptsInclusiveThreeKnotAirspeedAccuracyBoundary) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    const auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto primary = makeIndependentInput("PRIMARY", 3.0, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.sensor_data.state.airspeed = primary.sensor_data.airspeed_knots = 160.0;
+    secondary.sensor_data.state.airspeed = secondary.sensor_data.airspeed_knots = 160.0;
+    auto reference = makeIndependentInput("REFERENCE_INSTRUMENT", 3.0, timestamp).sensor_data;
+    reference.state.airspeed = reference.airspeed_knots = 157.0;
+    prepareSensorFusionMetadata(reference, "REFERENCE_INSTRUMENT");
+
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources(
+                  {primary, secondary}, &reference), StatusCode::OK);
+    const auto accuracy = data_fusion_manager->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(accuracy.status,
+              DataFusionManager::AirspeedAccuracyStatus::WITHIN_TOLERANCE);
+    ASSERT_TRUE(accuracy.absolute_error_knots.has_value());
+    EXPECT_DOUBLE_EQ(*accuracy.absolute_error_knots,
+                     SensorAccuracyValidation::AIRSPEED_ACCURACY_TOLERANCE_KNOTS);
+}
+
+TEST_F(DataFusionManagerTest, ReportsMissingAndStaleAccuracyReferencesWithoutBlockingFusion) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto primary = makeIndependentInput("PRIMARY", 3.0, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.sensor_data.state.airspeed = primary.sensor_data.airspeed_knots = 160.0;
+    secondary.sensor_data.state.airspeed = secondary.sensor_data.airspeed_knots = 160.0;
+
+    ASSERT_EQ(data_fusion_manager->updateWithIndependentSources({primary, secondary}),
+              StatusCode::OK);
+    auto accuracy = data_fusion_manager->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(accuracy.status, DataFusionManager::AirspeedAccuracyStatus::UNAVAILABLE);
+    EXPECT_FALSE(accuracy.absolute_error_knots.has_value());
+
+    const auto now = std::chrono::steady_clock::now();
+    timestamp = now;
+    primary = makeIndependentInput("PRIMARY", 3.0, timestamp);
+    secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.sensor_data.state.airspeed = primary.sensor_data.airspeed_knots = 160.0;
+    secondary.sensor_data.state.airspeed = secondary.sensor_data.airspeed_knots = 160.0;
+    auto stale_reference = makeIndependentInput(
+        "REFERENCE_INSTRUMENT", 3.0,
+        now - std::chrono::milliseconds(60)).sensor_data;
+    stale_reference.state.airspeed = stale_reference.airspeed_knots = 160.0;
+    prepareSensorFusionMetadata(stale_reference, "REFERENCE_INSTRUMENT");
+
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources(
+                  {primary, secondary}, &stale_reference), StatusCode::OK);
+    accuracy = data_fusion_manager->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(accuracy.status,
+              DataFusionManager::AirspeedAccuracyStatus::STALE_REFERENCE);
+    EXPECT_FALSE(accuracy.absolute_error_knots.has_value());
+}
+
+TEST_F(DataFusionManagerTest, DoesNotUseReferenceFromAContributingSource) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    const auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto primary = makeIndependentInput("PRIMARY", 3.0, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    auto reference = makeIndependentInput("PRIMARY", 3.0, timestamp).sensor_data;
+    prepareSensorFusionMetadata(reference, "PRIMARY");
+
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources(
+                  {primary, secondary}, &reference), StatusCode::OK);
+    const auto accuracy = data_fusion_manager->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(accuracy.status,
+              DataFusionManager::AirspeedAccuracyStatus::NON_INDEPENDENT_REFERENCE);
+    EXPECT_EQ(accuracy.validation_count, 0U);
+}
+
 TEST(DataFusionManagerDefaultConfigurationTest,
      RejectsAmbiguousStartupPairBeforeUpdatingFilters) {
     RecordProperty("requirements", "FR-SIF-05 FR-SIF-06");
@@ -911,6 +1031,7 @@ TEST(AircraftStatePublisherTest, PublishesValidatedStateWithSequenceAndFreshness
     AircraftState state;
     state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     state.timestamp = std::chrono::steady_clock::now();
+    state.oldest_contributing_sample = state.timestamp;
     state.airspeed = 210.0;
     state.altitude = 8000.0;
 
@@ -938,6 +1059,7 @@ TEST(AircraftStatePublisherTest, RejectsInvalidAndOutOfOrderState) {
     AircraftState state;
     state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     state.timestamp = std::chrono::steady_clock::now();
+    state.oldest_contributing_sample = state.timestamp;
 
     SensorFusionMetadata metadata;
     metadata.valid = true;
@@ -960,6 +1082,8 @@ TEST(AircraftStatePublisherTest, RejectsInvalidAndOutOfOrderState) {
     EXPECT_EQ(publisher.publish(state, metadata), StatusCode::OK);
     AircraftState stale_state = state;
     stale_state.timestamp -= std::chrono::milliseconds(1);
+    stale_state.oldest_contributing_sample = stale_state.timestamp;
+    metadata.fusion_time = stale_state.timestamp;
     EXPECT_EQ(publisher.publish(stale_state, metadata),
               StatusCode::ERROR_INVALID_STATE);
 
@@ -974,6 +1098,7 @@ TEST(AircraftStatePublisherTest, ReportsStaleSamplesAndClearsOnReset) {
     state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     state.timestamp = std::chrono::steady_clock::now() -
                       std::chrono::milliseconds(200);
+    state.oldest_contributing_sample = state.timestamp;
 
     SensorFusionMetadata metadata;
     metadata.valid = true;
@@ -982,7 +1107,7 @@ TEST(AircraftStatePublisherTest, ReportsStaleSamplesAndClearsOnReset) {
     metadata.confidence = 1.0;
     metadata.fusion_time = state.timestamp;
 
-    ASSERT_EQ(publisher.publish(state, metadata), StatusCode::OK);
+    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::ERROR_TIMING_VIOLATION);
     EXPECT_FALSE(publisher.isFresh(std::chrono::milliseconds(100)));
 
     publisher.reset();
@@ -996,6 +1121,7 @@ TEST(AircraftStatePublisherTest, DoesNotTreatFutureSimulationTimeAsFresh) {
     state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     state.timestamp = std::chrono::steady_clock::now() +
                       std::chrono::seconds(1);
+    state.oldest_contributing_sample = state.timestamp;
 
     SensorFusionMetadata metadata;
     metadata.valid = true;
@@ -1004,8 +1130,28 @@ TEST(AircraftStatePublisherTest, DoesNotTreatFutureSimulationTimeAsFresh) {
     metadata.confidence = 1.0;
     metadata.fusion_time = state.timestamp;
 
-    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::OK);
+    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::ERROR_TIMING_VIOLATION);
     EXPECT_FALSE(publisher.isFresh(std::chrono::milliseconds(100)));
+}
+
+TEST(AircraftStatePublisherTest, RejectsInputAtTheAgeDeadline) {
+    RecordProperty("requirements", "PR-SIF-04 FR-SIF-08");
+    AircraftStatePublisher publisher;
+    AircraftState state;
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now() -
+                      AircraftStatePublisher::maximum_control_state_age;
+    state.oldest_contributing_sample = state.timestamp;
+
+    SensorFusionMetadata metadata;
+    metadata.valid = true;
+    metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    metadata.quality_factor = 1.0;
+    metadata.confidence = 1.0;
+    metadata.fusion_time = state.timestamp;
+
+    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_FALSE(publisher.hasPublication());
 }
 
 // Test sensor interface initialization
@@ -1139,8 +1285,85 @@ TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
     EXPECT_DOUBLE_EQ(output.state.heading, 123.0);
 }
 
+TEST_F(SensorInterfaceTest, ExpiredFrameCannotAdvanceTheDeliveryRate) {
+    RecordProperty("requirements", "PR-SIF-01 PR-SIF-04");
+    SensorData input = createExternalSensorData();
+    input.timestamp = TimePoint{};
+    EXPECT_EQ(sensor_interface->update(input), StatusCode::ERROR_TIMING_VIOLATION);
+    input.timestamp = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    EXPECT_EQ(sensor_interface->update(input), StatusCode::ERROR_TIMING_VIOLATION);
+    input.timestamp = std::chrono::steady_clock::now();
+    input.state.oldest_contributing_sample = input.timestamp + std::chrono::milliseconds(1);
+    EXPECT_EQ(sensor_interface->update(input), StatusCode::ERROR_TIMING_VIOLATION);
+    input.state.oldest_contributing_sample = {};
+    input.timestamp = std::chrono::steady_clock::now() -
+        SensorInterface::MAX_RATE_SAMPLE_AGE;
+    EXPECT_EQ(sensor_interface->update(input), StatusCode::ERROR_TIMING_VIOLATION);
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_EQ(metrics.rate_monitor.total_updates, 0);
+    EXPECT_GE(metrics.latency_monitor.current_latency_ms, SensorInterface::MAX_PIPELINE_LATENCY_MS);
+}
+
+TEST_F(SensorInterfaceTest, ProcessingRateRequiresFreshUniqueCompleteSensorData) {
+    RecordProperty("requirements", "PR-SIF-01");
+    SensorData input = createExternalSensorData();
+    input.timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(10);
+    ASSERT_EQ(sensor_interface->update(input), StatusCode::OK);
+    auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_EQ(metrics.rate_monitor.total_updates, 1);
+    EXPECT_FALSE(metrics.timing_compliance);
+
+    input.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(sensor_interface->update(input), StatusCode::OK);
+    metrics = sensor_interface->getPerformanceMetrics();
+    ASSERT_EQ(metrics.rate_monitor.total_updates, 2);
+    EXPECT_GE(metrics.current_update_rate_hz, SensorInterface::MIN_UPDATE_RATE_HZ);
+    EXPECT_TRUE(metrics.timing_compliance);
+
+    SensorInterface::InputValidationResult decision;
+    ASSERT_EQ(sensor_interface->update(input, &decision), StatusCode::OK);
+    EXPECT_EQ(sensor_interface->getPerformanceMetrics().rate_monitor.total_updates, 2);
+
+    SensorData invalid_input = input;
+    invalid_input.timestamp = std::chrono::steady_clock::now();
+    invalid_input.state.airspeed = 600.0;
+    ASSERT_EQ(sensor_interface->update(invalid_input, &decision), StatusCode::OK);
+    EXPECT_FALSE(decision.current_airspeed_accepted);
+    EXPECT_EQ(sensor_interface->getPerformanceMetrics().rate_monitor.total_updates, 2);
+
+    input.aoa_valid = false;
+    for (int i = 0; i < 5; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        input.timestamp = std::chrono::steady_clock::now();
+        input.state.airspeed += 0.1;
+        ASSERT_EQ(sensor_interface->update(input, &decision), StatusCode::OK);
+        EXPECT_TRUE(decision.current_airspeed_accepted);
+        EXPECT_FALSE(decision.current_control_inputs_accepted);
+        EXPECT_TRUE(decision.data.airspeed_valid);
+        EXPECT_DOUBLE_EQ(decision.data.state.airspeed, input.state.airspeed);
+        EXPECT_EQ(sensor_interface->getPerformanceMetrics().rate_monitor.total_updates, 2);
+    }
+    metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_DOUBLE_EQ(metrics.current_update_rate_hz, 0.0);
+    EXPECT_FALSE(metrics.timing_compliance);
+
+    input.aoa_valid = true;
+    input.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(sensor_interface->update(input, &decision), StatusCode::OK);
+    EXPECT_TRUE(decision.current_control_inputs_accepted);
+    EXPECT_EQ(sensor_interface->getPerformanceMetrics().rate_monitor.total_updates, 3);
+    EXPECT_FALSE(sensor_interface->getPerformanceMetrics().timing_compliance);
+
+    input.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(sensor_interface->update(input, &decision), StatusCode::OK);
+    metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_TRUE(decision.current_control_inputs_accepted);
+    EXPECT_GE(metrics.current_update_rate_hz, SensorInterface::MIN_UPDATE_RATE_HZ);
+    EXPECT_TRUE(metrics.timing_compliance);
+}
+
 TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
-    RecordProperty("requirements", "FR-SIF-07 DR-SP-04");
+    RecordProperty("requirements", "FR-SIF-07 DR-SP-04 PR-SIF-04");
     SensorInterface::InputValidationResult decision;
     const SensorData valid_input = createExternalSensorData();
     ASSERT_EQ(sensor_interface->update(valid_input, &decision), StatusCode::OK);
@@ -1160,6 +1383,7 @@ TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
     const SensorData output = sensor_interface->getSensorData();
     EXPECT_DOUBLE_EQ(output.state.airspeed, valid_input.state.airspeed);
     EXPECT_DOUBLE_EQ(output.state.attitude.pitch, valid_input.state.attitude.pitch);
+    EXPECT_EQ(output.state.oldest_contributing_sample, valid_input.timestamp);
     EXPECT_GE(output.state.sensor_degradation, 0.5);
     EXPECT_TRUE(output.fusion_metadata.valid);
     EXPECT_TRUE(output.fusion_metadata.degraded);
@@ -1236,6 +1460,29 @@ TEST_F(SensorInterfaceTest, SensorDataValidation) {
     
     // Update should fail due to validation
     EXPECT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
+}
+
+TEST_F(SensorInterfaceTest, DirectProcessingRateUsesFreshDriverAcquisitions) {
+    RecordProperty("requirements", "PR-SIF-01");
+
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    const auto initial = sensor_interface->getAllSensorsAsSharedPtrs();
+    ASSERT_FALSE(initial.empty());
+    EXPECT_DOUBLE_EQ(initial.front()->getSensorData().updateRate, 0.0);
+    auto data = sensor_interface->getSensorData();
+    ASSERT_NE(data.state.oldest_contributing_sample, TimePoint{});
+    EXPECT_LE(data.state.oldest_contributing_sample, data.timestamp);
+    EXPECT_EQ(data.state.timestamp, data.timestamp);
+    EXPECT_EQ(sensor_interface->getPerformanceMetrics().rate_monitor.total_updates, 1);
+
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_EQ(metrics.rate_monitor.total_updates, 2);
+    EXPECT_GE(metrics.current_update_rate_hz, SensorInterface::MIN_UPDATE_RATE_HZ);
+    EXPECT_TRUE(metrics.timing_compliance);
+    const auto active = sensor_interface->getAllSensorsAsSharedPtrs();
+    ASSERT_FALSE(active.empty());
+    EXPECT_GE(active.front()->getSensorData().updateRate, SensorInterface::MIN_UPDATE_RATE_HZ);
 }
 
 // Test that sensor interface processing can sustain the required 40Hz rate.
@@ -1404,8 +1651,10 @@ TEST_F(SensorInterfaceTest, SensorAccuracyValidation) {
     
     // Test accuracy validation with reference data
     SensorData reference_data = data;
-    reference_data.state.airspeed = 250.5; // Reference value
+    reference_data.state.airspeed = 253.0;
+    reference_data.fusion_metadata = SensorFusionMetadata{};
     reference_data.fusion_metadata.source_id = "DIRECT_REFERENCE";
+    prepareSensorFusionMetadata(reference_data, "DIRECT_REFERENCE");
     
     bool accuracy_ok = sensor_interface->validateSensorAccuracy(data, &reference_data);
     EXPECT_TRUE(accuracy_ok) << "Sensor accuracy validation failed within tolerance";
@@ -1413,15 +1662,69 @@ TEST_F(SensorInterfaceTest, SensorAccuracyValidation) {
               "DIRECT_REFERENCE");
     
     // Test with out-of-tolerance values
-    reference_data.state.airspeed = 255.0; // > 3 knots difference
+    reference_data.state.airspeed = 255.0;
     accuracy_ok = sensor_interface->validateSensorAccuracy(data, &reference_data);
     EXPECT_FALSE(accuracy_ok) << "Sensor accuracy validation should fail outside tolerance";
+}
+
+TEST_F(SensorInterfaceTest, AirspeedAccuracyRequiresIndependentFreshReference) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    SensorData measured = createExternalSensorData();
+    measured.state.airspeed = measured.airspeed_knots = 160.0;
+    SensorData reference = measured;
+    reference.state.airspeed = reference.airspeed_knots = 150.0;
+    reference.fusion_metadata.source_id = "REFERENCE_TEST_INSTRUMENT";
+    prepareSensorFusionMetadata(reference, "REFERENCE_TEST_INSTRUMENT");
+
+    EXPECT_FALSE(sensor_interface->validateSensorAccuracy(measured, &reference));
+    auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_TRUE(metrics.airspeed_accuracy_measurement_available);
+    EXPECT_EQ(metrics.accuracy_reference_status,
+              SensorAccuracyValidation::ReferenceStatus::VALID);
+    EXPECT_DOUBLE_EQ(metrics.max_airspeed_error_knots, 10.0);
+
+    EXPECT_TRUE(sensor_interface->validateSensorAccuracy(measured, nullptr));
+    metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_FALSE(metrics.airspeed_accuracy_measurement_available);
+    EXPECT_EQ(metrics.accuracy_reference_status,
+              SensorAccuracyValidation::ReferenceStatus::UNAVAILABLE);
+    EXPECT_FALSE(metrics.accuracy_compliance);
+    EXPECT_FALSE(sensor_interface->enforceAirspeedAccuracyValidation(measured));
+
+    reference.timestamp = std::chrono::steady_clock::now() -
+                          std::chrono::milliseconds(60);
+    EXPECT_TRUE(sensor_interface->validateSensorAccuracy(measured, &reference));
+    metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_FALSE(metrics.airspeed_accuracy_measurement_available);
+    EXPECT_EQ(metrics.accuracy_reference_status,
+              SensorAccuracyValidation::ReferenceStatus::STALE);
+    EXPECT_FALSE(metrics.accuracy_compliance);
+}
+
+TEST_F(SensorInterfaceTest, PreservesAttitudeValidationWithoutAirspeedReference) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    SensorData measured = createExternalSensorData();
+    SensorData reference = measured;
+    reference.airspeed_valid = false;
+    reference.fusion_metadata.source_id = "REFERENCE_TEST_INSTRUMENT";
+    reference.state.attitude.roll = measured.state.attitude.roll + 1.0;
+    prepareSensorFusionMetadata(reference, "REFERENCE_TEST_INSTRUMENT");
+
+    EXPECT_FALSE(sensor_interface->validateSensorAccuracy(measured, &reference));
+    const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_EQ(metrics.accuracy_reference_status,
+              SensorAccuracyValidation::ReferenceStatus::VALID);
+    EXPECT_FALSE(metrics.airspeed_accuracy_measurement_available);
+    EXPECT_FALSE(metrics.accuracy_compliance);
+    EXPECT_TRUE(metrics.reference_accuracy_measurement_available);
+    EXPECT_EQ(metrics.reference_accuracy_validation_count, 1U);
 }
 
 TEST_F(SensorInterfaceTest, ExternalInputEstablishesReferenceAccuracyCompliance) {
     const SensorData input = createExternalSensorData();
     SensorData reference = input;
     reference.fusion_metadata.source_id = "REFERENCE_TEST_INSTRUMENT";
+    prepareSensorFusionMetadata(reference, "REFERENCE_TEST_INSTRUMENT");
 
     ASSERT_EQ(sensor_interface->update(input, reference), StatusCode::OK);
 
@@ -1439,10 +1742,13 @@ TEST_F(SensorInterfaceTest, ExternalInputRejectsReferenceAccuracyViolation) {
     SensorData reference = input;
     reference.fusion_metadata.source_id = "REFERENCE_TEST_INSTRUMENT";
     reference.state.airspeed = input.state.airspeed + 4.0;
+    prepareSensorFusionMetadata(reference, "REFERENCE_TEST_INSTRUMENT");
 
     EXPECT_EQ(sensor_interface->update(input, reference), StatusCode::ERROR_SENSOR_FAILURE);
 
     const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_EQ(metrics.rate_monitor.total_updates, 0U);
+    EXPECT_FALSE(metrics.airspeed_accuracy_compliance);
     EXPECT_TRUE(metrics.reference_accuracy_measurement_available);
     EXPECT_FALSE(metrics.reference_accuracy_compliance);
     EXPECT_FALSE(metrics.accuracy_compliance);
@@ -1455,6 +1761,7 @@ TEST_F(SensorInterfaceTest, ConfiguredReferenceAppliesToExternalInput) {
     const SensorData input = createExternalSensorData();
     SensorData reference = input;
     reference.fusion_metadata.source_id = "CONFIGURED_REFERENCE";
+    prepareSensorFusionMetadata(reference, "CONFIGURED_REFERENCE");
 
     ASSERT_EQ(sensor_interface->setAccuracyReferenceData(
                   reference, "CONFIGURED_REFERENCE"),
@@ -1477,6 +1784,9 @@ TEST_F(SensorInterfaceTest, ConfiguredReferenceRejectsDirectInputViolation) {
 
     SensorData reference = previous_data;
     reference.state.airspeed += 4.0;
+    reference.fusion_metadata = SensorFusionMetadata{};
+    reference.fusion_metadata.source_id = "CONFIGURED_REFERENCE";
+    prepareSensorFusionMetadata(reference, "CONFIGURED_REFERENCE");
     ASSERT_EQ(sensor_interface->setAccuracyReferenceData(
                   reference, "CONFIGURED_REFERENCE"),
               StatusCode::OK);
@@ -1485,6 +1795,7 @@ TEST_F(SensorInterfaceTest, ConfiguredReferenceRejectsDirectInputViolation) {
     EXPECT_DOUBLE_EQ(sensor_interface->getSensorData().state.airspeed,
                      previous_data.state.airspeed);
     const auto metrics = sensor_interface->getPerformanceMetrics();
+    EXPECT_EQ(metrics.rate_monitor.total_updates, 1U);
     EXPECT_FALSE(metrics.reference_accuracy_compliance);
     EXPECT_EQ(metrics.reference_accuracy_violation_count, 1U);
 }
@@ -1496,7 +1807,15 @@ TEST_F(SensorInterfaceTest, AggregateAccuracyUsesAllActiveReferenceFields) {
     measured.state.position.longitude = -73.0;
 
     SensorData reference = measured;
+    prepareSensorFusionMetadata(measured, "PITOT");
+    prepareSensorFusionMetadata(reference, "INSTRUMENT");
     SensorAccuracyValidation validator;
+    EXPECT_FALSE(validator.meetsAccuracyRequirements());
+    EXPECT_FALSE(validator.getAccuracyStatus().airspeed_accurate);
+    EXPECT_FALSE(validator.validateAllAccuracy(SensorData{}, &reference).overall_accurate);
+    const auto circular = validator.validateAllAccuracy(measured, &measured);
+    EXPECT_FALSE(circular.airspeed_reference_available);
+    EXPECT_FALSE(circular.reference_based_compliance);
     auto status = validator.validateAllAccuracy(measured, &reference);
 
     EXPECT_TRUE(status.reference_data_available);
@@ -1734,6 +2053,118 @@ TEST_F(DataFusionManagerTest, LateFiltersBlockPublicationAndReportTheirMeasuredD
         EXPECT_EQ(current->published_at, prior->published_at);
         EXPECT_EQ(current->state.altitude, prior->state.altitude);
     }
+}
+
+TEST_F(DataFusionManagerTest, DirectFusionPreservesAndEnforcesOldestInputTime) {
+    RecordProperty("requirements", "PR-SIF-04 FR-SIF-08");
+    auto data = createValidSensorData();
+    const auto timestamp = std::chrono::steady_clock::now();
+    data.timestamp = data.state.timestamp = timestamp;
+    data.state.oldest_contributing_sample = timestamp - std::chrono::milliseconds(30);
+
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto publication = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(publication.has_value());
+    EXPECT_EQ(publication->state.timestamp, timestamp);
+    EXPECT_EQ(publication->state.oldest_contributing_sample,
+              data.state.oldest_contributing_sample);
+    EXPECT_LT(publication->published_at - publication->state.oldest_contributing_sample,
+              AircraftStatePublisher::maximum_control_state_age);
+
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    data.state.oldest_contributing_sample =
+        data.timestamp - AircraftStatePublisher::maximum_control_state_age;
+    EXPECT_EQ(data_fusion_manager->update(data), StatusCode::ERROR_TIMING_VIOLATION);
+    const auto held = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(held.has_value());
+    EXPECT_EQ(held->sequence_number, publication->sequence_number);
+}
+
+TEST_F(DataFusionManagerTest, OldestInputAgeIncludesFusionProcessingTime) {
+    RecordProperty("requirements", "PR-SIF-04 FR-SIF-08");
+    class DelayedFilter final : public MockDataFusionFilter {
+    public:
+        StatusCode update(const SensorData& data) override {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            return MockDataFusionFilter::update(data);
+        }
+    };
+
+    ASSERT_EQ(data_fusion_manager->addFilter(std::make_unique<DelayedFilter>()),
+              StatusCode::OK);
+    for (bool independent : {false, true}) {
+        const auto now = std::chrono::steady_clock::now();
+        auto older = makeIndependentInput("A", 3.0, now - std::chrono::milliseconds(32));
+        const auto status = independent
+            ? data_fusion_manager->updateWithIndependentSources({
+                  older, makeIndependentInput("B", 3.0, now), makeIndependentInput("C", 3.0, now)})
+            : data_fusion_manager->update(older.sensor_data);
+        EXPECT_EQ(status, StatusCode::ERROR_TIMING_VIOLATION);
+        EXPECT_FALSE(data_fusion_manager->getLatestPublishedState().has_value());
+    }
+}
+
+TEST(DataFusionManagerDefaultConfigurationTest,
+     UsesOnlyFreshAcceptedInputsForOldestPublicationTime) {
+    RecordProperty("requirements", "PR-SIF-04 FR-SIF-06");
+    DataFusionManager manager;
+    ASSERT_EQ(manager.addFilter(std::make_unique<MockDataFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::make_unique<MockDataFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    const auto timestamp = std::chrono::steady_clock::now();
+    auto stale = makeIndependentInput("STALE", 2.9, timestamp);
+    auto fresh = makeIndependentInput("FRESH", 3.0, timestamp);
+    stale.sensor_data.state.oldest_contributing_sample = timestamp -
+        AircraftStatePublisher::maximum_control_state_age - std::chrono::milliseconds(1);
+    fresh.sensor_data.state.oldest_contributing_sample =
+        timestamp - std::chrono::milliseconds(12);
+
+    ASSERT_EQ(manager.updateWithIndependentSources({stale, fresh}), StatusCode::OK);
+    const auto publication = manager.getLatestPublishedState();
+    ASSERT_TRUE(publication.has_value());
+    EXPECT_EQ(publication->metadata.contributing_sources,
+              std::vector<std::string>{"FRESH"});
+    EXPECT_EQ(publication->state.timestamp, timestamp);
+    EXPECT_EQ(publication->state.oldest_contributing_sample,
+              fresh.sensor_data.state.oldest_contributing_sample);
+}
+
+TEST_F(DataFusionManagerTest, SynchronizedFusionRejectsAnOldContributor) {
+    RecordProperty("requirements", "PR-SIF-04 FR-SIF-08");
+    SynchronizedSensorData synchronized_data;
+    synchronized_data.sync_quality_acceptable = true;
+    synchronized_data.fused_data = createValidSensorData();
+    synchronized_data.fused_data.timestamp =
+        synchronized_data.fused_data.state.timestamp = std::chrono::steady_clock::now();
+    synchronized_data.fused_data.state.oldest_contributing_sample =
+        synchronized_data.fused_data.timestamp -
+        AircraftStatePublisher::maximum_control_state_age;
+    synchronized_data.sync_timestamp = synchronized_data.fused_data.timestamp;
+
+    EXPECT_EQ(data_fusion_manager->updateWithSynchronizedData(synchronized_data),
+              StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_FALSE(data_fusion_manager->getLatestPublishedState().has_value());
+}
+
+TEST_F(DataFusionManagerTest, RetainsSynchronizationBoundWhenRawTimesAreMissing) {
+    RecordProperty("requirements", "PR-SIF-04");
+    SynchronizedSensorData sample;
+    sample.sync_quality_acceptable = true;
+    sample.fused_data = createValidSensorData();
+    sample.sync_timestamp = sample.fused_data.timestamp;
+    sample.max_time_offset_ms = 4.0;
+    ASSERT_EQ(data_fusion_manager->updateWithSynchronizedData(sample), StatusCode::OK);
+    const auto publication = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(publication);
+    EXPECT_EQ(publication->state.oldest_contributing_sample,
+              sample.sync_timestamp - std::chrono::milliseconds(4));
+
+    sample.sync_timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(47);
+    EXPECT_EQ(data_fusion_manager->updateWithSynchronizedData(sample),
+              StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(data_fusion_manager->getLatestPublishedState()->sequence_number,
+              publication->sequence_number);
 }
 
 // Test formal data fusion pipeline latency verification per DO-178C Section 3.2

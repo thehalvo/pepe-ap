@@ -1290,6 +1290,21 @@ TEST_F(FCCPublishedStateTest, RecordsRejectedRedundantInputLatencyAndAcceptsHeal
     }
 }
 
+TEST_F(FCCPublishedStateTest, PreservesAChannelReadingOlderThanItsFrame) {
+    RecordProperty("requirements", "PR-SIF-04 FR-FCC-02");
+    FlightControlComputer fcc(config);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    const auto oldest = std::chrono::steady_clock::now() - 15ms;
+    channels[1].state.oldest_contributing_sample = oldest;
+    ASSERT_NO_FATAL_FAILURE(publish(2ms, true, true));
+    ASSERT_EQ(publication.state.oldest_contributing_sample, oldest);
+    EXPECT_EQ(publication.state.timestamp, channels[1].timestamp);
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    const auto limit = oldest + AircraftStatePublisher::maximum_control_state_age;
+    EXPECT_TRUE(fusion.isLatestPublishedStateFresh(50ms, limit - 1ns));
+    EXPECT_FALSE(fusion.isLatestPublishedStateFresh(50ms, limit));
+}
+
 TEST_F(FCCPublishedStateTest, DirectorRechecksOldestSampleBeforeUsingScheduledState) {
     RecordProperty("requirements", "FR-FCC-02 IR-AFDM-06 PR-SIF-04 FR-SIF-06");
     AutopilotFlightDirector director(config);
@@ -1654,7 +1669,9 @@ TEST_F(FCCPublishedStateTest, OldestContributorLimitsAcceptanceAndContinuedUse) 
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     ASSERT_EQ(fcc.setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     fcc.setTargets(1352.0, 90.0);
-    ASSERT_NO_FATAL_FAILURE(publish(51ms));
+    ASSERT_NO_FATAL_FAILURE(publish(20ms));
+    ASSERT_EQ(publication.state.oldest_contributing_sample, channels[0].timestamp);
+    std::this_thread::sleep_until(channels[0].timestamp + FlightControlComputer::maximum_publication_age);
     EXPECT_EQ(fcc.updatePublishedAircraftState(publication, channels),
               StatusCode::ERROR_TIMING_VIOLATION);
     EXPECT_FALSE(fcc.isHealthy());

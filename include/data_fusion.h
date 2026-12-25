@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -398,6 +399,26 @@ class DataFusionManager {
 public:
     static constexpr std::size_t DEFAULT_FILTER_COUNT = 2;
 
+    enum class AirspeedAccuracyStatus {
+        UNAVAILABLE,
+        INVALID_REFERENCE,
+        STALE_REFERENCE,
+        NON_INDEPENDENT_REFERENCE,
+        WITHIN_TOLERANCE,
+        OUTSIDE_TOLERANCE
+    };
+
+    struct AirspeedAccuracyMetrics {
+        AirspeedAccuracyStatus status{AirspeedAccuracyStatus::UNAVAILABLE};
+        std::optional<double> fused_airspeed_knots;
+        std::optional<double> reference_airspeed_knots;
+        std::optional<double> absolute_error_knots;
+        std::string reference_source_id;
+        std::uint64_t validation_count{0};
+        std::uint64_t violation_count{0};
+        TimePoint timestamp{};
+    };
+
     struct SensorChannelInput {
         std::string source_id;
         SensorData sensor_data;
@@ -418,19 +439,25 @@ public:
     /**
      * @brief Update the data fusion with new sensor data
      * @param sensor_data New sensor data
+     * @param accuracy_reference Independent instrumentation used only for validation
      * @return Status code indicating success or failure
      */
-    StatusCode update(const SensorData& sensor_data);
+    StatusCode update(const SensorData& sensor_data,
+                      const SensorData* accuracy_reference = nullptr);
 
     StatusCode updateWithIndependentSources(
-        const std::vector<SensorChannelInput>& source_inputs);
+        const std::vector<SensorChannelInput>& source_inputs,
+        const SensorData* accuracy_reference = nullptr);
     
     /**
      * @brief Update the data fusion with synchronized sensor data
-     * @param synchronized_data Time-synchronized sensor data from multiple sources
+     * @param synchronized_data Synchronized sensor data from multiple sources
+     * @param accuracy_reference Independent instrumentation used only for validation
      * @return Status code indicating success or failure
      */
-    StatusCode updateWithSynchronizedData(const SynchronizedSensorData& synchronized_data);
+    StatusCode updateWithSynchronizedData(
+        const SynchronizedSensorData& synchronized_data,
+        const SensorData* accuracy_reference = nullptr);
     
     /**
      * @brief Get the fused aircraft state
@@ -487,6 +514,8 @@ public:
     
     CrossValidationMetrics getCrossValidationMetrics() const;
 
+    AirspeedAccuracyMetrics getAirspeedAccuracyMetrics() const;
+
 private:
     struct IndependentSourceEvidence {
         std::string source_id;
@@ -515,15 +544,22 @@ private:
      * @param fused_state The combined fused state
      * @param individual_states Individual filter states for comparison
      */
-    bool validateAccuracyRequirements(const AircraftState& fused_state,
-                                      const std::vector<AircraftState>& individual_states) const;
+    bool validateFilterConsistencyRequirements(
+        const AircraftState& fused_state,
+        const std::vector<AircraftState>& individual_states) const;
 
     StatusCode validateAndPublish(const AircraftState& combined_state,
                                   const SensorFusionMetadata& metadata,
                                   const std::vector<AircraftState>& states,
                                   TimePoint update_start,
                                   TimePoint filters_complete,
-                                  double synchronization_offset_ms = 0.0);
+                                  double synchronization_offset_ms = 0.0,
+                                  const SensorData* accuracy_reference = nullptr);
+
+    AirspeedAccuracyMetrics validateAirspeedAccuracy(
+        const AircraftState& fused_state,
+        const SensorFusionMetadata& fused_metadata,
+        const SensorData* reference) const;
 
     bool hasGPSAccuracyViolation(const SensorData& sensor_data);
     void rejectGPSInput(SensorData& sensor_data);
@@ -539,6 +575,7 @@ private:
     
     // Cross-validation metrics
     CrossValidationMetrics cross_validation_metrics_;
+    AirspeedAccuracyMetrics airspeed_accuracy_metrics_;
 };
 
 } // namespace ap

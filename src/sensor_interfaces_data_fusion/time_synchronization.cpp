@@ -372,6 +372,11 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
         SensorData combined_data = sensor_data_list[0].data;
         combined_data.timestamp = sensor_data_list[0].timestamp;
         combined_data.state.timestamp = combined_data.timestamp;
+        const auto source_oldest = combined_data.state.oldest_contributing_sample;
+        combined_data.state.oldest_contributing_sample =
+            source_oldest == std::chrono::steady_clock::time_point{}
+                ? combined_data.timestamp
+                : std::min(source_oldest, combined_data.timestamp);
         prepareSensorFusionMetadata(combined_data,
                                      sensor_data_list[0].sensor_id);
         addSensorSourceQuality(combined_data.fusion_metadata,
@@ -419,6 +424,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
     SensorFusionMetadata combined_metadata;
     combined_metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
     auto latest_timestamp = std::chrono::steady_clock::time_point{};
+    auto oldest_contributing_sample = std::chrono::steady_clock::time_point{};
     
     // Validity flags
     bool any_airspeed_valid = false;
@@ -441,6 +447,15 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
         combined_metadata.valid = combined_metadata.valid || data_is_valid;
         if (timestamped_data.timestamp > latest_timestamp) {
             latest_timestamp = timestamped_data.timestamp;
+        }
+        const auto source_oldest = data.state.oldest_contributing_sample ==
+                std::chrono::steady_clock::time_point{}
+            ? timestamped_data.timestamp
+            : std::min(data.state.oldest_contributing_sample,
+                       timestamped_data.timestamp);
+        if (oldest_contributing_sample == std::chrono::steady_clock::time_point{} ||
+            source_oldest < oldest_contributing_sample) {
+            oldest_contributing_sample = source_oldest;
         }
         
         // Weight based on data freshness (newer data gets higher weight)
@@ -557,6 +572,7 @@ SensorData TimeSynchronizationManager::combineSensorData(const std::vector<Times
 
     combined_data.timestamp = latest_timestamp;
     combined_data.state.timestamp = latest_timestamp;
+    combined_data.state.oldest_contributing_sample = oldest_contributing_sample;
     if (combined_metadata.valid) {
         combined_metadata.quality_factor = clampSensorQuality(
             weighted_quality / total_weight);

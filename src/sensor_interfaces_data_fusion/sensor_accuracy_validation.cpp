@@ -51,7 +51,7 @@ SensorData normalizeAccuracyInput(const SensorData& input) {
 
 SensorAccuracyValidation::SensorAccuracyValidation() {
     // Initialize accuracy status
-    current_status_.airspeed_accurate = true;
+    current_status_.airspeed_accurate = false;
     current_status_.gps_position_accurate = true;
     current_status_.altitude_accurate = true;
     current_status_.heading_accurate = true;
@@ -59,7 +59,7 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     current_status_.pitch_accurate = true;
     current_status_.attitude_accurate = true;
     current_status_.aoa_accurate = true;
-    current_status_.overall_accurate = true;
+    current_status_.overall_accurate = false;
 
     current_status_.reference_data_available = false;
     current_status_.reference_based_compliance = false;
@@ -99,6 +99,76 @@ SensorAccuracyValidation::SensorAccuracyValidation() {
     error_history_["roll"] = ErrorHistory();
     error_history_["pitch"] = ErrorHistory();
     error_history_["aoa"] = ErrorHistory();
+}
+
+SensorAccuracyValidation::ReferenceAssessment
+SensorAccuracyValidation::assessReferenceSample(
+    const SensorData& reference,
+    const SensorFusionMetadata& measured,
+    TimePoint measured_timestamp,
+    TimePoint now) {
+    ReferenceAssessment assessment;
+    const auto& metadata = reference.fusion_metadata;
+    assessment.source_id = metadata.source_id;
+
+    const auto reference_quality = std::find_if(
+        metadata.source_quality.begin(), metadata.source_quality.end(),
+        [&assessment](const SensorSourceQuality& value) {
+            return value.source_id == assessment.source_id;
+        });
+    const bool quality_valid =
+        std::isfinite(reference.signalQuality) && reference.signalQuality > 0.0 &&
+        reference.signalQuality <= 1.0 && metadata.valid &&
+        metadata.origin == reference.origin &&
+        std::isfinite(metadata.quality_factor) &&
+        metadata.quality_factor > 0.0 && metadata.quality_factor <= 1.0 &&
+        std::isfinite(metadata.confidence) && metadata.confidence > 0.0 &&
+        metadata.confidence <= 1.0 && std::isfinite(metadata.uncertainty) &&
+        metadata.uncertainty >= 0.0 &&
+        reference_quality != metadata.source_quality.end() &&
+        reference_quality->valid &&
+        std::isfinite(reference_quality->quality_factor) &&
+        reference_quality->quality_factor > 0.0 &&
+        reference_quality->quality_factor <= 1.0;
+    const bool provenance_valid = !assessment.source_id.empty() &&
+        std::find(metadata.rejected_sources.begin(), metadata.rejected_sources.end(),
+                  assessment.source_id) == metadata.rejected_sources.end() &&
+        std::find(metadata.contributing_sources.begin(),
+                  metadata.contributing_sources.end(), assessment.source_id) !=
+            metadata.contributing_sources.end();
+    if (!quality_valid || !provenance_valid) {
+        assessment.status = ReferenceStatus::INVALID;
+        return assessment;
+    }
+
+    const auto acquired = reference.state.oldest_contributing_sample == TimePoint{}
+        ? reference.timestamp : reference.state.oldest_contributing_sample;
+    if (reference.timestamp == TimePoint{} || measured_timestamp == TimePoint{} ||
+        now == TimePoint{} || reference.timestamp > now || measured_timestamp > now ||
+        acquired > reference.timestamp || acquired <= now - MAX_REFERENCE_AGE ||
+        measured_timestamp <= now - MAX_REFERENCE_AGE) {
+        assessment.status = ReferenceStatus::STALE;
+        return assessment;
+    }
+    const auto time_skew = reference.timestamp >= measured_timestamp
+        ? reference.timestamp - measured_timestamp
+        : measured_timestamp - reference.timestamp;
+    if (time_skew > MAX_REFERENCE_SKEW) {
+        assessment.status = ReferenceStatus::STALE;
+        return assessment;
+    }
+
+    const auto& contributors = measured.contributing_sources;
+    const bool shared_source = (measured.source_id.empty() && contributors.empty()) ||
+        std::any_of(metadata.contributing_sources.begin(), metadata.contributing_sources.end(),
+            [&](const std::string& id) {
+                return id.empty() || id == measured.source_id ||
+                    std::find(contributors.begin(), contributors.end(), id) != contributors.end();
+            });
+    assessment.status = shared_source
+        ? ReferenceStatus::NON_INDEPENDENT
+        : ReferenceStatus::VALID;
+    return assessment;
 }
 
 bool SensorAccuracyValidation::validateAirspeedAccuracy(Knots measured_airspeed, Knots reference_airspeed) {
@@ -326,7 +396,7 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAc
         current_status_.pitch_reference_available = false;
         current_status_.aoa_reference_available = false;
 
-        current_status_.airspeed_accurate = !measured.airspeed_valid;
+        current_status_.airspeed_accurate = false;
         current_status_.gps_position_accurate = !measured.gps_valid;
         current_status_.altitude_accurate = !measured.altitude_valid;
         current_status_.heading_accurate = !measured.attitude_valid;
@@ -346,7 +416,11 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAc
     bool overall_accurate = true;
 
     if (measured.airspeed_valid) {
-        if (normalized_reference->airspeed_valid) {
+        const auto assessment = assessReferenceSample(
+            *normalized_reference, measured.fusion_metadata, measured.timestamp,
+            std::chrono::steady_clock::now());
+        if (normalized_reference->airspeed_valid &&
+            assessment.status == ReferenceStatus::VALID) {
             const bool accurate = validateAirspeedAccuracy(
                 measured.airspeed_knots, normalized_reference->airspeed_knots);
             std::lock_guard<std::mutex> lock(mutex_);
@@ -441,7 +515,9 @@ SensorAccuracyValidation::AccuracyStatus SensorAccuracyValidation::validateAllAc
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    current_status_.overall_accurate = overall_accurate;
+    current_status_.overall_accurate = overall_accurate &&
+        (measured.airspeed_valid || measured.gps_valid || measured.altitude_valid ||
+         measured.attitude_valid || measured.aoa_valid);
     current_status_.reference_based_compliance =
         reference_fields_complete &&
         (current_status_.airspeed_reference_available ||

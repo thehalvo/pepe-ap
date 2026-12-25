@@ -25,6 +25,7 @@
 
 #include <gtest/gtest.h>
 #include "data_fusion.h"
+#include "sensor_fusion_metadata.h"
 #include "sensor_interface.h"
 #include <chrono>
 #include <thread>
@@ -35,7 +36,7 @@ namespace test {
 
 class EnhancedSensorFusionIntegrationTest : public ::testing::Test {
 protected:
-    void waitForNextUpdate() {
+    void acquireSample(SensorData& sample) {
         constexpr auto update_period = std::chrono::milliseconds(20);
         if (next_update_time_ == std::chrono::steady_clock::time_point{}) {
             next_update_time_ = std::chrono::steady_clock::now();
@@ -43,6 +44,8 @@ protected:
             next_update_time_ += update_period;
         }
         std::this_thread::sleep_until(next_update_time_);
+        sample.timestamp = std::chrono::steady_clock::now();
+        sample.state.timestamp = sample.timestamp;
     }
 
     void SetUp() override {
@@ -68,8 +71,7 @@ protected:
         
         ASSERT_EQ(StatusCode::OK, fusion_manager_->initialize());
         
-        // Initialize random number generator for sensor simulation
-        random_engine_.seed(std::chrono::steady_clock::now().time_since_epoch().count());
+        random_engine_.seed(42);
     }
     
     void TearDown() override {
@@ -110,7 +112,9 @@ protected:
         sensor_data.state.yaw_rate = yaw_rate + rate_noise(random_engine_);
         
         // Air data with noise
-        sensor_data.state.airspeed = 150.0 + airspeed_noise(random_engine_);
+        // Correlate consecutive probe readings while retaining 0.5 knot noise.
+        airspeed_error_ = 0.96 * airspeed_error_ + 0.28 * airspeed_noise(random_engine_);
+        sensor_data.state.airspeed = 150.0 + airspeed_error_;
         sensor_data.state.altitude = 3000.0 + 100.0 * sin(time_sec * 0.02) + altitude_noise(random_engine_);
         
         // Flow angles with noise
@@ -136,6 +140,7 @@ protected:
     std::unique_ptr<DataFusionManager> fusion_manager_;
     KalmanFilter* dynamic_filter_;  // Reference to filter with dynamic adjustment enabled
     std::default_random_engine random_engine_;
+    double airspeed_error_{0.0};
     std::chrono::steady_clock::time_point next_update_time_{};
 };
 
@@ -165,7 +170,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RealisticFlightScenario) {
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
         // Measure update timing
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         auto start_time = std::chrono::steady_clock::now();
         
         // Update sensor interface
@@ -254,7 +259,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
         double time_sec = i * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         SensorData processed_data = sensor_interface_->getSensorData();
         
@@ -269,6 +274,9 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
     EXPECT_TRUE(cross_val_metrics.filters_consistent);
     
     // Phase 2: Introduce sensor faults
+    const auto last_good = sensor_interface_->getSensorData();
+    const auto delivered = sensor_interface_->getPerformanceMetrics().rate_monitor.total_updates;
+    int expired = 0;
     for (int i = 0; i < NUM_FAULT_UPDATES; ++i) {
         double time_sec = (NUM_NORMAL_UPDATES + i) * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
@@ -277,22 +285,33 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
         sensor_data.state.airspeed = 600.0; // Out of range
         sensor_data.state.attitude.pitch = 95.0; // Out of range
         
-        waitForNextUpdate();
-        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
-        SensorData processed_data = sensor_interface_->getSensorData();
-        
-        // Fusion should handle faults gracefully
-        StatusCode result = fusion_manager_->update(processed_data);
-        // May fail during fault injection, but should not crash
-        
+        acquireSample(sensor_data);
+        SensorInterface::InputValidationResult decision;
+        const auto status = sensor_interface_->update(sensor_data, &decision);
+        EXPECT_FALSE(decision.current_control_inputs_accepted);
+        EXPECT_FALSE(decision.current_airspeed_accepted);
+        EXPECT_EQ(sensor_interface_->getPerformanceMetrics().rate_monitor.total_updates, delivered);
+        if (status == StatusCode::ERROR_TIMING_VIOLATION) {
+            EXPECT_GE(std::chrono::steady_clock::now() - last_good.timestamp,
+                      SensorInterface::MAX_RATE_SAMPLE_AGE);
+            ++expired;
+            continue;
+        }
+        ASSERT_EQ(status, StatusCode::OK);
+        EXPECT_EQ(decision.data.state.oldest_contributing_sample, last_good.timestamp);
+        EXPECT_LT(sensor_data.timestamp - last_good.timestamp, SensorInterface::MAX_RATE_SAMPLE_AGE);
+        EXPECT_DOUBLE_EQ(decision.data.state.airspeed, last_good.state.airspeed);
+        ASSERT_EQ(fusion_manager_->update(decision.data), StatusCode::OK);
     }
+    EXPECT_GT(expired, 0);
+    EXPECT_DOUBLE_EQ(sensor_interface_->getPerformanceMetrics().current_update_rate_hz, 0.0);
     
     // Phase 3: Recovery
     for (int i = 0; i < NUM_RECOVERY_UPDATES; ++i) {
         double time_sec = (NUM_NORMAL_UPDATES + NUM_FAULT_UPDATES + i) * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         SensorData processed_data = sensor_interface_->getSensorData();
         
@@ -303,6 +322,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
     
     // Verify recovery
     EXPECT_TRUE(fusion_manager_->isValid());
+    EXPECT_GT(sensor_interface_->getPerformanceMetrics().rate_monitor.total_updates, delivered);
     std::cout << "Sensor fault handling test completed successfully" << std::endl;
 }
 
@@ -326,7 +346,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RedundancyCrossValidation) {
         double time_sec = i * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         SensorData processed_data = sensor_interface_->getSensorData();
         
@@ -376,7 +396,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
         double time_sec = i * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
         
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
         StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
         ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
@@ -389,6 +409,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
     std::vector<double> attitude_errors;
     
     SensorData reference_data = generateRealisticSensorData(0.0);
+    reference_data.state.airspeed = 150.0;
     
     for (int i = 0; i < TEST_UPDATES; ++i) {
         // Generate steady state sensor data with small variations
@@ -401,19 +422,26 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
         sensor_data.state.airspeed += small_noise(random_engine_);
         sensor_data.state.altitude += small_noise(random_engine_);
         
-        waitForNextUpdate();
-        // Each noisy measurement is a new acquisition of the same reference state.
-        sensor_data.timestamp = std::chrono::steady_clock::now();
-        sensor_data.state.timestamp = sensor_data.timestamp;
+        acquireSample(sensor_data);
+        SensorData instrument;
+        instrument.timestamp = instrument.state.timestamp = sensor_data.timestamp;
+        instrument.airspeed_valid = true;
+        instrument.airspeed_knots = instrument.state.airspeed = reference_data.state.airspeed;
+        prepareSensorFusionMetadata(instrument, "FLIGHT_TEST_REFERENCE");
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
-        StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
-        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
+        ASSERT_EQ(StatusCode::OK, fusion_manager_->update(
+            sensor_interface_->getSensorData(), &instrument));
+        const auto accuracy = fusion_manager_->getAirspeedAccuracyMetrics();
+        ASSERT_EQ(accuracy.status, DataFusionManager::AirspeedAccuracyStatus::WITHIN_TOLERANCE);
+        ASSERT_TRUE(accuracy.absolute_error_knots.has_value());
+        EXPECT_LE(*accuracy.absolute_error_knots, 3.0);
         
         if (fusion_manager_->isValid()) {
             AircraftState fused_state = fusion_manager_->getFusedState();
             
             // Calculate errors relative to reference
             double airspeed_error = abs(fused_state.airspeed - reference_data.state.airspeed);
+            EXPECT_DOUBLE_EQ(*accuracy.absolute_error_knots, airspeed_error);
             double altitude_error = abs(fused_state.altitude - reference_data.state.altitude);
             double attitude_error = std::max({
                 abs(fused_state.attitude.pitch - reference_data.state.attitude.pitch),
@@ -428,18 +456,19 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
     }
     
     // Analyze accuracy
+    ASSERT_EQ(airspeed_errors.size(), TEST_UPDATES);
     if (!airspeed_errors.empty()) {
         double avg_airspeed_error = std::accumulate(airspeed_errors.begin(), airspeed_errors.end(), 0.0) / airspeed_errors.size();
         double avg_altitude_error = std::accumulate(altitude_errors.begin(), altitude_errors.end(), 0.0) / altitude_errors.size();
         double avg_attitude_error = std::accumulate(attitude_errors.begin(), attitude_errors.end(), 0.0) / attitude_errors.size();
         
         std::cout << "Accuracy Analysis:" << std::endl;
-        std::cout << "  Average airspeed error: " << avg_airspeed_error << " m/s" << std::endl;
+        std::cout << "  Average airspeed error: " << avg_airspeed_error << " knots" << std::endl;
         std::cout << "  Average altitude error: " << avg_altitude_error << " m" << std::endl;
         std::cout << "  Average attitude error: " << avg_attitude_error << " degrees" << std::endl;
         
         // Verify accuracy requirements
-        EXPECT_LT(avg_airspeed_error, 3.0);  // ±3 m/s (approximately ±6 knots)
+        EXPECT_LE(avg_airspeed_error, 3.0);
         EXPECT_LT(avg_altitude_error, 50.0); // Better than ±50 ft requirement
         EXPECT_LT(avg_attitude_error, 2.0);  // ±2 degrees attitude accuracy
     }
@@ -476,7 +505,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         sensor_data.state.ny += 0.03 * cos(i * 0.1);
         sensor_data.state.nz = 1.0 + 0.02 * sin(i * 0.2);
         
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         auto start_time = std::chrono::steady_clock::now();
         
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
@@ -506,7 +535,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         sensor_data.state.ny += 0.25 * cos(i * 0.5) + 0.15 * sin(i * 0.6);
         sensor_data.state.nz = 1.0 + 0.3 * sin(i * 0.7);
         
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         auto start_time = std::chrono::steady_clock::now();
         
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
@@ -537,7 +566,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, DynamicParameterAdjustmentIntegratio
         sensor_data.state.vertical_speed = -descent_fpm;
         sensor_data.state.velocity_z = descent_fpm * 0.3048 / 60.0;
         
-        waitForNextUpdate();
+        acquireSample(sensor_data);
         auto start_time = std::chrono::steady_clock::now();
         
         ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));

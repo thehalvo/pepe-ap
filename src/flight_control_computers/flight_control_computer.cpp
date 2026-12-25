@@ -1982,7 +1982,9 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
         newest_input = std::max(newest_input, sample.timestamp);
         // A new measurement on one bus must not refresh older measurements
         // used by fusion. Preserve the publisher time on the state itself.
-        control.timestamp = std::min(control.timestamp, sample.timestamp);
+        control.timestamp = std::min(
+            control.timestamp,
+            AircraftStatePublisher::oldestContributingSample(sample));
         control.airspeed_valid = sample.airspeed_valid;
         control.altitude_valid = sample.altitude_valid;
         control.attitude_valid = sample.attitude_valid;
