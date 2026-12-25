@@ -1,14 +1,25 @@
 #include "data_fusion.h"
+#include "circular_angle_math.h"
+#include <algorithm>
 #include <cmath>
-#include <iostream>
 
 namespace ap {
+
+namespace {
+
+double applyCircularComplementaryCorrection(double predicted_angle,
+                                            double measured_angle,
+                                            double alpha) {
+    const double error = circularDifferenceDegrees(measured_angle, predicted_angle);
+    return normalizeCircularDegrees(predicted_angle + (1.0 - alpha) * error);
+}
+
+}
 
 ComplementaryFilter::ComplementaryFilter()
     : alpha_(0.98),
       initialized_(false),
-      valid_(false),
-      last_update_time_(std::chrono::steady_clock::now()) {
+      valid_(false) {
 }
 
 StatusCode ComplementaryFilter::initialize() {
@@ -19,7 +30,6 @@ StatusCode ComplementaryFilter::initialize() {
     
     initialized_ = true;
     valid_ = false;
-    last_update_time_ = std::chrono::steady_clock::now();
     
     return StatusCode::OK;
 }
@@ -31,7 +41,6 @@ void ComplementaryFilter::reset() {
     filtered_state_ = AircraftState{};
     
     valid_ = false;
-    last_update_time_ = std::chrono::steady_clock::now();
 }
 
 StatusCode ComplementaryFilter::update(const SensorData& sensor_data) {
@@ -43,71 +52,47 @@ StatusCode ComplementaryFilter::update(const SensorData& sensor_data) {
     
     // Check if sensor data is valid
     if (!sensor_data.airspeed_valid || !sensor_data.altitude_valid || 
-        !sensor_data.attitude_valid || !sensor_data.aoa_valid || !sensor_data.rates_valid) {
+        !sensor_data.attitude_valid || !sensor_data.aoa_valid || !sensor_data.rates_valid ||
+        !std::isfinite(sensor_data.state.heading) ||
+        !std::isfinite(sensor_data.state.attitude.yaw) ||
+        !std::isfinite(sensor_data.state.yaw_rate)) {
         valid_ = false;
         return StatusCode::ERROR_SENSOR_FAILURE;
-    }
-    
-    // Calculate time delta
-    auto current_time = std::chrono::steady_clock::now();
-    double dt = std::chrono::duration<double>(current_time - last_update_time_).count();
-    last_update_time_ = current_time;
-    
-    // Limit dt to a reasonable value
-    if (dt > 0.1) {
-        dt = 0.1; // Cap at 100ms
-    } else if (dt < 0.001) {
-        dt = 0.001; // At least 1ms
     }
     
     // If filter is not valid yet, initialize with current measurements
     if (!valid_) {
         filtered_state_ = sensor_data.state;
+        filtered_state_.heading = normalizeCircularDegrees(sensor_data.state.heading);
+        filtered_state_.timestamp = sensor_data.timestamp;
         valid_ = true;
         return StatusCode::OK;
     }
+
+    if (sensor_data.timestamp <= filtered_state_.timestamp) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    const double dt = std::clamp(
+        std::chrono::duration<double>(sensor_data.timestamp - filtered_state_.timestamp).count(),
+        0.001, 0.1);
     
     // Complementary filter for attitude
     // Estimate new attitude based on gyro rates (high-pass filter)
     Attitude gyro_attitude;
     gyro_attitude.pitch = filtered_state_.attitude.pitch + filtered_state_.pitch_rate * dt;
     gyro_attitude.roll = filtered_state_.attitude.roll + filtered_state_.roll_rate * dt;
-    gyro_attitude.yaw = filtered_state_.attitude.yaw + filtered_state_.yaw_rate * dt;
-    
-    // Correct heading to be in [0, 360) range
-    while (gyro_attitude.yaw >= 360.0) {
-        gyro_attitude.yaw -= 360.0;
-    }
-    while (gyro_attitude.yaw < 0.0) {
-        gyro_attitude.yaw += 360.0;
-    }
+    const double yaw_change = filtered_state_.yaw_rate * dt;
+    gyro_attitude.yaw = filtered_state_.attitude.yaw + yaw_change;
     
     // Combine gyro estimate with sensor data (low-pass filter for sensor data)
     filtered_state_.attitude.pitch = alpha_ * gyro_attitude.pitch + (1.0 - alpha_) * sensor_data.state.attitude.pitch;
     filtered_state_.attitude.roll = alpha_ * gyro_attitude.roll + (1.0 - alpha_) * sensor_data.state.attitude.roll;
     
-    // Special handling for yaw to account for wrap-around
-    double yaw_error = sensor_data.state.attitude.yaw - gyro_attitude.yaw;
-    
-    // Normalize yaw error to [-180, 180] range
-    if (yaw_error > 180.0) {
-        yaw_error -= 360.0;
-    } else if (yaw_error < -180.0) {
-        yaw_error += 360.0;
-    }
-    
-    // Apply complementary filter to yaw
-    filtered_state_.attitude.yaw = gyro_attitude.yaw + (1.0 - alpha_) * yaw_error;
-    
-    // Correct heading again to be in [0, 360) range
-    while (filtered_state_.attitude.yaw >= 360.0) {
-        filtered_state_.attitude.yaw -= 360.0;
-    }
-    while (filtered_state_.attitude.yaw < 0.0) {
-        filtered_state_.attitude.yaw += 360.0;
-    }
-
-    filtered_state_.heading = sensor_data.state.heading;
+    // Yaw and magnetic heading share gyro motion but have distinct references.
+    filtered_state_.attitude.yaw = applyCircularComplementaryCorrection(
+        gyro_attitude.yaw, sensor_data.state.attitude.yaw, alpha_);
+    filtered_state_.heading = applyCircularComplementaryCorrection(
+        filtered_state_.heading + yaw_change, sensor_data.state.heading, alpha_);
     
     // Apply complementary filter to other state variables
     filtered_state_.pitch_rate = alpha_ * filtered_state_.pitch_rate + (1.0 - alpha_) * sensor_data.state.pitch_rate;
@@ -122,6 +107,7 @@ StatusCode ComplementaryFilter::update(const SensorData& sensor_data) {
     filtered_state_.altitude = alpha_ * filtered_state_.altitude + (1.0 - alpha_) * sensor_data.state.altitude;
     filtered_state_.angle_of_attack = alpha_ * filtered_state_.angle_of_attack + (1.0 - alpha_) * sensor_data.state.angle_of_attack;
     filtered_state_.sideslip_angle = alpha_ * filtered_state_.sideslip_angle + (1.0 - alpha_) * sensor_data.state.sideslip_angle;
+    filtered_state_.timestamp = sensor_data.timestamp;
     
     return StatusCode::OK;
 }

@@ -381,9 +381,6 @@ private:
     bool initialized_;
     bool valid_;
     
-    // Last update time
-    std::chrono::steady_clock::time_point last_update_time_;
-    
     // Thread safety
     mutable std::mutex mutex_;
 };

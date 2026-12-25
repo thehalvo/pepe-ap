@@ -218,6 +218,135 @@ TEST_F(EnhancedKalmanFilterTest, WrapsAttitudeYawAndMagneticHeadingInnovations) 
     EXPECT_LT(std::abs(std::remainder(filtered_state.heading, 360.0)), 2.0);
 }
 
+TEST_F(EnhancedKalmanFilterTest, PublishesCorrectedKalmanHeadingAcrossWraparound) {
+    RecordProperty("requirements", "PR-SIF-07 FR-SIF-05");
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->initialize());
+
+    SensorData first = valid_sensor_data_;
+    first.gps_valid = false;
+    first.inertial_velocity_valid = false;
+    first.state.attitude.pitch = 0.0;
+    first.state.attitude.roll = 0.0;
+    first.state.attitude.yaw = 45.0;
+    first.state.heading = 350.0;
+    first.state.pitch_rate = 0.0;
+    first.state.roll_rate = 0.0;
+    first.state.yaw_rate = 0.0;
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(first));
+
+    SensorData next = first;
+    next.timestamp = std::chrono::steady_clock::now();
+    next.state.attitude.yaw = 45.0;
+    next.state.heading = 10.0;
+    ASSERT_EQ(StatusCode::OK, kalman_filter_->update(next));
+
+    const AircraftState published_state = kalman_filter_->getFilteredState();
+    EXPECT_GT(std::remainder(published_state.heading - first.state.heading, 360.0), 0.0);
+    EXPECT_LT(std::remainder(published_state.heading - next.state.heading, 360.0), -1.0);
+    EXPECT_NEAR(published_state.heading, 8.2, 0.2);
+    EXPECT_EQ(published_state.timestamp, next.timestamp);
+    EXPECT_NEAR(published_state.attitude.yaw, 45.0, 1.0e-6);
+}
+
+TEST_F(EnhancedKalmanFilterTest, ComplementaryFilterPreservesCorrectedHeadingAcrossWraparound) {
+    RecordProperty("requirements", "PR-SIF-07 FR-SIF-05");
+    ComplementaryFilter complementary_filter;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.initialize());
+
+    SensorData first = valid_sensor_data_;
+    first.timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(20);
+    first.state.timestamp = first.timestamp;
+    first.state.attitude.yaw = 120.0;
+    first.state.heading = 359.0;
+    first.state.yaw_rate = 5.0;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.update(first));
+
+    SensorData next = first;
+    next.timestamp += std::chrono::milliseconds(20);
+    next.state.timestamp = next.timestamp;
+    next.state.attitude.yaw = 120.5;
+    next.state.heading = 1.0;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.update(next));
+
+    const AircraftState filtered_state = complementary_filter.getFilteredState();
+    EXPECT_NEAR(filtered_state.heading, 359.138, 1.0e-9);
+    EXPECT_GT(std::abs(std::remainder(filtered_state.heading - next.state.heading, 360.0)), 1.0);
+    EXPECT_NEAR(filtered_state.attitude.yaw, 120.108, 1.0e-6);
+    EXPECT_EQ(filtered_state.timestamp, next.timestamp);
+}
+
+TEST_F(EnhancedKalmanFilterTest, ComplementaryFilterRejectsDuplicateAndRegressingSamples) {
+    RecordProperty("requirements", "PR-SIF-07 FR-SIF-05");
+    ComplementaryFilter complementary_filter;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.initialize());
+
+    SensorData first = valid_sensor_data_;
+    first.timestamp = std::chrono::steady_clock::now();
+    first.state.timestamp = first.timestamp;
+    first.state.heading = 90.0;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.update(first));
+    const AircraftState initial_state = complementary_filter.getFilteredState();
+
+    SensorData duplicate = first;
+    duplicate.state.heading = 120.0;
+    EXPECT_EQ(StatusCode::ERROR_TIMING_VIOLATION, complementary_filter.update(duplicate));
+    EXPECT_TRUE(complementary_filter.isValid());
+    EXPECT_DOUBLE_EQ(complementary_filter.getFilteredState().heading, initial_state.heading);
+
+    SensorData regressing = duplicate;
+    regressing.timestamp -= std::chrono::milliseconds(1);
+    EXPECT_EQ(StatusCode::ERROR_TIMING_VIOLATION, complementary_filter.update(regressing));
+    EXPECT_TRUE(complementary_filter.isValid());
+    EXPECT_DOUBLE_EQ(complementary_filter.getFilteredState().heading, initial_state.heading);
+}
+
+TEST_F(EnhancedKalmanFilterTest, NonfiniteComplementaryHeadingIsRejectedWithoutPublishingIt) {
+    RecordProperty("requirements", "PR-SIF-07 FR-SIF-05");
+    ComplementaryFilter complementary_filter;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.initialize());
+
+    SensorData first = valid_sensor_data_;
+    first.state.heading = 361.0;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.update(first));
+    EXPECT_DOUBLE_EQ(complementary_filter.getFilteredState().heading, 1.0);
+
+    SensorData invalid = first;
+    invalid.timestamp = std::chrono::steady_clock::now();
+    invalid.state.heading = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(StatusCode::ERROR_SENSOR_FAILURE, complementary_filter.update(invalid));
+    EXPECT_FALSE(complementary_filter.isValid());
+    EXPECT_DOUBLE_EQ(complementary_filter.getFilteredState().heading, 1.0);
+}
+
+TEST_F(EnhancedKalmanFilterTest, ComplementaryHeadingAccuracyViolationIsFlaggedAgainstReference) {
+    RecordProperty("requirements", "PR-SIF-07 FR-SIF-05");
+    ComplementaryFilter complementary_filter;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.initialize());
+
+    SensorData first = valid_sensor_data_;
+    first.state.attitude.yaw = 90.0;
+    first.state.heading = 90.0;
+    first.state.yaw_rate = 0.0;
+    first.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(StatusCode::OK, complementary_filter.update(first));
+
+    SensorData next = first;
+    next.timestamp += std::chrono::milliseconds(20);
+    next.state.timestamp = next.timestamp;
+    next.state.heading = 141.0;
+    ASSERT_EQ(StatusCode::OK, complementary_filter.update(next));
+
+    const double corrected_heading = complementary_filter.getFilteredState().heading;
+    EXPECT_NEAR(corrected_heading, 91.02, 1.0e-9);
+    EXPECT_NE(corrected_heading, next.state.heading);
+
+    SensorAccuracyValidation accuracy_validator;
+    EXPECT_FALSE(accuracy_validator.validateHeadingAccuracy(corrected_heading, 90.0));
+    const auto accuracy_status = accuracy_validator.getAccuracyStatus();
+    EXPECT_FALSE(accuracy_status.heading_accurate);
+    EXPECT_GT(accuracy_status.heading_error_degrees, 1.0);
+}
+
 TEST_F(EnhancedKalmanFilterTest, OptionalAirDataDropoutRecoversAndKeepsSourceStatus) {
     RecordProperty("requirements", "FR-SIF-05");
     ASSERT_EQ(StatusCode::OK, kalman_filter_->initialize());

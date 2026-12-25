@@ -636,6 +636,47 @@ TEST(DataFusionManagerDefaultConfigurationTest, RedundantFiltersUseTheSameMeasur
     EXPECT_DOUBLE_EQ(first.getFilteredState().attitude.yaw, second.getFilteredState().attitude.yaw);
 }
 
+TEST(DataFusionManagerDefaultConfigurationTest, PublishesCorrectedHeadingFromRealFiltersAcrossWraparound) {
+    RecordProperty("requirements", "PR-SIF-07 FR-SIF-05 FR-SIF-08");
+    DataFusionManager manager;
+    ASSERT_EQ(manager.addFilter(std::make_unique<KalmanFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::make_unique<ComplementaryFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    auto timestamp = std::chrono::steady_clock::now();
+    auto primary = makeIndependentInput("PRIMARY", 2.9, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.physical_aoa_sensor_id = "LEFT";
+    secondary.physical_aoa_sensor_id = "RIGHT";
+    const auto set_heading = [](DataFusionManager::SensorChannelInput& input,
+                                double heading, double yaw) {
+        input.sensor_data.state.heading = heading;
+        input.sensor_data.state.attitude.yaw = yaw;
+        input.sensor_data.attitude.yaw = yaw;
+    };
+    set_heading(primary, 359.5, 120.0);
+    set_heading(secondary, 359.5, 120.0);
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+
+    timestamp = std::chrono::steady_clock::now();
+    primary = makeIndependentInput("PRIMARY", 2.9, timestamp);
+    secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.physical_aoa_sensor_id = "LEFT";
+    secondary.physical_aoa_sensor_id = "RIGHT";
+    set_heading(primary, 0.5, 120.5);
+    set_heading(secondary, 0.5, 120.5);
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+
+    const auto publication = manager.getLatestPublishedState();
+    ASSERT_TRUE(publication.has_value());
+    EXPECT_EQ(publication->state.timestamp, timestamp);
+    EXPECT_LT(std::abs(std::remainder(publication->state.heading, 360.0)), 1.0);
+    EXPECT_GT(std::abs(std::remainder(publication->state.heading - 0.5, 360.0)), 0.1);
+
+    SensorAccuracyValidation accuracy_validator;
+    EXPECT_TRUE(accuracy_validator.validateHeadingAccuracy(publication->state.heading, 0.0));
+}
+
 TEST(DataFusionManagerDefaultConfigurationTest,
      PreservesValidatedQualityInPublishedProbeAndAirspeedStatus) {
     RecordProperty("requirements", "FR-SIF-08 IR-SIF-04 IR-FEP-01 IR-SP-01 IR-SP-02");
