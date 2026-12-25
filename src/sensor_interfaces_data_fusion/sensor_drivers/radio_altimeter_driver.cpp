@@ -183,6 +183,19 @@ bool RadioAltimeterDriver::isValid() const {
     return valid_ && initialized_;
 }
 
+StatusCode RadioAltimeterDriver::performHardwareSelfTest() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (!initialized_) return StatusCode::NOT_INITIALIZED;
+    if (unit_interfaces_.empty() || unit_interfaces_.size() < config_.num_units ||
+        !performPowerOnSelfTest()) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+    for (size_t i = 0; i < unit_interfaces_.size(); ++i) {
+        if (!unit_status_[i].self_test_passed) return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+    return StatusCode::OK;
+}
+
 std::string RadioAltimeterDriver::getName() const {
     return name_;
 }

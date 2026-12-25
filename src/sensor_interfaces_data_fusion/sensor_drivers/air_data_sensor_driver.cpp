@@ -687,6 +687,31 @@ public:
                current_failure_mode_ == FailureMode::NONE;
     }
 
+    StatusCode performHardwareSelfTest() override {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (!initialized_) return StatusCode::NOT_INITIALIZED;
+        using autopilot::hal::HALResult;
+        const auto check_board = [](autopilot::hal::AirDataSensorHAL* board) {
+            return board && board->perform_hardware_self_test() == HALResult::SUCCESS &&
+                   board->perform_continuity_test() == HALResult::SUCCESS &&
+                   board->perform_signal_integrity_test() == HALResult::SUCCESS &&
+                   !board->is_hardware_fault_detected();
+        };
+        bool passed = check_board(hal_interface_);
+        for (auto* board : probe_interfaces_) {
+            if (board != hal_interface_ && !check_board(board)) passed = false;
+        }
+        if (config_.num_aoa_vanes > 0) {
+            autopilot::hal::AoASensorSelfTestResult result{};
+            if (!aoa_adc_interface_ || !aoa_adc_interface_->isInitialized() ||
+                aoa_adc_interface_->executePowerOnSelfTest(result) != HALResult::SUCCESS ||
+                !result.passed) {
+                passed = false;
+            }
+        }
+        return passed ? StatusCode::OK : StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
     /**
      * @brief Get sensor name
      * @return Sensor name string

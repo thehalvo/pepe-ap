@@ -199,7 +199,9 @@ private:
      * @param sensor Sensor to test
      * @return Test result
      */
-    TestResult executeResponseTest(Sensor& sensor);
+    TestResult executeResponseTest(Sensor& sensor,
+                                   double response_time_ms,
+                                   bool communication_passed);
     
     /**
      * @brief Execute calibration verification

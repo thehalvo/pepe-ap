@@ -1,8 +1,10 @@
 #include "application_sensor_registration.h"
 #include "sensor_interface.h"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <gtest/gtest.h>
+#include <utility>
 #include <vector>
 #include <thread>
 
@@ -36,6 +38,47 @@ SensorData makeBusSourceData(double airspeed, double latitude) {
     data.state.timestamp = data.timestamp;
     return data;
 }
+
+class DiagnosticTestSensor final : public AirDataSensor {
+public:
+    explicit DiagnosticTestSensor(std::string name) {
+        sensor_name_ = std::move(name);
+    }
+
+    StatusCode initialize() override {
+        valid_ = true;
+        last_update_ = std::chrono::steady_clock::now();
+        return StatusCode::OK;
+    }
+
+    StatusCode read() override {
+        ++read_count_;
+        if (read_delay_.count() > 0) std::this_thread::sleep_for(read_delay_);
+        if (read_status_ == StatusCode::OK) {
+            last_update_ = std::chrono::steady_clock::now();
+        }
+        return read_status_;
+    }
+
+    bool isValid() const override { return valid_; }
+    std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+        return last_update_;
+    }
+    Knots getAirspeed() const override { return 215.0; }
+    Feet getAltitude() const override { return 10000.0; }
+    Degrees getAngleOfAttack() const override { return 3.0; }
+    Degrees getSideslipAngle() const override { return 0.0; }
+    StatusCode performHardwareSelfTest() override { return hardware_status_; }
+
+    StatusCode read_status_{StatusCode::OK};
+    StatusCode hardware_status_{StatusCode::ERROR_NOT_SUPPORTED};
+    std::chrono::milliseconds read_delay_{0};
+    std::size_t read_count_{0};
+
+private:
+    bool valid_{true};
+    std::chrono::steady_clock::time_point last_update_{};
+};
 
 }
 
@@ -339,10 +382,22 @@ TEST(ApplicationSensorRegistrationTest, StartupAndPeriodicChecksRequireLiveBusMe
     const std::vector<SensorInterface::RedundantSourceSample> pair = {
         {"left", left}, {"right", right}};
     ASSERT_EQ(sensors.updateFromRedundantSources(pair, right), StatusCode::OK);
+    const auto missing_diagnostics = post.executePOST(sensors);
+    EXPECT_FALSE(missing_diagnostics.overall_pass);
+    EXPECT_EQ(missing_diagnostics.tests_failed, 2);
+    for (const auto& test : missing_diagnostics.test_results) {
+        if (test.test_type == SensorPowerOnSelfTest::TestType::HARDWARE_STATUS_TEST) {
+            EXPECT_EQ(test.status, SensorPowerOnSelfTest::TestStatus::FAILED);
+            EXPECT_NE(test.failure_reason.find("unavailable"), std::string::npos);
+        }
+    }
+    ASSERT_EQ(sensors.recordBusDiagnosticStatus("left", true, true, 6.5), StatusCode::OK);
+    ASSERT_EQ(sensors.recordBusDiagnosticStatus("right", true, true, 11.0), StatusCode::OK);
     const auto startup = sensors.executePowerOnSelfTest();
     ASSERT_TRUE(startup.overall_pass);
-    EXPECT_EQ(startup.tests_run, 9);
+    EXPECT_EQ(startup.tests_run, 11);
     EXPECT_EQ(startup.tests_passed, startup.tests_run);
+    EXPECT_EQ(startup.tests_skipped, 0);
     EXPECT_EQ(sensors.getValidAirDataSensorCount(), 2);
     EXPECT_EQ(sensors.getValidInertialSensorCount(), 2);
     EXPECT_TRUE(sensors.runBuiltInTests());
@@ -370,6 +425,160 @@ TEST(ApplicationSensorRegistrationTest, StartupAndPeriodicChecksRequireLiveBusMe
     EXPECT_TRUE(sensors.runBuiltInTests());
     EXPECT_FALSE(sensors.isRuntimeBusSensorRedundancyCompliant());
     EXPECT_FALSE(post.executePOST(sensors).overall_pass);
+}
+
+TEST(ApplicationSensorRegistrationTest, SensorPOSTFailsOnReadStatusDespiteCachedValidity) {
+    DiagnosticTestSensor sensor("cached_valid_sensor");
+    SensorPowerOnSelfTest post;
+    SensorPowerOnSelfTest::POSTConfiguration config;
+    config.enable_configuration_test = false;
+    config.enable_range_test = false;
+    config.enable_noise_test = false;
+    config.enable_response_test = false;
+    config.enable_calibration_check = false;
+    config.enable_hardware_status_test = false;
+    config.enable_power_supply_test = false;
+    config.enable_temperature_test = false;
+    post.setConfiguration(config);
+
+    sensor.read_status_ = StatusCode::ERROR_SENSOR_FAILURE;
+    const auto result = post.executeSensorPOST(sensor);
+
+    ASSERT_EQ(sensor.read_count_, 1U);
+    ASSERT_EQ(result.test_results.size(), 1U);
+    EXPECT_TRUE(sensor.isValid());
+    EXPECT_EQ(result.test_results.front().status,
+              SensorPowerOnSelfTest::TestStatus::FAILED);
+    EXPECT_FALSE(result.overall_pass);
+}
+
+TEST(ApplicationSensorRegistrationTest, SensorPOSTMeasuresTimeoutAndRecovers) {
+    DiagnosticTestSensor sensor("timed_sensor");
+    SensorPowerOnSelfTest post;
+    SensorPowerOnSelfTest::POSTConfiguration config;
+    config.communication_timeout_ms = 5.0;
+    config.response_time_threshold_ms = 10.0;
+    config.enable_configuration_test = false;
+    config.enable_range_test = false;
+    config.enable_noise_test = false;
+    config.enable_calibration_check = false;
+    config.enable_hardware_status_test = false;
+    config.enable_power_supply_test = false;
+    config.enable_temperature_test = false;
+    post.setConfiguration(config);
+
+    sensor.read_delay_ = std::chrono::milliseconds(15);
+    const auto timed_out = post.executeSensorPOST(sensor);
+    ASSERT_EQ(sensor.read_count_, 1U);
+    ASSERT_EQ(timed_out.test_results.size(), 2U);
+    EXPECT_EQ(timed_out.test_results[0].status,
+              SensorPowerOnSelfTest::TestStatus::FAILED);
+    EXPECT_NEAR(timed_out.test_results[0].execution_time_ms, 15.0, 10.0);
+    EXPECT_EQ(timed_out.test_results[1].status,
+              SensorPowerOnSelfTest::TestStatus::FAILED);
+    EXPECT_FALSE(timed_out.overall_pass);
+
+    sensor.read_delay_ = std::chrono::milliseconds(0);
+    const auto recovered = post.executeSensorPOST(sensor);
+    ASSERT_EQ(sensor.read_count_, 2U);
+    EXPECT_EQ(recovered.test_results[0].status,
+              SensorPowerOnSelfTest::TestStatus::PASSED);
+    EXPECT_EQ(recovered.test_results[1].status,
+              SensorPowerOnSelfTest::TestStatus::PASSED);
+    EXPECT_TRUE(recovered.overall_pass);
+}
+
+TEST(ApplicationSensorRegistrationTest, DirectBoardFailureBlocksStartupDespiteValidRead) {
+    RecordProperty("requirements", "SR-SIF-04");
+    SensorInterface sensors;
+    auto sensor = std::make_unique<DiagnosticTestSensor>("direct_board");
+    auto* board = sensor.get();
+    board->hardware_status_ = StatusCode::ERROR_HARDWARE_FAILURE;
+    ASSERT_EQ(sensors.addAirDataSensor(std::move(sensor)), StatusCode::OK);
+    EXPECT_EQ(sensors.initialize(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_TRUE(board->isValid());
+    EXPECT_EQ(board->read_count_, 1U);
+
+    board->hardware_status_ = StatusCode::OK;
+    const auto recovered = sensors.executePowerOnSelfTest();
+    EXPECT_TRUE(recovered.overall_pass);
+    EXPECT_EQ(recovered.tests_passed, 3);
+    EXPECT_EQ(recovered.tests_failed, 0);
+    EXPECT_EQ(board->read_count_, 2U);
+}
+
+TEST(ApplicationSensorRegistrationTest, UnsupportedSensorDiagnosticsAreSkipped) {
+    DiagnosticTestSensor sensor("diagnostic_sensor");
+    SensorPowerOnSelfTest post;
+
+    const auto result = post.executeSensorPOST(sensor);
+
+    ASSERT_EQ(result.tests_run, 9);
+    EXPECT_TRUE(result.overall_pass);
+    EXPECT_EQ(result.tests_passed, 2);
+    EXPECT_EQ(result.tests_skipped, 7);
+    for (const auto& test : result.test_results) {
+        if (test.test_type == SensorPowerOnSelfTest::TestType::COMMUNICATION_TEST ||
+            test.test_type == SensorPowerOnSelfTest::TestType::RESPONSE_TEST) {
+            EXPECT_EQ(test.status, SensorPowerOnSelfTest::TestStatus::PASSED);
+        } else {
+            EXPECT_EQ(test.status, SensorPowerOnSelfTest::TestStatus::SKIPPED);
+            EXPECT_FALSE(test.failure_reason.empty());
+        }
+    }
+}
+
+TEST(ApplicationSensorRegistrationTest, BusBoardDiagnosticFailureBlocksPOSTUntilRecovery) {
+    SensorInterface sensors;
+    ASSERT_EQ(registerApplicationBusSensors(sensors, "left", "right", "probe_a", "probe_b"),
+              StatusCode::OK);
+    ASSERT_EQ(sensors.initialize(), StatusCode::OK);
+
+    const auto left = makeBusSourceData(215.0, 40.0);
+    const auto right = makeBusSourceData(215.5, 40.001);
+    ASSERT_EQ(sensors.updateFromRedundantSources({{"left", left}, {"right", right}}, right),
+              StatusCode::OK);
+    EXPECT_EQ(sensors.recordBusDiagnosticStatus("unregistered", true, true),
+              StatusCode::ERROR_NOT_FOUND);
+    ASSERT_EQ(sensors.recordBusDiagnosticStatus("left", true, false, 6.5), StatusCode::OK);
+    ASSERT_EQ(sensors.recordBusDiagnosticStatus("right", true, true, 11.0), StatusCode::OK);
+    const auto diagnostics = sensors.getBusDiagnosticStatuses();
+    ASSERT_EQ(diagnostics.size(), 2U);
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& diagnostic : diagnostics) {
+        SCOPED_TRACE(diagnostic.interface_name);
+        EXPECT_NE(diagnostic.built_in_test_checked_at, TimePoint{});
+        EXPECT_NE(diagnostic.health_checked_at, TimePoint{});
+        EXPECT_LE(diagnostic.health_checked_at, now);
+        EXPECT_LE(now - diagnostic.health_checked_at, SensorInterface::MAX_BUS_SOURCE_AGE);
+    }
+
+    SensorPowerOnSelfTest post;
+    const auto failed = post.executePOST(sensors);
+    EXPECT_FALSE(failed.overall_pass);
+    const auto left_test = std::find_if(
+        failed.test_results.begin(), failed.test_results.end(),
+        [](const auto& test) {
+            return test.test_name == "left Hardware Status Test";
+        });
+    const auto right_test = std::find_if(
+        failed.test_results.begin(), failed.test_results.end(),
+        [](const auto& test) {
+            return test.test_name == "right Hardware Status Test";
+        });
+    ASSERT_NE(left_test, failed.test_results.end());
+    ASSERT_NE(right_test, failed.test_results.end());
+    EXPECT_EQ(left_test->status, SensorPowerOnSelfTest::TestStatus::FAILED);
+    EXPECT_EQ(right_test->status, SensorPowerOnSelfTest::TestStatus::PASSED);
+    EXPECT_DOUBLE_EQ(right_test->measurements.at("built_in_test_duration_ms"), 11.0);
+    EXPECT_DOUBLE_EQ(right_test->execution_time_ms, 11.0);
+    EXPECT_LE(right_test->measurements.at("health_age_ms"),
+              SensorInterface::MAX_BUS_SOURCE_AGE.count());
+
+    ASSERT_EQ(sensors.recordBusDiagnosticStatus("left", true, true), StatusCode::OK);
+    const auto recovered = post.executePOST(sensors);
+    EXPECT_TRUE(recovered.overall_pass);
+    EXPECT_EQ(recovered.tests_failed, 0);
 }
 
 TEST(ApplicationSensorRegistrationTest, RunsAnomalyDetectionOnRedundantBusData) {

@@ -59,6 +59,10 @@ public:
      */
     virtual bool isValid() const = 0;
 
+    virtual StatusCode performHardwareSelfTest() {
+        return StatusCode::ERROR_NOT_SUPPORTED;
+    }
+
     /**
      * @brief Get the sensor name
      * @return Sensor name
@@ -393,6 +397,15 @@ public:
         std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
     };
 
+    struct SensorBusDiagnosticStatus {
+        std::string interface_name;
+        bool built_in_test_passed{false};
+        bool healthy{false};
+        double built_in_test_duration_ms{0.0};
+        TimePoint built_in_test_checked_at{};
+        TimePoint health_checked_at{};
+    };
+
     static constexpr double MIN_UPDATE_RATE_HZ = 40.0;  // Minimum 40Hz per Section 3.2
     static constexpr double MAX_PIPELINE_LATENCY_MS = 50.0;  // Max 50ms latency per Section 3.2
     static constexpr double MAX_FAULT_DETECTION_TIME_MS = 200.0;  // Max 200ms fault detection per Section 3.1
@@ -527,6 +540,14 @@ public:
         InputValidationResult* result = nullptr);
 
     std::vector<SensorSourceRuntimeStatus> getSensorSourceRuntimeStatus() const;
+
+    StatusCode recordBusDiagnosticStatus(const std::string& interface_name,
+                                         bool built_in_test_passed,
+                                         bool healthy,
+                                         double built_in_test_duration_ms = 0.0,
+                                         TimePoint built_in_test_checked_at =
+                                             std::chrono::steady_clock::now());
+    std::vector<SensorBusDiagnosticStatus> getBusDiagnosticStatuses() const;
 
     bool isRuntimeBusSensorRedundancyCompliant() const;
     
@@ -979,6 +1000,8 @@ public:
     TimingComplianceReport generateTimingComplianceReport() const;
 
 private:
+    friend class SensorPowerOnSelfTest;
+
     /**
      * @brief Validate sensor data
      * @param sensor_data Sensor data to validate
@@ -1034,6 +1057,8 @@ private:
     std::vector<SensorSourceRegistration> source_registrations_;
     std::unordered_map<std::string, SensorSourceRuntimeStatus>
         source_runtime_status_;
+    std::unordered_map<std::string, SensorBusDiagnosticStatus>
+        bus_diagnostic_statuses_;
     bool runtime_bus_sensor_redundancy_compliant_{false};
     
     // Time synchronization

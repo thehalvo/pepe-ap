@@ -2381,6 +2381,54 @@ SensorInterface::getSensorSourceRuntimeStatus() const {
     return result;
 }
 
+StatusCode SensorInterface::recordBusDiagnosticStatus(
+    const std::string& interface_name,
+    bool built_in_test_passed,
+    bool healthy,
+    double built_in_test_duration_ms,
+    TimePoint built_in_test_checked_at) {
+    if (interface_name.empty() || !std::isfinite(built_in_test_duration_ms) ||
+        built_in_test_duration_ms < 0.0 || built_in_test_checked_at == TimePoint{} ||
+        built_in_test_checked_at > std::chrono::steady_clock::now()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool registered = std::any_of(
+        source_registrations_.begin(), source_registrations_.end(),
+        [&](const SensorSourceRegistration& source) {
+            return source.kind == SensorSourceKind::BUS &&
+                   source.interface_name == interface_name;
+        });
+    if (!registered) return StatusCode::ERROR_NOT_FOUND;
+
+    SensorBusDiagnosticStatus status;
+    status.interface_name = interface_name;
+    status.built_in_test_passed = built_in_test_passed;
+    status.healthy = healthy;
+    status.built_in_test_duration_ms = built_in_test_duration_ms;
+    status.built_in_test_checked_at = built_in_test_checked_at;
+    status.health_checked_at = std::chrono::steady_clock::now();
+    bus_diagnostic_statuses_[interface_name] = std::move(status);
+    return StatusCode::OK;
+}
+
+std::vector<SensorInterface::SensorBusDiagnosticStatus>
+SensorInterface::getBusDiagnosticStatuses() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<SensorBusDiagnosticStatus> result;
+    result.reserve(bus_diagnostic_statuses_.size());
+    for (const auto& entry : bus_diagnostic_statuses_) {
+        result.push_back(entry.second);
+    }
+    std::sort(result.begin(), result.end(),
+              [](const SensorBusDiagnosticStatus& left,
+                 const SensorBusDiagnosticStatus& right) {
+                  return left.interface_name < right.interface_name;
+              });
+    return result;
+}
+
 int SensorInterface::countFreshBusSources(SensorSourceType type, TimePoint now) const {
     return static_cast<int>(std::count_if(
         source_runtime_status_.begin(), source_runtime_status_.end(),
@@ -2531,6 +2579,8 @@ StatusCode SensorInterface::registerBusSensorSource(
     const auto status = SensorTimingValidation::getInstance().registerSensor(source_id, timing_type);
     if (status != StatusCode::OK) return status;
 
+    bus_diagnostic_statuses_.erase(interface_name);
+
     SensorSourceRegistration registration;
     registration.source_id = source_id;
     registration.interface_name = interface_name;
@@ -2570,12 +2620,15 @@ StatusCode SensorInterface::unregisterBusSensorSource(const std::string& source_
         return StatusCode::ERROR_NOT_FOUND;
     }
 
+    const std::string interface_name = registration->interface_name;
+
     bus_timing_sources_.erase(
         std::remove_if(bus_timing_sources_.begin(), bus_timing_sources_.end(),
             [&](const BusTimingSource& source) { return source.source_id == source_id; }),
         bus_timing_sources_.end());
     source_registrations_.erase(registration);
     source_runtime_status_.erase(source_id);
+    bus_diagnostic_statuses_.erase(interface_name);
     SensorTimingValidation::getInstance().unregisterSensor(source_id);
     runtime_bus_sensor_redundancy_compliant_ = false;
     return StatusCode::OK;

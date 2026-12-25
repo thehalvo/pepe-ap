@@ -904,13 +904,40 @@ int main(int argc, char** argv) {
     const bool secondary_bus_simulated =
         secondary_sensor_bus->usesSimulationBackend();
     const bool fms_bus_simulated = fms_bus->usesSimulationBackend();
-    if (primary_bus_simulated != simulation_mode ||
-        secondary_bus_simulated != simulation_mode ||
-        fms_bus_simulated != simulation_mode ||
-        primary_sensor_bus->runBuiltInTest() != StatusCode::OK ||
-        secondary_sensor_bus->runBuiltInTest() != StatusCode::OK ||
-        fms_bus->runBuiltInTest() != StatusCode::OK ||
-        !primary_sensor_bus->isHealthy() || !secondary_sensor_bus->isHealthy() ||
+    const bool sensor_bus_modes_valid =
+        primary_bus_simulated == simulation_mode &&
+        secondary_bus_simulated == simulation_mode &&
+        fms_bus_simulated == simulation_mode;
+    StatusCode primary_bus_bit_status = StatusCode::ERROR_GENERAL;
+    StatusCode secondary_bus_bit_status = StatusCode::ERROR_GENERAL;
+    StatusCode fms_bus_bit_status = StatusCode::ERROR_GENERAL;
+    TimePoint primary_bus_bit_checked_at{};
+    TimePoint secondary_bus_bit_checked_at{};
+    double primary_bus_bit_duration_ms = 0.0;
+    double secondary_bus_bit_duration_ms = 0.0;
+    if (sensor_bus_modes_valid) {
+        const auto measure_bus_test = [](const auto& bus,
+                                         StatusCode& status,
+                                         TimePoint& checked_at) {
+            const auto start = std::chrono::steady_clock::now();
+            status = bus->runBuiltInTest();
+            checked_at = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(checked_at - start).count();
+        };
+        primary_bus_bit_duration_ms = measure_bus_test(
+            primary_sensor_bus, primary_bus_bit_status, primary_bus_bit_checked_at);
+        secondary_bus_bit_duration_ms = measure_bus_test(
+            secondary_sensor_bus, secondary_bus_bit_status, secondary_bus_bit_checked_at);
+        TimePoint fms_bus_bit_checked_at{};
+        measure_bus_test(fms_bus, fms_bus_bit_status, fms_bus_bit_checked_at);
+    }
+    const bool primary_bus_healthy = primary_sensor_bus->isHealthy();
+    const bool secondary_bus_healthy = secondary_sensor_bus->isHealthy();
+    if (!sensor_bus_modes_valid ||
+        primary_bus_bit_status != StatusCode::OK ||
+        secondary_bus_bit_status != StatusCode::OK ||
+        fms_bus_bit_status != StatusCode::OK ||
+        !primary_bus_healthy || !secondary_bus_healthy ||
         !fms_bus->isHealthy()) {
         std::cerr << "ARINC sensor bus hardware mode or health check failed" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
@@ -1130,8 +1157,23 @@ int main(int argc, char** argv) {
     const std::array<std::string, 2> fusion_source_ids = {
         runtime_config.primary_sensor_bus,
         runtime_config.secondary_sensor_bus};
-    if (!waitForSensorInputReady(*arinc_sensor_adapter, *sensor_interface,
-                                 active_sensor_buses, fusion_source_ids) ||
+    const bool sensor_input_ready =
+        waitForSensorInputReady(*arinc_sensor_adapter, *sensor_interface,
+                                active_sensor_buses, fusion_source_ids);
+    const bool live_sensor_bus_diagnostics_recorded =
+        sensor_interface->recordBusDiagnosticStatus(
+            runtime_config.primary_sensor_bus,
+            primary_bus_bit_status == StatusCode::OK,
+            primary_sensor_bus->isHealthy(),
+            primary_bus_bit_duration_ms,
+            primary_bus_bit_checked_at) == StatusCode::OK &&
+        sensor_interface->recordBusDiagnosticStatus(
+            runtime_config.secondary_sensor_bus,
+            secondary_bus_bit_status == StatusCode::OK,
+            secondary_sensor_bus->isHealthy(),
+            secondary_bus_bit_duration_ms,
+            secondary_bus_bit_checked_at) == StatusCode::OK;
+    if (!sensor_input_ready || !live_sensor_bus_diagnostics_recorded ||
         !sensor_interface->executePowerOnSelfTest().overall_pass) {
         std::cerr << "Required redundant sensor data is not ready" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,

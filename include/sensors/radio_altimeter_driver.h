@@ -227,6 +227,7 @@ public:
     StatusCode initialize() override;
     StatusCode read() override;
     bool isValid() const override;
+    StatusCode performHardwareSelfTest() override;
     std::string getName() const override;
     std::chrono::steady_clock::time_point getLastUpdateTime() const override;
 

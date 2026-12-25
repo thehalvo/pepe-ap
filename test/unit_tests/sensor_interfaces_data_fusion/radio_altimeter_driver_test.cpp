@@ -141,6 +141,20 @@ TEST_F(RadioAltimeterDriverTest, InitializationSuccess) {
     EXPECT_EQ(driver.getName(), "TestRadAlt");
 }
 
+TEST_F(RadioAltimeterDriverTest, StartupChecksTheBoardEvenAfterSuccessfulInitialization) {
+    RecordProperty("requirements", "SR-SIF-04");
+    using autopilot::hal::HALResult;
+    using ::testing::Return;
+    RadioAltimeterDriver driver(mock_hal_primary_.get(), "TestRadAlt");
+    ASSERT_EQ(driver.initialize(), StatusCode::OK);
+    ASSERT_TRUE(driver.isValid());
+    EXPECT_CALL(*mock_hal_primary_, perform_bit_test())
+        .WillOnce(Return(HALResult::SELF_TEST_FAILED))
+        .WillOnce(Return(HALResult::SUCCESS));
+    EXPECT_EQ(driver.performHardwareSelfTest(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(driver.performHardwareSelfTest(), StatusCode::OK);
+}
+
 TEST_F(RadioAltimeterDriverTest, InitializationFailureWithNullInterface) {
     RadioAltimeterDriver driver(nullptr, "TestRadAlt");
 
