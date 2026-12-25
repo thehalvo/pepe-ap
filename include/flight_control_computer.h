@@ -387,6 +387,10 @@ public:
     StatusCode updatePublishedAircraftState(
         const AircraftStatePublication& publication,
         const std::vector<SensorData>& channel_data);
+    StatusCode updateStallProtectionBackupInput(
+        const SensorData& sensor_data,
+        TimePoint airspeed_timestamp);
+    void invalidateStallProtectionBackupInput();
     std::optional<AircraftState> getPublishedAircraftState() const;
     std::optional<std::array<std::string, 2>> getConfiguredSensorSourceIds() const;
     StatusCode setMultiFCCHardwareArchitecture(
@@ -1490,6 +1494,7 @@ private:
     };
 
     CycleProtection updateProtectionSystems(const AircraftState& state, uint32_t cycle_id);
+    void updateAirspeedBackupProtection(uint32_t cycle_id);
 
     ControlCommands applyProtectionCommands(
         const ControlCommands& commands,
@@ -1549,6 +1554,7 @@ private:
     StatusCode updatePublishedChannelInput(const SensorData& published,
                                            const SensorData& channel_data);
     void recordSensorRejection(StatusCode status, std::optional<TimePoint> discrepancy_occurrence_time);
+    void invalidateControlInputUnlocked();
     StatusCode rejectSensorInput(
         StatusCode status,
         std::optional<TimePoint> discrepancy_occurrence_time = std::nullopt);
@@ -1672,6 +1678,8 @@ private:
         failsafe_memory_.safe_state_recovery_count;
     std::shared_ptr<MultiFCCHardwareArchitecture> multi_fcc_architecture_;
     std::optional<std::array<std::string, 2>> configured_sensor_sources_;
+    std::optional<AircraftState> stall_protection_backup_input_;
+    TimePoint last_backup_airspeed_timestamp_{};
     std::vector<FCCPhysicalChannelConfiguration> physical_channel_configurations_;
     mutable std::mutex sensor_update_mutex_;
     bool& sensor_input_rejected_ = sensor_memory_.rejected;

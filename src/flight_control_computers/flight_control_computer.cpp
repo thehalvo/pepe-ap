@@ -1169,6 +1169,8 @@ StatusCode FlightControlComputer::initialize() {
     {
         std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
         std::lock_guard<std::mutex> lock(data_mutex_);
+        stall_protection_backup_input_.reset();
+        last_backup_airspeed_timestamp_ = {};
         if (publication_required_) {
             current_sensor_data_ = SensorData{};
             current_sensor_data_.timestamp = TimePoint{};
@@ -1842,6 +1844,11 @@ StatusCode FlightControlComputer::rejectSensorInput(
     std::optional<TimePoint> discrepancy_occurrence_time) {
     recordSensorRejection(status, discrepancy_occurrence_time);
     std::lock_guard<std::mutex> lock(data_mutex_);
+    invalidateControlInputUnlocked();
+    return status;
+}
+
+void FlightControlComputer::invalidateControlInputUnlocked() {
     rejected_sensor_samples_.fetch_add(1, std::memory_order_release);
     clearProtectedSensorChannels();
     sensor_input_rejected_ = true;
@@ -1851,7 +1858,6 @@ StatusCode FlightControlComputer::rejectSensorInput(
     if (actuator_delivery_.source != FCCActuatorSource::SAFE_STATE) {
         actuator_delivery_ = {};
     }
-    return status;
 }
 
 StatusCode FlightControlComputer::updatePublishedAircraftState(
@@ -2057,6 +2063,86 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
     sensor_input_rejected_ = false;
     capturePendingTargetsUnlocked();
     return StatusCode::OK;
+}
+
+StatusCode FlightControlComputer::updateStallProtectionBackupInput(
+    const SensorData& sensor_data, TimePoint airspeed_timestamp) {
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Use validated airspeed for stall warnings after AoA loss");
+    std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    const auto& metadata = sensor_data.fusion_metadata;
+    if (sensor_data.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+        sensor_data.state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+        metadata.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+        !metadata.valid || metadata.contributing_sources.empty() ||
+        !std::isfinite(metadata.quality_factor) || metadata.quality_factor <= 0.0 ||
+        metadata.quality_factor > 1.0 ||
+        !std::isfinite(sensor_data.signalQuality) || sensor_data.signalQuality <= 0.0 ||
+        sensor_data.signalQuality > 1.0 ||
+        std::any_of(metadata.contributing_sources.begin(),
+                    metadata.contributing_sources.end(),
+                    [](const std::string& source_id) { return source_id.empty(); }) ||
+        (airspeed_timestamp != TimePoint{} && airspeed_timestamp > now)) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
+
+    if (!sensor_data.airspeed_valid || sensor_data.aoa_valid ||
+        !sensor_data.state.sensor_status.all_aoa_invalid ||
+        sensor_data.state.sensor_status.any_aoa_valid ||
+        !std::isfinite(sensor_data.state.airspeed) ||
+        sensor_data.state.airspeed < 40.0 || sensor_data.state.airspeed > 500.0) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    if (airspeed_timestamp == TimePoint{} || airspeed_timestamp > sensor_data.timestamp ||
+        now - airspeed_timestamp >= maximum_publication_age) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+
+    // Only SPS may consume this partial state. It cannot establish control authority.
+    AircraftState backup = sensor_data.state;
+    backup.timestamp = airspeed_timestamp;
+    backup.oldest_contributing_sample = airspeed_timestamp;
+    backup.sensor_validity_flags = 0;
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+    backup.angle_of_attack = missing;
+    backup.aoa_rate_deg_per_sec = missing;
+    if (!sensor_data.rates_valid) backup.pitch_rate = missing;
+    if (!sensor_data.attitude_valid) {
+        backup.attitude.pitch = missing;
+        backup.attitude.roll = missing;
+        backup.attitude.yaw = missing;
+    }
+    if (!sensor_data.altitude_valid) backup.altitude = missing;
+    auto& status = backup.sensor_status;
+    for (const auto& probe : status.physicalAoAChannels()) probe.clear();
+    status.aoa_computed_valid = false;
+    status.aoa_degraded = true;
+    // A validated aggregate is one observation, not three physical instruments.
+    status.airspeed_primary_valid = false;
+    status.airspeed_secondary_valid = false;
+    status.airspeed_standby_valid = false;
+    status.airspeed_standby_installed = false;
+    status.airspeed_primary_kts = missing;
+    status.airspeed_secondary_kts = missing;
+    status.airspeed_standby_kts = missing;
+    status.any_airspeed_valid = true;
+    status.last_update = airspeed_timestamp;
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    if (airspeed_timestamp < current_sensor_data_.timestamp ||
+        (stall_protection_backup_input_ &&
+         airspeed_timestamp < stall_protection_backup_input_->timestamp)) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    // A previous complete sample cannot outlive a confirmed loss of both probes.
+    if (!sensor_input_rejected_) invalidateControlInputUnlocked();
+    stall_protection_backup_input_ = std::move(backup);
+    return StatusCode::OK;
+}
+
+void FlightControlComputer::invalidateStallProtectionBackupInput() {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    stall_protection_backup_input_.reset();
 }
 
 std::optional<AircraftState> FlightControlComputer::getPublishedAircraftState() const {
@@ -2979,11 +3065,16 @@ void FlightControlComputer::controlLoop() {
         actuator_dispatcher_->beginControl(control_start);
         CycleProtection protection;
         if (runtime_checkpoint() && !actuator_dispatcher_->timedOut() &&
-            input_current(control_start) && !memory_protection_failure_handled_) {
-            protection = updateProtectionSystems(sensor_data.state, event_cycle);
-            if (!protection.complete) {
-                healthy_ = false;
-                checkAndEnterSafeState(SafeStateEntryCondition::PROTECTION_FAILURE);
+            !memory_protection_failure_handled_) {
+            if (input_current(control_start)) {
+                last_backup_airspeed_timestamp_ = {};
+                protection = updateProtectionSystems(sensor_data.state, event_cycle);
+                if (!protection.complete) {
+                    healthy_ = false;
+                    checkAndEnterSafeState(SafeStateEntryCondition::PROTECTION_FAILURE);
+                }
+            } else {
+                updateAirspeedBackupProtection(event_cycle);
             }
         }
 
@@ -3575,6 +3666,33 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
         }
     }
     return protection;
+}
+
+void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id) {
+    std::shared_ptr<StallProtectionSystem> sps;
+    AircraftState backup;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (!sps_ || !stall_protection_backup_input_) return;
+        const auto& input = *stall_protection_backup_input_;
+        const auto now = std::chrono::steady_clock::now();
+        if (input.timestamp <= last_backup_airspeed_timestamp_ || input.timestamp > now ||
+            now - input.timestamp >= maximum_publication_age) {
+            return;
+        }
+        backup = input;
+        sps = sps_;
+    }
+
+    // A repeated FCC cycle cannot turn a single measurement into an airspeed trend.
+    const StatusCode status = sps->update(backup);
+    if (status == StatusCode::OK) {
+        last_backup_airspeed_timestamp_ = backup.timestamp;
+    } else {
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, cycle_id,
+            static_cast<double>(static_cast<int>(status)), 2.0});
+    }
 }
 
 ControlCommands FlightControlComputer::applyProtectionCommands(

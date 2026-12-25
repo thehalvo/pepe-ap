@@ -3057,6 +3057,17 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
         }
     }
 
+    if (fcc && sensor_interface_required) {
+        const bool backup_available = accepted && decision.current_airspeed_accepted &&
+            fused_mapping.airspeed_from_arinc && !sensor_data.aoa_valid &&
+            sensor_data.state.sensor_status.all_aoa_invalid;
+        if (!backup_available ||
+            fcc->updateStallProtectionBackupInput(sensor_data, fused_mapping.airspeed_timestamp) !=
+                ap::StatusCode::OK) {
+            fcc->invalidateStallProtectionBackupInput();
+        }
+    }
+
     if (!accepted) {
         sensor_data.airspeed_valid = false;
         sensor_data.altitude_valid = false;

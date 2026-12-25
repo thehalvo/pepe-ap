@@ -538,8 +538,14 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         validated_aoa_status.any_aoa_valid = validated_aoa_status.any_aoa_valid &&
             accepted.any_aoa_valid && !accepted.all_aoa_invalid;
         validated_aoa_status.all_aoa_invalid = !validated_aoa_status.any_aoa_valid;
-        validated_aoa_status.any_airspeed_valid =
-            validated_aoa_status.any_airspeed_valid && accepted.any_airspeed_valid;
+        const bool backup_airspeed_valid = validated_aoa_status.all_aoa_invalid &&
+            input_state.timestamp != TimePoint{} &&
+            isFreshSPSSensorTimestamp(input_state.timestamp, aoa_sample_time,
+                                      sensor_fusion_contract_.max_data_age_ms) &&
+            std::isfinite(input_state.airspeed) && input_state.airspeed >= 40.0 &&
+            input_state.airspeed <= 500.0;
+        validated_aoa_status.any_airspeed_valid = accepted.any_airspeed_valid &&
+            (validated_aoa_status.any_airspeed_valid || backup_airspeed_valid);
     }
 
     SPSFusedSensorData fused_sensor_data{};
@@ -1856,7 +1862,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
     StatusCode activation_status = StatusCode::OK;
     
     // Update stick pusher status based on AoA margin
-    if (state_ >= StallProtectionState::STALL_PROTECTION) {
+    if (!airspeed_backup_state_.active && state_ >= StallProtectionState::STALL_PROTECTION) {
         if (!was_active) {
             std::cout << "Stick pusher activated - AoA margin: " << filtered_aoa_margin_
                       << " deg, Protection margin: " << protection_margin_ << " deg" << std::endl;
@@ -2837,7 +2843,10 @@ bool StandardSPS::detectNuisanceConditions(const AircraftState& state) {
 void StandardSPS::updateNuisancePrevention(const AircraftState& state) {
     const auto current_time = std::chrono::steady_clock::now();
 
-    if (!previous_state_valid_) {
+    // Restart the derivative filters across a gap in either measurement.
+    if (!previous_state_valid_ ||
+        !std::isfinite(state.angle_of_attack) || !std::isfinite(previous_state_.angle_of_attack) ||
+        !std::isfinite(state.pitch_rate) || !std::isfinite(previous_state_.pitch_rate)) {
         // Initialize with current values
         nuisance_prevention_.filtered_aoa_rate = 0.0;
         nuisance_prevention_.filtered_pitch_rate = 0.0;
@@ -3699,7 +3708,7 @@ double StandardSPS::estimateStallSpeedFromConfiguration(const AircraftState& sta
     }
 
     const double bank_rad = std::clamp(
-        std::abs(state.attitude.roll) * M_PI / 180.0,
+        std::isfinite(state.attitude.roll) ? std::abs(state.attitude.roll) * M_PI / 180.0 : 0.0,
         0.0,
         80.0 * M_PI / 180.0);
     const double bank_load_factor = 1.0 / std::max(0.17, std::cos(bank_rad));
@@ -3958,6 +3967,28 @@ void StandardSPS::updatePitchRateTrendMonitor(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("FR-SP-03", "Update independent pitch rate trend monitoring");
 
     auto current_time = std::chrono::steady_clock::now();
+
+    const bool stale_publication = state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+        (state.timestamp == TimePoint{} ||
+         !isFreshSPSSensorTimestamp(state.timestamp, current_time,
+                                    sensor_fusion_contract_.max_data_age_ms));
+    if (stale_publication || !std::isfinite(state.pitch_rate)) {
+        const bool warning_was_active = pitch_rate_trend_monitor_.trend_warning_active;
+        pitch_rate_trend_monitor_.pitch_rate_history.clear();
+        pitch_rate_trend_monitor_.pitch_rate_times.clear();
+        pitch_rate_trend_monitor_.pitch_rate_trend = 0.0;
+        pitch_rate_trend_monitor_.sustained_pitch_rate = 0.0;
+        pitch_rate_trend_monitor_.peak_pitch_rate = 0.0;
+        pitch_rate_trend_monitor_.pitch_rate_integral = 0.0;
+        pitch_rate_trend_monitor_.trend_warning_active = false;
+        pitch_rate_trend_monitor_.sustained_rate_warning = false;
+        pitch_rate_trend_monitor_.acceleration_warning = false;
+        pitch_rate_trend_monitor_.warning_duration_sec = 0.0;
+        if (warning_was_active && warning_system_ && warnings_initialized_) {
+            warning_system_->deactivateWarning("PITCH_RATE_TREND_WARNING");
+        }
+        return;
+    }
 
     // Add current pitch rate to history
     pitch_rate_trend_monitor_.pitch_rate_history.push_back(state.pitch_rate);

@@ -22,6 +22,7 @@
 #include "stall_protection.h"
 #include "test_helpers.h"
 #include <cmath>
+#include <limits>
 #include <thread>
 #include <chrono>
 
@@ -298,6 +299,28 @@ TEST_F(PitchRateMonitoringTest, SustainedHighPitchRateTrigger) {
     EXPECT_GT(standard_sps->getSustainedPitchRate(), 4.0);
 
     std::cout << "FR-SP-03: Sustained high pitch rate warning verified" << std::endl;
+}
+
+TEST_F(PitchRateMonitoringTest, InvalidPitchRateClearsTrendHistoryAndWarning) {
+    RecordProperty("requirements", "FR-SIF-07 FR-SP-03 DR-SP-04");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps_.get());
+    ASSERT_NE(standard_sps, nullptr);
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 180.0;
+    state.angle_of_attack = 5.0;
+    state.pitch_rate = 5.0;
+    for (int i = 0; i < 30; ++i) {
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_TRUE(standard_sps->isPitchRateTrendWarningActive());
+
+    state.pitch_rate = std::numeric_limits<double>::quiet_NaN();
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_FALSE(standard_sps->isPitchRateTrendWarningActive());
+    EXPECT_DOUBLE_EQ(standard_sps->getSustainedPitchRate(), 0.0);
+    EXPECT_DOUBLE_EQ(standard_sps->getPitchAcceleration(), 0.0);
 }
 
 // Test that rapid pitch acceleration triggers independent warning
