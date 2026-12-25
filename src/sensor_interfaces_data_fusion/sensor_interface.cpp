@@ -9,15 +9,20 @@
 #include <cmath>
 #include <iostream>
 #include <cstdio>
+#include <limits>
 #include <utility>
 
 namespace ap {
 
 namespace {
 
-bool freshBusSample(TimePoint timestamp, TimePoint now) {
+bool freshBusSample(TimePoint timestamp, TimePoint now,
+                    std::chrono::milliseconds freshness_timeout =
+                        SensorInterface::MAX_BUS_SOURCE_AGE) {
+    const auto effective_timeout = std::min(
+        freshness_timeout, SensorInterface::MAX_BUS_SOURCE_AGE);
     return timestamp != TimePoint{} && now >= timestamp &&
-           now - timestamp <= std::chrono::milliseconds(200);
+           now - timestamp <= effective_timeout;
 }
 
 
@@ -1793,7 +1798,9 @@ StatusCode SensorInterface::processExternalSensorData(
 
     if (aoa_primary.aoa_valid) {
         copy_aoa(aoa_primary);
-    } else if (fallback_enabled && recent_previous(previous_data.aoa_valid)) {
+    } else if (fallback_enabled &&
+               !normalized_data.state.sensor_status.all_aoa_invalid &&
+               recent_previous(previous_data.aoa_valid)) {
         fallback_used = true;
         copy_aoa(previous_data);
     } else {
@@ -2145,12 +2152,15 @@ StatusCode SensorInterface::updateFromRedundantSources(
             bool new_measurement = false;
             TimePoint sample_timestamp{};
             if (sample != source_samples.end()) {
+                runtime_status->second.freshness_timeout =
+                    sample->freshness_timeout;
                 sample_timestamp = registration.type == SensorSourceType::AIR_DATA
                     ? sample->air_data_timestamp.value_or(sample->sensor_data.timestamp)
                     : registration.type == SensorSourceType::ANGLE_OF_ATTACK
                         ? sample->aoa_timestamp.value_or(sample->sensor_data.timestamp)
                         : sample->sensor_data.timestamp;
-                fresh = freshBusSample(sample_timestamp, now) &&
+                fresh = freshBusSample(sample_timestamp, now,
+                                       sample->freshness_timeout) &&
                         sample_timestamp <= sample->sensor_data.timestamp &&
                         sample_timestamp >= runtime_status->second.last_update;
                 valid = fresh && sourceSampleCoversType(
@@ -2206,6 +2216,9 @@ StatusCode SensorInterface::updateFromRedundantSources(
             aoa_status.aoa_degraded =
                 aoa_slot_count > aoa_channels.size() || aoa_status.countValidPhysicalAoASensors() < 2;
             aoa_status.updateAggregateStatus();
+            if (aoa_status.all_aoa_invalid) {
+                runtime_data.aoa_valid = false;
+            }
         }
 
         runtime_bus_sensor_redundancy_compliant_ = hasFreshBusRedundancy(now);
@@ -2269,7 +2282,8 @@ SensorInterface::getSensorSourceRuntimeStatus() const {
     const auto now = std::chrono::steady_clock::now();
     for (const auto& entry : source_runtime_status_) {
         auto& status = result.emplace_back(entry.second);
-        status.fresh = status.fresh && freshBusSample(status.last_update, now);
+        status.fresh = status.fresh && freshBusSample(
+            status.last_update, now, status.freshness_timeout);
         status.valid = status.valid && status.fresh;
     }
     std::sort(result.begin(), result.end(),
@@ -2286,7 +2300,8 @@ int SensorInterface::countFreshBusSources(SensorSourceType type, TimePoint now) 
         [&](const auto& entry) {
             const auto& sensor = entry.second;
             return sensor.type == type && sensor.configured && sensor.valid && sensor.fresh &&
-                   freshBusSample(sensor.last_update, now);
+                   freshBusSample(sensor.last_update, now,
+                                  sensor.freshness_timeout);
         }));
 }
 
@@ -2303,7 +2318,8 @@ bool SensorInterface::hasFreshBusRedundancy(TimePoint now) const {
         const auto& sensor = entry.second;
         if (sensor.type != SensorSourceType::ANGLE_OF_ATTACK || !sensor.configured ||
             !sensor.valid || !sensor.fresh || sensor.physical_sensor_id.empty() ||
-            !freshBusSample(sensor.last_update, now)) {
+            !freshBusSample(sensor.last_update, now,
+                            sensor.freshness_timeout)) {
             continue;
         }
         if (first_probe && *first_probe != sensor.physical_sensor_id) return true;

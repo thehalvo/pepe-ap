@@ -348,6 +348,8 @@ public:
         POSITION
     };
 
+    static constexpr std::chrono::milliseconds MAX_BUS_SOURCE_AGE{200};
+
     struct SensorSourceRegistration {
         std::string source_id;
         std::string interface_name;
@@ -365,6 +367,7 @@ public:
         std::optional<TimePoint> air_data_timestamp{};
         std::optional<TimePoint> aoa_timestamp{};
         bool aoa_rejected{false};
+        std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
     };
 
     struct SensorSourceRuntimeStatus {
@@ -378,6 +381,7 @@ public:
         uint64_t accepted_updates{0};
         uint64_t rejected_updates{0};
         std::chrono::steady_clock::time_point last_update{};
+        std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
     };
 
     static constexpr double MIN_UPDATE_RATE_HZ = 40.0;  // Minimum 40Hz per Section 3.2

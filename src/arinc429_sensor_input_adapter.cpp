@@ -1028,7 +1028,7 @@ void ARINC429SensorInputAdapter::processReceivedWord(
         const bool test_or_fault = word.getSSM() != static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION);
         const bool parity_error = !word.validateParity();
         if (test_or_fault && !invalid_time && !parity_error) {
-            invalidateRateForNonNormalWord(interface_name, word);
+            invalidateSensorComponentForInvalidWord(interface_name, word);
         }
         std::lock_guard<std::mutex> lock(stats_mutex_);
         const auto entry = label_statistics_.find(word.getLabel());
@@ -1047,7 +1047,7 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     updateSensorDataFromWord(interface_name, word);
 }
 
-void ARINC429SensorInputAdapter::invalidateRateForNonNormalWord(
+void ARINC429SensorInputAdapter::invalidateSensorComponentForInvalidWord(
     const std::string& interface_name,
     const ARINC429Word& word) {
     const uint8_t label = word.getLabel();
@@ -1058,24 +1058,28 @@ void ARINC429SensorInputAdapter::invalidateRateForNonNormalWord(
     }
 
     SensorDataMapping& mapping = source->second;
-    const auto invalidate_rate = [&word](bool& rate_valid, ap::TimePoint& rate_timestamp) {
-        if (word.timestamp < rate_timestamp) {
+    const auto invalidate = [&word](bool& available, ap::TimePoint& timestamp) {
+        if (word.timestamp < timestamp) {
             return;
         }
         // A normal word must be strictly newer to restore this component.
-        rate_valid = false;
-        rate_timestamp = word.timestamp;
+        available = false;
+        timestamp = word.timestamp;
     };
     switch (label) {
         case static_cast<uint8_t>(ARINC429Label::PITCH_RATE):
-            invalidate_rate(mapping.pitch_rate_from_arinc, mapping.pitch_rate_timestamp);
+            invalidate(mapping.pitch_rate_from_arinc, mapping.pitch_rate_timestamp);
             break;
         case static_cast<uint8_t>(ARINC429Label::ROLL_RATE):
-            invalidate_rate(mapping.roll_rate_from_arinc, mapping.roll_rate_timestamp);
+            invalidate(mapping.roll_rate_from_arinc, mapping.roll_rate_timestamp);
             break;
         case static_cast<uint8_t>(ARINC429Label::YAW_RATE):
-            invalidate_rate(mapping.yaw_rate_from_arinc, mapping.yaw_rate_timestamp);
+            invalidate(mapping.yaw_rate_from_arinc, mapping.yaw_rate_timestamp);
             break;
+        case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK):
+            invalidate(mapping.aoa_from_arinc, mapping.aoa_timestamp);
+            mapping.sensor_data.aoa_valid = mapping.aoa_from_arinc;
+            return;
         default:
             return;
     }
@@ -2826,7 +2830,10 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool& awaiting_first_fra
             sample.sensor_data = entry.second.sensor_data;
             sample.air_data_timestamp = std::min(entry.second.airspeed_timestamp,
                                                  entry.second.altitude_timestamp);
-            sample.aoa_timestamp = entry.second.aoa_timestamp;
+            // A rejected word blocks replay but is not a new measurement.
+            sample.aoa_timestamp = entry.second.aoa_from_arinc
+                ? entry.second.aoa_timestamp : ap::TimePoint{};
+            sample.freshness_timeout = config_.stale_data_timeout;
             sample.aoa_rejected = std::find(
                 fused_mapping.aoa_rejected_sources.begin(),
                 fused_mapping.aoa_rejected_sources.end(), entry.first) !=

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include "application_sensor_registration.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc_429_interface.h"
@@ -7,6 +8,7 @@
 #include "stall_protection.h"
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +22,7 @@ using ap::StatusCode;
 using avionics::ARINC429DataRate;
 using avionics::ARINC429Interface;
 using avionics::ARINC429Label;
+using avionics::ARINC429SSM;
 using avionics::ARINC429SensorInputAdapter;
 using avionics::createARINC429Interface;
 
@@ -72,11 +75,13 @@ void registerAoAInputs(SensorInterface& sensor_interface,
 }
 
 void transmitCompleteFrame(const std::shared_ptr<ARINC429Interface>& bus,
-                           double angle_of_attack) {
+                           std::optional<double> angle_of_attack) {
     ASSERT_EQ(bus->transmitAirspeed(215.0), StatusCode::OK);
     ASSERT_EQ(bus->transmitAltitude(12000.0), StatusCode::OK);
     ASSERT_EQ(bus->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
-    ASSERT_EQ(bus->transmitAngleOfAttack(angle_of_attack), StatusCode::OK);
+    if (angle_of_attack) {
+        ASSERT_EQ(bus->transmitAngleOfAttack(*angle_of_attack), StatusCode::OK);
+    }
     for (const auto label : {ARINC429Label::PITCH_RATE,
                              ARINC429Label::ROLL_RATE,
                              ARINC429Label::YAW_RATE}) {
@@ -203,6 +208,150 @@ TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
     EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
     EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
     EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
+}
+
+TEST(ARINC429AoASPSFlowTest, AoASourcesExpireAndRecoverIndependentlyAtAdapterLimit) {
+    RecordProperty("requirements", "FR-SIF-06");
+    auto sensor_interface = std::make_shared<SensorInterface>();
+    registerAoAInputs(*sensor_interface, "AOA_PROBE_A", "AOA_PROBE_B");
+
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = 80ms;
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    auto secondary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    ASSERT_NE(primary_bus, nullptr);
+    ASSERT_NE(secondary_bus, nullptr);
+    ASSERT_EQ(primary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("primary", primary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("secondary", secondary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.connectSensorInterface(sensor_interface), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto status_for = [&](const std::string& source_id) {
+        const auto statuses = sensor_interface->getSensorSourceRuntimeStatus();
+        const auto found = std::find_if(statuses.begin(), statuses.end(),
+            [&](const auto& value) { return value.source_id == source_id; });
+        return found == statuses.end()
+            ? SensorInterface::SensorSourceRuntimeStatus{}
+            : *found;
+    };
+    const auto wait_until = [](auto&& ready) {
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ready()) return true;
+            std::this_thread::sleep_for(2ms);
+        }
+        return ready();
+    };
+
+    transmitCompleteFrame(primary_bus, 2.0);
+    transmitCompleteFrame(secondary_bus, 3.0);
+    ASSERT_TRUE(wait_until([&] {
+        return status_for("primary_aoa").valid &&
+               status_for("secondary_aoa").valid;
+    }));
+    EXPECT_EQ(status_for("primary_aoa").freshness_timeout, 80ms);
+    const auto primary_last_measurement = status_for("primary_aoa").last_update;
+    const auto secondary_last_measurement = status_for("secondary_aoa").last_update;
+
+    for (int frame = 0; frame < 14; ++frame) {
+        transmitCompleteFrame(primary_bus, std::nullopt);
+        transmitCompleteFrame(secondary_bus, std::nullopt);
+        std::this_thread::sleep_for(10ms);
+    }
+
+    EXPECT_FALSE(status_for("primary_aoa").fresh);
+    EXPECT_FALSE(status_for("secondary_aoa").fresh);
+    EXPECT_FALSE(status_for("primary_aoa").valid);
+    EXPECT_FALSE(status_for("secondary_aoa").valid);
+    EXPECT_EQ(status_for("primary_aoa").last_update, primary_last_measurement);
+    EXPECT_EQ(status_for("secondary_aoa").last_update, secondary_last_measurement);
+    EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
+    EXPECT_FALSE(adapter.getValidatedSensorDataForSource("secondary"));
+    const auto expired_data = sensor_interface->getSensorData();
+    EXPECT_TRUE(expired_data.airspeed_valid);
+    EXPECT_FALSE(expired_data.aoa_valid);
+    EXPECT_TRUE(expired_data.state.sensor_status.all_aoa_invalid);
+
+    ASSERT_EQ(primary_bus->transmitAngleOfAttack(4.0), StatusCode::OK);
+    ASSERT_TRUE(wait_until([&] {
+        return status_for("primary_aoa").valid &&
+               !status_for("secondary_aoa").valid;
+    }));
+    const auto recovered_primary_measurement =
+        status_for("primary_aoa").last_update;
+    for (int frame = 0; frame < 3; ++frame) {
+        transmitCompleteFrame(primary_bus, std::nullopt);
+        transmitCompleteFrame(secondary_bus, std::nullopt);
+        std::this_thread::sleep_for(10ms);
+    }
+
+    auto invalid_primary_aoa = avionics::arinc429_utils::encodeAngleOfAttack(5.0);
+    invalid_primary_aoa.setSSM(static_cast<uint8_t>(ARINC429SSM::FUNCTIONAL_TEST));
+    invalid_primary_aoa.calculateParity();
+    invalid_primary_aoa.timestamp = std::chrono::steady_clock::now();
+    const auto invalid_timestamp = invalid_primary_aoa.timestamp;
+    const auto ssm_failures_before = adapter.getLabelStatistics(
+        ARINC429Label::ANGLE_OF_ATTACK).ssm_failures.load();
+    ASSERT_EQ(primary_bus->transmitWord(invalid_primary_aoa), StatusCode::OK);
+    ASSERT_TRUE(wait_until([&] {
+        return adapter.getLabelStatistics(ARINC429Label::ANGLE_OF_ATTACK)
+                   .ssm_failures.load() > ssm_failures_before &&
+               !status_for("primary_aoa").valid;
+    }));
+    EXPECT_FALSE(status_for("primary_aoa").valid);
+    EXPECT_FALSE(status_for("primary_aoa").fresh);
+    EXPECT_EQ(status_for("primary_aoa").last_update,
+              recovered_primary_measurement);
+
+    auto delayed_normal_aoa = avionics::arinc429_utils::encodeAngleOfAttack(6.0);
+    delayed_normal_aoa.timestamp = invalid_timestamp - 1ms;
+    ASSERT_EQ(primary_bus->transmitWord(delayed_normal_aoa), StatusCode::OK);
+    std::this_thread::sleep_for(30ms);
+    EXPECT_FALSE(status_for("primary_aoa").valid);
+    EXPECT_FALSE(status_for("secondary_aoa").valid);
+
+    ASSERT_EQ(primary_bus->transmitAngleOfAttack(6.0), StatusCode::OK);
+    ASSERT_TRUE(wait_until([&] {
+        return status_for("primary_aoa").valid &&
+               !status_for("secondary_aoa").valid;
+    }));
+
+    EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
+    EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
+}
+
+TEST(ARINC429AoASPSFlowTest, RuntimeStatusExpiresWithoutAnotherPublication) {
+    RecordProperty("requirements", "FR-SIF-06");
+    SensorInterface sensor_interface;
+    registerAoAInputs(sensor_interface, "AOA_PROBE_A", "AOA_PROBE_B");
+    const auto timestamp = std::chrono::steady_clock::now();
+    auto primary = makeAoASample("primary", 2.0, 1.0, timestamp);
+    auto secondary = makeAoASample("secondary", 3.0, 1.0, timestamp);
+    primary.freshness_timeout = 40ms;
+    secondary.freshness_timeout = 40ms;
+    ASSERT_EQ(sensor_interface.updateFromRedundantSources(
+                  {primary, secondary}, makeAoAState(2.5, timestamp)),
+              StatusCode::OK);
+
+    std::this_thread::sleep_for(60ms);
+    const auto statuses = sensor_interface.getSensorSourceRuntimeStatus();
+    ASSERT_EQ(statuses.size(), 2U);
+    for (const auto& status : statuses) {
+        EXPECT_FALSE(status.fresh);
+        EXPECT_FALSE(status.valid);
+        EXPECT_EQ(status.last_update, timestamp);
+        EXPECT_EQ(status.freshness_timeout, 40ms);
+    }
 }
 
 TEST(ARINC429AoASPSFlowTest, MissingAndStaleSamplesDoNotFillRegisteredAoASlots) {

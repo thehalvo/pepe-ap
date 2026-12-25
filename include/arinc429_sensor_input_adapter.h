@@ -439,7 +439,8 @@ private:
 
     void updateThreadFunction();
     void processReceivedWord(const std::string& interface_name, const ARINC429Word& word);
-    void invalidateRateForNonNormalWord(const std::string& interface_name, const ARINC429Word& word);
+    void invalidateSensorComponentForInvalidWord(
+        const std::string& interface_name, const ARINC429Word& word);
     StatusCode registerLabelHandlers(ARINC429Interface* interface, const std::string& interface_name);
     void unregisterLabelHandlers(ARINC429Interface* interface);
     void updateLabelStatistics(ARINC429Label label, const ARINC429Word& word);
