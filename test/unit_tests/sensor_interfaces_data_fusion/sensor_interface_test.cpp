@@ -775,6 +775,121 @@ TEST_F(DataFusionManagerTest, AcceptsInclusiveThreeKnotAirspeedAccuracyBoundary)
                      SensorAccuracyValidation::AIRSPEED_ACCURACY_TOLERANCE_KNOTS);
 }
 
+TEST_F(DataFusionManagerTest, RejectsSharedAttitudeBiasAgainstIndependentReference) {
+    RecordProperty("requirements", "PR-SIF-06 VR-SIF-03");
+    const auto update = [&](double roll_error, double pitch_error) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto primary = makeIndependentInput("PRIMARY", 3.0, now);
+        const auto secondary = makeIndependentInput("SECONDARY", 3.0, now);
+        auto reference = makeIndependentInput("REFERENCE_INSTRUMENT", 3.0, now).sensor_data;
+        reference.state.attitude.roll -= roll_error;
+        reference.state.attitude.pitch -= pitch_error;
+        reference.attitude = reference.state.attitude;
+        prepareSensorFusionMetadata(reference, "REFERENCE_INSTRUMENT");
+        return data_fusion_manager->updateWithIndependentSources(
+            {primary, secondary}, &reference);
+    };
+
+    ASSERT_EQ(update(0.5, -0.5), StatusCode::OK);
+    const auto previous = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(previous);
+    EXPECT_EQ(update(0.500001, 0.0), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_EQ(update(0.0, -0.500001), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_TRUE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+    EXPECT_EQ(data_fusion_manager->getAirspeedAccuracyMetrics().status,
+              DataFusionManager::AirspeedAccuracyStatus::WITHIN_TOLERANCE);
+    const auto retained = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(retained);
+    EXPECT_EQ(retained->sequence_number, previous->sequence_number);
+    EXPECT_EQ(update(0.0, 0.0), StatusCode::OK);
+}
+
+TEST_F(DataFusionManagerTest, KeepsAirspeedOnlyReferenceBehavior) {
+    RecordProperty("requirements", "PR-SIF-02 PR-SIF-06");
+    const auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto primary = makeIndependentInput("PRIMARY", 3.0, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    for (auto* input : {&primary, &secondary}) {
+        input->sensor_data.state.attitude.roll = 0.75;
+        input->sensor_data.attitude = input->sensor_data.state.attitude;
+    }
+    auto reference = makeIndependentInput("REFERENCE_INSTRUMENT", 3.0, timestamp).sensor_data;
+    reference.state.airspeed = reference.airspeed_knots = 218.0;
+    reference.attitude_valid = false;
+    reference.state.attitude.roll = -10.0;
+    prepareSensorFusionMetadata(reference, "REFERENCE_INSTRUMENT");
+
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources(
+                  {primary, secondary}, &reference), StatusCode::OK);
+    EXPECT_TRUE(data_fusion_manager->getLatestPublishedState());
+    EXPECT_EQ(data_fusion_manager->getAirspeedAccuracyMetrics().status,
+              DataFusionManager::AirspeedAccuracyStatus::WITHIN_TOLERANCE);
+}
+
+TEST_F(DataFusionManagerTest, EnforcesInclusiveHalfDegreeFilterAttitudeAgreement) {
+    RecordProperty("requirements", "PR-SIF-06");
+    auto sample = createValidSensorData();
+    sample.state.attitude.roll = 0.0;
+    auto second_filter_state = sample.state;
+    second_filter_state.attitude.roll = 0.5;
+    filter2_ptr->setFilteredState(second_filter_state);
+    sample.timestamp = sample.state.timestamp = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(data_fusion_manager->update(sample), StatusCode::OK);
+    EXPECT_TRUE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+    EXPECT_DOUBLE_EQ(data_fusion_manager->getCrossValidationMetrics().max_attitude_disagreement,
+                     SensorAccuracyValidation::ATTITUDE_ACCURACY_TOLERANCE_DEGREES);
+
+    second_filter_state.attitude.roll = 0.500001;
+    filter2_ptr->setFilteredState(second_filter_state);
+    sample.timestamp = sample.state.timestamp = std::chrono::steady_clock::now();
+    EXPECT_EQ(data_fusion_manager->update(sample), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+}
+
+TEST(AircraftStatePublisherTest, AppliesHalfDegreeToleranceToRollAndPitchOnly) {
+    RecordProperty("requirements", "PR-SIF-06");
+    AircraftState first;
+    AircraftState second;
+    first.attitude.roll = 179.75;
+    second.attitude.roll = -179.75;
+    first.attitude.pitch = 0.5;
+    ASSERT_TRUE(AircraftStatePublisher::criticalMeasurementsAgree(first, second));
+
+    second.attitude.roll = 0.0;
+    first.attitude.roll = 0.500001;
+    EXPECT_FALSE(AircraftStatePublisher::criticalMeasurementsAgree(first, second));
+    first.attitude.roll = 0.0;
+    first.attitude.pitch = 0.500001;
+    EXPECT_FALSE(AircraftStatePublisher::criticalMeasurementsAgree(first, second));
+
+    first.attitude.pitch = 0.0;
+    first.attitude.yaw = 1.5;
+    first.heading = 1.5;
+    EXPECT_TRUE(AircraftStatePublisher::criticalMeasurementsAgree(first, second));
+
+    first.attitude.roll = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(AircraftStatePublisher::criticalMeasurementsAgree(first, second));
+}
+
+TEST(SensorAccuracyValidationTest, ChecksHalfDegreeBoundaryWrappedRollAndInvalidAngles) {
+    RecordProperty("requirements", "PR-SIF-06");
+    SensorAccuracyValidation validator;
+    EXPECT_TRUE(validator.validateRollAccuracy(179.75, -179.75));
+    EXPECT_TRUE(validator.validatePitchAccuracy(0.5, 0.0));
+    EXPECT_FALSE(validator.validateRollAccuracy(0.500001, 0.0));
+    EXPECT_FALSE(validator.validatePitchAccuracy(0.500001, 0.0));
+    EXPECT_FALSE(validator.validateRollAccuracy(
+        std::numeric_limits<double>::quiet_NaN(), 0.0));
+    EXPECT_FALSE(validator.validatePitchAccuracy(
+        0.0, std::numeric_limits<double>::infinity()));
+
+    const auto status = validator.getAccuracyStatus();
+    EXPECT_FALSE(status.roll_accurate);
+    EXPECT_FALSE(status.pitch_accurate);
+    EXPECT_TRUE(std::isinf(status.pitch_error_degrees));
+}
+
 TEST_F(DataFusionManagerTest, ReportsMissingAndStaleAccuracyReferencesWithoutBlockingFusion) {
     RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
     auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
@@ -2274,7 +2389,7 @@ TEST_F(DataFusionManagerTest, CrossValidationMetrics) {
     
     EXPECT_EQ(metrics.num_valid_filters, 2);
     EXPECT_TRUE(metrics.filters_consistent) << "Filters should be consistent with small differences";
-    EXPECT_LE(metrics.max_attitude_disagreement, 5.0) << "Attitude disagreement exceeds tolerance";
+    EXPECT_DOUBLE_EQ(metrics.max_attitude_disagreement, 0.5);
     EXPECT_LE(metrics.max_velocity_disagreement, 10.0) << "Velocity disagreement exceeds tolerance";
     
     std::cout << "Cross-validation metrics:" << std::endl;

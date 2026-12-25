@@ -1,6 +1,8 @@
 #include "aircraft_state_publisher.h"
+#include "circular_angle_math.h"
 #include "fault_detector.h"
 #include "fep_redundant_monitoring_channels.h"
+#include "sensor_accuracy_validation.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -160,20 +162,22 @@ bool AircraftStatePublisher::hasValidCriticalSensors(const AircraftState& state)
 
 bool AircraftStatePublisher::criticalMeasurementsAgree(
     const AircraftState& first, const AircraftState& second) {
-    const auto aligned = [](double first_angle, double second_angle) {
-        return std::abs(std::remainder(first_angle - second_angle, 360.0)) <=
-               FaultDetector::SENSOR_TOLERANCE_ATTITUDE;
+    const auto aligned = [](double first_angle, double second_angle, double tolerance) {
+        return std::isfinite(first_angle) && std::isfinite(second_angle) &&
+               std::abs(circularDifferenceDegrees(first_angle, second_angle)) <= tolerance;
     };
+    constexpr double attitude_limit = SensorAccuracyValidation::ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
+    constexpr double heading_limit = FaultDetector::SENSOR_TOLERANCE_ATTITUDE;
     return std::abs(first.airspeed - second.airspeed) <=
                FaultDetector::SENSOR_TOLERANCE_AIRSPEED &&
            std::abs(first.altitude - second.altitude) <=
                FaultDetector::SENSOR_TOLERANCE_ALTITUDE &&
            std::abs(first.angle_of_attack - second.angle_of_attack) <=
                RedundantMonitoringConfig{}.aoa_discrepancy_threshold_deg &&
-           aligned(first.attitude.pitch, second.attitude.pitch) &&
-           aligned(first.attitude.roll, second.attitude.roll) &&
-           aligned(first.attitude.yaw, second.attitude.yaw) &&
-           aligned(first.heading, second.heading);
+           std::abs(first.attitude.pitch - second.attitude.pitch) <= attitude_limit &&
+           aligned(first.attitude.roll, second.attitude.roll, attitude_limit) &&
+           aligned(first.attitude.yaw, second.attitude.yaw, heading_limit) &&
+           aligned(first.heading, second.heading, heading_limit);
 }
 
 StatusCode AircraftStatePublisher::validateControlSource(

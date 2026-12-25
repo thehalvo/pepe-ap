@@ -1,4 +1,5 @@
 #include "sensor_accuracy_validation.h"
+#include "circular_angle_math.h"
 #include <cmath>
 #include <algorithm>
 #include <limits>
@@ -301,10 +302,14 @@ bool SensorAccuracyValidation::validateHeadingAccuracy(Degrees measured_heading,
 bool SensorAccuracyValidation::validateRollAccuracy(Degrees measured_roll, Degrees reference_roll) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    double error = std::abs(measured_roll - reference_roll);
+    const bool input_valid = std::isfinite(measured_roll) &&
+                             std::isfinite(reference_roll);
+    const double error = input_valid
+        ? std::abs(circularDifferenceDegrees(measured_roll, reference_roll))
+        : std::numeric_limits<double>::infinity();
     current_status_.roll_error_degrees = error;
 
-    bool accurate = error <= ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
+    const bool accurate = error <= ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
 
     if (!accurate) {
         current_status_.consecutive_roll_violations++;
@@ -313,7 +318,9 @@ bool SensorAccuracyValidation::validateRollAccuracy(Degrees measured_roll, Degre
     }
 
     current_status_.roll_accurate = accurate;
-    updateAccuracyHistory("roll", error);
+    if (std::isfinite(error)) {
+        updateAccuracyHistory("roll", error);
+    }
 
     // Update combined attitude accuracy
     current_status_.attitude_accurate = current_status_.roll_accurate && current_status_.pitch_accurate;
@@ -324,10 +331,14 @@ bool SensorAccuracyValidation::validateRollAccuracy(Degrees measured_roll, Degre
 bool SensorAccuracyValidation::validatePitchAccuracy(Degrees measured_pitch, Degrees reference_pitch) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    double error = std::abs(measured_pitch - reference_pitch);
+    const bool input_valid = std::isfinite(measured_pitch) &&
+                             std::isfinite(reference_pitch);
+    const double error = input_valid
+        ? std::abs(measured_pitch - reference_pitch)
+        : std::numeric_limits<double>::infinity();
     current_status_.pitch_error_degrees = error;
 
-    bool accurate = error <= ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
+    const bool accurate = error <= ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
 
     if (!accurate) {
         current_status_.consecutive_pitch_violations++;
@@ -336,7 +347,9 @@ bool SensorAccuracyValidation::validatePitchAccuracy(Degrees measured_pitch, Deg
     }
 
     current_status_.pitch_accurate = accurate;
-    updateAccuracyHistory("pitch", error);
+    if (std::isfinite(error)) {
+        updateAccuracyHistory("pitch", error);
+    }
 
     // Update combined attitude accuracy
     current_status_.attitude_accurate = current_status_.roll_accurate && current_status_.pitch_accurate;

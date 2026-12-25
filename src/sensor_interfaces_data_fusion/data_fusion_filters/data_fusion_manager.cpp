@@ -640,8 +640,22 @@ StatusCode DataFusionManager::validateAndPublish(
     const auto cross_check_complete = std::chrono::steady_clock::now();
     cross_validation.filters_consistent = cross_validation.filters_consistent &&
         validateFilterConsistencyRequirements(combined_state, states);
+    const auto accuracy_validation_time = std::chrono::steady_clock::now();
+    const auto reference_assessment = accuracy_reference
+        ? SensorAccuracyValidation::assessReferenceSample(
+              *accuracy_reference, metadata, combined_state.timestamp,
+              accuracy_validation_time)
+        : SensorAccuracyValidation::ReferenceAssessment{};
     auto airspeed_accuracy = validateAirspeedAccuracy(
-        combined_state, metadata, accuracy_reference);
+        combined_state, accuracy_reference, reference_assessment,
+        accuracy_validation_time);
+    const bool attitude_reference_available = accuracy_reference &&
+        accuracy_reference->attitude_valid &&
+        reference_assessment.status ==
+            SensorAccuracyValidation::ReferenceStatus::VALID;
+    const bool attitude_accurate = !attitude_reference_available ||
+        accuracy_validator_.validateAttitudeAccuracy(
+            combined_state.attitude, accuracy_reference->state.attitude);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         cross_validation_metrics_ = cross_validation;
@@ -696,6 +710,16 @@ StatusCode DataFusionManager::validateAndPublish(
                   << *airspeed_accuracy.absolute_error_knots
                   << " knots against independent reference "
                   << airspeed_accuracy.reference_source_id << "." << std::endl;
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    if (!attitude_accurate) {
+        const auto attitude_status = accuracy_validator_.getAccuracyStatus();
+        std::cerr << "Data fusion rejected an attitude accuracy error against independent reference. "
+                  << "Roll: " << attitude_status.roll_error_degrees
+                  << " deg, pitch: " << attitude_status.pitch_error_degrees
+                  << " deg. Tolerance: "
+                  << SensorAccuracyValidation::ATTITUDE_ACCURACY_TOLERANCE_DEGREES
+                  << " deg." << std::endl;
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
     return state_publisher_.publish(combined_state, metadata);
@@ -826,7 +850,7 @@ bool DataFusionManager::isLatestPublishedStateFresh(
 
 SensorAccuracyValidation::AccuracyStatus
 DataFusionManager::getGPSAccuracyStatus() const {
-    return gps_accuracy_validator_.getAccuracyStatus();
+    return accuracy_validator_.getAccuracyStatus();
 }
 
 bool DataFusionManager::hasGPSAccuracyViolation(const SensorData& sensor_data) {
@@ -848,7 +872,7 @@ bool DataFusionManager::hasGPSAccuracyViolation(const SensorData& sensor_data) {
         sensor_data.gps_horizontal_accuracy_meters;
     gps_position.timestamp = sensor_data.timestamp;
 
-    return !gps_accuracy_validator_.validateGPSPositionAccuracy(gps_position);
+    return !accuracy_validator_.validateGPSPositionAccuracy(gps_position);
 }
 
 void DataFusionManager::rejectGPSInput(SensorData& sensor_data) {
@@ -1284,6 +1308,8 @@ DataFusionManager::CrossValidationMetrics DataFusionManager::performCrossValidat
     CrossValidationMetrics metrics{};
     metrics.num_valid_filters = static_cast<int>(states.size());
     metrics.filters_consistent = !states.empty();
+    double max_roll_pitch_disagreement = 0.0;
+    double max_yaw_heading_disagreement = 0.0;
 
     for (const AircraftState& state : states) {
         if (!hasFiniteFusionState(state)) {
@@ -1311,10 +1337,10 @@ DataFusionManager::CrossValidationMetrics DataFusionManager::performCrossValidat
                 state1.attitude.yaw, state2.attitude.yaw);
             const double heading_diff = angularDifferenceDegrees(
                 state1.heading, state2.heading);
-            const double max_attitude_diff =
-                std::max({pitch_diff, roll_diff, yaw_diff, heading_diff});
-            metrics.max_attitude_disagreement =
-                std::max(metrics.max_attitude_disagreement, max_attitude_diff);
+            max_roll_pitch_disagreement =
+                std::max({max_roll_pitch_disagreement, pitch_diff, roll_diff});
+            max_yaw_heading_disagreement =
+                std::max({max_yaw_heading_disagreement, yaw_diff, heading_diff});
 
             const double altitude_diff_meters =
                 (state1.position_ecef_valid && state2.position_ecef_valid)
@@ -1336,12 +1362,17 @@ DataFusionManager::CrossValidationMetrics DataFusionManager::performCrossValidat
         }
     }
 
-    const double ATTITUDE_TOLERANCE = 5.0;   // 5 degrees
+    metrics.max_attitude_disagreement =
+        std::max(max_roll_pitch_disagreement, max_yaw_heading_disagreement);
+    // Two headings can each be one degree from the fused estimate.
+    constexpr double maximum_heading_spread =
+        2.0 * SensorAccuracyValidation::HEADING_ACCURACY_TOLERANCE_DEGREES;
     const double POSITION_TOLERANCE = 50.0;  // 50 meters
     const double VELOCITY_TOLERANCE = 10.0;  // 10 m/s
     metrics.filters_consistent =
         metrics.filters_consistent &&
-        metrics.max_attitude_disagreement <= ATTITUDE_TOLERANCE &&
+        max_roll_pitch_disagreement <= SensorAccuracyValidation::ATTITUDE_ACCURACY_TOLERANCE_DEGREES &&
+        max_yaw_heading_disagreement <= maximum_heading_spread &&
         metrics.max_position_disagreement <= POSITION_TOLERANCE &&
         metrics.max_velocity_disagreement <= VELOCITY_TOLERANCE;
 
@@ -1362,16 +1393,15 @@ DataFusionManager::getAirspeedAccuracyMetrics() const {
 DataFusionManager::AirspeedAccuracyMetrics
 DataFusionManager::validateAirspeedAccuracy(
     const AircraftState& fused_state,
-    const SensorFusionMetadata& fused_metadata,
-    const SensorData* reference) const {
+    const SensorData* reference,
+    const SensorAccuracyValidation::ReferenceAssessment& reference_assessment,
+    TimePoint validation_time) const {
     AirspeedAccuracyMetrics metrics;
-    metrics.timestamp = std::chrono::steady_clock::now();
+    metrics.timestamp = validation_time;
     if (!reference) {
         return metrics;
     }
 
-    const auto reference_assessment = SensorAccuracyValidation::assessReferenceSample(
-        *reference, fused_metadata, fused_state.timestamp, metrics.timestamp);
     metrics.reference_source_id = reference_assessment.source_id;
     if (reference_assessment.status != SensorAccuracyValidation::ReferenceStatus::VALID) {
         switch (reference_assessment.status) {
@@ -1416,8 +1446,10 @@ bool DataFusionManager::validateFilterConsistencyRequirements(
     static constexpr double AIRSPEED_CONSISTENCY_TOLERANCE_KNOTS =
         SensorAccuracyValidation::AIRSPEED_ACCURACY_TOLERANCE_KNOTS;
     static constexpr double GPS_POSITION_TOLERANCE_METERS = 10.0;  // ±10m per Section 3.2
-    static constexpr double ATTITUDE_TOLERANCE_DEGREES = 0.5;
-    static constexpr double HEADING_TOLERANCE_DEGREES = 1.0;
+    static constexpr double ATTITUDE_TOLERANCE_DEGREES =
+        SensorAccuracyValidation::ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
+    static constexpr double HEADING_TOLERANCE_DEGREES =
+        SensorAccuracyValidation::HEADING_ACCURACY_TOLERANCE_DEGREES;
 
     if (!hasFiniteFusionState(fused_state)) {
         return false;

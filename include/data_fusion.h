@@ -555,8 +555,9 @@ private:
 
     AirspeedAccuracyMetrics validateAirspeedAccuracy(
         const AircraftState& fused_state,
-        const SensorFusionMetadata& fused_metadata,
-        const SensorData* reference) const;
+        const SensorData* reference,
+        const SensorAccuracyValidation::ReferenceAssessment& reference_assessment,
+        TimePoint validation_time) const;
 
     bool hasGPSAccuracyViolation(const SensorData& sensor_data);
     void rejectGPSInput(SensorData& sensor_data);
@@ -564,7 +565,7 @@ private:
     std::vector<std::unique_ptr<DataFusionFilter>> filters_;
     std::vector<double> filter_weights_;
     AircraftStatePublisher state_publisher_;
-    SensorAccuracyValidation gps_accuracy_validator_;
+    SensorAccuracyValidation accuracy_validator_;
     bool nominal_independent_pair_published_{false};
     std::array<IndependentSourceEvidence, 2> independent_sources_{};
     bool initialized_;
