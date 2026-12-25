@@ -202,19 +202,22 @@ StatusCode KalmanFilter::update(const SensorData& sensor_data) {
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
     
-    // Calculate time delta
-    auto current_time = std::chrono::steady_clock::now();
-    double dt = std::chrono::duration<double>(current_time - last_update_time_).count();
+    // Filters processing the same samples must predict over the same interval.
+    // Keep the execution clock separate for deadline monitoring.
+    const auto current_time = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(current_time - last_update_time_).count();
     const bool has_previous_update = metrics_.total_updates > 0;
     last_update_time_ = current_time;
-    
-    // Enforce timing constraints
-    if (has_previous_update && dt > MAX_UPDATE_INTERVAL) {
-        dt = MAX_UPDATE_INTERVAL;
+    const auto previous_sample = filtered_state_.timestamp;
+    const double sample_interval = has_previous_update && previous_sample != TimePoint{} &&
+            sensor_data.timestamp > previous_sample
+        ? std::chrono::duration<double>(sensor_data.timestamp - previous_sample).count()
+        : elapsed;
+    if (has_previous_update &&
+        (elapsed > MAX_UPDATE_INTERVAL || sample_interval > MAX_UPDATE_INTERVAL)) {
         metrics_.timing_compliance = false;
-    } else if (dt < MIN_UPDATE_INTERVAL) {
-        dt = MIN_UPDATE_INTERVAL;
     }
+    const double dt = std::clamp(sample_interval, MIN_UPDATE_INTERVAL, MAX_UPDATE_INTERVAL);
     
     // Update dynamic parameters if enabled
     if (dynamic_adjustment_enabled_) {

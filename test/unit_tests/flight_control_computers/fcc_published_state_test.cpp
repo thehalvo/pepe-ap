@@ -1963,6 +1963,103 @@ TEST_F(FCCPublishedStateTest, ExcludedProbeCannotVoteAtStallProtectionUntilItRec
     EXPECT_TRUE(publication.metadata.rejected_sources.empty());
 }
 
+AircraftState publishedStateWithConflictingProbes() {
+    AircraftState published;
+    published.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    published.timestamp = std::chrono::steady_clock::now();
+    published.oldest_contributing_sample = published.timestamp;
+    published.airspeed = 180.0;
+    published.angle_of_attack = 4.0;
+    auto& status = published.sensor_status;
+    status.aoa_primary_reading_available = true;
+    status.aoa_secondary_reading_available = true;
+    status.aoa_primary_sensor_id = "left_vane";
+    status.aoa_secondary_sensor_id = "right_vane";
+    status.aoa_primary_timestamp = published.timestamp;
+    status.aoa_secondary_timestamp = published.timestamp;
+    status.aoa_primary_deg = 25.0;
+    status.aoa_secondary_deg = 25.1;
+    status.aoa_tertiary_sensor_id = "standby_vane";
+    status.aoa_tertiary_timestamp = published.timestamp;
+    status.aoa_tertiary_reading_available = true;
+    status.aoa_tertiary_valid = true;
+    status.aoa_tertiary_quality = 1.0;
+    status.aoa_tertiary_deg = 25.2;
+    status.aoa_degraded = true;
+    status.airspeed_primary_kts = published.airspeed;
+    status.airspeed_secondary_kts = published.airspeed;
+    status.airspeed_standby_installed = false;
+    status.airspeed_degraded = true;
+    status.updateAggregateStatus();
+    return published;
+}
+
+TEST_F(FCCPublishedStateTest, FEPUsesAcceptedAoAWhenDegradedPhysicalAndMonitorValuesDiffer) {
+    RecordProperty("requirements", "FR-SIF-08 IR-FEP-01 IR-AFDM-06");
+    StandardFEP fep(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    fep.setLimit(LimitType::MAX_AOA, 12.0, 15.0);
+    fep.setRedundantMonitoringEnabled(true);
+    ASSERT_TRUE(fep.isRedundantMonitoringAvailable());
+
+    AircraftState primary;
+    primary.airspeed = 180.0;
+    primary.angle_of_attack = 24.0;
+    primary.attitude.roll = 0.0;
+    AircraftState secondary = primary;
+    secondary.angle_of_attack = 25.0;
+    ASSERT_EQ(fep.updateRedundantMonitoring({primary, secondary}), StatusCode::OK);
+    ASSERT_NEAR(fep.getRedundantMonitoring()->getVotedAOA(), 24.5, 0.5);
+
+    const auto published = publishedStateWithConflictingProbes();
+    ASSERT_EQ(fep.update(published), StatusCode::OK);
+    ASSERT_TRUE(fep.isInDegradedMode());
+    const auto limits = fep.getLimits();
+    const auto max_aoa = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+        return limit.type == LimitType::MAX_AOA;
+    });
+    ASSERT_NE(max_aoa, limits.end());
+    EXPECT_DOUBLE_EQ(max_aoa->current_value, published.angle_of_attack);
+
+    ControlCommands request;
+    request.elevator = -0.8;
+    request.valid = true;
+    const ControlCommands protected_commands = fep.protectCommands(request);
+    EXPECT_DOUBLE_EQ(protected_commands.elevator, request.elevator);
+}
+
+TEST_F(FCCPublishedStateTest, SPSUsesAcceptedAoAForStallProtectionWithDegradedProbeVotes) {
+    RecordProperty("requirements", "FR-SIF-08 IR-SP-01 IR-SP-02");
+    StandardSPS sps(config);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    const auto published = publishedStateWithConflictingProbes();
+    ASSERT_EQ(sps.update(published), StatusCode::OK);
+    const AoASensorVotingResult vote = sps.getAoASensorVotingResult();
+    ASSERT_TRUE(vote.voting_valid);
+    EXPECT_EQ(vote.valid_sensor_count, 3);
+    EXPECT_GT(vote.voted_aoa_deg, 24.0);
+    EXPECT_EQ(sps.getState(), StallProtectionState::NORMAL);
+    EXPECT_GT(sps.getAoAMargin(), 5.0);
+}
+
+TEST_F(FCCPublishedStateTest, SPSDoesNotRevivePublishedAoAAfterEveryProbeWasRejected) {
+    RecordProperty("requirements", "FR-SIF-08 IR-SP-01 IR-SP-02");
+    StandardSPS sps(config);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    auto published = publishedStateWithConflictingProbes();
+    published.airspeed = 0.0;
+    published.sensor_status.any_airspeed_valid = false;
+    published.sensor_status.any_aoa_valid = false;
+    published.sensor_status.all_aoa_invalid = true;
+
+    ASSERT_EQ(sps.update(published), StatusCode::OK);
+    EXPECT_TRUE(sps.getAoASensorVotingResult().voting_valid);
+    EXPECT_GT(sps.getAoASensorVotingResult().voted_aoa_deg, 24.0);
+    EXPECT_DOUBLE_EQ(sps.getAoAMargin(), 0.0);
+}
+
 TEST_F(FCCPublishedStateTest, LosingTheNewestSourceCannotRepublishAnOlderSurvivor) {
     RecordProperty("requirements", "FR-FCC-02 IR-FCC-05 SR-FCC-05 FR-SIF-06 FR-SIF-07 DR-SIF-02");
     ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));

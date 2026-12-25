@@ -730,6 +730,8 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Store the current state
     current_state_ = state;
+    const bool published_state_is_authoritative =
+        current_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
     if ((!std::isfinite(current_state_.weight_kg) || current_state_.weight_kg <= 0.0) &&
         std::isfinite(current_state_.weight) && current_state_.weight > 0.0) {
         current_state_.weight_kg = current_state_.weight;
@@ -757,26 +759,29 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
         if (degraded_mode_controller_->isInDegradedMode()) {
             // Use selected validated channels for protection calculations
-            // whenever any critical sensor is degraded or has failed.
+            // whenever any critical sensor is degraded or has failed, unless
+            // this state has already been accepted by the publication path.
             const FEPFusedSensorValues fused =
                 degraded_mode_controller_->getFusedSensorValues();
 
-            if (fused.airspeed_valid && std::isfinite(fused.airspeed_kts)) {
-                current_state_.airspeed = fused.airspeed_kts;
-            }
-            if (fused.aoa_valid && std::isfinite(fused.aoa_deg)) {
-                current_state_.angle_of_attack = fused.aoa_deg;
-            }
-            if (fused.bank_angle_valid && std::isfinite(fused.bank_angle_deg)) {
-                current_state_.attitude.roll = fused.bank_angle_deg;
-                current_state_.bank_angle = fused.bank_angle_deg;
-            }
-            if (fused.pitch_valid && std::isfinite(fused.pitch_angle_deg)) {
-                current_state_.attitude.pitch = fused.pitch_angle_deg;
-            }
-            if (fused.load_factor_valid && std::isfinite(fused.load_factor_g)) {
-                current_state_.load_factor_g = fused.load_factor_g;
-                current_state_.nz = fused.load_factor_g;
+            if (!published_state_is_authoritative) {
+                if (fused.airspeed_valid && std::isfinite(fused.airspeed_kts)) {
+                    current_state_.airspeed = fused.airspeed_kts;
+                }
+                if (fused.aoa_valid && std::isfinite(fused.aoa_deg)) {
+                    current_state_.angle_of_attack = fused.aoa_deg;
+                }
+                if (fused.bank_angle_valid && std::isfinite(fused.bank_angle_deg)) {
+                    current_state_.attitude.roll = fused.bank_angle_deg;
+                    current_state_.bank_angle = fused.bank_angle_deg;
+                }
+                if (fused.pitch_valid && std::isfinite(fused.pitch_angle_deg)) {
+                    current_state_.attitude.pitch = fused.pitch_angle_deg;
+                }
+                if (fused.load_factor_valid && std::isfinite(fused.load_factor_g)) {
+                    current_state_.load_factor_g = fused.load_factor_g;
+                    current_state_.nz = fused.load_factor_g;
+                }
             }
 
             if (!fused.protection_feasible) {
@@ -788,9 +793,11 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     }
     
     if (redundant_monitoring_) {
-        const auto apply_voted_value = [](const VotedMeasurement& measurement,
-                                          double& target) {
-            if (measurement.valid && std::isfinite(measurement.voted_value)) {
+        // Keep voting for diagnostics without replacing the accepted control state.
+        const auto apply_voted_value = [published_state_is_authoritative](
+            const VotedMeasurement& measurement, double& target) {
+            if (!published_state_is_authoritative && measurement.valid &&
+                std::isfinite(measurement.voted_value)) {
                 target = measurement.voted_value;
             }
         };

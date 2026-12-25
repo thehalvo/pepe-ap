@@ -613,6 +613,57 @@ DataFusionManager::SensorChannelInput makeIndependentInput(
 
 }
 
+TEST(DataFusionManagerDefaultConfigurationTest, RedundantFiltersUseTheSameMeasurementInterval) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-08 PR-SIF-07");
+    KalmanFilter first;
+    KalmanFilter second;
+    ASSERT_EQ(first.initialize(), StatusCode::OK);
+    ASSERT_EQ(second.initialize(), StatusCode::OK);
+
+    const auto now = std::chrono::steady_clock::now();
+    auto sample = makeIndependentInput("PRIMARY", 3.0, now - std::chrono::milliseconds(20)).sensor_data;
+    sample.state.yaw_rate = 5.0;
+    ASSERT_EQ(first.update(sample), StatusCode::OK);
+    ASSERT_EQ(second.update(sample), StatusCode::OK);
+
+    sample.timestamp = sample.state.timestamp = sample.fusion_metadata.fusion_time = now;
+    sample.state.attitude.yaw = sample.attitude.yaw = 45.1;
+    ASSERT_EQ(first.update(sample), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(second.update(sample), StatusCode::OK);
+    EXPECT_GT(first.getFilteredState().attitude.yaw, 45.0);
+    EXPECT_DOUBLE_EQ(first.getFilteredState().attitude.yaw, second.getFilteredState().attitude.yaw);
+}
+
+TEST(DataFusionManagerDefaultConfigurationTest,
+     PreservesValidatedQualityInPublishedProbeAndAirspeedStatus) {
+    RecordProperty("requirements", "FR-SIF-08 IR-SIF-04 IR-FEP-01 IR-SP-01 IR-SP-02");
+    DataFusionManager manager;
+    ASSERT_EQ(manager.addFilter(std::make_unique<MockDataFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::make_unique<MockDataFusionFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    const auto acquired = std::chrono::steady_clock::now();
+    auto primary = makeIndependentInput("PRIMARY", 2.9, acquired);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, acquired);
+    primary.physical_aoa_sensor_id = "LEFT";
+    secondary.physical_aoa_sensor_id = "RIGHT";
+    primary.sensor_data.fusion_metadata.quality_factor = 0.75;
+    secondary.sensor_data.signalQuality = 0.875;
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+    const auto publication = manager.getLatestPublishedState();
+    ASSERT_TRUE(publication);
+    const auto& status = publication->state.sensor_status;
+    EXPECT_TRUE(status.independent_quality_available);
+    EXPECT_DOUBLE_EQ(status.aoa_primary_quality, 0.75);
+    EXPECT_DOUBLE_EQ(status.airspeed_primary_quality, 0.75);
+    EXPECT_DOUBLE_EQ(status.aoa_secondary_quality, 0.875);
+    EXPECT_DOUBLE_EQ(status.airspeed_secondary_quality, 0.875);
+    EXPECT_TRUE(publication->metadata.degraded);
+    EXPECT_DOUBLE_EQ(publication->metadata.quality_factor, 0.75);
+    EXPECT_DOUBLE_EQ(publication->state.sensor_degradation, 0.25);
+}
+
 TEST(DataFusionManagerDefaultConfigurationTest,
      RejectsAmbiguousStartupPairBeforeUpdatingFilters) {
     RecordProperty("requirements", "FR-SIF-05 FR-SIF-06");

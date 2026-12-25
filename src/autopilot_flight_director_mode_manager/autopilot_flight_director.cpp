@@ -1070,6 +1070,9 @@ bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>
     const auto source = *scheduler_state_source_;
     const auto command_interface = fcc_command_interface_;
     director_lock.unlock();
+    // Order the read and cache update together so a slower task cannot
+    // invalidate a newer publication accepted by another task.
+    std::lock_guard<std::mutex> refresh(scheduled_state_refresh_mutex_);
     std::optional<AircraftState> current;
     AFDMCommunicationLossStatus communication_loss;
     uint64_t current_authority = 0U;

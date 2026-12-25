@@ -2628,6 +2628,7 @@ private:
     std::array<PilotInputSample, MAX_PENDING_PILOT_INPUTS> scheduler_pending_pilot_inputs_{};
     std::size_t scheduler_pending_pilot_input_count_{0U};
     mutable std::mutex scheduler_registration_mutex_;
+    std::mutex scheduled_state_refresh_mutex_;
     std::mutex scheduled_mode_mutex_;
     std::mutex scheduled_control_mutex_;
     

@@ -477,6 +477,8 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         annunciation_update_status = failure_annunciation_controller_->update(0.02);
     }
 
+    const bool published_state_is_authoritative =
+        input_state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
     AircraftState validated_state = input_state;
     auto& validated_aoa_status = validated_state.sensor_status;
     const auto aoa_sample_time = std::chrono::steady_clock::now();
@@ -530,6 +532,15 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         }
     }
     validated_aoa_status.updateAggregateStatus();
+    if (published_state_is_authoritative) {
+        // Local freshness checks may discard a probe, never restore an excluded input.
+        const auto& accepted = input_state.sensor_status;
+        validated_aoa_status.any_aoa_valid = validated_aoa_status.any_aoa_valid &&
+            accepted.any_aoa_valid && !accepted.all_aoa_invalid;
+        validated_aoa_status.all_aoa_invalid = !validated_aoa_status.any_aoa_valid;
+        validated_aoa_status.any_airspeed_valid =
+            validated_aoa_status.any_airspeed_valid && accepted.any_airspeed_valid;
+    }
 
     SPSFusedSensorData fused_sensor_data{};
     bool fused_aoa_valid = false;
@@ -589,7 +600,9 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
 
         const StatusCode fusion_status =
             sensor_fusion_provider->updateWithStatus(fusion_input, sensor_status);
-        if (fusion_status == StatusCode::OK) {
+        if (fusion_status != StatusCode::OK) {
+            sensor_fusion_update_failed = true;
+        } else if (!published_state_is_authoritative) {
             fused_sensor_data = sensor_fusion_provider->getFusedData();
             fused_aoa_valid = fused_sensor_data.aoa_source != SPSSensorSource::UNKNOWN &&
                               std::isfinite(fused_sensor_data.aoa_deg) &&
@@ -607,8 +620,6 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
                 std::isfinite(fused_sensor_data.pitch_rate_deg_s)) {
                 validated_state.pitch_rate = fused_sensor_data.pitch_rate_deg_s;
             }
-        } else {
-            sensor_fusion_update_failed = true;
         }
     } else if (sensor_fusion_provider) {
         sensor_fusion_update_failed = true;
@@ -711,13 +722,14 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     }
 
     const bool legacy_voted_aoa_usable =
+        !published_state_is_authoritative &&
         aoa_voting_result_.voting_valid &&
         aoa_voting_result_.confidence >= 0.7 &&
         std::isfinite(aoa_voting_result_.voted_aoa_deg) &&
         aoa_voting_result_.voted_aoa_deg >= -20.0 &&
         aoa_voting_result_.voted_aoa_deg <= 40.0;
-    const bool aggregate_aoa_fallback_allowed =
-        aoa_voting_result_.sensors_in_agreement &&
+    const bool aggregate_aoa_usable =
+        (published_state_is_authoritative || aoa_voting_result_.sensors_in_agreement) &&
         state.sensor_status.any_aoa_valid &&
         std::isfinite(state.angle_of_attack) &&
         state.angle_of_attack >= -20.0 &&
@@ -726,7 +738,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         areAllAoASensorsInvalid(state) ||
         (!fused_aoa_valid &&
          !legacy_voted_aoa_usable &&
-         !aggregate_aoa_fallback_allowed);
+         !aggregate_aoa_usable);
 
     updateAirspeedBackupWarning(state, aoa_value_unavailable);
 
@@ -796,9 +808,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         }
 
     } else {
-        // Normal AOA-based stall detection
-        // SR-SP-05: Use voted AoA value from sensor voting when available
-        // This ensures we use the cross-checked triplex sensor value for stall detection
+        // A published estimate already accounts for probe voting and exclusions.
         if (fused_aoa_valid) {
             const double stall_aoa = calculateStallAoA(state);
             aoa_margin_ = stall_aoa - fused_sensor_data.aoa_deg;
@@ -814,7 +824,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
                           << std::abs(aoa_voting_result_.voted_aoa_deg - state.angle_of_attack)
                           << " deg)" << std::endl;
             }
-        } else if (aggregate_aoa_fallback_allowed) {
+        } else if (aggregate_aoa_usable) {
             aoa_margin_ = calculateAoAMargin(state);
         } else {
             aoa_margin_ = filtered_aoa_margin_;
