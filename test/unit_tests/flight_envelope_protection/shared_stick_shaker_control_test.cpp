@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 
 using namespace ap;
 
@@ -35,7 +36,8 @@ public:
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
         status = status_;
-        status.actual_force = force_;
+        status.actual_force = feedback.value_or(force_);
+        status.force_valid = feedback_valid;
         return StatusCode::SUCCESS;
     }
 
@@ -102,6 +104,8 @@ public:
     }
 
     bool fail_status_read = false;
+    bool feedback_valid = true;
+    std::optional<double> feedback;
     bool fail_activation = false;
     bool fail_deactivation = false;
     int activation_count = 0;
@@ -406,6 +410,114 @@ TEST(SharedStickShakerControlTest, ReportsFEPCommandFaultAfterUpdatingWarnings) 
     EXPECT_FALSE(shaker_state.active);
     EXPECT_EQ(shaker_state.hardware_health, ActuatorHealth::FAILED);
     EXPECT_EQ(shaker_state.fault_code, 0xF005U);
+}
+
+TEST(SharedStickShakerControlTest, FailedIntensityChangePreservesActualShakerAndBothWarnings) {
+    RecordProperty("requirements", "IR-FEP-04 FR-FEP-08 IR-SP-03 FR-SP-04 SR-SP-06");
+    auto control = std::make_shared<StickShaker>();
+    auto hardware = makeHealthyHardware();
+    MockStickShaker* hardware_view = hardware.get();
+    ASSERT_EQ(control->installHardware(std::move(hardware)), StatusCode::SUCCESS);
+
+    WarningRig rig;
+    ASSERT_TRUE(rig.initialize());
+    FEPWarningCoordinator coordinator(
+        rig.warning_system.get(), rig.external_warning.get(), control.get());
+    ASSERT_EQ(coordinator.initialize(), StatusCode::SUCCESS);
+    AircraftConfiguration config;
+    ShakerTestSPS sps(config, nullptr, control);
+    AircraftState state;
+    state.angle_of_attack = 14.0;
+    state.airspeed = 130.0;
+    state.vstall_current = 100.0;
+
+    ASSERT_EQ(coordinator.updateWarnings({makeAoALimit(true)}, state),
+              StatusCode::SUCCESS);
+    ASSERT_TRUE(control->isActive());
+    const double previous_intensity = control->getIntensity();
+
+    hardware_view->fail_activation = true;
+    EXPECT_EQ(control->setRequest(StickShaker::RequestSource::SPS, true, 0.9),
+              StatusCode::ERROR_HARDWARE_FAILURE);
+
+    const auto device = control->getDeviceState();
+    EXPECT_TRUE(device.active);
+    EXPECT_DOUBLE_EQ(device.intensity, previous_intensity);
+    EXPECT_TRUE(device.hardware_faulted);
+    EXPECT_EQ(device.hardware_health, ActuatorHealth::FAILED);
+    EXPECT_EQ(device.fault_code, 0xF005U);
+    EXPECT_EQ(control->getHealthStatus(), StickShaker::HealthStatus::FAILED);
+
+    const auto fep_status = coordinator.getStickShakerState();
+    EXPECT_TRUE(fep_status.active);
+    EXPECT_DOUBLE_EQ(fep_status.intensity, previous_intensity);
+    EXPECT_EQ(fep_status.hardware_health, ActuatorHealth::FAILED);
+    EXPECT_EQ(fep_status.fault_code, 0xF005U);
+
+    const auto sps_status = sps.getStickShakerStatus();
+    EXPECT_TRUE(sps_status.active);
+    EXPECT_DOUBLE_EQ(sps_status.intensity, previous_intensity);
+    EXPECT_TRUE(sps_status.hardware_faulted);
+    EXPECT_EQ(sps_status.hardware_fault_code, 0xF005U);
+    EXPECT_TRUE(rig.warning_system->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+
+    EXPECT_EQ(coordinator.updateWarnings({}, state), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(control->hasRequest(StickShaker::RequestSource::FEP));
+    EXPECT_TRUE(control->hasRequest(StickShaker::RequestSource::SPS));
+    EXPECT_TRUE(control->getDeviceState().active);
+    EXPECT_TRUE(rig.warning_system->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+
+    hardware_view->fail_activation = false;
+    control->update(0.02);
+    EXPECT_FALSE(control->getDeviceState().hardware_faulted);
+    EXPECT_DOUBLE_EQ(control->getDeviceState().intensity, 0.9);
+    ASSERT_EQ(coordinator.updateWarnings({}, state), StatusCode::SUCCESS);
+    EXPECT_TRUE(control->getDeviceState().active);
+    EXPECT_TRUE(rig.warning_system->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+
+    ASSERT_EQ(sps.requestSPSShaker(state, false), StatusCode::SUCCESS);
+    ASSERT_EQ(coordinator.updateWarnings({}, state), StatusCode::SUCCESS);
+    EXPECT_FALSE(control->getDeviceState().active);
+    EXPECT_FALSE(rig.warning_system->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+}
+
+TEST(SharedStickShakerControlTest, InvalidFeedbackCannotConfirmActivationAfterARejectedCommand) {
+    RecordProperty("requirements", "IR-FEP-04 IR-SP-03 SR-SP-06");
+    StickShaker control;
+    auto hardware = makeHealthyHardware();
+    auto* motor = hardware.get();
+    ASSERT_EQ(control.installHardware(std::move(hardware)), StatusCode::OK);
+    ASSERT_EQ(control.setRequest(StickShaker::RequestSource::SPS, true, 0.6), StatusCode::OK);
+    motor->fail_activation = true;
+    motor->feedback_valid = false;
+    EXPECT_EQ(control.setRequest(StickShaker::RequestSource::FEP, true, 0.8),
+              StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(control.getDeviceState().active);
+    EXPECT_TRUE(control.getDeviceState().hardware_faulted);
+
+    motor->feedback_valid = true;
+    for (double value : {std::numeric_limits<double>::quiet_NaN(),
+                         std::numeric_limits<double>::infinity(), -0.1, 1.1}) {
+        motor->feedback = value;
+        control.update(0.02);
+        const auto state = control.getDeviceState();
+        EXPECT_FALSE(state.active);
+        EXPECT_DOUBLE_EQ(state.intensity, 0.0);
+        EXPECT_TRUE(state.hardware_faulted);
+    }
+
+    motor->feedback.reset();
+    motor->fail_activation = false;
+    ASSERT_EQ(control.setRequest(StickShaker::RequestSource::FEP, false), StatusCode::OK);
+    EXPECT_TRUE(control.getDeviceState().active);
+    EXPECT_DOUBLE_EQ(control.getIntensity(), 0.6);
+    EXPECT_FALSE(control.getDeviceState().hardware_faulted);
+    motor->fail_deactivation = true;
+    motor->feedback_valid = false;
+    EXPECT_EQ(control.setRequest(StickShaker::RequestSource::SPS, false),
+              StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(control.getDeviceState().active);
+    EXPECT_TRUE(control.getDeviceState().hardware_faulted);
 }
 
 TEST(SharedStickShakerControlTest, SPSDestructorReleasesOnlyItsRequest) {

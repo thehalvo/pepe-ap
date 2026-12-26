@@ -419,25 +419,29 @@ StatusCode StickShaker::applyRequestsUnlocked() {
             : StatusCode::SUCCESS;
     }
 
+    const auto record_failed_command = [this](uint32_t command_fault, uint32_t read_fault) {
+        hardware_command_fault_latched_ = true;
+        hardware_command_fault_code_ = command_fault;
+        hardware_command_pending_ = true;
+        ActuatorStatus feedback;
+        if (hardware_->getStatus(feedback) != StatusCode::SUCCESS) {
+            setHardwareHealth(ActuatorHealth::FAILED, read_fault);
+            setActualStateUnlocked(false, 0.0);
+            return;
+        }
+        updateHardwareHealthFromPoll(feedback);
+        // A rejected change can leave the motor running for the other owner.
+        const bool running = getHardwareHealth() == ActuatorHealth::HEALTHY &&
+            feedback.force_valid && std::isfinite(feedback.actual_force) &&
+            feedback.actual_force > 1.0e-6 && feedback.actual_force <= 1.0;
+        setActualStateUnlocked(running, feedback.actual_force);
+    };
+
     if (!requested) {
         if (hardware_command_active_ || hardware_command_pending_) {
             const StatusCode status = hardware_->deactivateShaker(200);
             if (status != StatusCode::SUCCESS) {
-                hardware_command_fault_latched_ = true;
-                hardware_command_fault_code_ = 0xF006U;
-                ActuatorStatus hardware_status;
-                if (hardware_->getStatus(hardware_status) == StatusCode::SUCCESS) {
-                    updateHardwareHealthFromPoll(hardware_status);
-                    setActualStateUnlocked(
-                        getHardwareHealth() == ActuatorHealth::HEALTHY &&
-                            hardware_status.fault_code == 0U &&
-                            hardware_status.actual_force > 1.0e-6,
-                        hardware_status.actual_force);
-                } else {
-                    setHardwareHealth(ActuatorHealth::FAILED, 0xF002U);
-                    setActualStateUnlocked(false, 0.0);
-                }
-                hardware_command_pending_ = true;
+                record_failed_command(0xF006U, 0xF002U);
                 return status;
             }
             hardware_command_active_ = false;
@@ -460,16 +464,7 @@ StatusCode StickShaker::applyRequestsUnlocked() {
     if (command_changed) {
         const StatusCode status = hardware_->activateShaker(requested_intensity, 100);
         if (status != StatusCode::SUCCESS) {
-            hardware_command_fault_latched_ = true;
-            hardware_command_fault_code_ = 0xF005U;
-            ActuatorStatus hardware_status;
-            if (hardware_->getStatus(hardware_status) == StatusCode::SUCCESS) {
-                updateHardwareHealthFromPoll(hardware_status);
-            } else {
-                setHardwareHealth(ActuatorHealth::FAILED, 0xF003U);
-            }
-            hardware_command_pending_ = true;
-            setActualStateUnlocked(false, 0.0);
+            record_failed_command(0xF005U, 0xF003U);
             return status;
         }
         hardware_command_active_ = true;
