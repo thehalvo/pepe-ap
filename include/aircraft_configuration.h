@@ -108,6 +108,7 @@ struct FlightEnvelopeParameters {
     Knots vlo_retract = 235.0;
     double clean_max_lift_coefficient = 1.5;
     Degrees max_bank_angle_with_flaps_deg = 25.0;
+    // Retained for existing aircraft files. The shared stall schedule determines flap and gear effects on AoA.
     double flap_aoa_increment_deg_per_flap_degree = 0.1;
     std::vector<FlapConfiguration> flap_configurations = {
         {0.0, 350.0, 210.0, 1.0, 1.0, "CLEAN"},

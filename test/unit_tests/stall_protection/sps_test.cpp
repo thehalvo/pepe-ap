@@ -188,6 +188,19 @@ TEST_F(StallProtectionTest, NormalOperation) {
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
 }
 
+TEST_F(StallProtectionTest, GearDownLandingConfigurationUsesSharedStallAoA) {
+    RecordProperty("requirements", "FR-SP-01 SR-SP-03 DR-SP-01");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+
+    AircraftState state = createNormalAircraftState();
+    state.flap_position_deg = 30.0;
+    state.gear_down = true;
+
+    ASSERT_EQ(standard_sps->update(state), StatusCode::OK);
+    EXPECT_NEAR(8.6, standard_sps->getAoAMargin(), 1.0e-9);
+}
+
 /**
  * @test Verify approach-to-stall detection
  * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify

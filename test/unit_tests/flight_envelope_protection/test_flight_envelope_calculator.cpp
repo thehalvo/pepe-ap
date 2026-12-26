@@ -315,6 +315,80 @@ TEST_F(FlightEnvelopeCalculatorTest, MoreRestrictivePhysicalStallCapsOperatingAo
     EXPECT_DOUBLE_EQ(7.5, limits.stick_pusher_aoa);
 }
 
+TEST_F(FlightEnvelopeCalculatorTest, NarrowBodyLandingUsesLowerOfOperatingAndStallAoA) {
+    RecordProperty("requirements", "FR-FEP-02 IR-FEP-05 SR-SP-03");
+    const auto config = AircraftConfigurationManager::getInstance().getConfiguration();
+    FlightEnvelopeCalculator calculator(config);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator.initialize());
+
+    EXPECT_DOUBLE_EQ(10.0, calculator.calculateLimits(state_).max_aoa);
+    state_.gear_extended = true;
+    state_.flap_position_deg = 30.0;
+    const auto landing = calculator.calculateLimits(state_);
+    EXPECT_DOUBLE_EQ(10.0, landing.max_aoa);
+    EXPECT_DOUBLE_EQ(7.1, landing.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(7.6, landing.stick_pusher_aoa);
+
+    state_.flap_position_deg = 40.0;
+    EXPECT_DOUBLE_EQ(9.55, calculator.calculateLimits(state_).max_aoa);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, ConfigurationDependentStallAoAUsesSharedSchedule) {
+    RecordProperty("requirements", "FR-FEP-02 IR-FEP-05 SR-SP-03");
+    AircraftConfiguration configuration = config_;
+    configuration.stall_params.base_stall_aoa_deg = 16.0;
+    configuration.stall_params.warning_margin_deg = 4.0;
+    configuration.stall_params.protection_margin_deg = 2.5;
+    configuration.envelope_limits.max_aoa_deg.hard_limit = 25.0;
+    FlightEnvelopeCalculator calculator(configuration);
+
+    const auto calculate = [&calculator](double flap_position, bool gear_extended, bool gear_down) {
+        AircraftState state;
+        state.weight_kg = 65000.0;
+        state.flap_position_deg = flap_position;
+        state.gear_extended = gear_extended;
+        state.gear_down = gear_down;
+        return calculator.calculateLimits(state);
+    };
+
+    const auto clean = calculate(0.0, false, false);
+    EXPECT_DOUBLE_EQ(16.0, clean.max_aoa);
+    EXPECT_DOUBLE_EQ(12.0, clean.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(13.5, clean.stick_pusher_aoa);
+
+    const auto flaps_15_gear_up = calculate(15.0, false, false);
+    EXPECT_DOUBLE_EQ(12.5, flaps_15_gear_up.max_aoa);
+    EXPECT_DOUBLE_EQ(9.5, flaps_15_gear_up.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(10.0, flaps_15_gear_up.stick_pusher_aoa);
+
+    const auto flaps_15_gear_down = calculate(15.0, false, true);
+    EXPECT_DOUBLE_EQ(12.2, flaps_15_gear_down.max_aoa);
+    EXPECT_DOUBLE_EQ(9.2, flaps_15_gear_down.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(9.7, flaps_15_gear_down.stick_pusher_aoa);
+
+    const auto flaps_30_gear_extended = calculate(30.0, true, false);
+    EXPECT_DOUBLE_EQ(10.6, flaps_30_gear_extended.max_aoa);
+    EXPECT_DOUBLE_EQ(7.1, flaps_30_gear_extended.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(7.6, flaps_30_gear_extended.stick_pusher_aoa);
+
+    const auto flaps_30_gear_down = calculate(30.0, false, true);
+    EXPECT_DOUBLE_EQ(flaps_30_gear_extended.max_aoa, flaps_30_gear_down.max_aoa);
+    EXPECT_DOUBLE_EQ(flaps_30_gear_extended.stick_shaker_aoa,
+                     flaps_30_gear_down.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(flaps_30_gear_extended.stick_pusher_aoa,
+                     flaps_30_gear_down.stick_pusher_aoa);
+
+    const auto flaps_27_5_gear_down = calculate(27.5, false, true);
+    EXPECT_DOUBLE_EQ(10.8, flaps_27_5_gear_down.max_aoa);
+    EXPECT_DOUBLE_EQ(7.05, flaps_27_5_gear_down.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(7.8, flaps_27_5_gear_down.stick_pusher_aoa);
+
+    const auto flaps_30_gear_up = calculate(30.0, false, false);
+    EXPECT_DOUBLE_EQ(10.6, flaps_30_gear_up.max_aoa);
+    EXPECT_DOUBLE_EQ(7.1, flaps_30_gear_up.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(7.6, flaps_30_gear_up.stick_pusher_aoa);
+}
+
 TEST_F(FlightEnvelopeCalculatorTest, LimitValidation) {
     // Test with extreme values to trigger validation
     state_.weight_kg = 1000.0;  // Unrealistically light

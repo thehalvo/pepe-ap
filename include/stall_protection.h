@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "aircraft_configuration.h"
 #include "flight_envelope_calculator.h"
+#include "stall_configuration_schedule.h"
 #include "sensor_voting_algorithms.h"
 #include "sensor_redundancy.h"
 #include "sps_sensor_fusion_interface.h"
@@ -1861,18 +1862,7 @@ private:
     void updateBayesianModel(const AircraftState& state);
 
     // Configuration-specific stall characteristics
-    struct ConfigurationStallData {
-        double flap_position;        // Flap position in degrees
-        double gear_extended;        // Whether gear is extended
-        double stall_aoa_deg;        // Stall AoA for this configuration
-        double stall_speed_factor;   // Stall speed multiplier
-        double warning_margin_deg;   // Warning margin for this config
-        double protection_margin_deg;// Protection margin for this config
-        double force_gradient_mult;  // Force gradient multiplier
-    };
-    
-    std::vector<ConfigurationStallData> configuration_data_;
-    ConfigurationStallData current_config_data_;
+    StallConfigurationData current_config_data_;
     ForceGradient base_force_gradient_;
     double last_force_gradient_flap_position_{0.0};
     bool last_force_gradient_gear_extended_{false};
@@ -1896,7 +1886,7 @@ private:
      * @param gear_extended Whether gear is extended
      * @return Configuration-specific stall data
      */
-    ConfigurationStallData getConfigurationStallData(double flap_position, bool gear_extended) const;
+    StallConfigurationData getConfigurationStallData(double flap_position, bool gear_extended) const;
 
     // Airspeed backup stall warning members for DR-SP-04
     /**

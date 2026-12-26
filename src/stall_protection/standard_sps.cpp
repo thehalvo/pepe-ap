@@ -192,41 +192,8 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     airspeed_backup_state_.last_airspeed_valid = false;
     airspeed_backup_state_.airspeed_history.reserve(AirspeedBackupWarningState::AIRSPEED_HISTORY_SIZE);
 
-    // Initialize configuration-specific stall data
-    // These values would typically come from aircraft flight manual data
-    configuration_data_ = {
-        // Clean configuration
-        {0.0, false, config.stall_params.base_stall_aoa_deg, 1.0,
-         config.stall_params.warning_margin_deg,
-         config.stall_params.protection_margin_deg, 1.0},
-        
-        // Flaps 1, gear up
-        {1.0, false, 13.5, 0.95, 3.0, 2.0, 1.05},
-        
-        // Flaps 5, gear up
-        {5.0, false, 13.0, 0.90, 3.0, 2.0, 1.1},
-        
-        // Flaps 15, gear up
-        {15.0, false, 12.5, 0.85, 3.0, 2.5, 1.2},
-        
-        // Flaps 15, gear down
-        {15.0, true, 12.2, 0.87, 3.0, 2.5, 1.25},
-        
-        // Flaps 20, gear down
-        {20.0, true, 11.5, 0.82, 3.5, 2.5, 1.3},
-        
-        // Flaps 25, gear down
-        {25.0, true, 11.0, 0.80, 4.0, 3.0, 1.4},
-        
-        // Flaps 30 (landing), gear down
-        {30.0, true, 10.6, 0.78, 3.5, 3.0, 1.5},
-        
-        // Flaps 40 (full), gear down
-        {40.0, true, 9.55, 0.75, 3.5, 3.0, 1.6}
-    };
-    
     // Set initial configuration to clean
-    current_config_data_ = configuration_data_[0];
+    current_config_data_ = getConfigurationStallData(0.0, false);
 
     // SR-SP-05: Initialize AoA sensor voting for redundant sensing
     aoa_sensor_voter_ = std::make_unique<SensorVotingAlgorithms>();
@@ -3435,7 +3402,9 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-5.1", "Update stall characteristics for different flap/gear configurations");
     
     // Get configuration data based on current flap position and gear state
-    current_config_data_ = getConfigurationStallData(state.flap_position_deg, state.gear_extended);
+    current_config_data_ = getConfigurationStallData(
+        state.flap_position_deg,
+        state.gear_extended || state.gear_down);
     
     // Update base stall parameters with configuration-specific values
     if (!stall_aoa_overridden_) {
@@ -3452,7 +3421,7 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
     const bool force_gradient_configuration_changed =
         !force_gradient_configuration_valid_ ||
         std::abs(last_force_gradient_flap_position_ - current_config_data_.flap_position) > 1.0e-6 ||
-        last_force_gradient_gear_extended_ != (current_config_data_.gear_extended != 0.0);
+        last_force_gradient_gear_extended_ != current_config_data_.gear_extended;
 
     if (stick_pusher_hw_ && hardware_interfaces_initialized_ &&
         force_gradient_configuration_changed) {
@@ -3470,71 +3439,17 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
         
         stick_pusher_hw_->setForceGradient(gradient);
         last_force_gradient_flap_position_ = current_config_data_.flap_position;
-        last_force_gradient_gear_extended_ = current_config_data_.gear_extended != 0.0;
+        last_force_gradient_gear_extended_ = current_config_data_.gear_extended;
         force_gradient_configuration_valid_ = true;
     }
 }
 
-StandardSPS::ConfigurationStallData StandardSPS::getConfigurationStallData(
+StallConfigurationData StandardSPS::getConfigurationStallData(
     double flap_position, bool gear_extended) const {
-    
-    // Find the best matching configuration
-    ConfigurationStallData best_match = configuration_data_[0]; // Default to clean
-    double min_difference = std::numeric_limits<double>::max();
-    
-    for (const auto& config : configuration_data_) {
-        // Calculate difference score
-        double flap_diff = std::abs(config.flap_position - flap_position);
-        double gear_diff = (config.gear_extended == gear_extended) ? 0.0 : 10.0; // Penalty for gear mismatch
-        double total_diff = flap_diff + gear_diff;
-        
-        if (total_diff < min_difference) {
-            min_difference = total_diff;
-            best_match = config;
-        }
-    }
-    
-    // Interpolate if we're between configurations
-    if (min_difference > 0.5 && flap_position > 0.0) {
-        // Find configurations to interpolate between
-        ConfigurationStallData lower_config = best_match;
-        ConfigurationStallData upper_config = best_match;
-        
-        for (const auto& config : configuration_data_) {
-            if (config.gear_extended == gear_extended) {
-                if (config.flap_position <= flap_position && config.flap_position > lower_config.flap_position) {
-                    lower_config = config;
-                }
-                if (config.flap_position >= flap_position && config.flap_position < upper_config.flap_position) {
-                    upper_config = config;
-                }
-            }
-        }
-        
-        // Interpolate if we found valid bounds
-        if (lower_config.flap_position != upper_config.flap_position) {
-            double ratio = (flap_position - lower_config.flap_position) / 
-                          (upper_config.flap_position - lower_config.flap_position);
-            
-            ConfigurationStallData interpolated;
-            interpolated.flap_position = flap_position;
-            interpolated.gear_extended = gear_extended;
-            interpolated.stall_aoa_deg = lower_config.stall_aoa_deg + 
-                                         ratio * (upper_config.stall_aoa_deg - lower_config.stall_aoa_deg);
-            interpolated.stall_speed_factor = lower_config.stall_speed_factor + 
-                                            ratio * (upper_config.stall_speed_factor - lower_config.stall_speed_factor);
-            interpolated.warning_margin_deg = lower_config.warning_margin_deg + 
-                                            ratio * (upper_config.warning_margin_deg - lower_config.warning_margin_deg);
-            interpolated.protection_margin_deg = lower_config.protection_margin_deg + 
-                                               ratio * (upper_config.protection_margin_deg - lower_config.protection_margin_deg);
-            interpolated.force_gradient_mult = lower_config.force_gradient_mult + 
-                                             ratio * (upper_config.force_gradient_mult - lower_config.force_gradient_mult);
-            
-            return interpolated;
-        }
-    }
-    
-    return best_match;
+    return ap::getStallConfigurationData(
+        flap_position,
+        gear_extended,
+        aircraft_config_.stall_params);
 }
 
 // ===========================================================================

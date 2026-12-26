@@ -84,6 +84,22 @@ void appendAppliedLimit(std::vector<LimitType>* applied_limits,
     }
 }
 
+void applyEnvelopeConfiguration(AircraftState& state,
+                                const AircraftConfigurationChangeData& config_data) {
+    state.flaps_extended = config_data.flaps_extended;
+    state.flap_position_deg = config_data.flap_position_deg;
+    state.flap_position = config_data.flap_detent;
+    state.gear_extended = config_data.gear_extended;
+    state.gear_down = config_data.gear_locked;
+    state.gear_in_transit = config_data.gear_in_transit;
+    if (config_data.weight_kg > 0.0) {
+        state.weight = config_data.weight_kg;
+        state.weight_kg = config_data.weight_kg;
+    }
+    state.cg_position = config_data.cg_position_pct;
+    state.center_of_gravity_pct = config_data.cg_position_pct;
+}
+
 double dynamicPressureForState(const AircraftState& state) {
     const double altitude = std::isfinite(state.altitude) ? state.altitude : 0.0;
     const double airspeed = std::isfinite(state.airspeed) ? state.airspeed : 0.0;
@@ -736,19 +752,11 @@ DynamicMargins StandardFEP::calculateDynamicMarginsForState(const AircraftState&
     flight_factors.system_health = state.system_health;
 
     AircraftConfigFactors config_factors;
-    if (current_configuration_.valid && isConfigurationChangeInterfaceActive()) {
-        config_factors.flaps_extended = current_configuration_.flaps_extended;
-        config_factors.flap_position = current_configuration_.flap_detent;
-        config_factors.gear_extended = current_configuration_.gear_extended;
-        config_factors.weight_ratio = current_configuration_.weight_kg / aircraft_config_.mass_kg;
-        config_factors.cg_position_percent = current_configuration_.cg_position_pct;
-    } else {
-        config_factors.flaps_extended = state.flaps_extended;
-        config_factors.flap_position = state.flap_position;
-        config_factors.gear_extended = state.gear_extended || state.gear_down;
-        config_factors.weight_ratio = state.weight_kg / aircraft_config_.mass_kg;
-        config_factors.cg_position_percent = state.cg_position;
-    }
+    config_factors.flaps_extended = state.flaps_extended;
+    config_factors.flap_position = state.flap_position;
+    config_factors.gear_extended = state.gear_extended || state.gear_down;
+    config_factors.weight_ratio = state.weight_kg / aircraft_config_.mass_kg;
+    config_factors.cg_position_percent = state.cg_position;
     config_factors.high_altitude = state.altitude > 35000.0;
 
     return dynamic_margin_adjuster_->calculateDynamicMargins(
@@ -821,6 +829,9 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Store the current state
     current_state_ = state;
+    if (current_configuration_.valid && isConfigurationChangeInterfaceActive()) {
+        applyEnvelopeConfiguration(current_state_, current_configuration_);
+    }
     const bool published_state_is_authoritative =
         current_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
     if ((!std::isfinite(current_state_.weight_kg) || current_state_.weight_kg <= 0.0) &&
@@ -3192,7 +3203,9 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
 
     configuration_changes_received_++;
 
-    if (!config_data.valid) {
+    if (!config_data.valid || !std::isfinite(config_data.flap_position_deg) ||
+        !std::isfinite(config_data.cg_position_pct) || !std::isfinite(config_data.weight_kg) ||
+        config_data.weight_kg < 0.0) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "IR-FEP-05: Received invalid configuration data");
         return StatusCode::INVALID_PARAMETER;
@@ -3214,15 +3227,7 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
                    std::to_string(static_cast<int>(change_type)) + ", seq: " + std::to_string(configuration_sequence_number_));
     }
 
-    current_state_.flaps_extended = config_data.flaps_extended;
-    current_state_.flap_position_deg = config_data.flap_position_deg;
-    current_state_.flap_position = config_data.flap_detent;
-    current_state_.gear_extended = config_data.gear_extended;
-    current_state_.gear_down = config_data.gear_locked;
-    current_state_.weight = config_data.weight_kg;
-    current_state_.weight_kg = config_data.weight_kg;
-    current_state_.cg_position = config_data.cg_position_pct;
-    current_state_.center_of_gravity_pct = config_data.cg_position_pct;
+    applyEnvelopeConfiguration(current_state_, config_data);
 
     if (envelope_calculator_) {
         refreshDynamicLimits(envelope_calculator_->calculateLimits(current_state_));

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <limits>
 #include "flight_envelope_protection.h"
 #include "aircraft_configuration.h"
 #include <chrono>
@@ -247,34 +248,53 @@ TEST_F(FEPConfigurationChangeInterfaceTest, RegisterNullCallbackFails) {
     EXPECT_EQ(result, StatusCode::INVALID_PARAMETER);
 }
 
-TEST_F(FEPConfigurationChangeInterfaceTest, ConfigurationAffectsEnvelopeLimits) {
+TEST_F(FEPConfigurationChangeInterfaceTest, LandingLimitsPersistAcrossSensorUpdates) {
+    RecordProperty("requirements", "FR-FEP-01 FR-FEP-02 IR-FEP-05");
+    fep_->setDynamicMarginsEnabled(false);
     AircraftState state;
-    state.airspeed = 200.0;
-    state.altitude = 10000.0;
-    fep_->update(state);
+    state.airspeed = 175.0;
+    state.angle_of_attack = 11.0;
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
 
-    std::vector<EnvelopeLimit> initial_limits = fep_->getLimits();
-
-    AircraftConfigurationChangeData config_data = createValidConfigData();
-    config_data.flaps_extended = true;
+    auto config_data = createValidConfigData();
     config_data.flap_position_deg = 30.0;
     config_data.flap_detent = 4;
-    config_data.gear_extended = true;
-    fep_->onAircraftConfigurationChange(config_data);
+    config_data.cg_position_pct = 25.0;
+    ASSERT_EQ(fep_->onAircraftConfigurationChange(config_data), StatusCode::OK);
 
-    fep_->update(state);
-    std::vector<EnvelopeLimit> final_limits = fep_->getLimits();
+    const auto expect_landing_limits = [&]() {
+        const auto limits = fep_->getLimits();
+        const auto aoa = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MAX_AOA;
+        });
+        ASSERT_NE(aoa, limits.end());
+        EXPECT_DOUBLE_EQ(aoa->hard_limit, 10.6);
+        EXPECT_DOUBLE_EQ(aoa->soft_limit, 7.1);
+        const auto speed = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MIN_SPEED;
+        });
+        ASSERT_NE(speed, limits.end());
+        EXPECT_DOUBLE_EQ(speed->soft_limit, speed->hard_limit + 10.0);
+        EXPECT_LT(speed->soft_limit, state.airspeed);
+    };
 
-    bool limits_changed = false;
-    for (size_t i = 0; i < initial_limits.size() && i < final_limits.size(); ++i) {
-        if (initial_limits[i].hard_limit != final_limits[i].hard_limit ||
-            initial_limits[i].soft_limit != final_limits[i].soft_limit) {
-            limits_changed = true;
-            break;
-        }
-    }
+    expect_landing_limits();
+    auto invalid_config = config_data;
+    invalid_config.flap_position_deg = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(fep_->onAircraftConfigurationChange(invalid_config), StatusCode::INVALID_PARAMETER);
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
+    expect_landing_limits();
+    EXPECT_EQ(fep_->getProtectionStatus(LimitType::MAX_AOA).priority, ProtectionPriority::HIGH);
+    EXPECT_FALSE(fep_->getProtectionStatus(LimitType::MIN_SPEED).active);
 
-    EXPECT_TRUE(limits_changed);
+    config_data.flaps_extended = false;
+    config_data.flap_position_deg = 0.0;
+    config_data.flap_detent = 0;
+    config_data.gear_extended = false;
+    config_data.gear_locked = false;
+    ASSERT_EQ(fep_->onAircraftConfigurationChange(config_data), StatusCode::OK);
+    ASSERT_EQ(fep_->update(state), StatusCode::OK);
+    EXPECT_FALSE(fep_->getProtectionStatus(LimitType::MAX_AOA).active);
 }
 
 TEST_F(FEPConfigurationChangeInterfaceTest, WeightChangeAffectsLimits) {
