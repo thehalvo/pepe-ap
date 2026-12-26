@@ -161,6 +161,7 @@ public:
         bool pitch_rate_from_arinc{false};
         bool roll_rate_from_arinc{false};
         bool yaw_rate_from_arinc{false};
+        bool normal_acceleration_from_arinc{false};
         bool vertical_speed_from_arinc{false};
         bool heading_from_arinc{false};
         bool ground_speed_from_arinc{false};
@@ -185,6 +186,7 @@ public:
         std::chrono::steady_clock::time_point pitch_rate_timestamp;
         std::chrono::steady_clock::time_point roll_rate_timestamp;
         std::chrono::steady_clock::time_point yaw_rate_timestamp;
+        std::chrono::steady_clock::time_point normal_acceleration_timestamp;
         std::chrono::steady_clock::time_point vertical_speed_timestamp;
         std::chrono::steady_clock::time_point ground_speed_timestamp;
         std::chrono::steady_clock::time_point latitude_timestamp;

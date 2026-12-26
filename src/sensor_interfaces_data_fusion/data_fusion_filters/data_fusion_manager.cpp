@@ -1023,7 +1023,7 @@ AircraftState DataFusionManager::combineStates(
         return samples.back().first;
     };
 
-    const auto fuse_linear = [&](const auto& value_getter, double scale) {
+    const auto fuse_linear = [&](const auto& value_getter, double scale, double missing = 0.0) {
         std::vector<std::pair<double, double>> samples;
         samples.reserve(estimate_count);
         for (std::size_t index = 0; index < estimate_count; ++index) {
@@ -1036,7 +1036,7 @@ AircraftState DataFusionManager::combineStates(
 
         if (samples.empty()) {
             const double fallback = value_getter(states[reference_index]);
-            return std::isfinite(fallback) ? fallback : 0.0;
+            return std::isfinite(fallback) ? fallback : missing;
         }
 
         if (samples.size() == 1) {
@@ -1127,8 +1127,12 @@ AircraftState DataFusionManager::combineStates(
         [](const AircraftState& state) { return state.nx; }, 0.5);
     combined.ny = fuse_linear(
         [](const AircraftState& state) { return state.ny; }, 0.5);
-    combined.nz = fuse_linear(
-        [](const AircraftState& state) { return state.nz; }, 0.5);
+    const double normal_load = fuse_linear(
+        [](const AircraftState& state) { return state.normalLoadFactorG(); },
+        0.5, std::numeric_limits<double>::quiet_NaN());
+    combined.normal_acceleration_valid = std::isfinite(normal_load);
+    combined.nz = combined.normal_acceleration_valid ? normal_load : 1.0;
+    combined.load_factor_g = combined.nz;
     combined.airspeed = fuse_linear(
         [](const AircraftState& state) { return state.airspeed; }, 3.0);
     combined.altitude = fuse_linear(
@@ -1198,8 +1202,6 @@ AircraftState DataFusionManager::combineStates(
         [](const AircraftState& state) { return state.thrust_setting_pct; }, 2.0);
     combined.temperature_c = fuse_linear(
         [](const AircraftState& state) { return state.temperature_c; }, 5.0);
-    combined.load_factor_g = fuse_linear(
-        [](const AircraftState& state) { return state.load_factor_g; }, 0.2);
     combined.vertical_acceleration = fuse_linear(
         [](const AircraftState& state) { return state.vertical_acceleration; }, 0.2);
     combined.wind_crosswind_kt = fuse_linear(

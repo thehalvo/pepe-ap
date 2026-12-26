@@ -7,6 +7,7 @@
 #include "arinc_429_interface.h"
 #include <chrono>
 #include <cmath>
+#include <limits>
 
 using namespace ap;
 using namespace avionics;
@@ -244,11 +245,35 @@ TEST(ARINC429INSWordTest, BodyRateEncodeDecode) {
 TEST(ARINC429INSWordTest, AccelerationEncodeDecode) {
     ARINC429INSWord word;
 
-    word.setAccelerationG(1.0);
-    EXPECT_NEAR(word.getAccelerationG(0), 1.0, 0.01);
+    for (const double acceleration_g : {1.0, -0.5, 0.0}) {
+        word.setAccelerationG(acceleration_g);
+        EXPECT_NEAR(word.getAccelerationG(2), acceleration_g, 0.0003);
+        EXPECT_NEAR(
+            arinc429_ins_gps_utils::decodeAcceleration(
+                arinc429_ins_gps_utils::encodeAcceleration(acceleration_g)),
+            acceleration_g, 0.0003);
+    }
 
-    word.setAccelerationG(-0.5);
-    EXPECT_NEAR(word.getAccelerationG(0), -0.5, 0.01);
+    word.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    word.setAccelerationG(std::numeric_limits<double>::quiet_NaN());
+    EXPECT_EQ(word.getSSM(), static_cast<uint8_t>(ARINC429SSM::FAILURE_WARNING));
+    EXPECT_EQ(word.getData(), ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+    EXPECT_EQ(
+        arinc429_ins_gps_utils::encodeAcceleration(
+            std::numeric_limits<double>::quiet_NaN()),
+        ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+}
+
+TEST(ARINC429INSWordTest, AccelerationUsesTheSignedNineteenBitDataField) {
+    ARINC429INSWord word;
+    word.setData(0x7FFFFU);
+    EXPECT_EQ(word.getData(), 0x7FFFFU);
+
+    word.setData(ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+    EXPECT_NEAR(
+        word.getAccelerationG(2),
+        -262144.0 * ARINC429INSGPSScaling::ACCEL_SCALE_G,
+        1.0e-12);
 }
 
 // ARINC429GPSWord Tests

@@ -123,6 +123,33 @@ TEST_F(FEPLoadFactorCoordinatorTest, StructuralBoundariesLimitCommandsAtAndBeyon
     verify_boundary(config_.envelope_limits.min_load_factor_g.hard_limit - 0.5, 5.0);
 }
 
+TEST_F(FEPLoadFactorCoordinatorTest, UnavailableLoadIsExcludedUntilAValidChannelReports) {
+    RecordProperty("requirements", "PR-FEP-05 SR-FEP-04 SR-FEP-06");
+    StandardFEP fep(config_);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    fep.setRedundantMonitoringEnabled(true);
+    auto* coordinator = fep.getLoadFactorCoordinator();
+    ASSERT_NE(coordinator, nullptr);
+
+    AircraftState missing = createTestState();
+    missing.normal_acceleration_valid = false;
+    ASSERT_EQ(fep.updateRedundantMonitoring({missing, missing}), StatusCode::OK);
+    ASSERT_EQ(fep.update(missing), StatusCode::OK);
+    EXPECT_TRUE(coordinator->getLoadFactorHistory().empty());
+
+    AircraftState measured = createTestState(3.0);
+    ASSERT_EQ(fep.updateRedundantMonitoring({missing, measured}), StatusCode::OK);
+    ASSERT_EQ(fep.update(missing), StatusCode::OK);
+    ASSERT_EQ(coordinator->getLoadFactorHistory().size(), 1U);
+    EXPECT_DOUBLE_EQ(coordinator->getLoadFactorHistory().back().load_factor, 3.0);
+    EXPECT_TRUE(fep.getProtectionStatus(LimitType::MAX_LOAD_FACTOR).active);
+
+    AircraftState published = createTestState(0.0);
+    published.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    ASSERT_EQ(fep.update(published), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(coordinator->getLoadFactorHistory().back().load_factor, 0.0);
+}
+
 /**
  * @test Verify detection of positive g limit approach
  * @requirement [FR-FEP-05] Intervene when approaching safe limits

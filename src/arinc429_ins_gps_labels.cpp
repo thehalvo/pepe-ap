@@ -21,6 +21,31 @@
 
 namespace ap {
 
+namespace {
+
+int32_t decodeINSAccelerationCode(uint32_t data) {
+    const uint32_t code = data & ARINC429INSGPSScaling::ACCEL_DATA_MASK;
+    if ((code & ARINC429INSGPSScaling::ACCEL_SIGN_BIT) != 0) {
+        return static_cast<int32_t>(code) - (1 << 19);
+    }
+    return static_cast<int32_t>(code);
+}
+
+uint32_t encodeINSAccelerationCode(double acceleration_g) {
+    if (!std::isfinite(acceleration_g)) {
+        return ARINC429INSGPSScaling::ACCEL_SIGN_BIT;
+    }
+    const double scaled = acceleration_g / ARINC429INSGPSScaling::ACCEL_SCALE_G;
+    const double bounded = std::clamp(
+        scaled,
+        static_cast<double>(ARINC429INSGPSScaling::ACCEL_MIN_CODE + 1),
+        static_cast<double>(ARINC429INSGPSScaling::ACCEL_MAX_CODE));
+    const int32_t code = static_cast<int32_t>(bounded);
+    return static_cast<uint32_t>(code) & ARINC429INSGPSScaling::ACCEL_DATA_MASK;
+}
+
+}
+
 // ARINC429INSWord implementation
 
 double ARINC429INSWord::getLatitudeDeg() const {
@@ -117,11 +142,9 @@ double ARINC429INSWord::getBodyYawRateDps() const {
 }
 
 double ARINC429INSWord::getAccelerationG(uint8_t axis) const {
-    int32_t data = static_cast<int32_t>(getData());
-    if (data & 0x80000) {
-        data |= 0xFFF00000;
-    }
-    return static_cast<double>(data) * ARINC429INSGPSScaling::ACCEL_SCALE_G;
+    static_cast<void>(axis);
+    return static_cast<double>(decodeINSAccelerationCode(getData())) *
+           ARINC429INSGPSScaling::ACCEL_SCALE_G;
 }
 
 void ARINC429INSWord::setLatitudeDeg(double lat_deg) {
@@ -185,8 +208,12 @@ void ARINC429INSWord::setBodyRateDps(double rate_dps) {
 }
 
 void ARINC429INSWord::setAccelerationG(double accel_g) {
-    int32_t encoded = static_cast<int32_t>(accel_g / ARINC429INSGPSScaling::ACCEL_SCALE_G);
-    setData(static_cast<uint32_t>(encoded) & 0xFFFFF);
+    if (!std::isfinite(accel_g)) {
+        setData(ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+        setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::FAILURE_WARNING));
+        return;
+    }
+    setData(encodeINSAccelerationCode(accel_g));
 }
 
 bool ARINC429INSWord::isINSDataValid() const {
@@ -1510,11 +1537,8 @@ double decodeRate(uint32_t data) {
 }
 
 double decodeAcceleration(uint32_t data) {
-    int32_t signed_data = static_cast<int32_t>(data);
-    if (data & 0x80000) {
-        signed_data |= 0xFFF00000;
-    }
-    return static_cast<double>(signed_data) * ARINC429INSGPSScaling::ACCEL_SCALE_G;
+    return static_cast<double>(decodeINSAccelerationCode(data)) *
+           ARINC429INSGPSScaling::ACCEL_SCALE_G;
 }
 
 double decodeDOP(uint32_t data) {
@@ -1562,8 +1586,7 @@ uint32_t encodeRate(double rate_dps) {
 }
 
 uint32_t encodeAcceleration(double accel_g) {
-    int32_t encoded = static_cast<int32_t>(accel_g / ARINC429INSGPSScaling::ACCEL_SCALE_G);
-    return static_cast<uint32_t>(encoded) & 0xFFFFF;
+    return encodeINSAccelerationCode(accel_g);
 }
 
 bool validateINSPosition(double lat_deg, double lon_deg, double alt_ft) {

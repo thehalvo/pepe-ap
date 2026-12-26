@@ -533,8 +533,16 @@ struct AircraftState {
     // A fused estimate represents the newest sample but expires with the oldest.
     TimePoint oldest_contributing_sample{};
     bool track_valid = false; // North is a valid measured track, distinct from missing data.
+    bool normal_acceleration_valid = true;
+
+    static bool normalLoadInSensorRange(double load_g) noexcept {
+        return load_g >= -3.0 && load_g <= 6.0;
+    }
 
     double normalLoadFactorG() const noexcept {
+        if (!normal_acceleration_valid) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         // Older inputs can populate only load_factor_g and leave nz at its default.
         if ((!std::isfinite(nz) || nz == 1.0) &&
             std::isfinite(load_factor_g) && load_factor_g != 1.0) {

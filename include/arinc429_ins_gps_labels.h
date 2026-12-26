@@ -245,6 +245,10 @@ struct ARINC429INSGPSScaling {
     // Rate scaling
     static constexpr double BODY_RATE_SCALE_DPS = 128.0 / (1 << 14);     // deg/s LSB
     static constexpr double ACCEL_SCALE_G = 4.0 / (1 << 14);             // 4g full scale
+    static constexpr uint32_t ACCEL_DATA_MASK = (1U << 19) - 1U;
+    static constexpr uint32_t ACCEL_SIGN_BIT = 1U << 18;
+    static constexpr int32_t ACCEL_MIN_CODE = -(1 << 18);
+    static constexpr int32_t ACCEL_MAX_CODE = (1 << 18) - 1;
 
     // GPS specific scaling
     static constexpr double HDOP_SCALE = 0.1;                             // 0.1 LSB

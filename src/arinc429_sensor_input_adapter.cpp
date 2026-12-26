@@ -36,6 +36,12 @@ namespace Labels = ap::arinc429_gps_labels;
 
 constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
 constexpr double METERS_PER_SECOND_PER_FOOT_PER_MINUTE = 0.3048 / 60.0;
+constexpr double NORMAL_ACCELERATION_DISAGREEMENT_TOLERANCE_G = 0.1;
+
+bool isNormalAccelerationLabel(uint8_t label) {
+    return label == ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL ||
+           label == static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL);
+}
 
 void updateEcefPosition(ap::SensorData& sensor_data) {
     auto& state = sensor_data.state;
@@ -375,7 +381,8 @@ StatusCode ARINC429SensorInputAdapter::connectARINC429Interface(
 
     {
         std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
-        source_sensor_data_.try_emplace(name);
+        auto& mapping = source_sensor_data_.try_emplace(name).first->second;
+        mapping.sensor_data.state.normal_acceleration_valid = false;
     }
     invalidateAcquisition();
 
@@ -636,6 +643,18 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
         return ap::isSensorSampleFresh(timestamp, now, config_.stale_data_timeout);
     };
     ap::SensorData sensor_data = mapping.sensor_data;
+    const bool normal_acceleration_fresh =
+        mapping.normal_acceleration_from_arinc &&
+        sensor_data.state.normal_acceleration_valid &&
+        is_fresh(mapping.normal_acceleration_timestamp) &&
+        std::isfinite(sensor_data.state.nz);
+    sensor_data.state.normal_acceleration_valid = normal_acceleration_fresh;
+    if (normal_acceleration_fresh) {
+        sensor_data.state.load_factor_g = sensor_data.state.nz;
+    } else {
+        sensor_data.state.nz = 1.0;
+        sensor_data.state.load_factor_g = 1.0;
+    }
     const bool gps_position_fresh = mapping.latitude_from_arinc &&
         mapping.longitude_from_arinc &&
         is_fresh(mapping.latitude_timestamp) &&
@@ -695,6 +714,10 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
     }
     if (mapping.mach_from_arinc) {
         sensor_data.timestamp = std::min(sensor_data.timestamp, mapping.mach_timestamp);
+    }
+    if (normal_acceleration_fresh) {
+        sensor_data.timestamp = std::min(
+            sensor_data.timestamp, mapping.normal_acceleration_timestamp);
     }
     if (sensor_data.gps_valid) {
         sensor_data.timestamp = std::min({
@@ -1176,10 +1199,15 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     const auto received_at = std::chrono::steady_clock::now();
     const bool invalid_time = word.timestamp == ap::TimePoint{} || word.timestamp > received_at ||
                               word.timestamp < received_at - config_.stale_data_timeout;
-    if (invalid_time || !isWordValid(word)) {
+    const bool invalid_normal_acceleration =
+        isNormalAccelerationLabel(word.getLabel()) &&
+        !ap::AircraftState::normalLoadInSensorRange(
+            ap::arinc429_ins_gps_utils::decodeAcceleration(word.getData()));
+    if (invalid_time || !isWordValid(word) || invalid_normal_acceleration) {
         const bool test_or_fault = word.getSSM() != static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION);
         const bool parity_error = !word.validateParity();
-        if (test_or_fault && !invalid_time && !parity_error) {
+        if ((test_or_fault || invalid_normal_acceleration) &&
+            !invalid_time && !parity_error) {
             invalidateSensorComponentForInvalidWord(interface_name, word);
         }
         std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -1265,6 +1293,16 @@ void ARINC429SensorInputAdapter::invalidateSensorComponentForInvalidWord(
             break;
         case static_cast<uint8_t>(ARINC429Label::YAW_RATE):
             invalidate(mapping.yaw_rate_from_arinc, mapping.yaw_rate_timestamp);
+            break;
+        case ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL:
+        case static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL):
+            if (word.timestamp >= mapping.normal_acceleration_timestamp) {
+                invalidate(mapping.normal_acceleration_from_arinc,
+                           mapping.normal_acceleration_timestamp);
+                mapping.sensor_data.state.normal_acceleration_valid = false;
+                mapping.sensor_data.state.nz = 1.0;
+                mapping.sensor_data.state.load_factor_g = 1.0;
+            }
             break;
         case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK):
             invalidate(mapping.aoa_from_arinc, mapping.aoa_timestamp);
@@ -1546,6 +1584,19 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             break;
         }
 
+        case ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL:
+        case static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL): {
+            if (now <= current_sensor_data_.normal_acceleration_timestamp) return;
+            const double normal_acceleration_g =
+                ap::arinc429_ins_gps_utils::decodeAcceleration(word.getData());
+            current_sensor_data_.sensor_data.state.nz = normal_acceleration_g;
+            current_sensor_data_.sensor_data.state.load_factor_g = normal_acceleration_g;
+            current_sensor_data_.sensor_data.state.normal_acceleration_valid = true;
+            current_sensor_data_.normal_acceleration_from_arinc = true;
+            current_sensor_data_.normal_acceleration_timestamp = now;
+            break;
+        }
+
         case static_cast<uint8_t>(ARINC429Label::GROUND_SPEED): {
             if (now <= current_sensor_data_.ground_speed_timestamp) return;
             float gs = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 1.0f);
@@ -1713,6 +1764,12 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
                                     sample.pitch_rate_timestamp, sample.roll_rate_timestamp,
                                     sample.yaw_rate_timestamp});
             break;
+        case ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL:
+        case static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL):
+            type = SourceType::INERTIAL;
+            interval = {sample.normal_acceleration_timestamp,
+                        sample.normal_acceleration_timestamp};
+            break;
         case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK):
             type = SourceType::ANGLE_OF_ATTACK;
             interval = {sample.aoa_timestamp, sample.aoa_timestamp};
@@ -1794,6 +1851,7 @@ ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
 
     SensorDataMapping selected;
     SensorData& data = selected.sensor_data;
+    data.state.normal_acceleration_valid = false;
     data.timestamp = zero_time;
     data.state.timestamp = zero_time;
     data.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
@@ -1873,7 +1931,6 @@ ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
         [](const SensorDataMapping& source) {
             return source.altitude_timestamp;
         });
-
     const bool pitch_valid = choose_value(
         [](const SensorDataMapping& source) {
             return source.pitch_from_arinc;
@@ -2121,6 +2178,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
                               source.roll_from_arinc ||
                               source.aoa_from_arinc ||
                               source.rates_from_arinc ||
+                              source.normal_acceleration_from_arinc ||
                               source.vertical_speed_from_arinc ||
                               source.heading_from_arinc ||
                               source.ground_speed_from_arinc ||
@@ -2145,6 +2203,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
               });
 
     SensorDataMapping fused;
+    fused.sensor_data.state.normal_acceleration_valid = false;
     auto& aoa_status = fused.sensor_data.state.sensor_status;
     const auto aoa_channels = aoa_status.physicalAoAChannels();
     for (const auto& channel : aoa_channels) {
@@ -2771,6 +2830,32 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
         fused.rates_from_arinc = true;
     }
 
+    const FusionValue normal_acceleration = fuse_scalar(
+        [](const SensorDataMapping& source) {
+            return source.normal_acceleration_from_arinc;
+        },
+        [](const SensorDataMapping& source) {
+            return source.normal_acceleration_from_arinc &&
+                   source.sensor_data.state.normal_acceleration_valid;
+        },
+        [](const SensorDataMapping& source) {
+            return source.sensor_data.state.nz;
+        },
+        [](const SensorDataMapping& source) {
+            return source.normal_acceleration_timestamp;
+        },
+        "normal_acceleration",
+        NORMAL_ACCELERATION_DISAGREEMENT_TOLERANCE_G);
+    apply_quality(normal_acceleration);
+    if (normal_acceleration.valid) {
+        fused.sensor_data.state.nz = normal_acceleration.value;
+        fused.sensor_data.state.load_factor_g = normal_acceleration.value;
+        fused.sensor_data.state.normal_acceleration_valid = true;
+        fused.normal_acceleration_from_arinc = true;
+        fused.normal_acceleration_timestamp =
+            normal_acceleration.latest_acquisition;
+    }
+
     const FusionValue ground_speed = fuse_scalar(
         [](const SensorDataMapping& source) {
             return source.ground_speed_from_arinc;
@@ -3196,7 +3281,9 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
             state.angle_of_attack = invalid_value;
             state.attitude.roll = invalid_value;
             state.attitude.pitch = invalid_value;
+            state.nz = invalid_value;
             state.load_factor_g = invalid_value;
+            state.normal_acceleration_valid = false;
             return state;
         };
 
@@ -3229,6 +3316,19 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
                     if (!mapping.pitch_from_arinc ||
                         !is_fresh(mapping.pitch_timestamp)) {
                         channel_state.attitude.pitch = invalid_value;
+                    }
+                    const bool normal_acceleration_fresh =
+                        mapping.normal_acceleration_from_arinc &&
+                        mapping.sensor_data.state.normal_acceleration_valid &&
+                        is_fresh(mapping.normal_acceleration_timestamp) &&
+                        std::isfinite(mapping.sensor_data.state.nz);
+                    channel_state.normal_acceleration_valid =
+                        normal_acceleration_fresh;
+                    if (normal_acceleration_fresh) {
+                        channel_state.load_factor_g = channel_state.nz;
+                    } else {
+                        channel_state.nz = invalid_value;
+                        channel_state.load_factor_g = invalid_value;
                     }
                 }
             }

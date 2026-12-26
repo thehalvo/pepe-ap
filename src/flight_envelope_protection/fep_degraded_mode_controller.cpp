@@ -520,12 +520,12 @@ void FEPDegradedModeController::updateAttitudeSensorHealth(const AircraftState& 
 
     // Load factor sensors
     auto& load_primary = sensor_health_[FEPSensorType::LOAD_FACTOR_PRIMARY];
-    bool load_valid = std::isfinite(state.load_factor_g) &&
-                      state.load_factor_g >= -3.0 && state.load_factor_g <= 6.0;
+    const double load = state.normalLoadFactorG();
+    const bool load_valid = AircraftState::normalLoadInSensorRange(load);
     if (load_valid) {
         load_primary.is_valid = true;
-        load_primary.current_value = state.load_factor_g;
-        load_primary.last_valid_value = state.load_factor_g;
+        load_primary.current_value = load;
+        load_primary.last_valid_value = load;
         load_primary.last_valid_time = now;
         load_primary.confidence = 1.0;
         load_primary.consecutive_failures = 0;
@@ -536,8 +536,8 @@ void FEPDegradedModeController::updateAttitudeSensorHealth(const AircraftState& 
     auto& load_secondary = sensor_health_[FEPSensorType::LOAD_FACTOR_SECONDARY];
     load_secondary.is_valid = load_valid;
     if (load_valid) {
-        load_secondary.current_value = state.load_factor_g;
-        load_secondary.last_valid_value = state.load_factor_g;
+        load_secondary.current_value = load;
+        load_secondary.last_valid_value = load;
         load_secondary.last_valid_time = now;
         load_secondary.confidence = 0.95;
     }

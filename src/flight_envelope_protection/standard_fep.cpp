@@ -880,6 +880,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
                 if (fused.load_factor_valid && std::isfinite(fused.load_factor_g)) {
                     current_state_.load_factor_g = fused.load_factor_g;
                     current_state_.nz = fused.load_factor_g;
+                    current_state_.normal_acceleration_valid = true;
                 }
             }
 
@@ -917,6 +918,12 @@ StatusCode StandardFEP::update(const AircraftState& state) {
             redundant_monitoring_->getVotedMeasurement(
                 EnvelopeParameterType::PITCH_ANGLE),
             current_state_.attitude.pitch);
+        apply_voted_value(
+            redundant_monitoring_->getVotedMeasurement(
+                EnvelopeParameterType::LOAD_FACTOR),
+            current_state_.nz);
+        current_state_.load_factor_g = current_state_.nz;
+        current_state_.normal_acceleration_valid = std::isfinite(current_state_.nz);
     }
 
     // Calculate dynamic envelope limits based on current state
@@ -961,7 +968,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     }
 
     // Update load factor coordinator with current state
-    if (load_factor_coordinator_) {
+    if (load_factor_coordinator_ && std::isfinite(current_state_.nz)) {
         double dt = std::max(0.001, std::min(elapsed_since_last_update, 0.1));
 
         lock.unlock();
@@ -3001,8 +3008,8 @@ FEPFusedSensorValues StandardFEP::getFusedSensorValues() const {
         default_values.pitch_valid = true;
         default_values.pitch_angle_confidence = 1.0;
         default_values.load_factor_g = current_state_.load_factor_g;
-        default_values.load_factor_valid = true;
-        default_values.load_factor_confidence = 1.0;
+        default_values.load_factor_valid = std::isfinite(current_state_.nz);
+        default_values.load_factor_confidence = default_values.load_factor_valid ? 1.0 : 0.0;
         default_values.all_critical_valid = true;
         default_values.protection_feasible = true;
         return default_values;

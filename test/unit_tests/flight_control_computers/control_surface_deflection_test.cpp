@@ -126,6 +126,10 @@ TEST_F(ControlSurfaceDeflectionTest, LoadFactorLimitUsesTotalNormalLoadFactor) {
     state.nz = 1.0;
     state.load_factor_g = config_.envelope_limits.max_load_factor_g.soft_limit;
     EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 15.0);
+
+    state.load_factor_g = 1.0;
+    state.normal_acceleration_valid = false;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 15.0);
 }
 
 /**

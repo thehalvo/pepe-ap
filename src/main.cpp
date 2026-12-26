@@ -174,10 +174,15 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
     vertical_velocity.setVerticalSpeedFpm(vertical_fps * 60.0);
     vertical_velocity.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
     vertical_velocity.calculateParity();
+    ARINC429INSWord normal_acceleration;
+    normal_acceleration.setLabel(arinc429_ins_labels::INS_BODY_NORMAL_ACCEL);
+    normal_acceleration.setAccelerationG(1.0 + vertical_acceleration / 32.174);
+    normal_acceleration.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    normal_acceleration.calculateParity();
 
     constexpr float velocity_scale =
         static_cast<float>(1.0 / ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS);
-    std::array<ARINC429Word, 19> words{{
+    std::array<ARINC429Word, 20> words{{
         encode::encodeAirspeed(indicated_airspeed + airspeed_error),
         encode::encodeAltitude(altitude + altitude_error),
         encode::encodeAttitude(pitch, ARINC429Label::PITCH_ANGLE),
@@ -188,6 +193,7 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
         scaledWord(ARINC429Label::PITCH_RATE, pitch_rate, 1.0F),
         scaledWord(ARINC429Label::ROLL_RATE, 0.0, 1.0F),
         scaledWord(ARINC429Label::YAW_RATE, 0.0, 1.0F),
+        normal_acceleration,
         scaledWord(ARINC429Label::GROUND_SPEED, ground_speed, 1.0F),
         position[0], position[1], position[2], position[3],
         accuracy,
@@ -225,6 +231,8 @@ bool waitForSensorInputReady(
             mapping.sensor_data.attitude_valid &&
             mapping.sensor_data.aoa_valid &&
             mapping.sensor_data.rates_valid &&
+            mapping.sensor_data.state.normal_acceleration_valid &&
+            mapping.normal_acceleration_from_arinc &&
             mapping.airspeed_from_arinc && mapping.altitude_from_arinc &&
             mapping.attitude_from_arinc && mapping.aoa_from_arinc &&
             mapping.rates_from_arinc && mapping.heading_from_arinc;
@@ -234,6 +242,7 @@ bool waitForSensorInputReady(
         const auto source_ready = [&](std::size_t index) {
             const auto& sample = (*acquisition)[index];
             return sample.fusion_metadata.valid &&
+                   sample.state.normal_acceleration_valid &&
                    sample.fusion_metadata.source_id == source_ids[index] &&
                    AircraftStatePublisher::isFreshSensorSample(sample, now);
         };

@@ -58,6 +58,22 @@ StatusCode transmitGPSPosition(
     return StatusCode::OK;
 }
 
+StatusCode transmitNormalAcceleration(
+    ARINC429Interface& interface,
+    uint8_t label,
+    double acceleration_g,
+    ARINC429SSM status = ARINC429SSM::NORMAL_OPERATION,
+    std::chrono::steady_clock::time_point acquired =
+        std::chrono::steady_clock::now()) {
+    ap::ARINC429INSWord word;
+    word.setLabel(label);
+    word.setAccelerationG(acceleration_g);
+    word.setSSM(static_cast<uint8_t>(status));
+    word.calculateParity();
+    word.timestamp = acquired;
+    return interface.transmitWord(word);
+}
+
 }
 
 TEST(ARINC429GPSCoordinateCodecTest, RetainsSubMillidegreeDifferencesAcrossTheGlobe) {
@@ -705,6 +721,218 @@ TEST_F(ARINC429SensorInputAdapterTest, MapsGpsPositionAndInertialVelocity) {
 
     ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
     ASSERT_EQ(arinc_interface->shutdown(), StatusCode::OK);
+}
+
+TEST(ARINC429INSAccelerationCodecTest, EncodesBothSignsZeroAndRejectsNonfiniteInput) {
+    for (const double acceleration_g : {1.25, -0.75, 0.0}) {
+        const uint32_t encoded = ap::arinc429_ins_gps_utils::encodeAcceleration(
+            acceleration_g);
+        EXPECT_NE(encoded, ap::ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+        EXPECT_NEAR(
+            ap::arinc429_ins_gps_utils::decodeAcceleration(encoded),
+            acceleration_g, 0.0003);
+    }
+
+    EXPECT_TRUE(ap::AircraftState::normalLoadInSensorRange(-3.0));
+    EXPECT_TRUE(ap::AircraftState::normalLoadInSensorRange(6.0));
+    EXPECT_FALSE(ap::AircraftState::normalLoadInSensorRange(-3.01));
+    EXPECT_FALSE(ap::AircraftState::normalLoadInSensorRange(6.01));
+    ap::ARINC429INSWord invalid;
+    invalid.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    invalid.setAccelerationG(std::numeric_limits<double>::quiet_NaN());
+    EXPECT_EQ(invalid.getSSM(), static_cast<uint8_t>(ARINC429SSM::FAILURE_WARNING));
+    EXPECT_EQ(invalid.getData(), ap::ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+    EXPECT_NE(
+        ap::arinc429_ins_gps_utils::encodeAcceleration(-100.0),
+        ap::ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest,
+       FusesMeasuredNormalAccelerationIntoFEPAndSurvivesOneBusLoss) {
+    RecordProperty("requirements", "PR-FEP-05 IR-SIF-02 SR-FEP-06 FR-FCC-02");
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.authoritative_source_priority = {"fcc_primary", "fcc_secondary"};
+    adapter_ = std::make_unique<ARINC429SensorInputAdapter>(adapter_config);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    auto protection = std::make_shared<ap::StandardFEP>(ap::AircraftConfiguration{});
+    ASSERT_EQ(protection->initialize(), StatusCode::OK);
+    protection->setRedundantMonitoringEnabled(true);
+    ASSERT_TRUE(protection->isRedundantMonitoringAvailable());
+    fcc->setFEP(protection);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFCC(fcc), StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary = std::make_shared<ARINC429Interface>(bus_config);
+    auto secondary = std::make_shared<ARINC429Interface>(bus_config);
+    ASSERT_EQ(primary->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("fcc_primary", primary), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("fcc_secondary", secondary), StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    const auto transmit_sample = [&](const std::shared_ptr<ARINC429Interface>& bus,
+                                     uint8_t acceleration_label) {
+        transmit(bus, 215.0);
+        EXPECT_EQ(transmitNormalAcceleration(*bus, acceleration_label, 1.25),
+                  StatusCode::OK);
+    };
+    const auto wait_for_fused_load = [&](bool expect_two_sources) {
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            transmit_sample(primary, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL);
+            if (expect_two_sources) {
+                transmit_sample(secondary,
+                    static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL));
+            } else {
+                transmit(secondary, 217.0);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto fused = adapter_->getCurrentSensorData();
+            const auto first = adapter_->getValidatedSensorDataForSource("fcc_primary");
+            const auto second = adapter_->getValidatedSensorDataForSource("fcc_secondary");
+            if (fused.sensor_data.state.normal_acceleration_valid && first && second &&
+                first->state.normal_acceleration_valid == expect_two_sources &&
+                second->state.normal_acceleration_valid == expect_two_sources &&
+                std::abs(fused.sensor_data.state.nz - 1.25) < 0.001) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    ASSERT_TRUE(wait_for_fused_load(true));
+    auto* monitoring = protection->getRedundantMonitoring();
+    ASSERT_NE(monitoring, nullptr);
+    ap::VotedMeasurement vote{};
+    bool voted_load_available = false;
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        transmit_sample(primary, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL);
+        transmit_sample(secondary,
+            static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL));
+        vote = monitoring->getVotedMeasurement(ap::EnvelopeParameterType::LOAD_FACTOR);
+        if (vote.valid) {
+            voted_load_available = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(voted_load_available);
+    EXPECT_NEAR(vote.voted_value, 1.25, 0.001);
+
+    ASSERT_EQ(adapter_->disconnectARINC429Interface("fcc_primary"), StatusCode::OK);
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        transmit(secondary, 217.0);
+        ASSERT_EQ(transmitNormalAcceleration(
+                      *secondary,
+                      static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL), 1.25),
+                  StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const auto fused = adapter_->getCurrentSensorData();
+        if (fused.sensor_data.state.normal_acceleration_valid) {
+            EXPECT_NEAR(fused.sensor_data.state.nz, 1.25, 0.001);
+            vote = monitoring->getVotedMeasurement(ap::EnvelopeParameterType::LOAD_FACTOR);
+            if (vote.valid && std::abs(vote.voted_value - 1.25) < 0.001) break;
+        }
+    }
+    EXPECT_TRUE(vote.valid);
+    EXPECT_NEAR(vote.voted_value, 1.25, 0.001);
+
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    EXPECT_EQ(adapter_->shutdown(), StatusCode::OK);
+    EXPECT_EQ(primary->shutdown(), StatusCode::OK);
+    EXPECT_EQ(secondary->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest,
+       InvalidAndStaleNormalAccelerationIsMarkedUnavailable) {
+    RecordProperty("requirements", "DR-SIF-01 SR-FEP-06");
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.stale_data_timeout = std::chrono::milliseconds(100);
+    adapter_ = std::make_unique<ARINC429SensorInputAdapter>(adapter_config);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::make_shared<ARINC429Interface>(bus_config);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("normal_acceleration_source", bus),
+              StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    const auto wait_for_status = [&](bool expected) {
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            const auto sample = adapter_->getValidatedSensorDataForSource(
+                "normal_acceleration_source");
+            if (sample && sample->state.normal_acceleration_valid == expected) {
+                return sample;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return adapter_->getValidatedSensorDataForSource("normal_acceleration_source");
+    };
+    const auto transmit_controls = [&] { transmit(bus, 215.0); };
+
+    transmit_controls();
+    ASSERT_EQ(transmitNormalAcceleration(
+                  *bus, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, -0.75),
+              StatusCode::OK);
+    auto measured = wait_for_status(true);
+    ASSERT_TRUE(measured);
+    EXPECT_NEAR(measured->state.nz, -0.75, 0.001);
+    EXPECT_NEAR(measured->state.load_factor_g, -0.75, 0.001);
+
+    ASSERT_EQ(transmitNormalAcceleration(
+                  *bus, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 0.5,
+                  ARINC429SSM::FUNCTIONAL_TEST), StatusCode::OK);
+    auto invalid = wait_for_status(false);
+    ASSERT_TRUE(invalid);
+    EXPECT_FALSE(invalid->state.normal_acceleration_valid);
+    EXPECT_DOUBLE_EQ(invalid->state.nz, 1.0);
+    EXPECT_DOUBLE_EQ(invalid->state.load_factor_g, 1.0);
+
+    ASSERT_EQ(transmitNormalAcceleration(
+                  *bus, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 0.0),
+              StatusCode::OK);
+    auto zero_g = wait_for_status(true);
+    ASSERT_TRUE(zero_g);
+    EXPECT_DOUBLE_EQ(zero_g->state.nz, 0.0);
+    EXPECT_DOUBLE_EQ(zero_g->state.load_factor_g, 0.0);
+
+    ap::ARINC429INSWord reserved;
+    reserved.setLabel(ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL);
+    reserved.setData(ap::ARINC429INSGPSScaling::ACCEL_SIGN_BIT);
+    reserved.setSSM(static_cast<uint8_t>(ARINC429SSM::NORMAL_OPERATION));
+    reserved.calculateParity();
+    ASSERT_EQ(bus->transmitWord(reserved), StatusCode::OK);
+    invalid = wait_for_status(false);
+    ASSERT_TRUE(invalid);
+    EXPECT_FALSE(invalid->state.normal_acceleration_valid);
+
+    ASSERT_EQ(transmitNormalAcceleration(
+                  *bus, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 0.0),
+              StatusCode::OK);
+    zero_g = wait_for_status(true);
+    ASSERT_TRUE(zero_g);
+    const auto stale_deadline = std::chrono::steady_clock::now() +
+        adapter_config.stale_data_timeout + std::chrono::milliseconds(20);
+    while (std::chrono::steady_clock::now() < stale_deadline) {
+        transmit_controls();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    auto stale = adapter_->getValidatedSensorDataForSource("normal_acceleration_source");
+    ASSERT_TRUE(stale);
+    EXPECT_FALSE(stale->state.normal_acceleration_valid);
+    EXPECT_DOUBLE_EQ(stale->state.nz, 1.0);
+    EXPECT_DOUBLE_EQ(stale->state.load_factor_g, 1.0);
+    const auto fused = adapter_->getCurrentSensorData();
+    EXPECT_FALSE(fused.sensor_data.state.normal_acceleration_valid);
+    EXPECT_DOUBLE_EQ(fused.sensor_data.state.nz, 1.0);
+
+    ASSERT_EQ(adapter_->stopReception(), StatusCode::OK);
+    EXPECT_EQ(adapter_->shutdown(), StatusCode::OK);
+    EXPECT_EQ(bus->shutdown(), StatusCode::OK);
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, RejectsIncoherentGPSPositionTransactions) {
@@ -1366,6 +1594,7 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsAnUnresolvedPairSeparateUntilFusionC
     ASSERT_EQ(sensor_interface_->initialize(), StatusCode::OK);
     adapter_ = ARINC429SensorInputAdapterFactory::createDualRedundant({"first", "second"});
     ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
     ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
     ASSERT_EQ(adapter_->connectFCC(fcc_, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
               StatusCode::OK);
@@ -1384,6 +1613,9 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsAnUnresolvedPairSeparateUntilFusionC
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         do {
             transmit(first, 215.0);
+            EXPECT_EQ(transmitNormalAcceleration(
+                          *first, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 2.25),
+                      StatusCode::OK);
             transmit(second, second_airspeed);
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             const auto pair = adapter_->acquireForFusion();
@@ -1413,6 +1645,13 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsAnUnresolvedPairSeparateUntilFusionC
     ASSERT_TRUE(publication);
     EXPECT_FALSE(publication->metadata.unresolved_disagreement);
     EXPECT_EQ(publication->metadata.contributing_sources.size(), 2U);
+    EXPECT_TRUE(publication->state.normal_acceleration_valid);
+    EXPECT_NEAR(publication->state.nz, 2.25, 0.001);
+    EXPECT_NEAR(publication->state.load_factor_g, 2.25, 0.001);
+    const auto acquisition = adapter_->getValidatedAcquisition();
+    ASSERT_TRUE(acquisition);
+    EXPECT_EQ(adapter_->updateFCCWithPublishedState(*publication, acquisition),
+              StatusCode::OK);
     EXPECT_EQ(adapter_->stopReception(), StatusCode::OK);
     EXPECT_EQ(first->shutdown(), StatusCode::OK);
     EXPECT_EQ(second->shutdown(), StatusCode::OK);
