@@ -24,7 +24,7 @@ constexpr std::array<LimitType, 9> kEnvelopeLimitTypes = {
 ProtectionStatus getMostSevereProtection(
     const std::shared_ptr<FlightEnvelopeProtection>& fep) {
     ProtectionStatus selected;
-    if (!fep) {
+    if (!fep || !fep->isEnabled()) {
         return selected;
     }
 
@@ -254,6 +254,17 @@ StatusCode FCCFEPCoordinationModule::initialize() {
     return StatusCode::SUCCESS;
 }
 
+void FCCFEPCoordinationModule::setEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    enabled_ = enabled;
+}
+
+bool FCCFEPCoordinationModule::isConfiguredFor(
+    const FlightEnvelopeProtection* fep) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fep != nullptr && fep_.get() == fep;
+}
+
 ControlCommands FCCFEPCoordinationModule::coordinate(
     const ControlCommands& fcc_commands,
     const AircraftState& state) {
@@ -261,25 +272,14 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Blend FEP protected commands and reduce FCC authority for envelope hazards");
 
-    if (!enabled_) {
-        return fcc_commands;
-    }
-
     auto start_time = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
-    const auto fcc = fcc_.lock();
-    if (!fcc || !fep_ || !framework_) {
-        return fcc_commands;
-    }
+    const bool fep_enabled = fep_ && fep_->isEnabled();
+    const auto fep_commands = fep_enabled ? fep_->protectCommands(fcc_commands) : fcc_commands;
+    ProtectionStatus fep_status = getMostSevereProtection(fep_);
 
-    const auto reported_fep_status = getMostSevereProtection(fep_);
-    const auto fep_commands = fep_->protectCommands(fcc_commands);
-    ProtectionStatus fep_status = reported_fep_status;
-
-    // Treat a changed control surface command as active protection even if
-    // the separate status report has not caught up with this control cycle.
-    if (surfaceCommandsChanged(fcc_commands, fep_commands)) {
+    if (fep_enabled && surfaceCommandsChanged(fcc_commands, fep_commands)) {
         fep_status.active = true;
         if (static_cast<int>(fep_status.priority) <
             static_cast<int>(ProtectionPriority::MEDIUM)) {
@@ -291,13 +291,27 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
         }
     }
 
-    // Store commanded values
     current_state_.fcc_commanded = fcc_commands;
     current_state_.fep_commanded = fep_commands;
     current_state_.active_protection = fep_status;
+    if (fep_enabled) {
+        updateAuthorityAllocation(fep_status);
+    } else {
+        current_state_.fep_override_active = false;
+        current_state_.fep_command_authority = 0.0;
+        current_state_.fcc_command_authority = 1.0;
+        current_state_.violated_limits.clear();
+    }
 
-    // Update authority allocation based on FEP status
-    updateAuthorityAllocation(fep_status);
+    // Bypassing coordination must preserve the current protection command.
+    const auto fcc = fcc_.lock();
+    if (!enabled_ || !fcc || !framework_ || !fep_) {
+        current_state_.blended_output = fep_commands;
+        current_state_.fep_command_authority = fep_status.active ? 1.0 : 0.0;
+        current_state_.fcc_command_authority = 1.0 - current_state_.fep_command_authority;
+        last_update_time_ = start_time;
+        return fep_commands;
+    }
 
     // Calculate time step
     auto now = std::chrono::steady_clock::now();
@@ -499,16 +513,12 @@ void FCCFEPCoordinationModule::updateAuthorityAllocation(
 
     // Track oscillations
     if (was_override_active != current_state_.fep_override_active) {
-        // Simple oscillation detection - could be more sophisticated
-        static auto last_transition_time = std::chrono::steady_clock::now();
-        auto now = std::chrono::steady_clock::now();
-        auto time_since_last = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_transition_time);
-
-        if (time_since_last.count() < 1000) { // Transition within 1 second
+        const auto now = std::chrono::steady_clock::now();
+        if (last_transition_time_ != TimePoint{} &&
+            now - last_transition_time_ < std::chrono::seconds(1)) {
             metrics_.authority_oscillations++;
         }
-
-        last_transition_time = now;
+        last_transition_time_ = now;
     }
 
     current_state_.violated_limits.clear();

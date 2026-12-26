@@ -326,6 +326,126 @@ static AircraftState createBankAndStallProtectionState(double bank_angle) {
     return state;
 }
 
+class FixedElevatorFEP final : public StandardFEP {
+public:
+    FixedElevatorFEP(const AircraftConfiguration& config, LimitType limit_type,
+                     double elevator_command, ProtectionPriority priority,
+                     TimePoint activation_time = std::chrono::steady_clock::now())
+        : StandardFEP(config), limit_type_(limit_type),
+          elevator_command_(elevator_command), priority_(priority),
+          activation_time_(activation_time) {}
+
+    ControlCommands protectCommands(const ControlCommands& commands) override {
+        ControlCommands protected_commands = commands;
+        protected_commands.elevator = elevator_command_;
+        last_applied_mask_.store(
+            commands.elevator == elevator_command_
+                ? 0U : interventionLimitBit(limit_type_),
+            std::memory_order_release);
+        protect_count_.fetch_add(1, std::memory_order_release);
+        return protected_commands;
+    }
+
+    ProtectionStatus getProtectionStatus(LimitType type) const override {
+        ProtectionStatus status;
+        switch (limit_type_) {
+            case LimitType::MAX_SPEED:
+                status.system = ProtectionSystem::OVERSPEED_PROTECTION;
+                break;
+            case LimitType::MIN_SPEED:
+                status.system = ProtectionSystem::UNDERSPEED_PROTECTION;
+                break;
+            case LimitType::MAX_AOA:
+            case LimitType::MIN_AOA:
+                status.system = ProtectionSystem::STALL_PROTECTION;
+                break;
+            case LimitType::MAX_BANK_ANGLE:
+                status.system = ProtectionSystem::BANK_ANGLE_PROTECTION;
+                break;
+            case LimitType::MAX_PITCH_UP:
+            case LimitType::MAX_PITCH_DOWN:
+                status.system = ProtectionSystem::PITCH_PROTECTION;
+                break;
+            case LimitType::MAX_LOAD_FACTOR:
+            case LimitType::MIN_LOAD_FACTOR:
+                status.system = ProtectionSystem::LOAD_FACTOR_PROTECTION;
+                break;
+        }
+        status.priority = type == limit_type_ ? priority_ : ProtectionPriority::NONE;
+        status.active = type == limit_type_;
+        status.activation_time = activation_time_;
+        return status;
+    }
+
+    uint16_t getLastAppliedProtectionLimitMask() const override {
+        return last_applied_mask_.load(std::memory_order_acquire);
+    }
+
+    int protectCount() const {
+        return protect_count_.load(std::memory_order_acquire);
+    }
+
+private:
+    LimitType limit_type_;
+    double elevator_command_;
+    ProtectionPriority priority_;
+    TimePoint activation_time_;
+    std::atomic<uint16_t> last_applied_mask_{0};
+    std::atomic<int> protect_count_{0};
+};
+
+class FixedElevatorSPS final : public StandardSPS {
+public:
+    FixedElevatorSPS(const AircraftConfiguration& config, double elevator_command,
+                     ProtectionPriority priority)
+        : StandardSPS(config), elevator_command_(elevator_command),
+          priority_(priority) {}
+
+    ControlCommands protectCommands(const ControlCommands& commands) override {
+        received_elevator_.store(commands.elevator, std::memory_order_release);
+        ControlCommands protected_commands = commands;
+        protected_commands.elevator = elevator_command_;
+        return protected_commands;
+    }
+
+    ProtectionStatus getProtectionStatus() const override {
+        ProtectionStatus status;
+        status.system = ProtectionSystem::STALL_PROTECTION;
+        status.priority = priority_;
+        status.active = true;
+        status.activation_time = activation_time_;
+        return status;
+    }
+
+    double receivedElevator() const {
+        return received_elevator_.load(std::memory_order_acquire);
+    }
+
+private:
+    double elevator_command_;
+    ProtectionPriority priority_;
+    TimePoint activation_time_ = std::chrono::steady_clock::now();
+    std::atomic<double> received_elevator_{0.0};
+};
+
+class ObservingStandardSPS final : public StandardSPS {
+public:
+    explicit ObservingStandardSPS(const AircraftConfiguration& config)
+        : StandardSPS(config) {}
+
+    ControlCommands protectCommands(const ControlCommands& commands) override {
+        received_elevator_.store(commands.elevator, std::memory_order_release);
+        return StandardSPS::protectCommands(commands);
+    }
+
+    double receivedElevator() const {
+        return received_elevator_.load(std::memory_order_acquire);
+    }
+
+private:
+    std::atomic<double> received_elevator_{0.0};
+};
+
 class FixedAileronFEP final : public StandardFEP {
 public:
     FixedAileronFEP(const AircraftConfiguration& config, double aileron_command,
@@ -697,7 +817,8 @@ TEST(FCCProtectionActuatorPathTest, PredictiveFEPBankCommandReachesSPSWithoutAct
 
 static void checkConnectedBankRecovery(
     const std::shared_ptr<StandardFEP>& fep, const std::shared_ptr<StandardSPS>& sps,
-    double bank_angle, double requested_aileron, double expected_aileron) {
+    double bank_angle, double requested_aileron, double expected_aileron,
+    bool coordinator_enabled = true) {
     auto fcc = std::make_shared<FlightControlComputer>(50.0);
     ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
     ASSERT_EQ(fep->initialize(), StatusCode::OK);
@@ -711,6 +832,7 @@ static void checkConnectedBankRecovery(
     ASSERT_EQ(fep_coordinator->initialize(), StatusCode::SUCCESS);
     auto connected_fep_coordinator =
         std::shared_ptr<FCCFEPCoordinationModule>(std::move(fep_coordinator));
+    connected_fep_coordinator->setEnabled(coordinator_enabled);
 
     fcc->setFEP(fep);
     fcc->setSPS(sps);
@@ -792,6 +914,17 @@ TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringSta
         checkConnectedBankRecovery(
             std::make_shared<StandardFEP>(config), std::make_shared<StandardSPS>(config),
             40.0 * direction, 0.4 * direction, -0.25 * direction);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, DisabledCoordinatorStillPublishesActiveFEPBankCorrection) {
+    RecordProperty("requirements", "IR-FEP-02 FR-FEP-06 SR-FCC-04");
+    const AircraftConfiguration config;
+    for (const double direction : {1.0, -1.0}) {
+        SCOPED_TRACE(direction);
+        checkConnectedBankRecovery(
+            std::make_shared<StandardFEP>(config), std::make_shared<StandardSPS>(config),
+            40.0 * direction, 0.4 * direction, -0.25 * direction, false);
     }
 }
 
@@ -915,6 +1048,194 @@ TEST(FCCProtectionActuatorPathTest, FEPDeliveryAtBudgetBoundaryIsCompliant) {
     EXPECT_EQ(evidence.evaluated_events, 1U);
     EXPECT_EQ(fep.getTimingComplianceStats(),
               (std::make_pair(static_cast<size_t>(0), static_cast<size_t>(1))));
+}
+
+TEST(FCCProtectionActuatorPathTest, ActivePitchDownEnvelopeLimitsCannotBeReversedByEqualAuthoritySPS) {
+    RecordProperty("requirements", "IR-FEP-02 FR-FEP-06 SR-SP-04");
+    AircraftConfiguration config;
+    ObservingStandardSPS sps(config);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    AircraftState state = createBankAndStallProtectionState(0.0);
+    state.angle_of_attack = 12.0;
+    state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+    state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+    ASSERT_EQ(sps.update(state), StatusCode::OK);
+    ASSERT_EQ(sps.getState(), StallProtectionState::STALL_WARNING);
+    ASSERT_EQ(sps.getProtectionStatus().priority, ProtectionPriority::MEDIUM);
+
+    ControlCommands requested;
+    requested.elevator = -0.4;
+    requested.valid = true;
+    const auto raw_sps = sps.protectCommands(requested);
+    ASSERT_LT(raw_sps.elevator, 0.0);
+
+    const std::array<LimitType, 4> pitch_down_limits = {
+        LimitType::MIN_SPEED,
+        LimitType::MAX_AOA,
+        LimitType::MAX_PITCH_UP,
+        LimitType::MAX_LOAD_FACTOR
+    };
+    ProtectionCommandArbiter arbiter;
+    for (const auto limit_type : pitch_down_limits) {
+        SCOPED_TRACE(static_cast<int>(limit_type));
+        FixedElevatorFEP fep(
+            config, limit_type, 0.2, ProtectionPriority::MEDIUM,
+            std::chrono::steady_clock::now() + std::chrono::seconds(1));
+        const auto result = arbiter.arbitrate(
+            requested, state, &fep, &sps, nullptr, true);
+
+        EXPECT_TRUE(result.command_valid);
+        EXPECT_EQ(result.source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+        EXPECT_DOUBLE_EQ(result.commands.elevator, 0.2);
+        EXPECT_DOUBLE_EQ(sps.receivedElevator(), requested.elevator);
+        EXPECT_NE(result.fep_intervention_limit_mask &
+                      interventionLimitBit(limit_type),
+                  0U);
+        EXPECT_EQ(fep.protectCount(), 1);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, KeepsRecoveryTargetWithoutCreatingDeliveryToken) {
+    RecordProperty("requirements", "IR-FEP-02 PR-FEP-01");
+    AircraftConfiguration config;
+    FixedElevatorFEP fep(
+        config, LimitType::MAX_AOA, 0.2, ProtectionPriority::MEDIUM,
+        std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    FixedElevatorSPS sps(config, -0.3, ProtectionPriority::MEDIUM);
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = 0.2;
+    requested.valid = true;
+
+    const auto result = arbiter.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.2);
+    EXPECT_EQ(result.fep_intervention_limit_mask, 0U);
+    EXPECT_EQ(fep.getLastAppliedProtectionLimitMask(), 0U);
+}
+
+TEST(FCCProtectionActuatorPathTest, PreservesStrongerPositiveSPSRecoveryAndCreditsFEP) {
+    RecordProperty("requirements", "IR-FEP-02 PR-FEP-01 FR-SP-06");
+    AircraftConfiguration config;
+    FixedElevatorFEP fep(
+        config, LimitType::MAX_AOA, 0.2, ProtectionPriority::MEDIUM,
+        std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    FixedElevatorSPS sps(config, 0.6, ProtectionPriority::HIGH);
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = -0.4;
+    requested.valid = true;
+
+    const auto result = arbiter.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::STALL_PROTECTION);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.6);
+    EXPECT_NE(result.fep_intervention_limit_mask &
+                  interventionLimitBit(LimitType::MAX_AOA),
+              0U);
+}
+
+TEST(FCCProtectionActuatorPathTest, OverspeedPriorityAndEmergencyStallOverrideRemainOrdered) {
+    RecordProperty("requirements", "IR-FEP-02 FR-FEP-06 SR-SP-04");
+    AircraftConfiguration config;
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = 0.1;
+    requested.valid = true;
+
+    FixedElevatorFEP overspeed_fep(
+        config, LimitType::MAX_SPEED, -0.4, ProtectionPriority::HIGH);
+    FixedElevatorSPS warning_sps(config, 0.2, ProtectionPriority::MEDIUM);
+    auto result = arbiter.arbitrate(
+        requested, AircraftState{}, &overspeed_fep, &warning_sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, -0.4);
+    EXPECT_NE(result.fep_intervention_limit_mask &
+                  interventionLimitBit(LimitType::MAX_SPEED),
+              0U);
+
+    FixedElevatorFEP second_overspeed_fep(
+        config, LimitType::MAX_SPEED, -0.4, ProtectionPriority::HIGH);
+    FixedElevatorSPS emergency_sps(config, 0.6, ProtectionPriority::EMERGENCY);
+    result = arbiter.arbitrate(
+        requested, AircraftState{}, &second_overspeed_fep,
+        &emergency_sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::STALL_PROTECTION);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.6);
+    EXPECT_EQ(result.fep_intervention_limit_mask, 0U);
+}
+
+TEST(FCCProtectionActuatorPathTest, DisabledFEPDoesNotReassertStaleRecoveryAuthority) {
+    RecordProperty("requirements", "IR-FEP-02 SR-FEP-05");
+    AircraftConfiguration config;
+    StandardFEP fep(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    auto sensor_data = createAoAProtectionSample(21.0);
+    sensor_data.airspeed_knots = sensor_data.state.airspeed = 250.0;
+    ASSERT_EQ(fep.update(sensor_data.state), StatusCode::OK);
+    ASSERT_TRUE(fep.getProtectionStatus(LimitType::MAX_AOA).active);
+    fep.setEnabled(false);
+
+    FixedElevatorSPS sps(config, -0.4, ProtectionPriority::MEDIUM);
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = 0.2;
+    requested.valid = true;
+    const auto result = arbiter.arbitrate(
+        requested, sensor_data.state, &fep, &sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::STALL_PROTECTION);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, -0.4);
+    EXPECT_EQ(result.fep_intervention_limit_mask, 0U);
+}
+
+TEST(FCCProtectionActuatorPathTest, MismatchedCoordinatorCannotSkipCurrentFEP) {
+    RecordProperty("requirements", "IR-FEP-02 FR-FEP-06");
+    AircraftConfiguration config;
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    auto other_fep = std::make_shared<RecordingFEP>(config);
+    auto framework = std::make_shared<CrossSystemCoordinationFramework>();
+    auto configured = createFCCFEPCoordinator(fcc, other_fep, framework);
+    ASSERT_NE(configured, nullptr);
+    ASSERT_EQ(configured->initialize(), StatusCode::SUCCESS);
+    auto coordinator =
+        std::shared_ptr<FCCFEPCoordinationModule>(std::move(configured));
+    FixedElevatorFEP fep(
+        config, LimitType::MAX_AOA, 0.2, ProtectionPriority::HIGH);
+    ControlCommands requested;
+    requested.elevator = -0.4;
+    requested.valid = true;
+    ProtectionCommandArbiter arbiter;
+
+    const auto result = arbiter.arbitrate(
+        requested, AircraftState{}, &fep, nullptr, coordinator.get(), true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.2);
+    EXPECT_EQ(fep.protectCount(), 1);
+    EXPECT_EQ(other_fep->protect_count.load(std::memory_order_acquire), 0);
+
+    auto null_coordinator = std::make_shared<FCCFEPCoordinationModule>(
+        fcc, std::shared_ptr<FlightEnvelopeProtection>{}, framework);
+    FixedElevatorFEP null_bound_fep(
+        config, LimitType::MAX_AOA, 0.3, ProtectionPriority::HIGH);
+    const auto null_bound_result = arbiter.arbitrate(
+        requested, AircraftState{}, &null_bound_fep, nullptr,
+        null_coordinator.get(), true);
+    EXPECT_TRUE(null_bound_result.command_valid);
+    EXPECT_DOUBLE_EQ(null_bound_result.commands.elevator, 0.3);
+    EXPECT_EQ(null_bound_fep.protectCount(), 1);
 }
 
 TEST(FCCProtectionActuatorPathTest, NormalOperationKeepsUnchangedAileronCommand) {

@@ -15,6 +15,7 @@ struct ProtectionAuthority {
     ProtectionStatus status;
     bool reported_active = false;
     bool aoa_limit_active = false;
+    bool pitch_down_recovery_active = false;
     bool bank_limit_active = false;
 };
 
@@ -78,25 +79,33 @@ ProtectionAuthority getFEPAuthority(
     const FCCFEPCoordinationModule* coordinator) {
     ProtectionAuthority authority;
 
+    const auto record_limit = [&authority](LimitType type) {
+        if (type == LimitType::MAX_AOA || type == LimitType::MIN_AOA) {
+            authority.aoa_limit_active = true;
+        }
+        if (type == LimitType::MAX_AOA || type == LimitType::MIN_SPEED ||
+            type == LimitType::MAX_PITCH_UP || type == LimitType::MAX_LOAD_FACTOR) {
+            authority.pitch_down_recovery_active = true;
+        }
+        if (type == LimitType::MAX_BANK_ANGLE) {
+            authority.bank_limit_active = true;
+        }
+    };
+
     if (fep) {
+        if (!fep->isEnabled()) return authority;
         for (const auto& limit : fep->getLimits()) {
             const ProtectionStatus status = fep->getProtectionStatus(limit.type);
+            if (!status.active) continue;
             updateAuthority(authority, status);
-            if (status.active &&
-                (limit.type == LimitType::MAX_AOA ||
-                 limit.type == LimitType::MIN_AOA)) {
-                authority.aoa_limit_active = true;
-            }
-            if (status.active && limit.type == LimitType::MAX_BANK_ANGLE) {
-                authority.bank_limit_active = true;
-            }
+            record_limit(limit.type);
         }
-    }
-
-    if (coordinator && (!fep || authority.reported_active)) {
-        const ProtectionStatus status =
-            coordinator->getCurrentState().active_protection;
-        updateAuthority(authority, status);
+    } else if (coordinator) {
+        const auto state = coordinator->getCurrentState();
+        updateAuthority(authority, state.active_protection);
+        for (const auto type : state.violated_limits) {
+            record_limit(type);
+        }
     }
 
     return authority;
@@ -203,7 +212,9 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     const double base_aileron = result.commands.aileron;
     ControlCommands fep_commands = result.commands;
     ProtectionAuthority fep_authority;
-    if (fep_coordinator) {
+    const bool coordinator_matches_fep = fep_coordinator &&
+        (!fep || fep_coordinator->isConfiguredFor(fep));
+    if (coordinator_matches_fep) {
         fep_commands = fep_coordinator->coordinate(fep_commands, state);
         fep_authority = getFEPAuthority(fep, fep_coordinator);
     } else if (fep) {
@@ -262,6 +273,11 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     }
 
     const bool prefer_sps = selectStallProtection(fep_authority, sps_authority);
+    const bool fep_pitch_down_recovery_command =
+        fep_authority.pitch_down_recovery_active &&
+        (fep_commands.elevator > base_elevator ||
+         (fep_commands.elevator == base_elevator &&
+          fep_commands.elevator >= 0.0));
     bool selected_sps = false;
     if (fep_changed || sps_changed) {
         for (double ControlCommands::*field : COMMAND_FIELDS) {
@@ -273,6 +289,14 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
             const bool sps_changed_field = sps_value != sps_input_value;
             const bool sps_input_includes_fep =
                 field == &ControlCommands::aileron && fep_aileron_changed;
+
+            if (field == &ControlCommands::elevator &&
+                fep_pitch_down_recovery_command &&
+                sps_value < fep_value) {
+                result.commands.elevator = fep_value;
+                selected_fep = true;
+                continue;
+            }
 
             if (fep_changed_field && sps_changed_field) {
                 if (fep_value == sps_value) {
@@ -315,8 +339,11 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         // Only credit an applied limit when its correction survived arbitration.
         const auto applied = fep->getLastAppliedProtectionLimitMask();
         constexpr auto bank = interventionLimitBit(LimitType::MAX_BANK_ANGLE);
-        if (result.commands.elevator != base_elevator &&
-            result.commands.elevator == fep_commands.elevator) {
+        const double fep_pitch_delta = fep_commands.elevator - base_elevator;
+        const double delivered_pitch_delta = result.commands.elevator - base_elevator;
+        if (fep_pitch_delta != 0.0 &&
+            delivered_pitch_delta * fep_pitch_delta > 0.0 &&
+            std::abs(delivered_pitch_delta) >= std::abs(fep_pitch_delta)) {
             result.fep_intervention_limit_mask |= applied & ~bank;
         }
         const double roll_delta = result.commands.aileron - base_aileron;

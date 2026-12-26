@@ -181,7 +181,8 @@ public:
      * @brief Enable/disable coordination
      * @param enabled true to enable, false to disable
      */
-    void setEnabled(bool enabled) { enabled_ = enabled; }
+    void setEnabled(bool enabled);
+    bool isConfiguredFor(const FlightEnvelopeProtection* fep) const;
 
 private:
     /**
@@ -242,6 +243,7 @@ private:
     // State
     FCCFEPCoordinationState current_state_;
     std::chrono::steady_clock::time_point last_update_time_;
+    std::chrono::steady_clock::time_point last_transition_time_{};
 
     // Performance tracking
     struct Metrics {
