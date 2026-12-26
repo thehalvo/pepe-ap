@@ -201,6 +201,41 @@ TEST_F(StallProtectionTest, GearDownLandingConfigurationUsesSharedStallAoA) {
     EXPECT_NEAR(8.6, standard_sps->getAoAMargin(), 1.0e-9);
 }
 
+TEST_F(StallProtectionTest, SharedCriticalAoATracksDynamicStateAndExplicitStallOverride) {
+    RecordProperty("requirements", "FR-SP-01 SR-SP-03 DR-SP-01 PR-SP-06");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+
+    AircraftState state = createNormalAircraftState();
+    state.flap_position_deg = 15.0;
+    state.gear_down = true;
+    state.center_of_gravity_pct = 35.0;
+    state.mach_number = 0.6;
+    state.load_factor_g = 1.44;
+
+    FlightEnvelopeCalculator calculator(config_);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator.initialize());
+    const auto physical_limits = calculator.calculateLimits(state);
+    ASSERT_EQ(StatusCode::OK, standard_sps->update(state));
+    EXPECT_NEAR(physical_limits.critical_stall_aoa - state.angle_of_attack,
+                standard_sps->getAoAMargin(), 1.0e-9);
+
+    auto overridden_sps = createSPS(config_);
+    ASSERT_NE(overridden_sps, nullptr);
+    ASSERT_EQ(StatusCode::OK, overridden_sps->initialize());
+    auto* standard_overridden_sps = dynamic_cast<StandardSPS*>(overridden_sps.get());
+    ASSERT_NE(standard_overridden_sps, nullptr);
+    standard_overridden_sps->setStallAoA(15.0);
+    standard_overridden_sps->setWarningMargin(5.0);
+    standard_overridden_sps->setProtectionMargin(3.0);
+
+    const double overridden_stall_aoa =
+        calculator.calculateCriticalStallAoA(state, 15.0);
+    ASSERT_EQ(StatusCode::OK, overridden_sps->update(state));
+    EXPECT_NEAR(overridden_stall_aoa - state.angle_of_attack,
+                overridden_sps->getAoAMargin(), 1.0e-9);
+}
+
 /**
  * @test Verify approach-to-stall detection
  * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify

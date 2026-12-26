@@ -124,14 +124,15 @@ TEST_F(SPSFEPCoordinationVerificationTest, CommandConflictDetection) {
     ASSERT_EQ(verifier_->startVerification("CommandConflicts"), StatusCode::OK);
 
     // Create a situation where both systems would issue conflicting commands
-    // High AoA + Overspeed
+    // A lower SPS stall reference at the FEP operating AoA ceiling plus overspeed
     AircraftState conflict_state = normal_state_;
-    conflict_state.angle_of_attack = 15.0;   // High AoA (SPS wants nose down)
+    conflict_state.angle_of_attack = 9.0;
     conflict_state.airspeed = 350.0;         // Overspeed (FEP wants nose up)
 
-    auto standard_fep = dynamic_cast<StandardFEP*>(fep_.get());
-    ASSERT_NE(standard_fep, nullptr);
-    standard_fep->setLimit(LimitType::MAX_AOA, 18.0, 20.0);
+    auto standard_sps = dynamic_cast<StandardSPS*>(sps_.get());
+    ASSERT_NE(standard_sps, nullptr);
+    standard_sps->setStallAoA(12.0);
+    standard_sps->setProtectionMargin(4.0);
 
     ControlCommands input_commands;
     input_commands.elevator = -0.5;  // Pilot pulling up

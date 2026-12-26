@@ -638,6 +638,19 @@ TEST_F(SPSRuntimeThresholdAccuracyTest, RuntimeAccuracyCheckDuringUpdate) {
     EXPECT_LE(std::abs(sps_->getLastWarningThresholdError()), 1.0);
 }
 
+TEST_F(SPSRuntimeThresholdAccuracyTest, SharedDynamicCriticalReferenceDoesNotCreateFalseViolation) {
+    AircraftState state = createNominalState();
+    state.flap_position_deg = 15.0;
+    state.gear_extended = true;
+    state.center_of_gravity_pct = 35.0;
+    state.mach_number = 0.6;
+    state.load_factor_g = 1.44;
+
+    ASSERT_EQ(StatusCode::OK, sps_->update(state));
+    EXPECT_TRUE(sps_->isWarningThresholdAccuracyValid());
+    EXPECT_DOUBLE_EQ(0.0, sps_->getLastWarningThresholdError());
+}
+
 TEST_F(SPSRuntimeThresholdAccuracyTest, RuntimeThresholdMismatchIsDetected) {
     AircraftState state = createNominalState();
     sps_->setWarningMargin(5.0);

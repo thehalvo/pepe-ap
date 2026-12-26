@@ -389,6 +389,52 @@ TEST_F(FlightEnvelopeCalculatorTest, ConfigurationDependentStallAoAUsesSharedSch
     EXPECT_DOUBLE_EQ(7.6, flaps_30_gear_up.stick_pusher_aoa);
 }
 
+TEST_F(FlightEnvelopeCalculatorTest, CriticalStallAoAIsSharedAcrossOperatingAndPhysicalLimits) {
+    RecordProperty("requirements", "FR-FEP-02 FR-SP-01 SR-SP-03 DR-FEP-01 DR-SP-01");
+    AircraftConfiguration configuration = config_;
+    configuration.envelope_limits.max_aoa_deg.hard_limit = 25.0;
+    FlightEnvelopeCalculator calculator(configuration);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator.initialize());
+
+    AircraftState state;
+    state.flap_position_deg = 15.0;
+    state.gear_down = true;
+    state.center_of_gravity_pct = 35.0;
+    state.mach_number = 0.6;
+    state.load_factor_g = 1.44;
+
+    auto limits = calculator.calculateLimits(state);
+    EXPECT_NEAR(9.8, limits.critical_stall_aoa, 1.0e-12);
+    EXPECT_DOUBLE_EQ(limits.critical_stall_aoa, limits.max_aoa);
+    EXPECT_NEAR(6.8, limits.stick_shaker_aoa, 1.0e-12);
+    EXPECT_NEAR(7.3, limits.stick_pusher_aoa, 1.0e-12);
+
+    configuration.envelope_limits.max_aoa_deg.hard_limit = 9.5;
+    FlightEnvelopeCalculator restricted_calculator(configuration);
+    ASSERT_EQ(StatusCode::SUCCESS, restricted_calculator.initialize());
+    limits = restricted_calculator.calculateLimits(state);
+    EXPECT_NEAR(9.8, limits.critical_stall_aoa, 1.0e-12);
+    EXPECT_DOUBLE_EQ(9.5, limits.max_aoa);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, CriticalAoAUsesOneLoadForTheTurn) {
+    RecordProperty("requirements", "PR-FEP-02 PR-FEP-05 SR-SP-03");
+    AircraftState state;
+    const double clean = calculator_->calculateLimits(state).critical_stall_aoa;
+    state.attitude.roll = 60.0;
+    const double at_two_g = clean - 2.0 * (std::sqrt(2.0) - 1.0);
+    EXPECT_NEAR(calculator_->calculateLimits(state).critical_stall_aoa, at_two_g, 1.0e-12);
+    state.nz = 2.0;
+    state.load_factor_g = 3.0;
+    EXPECT_NEAR(calculator_->calculateLimits(state).critical_stall_aoa, at_two_g, 1.0e-12);
+    state.nz = 2.25;
+    EXPECT_NEAR(calculator_->calculateLimits(state).critical_stall_aoa, clean - 1.0, 1.0e-12);
+    state.normal_acceleration_valid = false;
+    EXPECT_NEAR(calculator_->calculateLimits(state).critical_stall_aoa, at_two_g, 1.0e-12);
+    state.attitude.roll = 90.0;
+    EXPECT_TRUE(std::isfinite(calculator_->calculateLimits(state).critical_stall_aoa));
+}
+
 TEST_F(FlightEnvelopeCalculatorTest, LimitValidation) {
     // Test with extreme values to trigger validation
     state_.weight_kg = 1000.0;  // Unrealistically light

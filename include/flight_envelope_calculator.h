@@ -51,6 +51,7 @@ struct DynamicEnvelopeLimits {
     Knots corner_speed;           // Corner speed (max maneuvering)
 
     // Angle of attack limits
+    Degrees critical_stall_aoa;  // Physical stall AoA after current state adjustments
     Degrees max_aoa;              // Maximum operating angle of attack
     Degrees min_aoa;              // Minimum angle of attack
     Degrees stick_shaker_aoa;     // Physical stick shaker activation angle of attack
@@ -98,6 +99,15 @@ public:
      * @return Dynamic envelope limits
      */
     DynamicEnvelopeLimits calculateLimits(const AircraftState& state) const;
+
+    /**
+     * @brief Calculate the physical critical AoA for a supplied stall reference
+     * @param state Current aircraft state
+     * @param base_stall_aoa Physical stall AoA before state adjustments
+     * @return Critical stall AoA after CG, Mach and load effects
+     */
+    Degrees calculateCriticalStallAoA(const AircraftState& state,
+                                     Degrees base_stall_aoa) const;
     
     /**
      * @brief Calculate VMO/MMO limit for given altitude

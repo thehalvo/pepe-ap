@@ -93,11 +93,15 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
         state.flap_position_deg,
         state.gear_extended || state.gear_down,
         aircraft_config_.stall_params);
-    limits.max_aoa = stall_configuration.stall_aoa_deg;
+    limits.critical_stall_aoa =
+        calculateCriticalStallAoA(state, stall_configuration.stall_aoa_deg);
+    limits.max_aoa = std::min(
+        aircraft_config_.envelope_limits.max_aoa_deg.hard_limit,
+        limits.critical_stall_aoa);
     limits.stick_shaker_aoa =
-        stall_configuration.stall_aoa_deg - stall_configuration.warning_margin_deg;
+        limits.critical_stall_aoa - stall_configuration.warning_margin_deg;
     limits.stick_pusher_aoa =
-        stall_configuration.stall_aoa_deg - stall_configuration.protection_margin_deg;
+        limits.critical_stall_aoa - stall_configuration.protection_margin_deg;
     limits.min_aoa = aircraft_config_.envelope_limits.min_aoa_deg.hard_limit;
 
     // Pitch limits (adjusted for CG and temperature effects on control effectiveness)
@@ -114,12 +118,6 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     // Adjust all limits for CG position
     limits = adjustForCG(limits, state.center_of_gravity_pct);
 
-    // The configured operating limit remains authoritative unless the current
-    // physical stall angle is more restrictive.
-    limits.max_aoa = std::min(
-        aircraft_config_.envelope_limits.max_aoa_deg.hard_limit,
-        limits.max_aoa);
-    
     // Validate limits for safety
     if (!validateLimits(limits)) {
         // Preserve the calculated configuration limits when sanity checks fail.
@@ -132,6 +130,40 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     }
     
     return limits;
+}
+
+Degrees FlightEnvelopeCalculator::calculateCriticalStallAoA(
+    const AircraftState& state, Degrees base_stall_aoa) const {
+    double critical_stall_aoa = base_stall_aoa;
+
+    double center_of_gravity_pct = state.center_of_gravity_pct;
+    if (!std::isfinite(center_of_gravity_pct) || center_of_gravity_pct == 25.0) {
+        center_of_gravity_pct = std::isfinite(state.cg_mac) && state.cg_mac > 0.0
+            ? state.cg_mac : 25.0;
+    }
+    critical_stall_aoa -= (center_of_gravity_pct - 25.0) * 0.1;
+
+    if (std::isfinite(state.mach_number) && state.mach_number > 0.4) {
+        critical_stall_aoa -= (state.mach_number - 0.4) * 5.0;
+    }
+
+    const double bank_angle = std::abs(
+        state.bank_angle != 0.0 ? state.bank_angle : state.attitude.roll);
+    const double bounded_bank_angle = std::clamp(
+        std::isfinite(bank_angle) ? bank_angle : 0.0,
+        0.0,
+        80.0);
+    const double bank_radians = bounded_bank_angle * M_PI / 180.0;
+    // A measured turn load already includes the load due to bank.
+    const double bank_load_factor = 1.0 / std::cos(bank_radians);
+    const double measured_load = state.normalLoadFactorG();
+    const double effective_load_factor = std::isfinite(measured_load)
+        ? std::max(bank_load_factor, measured_load) : bank_load_factor;
+    if (effective_load_factor > 1.0) {
+        critical_stall_aoa -= 2.0 * (std::sqrt(effective_load_factor) - 1.0);
+    }
+
+    return critical_stall_aoa;
 }
 
 Knots FlightEnvelopeCalculator::calculateVmoMmoLimit(Feet altitude_ft, double) const {
@@ -324,11 +356,6 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::adjustForCG(const DynamicEnvelop
         // Aft CG - may need to limit pitch down
         adjusted.max_pitch_down *= (1.0 - cg_deviation * 0.01);
     }
-    
-    // Adjust stall AoA for CG (aft CG reduces stall AoA)
-    adjusted.max_aoa -= cg_deviation * 0.1;
-    adjusted.stick_shaker_aoa -= cg_deviation * 0.1;
-    adjusted.stick_pusher_aoa -= cg_deviation * 0.1;
     
     return adjusted;
 }

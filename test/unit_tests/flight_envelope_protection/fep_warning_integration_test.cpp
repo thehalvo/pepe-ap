@@ -474,7 +474,7 @@ TEST_F(FEPWarningIntegrationTest, MultipleSimultaneousViolations) {
     }
     
     // Verify protection was applied appropriately
-    EXPECT_NE(protected_commands.elevator, commands.elevator);  // Pitch protection
+    EXPECT_GT(protected_commands.elevator, 0.0);  // AoA recovery must survive overspeed protection.
     EXPECT_NE(protected_commands.aileron, commands.aileron);    // Bank protection
     
     // Verify master warning coordination (AoA should take precedence)

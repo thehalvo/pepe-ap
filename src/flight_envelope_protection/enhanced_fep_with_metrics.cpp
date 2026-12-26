@@ -112,15 +112,10 @@ ControlCommands EnhancedFEPWithMetrics::protectCommands(const ControlCommands& c
         timingValidator.recordMetric("detection_time_ms", detectionTimeMs);
         
         auto intervention_start = std::chrono::steady_clock::now();
-        ControlCommands protected_commands = base_fep_->protectCommands(commands);
-        
-        // Apply VMO-5 knots overspeed prevention logic
-        double vmo = aircraft_config_.envelope_limits.max_operating_speed; // VMO from aircraft configuration
-        protected_commands = applyVMOOverspeedPrevention(protected_commands, current_state_.airspeed, vmo);
-        
-        // Validate AoA accuracy for any AoA-related protections
-        validateAoALimitProtection(protected_commands);
-        
+        // StandardFEP applies the AoA limit after overspeed recovery.
+        // The metrics wrapper must preserve that final pitch command.
+        const ControlCommands protected_commands = base_fep_->protectCommands(commands);
+
         auto intervention_time = std::chrono::steady_clock::now() - intervention_start;
         double interventionTimeMs = std::chrono::duration<double, std::milli>(intervention_time).count();
         
@@ -827,74 +822,6 @@ std::string EnhancedFEPWithMetrics::determineEnvelopeParameter(const AircraftSta
         return "none";
     }
     
-bool EnhancedFEPWithMetrics::validateAoAAccuracy(double measured_aoa, double reference_aoa) const {
-        AP_REQUIREMENT_TRACE("FEP-2.2", "Limit pitch-up commands to maintain AoA below threshold with ±0.5° accuracy");
-        
-        const double AOA_ACCURACY_TOLERANCE = 0.5; // ±0.5° per Section 4.2
-        double aoa_error = std::abs(measured_aoa - reference_aoa);
-        
-        bool accuracy_met = aoa_error <= AOA_ACCURACY_TOLERANCE;
-        
-        if (!accuracy_met) {
-            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
-                "CRITICAL: AoA accuracy violation: " + std::to_string(aoa_error) +
-                " degrees exceeds 0.5 degree requirement (Section 4.2). Measured: " +
-                std::to_string(measured_aoa) + " degrees, Reference: " + std::to_string(reference_aoa) + " degrees");
-        }
-        
-        return accuracy_met;
-    }
-    
-bool EnhancedFEPWithMetrics::checkVMOOverspeedPrevention(double current_airspeed, double vmo) const {
-        AP_REQUIREMENT_TRACE("FEP-2.3", "Initiate nose-up pitch or limiting action when speed approaches 5 knots below VMO");
-        
-        const double VMO_PREVENTION_MARGIN = 5.0; // 5 knots below VMO per Section 4.2
-        double speed_threshold = vmo - VMO_PREVENTION_MARGIN;
-        
-        bool prevention_needed = current_airspeed >= speed_threshold;
-        
-        if (prevention_needed) {
-            Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
-                "VMO overspeed prevention activated: Current speed " + std::to_string(current_airspeed) +
-                " knots >= threshold " + std::to_string(speed_threshold) + " knots (VMO 5)");
-        }
-        
-        return prevention_needed;
-    }
-    
-ControlCommands EnhancedFEPWithMetrics::applyVMOOverspeedPrevention(const ControlCommands& commands,
-                                                                    double current_airspeed, double vmo) {
-        ControlCommands protected_commands = commands;
-        
-        if (!checkVMOOverspeedPrevention(current_airspeed, vmo)) {
-            return protected_commands; // No prevention needed
-        }
-        
-        // Calculate how much we're exceeding the threshold
-        const double VMO_PREVENTION_MARGIN = 5.0;
-        double speed_threshold = vmo - VMO_PREVENTION_MARGIN;
-        double speed_excess = current_airspeed - speed_threshold;
-        
-        // Apply graduated nose-up command based on speed excess
-        double nose_up_authority = std::min(speed_excess / VMO_PREVENTION_MARGIN, 1.0); // 0 to 1 scaling
-        double max_nose_up_command = -0.3; // Maximum nose-up elevator command (negative is up)
-        
-        // Apply nose-up pitch command to reduce airspeed
-        double prevention_elevator = max_nose_up_command * nose_up_authority;
-        
-        // Take the more restrictive of original command or prevention command
-        if (prevention_elevator < protected_commands.elevator) {
-            protected_commands.elevator = prevention_elevator;
-            
-            Logger::getInstance().log(LogLevel::INFO, Subsystem::ENVELOPE_PROTECTION,
-                "VMO overspeed prevention applied: Elevator command limited to " +
-                std::to_string(prevention_elevator) + " (speed excess: " +
-                std::to_string(speed_excess) + " knots)");
-        }
-        
-        return protected_commands;
-    }
-    
 void EnhancedFEPWithMetrics::recordAccuracyMetrics() {
         if (!performance_monitor_->isMonitoringActive()) {
             return;
@@ -902,25 +829,16 @@ void EnhancedFEPWithMetrics::recordAccuracyMetrics() {
         
         AccuracyTrackingMetrics accuracy_metrics = {};
         
-        // Get reference values from aircraft configuration or flight management system
-        // For demonstration, we'll use current limits as reference points
-        auto limits = base_fep_->getLimits();
-        double reference_aoa = 0.0;
         double reference_airspeed = 0.0;
-        
-        // Find AoA and airspeed limits for reference
-        for (const auto& limit : limits) {
+        for (const auto& limit : base_fep_->getLimits()) {
             if (limit.type == LimitType::MAX_AOA) {
-                reference_aoa = limit.hard_limit - 1.0; // 1° below hard limit as reference
+                accuracy_metrics.aoa_accuracy_error_degrees =
+                    std::max(0.0, current_state_.angle_of_attack - limit.hard_limit);
             } else if (limit.type == LimitType::MAX_SPEED) {
-                reference_airspeed = limit.hard_limit - 10.0; // 10 knots below VMO as reference
+                reference_airspeed = limit.hard_limit - 10.0;
             }
         }
-        
-        // Validate AoA accuracy with formal ±0.5° requirement
-        bool aoa_accuracy_valid = validateAoAAccuracy(current_state_.angle_of_attack, reference_aoa);
-        accuracy_metrics.aoa_accuracy_error_degrees = std::abs(current_state_.angle_of_attack - reference_aoa);
-        
+
         // Calculate other accuracy errors
         accuracy_metrics.airspeed_accuracy_error_knots = std::abs(current_state_.airspeed - reference_airspeed);
         accuracy_metrics.bank_angle_accuracy_error_degrees = std::abs(current_state_.bank_angle);
@@ -935,7 +853,8 @@ void EnhancedFEPWithMetrics::recordAccuracyMetrics() {
         accuracy_metrics.max_load_factor_error = accuracy_metrics.load_factor_accuracy_error_g;
         
         // Check if AoA accuracy requirement is violated
-        if (!aoa_accuracy_valid) {
+        if (accuracy_metrics.aoa_accuracy_error_degrees >
+            aircraft_config_.envelope_limits.aoa_control_accuracy_deg) {
             Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
                 "AoA accuracy requirement violation detected during engagement");
         }
@@ -1139,32 +1058,6 @@ std::string EnhancedFEPWithMetrics::generateCertificationTimingReport() const {
     
 bool EnhancedFEPWithMetrics::isCertificationCompliant() const {
     return timing_stats_.compliance_rate == 1.0 && certification_violations_.empty();
-}
-
-void EnhancedFEPWithMetrics::validateAoALimitProtection(const ControlCommands& protected_commands) {
-    auto limits = base_fep_->getLimits();
-
-    for (const auto& limit : limits) {
-        if ((limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA) &&
-            (limit.approaching || limit.exceeding)) {
-
-            double expected_aoa_change = -protected_commands.elevator * 5.0;
-            double expected_aoa = current_state_.angle_of_attack + expected_aoa_change;
-
-            double target_aoa = (limit.type == LimitType::MAX_AOA) ?
-                limit.hard_limit - 1.0 : limit.hard_limit + 1.0;
-
-            bool accuracy_valid = validateAoAAccuracy(expected_aoa, target_aoa);
-
-            if (!accuracy_valid) {
-                Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
-                    "AoA protection accuracy concern: Expected AoA " + std::to_string(expected_aoa) +
-                    " degrees may not meet 0.5 degree accuracy requirement (target: " + std::to_string(target_aoa) + " degrees)");
-            }
-
-            break;
-        }
-    }
 }
 
 std::unique_ptr<EnhancedFEPWithMetrics> createEnhancedFEPWithMetrics(

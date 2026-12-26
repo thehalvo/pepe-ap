@@ -65,16 +65,12 @@ private:
     void checkAndActivateEnvelopeWarnings(const AircraftState& state);
     bool detectEnvelopeExceedance(const AircraftState& state) const;
     std::string determineEnvelopeParameter(const AircraftState& state) const;
-    bool validateAoAAccuracy(double measured_aoa, double reference_aoa) const;
-    bool checkVMOOverspeedPrevention(double current_airspeed, double vmo) const;
-    ControlCommands applyVMOOverspeedPrevention(const ControlCommands& commands, double current_airspeed, double vmo);
     void recordAccuracyMetrics();
     void validateCertificationTiming(double detection_time_ms, double intervention_time_ms, double total_time_ms, const std::string& envelope_param);
     void recordCertificationViolation(const std::string& requirement_id, const std::string& requirement_desc, double measured_value, double required_value, const std::string& context);
     void updateCertificationTimingStatistics(double detection_time_ms, double intervention_time_ms, double total_time_ms);
     std::string generateCertificationTimingReport() const;
     bool isCertificationCompliant() const;
-    void validateAoALimitProtection(const ControlCommands& protected_commands);
 
     AircraftConfiguration aircraft_config_;
     std::shared_ptr<FlightEnvelopeProtection> base_fep_;

@@ -1511,34 +1511,9 @@ double StandardSPS::calculateStallAoA(const AircraftState& state) const {
     // Use flight envelope calculator for configuration-based calculations
     if (envelope_calculator_) {
         DynamicEnvelopeLimits limits = envelope_calculator_->calculateLimits(state);
-        
-        // Get configuration-adjusted stall AoA
-        double stall_aoa = base_stall_aoa_;
-
-        if (state.weight_kg > 0.0 && aircraft_config_.mtow_kg > 0.0) {
-            const double weight_fraction = state.weight_kg / aircraft_config_.mtow_kg;
-            stall_aoa += weight_fraction - 0.85;
-        }
-
-        if (state.cg_mac > 0.0) {
-            stall_aoa += (0.25 - state.cg_mac / 100.0) * 2.0;
-        }
-
-        if (state.mach_number > 0.4) {
-            stall_aoa -= (state.mach_number - 0.4) * 5.0;
-        }
-
-        if (state.load_factor_g > 1.0) {
-            stall_aoa -= 2.0 * (std::sqrt(state.load_factor_g) - 1.0);
-        }
-
-        const double bank_angle = std::abs(
-            state.bank_angle != 0.0 ? state.bank_angle : state.attitude.roll);
-        if (bank_angle > 15.0) {
-            const double bank_radians = bank_angle * M_PI / 180.0;
-            const double effective_load = 1.0 / std::cos(bank_radians);
-            stall_aoa -= 2.0 * (std::sqrt(effective_load) - 1.0);
-        }
+        double stall_aoa = stall_aoa_overridden_
+            ? envelope_calculator_->calculateCriticalStallAoA(state, base_stall_aoa_)
+            : limits.critical_stall_aoa;
         
         // Apply ice contamination adjustments if present
         if (ice_contamination_factor_ > 0.0) {
@@ -5410,10 +5385,25 @@ bool StandardSPS::validateWarningThresholdAccuracy(const AircraftState& state) {
     // Calculate the stall AoA for current configuration and conditions
     double stall_aoa = calculateStallAoA(state);
 
-    // Use the aircraft configuration as the specified threshold reference.
-    // The computed threshold uses the effective values applied by the runtime logic.
+    double specified_stall_aoa = current_config_data_.stall_aoa_deg;
+    if (envelope_calculator_) {
+        const DynamicEnvelopeLimits limits = envelope_calculator_->calculateLimits(state);
+        specified_stall_aoa = limits.critical_stall_aoa;
+
+        if (ice_contamination_factor_ > 0.0) {
+            specified_stall_aoa =
+                applyIceContaminationAdjustments(specified_stall_aoa, limits.vstall_current).first;
+        }
+    }
+    if (thrust_asymmetry_factor_ > 0.0) {
+        specified_stall_aoa -= thrust_asymmetry_factor_ * 2.0;
+    }
+
+    // The reference follows the current shared physical stall schedule and its
+    // configured warning margin. Explicit SPS overrides remain observable as
+    // deviations in the computed threshold.
     const double base_warning_threshold =
-        base_stall_aoa_ - aircraft_config_.stall_params.warning_margin_deg;
+        specified_stall_aoa - current_config_data_.warning_margin_deg;
     last_specified_warning_threshold_deg_ = base_warning_threshold;
     last_computed_warning_threshold_deg_ = stall_aoa - warning_margin_;
 

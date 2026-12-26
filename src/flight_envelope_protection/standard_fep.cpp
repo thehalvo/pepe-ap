@@ -778,6 +778,10 @@ void StandardFEP::refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limi
         if (custom_limit != custom_limit_overrides_.end()) {
             limit.soft_limit = custom_limit->second.soft_limit;
             limit.hard_limit = custom_limit->second.hard_limit;
+            if (limit.type == LimitType::MAX_AOA) {
+                limit.hard_limit = std::min(dynamic_limits.max_aoa, limit.hard_limit);
+                limit.soft_limit = std::min(limit.hard_limit, limit.soft_limit);
+            }
         } else {
             switch (limit.type) {
                 case LimitType::MIN_SPEED:
@@ -1515,10 +1519,14 @@ void StandardFEP::setLimit(LimitType type, double soft_limit, double hard_limit)
                           [type](const auto& limit) { return limit.type == type; });
     
     if (it != limits_.end()) {
-        // Update the limits
+        custom_limit_overrides_[type] = {soft_limit, hard_limit};
+        if (type == LimitType::MAX_AOA) {
+            const auto dynamic_limits = envelope_calculator_->calculateLimits(current_state_);
+            hard_limit = std::min(dynamic_limits.max_aoa, hard_limit);
+            soft_limit = std::min(hard_limit, soft_limit);
+        }
         it->soft_limit = soft_limit;
         it->hard_limit = hard_limit;
-        custom_limit_overrides_[type] = {soft_limit, hard_limit};
     }
 }
 

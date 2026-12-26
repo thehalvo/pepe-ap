@@ -830,6 +830,62 @@ TEST_F(FlightEnvelopeProtectionTest, AoAAccuracyValidation) {
     check_pitch_limit(10.8, true);
 }
 
+TEST_F(FlightEnvelopeProtectionTest, CriticalAoALimitsBoundCommandsAtTheBoundary) {
+    RecordProperty("requirements", "FR-FEP-02 FR-FEP-06 PR-FEP-02 DR-FEP-01");
+    AircraftConfiguration operating_config;
+    operating_config.stall_params.base_stall_aoa_deg = 14.5;
+    operating_config.envelope_limits.max_aoa_deg.hard_limit = 10.0;
+    StandardFEP operating_fep(operating_config);
+    ASSERT_EQ(StatusCode::OK, operating_fep.initialize());
+    operating_fep.setDynamicMarginsEnabled(false);
+    operating_fep.setLimit(LimitType::MAX_AOA, 7.0, 15.0);
+
+    auto operating_limits = operating_fep.getLimits();
+    auto operating_aoa_limit = std::find_if(
+        operating_limits.begin(), operating_limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(operating_aoa_limit, operating_limits.end());
+    EXPECT_DOUBLE_EQ(10.0, operating_aoa_limit->hard_limit);
+    EXPECT_DOUBLE_EQ(7.0, operating_aoa_limit->soft_limit);
+
+    AircraftConfiguration stall_config = operating_config;
+    stall_config.envelope_limits.max_aoa_deg.hard_limit = 15.0;
+    stall_config.stall_params.base_stall_aoa_deg = 11.5;
+    StandardFEP stall_fep(stall_config);
+    ASSERT_EQ(StatusCode::OK, stall_fep.initialize());
+    stall_fep.setDynamicMarginsEnabled(false);
+    stall_fep.setLimit(LimitType::MAX_AOA, 8.0, 14.0);
+
+    AircraftState state = createNormalAircraftState();
+    state.angle_of_attack = 11.0;
+    ASSERT_EQ(StatusCode::OK, stall_fep.update(state));
+    auto limits = stall_fep.getLimits();
+    auto aoa_limit = std::find_if(
+        limits.begin(), limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(aoa_limit, limits.end());
+    EXPECT_DOUBLE_EQ(11.5, aoa_limit->hard_limit);
+
+    const ControlCommands climb = createClimbCommands();
+    const auto protected_near_boundary = stall_fep.protectCommands(climb);
+    EXPECT_GT(protected_near_boundary.elevator, climb.elevator);
+    EXPECT_GE(protected_near_boundary.elevator, -0.05);
+
+    state.angle_of_attack = 11.5;
+    ASSERT_EQ(StatusCode::OK, stall_fep.update(state));
+    const auto protected_at_boundary = stall_fep.protectCommands(climb);
+    EXPECT_GE(protected_at_boundary.elevator, 0.0);
+
+    stall_fep.setLimit(LimitType::MAX_AOA, 7.0, 8.0);
+    limits = stall_fep.getLimits();
+    aoa_limit = std::find_if(
+        limits.begin(), limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(aoa_limit, limits.end());
+    EXPECT_DOUBLE_EQ(8.0, aoa_limit->hard_limit);
+    EXPECT_DOUBLE_EQ(7.0, aoa_limit->soft_limit);
+}
+
 // Test combined AoA accuracy and VMO overspeed prevention
 TEST_F(FlightEnvelopeProtectionTest, CombinedAoAAndVMOProtection) {
     // This test verifies that both AoA accuracy validation and VMO-5 prevention
