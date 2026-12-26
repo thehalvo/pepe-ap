@@ -775,8 +775,11 @@ void StandardFEP::refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limi
                     limit.hard_limit = dynamic_limits.max_speed;
                     break;
                 case LimitType::MAX_AOA:
-                    limit.soft_limit = dynamic_limits.stick_shaker_aoa - adaptive_margins.max_aoa_warning_margin_deg;
                     limit.hard_limit = dynamic_limits.max_aoa;
+                    limit.soft_limit = std::min({
+                        aircraft_config_.envelope_limits.max_aoa_deg.soft_limit,
+                        dynamic_limits.stick_shaker_aoa,
+                        limit.hard_limit - adaptive_margins.max_aoa_warning_margin_deg});
                     break;
                 case LimitType::MIN_AOA:
                     limit.soft_limit = dynamic_limits.min_aoa + adaptive_margins.min_aoa_warning_margin_deg;

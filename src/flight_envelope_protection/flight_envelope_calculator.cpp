@@ -91,9 +91,10 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     double base_stall_aoa = aircraft_config_.stall_params.base_stall_aoa_deg;
     double flap_aoa_increase = state.flap_position_deg *
         aircraft_config_.flight_envelope_params.flap_aoa_increment_deg_per_flap_degree;
-    limits.max_aoa = base_stall_aoa + flap_aoa_increase;
-    limits.stick_shaker_aoa = limits.max_aoa - aircraft_config_.stall_params.warning_margin_deg;
-    limits.stick_pusher_aoa = limits.max_aoa - aircraft_config_.stall_params.protection_margin_deg;
+    const double physical_stall_aoa = base_stall_aoa + flap_aoa_increase;
+    limits.max_aoa = physical_stall_aoa;
+    limits.stick_shaker_aoa = physical_stall_aoa - aircraft_config_.stall_params.warning_margin_deg;
+    limits.stick_pusher_aoa = physical_stall_aoa - aircraft_config_.stall_params.protection_margin_deg;
     limits.min_aoa = aircraft_config_.envelope_limits.min_aoa_deg.hard_limit;
 
     // Pitch limits (adjusted for CG and temperature effects on control effectiveness)
@@ -109,6 +110,12 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     
     // Adjust all limits for CG position
     limits = adjustForCG(limits, state.center_of_gravity_pct);
+
+    // The configured operating limit remains authoritative unless the current
+    // physical stall angle is more restrictive.
+    limits.max_aoa = std::min(
+        aircraft_config_.envelope_limits.max_aoa_deg.hard_limit,
+        static_cast<double>(limits.max_aoa));
     
     // Validate limits for safety
     if (!validateLimits(limits)) {

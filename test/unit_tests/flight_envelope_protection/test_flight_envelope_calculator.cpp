@@ -12,6 +12,7 @@ protected:
         config_ = AircraftConfiguration(AircraftType::GENERIC_NARROW_BODY);
         config_.mass_kg = 65000.0;  // 65 tonnes
         config_.wing_area_m2 = 125.0;
+        config_.stall_params.base_stall_aoa_deg = 14.5;
         
         // Create calculator
         calculator_ = std::make_unique<FlightEnvelopeCalculator>(config_);
@@ -149,9 +150,13 @@ TEST_F(FlightEnvelopeCalculatorTest, CenterOfGravityEffects) {
     state_.center_of_gravity_pct = 35.0;  // Aft CG
     auto limits_aft = calculator_->calculateLimits(state_);
     
-    // Aft CG should reduce stall AoA
-    EXPECT_LT(limits_aft.max_aoa, limits_fwd.max_aoa);
-    
+    // The configured operating limit remains the same while physical stall
+    // thresholds respond to CG.
+    EXPECT_DOUBLE_EQ(10.0, limits_fwd.max_aoa);
+    EXPECT_DOUBLE_EQ(10.0, limits_aft.max_aoa);
+    EXPECT_LT(limits_aft.stick_shaker_aoa, limits_fwd.stick_shaker_aoa);
+    EXPECT_LT(limits_aft.stick_pusher_aoa, limits_fwd.stick_pusher_aoa);
+
     // Forward CG should reduce pitch up authority
     EXPECT_LT(limits_fwd.max_pitch_up, limits_aft.max_pitch_up);
 }
@@ -281,17 +286,33 @@ TEST_F(FlightEnvelopeCalculatorTest, BankAngleLimitsWithConfiguration) {
 
 TEST_F(FlightEnvelopeCalculatorTest, SafetyMargins) {
     auto limits = calculator_->calculateLimits(state_);
-    
-    // Check that stick shaker activates before stall
-    EXPECT_LT(limits.stick_shaker_aoa, limits.max_aoa);
-    EXPECT_LT(limits.stick_pusher_aoa, limits.max_aoa);
-    
-    // Check proper ordering
+
+    EXPECT_DOUBLE_EQ(10.0, limits.max_aoa);
+    EXPECT_DOUBLE_EQ(14.5, config_.stall_params.base_stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(11.5, limits.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(12.5, limits.stick_pusher_aoa);
     EXPECT_LT(limits.stick_shaker_aoa, limits.stick_pusher_aoa);
+    EXPECT_LT(limits.stick_pusher_aoa, config_.stall_params.base_stall_aoa_deg);
     
     // Check minimum speed has proper margin above stall
     double margin = limits.min_speed / limits.vstall_current;
     EXPECT_NEAR(1.3, margin, 0.05);  // Should be approximately 1.3 * Vs
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, MoreRestrictivePhysicalStallCapsOperatingAoA) {
+    RecordProperty("requirements", "FR-FEP-02 DR-FEP-01");
+    AircraftConfiguration restrictive_config = config_;
+    restrictive_config.stall_params.base_stall_aoa_deg = 11.5;
+    state_.center_of_gravity_pct = 45.0;
+
+    FlightEnvelopeCalculator restrictive_calculator(restrictive_config);
+    ASSERT_EQ(StatusCode::SUCCESS, restrictive_calculator.initialize());
+
+    const auto limits = restrictive_calculator.calculateLimits(state_);
+
+    EXPECT_DOUBLE_EQ(9.5, limits.max_aoa);
+    EXPECT_DOUBLE_EQ(6.5, limits.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(7.5, limits.stick_pusher_aoa);
 }
 
 TEST_F(FlightEnvelopeCalculatorTest, LimitValidation) {

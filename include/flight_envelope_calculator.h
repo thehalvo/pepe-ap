@@ -51,10 +51,10 @@ struct DynamicEnvelopeLimits {
     Knots corner_speed;           // Corner speed (max maneuvering)
 
     // Angle of attack limits
-    Degrees max_aoa;              // Maximum angle of attack
+    Degrees max_aoa;              // Maximum operating angle of attack
     Degrees min_aoa;              // Minimum angle of attack
-    Degrees stick_shaker_aoa;     // Stick shaker activation AoA
-    Degrees stick_pusher_aoa;     // Stick pusher activation AoA
+    Degrees stick_shaker_aoa;     // Physical stick shaker activation angle of attack
+    Degrees stick_pusher_aoa;     // Physical stick pusher activation angle of attack
 
     // Pitch limits
     Degrees max_pitch_up;         // Maximum pitch up angle

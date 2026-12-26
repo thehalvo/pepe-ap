@@ -335,7 +335,6 @@ TEST_F(FlightEnvelopeProtectionTest, MaximumAoAProtection) {
     // Create climb commands
     ControlCommands original_cmds = createClimbCommands();
     
-    // Set the AoA above the maximum limit (StandardFEP sets MAX_AOA.hard_limit = 15.0)
     state.angle_of_attack = 16.0;
     
     // Update with high AoA state
@@ -796,64 +795,36 @@ TEST_F(FlightEnvelopeProtectionTest, VMOOverspeedPrevention) {
  * @requirement [PR-FEP-02] Limit pitch-up commands with accuracy of +/- 0.5 degrees AoA
  */
 TEST_F(FlightEnvelopeProtectionTest, AoAAccuracyValidation) {
-    // This test verifies the formal AoA accuracy requirement per DO-178C Section 4.2
-    
-    // Test 1: AoA within ±0.5° tolerance (should pass validation)
+    RecordProperty("requirements", "FR-FEP-02 FR-FEP-05 PR-FEP-02");
     AircraftState state = createNormalAircraftState();
-    state.angle_of_attack = 14.7; // Just below max AoA limit (15.0)
-    
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
-    
-    // Create commands that approach the AoA limit
-    ControlCommands original_cmds = createClimbCommands();
-    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
-    
-    // With accurate AoA, protection should work normally
-    // If AoA protection is triggered, verify it's within accuracy bounds
-    auto limits = fep->getLimits();
-    auto max_aoa_limit = std::find_if(limits.begin(), limits.end(),
-                                    [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
-    
-    ASSERT_NE(max_aoa_limit, limits.end());
-    
-    if (max_aoa_limit->approaching) {
-        // Calculate expected AoA accuracy
-        double aoa_error = std::abs(state.angle_of_attack - max_aoa_limit->soft_limit);
-        
-        // For approaching limits, should be monitoring accuracy
-        // This is more of a integration test - the actual validation happens
-        // inside the enhanced FEP implementation
-        EXPECT_TRUE(aoa_error >= 0.0); // Basic sanity check
-    }
-    
-    // Test 2: AoA at the hard limit (should trigger protection with accuracy validation)
-    state.angle_of_attack = 15.0; // At max AoA hard limit
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
-    
-    protected_cmds = fep->protectCommands(original_cmds);
-    
-    // Protection should be active
-    EXPECT_TRUE(fep->isProtectionActive());
-    
-    // Elevator should be modified to reduce AoA
-    EXPECT_GT(protected_cmds.elevator, original_cmds.elevator);
-    
-    // Test 3: AoA exceeding the hard limit (maximum protection)
-    state.angle_of_attack = 15.8; // Exceeding max AoA by 0.8°
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
-    
-    protected_cmds = fep->protectCommands(original_cmds);
-    
-    // Should apply strong nose-down protection
-    EXPECT_GT(protected_cmds.elevator, 0.1); // Significant nose-down command
-    
-    // Verify the exceeding flag is set
-    limits = fep->getLimits();
-    max_aoa_limit = std::find_if(limits.begin(), limits.end(),
-                                [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
-    
-    ASSERT_NE(max_aoa_limit, limits.end());
-    EXPECT_TRUE(max_aoa_limit->exceeding);
+    const ControlCommands climb = createClimbCommands();
+
+    const auto check_pitch_limit = [&](double aoa, bool exceeding) {
+        SCOPED_TRACE(aoa);
+        state.angle_of_attack = aoa;
+        ASSERT_EQ(fep->update(state), StatusCode::OK);
+        const auto limits = fep->getLimits();
+        const auto limit = std::find_if(limits.begin(), limits.end(), [](const auto& entry) {
+            return entry.type == LimitType::MAX_AOA;
+        });
+        ASSERT_NE(limit, limits.end());
+        ASSERT_DOUBLE_EQ(10.0, limit->hard_limit);
+        EXPECT_TRUE(limit->approaching);
+        EXPECT_EQ(exceeding, limit->exceeding);
+        EXPECT_TRUE(fep->isProtectionActive());
+        const auto commands = fep->protectCommands(climb);
+        EXPECT_GT(commands.elevator, climb.elevator);
+        if (aoa >= limit->hard_limit) {
+            EXPECT_GE(commands.elevator, 0.0);
+        }
+        if (exceeding) {
+            EXPECT_GT(commands.elevator, 0.1);
+        }
+    };
+
+    check_pitch_limit(9.7, false);
+    check_pitch_limit(10.0, false);
+    check_pitch_limit(10.8, true);
 }
 
 // Test combined AoA accuracy and VMO overspeed prevention
@@ -864,8 +835,8 @@ TEST_F(FlightEnvelopeProtectionTest, CombinedAoAAndVMOProtection) {
     AircraftState state = createNormalAircraftState();
     
     // Create a scenario where both AoA and airspeed are approaching limits
-    state.angle_of_attack = 14.8; // Near max AoA (15.0)
-    state.airspeed = 266.0;       // Above VMO-5 threshold (270-5=265)
+    state.angle_of_attack = 9.8;
+    state.airspeed = 346.0;
     
     EXPECT_EQ(fep->update(state), StatusCode::OK);
     
@@ -891,11 +862,10 @@ TEST_F(FlightEnvelopeProtectionTest, CombinedAoAAndVMOProtection) {
     ASSERT_NE(max_aoa_limit, limits.end());
     ASSERT_NE(max_speed_limit, limits.end());
     
-    // At least one should be approaching or exceeding
-    bool aoa_active = max_aoa_limit->approaching || max_aoa_limit->exceeding;
-    bool speed_active = max_speed_limit->approaching || max_speed_limit->exceeding;
-    
-    EXPECT_TRUE(aoa_active || speed_active);
+    EXPECT_TRUE(max_aoa_limit->approaching);
+    EXPECT_FALSE(max_aoa_limit->exceeding);
+    EXPECT_TRUE(max_speed_limit->approaching);
+    EXPECT_FALSE(max_speed_limit->exceeding);
 }
 
 // Test accuracy validation error conditions
@@ -905,7 +875,7 @@ TEST_F(FlightEnvelopeProtectionTest, AoAAccuracyErrorConditions) {
     // would require sensor fusion and reference value comparison
     
     AircraftState state = createNormalAircraftState();
-    state.angle_of_attack = 15.0; // At max AoA limit
+    state.angle_of_attack = 10.0;
     
     EXPECT_EQ(fep->update(state), StatusCode::OK);
     

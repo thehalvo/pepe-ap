@@ -299,6 +299,64 @@ TEST_F(FEPConfigurationChangeInterfaceTest, WeightChangeAffectsLimits) {
     EXPECT_NE(initial_current.weight_kg, final_current.weight_kg);
 }
 
+TEST_F(FEPConfigurationChangeInterfaceTest, MaximumAoATracksOperatingAndPhysicalLimits) {
+    RecordProperty("requirements", "FR-FEP-02 DR-FEP-01");
+    AircraftConfiguration aoa_config =
+        AircraftConfigurationManager::getInstance().getConfiguration();
+    aoa_config.stall_params.base_stall_aoa_deg = 11.5;
+
+    StandardFEP aoa_fep(aoa_config);
+    ASSERT_EQ(aoa_fep.initialize(), StatusCode::OK);
+
+    AircraftState state;
+    state.airspeed = 200.0;
+    state.altitude = 10000.0;
+    state.weight = aoa_config.mass_kg;
+    state.weight_kg = aoa_config.mass_kg;
+    state.center_of_gravity_pct = 25.0;
+    state.angle_of_attack = 5.0;
+    state.gear_extended = false;
+    state.gear_down = false;
+    ASSERT_EQ(aoa_fep.update(state), StatusCode::OK);
+
+    const auto expect_aoa_limits = [&](double soft, double hard, bool approaching, bool exceeding) {
+        const auto limits = aoa_fep.getLimits();
+        const auto aoa = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MAX_AOA;
+        });
+        ASSERT_NE(aoa, limits.end());
+        EXPECT_DOUBLE_EQ(soft, aoa->soft_limit);
+        EXPECT_DOUBLE_EQ(hard, aoa->hard_limit);
+        EXPECT_EQ(approaching, aoa->approaching);
+        EXPECT_EQ(exceeding, aoa->exceeding);
+    };
+    expect_aoa_limits(7.0, 10.0, false, false);
+
+    state.angle_of_attack = 9.0;
+    ASSERT_EQ(aoa_fep.update(state), StatusCode::OK);
+    expect_aoa_limits(7.0, 10.0, true, false);
+
+    state.angle_of_attack = 10.1;
+    ASSERT_EQ(aoa_fep.update(state), StatusCode::OK);
+    expect_aoa_limits(7.0, 10.0, true, true);
+
+    aoa_fep.setDynamicMarginsEnabled(false);
+    state.angle_of_attack = 5.0;
+    ASSERT_EQ(aoa_fep.update(state), StatusCode::OK);
+
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+    config_data.flaps_extended = false;
+    config_data.flap_position_deg = 0.0;
+    config_data.flap_detent = 0;
+    config_data.gear_extended = false;
+    config_data.gear_locked = false;
+    config_data.weight_kg = aoa_config.mass_kg;
+    config_data.cg_position_pct = 45.0;
+    ASSERT_EQ(aoa_fep.onAircraftConfigurationChange(config_data), StatusCode::OK);
+
+    expect_aoa_limits(6.5, 9.5, false, false);
+}
+
 TEST_F(FEPConfigurationChangeInterfaceTest, GearInTransitTracked) {
     AircraftConfigurationChangeData config_data = createValidConfigData();
     config_data.gear_extended = false;
