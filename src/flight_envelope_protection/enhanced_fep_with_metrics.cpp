@@ -27,6 +27,11 @@ EnhancedFEPWithMetrics::EnhancedFEPWithMetrics(const AircraftConfiguration& conf
 }
 
 StatusCode EnhancedFEPWithMetrics::initialize() {
+        {
+            std::lock_guard<std::mutex> lock(certification_mutex_);
+            reported_timing_event_ids_.fill(0);
+        }
+
         AP_REQUIREMENT_TRACE("FEP-1.1", "Initialize continuous monitoring of speed, AoA, bank, and pitch angles");
         AP_REQUIREMENT_TRACE("FEP-3.1", "Initialize DAL A software for envelope protection with MC/DC coverage");
         
@@ -99,17 +104,17 @@ ControlCommands EnhancedFEPWithMetrics::protectCommands(const ControlCommands& c
         VALIDATE_FCC_TIMING("EnhancedFEPWithMetrics", "protectCommands");
         auto timingValidator = TimingValidation::getInstance().createValidator("EnhancedFEPWithMetrics", "protectCommands");
         
-        auto start_time = std::chrono::steady_clock::now();
         timingValidator.recordPhase("envelope_protection_start");
         
         // Detect envelope exceedance with timing validation
         auto detection_start = std::chrono::steady_clock::now();
-        bool envelopeExceeded = detectEnvelopeExceedance(current_state_);
+        detectEnvelopeExceedance(current_state_);
         auto detection_time = std::chrono::steady_clock::now() - detection_start;
         double detectionTimeMs = std::chrono::duration<double, std::milli>(detection_time).count();
         
         timingValidator.recordPhase("envelope_detection_complete");
         timingValidator.recordMetric("detection_time_ms", detectionTimeMs);
+        last_detection_phase_ms_.store(detectionTimeMs, std::memory_order_relaxed);
         
         auto intervention_start = std::chrono::steady_clock::now();
         // StandardFEP applies the AoA limit after overspeed recovery.
@@ -121,6 +126,7 @@ ControlCommands EnhancedFEPWithMetrics::protectCommands(const ControlCommands& c
         
         timingValidator.recordPhase("envelope_protection_complete");
         timingValidator.recordMetric("intervention_time_ms", interventionTimeMs);
+        last_intervention_phase_ms_.store(interventionTimeMs, std::memory_order_relaxed);
         
         // Check if any protection was applied
         bool protection_applied = isProtectionApplied(commands, protected_commands);
@@ -162,47 +168,11 @@ ControlCommands EnhancedFEPWithMetrics::protectCommands(const ControlCommands& c
             }
         }
         
-        // Calculate total response time (detection + intervention)
-        auto total_time = std::chrono::steady_clock::now() - start_time;
-        double totalResponseTimeMs = std::chrono::duration<double, std::milli>(total_time).count();
-        
-        timingValidator.recordMetric("total_response_time_ms", totalResponseTimeMs);
-        
-        // Validate FEP intervention timing per DO-178C Section 4.2 (≤ 200ms)
-        std::string envelopeParam = determineEnvelopeParameter(current_state_);
-        VALIDATE_FEP_INTERVENTION(envelopeParam, detectionTimeMs, interventionTimeMs);
-        
-        // Formal certification validation for 200ms timing requirement
-        validateCertificationTiming(detectionTimeMs, interventionTimeMs, totalResponseTimeMs, envelopeParam);
-        
-        // DR-FEP-03: Record timing compliance to FDR
-        bool meets200msRequirement = (totalResponseTimeMs <= 200.0);
-        if (fdr_logger_ && fdr_logger_->isHealthy() && protection_applied) {
-            fdr_logger_->recordTimingCompliance(
-                detectionTimeMs,
-                interventionTimeMs,
-                totalResponseTimeMs,
-                meets200msRequirement);
-        }
-
-        if (totalResponseTimeMs > 200.0) {
-            Logger::getInstance().log(LogLevel::ERROR, Subsystem::ENVELOPE_PROTECTION,
-                "CRITICAL: FEP intervention timing violation: " + std::to_string(totalResponseTimeMs) +
-                "ms exceeds 200ms requirement (Section 4.2)");
-
-            // Record formal certification violation
-            recordCertificationViolation("FEP-1.2", "200ms intervention timing",
-                                        totalResponseTimeMs, 200.0, envelopeParam);
-        }
-
         if (detectionTimeMs > 50.0) {
             Logger::getInstance().log(LogLevel::WARNING, Subsystem::ENVELOPE_PROTECTION,
                 "FEP detection timing concern: " + std::to_string(detectionTimeMs) +
                 "ms may be too slow for timely intervention");
         }
-        
-        // Update certification timing statistics
-        updateCertificationTimingStatistics(detectionTimeMs, interventionTimeMs, totalResponseTimeMs);
         
         return protected_commands;
     }
@@ -214,6 +184,72 @@ void EnhancedFEPWithMetrics::setEnabled(bool enabled) {
             // End monitoring if FEP is disabled
             performance_monitor_->endProtectionMonitoring();
         }
+    }
+
+uint16_t EnhancedFEPWithMetrics::getLastAppliedProtectionLimitMask() const {
+        return base_fep_->getLastAppliedProtectionLimitMask();
+    }
+
+std::pair<size_t, size_t> EnhancedFEPWithMetrics::getTimingComplianceStats() const {
+        return base_fep_->getTimingComplianceStats();
+    }
+
+double EnhancedFEPWithMetrics::getLastAoAControlErrorDegrees() const {
+    return base_fep_->getLastAoAControlErrorDegrees();
+}
+
+double EnhancedFEPWithMetrics::getLastResponseTimeMs() const {
+        return base_fep_->getLastResponseTimeMs();
+    }
+
+FEPInterventionDeliveryToken EnhancedFEPWithMetrics::getInterventionDeliveryToken(
+    uint16_t limit_mask) const {
+        return base_fep_->getInterventionDeliveryToken(limit_mask);
+    }
+
+void EnhancedFEPWithMetrics::recordInterventionDeliveryAttempt(
+    const FEPInterventionDeliveryToken& token,
+    TimePoint attempted_at,
+    bool accepted) {
+    base_fep_->recordInterventionDeliveryAttempt(token, attempted_at, accepted);
+    if (!accepted) return;
+
+    const auto evidence = base_fep_->getInterventionTimingEvidence();
+    static constexpr const char* limit_names[FEP_LIMIT_TYPE_COUNT] = {
+        "minimum speed", "maximum speed", "maximum angle of attack",
+        "minimum angle of attack", "maximum bank angle", "maximum pitch up",
+        "maximum pitch down", "maximum load factor", "minimum load factor"};
+    const double detection = last_detection_phase_ms_.load(std::memory_order_relaxed);
+    const double intervention = last_intervention_phase_ms_.load(std::memory_order_relaxed);
+    for (size_t index = 0; index < FEP_LIMIT_TYPE_COUNT; ++index) {
+        const auto& record = evidence.latest_by_limit[index];
+        if (!record.delivered || record.delivered_at != attempted_at ||
+            record.event_id != token.event_ids[index] ||
+            (token.limit_mask & (1U << index)) == 0U) {
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(certification_mutex_);
+            if (record.event_id == reported_timing_event_ids_[index]) continue;
+            reported_timing_event_ids_[index] = record.event_id;
+            validateCertificationTiming(detection, intervention, record.response_time_ms,
+                                        limit_names[index]);
+            updateCertificationTimingStatistics(detection, intervention, record.response_time_ms);
+            if (record.timing_violation) {
+                recordCertificationViolation(
+                    "PR-FEP-01", "Protection delivery exceeded the response deadline",
+                    record.response_time_ms, evidence.budget_ms, limit_names[index]);
+            }
+        }
+        if (fdr_logger_ && fdr_logger_->isHealthy()) {
+            fdr_logger_->recordTimingCompliance(
+                detection, intervention, record.response_time_ms, !record.timing_violation);
+        }
+    }
+}
+
+FEPInterventionTimingEvidence EnhancedFEPWithMetrics::getInterventionTimingEvidence() const {
+        return base_fep_->getInterventionTimingEvidence();
     }
     
 bool EnhancedFEPWithMetrics::isEnabled() const {
@@ -334,7 +370,10 @@ std::string EnhancedFEPWithMetrics::generateComprehensiveReport() const {
         report << "\n";
         
         // Formal certification timing report
-        report << generateCertificationTimingReport();
+        {
+            std::lock_guard<std::mutex> lock(certification_mutex_);
+            report << generateCertificationTimingReport();
+        }
         report << "\n";
         
         // Safety allocation report
@@ -1001,11 +1040,17 @@ std::string EnhancedFEPWithMetrics::generateCertificationTimingReport() const {
         
         // Overall compliance summary
         report << "COMPLIANCE SUMMARY:\n";
-        report << "Total Timing Validations: " << total_timing_validations_ << "\n";
-        report << "Compliant Validations: " << compliant_timing_validations_ << "\n";
-        report << "Non-Compliant Validations: " << non_compliant_timing_validations_ << "\n";
-        report << "Compliance Rate: " << (timing_stats_.compliance_rate * 100.0) << "%\n";
-        report << "DAL A Requirement Met: " << (timing_stats_.compliance_rate == 1.0 ? "YES" : "NO") << "\n\n";
+        const auto timing = base_fep_->getInterventionTimingEvidence();
+        report << "Delivered interventions: " << timing.delivered_events << "\n";
+        report << "Awaiting delivery: " << timing.pending_events << "\n";
+        report << "Deadline misses: " << timing.timing_violations << "\n";
+        if (timing.evaluated_events > 0) {
+            const double rate = 1.0 - static_cast<double>(timing.timing_violations) /
+                                      timing.evaluated_events;
+            report << "Compliance Rate: " << rate * 100.0 << "%\n\n";
+        } else {
+            report << "No completed timing evaluations\n\n";
+        }
         
         // Timing statistics
         report << "TIMING STATISTICS:\n";
@@ -1057,7 +1102,10 @@ std::string EnhancedFEPWithMetrics::generateCertificationTimingReport() const {
     }
     
 bool EnhancedFEPWithMetrics::isCertificationCompliant() const {
-    return timing_stats_.compliance_rate == 1.0 && certification_violations_.empty();
+    const auto timing = base_fep_->getInterventionTimingEvidence();
+    std::lock_guard<std::mutex> lock(certification_mutex_);
+    return timing.delivered_events > 0 && timing.pending_events == 0 &&
+           timing.timing_violations == 0 && certification_violations_.empty();
 }
 
 std::unique_ptr<EnhancedFEPWithMetrics> createEnhancedFEPWithMetrics(

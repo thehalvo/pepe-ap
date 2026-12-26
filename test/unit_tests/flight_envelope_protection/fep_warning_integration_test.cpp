@@ -475,6 +475,9 @@ TEST_F(FEPWarningIntegrationTest, MultipleSimultaneousViolations) {
     
     // Verify protection was applied appropriately
     EXPECT_GT(protected_commands.elevator, 0.0);  // AoA recovery must survive overspeed protection.
+    const auto applied = enhanced_fep_->getLastAppliedProtectionLimitMask();
+    EXPECT_NE(applied & interventionLimitBit(LimitType::MAX_AOA), 0U);
+    EXPECT_EQ(applied & interventionLimitBit(LimitType::MAX_SPEED), 0U);
     EXPECT_NE(protected_commands.aileron, commands.aileron);    // Bank protection
     
     // Verify master warning coordination (AoA should take precedence)

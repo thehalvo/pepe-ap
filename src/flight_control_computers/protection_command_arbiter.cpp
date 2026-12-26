@@ -199,6 +199,8 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         return result;
     }
 
+    const double base_elevator = result.commands.elevator;
+    const double base_aileron = result.commands.aileron;
     ControlCommands fep_commands = result.commands;
     ProtectionAuthority fep_authority;
     if (fep_coordinator) {
@@ -302,7 +304,6 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     } else if (selected_fep) {
         result.source = ProtectionCommandSource::FLIGHT_ENVELOPE;
     }
-
     result.protection_active = fep_authority.status.active ||
                                sps_authority.status.active;
     if (!commandsAreFinite(result.commands)) {
@@ -310,6 +311,21 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     }
     result.command_limited = limitCommands(result.commands) ||
                              result.command_limited;
+    if (fep && fep_changed) {
+        // Only credit an applied limit when its correction survived arbitration.
+        const auto applied = fep->getLastAppliedProtectionLimitMask();
+        constexpr auto bank = interventionLimitBit(LimitType::MAX_BANK_ANGLE);
+        if (result.commands.elevator != base_elevator &&
+            result.commands.elevator == fep_commands.elevator) {
+            result.fep_intervention_limit_mask |= applied & ~bank;
+        }
+        const double roll_delta = result.commands.aileron - base_aileron;
+        if (roll_delta * (fep_commands.aileron - base_aileron) > 0.0 &&
+            (result.commands.aileron == fep_commands.aileron ||
+             result.commands.aileron * fep_commands.aileron > 0.0)) {
+            result.fep_intervention_limit_mask |= applied & bank;
+        }
+    }
     return result;
 }
 

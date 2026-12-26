@@ -640,6 +640,38 @@ ControlCommands SafetyAllocatedFEP::protectCommands(const ControlCommands& comma
     return protected_commands;
 }
 
+std::pair<size_t, size_t> SafetyAllocatedFEP::getTimingComplianceStats() const {
+    return base_fep_->getTimingComplianceStats();
+}
+
+double SafetyAllocatedFEP::getLastAoAControlErrorDegrees() const {
+    return base_fep_->getLastAoAControlErrorDegrees();
+}
+
+double SafetyAllocatedFEP::getLastResponseTimeMs() const {
+    return base_fep_->getLastResponseTimeMs();
+}
+
+uint16_t SafetyAllocatedFEP::getLastAppliedProtectionLimitMask() const {
+    return base_fep_->getLastAppliedProtectionLimitMask();
+}
+
+FEPInterventionDeliveryToken SafetyAllocatedFEP::getInterventionDeliveryToken(
+    uint16_t limit_mask) const {
+    return base_fep_->getInterventionDeliveryToken(limit_mask);
+}
+
+void SafetyAllocatedFEP::recordInterventionDeliveryAttempt(
+    const FEPInterventionDeliveryToken& token,
+    TimePoint attempted_at,
+    bool accepted) {
+    base_fep_->recordInterventionDeliveryAttempt(token, attempted_at, accepted);
+}
+
+FEPInterventionTimingEvidence SafetyAllocatedFEP::getInterventionTimingEvidence() const {
+    return base_fep_->getInterventionTimingEvidence();
+}
+
 void SafetyAllocatedFEP::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     base_fep_->setEnabled(enabled);

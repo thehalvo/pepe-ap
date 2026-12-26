@@ -3,6 +3,7 @@
 #include "flight_envelope_calculator.h"
 #include "aircraft_configuration.h"
 #include <chrono>
+#include <cmath>
 #include <vector>
 #include <numeric>
 
@@ -238,9 +239,11 @@ TEST_F(FEPDynamicTimingTest, TimingStatisticsCollection) {
     // Get timing compliance statistics
     auto [violations, total] = fep_->getTimingComplianceStats();
     
-    // Should have no violations
+    // Protection calculations alone do not establish successful actuator delivery.
     EXPECT_EQ(0, violations) << "Timing violations detected";
-    EXPECT_EQ(10, total) << "Incorrect intervention count";
+    EXPECT_EQ(0, total) << "Computation cycles were counted as delivered interventions";
+    EXPECT_EQ(0U, fep_->getInterventionTimingEvidence().delivered_events);
+    EXPECT_TRUE(std::isnan(fep_->getLastResponseTimeMs()));
 }
 
 /**

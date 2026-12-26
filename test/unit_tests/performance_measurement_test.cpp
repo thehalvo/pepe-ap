@@ -5,6 +5,7 @@
 #include <random>
 #include "performance_measurement_tools.h"
 #include "autopilot_performance_metrics.h"
+#include "flight_envelope_protection.h"
 #include "timing_analysis_tools.h"
 
 class PerformanceMeasurementTest : public ::testing::Test {
@@ -309,6 +310,50 @@ TEST_F(PerformanceMeasurementTest, AutopilotPerformanceMetrics) {
     
     EXPECT_FALSE(compliant);
     EXPECT_FALSE(violations.empty());
+}
+
+TEST_F(PerformanceMeasurementTest, FEPReportsTheOriginalSampleThroughDeliveryOnce) {
+    RecordProperty("requirements", "PR-FEP-01 VR-FEP-04");
+    auto fep = std::make_shared<ap::StandardFEP>(ap::AircraftConfiguration{});
+    ASSERT_EQ(fep->initialize(), ap::StatusCode::OK);
+    ap::AircraftState state;
+    state.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.oldest_contributing_sample = state.timestamp - std::chrono::milliseconds(225);
+    state.airspeed = 250.0;
+    state.angle_of_attack = 4.0;
+    state.attitude.roll = 45.0;
+    ASSERT_EQ(fep->update(state), ap::StatusCode::OK);
+    ap::ControlCommands commands;
+    commands.valid = true;
+    commands.aileron = 0.5;
+    fep->protectCommands(commands);
+    const auto token = fep->getInterventionDeliveryToken(fep->getLastAppliedProtectionLimitMask());
+    ASSERT_NE(token.limit_mask, 0U);
+
+    ap::AutopilotPerformanceMetrics metrics;
+    metrics.registerFEP(fep);
+    metrics.startMeasurement();
+    metrics.recordCycle();
+    const auto pending = metrics.getFEPMetrics();
+    EXPECT_EQ(pending.pendingInterventions, 1U);
+    EXPECT_EQ(pending.interventionCount, 0U);
+    EXPECT_FALSE(std::isfinite(pending.interventionTiming));
+    EXPECT_FALSE(pending.meetsTimingRequirements);
+
+    const auto accepted = std::chrono::steady_clock::now();
+    fep->recordInterventionDeliveryAttempt(token, accepted, true);
+    metrics.recordCycle();
+    metrics.stopMeasurement();
+    const auto profile = metrics.getCurrentProfile();
+    const double elapsed = std::chrono::duration<double, std::milli>(
+        accepted - state.oldest_contributing_sample).count();
+    EXPECT_DOUBLE_EQ(profile.sensorToProtectionResponseLatency, elapsed);
+    EXPECT_DOUBLE_EQ(profile.fepMetrics.interventionTiming, elapsed);
+    EXPECT_EQ(profile.fepMetrics.pendingInterventions, 0U);
+    EXPECT_EQ(profile.fepMetrics.interventionCount, 1U);
+    EXPECT_EQ(profile.fepMetrics.timingViolations, 1U);
+    EXPECT_FALSE(profile.fepMetrics.meetsTimingRequirements);
 }
 
 // Test performance report generation

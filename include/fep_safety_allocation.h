@@ -247,6 +247,17 @@ public:
     StatusCode initialize() override;
     StatusCode update(const AircraftState& state) override;
     ControlCommands protectCommands(const ControlCommands& commands) override;
+    std::pair<size_t, size_t> getTimingComplianceStats() const override;
+    double getLastResponseTimeMs() const override;
+    double getLastAoAControlErrorDegrees() const override;
+    uint16_t getLastAppliedProtectionLimitMask() const override;
+    FEPInterventionDeliveryToken getInterventionDeliveryToken(
+        uint16_t limit_mask) const override;
+    void recordInterventionDeliveryAttempt(
+        const FEPInterventionDeliveryToken& token,
+        TimePoint attempted_at,
+        bool accepted) override;
+    FEPInterventionTimingEvidence getInterventionTimingEvidence() const override;
     void setEnabled(bool enabled) override;
     bool isEnabled() const override;
     bool isProtectionActive() const override;

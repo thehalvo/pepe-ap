@@ -20,6 +20,7 @@ enum class ProtectionCommandSource : uint8_t {
 
 struct ProtectionCommandArbitrationResult {
     ControlCommands commands{};
+    uint16_t fep_intervention_limit_mask = 0;
     ProtectionCommandSource source = ProtectionCommandSource::CONTROL_LAW;
     bool command_valid = true;
     bool protection_active = false;

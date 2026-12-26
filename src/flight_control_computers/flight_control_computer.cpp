@@ -3106,6 +3106,9 @@ void FlightControlComputer::controlLoop() {
             !memory_protection_failure_handled_) {
             if (input_current(control_start)) {
                 last_backup_airspeed_timestamp_ = {};
+                if (sensor_data.state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE) {
+                    sensor_data.state.oldest_contributing_sample = sensor_data.timestamp;
+                }
                 protection = updateProtectionSystems(sensor_data.state, event_cycle);
                 if (!protection.complete) {
                     healthy_ = false;
@@ -3192,9 +3195,13 @@ void FlightControlComputer::controlLoop() {
         if (runtime_checkpoint() && !actuator_dispatcher_->timedOut() &&
             safe_request && !memory_protection_failure_handled_) {
             if (trusted_state) safe_state_manager_->update(sensor_data);
-            commands = trusted_state
-                ? safeActuatorCommands(sensor_data.state, protection, event_cycle)
-                : control_surface_mixer_->convertSafeStateCommands(safe_state_behavior_.commands);
+            if (trusted_state) {
+                commands = safeActuatorCommands(sensor_data.state, protection, event_cycle);
+            } else {
+                protection.intervention_delivery_token = {};
+                commands = control_surface_mixer_->convertSafeStateCommands(
+                    safe_state_behavior_.commands);
+            }
         }
 
         const auto control_end = steady_clock::now();
@@ -3208,6 +3215,8 @@ void FlightControlComputer::controlLoop() {
             ? FCCActuatorSource::SAFE_STATE : FCCActuatorSource::CHANNEL_VOTE;
         const uint32_t channel_mask = safe_request ? 0U : vote.contributors;
         const auto deadline = std::min(cycle_budget.deadline(), watchdog_limit);
+        bool actuator_send_attempted = false;
+        TimePoint fep_intervention_attempt_time{};
         const auto commit_permitted = [&]() {
             if (!actuator_dispatcher_->permitted(deadline)) return false;
             const bool safe_state_now = timing_violation_latched_.load(std::memory_order_acquire) ||
@@ -3232,10 +3241,12 @@ void FlightControlComputer::controlLoop() {
                     ? std::optional<int>{vote.failover_count}
                     : std::nullopt;
             if (commands.valid && (safe_request || director_current())) {
+                actuator_send_attempted = true;
                 result = actuator_dispatcher_->send(commands, sensor_data.state,
                     trusted_state, source, channel_mask,
                     software_failover_count, event_cycle,
                     commit_permitted);
+                fep_intervention_attempt_time = std::chrono::steady_clock::now();
             }
             if (result.failed && runtime_checkpoint()) {
                 healthy_ = false;
@@ -3279,6 +3290,8 @@ void FlightControlComputer::controlLoop() {
                 accepted.command_time = result.command_time;
                 accepted.accepted_at = actuator_sent;
                 accepted.valid_until = actuator_sent + milliseconds(FCC_WATCHDOG_TIMEOUT_MS);
+                accepted.fep_intervention_token =
+                    protection.intervention_delivery_token;
                 if (!safe_request) {
                     accepted.input_sequence = vote.input_sequence;
                     accepted.sample_time = sensor_data_timestamp;
@@ -3297,6 +3310,14 @@ void FlightControlComputer::controlLoop() {
                 autopilot_commands_ = {};
                 control_commands_ = {};
             }
+        }
+        if (actuator_send_attempted && protection.fep &&
+            protection.intervention_delivery_token.limit_mask != 0U) {
+            const bool delivery_acknowledged = actuator_sent != TimePoint{};
+            protection.fep->recordInterventionDeliveryAttempt(
+                protection.intervention_delivery_token,
+                delivery_acknowledged ? actuator_sent : fep_intervention_attempt_time,
+                delivery_acknowledged);
         }
         if (!runtime_checkpoint()) report_cycle_budget_overrun(steady_clock::now());
 
@@ -3736,10 +3757,16 @@ void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id) {
 ControlCommands FlightControlComputer::applyProtectionCommands(
     const ControlCommands& commands, const AircraftState& state,
     CycleProtection& protection, uint32_t cycle_id) {
+    protection.intervention_delivery_token = {};
     const auto arbitration = protection_command_arbiter_.arbitrate(
         commands, state, protection.fep.get(), protection.sps.get(),
         protection.coordinator.get(), true);
     if (arbitration.command_valid && arbitration.commands.valid) {
+        if (protection.fep && arbitration.fep_intervention_limit_mask != 0U) {
+            protection.intervention_delivery_token =
+                protection.fep->getInterventionDeliveryToken(
+                    arbitration.fep_intervention_limit_mask);
+        }
         return arbitration.commands;
     }
 

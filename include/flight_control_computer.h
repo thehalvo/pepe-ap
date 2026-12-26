@@ -66,6 +66,7 @@ struct FCCActuatorDelivery {
     TimePoint command_time{};
     TimePoint accepted_at{};
     TimePoint valid_until{};
+    FEPInterventionDeliveryToken fep_intervention_token{};
 };
 
 struct FCCProtectedSensorMemory {
@@ -1501,6 +1502,7 @@ private:
         std::shared_ptr<FlightEnvelopeProtection> fep;
         std::shared_ptr<StallProtectionSystem> sps;
         std::shared_ptr<FCCFEPCoordinationModule> coordinator;
+        FEPInterventionDeliveryToken intervention_delivery_token{};
         bool complete = false;
     };
 

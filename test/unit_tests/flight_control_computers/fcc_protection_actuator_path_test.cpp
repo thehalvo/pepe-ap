@@ -267,6 +267,8 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
     EXPECT_GT(elevator_command->command.position, 10.0);
     EXPECT_NEAR(elevator_command->command.position,
                 actuator->lastCommand().position, 1e-9);
+    const auto timing_evidence = fep->getInterventionTimingEvidence();
+    EXPECT_EQ(timing_evidence.delivered_events, 0U);
 }
 
 static SensorData createAoAProtectionSample(double angle_of_attack) {
@@ -531,6 +533,26 @@ TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAUsesFEPWithoutAutopilotOrS
     EXPECT_TRUE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
     EXPECT_FALSE(fep->getProtectionStatus(LimitType::MIN_SPEED).active);
     expectPitchDownOnBothElevators(*actuator_manager);
+    const auto aoa_index = static_cast<size_t>(LimitType::MAX_AOA);
+    auto timing_evidence = fep->getInterventionTimingEvidence();
+    const auto evidence_deadline = std::chrono::steady_clock::now() +
+                                   std::chrono::milliseconds(50);
+    while (!timing_evidence.latest_by_limit[aoa_index].delivered &&
+           std::chrono::steady_clock::now() < evidence_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        timing_evidence = fep->getInterventionTimingEvidence();
+    }
+    const auto& aoa_timing = timing_evidence.latest_by_limit[aoa_index];
+    EXPECT_TRUE(aoa_timing.delivered);
+    EXPECT_EQ(aoa_timing.detected_at, onset);
+    EXPECT_LE(aoa_timing.delivered_at, delivery.accepted_at);
+    if (aoa_timing.delivered_at == delivery.accepted_at) {
+        EXPECT_EQ(aoa_timing.event_id, delivery.fep_intervention_token.event_ids[aoa_index]);
+    }
+    EXPECT_GE(aoa_timing.response_time_ms, 0.0);
+    EXPECT_LE(aoa_timing.response_time_ms, timing_evidence.budget_ms);
+    EXPECT_NE(aoa_timing.event_id, 0U);
+    EXPECT_EQ(timing_evidence.delivered_events, 1U);
     const auto vote = fcc->getAutopilotCommands();
     const auto commands = fcc->getControlCommands();
     ASSERT_EQ(fcc->stop(), StatusCode::OK);
@@ -753,6 +775,13 @@ static void checkConnectedBankRecovery(
     EXPECT_DOUBLE_EQ(unprotected_aileron, requested_aileron);
     EXPECT_DOUBLE_EQ(pilot_aileron, requested_aileron);
     EXPECT_NEAR(commands.aileron, expected_aileron, 1e-9);
+    if (requested_aileron != expected_aileron) {
+        const auto bank_index = static_cast<size_t>(LimitType::MAX_BANK_ANGLE);
+        const auto record = fep->getInterventionTimingEvidence().latest_by_limit[bank_index];
+        EXPECT_TRUE(record.delivered);
+        EXPECT_LE(record.delivered_at, delivery.accepted_at);
+        EXPECT_LE(record.response_time_ms, 200.0);
+    }
 }
 
 TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringStallProtection) {
@@ -777,6 +806,115 @@ TEST(FCCProtectionActuatorPathTest, ConnectedFCCTransmitsUnchangedBankRecoveryFo
             std::make_shared<FixedAileronSPS>(config, -correction),
             40.0 * direction, correction, correction);
     }
+}
+
+TEST(FCCProtectionActuatorPathTest, FEPDeliveryTimingKeepsOriginAcrossFailureAndDelay) {
+    RecordProperty("requirements", "PR-FEP-01 VR-FEP-04");
+    AircraftConfiguration config;
+    StandardFEP fep(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+
+    auto sensor_data = createAoAProtectionSample(21.0);
+    sensor_data.airspeed_knots = sensor_data.state.airspeed = 250.0;
+    const auto detection_time = std::chrono::steady_clock::now() -
+                               std::chrono::milliseconds(500);
+    sensor_data.timestamp = detection_time;
+    sensor_data.state.timestamp = std::chrono::steady_clock::now();
+    sensor_data.state.oldest_contributing_sample = sensor_data.timestamp;
+    ASSERT_EQ(fep.update(sensor_data.state), StatusCode::OK);
+
+    ControlCommands requested;
+    requested.elevator = -0.6;
+    requested.valid = true;
+    fep.protectCommands(requested);
+    const uint16_t applied_limits = fep.getLastAppliedProtectionLimitMask();
+    const auto aoa_index = static_cast<size_t>(LimitType::MAX_AOA);
+    const uint16_t aoa_bit = static_cast<uint16_t>(1U << aoa_index);
+    ASSERT_NE(applied_limits & aoa_bit, 0U);
+    const auto first_token = fep.getInterventionDeliveryToken(applied_limits);
+    ASSERT_NE(first_token.event_ids[aoa_index], 0U);
+
+    sensor_data.state.timestamp = std::chrono::steady_clock::now();
+    sensor_data.state.oldest_contributing_sample = sensor_data.state.timestamp;
+    ASSERT_EQ(fep.update(sensor_data.state), StatusCode::OK);
+    fep.protectCommands(requested);
+    const auto repeated_token = fep.getInterventionDeliveryToken(
+        fep.getLastAppliedProtectionLimitMask());
+    EXPECT_EQ(repeated_token.event_ids[aoa_index], first_token.event_ids[aoa_index]);
+
+    fep.recordInterventionDeliveryAttempt(
+        repeated_token, std::chrono::steady_clock::now(), false);
+    auto evidence = fep.getInterventionTimingEvidence();
+    EXPECT_EQ(evidence.delivered_events, 0U);
+    EXPECT_EQ(evidence.failed_delivery_attempts, 1U);
+    EXPECT_TRUE(std::isnan(fep.getLastResponseTimeMs()));
+    EXPECT_EQ(evidence.pending_events, 1U);
+
+    const auto successful_delivery = std::chrono::steady_clock::now();
+    fep.recordInterventionDeliveryAttempt(
+        repeated_token, successful_delivery, true);
+    evidence = fep.getInterventionTimingEvidence();
+    const auto& aoa_timing = evidence.latest_by_limit[aoa_index];
+    EXPECT_EQ(aoa_timing.detected_at, detection_time);
+    EXPECT_TRUE(aoa_timing.delivered);
+    EXPECT_EQ(aoa_timing.failed_delivery_attempts, 1U);
+    EXPECT_GT(aoa_timing.response_time_ms, evidence.budget_ms);
+    EXPECT_EQ(evidence.delivered_events, 1U);
+    EXPECT_EQ(evidence.timing_violations, 1U);
+    EXPECT_EQ(evidence.evaluated_events, 1U);
+    EXPECT_EQ(fep.getTimingComplianceStats(),
+              (std::make_pair(static_cast<size_t>(1), static_cast<size_t>(1))));
+    EXPECT_DOUBLE_EQ(fep.getLastResponseTimeMs(), aoa_timing.response_time_ms);
+
+    auto recovered = createAoAProtectionSample(3.0);
+    recovered.airspeed_knots = recovered.state.airspeed = 250.0;
+    ASSERT_EQ(fep.update(recovered.state), StatusCode::OK);
+    sensor_data.state.timestamp = std::chrono::steady_clock::now();
+    sensor_data.state.oldest_contributing_sample = sensor_data.state.timestamp;
+    ASSERT_EQ(fep.update(sensor_data.state), StatusCode::OK);
+    fep.protectCommands(requested);
+    const auto rearmed = fep.getInterventionDeliveryToken(fep.getLastAppliedProtectionLimitMask());
+    ASSERT_NE(rearmed.event_ids[aoa_index], 0U);
+    EXPECT_NE(rearmed.event_ids[aoa_index], first_token.event_ids[aoa_index]);
+    fep.recordInterventionDeliveryAttempt(first_token, std::chrono::steady_clock::now(), true);
+    EXPECT_EQ(fep.getInterventionTimingEvidence().pending_events, 1U);
+    fep.recordInterventionDeliveryAttempt(rearmed, std::chrono::steady_clock::now(), true);
+    EXPECT_EQ(fep.getInterventionTimingEvidence().delivered_events, 2U);
+}
+
+TEST(FCCProtectionActuatorPathTest, FEPDeliveryAtBudgetBoundaryIsCompliant) {
+    RecordProperty("requirements", "PR-FEP-01 VR-FEP-04");
+    AircraftConfiguration config;
+    StandardFEP fep(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    auto sensor_data = createAoAProtectionSample(21.0);
+    sensor_data.airspeed_knots = sensor_data.state.airspeed = 250.0;
+    const auto detection_time = std::chrono::steady_clock::now();
+    sensor_data.state.timestamp = detection_time;
+    ASSERT_EQ(fep.update(sensor_data.state), StatusCode::OK);
+
+    ControlCommands requested;
+    requested.elevator = -0.6;
+    requested.valid = true;
+    fep.protectCommands(requested);
+    const auto token = fep.getInterventionDeliveryToken(
+        fep.getLastAppliedProtectionLimitMask());
+    const auto aoa_index = static_cast<size_t>(LimitType::MAX_AOA);
+    ASSERT_NE(token.event_ids[aoa_index], 0U);
+
+    const auto delivery_time = detection_time + std::chrono::milliseconds(200);
+    std::this_thread::sleep_until(delivery_time);
+    fep.recordInterventionDeliveryAttempt(token, delivery_time, true);
+
+    const auto evidence = fep.getInterventionTimingEvidence();
+    const auto& aoa_timing = evidence.latest_by_limit[aoa_index];
+    ASSERT_TRUE(aoa_timing.delivered);
+    EXPECT_DOUBLE_EQ(aoa_timing.response_time_ms, 200.0);
+    EXPECT_FALSE(aoa_timing.timing_violation);
+    EXPECT_EQ(evidence.timing_violations, 0U);
+    EXPECT_EQ(evidence.evaluated_events, 1U);
+    EXPECT_EQ(fep.getTimingComplianceStats(),
+              (std::make_pair(static_cast<size_t>(0), static_cast<size_t>(1))));
 }
 
 TEST(FCCProtectionActuatorPathTest, NormalOperationKeepsUnchangedAileronCommand) {

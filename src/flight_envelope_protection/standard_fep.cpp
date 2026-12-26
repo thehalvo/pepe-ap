@@ -292,10 +292,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       degraded_mode_controller_(std::make_unique<FEPDegradedModeController>(config)),
       pitch_authority_enforcer_(std::make_unique<PitchAuthorityReserveEnforcer>(config)),
       pitch_authority_enforcement_enabled_(true),
-      max_response_time_ms_(0),
-      last_response_time_ms_(std::numeric_limits<double>::quiet_NaN()),
       last_aoa_control_error_deg_(std::numeric_limits<double>::quiet_NaN()),
-      timing_violations_(0), total_interventions_(0),
       stick_shaker_(std::move(stick_shaker)), visual_warnings_active_(false),
       overspeed_warning_active_(false),
       vmo_protection_active_(false),
@@ -499,9 +496,9 @@ StatusCode StandardFEP::initialize() {
     
     // Reset timing tracking
     last_update_time_ = std::chrono::steady_clock::now();
-    max_response_time_ms_ = 0;
-    last_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     last_aoa_control_error_deg_ = std::numeric_limits<double>::quiet_NaN();
+    intervention_timing_ = {};
+    last_applied_protection_limit_mask_ = 0;
     overspeed_warning_active_ = false;
     vmo_protection_active_ = false;
     recovery_monitor_active_ = false;
@@ -937,12 +934,42 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         current_state_.vstall_current = dynamic_limits.vstall_current;
     }
 
+    TimePoint detection_time = update_start_time;
+    if (state.oldest_contributing_sample != TimePoint{} &&
+        state.oldest_contributing_sample <= update_start_time &&
+        (state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+         state.oldest_contributing_sample <= state.timestamp)) {
+        detection_time = state.oldest_contributing_sample;
+    } else if (state.timestamp != TimePoint{} && state.timestamp <= update_start_time) {
+        detection_time = state.timestamp;
+    }
+
     refreshDynamicLimits(dynamic_limits);
     for (auto& limit : limits_) {
         bool was_approaching = limit.approaching;
         bool was_exceeding = limit.exceeding;
         
         updateLimit(limit, current_state_);
+        auto& record = intervention_timing_.latest_by_limit[static_cast<size_t>(limit.type)];
+        const bool exceeding = enabled_ && limit.exceeding;
+        if (exceeding && !record.active) {
+            record = {};
+            record.event_id = next_intervention_event_id_++;
+            record.detected_at = detection_time;
+            record.active = true;
+            ++intervention_timing_.detected_events;
+        }
+        // A later sample must not erase an undelivered deadline miss on recovery.
+        const auto observed_until = exceeding ? update_start_time : detection_time;
+        if (record.active && !record.delivered && !record.timing_violation &&
+            std::chrono::duration<double, std::milli>(
+                observed_until - record.detected_at).count() > intervention_timing_.budget_ms) {
+            record.timing_violation = true;
+            ++intervention_timing_.timing_violations;
+            ++intervention_timing_.evaluated_events;
+        }
+        record.active = exceeding;
+
         if (!fep_warning_coordinator_ && stick_shaker_ && limit.type == LimitType::MAX_AOA) {
             if (updateStickShaker(current_state_, limit) != StatusCode::OK) {
                 AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Stick shaker request failed");
@@ -1013,9 +1040,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         "Apply final FEP limits and overrides to autopilot control commands");
 
     std::unique_lock<std::mutex> lock(mutex_);
-    
-    // Record start time for DO-178C Section 4.2 certification timing (200ms requirement)
-    auto start_time = std::chrono::steady_clock::now();
+    last_applied_protection_limit_mask_ = 0;
     
     if (!enabled_) {
         return commands; // FEP is disabled, return original commands
@@ -1030,12 +1055,11 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     
     // Use enhanced intervention logic if available
     ControlCommands protected_commands = commands;
-    InterventionCommand intervention_result;
     std::vector<LimitType> applied_protection_limits;
 
     if (intervention_logic_) {
         // Apply enhanced intervention logic
-        intervention_result = intervention_logic_->applyIntervention(commands, current_state_, limits_);
+        const auto intervention_result = intervention_logic_->applyIntervention(commands, current_state_, limits_);
         protected_commands = intervention_result.modified;
         applied_protection_limits = intervention_result.limits_applied;
 
@@ -1043,7 +1067,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         if (!intervention_logic_->meetsTimingRequirement()) {
             auto stats = intervention_logic_->getInterventionStats();
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
-                        "FEP intervention timing violations: " + std::to_string(stats.first) + "/" + std::to_string(stats.second));
+                        "FEP command computation overruns: " + std::to_string(stats.first) + "/" + std::to_string(stats.second));
         }
     }
 
@@ -1180,18 +1204,6 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     applyPitchAngleProtections(protected_commands, current_state_, &applied_protection_limits);
     applyAoAProtections(protected_commands, current_state_, &applied_protection_limits);
 
-    // Record response time for DO-178C certification
-    auto end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time);
-    const double response_time_ms =
-        std::chrono::duration<double, std::milli>(end_time - start_time).count();
-    last_response_time_ms_ = response_time_ms;
-    
-    // Update maximum response time
-    if (duration.count() > max_response_time_ms_) {
-        max_response_time_ms_ = duration.count();
-    }
-    
     // Check if protection was actually applied
     bool protection_applied = isProtectionApplied(commands, protected_commands);
 
@@ -1222,36 +1234,33 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         }
     }
 
-    if (intervention_logic_) {
-        // Enhanced timing tracking is handled by intervention logic
-        if (protection_applied) {
-            // Additional validation for AoA accuracy if needed
-            if (std::find(intervention_result.limits_enforced.begin(),
-                         intervention_result.limits_enforced.end(),
-                         LimitType::MAX_AOA) != intervention_result.limits_enforced.end()) {
-                validateAoAControlAccuracy(commands, protected_commands);
-            }
+    // A later safeguard can replace a pitch correction with an opposing one.
+    const double pitch_delta = protected_commands.elevator - commands.elevator;
+    for (const auto type : applied_protection_limits) {
+        bool applied = false;
+        switch (type) {
+            case LimitType::MAX_BANK_ANGLE:
+                applied = protected_commands.aileron != commands.aileron;
+                break;
+            case LimitType::MIN_SPEED:
+            case LimitType::MAX_AOA:
+            case LimitType::MAX_PITCH_UP:
+            case LimitType::MAX_LOAD_FACTOR:
+                applied = pitch_delta > 0.0;
+                break;
+            case LimitType::MAX_SPEED:
+            case LimitType::MIN_AOA:
+            case LimitType::MAX_PITCH_DOWN:
+            case LimitType::MIN_LOAD_FACTOR:
+                applied = pitch_delta < 0.0;
+                break;
         }
-    } else {
-        // Legacy timing tracking
-        if (protection_applied || isProtectionActiveUnlocked()) {
-            total_interventions_++;
-
-            // DO-178C Section 4.2: 200ms intervention timing requirement enforcement
-            if (duration.count() > 200) {
-                timing_violations_++;
-
-                // Log critical certification violation
-                std::cout << "CRITICAL: FEP intervention timing violation: " << duration.count()
-                          << "ms exceeds 200ms requirement (DO-178C Section 4.2). Violations: "
-                          << timing_violations_.load() << "/" << total_interventions_.load() << std::endl;
-            }
-
-            // Validate AoA control accuracy if AoA protection was applied
-            validateAoAControlAccuracy(commands, protected_commands);
-        }
+        if (applied) last_applied_protection_limit_mask_ |= interventionLimitBit(type);
     }
-    
+    if (protection_applied || isProtectionActiveUnlocked()) {
+        validateAoAControlAccuracy(commands, protected_commands);
+    }
+
     protected_commands.elevator = std::max(-1.0, std::min(1.0, protected_commands.elevator));
     protected_commands.aileron = std::max(-1.0, std::min(1.0, protected_commands.aileron));
     protected_commands.rudder = std::max(-1.0, std::min(1.0, protected_commands.rudder));
@@ -1262,6 +1271,12 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
 void StandardFEP::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
+    if (!enabled_) {
+        last_applied_protection_limit_mask_ = 0;
+        for (auto& record : intervention_timing_.latest_by_limit) {
+            record.active = false;
+        }
+    }
     if (!enabled_ && stick_shaker_) {
         if (fep_warning_coordinator_) {
             fep_warning_coordinator_->coordinateStickShaker({}, current_state_);
@@ -2272,14 +2287,93 @@ StatusCode StandardFEP::setVMOOverspeedMargin(double margin_knots) {
 }
 
 std::pair<size_t, size_t> StandardFEP::getTimingComplianceStats() const {
-    if (intervention_logic_) {
-        return intervention_logic_->getInterventionStats();
-    }
-    return std::make_pair(timing_violations_.load(), total_interventions_.load());
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {static_cast<size_t>(intervention_timing_.timing_violations),
+            static_cast<size_t>(intervention_timing_.evaluated_events)};
 }
 
 double StandardFEP::getLastResponseTimeMs() const {
-    return last_response_time_ms_.load();
+    std::lock_guard<std::mutex> lock(mutex_);
+    return intervention_timing_.latest_response_time_ms;
+}
+
+uint16_t StandardFEP::getLastAppliedProtectionLimitMask() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_applied_protection_limit_mask_;
+}
+
+FEPInterventionDeliveryToken StandardFEP::getInterventionDeliveryToken(
+    uint16_t limit_mask) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    FEPInterventionDeliveryToken token;
+    for (size_t index = 0; index < FEP_LIMIT_TYPE_COUNT; ++index) {
+        const uint16_t bit = static_cast<uint16_t>(1U << index);
+        const auto& record = intervention_timing_.latest_by_limit[index];
+        if ((limit_mask & bit) != 0U && record.active && !record.delivered &&
+            record.event_id != 0) {
+            token.limit_mask |= bit;
+            token.event_ids[index] = record.event_id;
+        }
+    }
+    return token;
+}
+
+void StandardFEP::recordInterventionDeliveryAttempt(
+    const FEPInterventionDeliveryToken& token,
+    TimePoint attempted_at,
+    bool accepted) {
+    if (attempted_at == TimePoint{} || attempted_at > std::chrono::steady_clock::now()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t index = 0; index < FEP_LIMIT_TYPE_COUNT; ++index) {
+        const uint16_t bit = static_cast<uint16_t>(1U << index);
+        if ((token.limit_mask & bit) == 0U || token.event_ids[index] == 0) {
+            continue;
+        }
+        auto& record = intervention_timing_.latest_by_limit[index];
+        if (record.event_id != token.event_ids[index] || !record.active ||
+            record.delivered || attempted_at < record.detected_at) {
+            continue;
+        }
+
+        const double response_time_ms = std::chrono::duration<double, std::milli>(
+            attempted_at - record.detected_at).count();
+        if (!accepted) {
+            ++record.failed_delivery_attempts;
+            ++intervention_timing_.failed_delivery_attempts;
+        } else {
+            record.delivered = true;
+            record.delivered_at = attempted_at;
+            record.response_time_ms = response_time_ms;
+            intervention_timing_.latest_response_time_ms = response_time_ms;
+            intervention_timing_.maximum_response_time_ms = std::max(
+                intervention_timing_.maximum_response_time_ms, response_time_ms);
+            ++intervention_timing_.delivered_events;
+            if (!record.timing_violation) {
+                ++intervention_timing_.evaluated_events;
+            }
+        }
+
+        if (response_time_ms > intervention_timing_.budget_ms && !record.timing_violation) {
+            record.timing_violation = true;
+            ++intervention_timing_.timing_violations;
+            if (!accepted) {
+                ++intervention_timing_.evaluated_events;
+            }
+        }
+    }
+}
+
+FEPInterventionTimingEvidence StandardFEP::getInterventionTimingEvidence() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto evidence = intervention_timing_;
+    for (const auto& record : intervention_timing_.latest_by_limit) {
+        if (record.active && !record.delivered) {
+            ++evidence.pending_events;
+        }
+    }
+    return evidence;
 }
 
 double StandardFEP::getLastAoAControlErrorDegrees() const {
@@ -2852,13 +2946,7 @@ bool StandardFEP::isWarningTimingCompliant() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!fep_warning_coordinator_) {
-        // If coordinator not available, check legacy timing stats
-        if (total_interventions_.load() > 0) {
-            double compliance_rate = 1.0 - (static_cast<double>(timing_violations_.load()) /
-                                           static_cast<double>(total_interventions_.load()));
-            return compliance_rate >= 0.99;  // 99% compliance minimum
-        }
-        return true;
+        return intervention_timing_.timing_violations == 0;
     }
 
     return fep_warning_coordinator_->isTimingCompliant();
@@ -3310,7 +3398,9 @@ std::string StandardFEP::getConfigurationInterfaceComplianceReport() const {
     report << "   FR-FEP-05 (Intervene at Limits): COMPLIANT (limits updated on config change)\n";
     report << "   IR-FEP-05 (Config Interface): "
            << (compliance_rate >= 99.0 ? "COMPLIANT" : "NON-COMPLIANT") << "\n";
-    report << "   PR-FEP-01 (200ms Response): COMPLIANT (config processing within timing)\n\n";
+    report << "   PR-FEP-01 (200ms Response): "
+           << intervention_timing_.delivered_events << " delivered, "
+           << intervention_timing_.timing_violations << " deadline misses\n\n";
 
     report << "5. Interface Design\n";
     report << "   Reception Method: Active (onAircraftConfigurationChange)\n";

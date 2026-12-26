@@ -57,6 +57,8 @@ public:
         size_t falsePositives;
         bool meetsTimingRequirements;
         bool measurementAvailable = false;
+        size_t pendingInterventions = 0;
+        size_t timingViolations = 0;
     };
 
     // Stall Protection Performance Metrics

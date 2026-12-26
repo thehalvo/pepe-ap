@@ -8,6 +8,7 @@
 #include "fep_degraded_mode_controller.h"
 #include "stall_protection.h"
 #include "fep_recovery_trajectory_optimizer.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -126,6 +127,14 @@ enum class LimitType {
     MIN_LOAD_FACTOR     // Minimum load factor (g)
 };
 
+constexpr size_t FEP_LIMIT_TYPE_COUNT =
+    static_cast<size_t>(LimitType::MIN_LOAD_FACTOR) + 1;
+static_assert(FEP_LIMIT_TYPE_COUNT <= std::numeric_limits<uint16_t>::digits);
+
+constexpr uint16_t interventionLimitBit(LimitType type) {
+    return static_cast<uint16_t>(1U << static_cast<size_t>(type));
+}
+
 /**
  * @brief Flight envelope limit structure
  */
@@ -137,6 +146,35 @@ struct EnvelopeLimit {
     bool approaching;      // Approaching limit flag
     bool exceeding;        // Exceeding limit flag
     std::string name;      // Limit name
+};
+
+struct FEPInterventionTimingRecord {
+    uint64_t event_id = 0;
+    TimePoint detected_at{};
+    TimePoint delivered_at{};
+    double response_time_ms = std::numeric_limits<double>::quiet_NaN();
+    uint64_t failed_delivery_attempts = 0;
+    bool active = false;
+    bool delivered = false;
+    bool timing_violation = false;
+};
+
+struct FEPInterventionDeliveryToken {
+    uint16_t limit_mask = 0;
+    std::array<uint64_t, FEP_LIMIT_TYPE_COUNT> event_ids{};
+};
+
+struct FEPInterventionTimingEvidence {
+    std::array<FEPInterventionTimingRecord, FEP_LIMIT_TYPE_COUNT> latest_by_limit{};
+    uint64_t detected_events = 0;
+    uint64_t delivered_events = 0;
+    uint64_t evaluated_events = 0;
+    uint64_t failed_delivery_attempts = 0;
+    uint64_t timing_violations = 0;
+    uint64_t pending_events = 0;
+    double latest_response_time_ms = std::numeric_limits<double>::quiet_NaN();
+    double maximum_response_time_ms = 0.0;
+    static constexpr double budget_ms = 200.0;
 };
 
 /**
@@ -215,6 +253,16 @@ public:
 
     virtual double getLastResponseTimeMs() const {
         return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    virtual uint16_t getLastAppliedProtectionLimitMask() const { return 0; }
+    virtual FEPInterventionDeliveryToken getInterventionDeliveryToken(uint16_t) const {
+        return {};
+    }
+    virtual void recordInterventionDeliveryAttempt(
+        const FEPInterventionDeliveryToken&, TimePoint, bool) {}
+    virtual FEPInterventionTimingEvidence getInterventionTimingEvidence() const {
+        return {};
     }
 
     virtual double getLastAoAControlErrorDegrees() const {
@@ -451,6 +499,15 @@ public:
     std::pair<size_t, size_t> getTimingComplianceStats() const override;
 
     double getLastResponseTimeMs() const override;
+
+    uint16_t getLastAppliedProtectionLimitMask() const override;
+    FEPInterventionDeliveryToken getInterventionDeliveryToken(
+        uint16_t limit_mask) const override;
+    void recordInterventionDeliveryAttempt(
+        const FEPInterventionDeliveryToken& token,
+        TimePoint attempted_at,
+        bool accepted) override;
+    FEPInterventionTimingEvidence getInterventionTimingEvidence() const override;
 
     double getLastAoAControlErrorDegrees() const override;
 
@@ -918,6 +975,9 @@ private:
     std::unique_ptr<PitchAuthorityReserveEnforcer> pitch_authority_enforcer_;  // Pitch authority reserve enforcer per DR-FEP-02
     std::unique_ptr<FEPFlightDataLogger> fdr_logger_;
     std::unordered_set<LimitType> fdr_logged_activation_limits_;
+    FEPInterventionTimingEvidence intervention_timing_{};
+    uint16_t last_applied_protection_limit_mask_{0};
+    uint64_t next_intervention_event_id_{1};
     bool pitch_authority_enforcement_enabled_;  // Enable flag for pitch authority enforcement
 
     // Protection coordination
@@ -928,13 +988,7 @@ private:
     
     // Timing measurements for certification
     std::chrono::steady_clock::time_point last_update_time_;
-    uint32_t max_response_time_ms_;
-    std::atomic<double> last_response_time_ms_;
     std::atomic<double> last_aoa_control_error_deg_;
-    
-    // DO-178C Section 4.2 compliance tracking
-    std::atomic<size_t> timing_violations_;
-    std::atomic<size_t> total_interventions_;
     
     // Physical warning systems integration
     std::shared_ptr<StickShaker> stick_shaker_;

@@ -282,18 +282,20 @@ void AutopilotPerformanceMetrics::measureSensorPerformance() {
 void AutopilotPerformanceMetrics::measureFEPPerformance() {
     FEPPerformanceData& metrics = currentProfile_.fepMetrics;
 
-    metrics.measurementAvailable = false;
-    metrics.meetsTimingRequirements = false;
+    metrics = {};
+    metrics.interventionTiming = unknownMetric();
+    metrics.aoaControlAccuracy = unknownMetric();
+    metrics.overspeedPreventionMargin = unknownMetric();
     if (!fep_) {
         return;
     }
 
-    const auto timing_stats = fep_->getTimingComplianceStats();
-    metrics.interventionTiming = fep_->getLastResponseTimeMs();
+    const auto timing = fep_->getInterventionTimingEvidence();
+    metrics.interventionTiming = timing.latest_response_time_ms;
     metrics.aoaControlAccuracy = fep_->getLastAoAControlErrorDegrees();
-    metrics.interventionCount = timing_stats.second;
-    metrics.falsePositives = 0;
-    metrics.overspeedPreventionMargin = unknownMetric();
+    metrics.interventionCount = timing.delivered_events;
+    metrics.pendingInterventions = timing.pending_events;
+    metrics.timingViolations = timing.timing_violations;
 
     for (const auto& limit : fep_->getLimits()) {
         if (limit.type == LimitType::MAX_SPEED &&
@@ -304,10 +306,13 @@ void AutopilotPerformanceMetrics::measureFEPPerformance() {
         }
     }
 
-    metrics.measurementAvailable = finitePositive(metrics.interventionTiming) &&
+    metrics.measurementAvailable = metrics.interventionCount > 0 &&
+                                   metrics.pendingInterventions == 0 &&
+                                   std::isfinite(metrics.interventionTiming) &&
                                    std::isfinite(metrics.aoaControlAccuracy) &&
                                    std::isfinite(metrics.overspeedPreventionMargin);
     metrics.meetsTimingRequirements = metrics.measurementAvailable &&
+        metrics.timingViolations == 0 &&
         metrics.interventionTiming <= RequirementThresholds::MAX_FEP_INTERVENTION_TIME_MS;
     
     fepHistory_.push_back(metrics);
@@ -349,13 +354,9 @@ void AutopilotPerformanceMetrics::measureEndToEndLatency() {
             currentProfile_.fccMetrics.cycleTime;
     }
 
-    currentProfile_.sensorToProtectionResponseLatency = unknownMetric();
-    if (currentProfile_.sensorMetrics.measurementAvailable &&
-        currentProfile_.fepMetrics.measurementAvailable) {
-        currentProfile_.sensorToProtectionResponseLatency =
-            currentProfile_.sensorMetrics.endToEndLatency +
-            currentProfile_.fepMetrics.interventionTiming;
-    }
+    // The intervention interval already begins at the contributing sensor sample.
+    currentProfile_.sensorToProtectionResponseLatency =
+        currentProfile_.fepMetrics.interventionTiming;
 
     currentProfile_.systemCpuUtilization = currentProfile_.fccMetrics.measurementAvailable
         ? currentProfile_.fccMetrics.cpuUtilization
@@ -466,9 +467,9 @@ std::vector<std::string> AutopilotPerformanceMetrics::getDO178CViolations() cons
         if (!currentProfile_.fepMetrics.measurementAvailable) {
             violations.push_back("FEP timing or accuracy measurement is unavailable");
         }
-        if (currentProfile_.fepMetrics.interventionTiming > RequirementThresholds::MAX_FEP_INTERVENTION_TIME_MS) {
-            violations.push_back("FEP intervention timing exceeds 200ms limit: " +
-                               std::to_string(currentProfile_.fepMetrics.interventionTiming) + "ms");
+        if (currentProfile_.fepMetrics.timingViolations > 0) {
+            violations.push_back(std::to_string(currentProfile_.fepMetrics.timingViolations) +
+                                 " FEP interventions exceeded the 200 ms deadline");
         }
     }
     
@@ -585,6 +586,8 @@ void AutopilotPerformanceMetrics::generatePerformanceReport(const std::string& f
     report << "   AoA Control Accuracy: ±" << profile.fepMetrics.aoaControlAccuracy << "°\n";
     report << "   Overspeed Prevention Margin: " << profile.fepMetrics.overspeedPreventionMargin << " knots\n";
     report << "   Interventions: " << profile.fepMetrics.interventionCount << "\n";
+    report << "   Awaiting delivery: " << profile.fepMetrics.pendingInterventions << "\n";
+    report << "   Missed deadlines: " << profile.fepMetrics.timingViolations << "\n";
     report << "   False Positives: " << profile.fepMetrics.falsePositives << "\n\n";
     
     // Stall Protection Performance
