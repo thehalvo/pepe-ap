@@ -93,6 +93,41 @@ TEST_F(ControlSurfaceDeflectionTest, PitchCommandToElevatorDeflection) {
     EXPECT_NEAR(deflections.elevator_left, deflections.elevator_right, 0.1);
 }
 
+TEST_F(ControlSurfaceDeflectionTest, LoadFactorLimitUsesTotalNormalLoadFactor) {
+    RecordProperty("requirements", "PR-FEP-05 FCC-SURF-2.1");
+    mixer_->setRateLimitingEnabled(false);
+
+    ControlCommands commands;
+    commands.elevator = 1.0;
+    AircraftState state;
+    state.airspeed = 150.0;
+
+    state.nz = 1.0;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 25.0);
+
+    state.nz = 2.0;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 25.0);
+
+    state.nz = config_.envelope_limits.max_load_factor_g.soft_limit;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 15.0);
+
+    state.nz = config_.envelope_limits.max_load_factor_g.hard_limit;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 15.0);
+
+    state.nz = 0.0;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 25.0);
+
+    state.nz = config_.envelope_limits.min_load_factor_g.soft_limit;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 15.0);
+
+    state.nz = config_.envelope_limits.min_load_factor_g.hard_limit;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 15.0);
+
+    state.nz = 1.0;
+    state.load_factor_g = config_.envelope_limits.max_load_factor_g.soft_limit;
+    EXPECT_DOUBLE_EQ(mixer_->mix(commands, state, 0.02).elevator_left, 15.0);
+}
+
 /**
  * @brief Test: Verify roll control to aileron deflection conversion
  * Requirement: FCC-SURF-2.1

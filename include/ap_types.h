@@ -3,6 +3,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -437,7 +438,7 @@ struct AircraftState {
     DegreesPerSecond yaw_rate = 0.0;    // Yaw rate in degrees per second
     double nx = 0.0;                    // Acceleration in x-axis (g)
     double ny = 0.0;                    // Acceleration in y-axis (g)
-    double nz = 1.0;                    // Acceleration in z-axis (g)
+    double nz = 1.0;                    // Total signed normal load in g, with 1 g in level flight
     Knots airspeed = 0.0;               // Indicated airspeed in knots
     Feet altitude = 0.0;                // Barometric altitude in feet
     Degrees angle_of_attack = 0.0;      // Angle of attack in degrees
@@ -481,7 +482,7 @@ struct AircraftState {
     // Additional state parameters for stall protection and envelope monitoring
     double temperature_c = 15.0;        // Outside air temperature in Celsius
     double bank_angle = 0.0;            // Bank angle in degrees (same as attitude.roll)
-    double load_factor_g = 1.0;         // Current load factor in g
+    double load_factor_g = 1.0;         // Alias for the total normal load in nz
     double vertical_acceleration = 0.0; // Vertical acceleration in g
     int num_engines_operating = 2;      // Number of engines currently operating
     double wind_crosswind_kt = 0.0;     // Crosswind component in knots
@@ -532,6 +533,15 @@ struct AircraftState {
     // A fused estimate represents the newest sample but expires with the oldest.
     TimePoint oldest_contributing_sample{};
     bool track_valid = false; // North is a valid measured track, distinct from missing data.
+
+    double normalLoadFactorG() const noexcept {
+        // Older inputs can populate only load_factor_g and leave nz at its default.
+        if ((!std::isfinite(nz) || nz == 1.0) &&
+            std::isfinite(load_factor_g) && load_factor_g != 1.0) {
+            return load_factor_g;
+        }
+        return nz;
+    }
 };
 
 /**

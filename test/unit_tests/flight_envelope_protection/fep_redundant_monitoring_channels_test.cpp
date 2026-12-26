@@ -107,6 +107,34 @@ TEST_F(FEPRedundantMonitoringChannelsTest, UpdatesAllChannelsWithMatchingData) {
     EXPECT_EQ(status, StatusCode::OK);
 }
 
+TEST_F(FEPRedundantMonitoringChannelsTest, LoadFactorMeasurementPreservesZeroG) {
+    RecordProperty("requirements", "PR-FEP-05 SR-FEP-04");
+    FEPMonitoringChannel channel(0, config_);
+    ASSERT_EQ(channel.initialize(), StatusCode::OK);
+
+    AircraftState state = createNominalState();
+    state.nz = 0.0;
+    ASSERT_EQ(channel.update(state), StatusCode::OK);
+
+    const auto measurement = channel.getMeasurement(EnvelopeParameterType::LOAD_FACTOR);
+    ASSERT_TRUE(measurement.valid);
+    EXPECT_DOUBLE_EQ(measurement.value, 0.0);
+}
+
+TEST_F(FEPRedundantMonitoringChannelsTest, LoadFactorMeasurementSupportsLegacyField) {
+    RecordProperty("requirements", "PR-FEP-05 SR-FEP-04");
+    FEPMonitoringChannel channel(0, config_);
+    ASSERT_EQ(channel.initialize(), StatusCode::OK);
+
+    AircraftState state = createNominalState();
+    state.load_factor_g = 2.25;
+    ASSERT_EQ(channel.update(state), StatusCode::OK);
+
+    const auto measurement = channel.getMeasurement(EnvelopeParameterType::LOAD_FACTOR);
+    ASSERT_TRUE(measurement.valid);
+    EXPECT_DOUBLE_EQ(measurement.value, 2.25);
+}
+
 TEST_F(FEPRedundantMonitoringChannelsTest, VotedAirspeedMatchesInputWithAgreement) {
     redundant_monitoring_->initialize();
 

@@ -844,17 +844,8 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         std::isfinite(current_state_.weight) && current_state_.weight > 0.0) {
         current_state_.weight_kg = current_state_.weight;
     }
-    const bool load_factor_field_is_authoritative =
-        std::isfinite(current_state_.load_factor_g) &&
-        std::abs(current_state_.load_factor_g - 1.0) >
-            std::numeric_limits<double>::epsilon() &&
-        (!std::isfinite(current_state_.nz) ||
-         std::abs(current_state_.nz - 1.0) <= std::numeric_limits<double>::epsilon());
-    if (load_factor_field_is_authoritative) {
-        current_state_.nz = current_state_.load_factor_g;
-    } else if (std::isfinite(current_state_.nz)) {
-        current_state_.load_factor_g = current_state_.nz;
-    }
+    current_state_.nz = current_state_.normalLoadFactorG();
+    current_state_.load_factor_g = current_state_.nz;
 
     // SR-FEP-06: Update degraded mode controller with sensor status
     // This enables FEP to continue protection with single sensor failures

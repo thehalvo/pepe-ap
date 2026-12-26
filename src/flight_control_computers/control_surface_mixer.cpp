@@ -210,7 +210,8 @@ ControlSurfaceDeflections ControlSurfaceMixer::mix(const ControlCommands& comman
         // Apply trim and load protection to the target so neither can bypass the rate limit.
         Degrees target = scheduled_deflection + config.trim_bias;
         if (load_factor_limiting_enabled_ && config.limits.load_factor_limiting_enabled) {
-            const double load = state_available ? 1.0 + state.nz : config.limits.max_load_factor;
+            const double load = state_available
+                ? state.normalLoadFactorG() : config.limits.max_load_factor;
             target = applyLoadFactorLimits(target, config.limits, load);
         }
 
@@ -336,8 +337,9 @@ Degrees ControlSurfaceMixer::applyPositionLimits(Degrees deflection,
 Degrees ControlSurfaceMixer::applyLoadFactorLimits(Degrees deflection,
                                                      const ControlSurfaceLimits& limits,
                                                      double current_load_factor) const {
-    // If below max load factor, no limiting needed
-    if (std::abs(current_load_factor) < limits.max_load_factor) {
+    // The aircraft can reach its negative limit before the surface magnitude limit.
+    if (current_load_factor > aircraft_config_.envelope_limits.min_load_factor_g.soft_limit &&
+        std::abs(current_load_factor) < limits.max_load_factor) {
         return deflection;
     }
 

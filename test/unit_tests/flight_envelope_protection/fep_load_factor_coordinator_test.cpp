@@ -92,6 +92,37 @@ TEST_F(FEPLoadFactorCoordinatorTest, NoInterventionWithinLimits) {
     EXPECT_GT(trigger.margin_to_limit, 0.0);
 }
 
+TEST_F(FEPLoadFactorCoordinatorTest, OneGIsTheNominalTotalLoadFactor) {
+    RecordProperty("requirements", "PR-FEP-05");
+    const AircraftState state = createTestState(1.0);
+    const auto trigger = coordinator_->checkInterventionRequired(state);
+
+    EXPECT_DOUBLE_EQ(trigger.current_load_factor, 1.0);
+    EXPECT_FALSE(trigger.positive_limit_approaching);
+    EXPECT_FALSE(trigger.negative_limit_approaching);
+    EXPECT_FALSE(coordinator_->isProtectionActive());
+    EXPECT_DOUBLE_EQ(coordinator_->applyProtection(-5.0, state), -5.0);
+}
+
+TEST_F(FEPLoadFactorCoordinatorTest, StructuralBoundariesLimitCommandsAtAndBeyondBothSigns) {
+    RecordProperty("requirements", "PR-FEP-05");
+    const auto verify_boundary = [this](double load_factor, double commanded_pitch) {
+        auto coordinator = std::make_unique<FEPLoadFactorCoordinator>(config_);
+        ASSERT_EQ(coordinator->initialize(), StatusCode::OK);
+
+        const AircraftState state = createTestState(load_factor);
+        ASSERT_EQ(coordinator->update(state, 0.02), StatusCode::OK);
+        ASSERT_TRUE(coordinator->isProtectionActive());
+
+        EXPECT_DOUBLE_EQ(coordinator->applyProtection(commanded_pitch, state), 0.0);
+    };
+
+    verify_boundary(config_.envelope_limits.max_load_factor_g.hard_limit, -5.0);
+    verify_boundary(config_.envelope_limits.max_load_factor_g.hard_limit + 0.5, -5.0);
+    verify_boundary(config_.envelope_limits.min_load_factor_g.hard_limit, 5.0);
+    verify_boundary(config_.envelope_limits.min_load_factor_g.hard_limit - 0.5, 5.0);
+}
+
 /**
  * @test Verify detection of positive g limit approach
  * @requirement [FR-FEP-05] Intervene when approaching safe limits

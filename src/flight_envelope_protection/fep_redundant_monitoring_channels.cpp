@@ -159,11 +159,8 @@ StatusCode FEPMonitoringChannel::update(const AircraftState& state) {
 
     // Update load factor measurement
     {
-        double load_factor = state.load_factor_g;
-        if (load_factor == 0.0) {
-            load_factor = 1.0; // Default to 1g if not provided
-        }
-        bool valid = load_factor >= -3.0 && load_factor <= 6.0;
+        const double load_factor = state.normalLoadFactorG();
+        const bool valid = load_factor >= -3.0 && load_factor <= 6.0;
 
         ChannelMeasurement& m = measurements_[EnvelopeParameterType::LOAD_FACTOR];
         m.value = load_factor;
