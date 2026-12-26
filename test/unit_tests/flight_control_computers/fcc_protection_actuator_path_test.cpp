@@ -8,6 +8,7 @@
 #include "fcc_fep_coordinator.h"
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace ap {
 namespace test {
@@ -288,6 +290,92 @@ static SensorData createAoAProtectionSample(double angle_of_attack) {
     return sensor_data;
 }
 
+static AircraftState createBankAndStallProtectionState(double bank_angle) {
+    AircraftState state;
+    const auto sample_time = std::chrono::steady_clock::now();
+    state.timestamp = sample_time;
+    state.attitude.roll = bank_angle;
+    state.bank_angle = bank_angle;
+    state.airspeed = 155.0;
+    state.angle_of_attack = 16.0;
+
+    auto& sensor_status = state.sensor_status;
+    sensor_status.aoa_primary_valid = true;
+    sensor_status.aoa_secondary_valid = true;
+    sensor_status.aoa_tertiary_valid = false;
+    sensor_status.aoa_computed_valid = false;
+    sensor_status.aoa_primary_reading_available = true;
+    sensor_status.aoa_secondary_reading_available = true;
+    sensor_status.aoa_primary_sensor_id = "AOA_LEFT";
+    sensor_status.aoa_secondary_sensor_id = "AOA_RIGHT";
+    sensor_status.aoa_primary_timestamp = sample_time;
+    sensor_status.aoa_secondary_timestamp = sample_time;
+    sensor_status.aoa_primary_deg = state.angle_of_attack;
+    sensor_status.aoa_secondary_deg = state.angle_of_attack;
+    sensor_status.any_aoa_valid = true;
+    sensor_status.all_aoa_invalid = false;
+    sensor_status.airspeed_primary_valid = true;
+    sensor_status.airspeed_secondary_valid = true;
+    sensor_status.airspeed_standby_valid = true;
+    sensor_status.airspeed_primary_kts = state.airspeed;
+    sensor_status.airspeed_secondary_kts = state.airspeed;
+    sensor_status.any_airspeed_valid = true;
+    sensor_status.updateAggregateStatus();
+    return state;
+}
+
+class FixedAileronFEP final : public StandardFEP {
+public:
+    FixedAileronFEP(const AircraftConfiguration& config, double aileron_command,
+                    bool bank_status_active = true)
+        : StandardFEP(config), aileron_command_(aileron_command),
+          bank_status_active_(bank_status_active) {}
+
+    ControlCommands protectCommands(const ControlCommands& commands) override {
+        ControlCommands protected_commands = commands;
+        protected_commands.aileron = aileron_command_;
+        return protected_commands;
+    }
+
+    ProtectionStatus getProtectionStatus(LimitType type) const override {
+        ProtectionStatus status;
+        status.system = ProtectionSystem::BANK_ANGLE_PROTECTION;
+        const bool bank_status = type == LimitType::MAX_BANK_ANGLE &&
+                                 bank_status_active_;
+        status.priority = bank_status
+            ? ProtectionPriority::HIGH : ProtectionPriority::NONE;
+        status.active = bank_status;
+        return status;
+    }
+
+private:
+    double aileron_command_;
+    bool bank_status_active_;
+};
+
+class FixedAileronSPS final : public StandardSPS {
+public:
+    FixedAileronSPS(const AircraftConfiguration& config, double aileron_command)
+        : StandardSPS(config), aileron_command_(aileron_command) {}
+
+    ControlCommands protectCommands(const ControlCommands& commands) override {
+        ControlCommands protected_commands = commands;
+        protected_commands.aileron = aileron_command_;
+        return protected_commands;
+    }
+
+    ProtectionStatus getProtectionStatus() const override {
+        ProtectionStatus status;
+        status.system = ProtectionSystem::STALL_PROTECTION;
+        status.priority = ProtectionPriority::EMERGENCY;
+        status.active = true;
+        return status;
+    }
+
+private:
+    double aileron_command_;
+};
+
 static void expectPitchDownOnBothElevators(const ControlSurfaceActuatorManager& actuator_manager) {
     std::map<ControlSurfaceType, unsigned> links;
     for (const auto& output : actuator_manager.getCurrentCommands()) {
@@ -431,6 +519,216 @@ TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAUsesFEPWithoutAutopilotOrS
     ASSERT_TRUE(commands.valid);
     EXPECT_GT(commands.elevator, vote.elevator);
     EXPECT_GT(commands.elevator, 0.0);
+}
+
+TEST(FCCProtectionActuatorPathTest, SPSReductionKeepsBothBankCorrectionDirections) {
+    RecordProperty("requirements", "FR-FEP-06 FR-SP-06");
+    const std::array<std::pair<double, double>, 3> cases = {{
+        {40.0, 0.4},
+        {-40.0, -0.4},
+        {40.0, 0.0}
+    }};
+
+    for (const auto& [bank_angle, original_aileron] : cases) {
+        SCOPED_TRACE(bank_angle);
+        AircraftConfiguration config;
+        StandardFEP fep(config);
+        StandardSPS sps(config);
+        ASSERT_EQ(fep.initialize(), StatusCode::OK);
+        ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+        const AircraftState state = createBankAndStallProtectionState(bank_angle);
+        ASSERT_EQ(fep.update(state), StatusCode::OK);
+        ASSERT_EQ(sps.update(state), StatusCode::OK);
+        ASSERT_TRUE(fep.getProtectionStatus(LimitType::MAX_BANK_ANGLE).active);
+        ASSERT_TRUE(sps.getProtectionStatus().active);
+
+        ControlCommands requested;
+        requested.aileron = original_aileron;
+        requested.elevator = -0.2;
+        requested.valid = true;
+        const ControlCommands fep_commands = fep.protectCommands(requested);
+        const ControlCommands original_sps_commands = sps.protectCommands(requested);
+        ASSERT_NEAR(std::abs(fep_commands.aileron), 0.5, 1e-9);
+        EXPECT_NEAR(original_sps_commands.aileron, original_aileron * 0.5, 1e-9);
+
+        ProtectionCommandArbiter arbiter;
+        const auto result = arbiter.arbitrate(
+            requested, state, &fep, &sps, nullptr, true);
+
+        EXPECT_TRUE(result.command_valid);
+        EXPECT_TRUE(result.protection_active);
+        EXPECT_EQ(result.source, ProtectionCommandSource::COMBINED);
+        EXPECT_LT(result.commands.aileron * bank_angle, 0.0);
+        EXPECT_NEAR(result.commands.aileron, fep_commands.aileron * 0.5, 1e-9);
+        EXPECT_GT(result.commands.elevator, requested.elevator);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, ConflictingSPSAileronCannotReverseFEPBankCorrection) {
+    RecordProperty("requirements", "FR-FEP-06 SR-SP-04");
+    struct CandidateCase {
+        double fep_aileron;
+        double sps_aileron;
+        double expected_aileron;
+    };
+    const std::array<CandidateCase, 5> cases = {{
+        {-0.5, -0.25, -0.25},
+        {-0.5, 0.0, 0.0},
+        {-0.5, 0.2, -0.5},
+        {-0.5, -0.8, -0.5},
+        {0.0, 0.2, 0.0}
+    }};
+
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.fep_aileron);
+        AircraftConfiguration config;
+        FixedAileronFEP fep(config, test_case.fep_aileron);
+        FixedAileronSPS sps(config, test_case.sps_aileron);
+        ProtectionCommandArbiter arbiter;
+        ControlCommands requested;
+        requested.aileron = 0.4;
+        requested.valid = true;
+
+        const auto result = arbiter.arbitrate(
+            requested, AircraftState{}, &fep, &sps, nullptr, true);
+
+        EXPECT_TRUE(result.command_valid);
+        EXPECT_TRUE(result.protection_active);
+        EXPECT_DOUBLE_EQ(result.commands.aileron, test_case.expected_aileron);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, PredictiveFEPBankCommandReachesSPSWithoutActiveLimit) {
+    AircraftConfiguration config;
+    FixedAileronFEP fep(config, -0.5, false);
+    FixedAileronSPS sps(config, -0.25);
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.aileron = 0.4;
+    requested.valid = true;
+
+    const auto result = arbiter.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::COMBINED);
+    EXPECT_DOUBLE_EQ(result.commands.aileron, -0.25);
+}
+
+TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringStallProtection) {
+    RecordProperty("requirements", "FR-FEP-06 FR-SP-06 SR-FCC-04");
+    AircraftConfiguration config;
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    auto fep = std::make_shared<StandardFEP>(config);
+    auto sps = std::make_shared<StandardSPS>(config);
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+
+    auto coordination_framework =
+        std::make_shared<CrossSystemCoordinationFramework>();
+    auto fep_coordinator = createFCCFEPCoordinator(
+        fcc, fep, coordination_framework);
+    ASSERT_NE(fep_coordinator, nullptr);
+    ASSERT_EQ(fep_coordinator->initialize(), StatusCode::SUCCESS);
+    auto connected_fep_coordinator =
+        std::shared_ptr<FCCFEPCoordinationModule>(std::move(fep_coordinator));
+
+    fcc->setFEP(fep);
+    fcc->setSPS(sps);
+    fcc->setFCCFEPCoordinationModule(connected_fep_coordinator);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(
+        fcc->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_ONLY),
+        StatusCode::OK);
+
+    ControlCommands pilot_input;
+    pilot_input.aileron = 0.4;
+    pilot_input.valid = true;
+    ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
+
+    SensorData sensor_data = createAoAProtectionSample(16.0);
+    sensor_data.airspeed_knots = 155.0;
+    sensor_data.state.airspeed = 155.0;
+    sensor_data.state.attitude.roll = 40.0;
+    sensor_data.state.bank_angle = 40.0;
+    sensor_data.timestamp = std::chrono::steady_clock::now();
+    sensor_data.state.timestamp = sensor_data.timestamp;
+    ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+    const auto onset = sensor_data.timestamp;
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    const auto deadline = onset + std::chrono::milliseconds(200);
+    FCCActuatorDelivery delivery;
+    ControlCommands commands;
+    do {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        sensor_data.state.timestamp = sensor_data.timestamp;
+        ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+        ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
+        delivery = fcc->getActuatorDelivery();
+        commands = fcc->getControlCommands();
+        if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+            commands.valid && commands.aileron < 0.0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    const bool healthy_while_running = fcc->isHealthy();
+    const double unprotected_aileron =
+        connected_fep_coordinator->getCurrentState().fcc_commanded.aileron;
+    const double pilot_aileron = fcc->getPilotInputState().processed_inputs.aileron;
+    const bool bank_protection_active =
+        fep->getProtectionStatus(LimitType::MAX_BANK_ANGLE).active;
+    const bool stall_protection_active = sps->getProtectionStatus().active;
+    const StatusCode stop_status = fcc->stop();
+
+    EXPECT_EQ(stop_status, StatusCode::OK);
+    EXPECT_TRUE(healthy_while_running);
+    EXPECT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_LE(delivery.accepted_at, deadline);
+    EXPECT_TRUE(bank_protection_active);
+    EXPECT_TRUE(stall_protection_active);
+    EXPECT_TRUE(commands.valid);
+    EXPECT_GT(unprotected_aileron, 0.0);
+    EXPECT_GT(pilot_aileron, 0.0);
+    EXPECT_NEAR(commands.aileron, -0.25, 1e-9);
+}
+
+TEST(FCCProtectionActuatorPathTest, NormalOperationKeepsUnchangedAileronCommand) {
+    AircraftConfiguration config;
+    StandardFEP fep(config);
+    StandardSPS sps(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    AircraftState state = createBankAndStallProtectionState(0.0);
+    state.angle_of_attack = 3.0;
+    state.airspeed = 250.0;
+    state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+    state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+    state.sensor_status.airspeed_primary_kts = state.airspeed;
+    state.sensor_status.airspeed_secondary_kts = state.airspeed;
+    state.sensor_status.updateAggregateStatus();
+    ASSERT_EQ(fep.update(state), StatusCode::OK);
+    ASSERT_EQ(sps.update(state), StatusCode::OK);
+    ASSERT_FALSE(fep.isProtectionActive());
+    ASSERT_FALSE(fep.getProtectionStatus(LimitType::MAX_BANK_ANGLE).active);
+    ASSERT_FALSE(sps.getProtectionStatus().active);
+
+    ControlCommands requested;
+    requested.aileron = 0.4;
+    requested.valid = true;
+    ProtectionCommandArbiter arbiter;
+    const auto result = arbiter.arbitrate(
+        requested, state, &fep, &sps, nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_FALSE(result.protection_active);
+    EXPECT_EQ(result.source, ProtectionCommandSource::CONTROL_LAW);
+    EXPECT_DOUBLE_EQ(result.commands.aileron, requested.aileron);
 }
 
 TEST(FCCProtectionActuatorPathTest, ResolvesConflictingProtectionByPriority) {

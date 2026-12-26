@@ -215,10 +215,15 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         fep_authority.status.system = ProtectionSystem::PITCH_PROTECTION;
     }
 
-    ControlCommands sps_commands = result.commands;
+    ControlCommands sps_input = result.commands;
+    const bool fep_aileron_changed =
+        fep_commands.aileron != result.commands.aileron;
+    sps_input.aileron = fep_commands.aileron;
+
+    ControlCommands sps_commands = sps_input;
     ProtectionAuthority sps_authority;
     if (sps) {
-        sps_commands = sps->protectCommands(result.commands);
+        sps_commands = sps->protectCommands(sps_input);
         sps_authority.status = sps->getProtectionStatus();
         sps_authority.reported_active = sps_authority.status.active;
     }
@@ -226,7 +231,21 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     if ((control_law_commands.valid && !sps_commands.valid) || !commandsAreFinite(sps_commands)) {
         return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
     }
-    const bool sps_changed = commandsDiffer(result.commands, sps_commands);
+
+    if (fep_aileron_changed) {
+        const double fep_aileron = fep_commands.aileron;
+        const double sps_aileron = sps_commands.aileron;
+        const bool sps_reverses_fep =
+            (fep_aileron > 0.0 && sps_aileron < 0.0) ||
+            (fep_aileron < 0.0 && sps_aileron > 0.0);
+        sps_commands.aileron = sps_reverses_fep
+            ? fep_aileron
+            : std::clamp(sps_aileron,
+                         std::min(0.0, fep_aileron),
+                         std::max(0.0, fep_aileron));
+    }
+
+    const bool sps_changed = commandsDiffer(sps_input, sps_commands);
     if (sps_changed && !sps_authority.status.active) {
         sps_authority.status.active = true;
         sps_authority.status.priority = ProtectionPriority::MEDIUM;
@@ -241,17 +260,21 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
             const double base_value = result.commands.*field;
             const double fep_value = fep_commands.*field;
             const double sps_value = sps_commands.*field;
+            const double sps_input_value = sps_input.*field;
             const bool fep_changed_field = fep_value != base_value;
-            const bool sps_changed_field = sps_value != base_value;
+            const bool sps_changed_field = sps_value != sps_input_value;
+            const bool sps_input_includes_fep =
+                field == &ControlCommands::aileron && fep_aileron_changed;
 
             if (fep_changed_field && sps_changed_field) {
                 if (fep_value == sps_value) {
                     result.commands.*field = fep_value;
-                    selected_sps = prefer_sps;
-                    selected_fep = !prefer_sps;
+                    selected_sps = selected_sps || prefer_sps;
+                    selected_fep = selected_fep || !prefer_sps;
                 } else if (prefer_sps) {
                     result.commands.*field = sps_value;
                     selected_sps = true;
+                    selected_fep = selected_fep || sps_input_includes_fep;
                 } else {
                     result.commands.*field = fep_value;
                     selected_fep = true;
