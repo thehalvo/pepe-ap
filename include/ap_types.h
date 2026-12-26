@@ -465,6 +465,9 @@ struct AircraftState {
     bool on_ground = false;             // Aircraft on ground
     bool gear_down = false;             // Landing gear down and locked
     bool flaps_configured = false;      // Flaps in landing configuration
+    bool aircraft_configuration_required = false;
+    bool aircraft_configuration_valid = false;
+    TimePoint aircraft_configuration_timestamp{};
     GeoPosition position;               // Geographic position
     
     // Configuration-dependent parameters for dynamic envelope protection

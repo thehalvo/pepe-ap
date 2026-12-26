@@ -1,5 +1,6 @@
 #include "data_fusion.h"
 #include "circular_angle_math.h"
+#include "arinc429_aircraft_configuration_codec.h"
 #include <algorithm>
 #include <cmath>
 
@@ -107,6 +108,8 @@ StatusCode ComplementaryFilter::update(const SensorData& sensor_data) {
     filtered_state_.altitude = alpha_ * filtered_state_.altitude + (1.0 - alpha_) * sensor_data.state.altitude;
     filtered_state_.angle_of_attack = alpha_ * filtered_state_.angle_of_attack + (1.0 - alpha_) * sensor_data.state.angle_of_attack;
     filtered_state_.sideslip_angle = alpha_ * filtered_state_.sideslip_angle + (1.0 - alpha_) * sensor_data.state.sideslip_angle;
+    arinc429_aircraft_configuration::copyConfiguration(
+        sensor_data.state, filtered_state_);
     filtered_state_.timestamp = sensor_data.timestamp;
     
     return StatusCode::OK;

@@ -1,5 +1,6 @@
 #include "periodic_release.h"
 #include "sensor_disagreement_limits.h"
+#include "arinc429_aircraft_configuration_codec.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc429_ins_gps_labels.h"
 #include "flight_control_computer.h"
@@ -33,6 +34,7 @@ namespace avionics {
 namespace {
 
 namespace Labels = ap::arinc429_gps_labels;
+namespace Configuration = ap::arinc429_aircraft_configuration;
 
 constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
 constexpr double METERS_PER_SECOND_PER_FOOT_PER_MINUTE = 0.3048 / 60.0;
@@ -289,6 +291,11 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         label_statistics_[ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY] =
             LabelStatistics(static_cast<ARINC429Label>(
                 ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY));
+        if (config_.aircraft_configuration_status_format ==
+            AircraftConfigurationStatusFormat::PROJECT_V1) {
+            label_statistics_[static_cast<uint8_t>(ARINC429Label::CONFIGURATION_STATUS)] =
+                LabelStatistics(ARINC429Label::CONFIGURATION_STATUS);
+        }
     }
 
     {
@@ -655,6 +662,14 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
         sensor_data.state.nz = 1.0;
         sensor_data.state.load_factor_g = 1.0;
     }
+    sensor_data.state.aircraft_configuration_valid =
+        mapping.configuration_from_arinc &&
+        is_fresh(mapping.configuration_timestamp);
+    sensor_data.state.aircraft_configuration_required =
+        config_.aircraft_configuration_status_format ==
+            AircraftConfigurationStatusFormat::PROJECT_V1;
+    sensor_data.state.aircraft_configuration_timestamp =
+        mapping.configuration_timestamp;
     const bool gps_position_fresh = mapping.latitude_from_arinc &&
         mapping.longitude_from_arinc &&
         is_fresh(mapping.latitude_timestamp) &&
@@ -719,6 +734,10 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
         sensor_data.timestamp = std::min(
             sensor_data.timestamp, mapping.normal_acceleration_timestamp);
     }
+    if (sensor_data.state.aircraft_configuration_valid) {
+        sensor_data.timestamp = std::min(
+            sensor_data.timestamp, mapping.configuration_timestamp);
+    }
     if (sensor_data.gps_valid) {
         sensor_data.timestamp = std::min({
             sensor_data.timestamp,
@@ -735,6 +754,10 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
     }
     if (sensor_data.inertial_velocity_valid) {
         sensor_data.timestamp = std::min(sensor_data.timestamp, mapping.down_velocity_timestamp);
+    }
+    if (sensor_data.state.oldest_contributing_sample == ap::TimePoint{} ||
+        sensor_data.timestamp < sensor_data.state.oldest_contributing_sample) {
+        sensor_data.state.oldest_contributing_sample = sensor_data.timestamp;
     }
     sensor_data.state.timestamp = sensor_data.timestamp;
     sensor_data.fusion_metadata.fusion_time = sensor_data.timestamp;
@@ -1147,6 +1170,10 @@ bool ARINC429SensorInputAdapter::areAllRequiredLabelsReceiving() const {
     const bool heading_received =
         received_recently(ARINC429Label::MAGNETIC_HEADING) ||
         received_recently(ARINC429Label::TRUE_HEADING);
+    const bool configuration_received =
+        config_.aircraft_configuration_status_format ==
+            AircraftConfigurationStatusFormat::UNSPECIFIED ||
+        received_recently(ARINC429Label::CONFIGURATION_STATUS);
     return received_recently(ARINC429Label::COMPUTED_AIRSPEED) &&
            received_recently(ARINC429Label::BAROMETRIC_ALTITUDE) &&
            received_recently(ARINC429Label::PITCH_ANGLE) &&
@@ -1155,7 +1182,8 @@ bool ARINC429SensorInputAdapter::areAllRequiredLabelsReceiving() const {
            received_recently(ARINC429Label::ANGLE_OF_ATTACK) &&
            received_recently(ARINC429Label::PITCH_RATE) &&
            received_recently(ARINC429Label::ROLL_RATE) &&
-           received_recently(ARINC429Label::YAW_RATE);
+           received_recently(ARINC429Label::YAW_RATE) &&
+           configuration_received;
 }
 
 void ARINC429SensorInputAdapter::updateThreadFunction() {
@@ -1308,6 +1336,14 @@ void ARINC429SensorInputAdapter::invalidateSensorComponentForInvalidWord(
             invalidate(mapping.aoa_from_arinc, mapping.aoa_timestamp);
             mapping.sensor_data.aoa_valid = mapping.aoa_from_arinc;
             return;
+        case static_cast<uint8_t>(ARINC429Label::CONFIGURATION_STATUS):
+            if (word.timestamp < mapping.configuration_timestamp) return;
+            invalidate(mapping.configuration_from_arinc,
+                       mapping.configuration_timestamp);
+            mapping.sensor_data.state.aircraft_configuration_valid = false;
+            mapping.sensor_data.state.aircraft_configuration_timestamp =
+                mapping.configuration_timestamp;
+            break;
         default:
             return;
     }
@@ -1389,6 +1425,16 @@ StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
         }
     }
 
+    if (config_.aircraft_configuration_status_format ==
+        AircraftConfigurationStatusFormat::PROJECT_V1) {
+        const StatusCode status = interface->registerLabelHandler(
+            ARINC429Label::CONFIGURATION_STATUS,
+            ARINC429LabelHandler(handler_func, config_.stale_data_timeout, true));
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    }
+
     return StatusCode::OK;
 }
 
@@ -1423,6 +1469,10 @@ void ARINC429SensorInputAdapter::unregisterLabelHandlers(
         ap::arinc429_ins_labels::INS_EAST_WEST_VELOCITY));
     interface->unregisterLabelHandler(static_cast<ARINC429Label>(
         ap::arinc429_ins_labels::INS_VERTICAL_VELOCITY));
+    if (config_.aircraft_configuration_status_format ==
+        AircraftConfigurationStatusFormat::PROJECT_V1) {
+        interface->unregisterLabelHandler(ARINC429Label::CONFIGURATION_STATUS);
+    }
 }
 
 void ARINC429SensorInputAdapter::updateLabelStatistics(
@@ -1709,6 +1759,28 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
             current_sensor_data_.sensor_data.state.mach_number = mach;
             current_sensor_data_.mach_from_arinc = true;
             current_sensor_data_.mach_timestamp = now;
+            break;
+        }
+
+        case static_cast<uint8_t>(ARINC429Label::CONFIGURATION_STATUS): {
+            if (config_.aircraft_configuration_status_format !=
+                    AircraftConfigurationStatusFormat::PROJECT_V1 ||
+                now <= current_sensor_data_.configuration_timestamp) return;
+            Configuration::ConfigurationStatus configuration;
+            const bool valid = Configuration::ProjectV1::decode(word.getData(), configuration);
+            current_sensor_data_.configuration_from_arinc = valid;
+            current_sensor_data_.configuration_timestamp = now;
+            auto& state = current_sensor_data_.sensor_data.state;
+            state.aircraft_configuration_required = true;
+            state.aircraft_configuration_valid = valid;
+            state.aircraft_configuration_timestamp = now;
+            if (!valid) return;
+            state.flap_position_deg = configuration.flap_position_deg;
+            state.flaps_extended = configuration.flap_position_deg > 0.0;
+            state.slat_position_deg = configuration.slat_position_deg;
+            state.gear_extended = configuration.gear_extended;
+            state.gear_down = configuration.gear_down_locked;
+            state.gear_in_transit = configuration.gear_in_transit;
             break;
         }
 
@@ -2188,7 +2260,8 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
                               source.east_velocity_from_arinc ||
                               source.down_velocity_from_arinc ||
                               source.sensor_data.gps_horizontal_accuracy_valid ||
-                              source.mach_from_arinc;
+                              source.mach_from_arinc ||
+                              source.configuration_from_arinc;
         const bool is_fresh = is_fresh_sample(source.mapping_timestamp);
         if (has_data && is_fresh) {
             active_sources.push_back(&source);
@@ -2204,6 +2277,9 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
 
     SensorDataMapping fused;
     fused.sensor_data.state.normal_acceleration_valid = false;
+    fused.sensor_data.state.aircraft_configuration_required =
+        config_.aircraft_configuration_status_format ==
+            AircraftConfigurationStatusFormat::PROJECT_V1;
     auto& aoa_status = fused.sensor_data.state.sensor_status;
     const auto aoa_channels = aoa_status.physicalAoAChannels();
     for (const auto& channel : aoa_channels) {
@@ -2548,6 +2624,45 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
                                        source_quality.valid);
         }
     };
+
+    if (fused.sensor_data.state.aircraft_configuration_required) {
+        FusionValue configuration;
+        const ap::AircraftState* reference = nullptr;
+        for (const auto* source : active_sources) {
+            const auto& state = source->sensor_data.state;
+            if (!source->configuration_from_arinc || !state.aircraft_configuration_valid ||
+                !is_fresh_sample(source->configuration_timestamp)) continue;
+
+            const auto& id = source_names.at(source);
+            const double quality = sensor_quality(source->sensor_data);
+            if (!reference) {
+                reference = &state;
+                configuration.source_id = id;
+                configuration.first_acquisition = source->configuration_timestamp;
+                configuration.quality_factor = quality;
+            } else if (!Configuration::sameConfiguration(*reference, state)) {
+                configuration.discrepancy = true;
+                configuration.unresolved_disagreement = true;
+                break;
+            }
+            ++configuration.count;
+            configuration.first_acquisition = std::min(
+                configuration.first_acquisition, source->configuration_timestamp);
+            configuration.quality_factor = std::min(configuration.quality_factor, quality);
+            configuration.contributing_sources.push_back(id);
+            configuration.source_quality.push_back({id, quality, true});
+        }
+        configuration.valid = reference && !configuration.discrepancy;
+        configuration.degraded = configuration.count < 2;
+        configuration.confidence = configuration.degraded ? 0.75 : 1.0;
+        apply_quality(configuration);
+        if (configuration.valid) {
+            Configuration::copyConfiguration(*reference, fused.sensor_data.state);
+            fused.configuration_from_arinc = true;
+            fused.configuration_timestamp = configuration.first_acquisition;
+            fused.sensor_data.state.aircraft_configuration_timestamp = fused.configuration_timestamp;
+        }
+    }
 
     const FusionValue airspeed = fuse_scalar(
         [](const SensorDataMapping& source) {
@@ -3110,6 +3225,7 @@ ARINC429SensorInputAdapter::assessSourcesLocked(const SensorDataMapping& fused) 
 
     const auto& data = fused.sensor_data;
     result.data_valid = control_sources > 0 && fused.heading_from_arinc &&
+        (!data.state.aircraft_configuration_required || data.state.aircraft_configuration_valid) &&
         Sensor::sourceSampleCoversType(data, Type::AIR_DATA) &&
         Sensor::sourceSampleCoversType(data, Type::INERTIAL) &&
         Sensor::sourceSampleCoversType(data, Type::ANGLE_OF_ATTACK);
@@ -3352,6 +3468,15 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
             if (std::find(rejected.begin(), rejected.end(), fcc_source_names[i]) != rejected.end()) {
                 validated_source_samples[i].reset();
             }
+        }
+    }
+
+    if (connection == FCCConnection::DIRECT_INPUT &&
+        fused_mapping.sensor_data.state.aircraft_configuration_required) {
+        control_accepted = control_accepted &&
+            fused_mapping.sensor_data.state.aircraft_configuration_valid;
+        for (auto& sample : validated_source_samples) {
+            if (sample && !sample->state.aircraft_configuration_valid) sample.reset();
         }
     }
 
@@ -3627,7 +3752,8 @@ ARINC429SensorInputAdapterFactory::createDualRedundant() {
 
 std::unique_ptr<ARINC429SensorInputAdapter>
 ARINC429SensorInputAdapterFactory::createDualRedundant(
-    const std::vector<std::string>& source_priority) {
+    const std::vector<std::string>& source_priority,
+    AircraftConfigurationStatusFormat configuration_status_format) {
     ARINC429SensorInputAdapter::Config config;
     config.minimum_update_rate_hz = 50.0;
     config.enable_rate_monitoring = true;
@@ -3635,6 +3761,7 @@ ARINC429SensorInputAdapterFactory::createDualRedundant(
     config.enable_redundancy_voting = true;
     config.require_redundant_sources = true;
     config.stale_data_timeout = std::chrono::milliseconds{50};
+    config.aircraft_configuration_status_format = configuration_status_format;
     config.authoritative_source_priority = source_priority;
     return std::make_unique<ARINC429SensorInputAdapter>(config);
 }

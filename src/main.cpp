@@ -12,6 +12,7 @@
 #include "autopilot_flight_director.h"
 #include "application_sensor_registration.h"
 #include "arinc429_ins_gps_labels.h"
+#include "arinc429_aircraft_configuration_codec.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc_429_interface.h"
 #include "sensor_interface.h"
@@ -60,6 +61,7 @@
 #include <memory>
 #include <sstream>
 #include <system_error>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -180,9 +182,23 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
     normal_acceleration.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
     normal_acceleration.calculateParity();
 
+    ap::arinc429_aircraft_configuration::ConfigurationStatus configuration;
+    uint32_t configuration_payload = 0U;
+    if (!ap::arinc429_aircraft_configuration::ProjectV1::encode(
+            configuration, configuration_payload)) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    ARINC429Word configuration_status;
+    configuration_status.setLabel(
+        static_cast<uint8_t>(ARINC429Label::CONFIGURATION_STATUS));
+    configuration_status.setData(configuration_payload);
+    configuration_status.setSSM(
+        static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    configuration_status.calculateParity();
+
     constexpr float velocity_scale =
         static_cast<float>(1.0 / ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS);
-    std::array<ARINC429Word, 20> words{{
+    std::array<ARINC429Word, 21> words{{
         encode::encodeAirspeed(indicated_airspeed + airspeed_error),
         encode::encodeAltitude(altitude + altitude_error),
         encode::encodeAttitude(pitch, ARINC429Label::PITCH_ANGLE),
@@ -199,7 +215,8 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
         accuracy,
         scaledWord(arinc429_ins_labels::INS_NORTH_SOUTH_VELOCITY, 0.0, velocity_scale),
         scaledWord(arinc429_ins_labels::INS_EAST_WEST_VELOCITY, ground_speed, velocity_scale),
-        vertical_velocity
+        vertical_velocity,
+        configuration_status
     }};
     for (auto& word : words) {
         word.timestamp = acquired;
@@ -213,7 +230,8 @@ bool waitForSensorInputReady(
     avionics::ARINC429SensorInputAdapter& adapter,
     const SensorInterface& sensors,
     const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>& buses,
-    const std::array<std::string, 2>& source_ids) {
+    const std::array<std::string, 2>& source_ids,
+    bool configuration_status_required) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(2);
     do {
@@ -243,6 +261,8 @@ bool waitForSensorInputReady(
             const auto& sample = (*acquisition)[index];
             return sample.fusion_metadata.valid &&
                    sample.state.normal_acceleration_valid &&
+                   (!configuration_status_required ||
+                    sample.state.aircraft_configuration_valid) &&
                    sample.fusion_metadata.source_id == source_ids[index] &&
                    AircraftStatePublisher::isFreshSensorSample(sample, now);
         };
@@ -646,9 +666,31 @@ int main(int argc, char** argv) {
     fcc->setAFDSPSCoordinationModule(std::shared_ptr<AFDSPSCoordinationModule>(
         std::move(afd_sps_coordinator)));
 
+    const char* configuration_status_setting =
+        std::getenv("AP_ARINC429_CONFIGURATION_STATUS_FORMAT");
+    auto configuration_status_format =
+        avionics::AircraftConfigurationStatusFormat::UNSPECIFIED;
+    if (configuration_status_setting != nullptr &&
+        std::string(configuration_status_setting) != "PROJECT_V1") {
+        std::cerr << "ARINC configuration status format setting is invalid" << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL,
+                     "ARINC configuration status format setting is invalid");
+        return 1;
+    }
+    if (simulation_mode || configuration_status_setting != nullptr) {
+        configuration_status_format =
+            avionics::AircraftConfigurationStatusFormat::PROJECT_V1;
+    } else {
+        std::cerr << "ARINC configuration status is disabled because "
+                  << "AP_ARINC429_CONFIGURATION_STATUS_FORMAT is unspecified"
+                  << std::endl;
+        AP_LOG_WARNING(Subsystem::GENERAL,
+                       "ARINC configuration status is disabled because "
+                       "AP_ARINC429_CONFIGURATION_STATUS_FORMAT is unspecified");
+    }
     auto arinc_sensor_adapter =
         avionics::ARINC429SensorInputAdapterFactory::createDualRedundant(
-            application_fcc->sensor_sources);
+            application_fcc->sensor_sources, configuration_status_format);
     avionics::ARINC429Interface::Config primary_sensor_bus_config;
     primary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
     primary_sensor_bus_config.port_name = runtime_config.primary_sensor_bus;
@@ -1171,7 +1213,9 @@ int main(int argc, char** argv) {
         runtime_config.secondary_sensor_bus};
     const bool sensor_input_ready =
         waitForSensorInputReady(*arinc_sensor_adapter, *sensor_interface,
-                                active_sensor_buses, fusion_source_ids);
+                                active_sensor_buses, fusion_source_ids,
+                                configuration_status_format ==
+                                    avionics::AircraftConfigurationStatusFormat::PROJECT_V1);
     const bool live_sensor_bus_diagnostics_recorded =
         sensor_interface->recordBusDiagnosticStatus(
             runtime_config.primary_sensor_bus,

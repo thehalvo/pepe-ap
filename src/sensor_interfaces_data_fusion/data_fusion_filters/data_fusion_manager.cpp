@@ -3,6 +3,7 @@
 #include "sensor_fusion_metadata.h"
 #include "sensor_coordinate_transform.h"
 #include "sensor_voting_algorithms.h"
+#include "arinc429_aircraft_configuration_codec.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -83,6 +84,16 @@ bool hasFiniteFusionState(const ap::AircraftState& state) {
         state.velocity_z};
     return std::all_of(finite_values.begin(), finite_values.end(),
                        [](double value) { return std::isfinite(value); });
+}
+
+bool isFreshAircraftConfiguration(const ap::AircraftState& state,
+                                  ap::TimePoint now) {
+    return state.aircraft_configuration_valid &&
+           state.aircraft_configuration_timestamp != ap::TimePoint{} &&
+           state.aircraft_configuration_timestamp <= now &&
+           now - state.aircraft_configuration_timestamp <
+               ap::AircraftStatePublisher::maximum_control_state_age &&
+           ap::arinc429_aircraft_configuration::hasFiniteConfiguration(state);
 }
 
 ap::SensorFusionMetadata metadataForSensorData(
@@ -646,13 +657,42 @@ StatusCode DataFusionManager::updateWithIndependentSources(
 }
 
 StatusCode DataFusionManager::validateAndPublish(
-    const AircraftState& combined_state,
+    AircraftState& combined_state,
     const SensorFusionMetadata& metadata,
     const std::vector<AircraftState>& states,
     TimePoint update_start,
     TimePoint filters_complete,
     double synchronization_offset_ms,
     const SensorData* accuracy_reference) {
+    if (metadata.unresolved_disagreement) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    // Configuration is one discrete observation from an accepted channel.
+    const AircraftState* configuration = nullptr;
+    TimePoint oldest_configuration_sample{};
+    bool configuration_required = false;
+    for (const auto& state : states) {
+        configuration_required |= state.aircraft_configuration_required;
+        if (!isFreshAircraftConfiguration(state, update_start)) continue;
+        if (!configuration) {
+            configuration = &state;
+            oldest_configuration_sample = state.aircraft_configuration_timestamp;
+        } else if (!arinc429_aircraft_configuration::sameConfiguration(*configuration, state)) {
+            return StatusCode::ERROR_SENSOR_FAILURE;
+        } else {
+            oldest_configuration_sample = std::min(
+                oldest_configuration_sample, state.aircraft_configuration_timestamp);
+        }
+    }
+    if (configuration) {
+        arinc429_aircraft_configuration::copyConfiguration(*configuration, combined_state);
+        combined_state.aircraft_configuration_timestamp = oldest_configuration_sample;
+        combined_state.oldest_contributing_sample = std::min(
+            combined_state.oldest_contributing_sample, oldest_configuration_sample);
+    } else if (configuration_required || combined_state.aircraft_configuration_valid) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    combined_state.aircraft_configuration_required = configuration_required;
     const auto fusion_complete = std::chrono::steady_clock::now();
     auto cross_validation = performCrossValidation(states);
     const auto cross_check_complete = std::chrono::steady_clock::now();
@@ -1246,6 +1286,7 @@ AircraftState DataFusionManager::combineStates(
     combined.gear_down = states[reference_index].gear_down;
     combined.flaps_configured = states[reference_index].flaps_configured;
     combined.gear_extended = states[reference_index].gear_extended;
+    combined.gear_in_transit = states[reference_index].gear_in_transit;
     combined.flaps_extended = states[reference_index].flaps_extended;
     combined.flap_position = states[reference_index].flap_position;
     combined.nav_valid = states[reference_index].nav_valid;

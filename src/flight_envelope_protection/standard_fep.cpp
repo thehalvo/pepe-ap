@@ -89,9 +89,12 @@ void applyEnvelopeConfiguration(AircraftState& state,
     state.flaps_extended = config_data.flaps_extended;
     state.flap_position_deg = config_data.flap_position_deg;
     state.flap_position = config_data.flap_detent;
+    state.slat_position_deg = config_data.slat_position_deg;
     state.gear_extended = config_data.gear_extended;
     state.gear_down = config_data.gear_locked;
     state.gear_in_transit = config_data.gear_in_transit;
+    state.aircraft_configuration_valid = config_data.valid;
+    state.aircraft_configuration_timestamp = config_data.timestamp;
     if (config_data.weight_kg > 0.0) {
         state.weight = config_data.weight_kg;
         state.weight_kg = config_data.weight_kg;
@@ -3258,6 +3261,7 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
     configuration_changes_received_++;
 
     if (!config_data.valid || !std::isfinite(config_data.flap_position_deg) ||
+        !std::isfinite(config_data.slat_position_deg) ||
         !std::isfinite(config_data.cg_position_pct) || !std::isfinite(config_data.weight_kg) ||
         config_data.weight_kg < 0.0) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
@@ -3281,7 +3285,7 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
                    std::to_string(static_cast<int>(change_type)) + ", seq: " + std::to_string(configuration_sequence_number_));
     }
 
-    applyEnvelopeConfiguration(current_state_, config_data);
+    applyEnvelopeConfiguration(current_state_, current_configuration_);
 
     if (envelope_calculator_) {
         refreshDynamicLimits(envelope_calculator_->calculateLimits(current_state_));

@@ -23,6 +23,11 @@ struct AircraftStatePublication;
 
 namespace avionics {
 
+enum class AircraftConfigurationStatusFormat : uint8_t {
+    UNSPECIFIED,
+    PROJECT_V1
+};
+
 using ap::StatusCode;
 using ap::SensorData;
 using ap::Knots;
@@ -62,6 +67,8 @@ public:
         bool enable_data_validation{true};
         bool enable_redundancy_voting{true};
         bool require_redundant_sources{false};
+        AircraftConfigurationStatusFormat aircraft_configuration_status_format{
+            AircraftConfigurationStatusFormat::UNSPECIFIED};
         std::vector<std::string> authoritative_source_priority;
         std::chrono::milliseconds stale_data_timeout{STALE_DATA_TIMEOUT};
         std::chrono::milliseconds compliance_report_interval{1000};
@@ -171,6 +178,7 @@ public:
         bool east_velocity_from_arinc{false};
         bool down_velocity_from_arinc{false};
         bool mach_from_arinc{false};
+        bool configuration_from_arinc{false};
         uint8_t gps_position_sdi{0};
         uint8_t gps_horizontal_accuracy_sdi{0};
         bool high_precision_gps_position_valid{false};
@@ -197,6 +205,7 @@ public:
         std::chrono::steady_clock::time_point gps_horizontal_accuracy_timestamp;
         std::chrono::steady_clock::time_point gps_position_completion_timestamp;
         std::chrono::steady_clock::time_point mach_timestamp;
+        std::chrono::steady_clock::time_point configuration_timestamp;
     };
 
     ARINC429SensorInputAdapter();
@@ -543,7 +552,9 @@ public:
      */
     static std::unique_ptr<ARINC429SensorInputAdapter> createDualRedundant();
     static std::unique_ptr<ARINC429SensorInputAdapter> createDualRedundant(
-        const std::vector<std::string>& source_priority);
+        const std::vector<std::string>& source_priority,
+        AircraftConfigurationStatusFormat configuration_status_format =
+            AircraftConfigurationStatusFormat::UNSPECIFIED);
 
     /**
      * @brief Create adapter with custom configuration

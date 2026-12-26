@@ -2,16 +2,19 @@
 #include <gmock/gmock.h>
 #include "application_sensor_registration.h"
 #include "arinc429_sensor_input_adapter.h"
+#include "arinc429_aircraft_configuration_codec.h"
 #include "arinc429_ins_gps_labels.h"
 #include "arinc_429_interface.h"
 #include "avionics_bus_manager.h"
 #include "data_fusion.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
+#include "flight_envelope_calculator.h"
 #include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "sensor_interface.h"
 #include "../test/fcc_memory_protection_test_support.h"
+#include <algorithm>
 #include <thread>
 #include <chrono>
 #include <cmath>
@@ -74,6 +77,65 @@ StatusCode transmitNormalAcceleration(
     return interface.transmitWord(word);
 }
 
+StatusCode transmitConfigurationStatus(
+    ARINC429Interface& interface,
+    uint32_t payload,
+    std::chrono::steady_clock::time_point acquired =
+        std::chrono::steady_clock::now(),
+    ARINC429SSM status = ARINC429SSM::NORMAL_OPERATION) {
+    ARINC429Word word;
+    word.setLabel(static_cast<uint8_t>(ARINC429Label::CONFIGURATION_STATUS));
+    word.setData(payload);
+    word.setSSM(static_cast<uint8_t>(status));
+    word.calculateParity();
+    word.timestamp = acquired;
+    return interface.transmitWord(word);
+}
+
+}
+
+TEST(ARINCAircraftConfigurationCodecTest, DecodesIndependentProjectV1Fixture) {
+    RecordProperty("requirements", "IR-FEP-05 DR-SIF-01");
+    constexpr uint32_t fixture_payload = 0x544CCU;
+    ap::arinc429_aircraft_configuration::ConfigurationStatus configuration;
+    ASSERT_TRUE(ap::arinc429_aircraft_configuration::ProjectV1::decode(
+        fixture_payload, configuration));
+    EXPECT_DOUBLE_EQ(configuration.flap_position_deg, 17.0);
+    EXPECT_DOUBLE_EQ(configuration.slat_position_deg, 12.0);
+    EXPECT_TRUE(configuration.gear_extended);
+    EXPECT_TRUE(configuration.gear_down_locked);
+    EXPECT_FALSE(configuration.gear_in_transit);
+
+    uint32_t encoded_payload = 0;
+    EXPECT_TRUE(ap::arinc429_aircraft_configuration::ProjectV1::encode(
+        configuration, encoded_payload));
+    EXPECT_EQ(encoded_payload, fixture_payload);
+
+    EXPECT_FALSE(ap::arinc429_aircraft_configuration::ProjectV1::decode(
+        fixture_payload | 1U, configuration));
+    EXPECT_FALSE(ap::arinc429_aircraft_configuration::ProjectV1::decode(
+        fixture_payload & ~ap::arinc429_aircraft_configuration::ProjectV1::GEAR_EXTENDED_MASK,
+        configuration));
+    EXPECT_FALSE(ap::arinc429_aircraft_configuration::ProjectV1::decode(
+        fixture_payload | ap::arinc429_aircraft_configuration::ProjectV1::GEAR_IN_TRANSIT_MASK,
+        configuration));
+
+    EXPECT_FALSE(ap::arinc429_aircraft_configuration::ProjectV1::decode(
+        0U, configuration));
+    EXPECT_FALSE(ap::arinc429_aircraft_configuration::ProjectV1::decode(
+        0x5A400U, configuration));
+    ASSERT_TRUE(ap::arinc429_aircraft_configuration::ProjectV1::decode(
+        0x50002U, configuration));
+    EXPECT_TRUE(configuration.gear_in_transit);
+    EXPECT_FALSE(configuration.gear_down_locked);
+
+    configuration.flap_position_deg = 17.5;
+    EXPECT_FALSE(ap::arinc429_aircraft_configuration::ProjectV1::encode(
+        configuration, encoded_payload));
+    configuration.flap_position_deg = 17.0;
+    configuration.slat_position_deg = 64.0;
+    EXPECT_FALSE(ap::arinc429_aircraft_configuration::ProjectV1::encode(
+        configuration, encoded_payload));
 }
 
 TEST(ARINC429GPSCoordinateCodecTest, RetainsSubMillidegreeDifferencesAcrossTheGlobe) {
@@ -1655,6 +1717,193 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsAnUnresolvedPairSeparateUntilFusionC
     EXPECT_EQ(adapter_->stopReception(), StatusCode::OK);
     EXPECT_EQ(first->shutdown(), StatusCode::OK);
     EXPECT_EQ(second->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest,
+       ScheduledFusionPreservesAtomicFreshConfigurationForEnvelopeLimits) {
+    RecordProperty("requirements", "IR-FEP-05");
+    constexpr uint32_t configuration_fixture = 0x544CCU;
+    constexpr uint32_t conflicting_configuration_fixture = 0x544BCU;
+    ASSERT_EQ(ap::registerApplicationBusSensors(
+                  *sensor_interface_, "primary", "secondary",
+                  "probe_primary", "probe_secondary"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->initialize(), StatusCode::OK);
+
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.authoritative_source_priority = {"primary", "secondary"};
+    adapter_config.aircraft_configuration_status_format =
+        AircraftConfigurationStatusFormat::PROJECT_V1;
+    adapter_ = std::make_unique<ARINC429SensorInputAdapter>(adapter_config);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFCC(
+                  fcc_, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
+              StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary = std::make_shared<ARINC429Interface>(bus_config);
+    auto secondary = std::make_shared<ARINC429Interface>(bus_config);
+    ASSERT_EQ(primary->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("primary", primary), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("secondary", secondary), StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    ap::DataFusionManager fusion;
+    ASSERT_EQ(fusion.initialize(), StatusCode::OK);
+    const auto ready_pair = [](const auto& samples) {
+        if (!samples || samples->size() != 2) return false;
+        return std::all_of(samples->begin(), samples->end(), [](const auto& sample) {
+            return sample.airspeed_valid && sample.altitude_valid &&
+                   sample.attitude_valid && sample.aoa_valid && sample.rates_valid &&
+                   sample.state.normal_acceleration_valid &&
+                   sample.state.aircraft_configuration_required &&
+                   sample.state.aircraft_configuration_valid;
+        });
+    };
+    ARINC429SensorInputAdapter::ValidatedAcquisition acquisition;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        transmit(primary, 215.0);
+        transmit(secondary, 215.0);
+        EXPECT_EQ(transmitNormalAcceleration(
+                      *primary, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 1.0),
+                  StatusCode::OK);
+        EXPECT_EQ(transmitNormalAcceleration(
+                      *secondary, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 1.0),
+                  StatusCode::OK);
+        EXPECT_EQ(transmitConfigurationStatus(*primary, configuration_fixture),
+                  StatusCode::OK);
+        EXPECT_EQ(transmitConfigurationStatus(*secondary, configuration_fixture),
+                  StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        acquisition = adapter_->acquireForFusion();
+    } while (!ready_pair(acquisition) &&
+             std::chrono::steady_clock::now() < deadline);
+
+    ASSERT_TRUE(ready_pair(acquisition));
+    std::vector<ap::DataFusionManager::SensorChannelInput> channels{
+        {"primary", (*acquisition)[0], true, "probe_primary"},
+        {"secondary", (*acquisition)[1], true, "probe_secondary"}};
+    ASSERT_EQ(fusion.updateWithIndependentSources(channels), StatusCode::OK);
+    const auto publication = fusion.getLatestPublishedState();
+    ASSERT_TRUE(publication);
+    EXPECT_TRUE(publication->state.aircraft_configuration_valid);
+    EXPECT_DOUBLE_EQ(publication->state.flap_position_deg, 17.0);
+    EXPECT_DOUBLE_EQ(publication->state.slat_position_deg, 12.0);
+    EXPECT_TRUE(publication->state.gear_extended);
+    EXPECT_TRUE(publication->state.gear_down);
+    EXPECT_FALSE(publication->state.gear_in_transit);
+    EXPECT_LE(publication->state.oldest_contributing_sample,
+              publication->state.aircraft_configuration_timestamp);
+
+    ASSERT_EQ(adapter_->updateFCCWithPublishedState(*publication, acquisition), StatusCode::OK);
+    const auto accepted_state = fcc_->getPublishedAircraftState();
+    ASSERT_TRUE(accepted_state);
+    EXPECT_TRUE(accepted_state->aircraft_configuration_valid);
+    EXPECT_DOUBLE_EQ(accepted_state->slat_position_deg, 12.0);
+
+    ap::FlightEnvelopeCalculator calculator(ap::AircraftConfiguration{});
+    const auto configured_limits = calculator.calculateLimits(*accepted_state);
+    auto clean_state = publication->state;
+    clean_state.flap_position_deg = 0.0;
+    clean_state.flaps_extended = false;
+    clean_state.slat_position_deg = 0.0;
+    clean_state.gear_extended = false;
+    clean_state.gear_down = false;
+    const auto clean_limits = calculator.calculateLimits(clean_state);
+    EXPECT_LT(configured_limits.vfe, clean_limits.vfe);
+    EXPECT_LT(configured_limits.max_speed, clean_limits.max_speed);
+
+    transmit(primary, 215.0);
+    transmit(secondary, 215.0);
+    EXPECT_EQ(transmitConfigurationStatus(*primary, conflicting_configuration_fixture),
+              StatusCode::OK);
+    EXPECT_EQ(transmitConfigurationStatus(*secondary, configuration_fixture),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto disputed = adapter_->getCurrentSensorData();
+    EXPECT_FALSE(disputed.sensor_data.state.aircraft_configuration_valid);
+    EXPECT_TRUE(disputed.sensor_data.state.aircraft_configuration_required);
+    EXPECT_TRUE(disputed.sensor_data.fusion_metadata.unresolved_disagreement);
+    const auto primary_input =
+        adapter_->getValidatedSensorDataForSource("primary");
+    const auto secondary_input =
+        adapter_->getValidatedSensorDataForSource("secondary");
+    ASSERT_TRUE(primary_input);
+    ASSERT_TRUE(secondary_input);
+    std::vector<ap::DataFusionManager::SensorChannelInput> disputed_channels;
+    disputed_channels.push_back({"primary", *primary_input, true, "probe_primary"});
+    disputed_channels.push_back({"secondary", *secondary_input, true, "probe_secondary"});
+    EXPECT_EQ(fusion.updateWithIndependentSources(disputed_channels),
+              StatusCode::ERROR_SENSOR_FAILURE);
+
+    ASSERT_EQ(adapter_->disconnectARINC429Interface("primary"), StatusCode::OK);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        transmit(secondary, 215.0);
+        EXPECT_EQ(transmitNormalAcceleration(
+                      *secondary, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 1.0),
+                  StatusCode::OK);
+        EXPECT_EQ(transmitConfigurationStatus(*secondary, configuration_fixture),
+                  StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    const auto secondary_only = adapter_->getCurrentSensorData();
+    EXPECT_TRUE(secondary_only.sensor_data.state.aircraft_configuration_valid);
+    EXPECT_DOUBLE_EQ(secondary_only.sensor_data.state.flap_position_deg, 17.0);
+    EXPECT_DOUBLE_EQ(secondary_only.sensor_data.state.slat_position_deg, 12.0);
+    EXPECT_TRUE(secondary_only.sensor_data.state.gear_extended);
+    EXPECT_TRUE(secondary_only.sensor_data.state.gear_down);
+    EXPECT_FALSE(secondary_only.sensor_data.state.gear_in_transit);
+
+    const auto accepted_at = std::chrono::steady_clock::now();
+    EXPECT_EQ(transmitConfigurationStatus(*secondary, configuration_fixture, accepted_at),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(transmitConfigurationStatus(
+                  *secondary, configuration_fixture,
+                  accepted_at - std::chrono::milliseconds(1),
+                  ARINC429SSM::FUNCTIONAL_TEST),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_TRUE(adapter_->getCurrentSensorData().sensor_data.state
+                    .aircraft_configuration_valid);
+
+    EXPECT_EQ(transmitConfigurationStatus(*secondary, configuration_fixture | 1U),
+              StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto invalid = adapter_->getCurrentSensorData();
+    EXPECT_FALSE(invalid.sensor_data.state.aircraft_configuration_valid);
+    EXPECT_TRUE(invalid.sensor_data.state.aircraft_configuration_required);
+
+    ASSERT_EQ(transmitConfigurationStatus(*secondary, 0x50002U), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto transit = adapter_->getCurrentSensorData();
+    ASSERT_TRUE(transit.sensor_data.state.aircraft_configuration_valid);
+    EXPECT_TRUE(transit.sensor_data.state.gear_in_transit);
+    EXPECT_FALSE(transit.sensor_data.state.gear_down);
+    const auto transit_limits = calculator.calculateLimits(transit.sensor_data.state);
+    EXPECT_LE(transit_limits.max_speed, transit_limits.vlo_extend);
+    EXPECT_LE(transit_limits.max_speed, transit_limits.vlo_retract);
+
+    for (int attempt = 0; attempt < 7; ++attempt) {
+        transmit(secondary, 215.0);
+        EXPECT_EQ(transmitNormalAcceleration(
+                      *secondary, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 1.0),
+                  StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const auto stale = adapter_->getCurrentSensorData();
+    EXPECT_FALSE(stale.sensor_data.state.aircraft_configuration_valid);
+    EXPECT_TRUE(stale.sensor_data.state.aircraft_configuration_required);
+    EXPECT_FALSE(adapter_->getValidatedAcquisition());
+
+    EXPECT_EQ(adapter_->stopReception(), StatusCode::OK);
+    EXPECT_EQ(primary->shutdown(), StatusCode::OK);
+    EXPECT_EQ(secondary->shutdown(), StatusCode::OK);
+    EXPECT_EQ(fcc_->stop(), StatusCode::OK);
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, FCCStopsAndRecoversWhenSensorInterfaceRejectsItsSources) {

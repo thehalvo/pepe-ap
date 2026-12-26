@@ -545,7 +545,7 @@ private:
         const AircraftState& fused_state,
         const std::vector<AircraftState>& individual_states) const;
 
-    StatusCode validateAndPublish(const AircraftState& combined_state,
+    StatusCode validateAndPublish(AircraftState& combined_state,
                                   const SensorFusionMetadata& metadata,
                                   const std::vector<AircraftState>& states,
                                   TimePoint update_start,
