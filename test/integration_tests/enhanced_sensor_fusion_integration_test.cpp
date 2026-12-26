@@ -292,6 +292,7 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
     const auto last_good = sensor_interface_->getSensorData();
     const auto delivered = sensor_interface_->getPerformanceMetrics().rate_monitor.total_updates;
     int expired = 0;
+    int published_fallbacks = 0;
     for (int i = 0; i < NUM_FAULT_UPDATES; ++i) {
         double time_sec = (NUM_NORMAL_UPDATES + i) * 0.025;
         SensorData sensor_data = generateRealisticSensorData(time_sec);
@@ -316,8 +317,26 @@ TEST_F(EnhancedSensorFusionIntegrationTest, SensorFaultHandling) {
         EXPECT_EQ(decision.data.state.oldest_contributing_sample, last_good.timestamp);
         EXPECT_LT(sensor_data.timestamp - last_good.timestamp, SensorInterface::MAX_RATE_SAMPLE_AGE);
         EXPECT_DOUBLE_EQ(decision.data.state.airspeed, last_good.state.airspeed);
-        ASSERT_EQ(fusion_manager_->update(decision.data), StatusCode::OK);
+        const auto before = fusion_manager_->getLatestPublishedState();
+        ASSERT_TRUE(before);
+        const auto result = fusion_manager_->update(decision.data);
+        const auto completed = std::chrono::steady_clock::now();
+        const auto after = fusion_manager_->getLatestPublishedState();
+        ASSERT_TRUE(after);
+        // A fallback can expire between input validation and publication.
+        if (result == StatusCode::ERROR_TIMING_VIOLATION) {
+            EXPECT_GE(completed - last_good.timestamp, SensorInterface::MAX_RATE_SAMPLE_AGE);
+            EXPECT_EQ(after->sequence_number, before->sequence_number);
+            ++expired;
+            continue;
+        }
+        ASSERT_EQ(result, StatusCode::OK);
+        EXPECT_GT(after->sequence_number, before->sequence_number);
+        EXPECT_EQ(after->state.oldest_contributing_sample, last_good.timestamp);
+        EXPECT_LT(after->published_at - last_good.timestamp, SensorInterface::MAX_RATE_SAMPLE_AGE);
+        ++published_fallbacks;
     }
+    EXPECT_GT(published_fallbacks, 0);
     EXPECT_GT(expired, 0);
     EXPECT_DOUBLE_EQ(sensor_interface_->getPerformanceMetrics().current_update_rate_hz, 0.0);
     

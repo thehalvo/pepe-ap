@@ -18,13 +18,24 @@
 
 #include <gtest/gtest.h>
 #include "fep_degraded_mode_controller.h"
+#include "flight_envelope_protection.h"
 #include "aircraft_configuration.h"
 #include <cmath>
 #include <chrono>
+#include <limits>
 #include <thread>
 
 namespace ap {
 namespace test {
+
+class InspectableStandardFEP : public StandardFEP {
+public:
+    using StandardFEP::StandardFEP;
+
+    AircraftState currentStateForTest() const {
+        return current_state_;
+    }
+};
 
 class FEPDegradedModeTest : public ::testing::Test {
 protected:
@@ -487,6 +498,153 @@ TEST_F(FEPDegradedModeTest, UsesIndependentSecondaryAoAReading) {
     EXPECT_TRUE(fused.aoa_valid);
     EXPECT_EQ(fused.aoa_source, FEPSensorType::AOA_SECONDARY);
     EXPECT_NEAR(fused.aoa_deg, 16.5, 0.001);
+}
+
+TEST_F(FEPDegradedModeTest, PublishedStateKeepsAcceptedEstimateSeparateFromRawProbeFailover) {
+    RecordProperty("requirements", "IR-FEP-01 SR-FEP-06 FR-SIF-06 PR-FEP-02");
+    InspectableStandardFEP fep(config_);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+
+    AircraftState state = createNominalState();
+    const auto now = std::chrono::steady_clock::now();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = now - std::chrono::milliseconds(2);
+    state.oldest_contributing_sample = now - std::chrono::milliseconds(12);
+    state.airspeed = 245.0;
+    state.angle_of_attack = 5.5;
+    state.attitude.roll = 21.0;
+    state.attitude.pitch = 6.0;
+    state.pitch_rate = -2.3;
+    state.roll_rate = 3.2;
+    state.yaw_rate = 0.4;
+    state.sensor_degradation = 0.2;
+    state.system_health = 0.8;
+
+    auto& status = state.sensor_status;
+    status.independent_quality_available = true;
+    status.airspeed_primary_valid = false;
+    status.airspeed_secondary_valid = true;
+    status.airspeed_standby_installed = false;
+    status.airspeed_standby_valid = false;
+    status.airspeed_primary_kts = 183.0;
+    status.airspeed_secondary_kts = 197.0;
+    status.airspeed_primary_quality = 0.2;
+    status.airspeed_secondary_quality = 0.9;
+    status.airspeed_degraded = true;
+
+    status.aoa_primary_valid = true;
+    status.aoa_secondary_valid = true;
+    status.aoa_tertiary_valid = false;
+    status.aoa_computed_valid = false;
+    status.aoa_primary_reading_available = true;
+    status.aoa_secondary_reading_available = true;
+    status.aoa_primary_sensor_id = "aoa_a";
+    status.aoa_secondary_sensor_id = "aoa_b";
+    status.aoa_primary_deg = 18.0;
+    status.aoa_secondary_deg = 14.0;
+    status.aoa_primary_quality = 0.9;
+    status.aoa_secondary_quality = 0.8;
+    status.aoa_primary_timestamp = now - std::chrono::milliseconds(150);
+    status.aoa_secondary_timestamp = now - std::chrono::milliseconds(1);
+    status.aoa_degraded = true;
+    status.updateAggregateStatus();
+
+    ASSERT_EQ(fep.update(state), StatusCode::OK);
+
+    const auto values = fep.getFusedSensorValues();
+    EXPECT_TRUE(values.airspeed_valid);
+    EXPECT_DOUBLE_EQ(values.airspeed_kts, 245.0);
+    EXPECT_DOUBLE_EQ(values.airspeed_confidence, 0.64);
+    EXPECT_EQ(values.airspeed_source, FEPSensorType::FUSED_STATE_ESTIMATE);
+    EXPECT_TRUE(values.aoa_valid);
+    EXPECT_DOUBLE_EQ(values.aoa_deg, 5.5);
+    EXPECT_DOUBLE_EQ(values.aoa_confidence, 0.64);
+    EXPECT_EQ(values.aoa_source, FEPSensorType::FUSED_STATE_ESTIMATE);
+    EXPECT_TRUE(values.bank_angle_valid);
+    EXPECT_DOUBLE_EQ(values.bank_angle_deg, 21.0);
+    EXPECT_TRUE(values.pitch_valid);
+    EXPECT_DOUBLE_EQ(values.pitch_angle_deg, 6.0);
+    EXPECT_TRUE(values.protection_feasible);
+
+    const auto degraded = fep.getDegradedModeState();
+    EXPECT_TRUE(degraded.is_degraded);
+    EXPECT_TRUE(degraded.protection_available);
+    EXPECT_EQ(degraded.active_airspeed_source, FEPSensorType::AIRSPEED_SECONDARY);
+    EXPECT_EQ(degraded.active_aoa_source, FEPSensorType::AOA_SECONDARY);
+    EXPECT_EQ(values.timestamp, state.timestamp);
+    EXPECT_FALSE(fep.getDegradedModeController()->getSensorHealth(
+        FEPSensorType::AOA_PRIMARY).is_valid);
+    EXPECT_TRUE(fep.getDegradedModeController()->getSensorHealth(
+        FEPSensorType::AOA_SECONDARY).is_valid);
+
+    const auto accepted = fep.currentStateForTest();
+    EXPECT_DOUBLE_EQ(accepted.airspeed, state.airspeed);
+    EXPECT_DOUBLE_EQ(accepted.angle_of_attack, state.angle_of_attack);
+    EXPECT_DOUBLE_EQ(accepted.attitude.roll, state.attitude.roll);
+    EXPECT_DOUBLE_EQ(accepted.attitude.pitch, state.attitude.pitch);
+    EXPECT_DOUBLE_EQ(accepted.pitch_rate, state.pitch_rate);
+    EXPECT_DOUBLE_EQ(accepted.roll_rate, state.roll_rate);
+    EXPECT_DOUBLE_EQ(accepted.yaw_rate, state.yaw_rate);
+    EXPECT_DOUBLE_EQ(accepted.sensor_degradation, state.sensor_degradation);
+}
+
+TEST_F(FEPDegradedModeTest, PublishedEstimateFreshnessAndQualityControlAvailability) {
+    RecordProperty("requirements", "IR-FEP-01 SR-FEP-06 DR-SIF-01 PR-FEP-01");
+    ASSERT_EQ(controller_->initialize(), StatusCode::OK);
+
+    AircraftState state = createNominalState();
+    auto now = std::chrono::steady_clock::now();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = now;
+    state.oldest_contributing_sample = now - std::chrono::milliseconds(60);
+    controller_->updateSensorStatus(state);
+
+    auto values = controller_->getFusedSensorValues();
+    EXPECT_FALSE(values.airspeed_valid);
+    EXPECT_FALSE(values.aoa_valid);
+    EXPECT_FALSE(values.bank_angle_valid);
+    EXPECT_FALSE(values.protection_feasible);
+    EXPECT_FALSE(controller_->isProtectionAvailable());
+    EXPECT_TRUE(controller_->isInDegradedMode());
+    EXPECT_EQ(controller_->restoreSensor(FEPSensorType::AIRSPEED_PRIMARY),
+              StatusCode::ERROR_TIMING_VIOLATION);
+
+    now = std::chrono::steady_clock::now();
+    state.timestamp = now;
+    state.oldest_contributing_sample = now - std::chrono::milliseconds(5);
+    state.sensor_degradation = 0.99;
+    controller_->updateSensorStatus(state);
+    values = controller_->getFusedSensorValues();
+    EXPECT_TRUE(values.airspeed_valid);
+    EXPECT_TRUE(values.aoa_valid);
+    EXPECT_TRUE(values.protection_feasible);
+    EXPECT_NEAR(values.airspeed_confidence, 0.01, 1.0e-12);
+
+    now = std::chrono::steady_clock::now();
+    state.timestamp = now;
+    state.oldest_contributing_sample = now - std::chrono::milliseconds(5);
+    state.sensor_degradation = std::numeric_limits<double>::quiet_NaN();
+    controller_->updateSensorStatus(state);
+    values = controller_->getFusedSensorValues();
+    EXPECT_DOUBLE_EQ(values.airspeed_confidence, 0.0);
+    EXPECT_FALSE(values.airspeed_valid);
+    EXPECT_FALSE(values.protection_feasible);
+
+    now = std::chrono::steady_clock::now();
+    state.timestamp = now;
+    state.oldest_contributing_sample = now - std::chrono::milliseconds(5);
+    state.sensor_degradation = 0.0;
+    state.sensor_status.any_aoa_valid = false;
+    state.sensor_status.all_aoa_invalid = true;
+    state.sensor_status.aoa_primary_valid = false;
+    state.sensor_status.aoa_secondary_valid = false;
+    state.sensor_status.aoa_tertiary_valid = false;
+    state.sensor_status.aoa_computed_valid = false;
+    controller_->updateSensorStatus(state);
+    values = controller_->getFusedSensorValues();
+    EXPECT_DOUBLE_EQ(values.aoa_deg, state.angle_of_attack);
+    EXPECT_FALSE(values.aoa_valid);
+    EXPECT_FALSE(values.protection_feasible);
 }
 
 TEST_F(FEPDegradedModeTest, DoesNotReusePrimaryAirspeedAsBackup) {

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,7 +46,8 @@ enum class FEPSensorType {
     PITCH_ANGLE_PRIMARY,
     PITCH_ANGLE_SECONDARY,
     LOAD_FACTOR_PRIMARY,
-    LOAD_FACTOR_SECONDARY
+    LOAD_FACTOR_SECONDARY,
+    FUSED_STATE_ESTIMATE
 };
 
 /**
@@ -416,7 +418,7 @@ private:
     /**
      * @brief Count valid sensors for a parameter type
      */
-    int countValidSensors(const std::vector<FEPSensorType>& sensors) const;
+    int countValidSensors(std::initializer_list<FEPSensorType> sensors) const;
 
     /**
      * @brief Mark sensor as failed

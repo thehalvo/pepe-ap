@@ -1288,15 +1288,23 @@ TEST_F(AutopilotFlightDirectorTest, ApproachHandoverIncludesFinalFeedbackBeforeT
     const auto start = std::chrono::steady_clock::now();
     for (int i = 0; i <= 62; ++i) {
         std::this_thread::sleep_until(start + i * TimingConstraints::PILOT_INPUT_PERIOD);
+        const auto previous_time = state.timestamp;
         state.timestamp = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration<double>(state.timestamp - start).count();
         state.altitude = state.radio_altitude = state.radar_altitude =
             2500.0 + state.vertical_speed * elapsed / 60.0;
         state.airspeed = state.ground_speed = 140.0 - elapsed;
+        state.pitch_rate = 0.0;
         if (i == 2) {
-            state.attitude.pitch += 0.12;
+            constexpr double pitch_change = 0.12;
+            const double interval = std::chrono::duration<double>(state.timestamp - previous_time).count();
+            ASSERT_GT(interval, 0.0);
+            state.attitude.pitch += pitch_change;
+            state.pitch_rate = pitch_change / interval;
         }
-        ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+        ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK)
+            << "Sample " << i << ", pitch " << state.attitude.pitch
+            << ", pitch rate " << state.pitch_rate << ", elapsed time " << elapsed;
         if (i % 2 == 0) {
             flight_director->generateControlCommands(state, pilot);
         }
