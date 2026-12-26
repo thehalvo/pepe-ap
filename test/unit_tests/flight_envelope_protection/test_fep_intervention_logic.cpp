@@ -389,6 +389,35 @@ TEST_F(FEPInterventionLogicTest, StatisticsTracking) {
     EXPECT_EQ(50, stats.second); // 50 interventions
 }
 
+TEST_F(FEPInterventionLogicTest, MinimumSpeedCorrectionContinuesAcrossHardLimit) {
+    RecordProperty("requirements", "FR-FEP-05 FR-FEP-09");
+    auto state = createNominalState();
+    intervention_logic_->setPredictiveIntervention(LimitType::MIN_SPEED, false, 0.0);
+    intervention_logic_->setInterventionParameters(
+        LimitType::MIN_SPEED, 0.0, 0.0, std::chrono::milliseconds(1));
+
+    EnvelopeLimit limit = createLimit(
+        LimitType::MIN_SPEED, 205.0, 195.0, 195.5, true, false);
+    state.airspeed = limit.current_value;
+    std::vector<EnvelopeLimit> limits{limit};
+    intervention_logic_->updateStrategies(state, limits);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    intervention_logic_->updateStrategies(state, limits);
+
+    ControlCommands commands;
+    commands.elevator = -0.5;
+    const auto approaching = intervention_logic_->applyIntervention(commands, state, limits);
+    EXPECT_GT(approaching.modified.elevator, commands.elevator);
+
+    limit.current_value = 194.5;
+    limit.exceeding = true;
+    state.airspeed = limit.current_value;
+    limits[0] = limit;
+    intervention_logic_->updateStrategies(state, limits);
+    const auto below_hard_limit = intervention_logic_->applyIntervention(commands, state, limits);
+    EXPECT_GT(below_hard_limit.modified.elevator, approaching.modified.elevator);
+}
+
 // Main test runner
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

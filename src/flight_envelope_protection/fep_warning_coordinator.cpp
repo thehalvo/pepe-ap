@@ -428,7 +428,6 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
 
             switch (limit.type) {
                 case LimitType::MAX_SPEED:
-                case LimitType::MIN_SPEED:
                     should_activate_overspeed = true;
                     break;
                 case LimitType::MAX_BANK_ANGLE:
@@ -449,7 +448,6 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
 
             switch (limit.type) {
                 case LimitType::MAX_SPEED:
-                case LimitType::MIN_SPEED:
                     should_activate_overspeed = true;
                     break;
                 case LimitType::MAX_BANK_ANGLE:

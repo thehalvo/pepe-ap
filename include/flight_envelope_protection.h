@@ -36,6 +36,7 @@ class FEPOverspeedPitchCalculator;
 class FEPAoAResponseModel;
 class FEPRecoveryTrajectoryOptimizer;
 class FEPDynamicMarginAdjuster;
+struct DynamicMargins;
 class FEPWarningCoordinator;
 class PitchAuthorityReserveEnforcer;
 class FlightDataRecorderInterface;
@@ -893,6 +894,8 @@ protected:
 
 private:
     enum class RecoveryWarningAction { NONE, ACTIVATE, CLEAR };
+    DynamicMargins calculateDynamicMarginsForState(const AircraftState& state);
+    void refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limits);
     RecoveryWarningAction updateRecoveryMonitoring(bool new_state_observed);
     void dispatchRecoveryWarning();
 

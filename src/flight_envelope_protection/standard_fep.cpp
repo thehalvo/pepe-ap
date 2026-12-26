@@ -719,6 +719,94 @@ StatusCode StandardFEP::initialize() {
     return StatusCode::OK;
 }
 
+DynamicMargins StandardFEP::calculateDynamicMarginsForState(const AircraftState& state) {
+    if (!dynamic_margins_enabled_ || !dynamic_margin_adjuster_) {
+        return dynamic_margin_adjuster_ ?
+            dynamic_margin_adjuster_->getBaselineMargins() : DynamicMargins();
+    }
+
+    FlightConditionFactors flight_factors;
+    flight_factors.phase = state.flight_phase;
+    flight_factors.turbulence = state.environmental_condition;
+    flight_factors.icing_detected = state.icing_detected;
+    flight_factors.windshear_detected = state.windshear_detected;
+    flight_factors.heavy_rain = state.heavy_rain;
+    flight_factors.gust_intensity = state.gust_intensity;
+    flight_factors.sensor_degradation = state.sensor_degradation;
+    flight_factors.system_health = state.system_health;
+
+    AircraftConfigFactors config_factors;
+    if (current_configuration_.valid && isConfigurationChangeInterfaceActive()) {
+        config_factors.flaps_extended = current_configuration_.flaps_extended;
+        config_factors.flap_position = current_configuration_.flap_detent;
+        config_factors.gear_extended = current_configuration_.gear_extended;
+        config_factors.weight_ratio = current_configuration_.weight_kg / aircraft_config_.mass_kg;
+        config_factors.cg_position_percent = current_configuration_.cg_position_pct;
+    } else {
+        config_factors.flaps_extended = state.flaps_extended;
+        config_factors.flap_position = state.flap_position;
+        config_factors.gear_extended = state.gear_extended || state.gear_down;
+        config_factors.weight_ratio = state.weight_kg / aircraft_config_.mass_kg;
+        config_factors.cg_position_percent = state.cg_position;
+    }
+    config_factors.high_altitude = state.altitude > 35000.0;
+
+    return dynamic_margin_adjuster_->calculateDynamicMargins(
+        state, flight_factors, config_factors);
+}
+
+void StandardFEP::refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limits) {
+    const DynamicMargins adaptive_margins = calculateDynamicMarginsForState(current_state_);
+
+    // Update limit values with dynamic calculations and adaptive margins
+    for (auto& limit : limits_) {
+        auto custom_limit = custom_limit_overrides_.find(limit.type);
+        if (custom_limit != custom_limit_overrides_.end()) {
+            limit.soft_limit = custom_limit->second.soft_limit;
+            limit.hard_limit = custom_limit->second.hard_limit;
+        } else {
+            switch (limit.type) {
+                case LimitType::MIN_SPEED:
+                    limit.soft_limit = dynamic_limits.min_speed + adaptive_margins.min_speed_warning_margin_kts;
+                    limit.hard_limit = dynamic_limits.min_speed;
+                    break;
+                case LimitType::MAX_SPEED:
+                    limit.soft_limit = dynamic_limits.max_speed - adaptive_margins.max_speed_warning_margin_kts;
+                    limit.hard_limit = dynamic_limits.max_speed;
+                    break;
+                case LimitType::MAX_AOA:
+                    limit.soft_limit = dynamic_limits.stick_shaker_aoa - adaptive_margins.max_aoa_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_aoa;
+                    break;
+                case LimitType::MIN_AOA:
+                    limit.soft_limit = dynamic_limits.min_aoa + adaptive_margins.min_aoa_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.min_aoa;
+                    break;
+                case LimitType::MAX_BANK_ANGLE:
+                    limit.soft_limit = dynamic_limits.max_bank_angle - adaptive_margins.max_bank_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_bank_angle;
+                    break;
+                case LimitType::MAX_PITCH_UP:
+                    limit.soft_limit = dynamic_limits.max_pitch_up - adaptive_margins.max_pitch_up_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_pitch_up;
+                    break;
+                case LimitType::MAX_PITCH_DOWN:
+                    limit.soft_limit = dynamic_limits.max_pitch_down + adaptive_margins.max_pitch_down_warning_margin_deg;
+                    limit.hard_limit = dynamic_limits.max_pitch_down;
+                    break;
+                case LimitType::MAX_LOAD_FACTOR:
+                    limit.soft_limit = dynamic_limits.max_load_factor - adaptive_margins.max_load_factor_warning_margin;
+                    limit.hard_limit = dynamic_limits.max_load_factor;
+                    break;
+                case LimitType::MIN_LOAD_FACTOR:
+                    limit.soft_limit = dynamic_limits.min_load_factor + adaptive_margins.min_load_factor_warning_margin;
+                    limit.hard_limit = dynamic_limits.min_load_factor;
+                    break;
+            }
+        }
+    }
+}
+
 StatusCode StandardFEP::update(const AircraftState& state) {
     std::unique_lock<std::mutex> lock(mutex_);
 
@@ -827,96 +915,8 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         current_state_.vstall_current = dynamic_limits.vstall_current;
     }
 
-    // Calculate adaptive margins if enabled
-    DynamicMargins adaptive_margins;
-    if (dynamic_margins_enabled_ && dynamic_margin_adjuster_) {
-        // Build flight condition factors
-        FlightConditionFactors flight_factors;
-        flight_factors.phase = current_state_.flight_phase;
-        flight_factors.turbulence = current_state_.environmental_condition;
-        flight_factors.icing_detected = current_state_.icing_detected;
-        flight_factors.windshear_detected = current_state_.windshear_detected;
-        flight_factors.heavy_rain = current_state_.heavy_rain;
-        flight_factors.gust_intensity = current_state_.gust_intensity;
-        flight_factors.sensor_degradation = current_state_.sensor_degradation;
-        flight_factors.system_health = current_state_.system_health;
-
-        // Build aircraft configuration factors
-        // IR-FEP-05: Use configuration interface values when active (active reception),
-        // otherwise fall back to passive state reading for backwards compatibility
-        AircraftConfigFactors config_factors;
-        if (configuration_interface_active_ && current_configuration_.valid) {
-            config_factors.flaps_extended = current_configuration_.flaps_extended;
-            config_factors.flap_position = current_configuration_.flap_detent;
-            config_factors.gear_extended = current_configuration_.gear_extended;
-            config_factors.weight_ratio = current_configuration_.weight_kg / aircraft_config_.mass_kg;
-            config_factors.cg_position_percent = current_configuration_.cg_position_pct;
-        } else {
-            config_factors.flaps_extended = current_state_.flaps_extended;
-            config_factors.flap_position = current_state_.flap_position;
-            config_factors.gear_extended = current_state_.gear_extended;
-            config_factors.weight_ratio = current_state_.weight / aircraft_config_.mass_kg;
-            config_factors.cg_position_percent = current_state_.cg_position;
-        }
-        config_factors.high_altitude = current_state_.altitude > 35000.0;
-
-        // Calculate dynamic margins
-        adaptive_margins = dynamic_margin_adjuster_->calculateDynamicMargins(
-            current_state_, flight_factors, config_factors);
-    } else {
-        // Use baseline fixed margins
-        adaptive_margins = dynamic_margin_adjuster_ ?
-            dynamic_margin_adjuster_->getBaselineMargins() :
-            DynamicMargins();  // Fallback to defaults
-    }
-
-    // Update limit values with dynamic calculations and adaptive margins
+    refreshDynamicLimits(dynamic_limits);
     for (auto& limit : limits_) {
-        auto custom_limit = custom_limit_overrides_.find(limit.type);
-        if (custom_limit != custom_limit_overrides_.end()) {
-            limit.soft_limit = custom_limit->second.soft_limit;
-            limit.hard_limit = custom_limit->second.hard_limit;
-        } else {
-            switch (limit.type) {
-                case LimitType::MIN_SPEED:
-                    limit.soft_limit = dynamic_limits.min_speed - adaptive_margins.min_speed_warning_margin_kts;
-                    limit.hard_limit = dynamic_limits.min_speed;
-                    break;
-                case LimitType::MAX_SPEED:
-                    limit.soft_limit = dynamic_limits.max_speed - adaptive_margins.max_speed_warning_margin_kts;
-                    limit.hard_limit = dynamic_limits.max_speed;
-                    break;
-                case LimitType::MAX_AOA:
-                    limit.soft_limit = dynamic_limits.stick_shaker_aoa - adaptive_margins.max_aoa_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.max_aoa;
-                    break;
-                case LimitType::MIN_AOA:
-                    limit.soft_limit = dynamic_limits.min_aoa + adaptive_margins.min_aoa_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.min_aoa;
-                    break;
-                case LimitType::MAX_BANK_ANGLE:
-                    limit.soft_limit = dynamic_limits.max_bank_angle - adaptive_margins.max_bank_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.max_bank_angle;
-                    break;
-                case LimitType::MAX_PITCH_UP:
-                    limit.soft_limit = dynamic_limits.max_pitch_up - adaptive_margins.max_pitch_up_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.max_pitch_up;
-                    break;
-                case LimitType::MAX_PITCH_DOWN:
-                    limit.soft_limit = dynamic_limits.max_pitch_down + adaptive_margins.max_pitch_down_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.max_pitch_down;
-                    break;
-                case LimitType::MAX_LOAD_FACTOR:
-                    limit.soft_limit = dynamic_limits.max_load_factor - adaptive_margins.max_load_factor_warning_margin;
-                    limit.hard_limit = dynamic_limits.max_load_factor;
-                    break;
-                case LimitType::MIN_LOAD_FACTOR:
-                    limit.soft_limit = dynamic_limits.min_load_factor + adaptive_margins.min_load_factor_warning_margin;
-                    limit.hard_limit = dynamic_limits.min_load_factor;
-                    break;
-            }
-        }
-        
         bool was_approaching = limit.approaching;
         bool was_exceeding = limit.exceeding;
         
@@ -3219,32 +3219,10 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
     current_state_.weight = config_data.weight_kg;
     current_state_.weight_kg = config_data.weight_kg;
     current_state_.cg_position = config_data.cg_position_pct;
+    current_state_.center_of_gravity_pct = config_data.cg_position_pct;
 
     if (envelope_calculator_) {
-        DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(current_state_);
-
-        for (auto& limit : limits_) {
-            auto custom_limit = custom_limit_overrides_.find(limit.type);
-            if (custom_limit != custom_limit_overrides_.end()) {
-                limit.soft_limit = custom_limit->second.soft_limit;
-                limit.hard_limit = custom_limit->second.hard_limit;
-                continue;
-            }
-
-            switch (limit.type) {
-                case LimitType::MIN_SPEED:
-                    limit.hard_limit = dynamic_limits.min_speed;
-                    break;
-                case LimitType::MAX_SPEED:
-                    limit.hard_limit = dynamic_limits.max_speed;
-                    break;
-                case LimitType::MAX_AOA:
-                    limit.hard_limit = dynamic_limits.max_aoa;
-                    break;
-                default:
-                    break;
-            }
-        }
+        refreshDynamicLimits(envelope_calculator_->calculateLimits(current_state_));
     }
 
     ConfigurationChangeEvent event;

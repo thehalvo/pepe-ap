@@ -29,6 +29,7 @@
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
+#include <algorithm>
 #include <chrono>
 
 namespace ap {
@@ -1156,6 +1157,70 @@ TEST_F(FlightEnvelopeProtectionTest, FEPUsesDetectedPhaseForPilotOverride) {
 
     detected = detectFlightPhaseFromState(approach_state);
     EXPECT_EQ(FlightPhase::APPROACH, detected);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedWarningPrecedesHardLimitAndClearsOnRecovery) {
+    RecordProperty("requirements", "FR-FEP-01 FR-FEP-09");
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+    standard_fep->setDynamicMarginsEnabled(false);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 250.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+    auto limits = fep->getLimits();
+    auto minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MIN_SPEED;
+    });
+    ASSERT_NE(minimum_speed, limits.end());
+    const double soft_limit = minimum_speed->soft_limit;
+    const double hard_limit = minimum_speed->hard_limit;
+    ASSERT_GT(soft_limit, hard_limit);
+    EXPECT_NEAR(soft_limit - hard_limit, 10.0, 1.0e-9);
+
+    const auto verify_flags = [&](double airspeed, bool approaching, bool exceeding) {
+        state.airspeed = airspeed;
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fep->update(state), StatusCode::OK);
+        limits = fep->getLimits();
+        minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+            return limit.type == LimitType::MIN_SPEED;
+        });
+        ASSERT_NE(minimum_speed, limits.end());
+        EXPECT_EQ(minimum_speed->approaching, approaching);
+        EXPECT_EQ(minimum_speed->exceeding, exceeding);
+    };
+
+    verify_flags(soft_limit, false, false);
+    verify_flags(soft_limit - 0.1, true, false);
+    verify_flags(hard_limit, true, false);
+    verify_flags(hard_limit - 0.1, true, true);
+    verify_flags(soft_limit + 0.1, false, false);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, ProductionNarrowBodyAt190KnotsReportsMinimumSpeedWarning) {
+    RecordProperty("requirements", "FR-FEP-01 FR-FEP-09");
+    const AircraftConfiguration config =
+        AircraftConfigurationManager::getInstance().getConfiguration();
+    StandardFEP narrow_body_fep(config);
+    ASSERT_EQ(narrow_body_fep.initialize(), StatusCode::OK);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 190.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(narrow_body_fep.update(state), StatusCode::OK);
+
+    const auto limits = narrow_body_fep.getLimits();
+    const auto minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MIN_SPEED;
+    });
+    ASSERT_NE(minimum_speed, limits.end());
+    EXPECT_NEAR(minimum_speed->hard_limit, 195.091, 0.001);
+    EXPECT_NEAR(minimum_speed->soft_limit, 204.591, 0.001);
+    EXPECT_TRUE(minimum_speed->approaching);
+    EXPECT_TRUE(minimum_speed->exceeding);
 }
 
 } // namespace test

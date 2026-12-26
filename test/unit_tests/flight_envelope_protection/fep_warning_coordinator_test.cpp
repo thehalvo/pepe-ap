@@ -228,6 +228,38 @@ TEST_F(FEPWarningCoordinatorTest, ApproachingEnvelopeWarningUsesAuralAndVisualOu
     EXPECT_EQ(approaching_warning->config.type, WarningType::COMBINED);
 }
 
+TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesMasterLightsWithoutOverspeedLight) {
+    RecordProperty("requirements", "FR-FEP-07 FR-FEP-09");
+    EnvelopeLimit limit = createLimit(
+        LimitType::MIN_SPEED, 205.0, 195.0, 200.0, true, false,
+        "Minimum Airspeed");
+    ASSERT_EQ(coordinator_->updateWarnings({limit}, state_), StatusCode::OK);
+
+    auto light_state = coordinator_->getCautionLightState();
+    EXPECT_TRUE(light_state.master_caution_active);
+    EXPECT_FALSE(light_state.master_warning_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+
+    limit.current_value = 194.0;
+    limit.exceeding = true;
+    ASSERT_EQ(coordinator_->updateWarnings({limit}, state_), StatusCode::OK);
+
+    light_state = coordinator_->getCautionLightState();
+    EXPECT_FALSE(light_state.master_caution_active);
+    EXPECT_TRUE(light_state.master_warning_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+
+    limit.current_value = 206.0;
+    limit.approaching = false;
+    limit.exceeding = false;
+    ASSERT_EQ(coordinator_->updateWarnings({limit}, state_), StatusCode::OK);
+
+    light_state = coordinator_->getCautionLightState();
+    EXPECT_FALSE(light_state.master_caution_active);
+    EXPECT_FALSE(light_state.master_warning_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+}
+
 // Test 2: Stick shaker activation on stall AoA
 TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnStallAoA) {
     std::vector<EnvelopeLimit> limits;

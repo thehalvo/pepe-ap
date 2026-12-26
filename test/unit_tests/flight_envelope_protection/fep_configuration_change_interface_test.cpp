@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include "flight_envelope_protection.h"
 #include "aircraft_configuration.h"
 #include <chrono>
@@ -397,6 +398,22 @@ TEST_F(FEPConfigurationChangeInterfaceTest, HighRateConfigurationChanges) {
 
     EXPECT_EQ(received, 100);
     EXPECT_LT(duration_ms, 5000);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, ConfigurationChangeRefreshesMinimumSpeedWarningMargin) {
+    RecordProperty("requirements", "FR-FEP-01 FR-FEP-09 IR-FEP-05");
+    fep_->setDynamicMarginsEnabled(false);
+    AircraftConfigurationChangeData config_data = createValidConfigData();
+
+    ASSERT_EQ(fep_->onAircraftConfigurationChange(config_data), StatusCode::OK);
+
+    const auto limits = fep_->getLimits();
+    const auto minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MIN_SPEED;
+    });
+    ASSERT_NE(minimum_speed, limits.end());
+    EXPECT_GT(minimum_speed->soft_limit, minimum_speed->hard_limit);
+    EXPECT_NEAR(minimum_speed->soft_limit - minimum_speed->hard_limit, 10.0, 1.0e-9);
 }
 
 } // namespace test
