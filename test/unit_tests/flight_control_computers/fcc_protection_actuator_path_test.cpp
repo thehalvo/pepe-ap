@@ -390,6 +390,25 @@ static void expectPitchDownOnBothElevators(const ControlSurfaceActuatorManager& 
     EXPECT_EQ(links[ControlSurfaceType::ELEVATOR_RIGHT], 3U);
 }
 
+static void expectAileronsCorrectTowardLevel(
+    const ControlSurfaceActuatorManager& actuator_manager, double bank_angle) {
+    std::map<ControlSurfaceType, unsigned> links;
+    for (const auto& output : actuator_manager.getCurrentCommands()) {
+        if (output.surface_type != ControlSurfaceType::AILERON_LEFT &&
+            output.surface_type != ControlSurfaceType::AILERON_RIGHT) continue;
+        EXPECT_TRUE(output.command_valid);
+        EXPECT_TRUE(output.actuator_healthy);
+        if (output.surface_type == ControlSurfaceType::AILERON_LEFT) {
+            EXPECT_GT(output.command.position * bank_angle, 0.0);
+        } else {
+            EXPECT_LT(output.command.position * bank_angle, 0.0);
+        }
+        links[output.surface_type] |= output.redundant_path ? 2U : 1U;
+    }
+    EXPECT_EQ(links[ControlSurfaceType::AILERON_LEFT], 3U);
+    EXPECT_EQ(links[ControlSurfaceType::AILERON_RIGHT], 3U);
+}
+
 TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElevatorPaths) {
     RecordProperty("requirements", "SR-FCC-04 SR-FCC-05 IR-FCC-02 FR-SP-04 FR-SP-05 FR-SP-07 PR-SP-03");
     const auto run_at_aoa = [](double angle_of_attack) {
@@ -566,18 +585,24 @@ TEST(FCCProtectionActuatorPathTest, SPSReductionKeepsBothBankCorrectionDirection
 }
 
 TEST(FCCProtectionActuatorPathTest, ConflictingSPSAileronCannotReverseFEPBankCorrection) {
-    RecordProperty("requirements", "FR-FEP-06 SR-SP-04");
+    RecordProperty("requirements", "PR-FEP-04 FR-FEP-06 SR-SP-04");
     struct CandidateCase {
+        double requested_aileron;
         double fep_aileron;
         double sps_aileron;
+        double bank_angle;
         double expected_aileron;
     };
-    const std::array<CandidateCase, 5> cases = {{
-        {-0.5, -0.25, -0.25},
-        {-0.5, 0.0, 0.0},
-        {-0.5, 0.2, -0.5},
-        {-0.5, -0.8, -0.5},
-        {0.0, 0.2, 0.0}
+    const std::array<CandidateCase, 9> cases = {{
+        {0.4, -0.5, -0.25, 40.0, -0.25},
+        {0.4, -0.5, 0.0, 40.0, 0.0},
+        {0.4, -0.5, 0.2, 40.0, -0.5},
+        {0.4, -0.5, -0.8, 40.0, -0.5},
+        {0.4, 0.0, 0.2, 40.0, 0.0},
+        {0.0, 0.0, 0.2, 40.0, 0.0},
+        {0.0, 0.0, -0.2, -40.0, 0.0},
+        {-0.5, -0.5, -0.8, 40.0, -0.5},
+        {0.5, 0.5, 0.8, -40.0, 0.5}
     }};
 
     for (const auto& test_case : cases) {
@@ -587,15 +612,47 @@ TEST(FCCProtectionActuatorPathTest, ConflictingSPSAileronCannotReverseFEPBankCor
         FixedAileronSPS sps(config, test_case.sps_aileron);
         ProtectionCommandArbiter arbiter;
         ControlCommands requested;
-        requested.aileron = 0.4;
+        requested.aileron = test_case.requested_aileron;
         requested.valid = true;
+        AircraftState state;
+        state.attitude.roll = test_case.bank_angle;
+        state.bank_angle = test_case.bank_angle;
 
         const auto result = arbiter.arbitrate(
-            requested, AircraftState{}, &fep, &sps, nullptr, true);
+            requested, state, &fep, &sps, nullptr, true);
 
         EXPECT_TRUE(result.command_valid);
         EXPECT_TRUE(result.protection_active);
         EXPECT_DOUBLE_EQ(result.commands.aileron, test_case.expected_aileron);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, ActiveBankRecoverySurvivesSPSReversalWhenFEPDoesNotChangeAileron) {
+    RecordProperty("requirements", "PR-FEP-04 FR-FEP-06 SR-SP-04");
+    const std::array<std::pair<double, double>, 2> cases = {{{40.0, -0.5}, {-40.0, 0.5}}};
+
+    for (const auto& [bank_angle, recovery_aileron] : cases) {
+        SCOPED_TRACE(bank_angle);
+        AircraftConfiguration config;
+        FixedAileronFEP fep(config, recovery_aileron);
+        FixedAileronSPS sps(config, -recovery_aileron);
+        ProtectionCommandArbiter arbiter;
+        ControlCommands requested;
+        requested.aileron = recovery_aileron;
+        requested.elevator = -0.2;
+        requested.valid = true;
+        AircraftState state;
+        state.attitude.roll = bank_angle;
+        state.bank_angle = bank_angle;
+
+        const auto result = arbiter.arbitrate(
+            requested, state, &fep, &sps, nullptr, true);
+
+        EXPECT_TRUE(result.command_valid);
+        EXPECT_TRUE(result.protection_active);
+        EXPECT_EQ(result.source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+        EXPECT_DOUBLE_EQ(result.commands.aileron, recovery_aileron);
+        EXPECT_DOUBLE_EQ(result.commands.elevator, requested.elevator);
     }
 }
 
@@ -616,13 +673,11 @@ TEST(FCCProtectionActuatorPathTest, PredictiveFEPBankCommandReachesSPSWithoutAct
     EXPECT_DOUBLE_EQ(result.commands.aileron, -0.25);
 }
 
-TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringStallProtection) {
-    RecordProperty("requirements", "FR-FEP-06 FR-SP-06 SR-FCC-04");
-    AircraftConfiguration config;
+static void checkConnectedBankRecovery(
+    const std::shared_ptr<StandardFEP>& fep, const std::shared_ptr<StandardSPS>& sps,
+    double bank_angle, double requested_aileron, double expected_aileron) {
     auto fcc = std::make_shared<FlightControlComputer>(50.0);
     ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
-    auto fep = std::make_shared<StandardFEP>(config);
-    auto sps = std::make_shared<StandardSPS>(config);
     ASSERT_EQ(fep->initialize(), StatusCode::OK);
     ASSERT_EQ(sps->initialize(), StatusCode::OK);
 
@@ -644,15 +699,15 @@ TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringSta
         StatusCode::OK);
 
     ControlCommands pilot_input;
-    pilot_input.aileron = 0.4;
+    pilot_input.aileron = requested_aileron;
     pilot_input.valid = true;
     ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
 
     SensorData sensor_data = createAoAProtectionSample(16.0);
     sensor_data.airspeed_knots = 155.0;
     sensor_data.state.airspeed = 155.0;
-    sensor_data.state.attitude.roll = 40.0;
-    sensor_data.state.bank_angle = 40.0;
+    sensor_data.state.attitude.roll = bank_angle;
+    sensor_data.state.bank_angle = bank_angle;
     sensor_data.timestamp = std::chrono::steady_clock::now();
     sensor_data.state.timestamp = sensor_data.timestamp;
     ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
@@ -670,7 +725,7 @@ TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringSta
         delivery = fcc->getActuatorDelivery();
         commands = fcc->getControlCommands();
         if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
-            commands.valid && commands.aileron < 0.0) {
+            commands.valid && commands.aileron * bank_angle < 0.0) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -683,6 +738,9 @@ TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringSta
     const bool bank_protection_active =
         fep->getProtectionStatus(LimitType::MAX_BANK_ANGLE).active;
     const bool stall_protection_active = sps->getProtectionStatus().active;
+    const auto* actuator_manager = fcc->getControlSurfaceActuatorManager();
+    ASSERT_NE(actuator_manager, nullptr);
+    expectAileronsCorrectTowardLevel(*actuator_manager, bank_angle);
     const StatusCode stop_status = fcc->stop();
 
     EXPECT_EQ(stop_status, StatusCode::OK);
@@ -692,9 +750,33 @@ TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringSta
     EXPECT_TRUE(bank_protection_active);
     EXPECT_TRUE(stall_protection_active);
     EXPECT_TRUE(commands.valid);
-    EXPECT_GT(unprotected_aileron, 0.0);
-    EXPECT_GT(pilot_aileron, 0.0);
-    EXPECT_NEAR(commands.aileron, -0.25, 1e-9);
+    EXPECT_DOUBLE_EQ(unprotected_aileron, requested_aileron);
+    EXPECT_DOUBLE_EQ(pilot_aileron, requested_aileron);
+    EXPECT_NEAR(commands.aileron, expected_aileron, 1e-9);
+}
+
+TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringStallProtection) {
+    RecordProperty("requirements", "PR-FEP-04 FR-FEP-06 FR-SP-06 SR-FCC-04");
+    const AircraftConfiguration config;
+    for (const double direction : {1.0, -1.0}) {
+        SCOPED_TRACE(direction);
+        checkConnectedBankRecovery(
+            std::make_shared<StandardFEP>(config), std::make_shared<StandardSPS>(config),
+            40.0 * direction, 0.4 * direction, -0.25 * direction);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, ConnectedFCCTransmitsUnchangedBankRecoveryForBothBankDirections) {
+    RecordProperty("requirements", "PR-FEP-04 FR-FEP-06 SR-SP-04 SR-FCC-04");
+    const AircraftConfiguration config;
+    for (const double direction : {1.0, -1.0}) {
+        SCOPED_TRACE(direction);
+        const double correction = -0.5 * direction;
+        checkConnectedBankRecovery(
+            std::make_shared<FixedAileronFEP>(config, correction),
+            std::make_shared<FixedAileronSPS>(config, -correction),
+            40.0 * direction, correction, correction);
+    }
 }
 
 TEST(FCCProtectionActuatorPathTest, NormalOperationKeepsUnchangedAileronCommand) {

@@ -15,6 +15,7 @@ struct ProtectionAuthority {
     ProtectionStatus status;
     bool reported_active = false;
     bool aoa_limit_active = false;
+    bool bank_limit_active = false;
 };
 
 constexpr std::array<double ControlCommands::*, 22> COMMAND_FIELDS = {
@@ -85,6 +86,9 @@ ProtectionAuthority getFEPAuthority(
                 (limit.type == LimitType::MAX_AOA ||
                  limit.type == LimitType::MIN_AOA)) {
                 authority.aoa_limit_active = true;
+            }
+            if (status.active && limit.type == LimitType::MAX_BANK_ANGLE) {
+                authority.bank_limit_active = true;
             }
         }
     }
@@ -232,7 +236,9 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
     }
 
-    if (fep_aileron_changed) {
+    // The FCC can already be requesting the active recovery command.
+    bool selected_fep = false;
+    if (fep_aileron_changed || fep_authority.bank_limit_active) {
         const double fep_aileron = fep_commands.aileron;
         const double sps_aileron = sps_commands.aileron;
         const bool sps_reverses_fep =
@@ -243,6 +249,7 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
             : std::clamp(sps_aileron,
                          std::min(0.0, fep_aileron),
                          std::max(0.0, fep_aileron));
+        selected_fep = sps_commands.aileron != sps_aileron;
     }
 
     const bool sps_changed = commandsDiffer(sps_input, sps_commands);
@@ -253,7 +260,6 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     }
 
     const bool prefer_sps = selectStallProtection(fep_authority, sps_authority);
-    bool selected_fep = false;
     bool selected_sps = false;
     if (fep_changed || sps_changed) {
         for (double ControlCommands::*field : COMMAND_FIELDS) {
