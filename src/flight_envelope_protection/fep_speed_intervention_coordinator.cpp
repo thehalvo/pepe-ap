@@ -37,7 +37,8 @@ StatusCode FEPSpeedInterventionCoordinator::initialize() {
         fep_->registerCoordinationCallback(
             [this](const ProtectionStatus& status) {
                 // Handle FEP protection status changes
-                if (status.system == ProtectionSystem::OVERSPEED_PROTECTION) {
+                if (status.system == ProtectionSystem::OVERSPEED_PROTECTION ||
+                    status.system == ProtectionSystem::UNDERSPEED_PROTECTION) {
                     AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
                                 "FEP speed protection status: active=" +
                                 std::string(status.active ? "true" : "false") +

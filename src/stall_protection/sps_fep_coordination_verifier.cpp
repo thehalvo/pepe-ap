@@ -391,6 +391,7 @@ bool SPSFEPCoordinationVerifier::verifyTimingRequirements(
             return event.coordination_latency.count() <= MAX_SPS_RESPONSE_TIME_MS;
 
         case ProtectionSystem::OVERSPEED_PROTECTION:
+        case ProtectionSystem::UNDERSPEED_PROTECTION:
         case ProtectionSystem::BANK_ANGLE_PROTECTION:
         case ProtectionSystem::PITCH_PROTECTION:
             // FEP should respond within 200ms

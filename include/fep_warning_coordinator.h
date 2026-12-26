@@ -34,7 +34,9 @@ enum class FEPWarningType {
     LOAD_FACTOR_HIGH,          // High load factor (amber caution)
     LOAD_FACTOR_CRITICAL,      // Critical load factor (red warning)
     ENVELOPE_MULTIPLE_LIMITS,  // Multiple limits active (red warning)
-    STICK_SHAKER_ACTIVE
+    STICK_SHAKER_ACTIVE,
+    UNDERSPEED_APPROACHING,    // Approaching minimum speed (amber caution)
+    UNDERSPEED_CRITICAL        // Below minimum speed (red warning)
 };
 
 /**
@@ -88,6 +90,7 @@ struct FEPCautionLightState {
     bool master_warning_active;         // Master warning light (red)
     bool master_caution_active;         // Master caution light (amber)
     bool overspeed_light_active;        // Overspeed caution
+    bool underspeed_light_active = false; // Underspeed caution
     bool stall_warning_light_active;    // Stall warning light
     bool envelope_protection_light_active; // Envelope protection active light
     bool bank_angle_light_active;       // Bank angle caution

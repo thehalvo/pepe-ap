@@ -69,7 +69,8 @@ enum class ProtectionSystem {
     OVERSPEED_PROTECTION = 2, // Overspeed Protection
     BANK_ANGLE_PROTECTION = 3, // Bank Angle Protection
     PITCH_PROTECTION = 4,     // Pitch Protection
-    LOAD_FACTOR_PROTECTION = 5 // Load Factor Protection
+    LOAD_FACTOR_PROTECTION = 5, // Load Factor Protection
+    UNDERSPEED_PROTECTION = 6  // Minimum speed protection
 };
 
 } // namespace ap

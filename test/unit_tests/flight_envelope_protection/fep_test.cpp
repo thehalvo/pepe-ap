@@ -24,9 +24,12 @@
  */
 
 #include "flight_envelope_protection.h"
+#include "fep_display_status_builder.h"
+#include "fep_warning_coordinator.h"
 #include "flight_phase_sensor_weighting_adapter.h"
 #include "pitch_authority_reserve_enforcer.h"
 #include "ap_types.h"
+#include "warning_system.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <algorithm>
@@ -1171,26 +1174,194 @@ TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedWarningPrecedesHardLimitAndClea
 }
 
 TEST_F(FlightEnvelopeProtectionTest, ProductionNarrowBodyAt190KnotsReportsMinimumSpeedWarning) {
-    RecordProperty("requirements", "FR-FEP-01 FR-FEP-09");
+    RecordProperty("requirements", "FR-FEP-01 FR-FEP-07 FR-FEP-09");
     const AircraftConfiguration config =
         AircraftConfigurationManager::getInstance().getConfiguration();
-    StandardFEP narrow_body_fep(config);
+    std::unique_ptr<WarningSystem> warning_system = createWarningSystem();
+    ASSERT_NE(warning_system, nullptr);
+    ASSERT_EQ(warning_system->initialize(), StatusCode::OK);
+    StandardFEP narrow_body_fep(config, warning_system.get());
     ASSERT_EQ(narrow_body_fep.initialize(), StatusCode::OK);
+    FEPWarningCoordinator* warning_coordinator = narrow_body_fep.getWarningCoordinator();
+    ASSERT_NE(warning_coordinator, nullptr);
+    FEPDisplayStatusBuilder display_status_builder(&narrow_body_fep);
 
     AircraftState state = createNormalAircraftState();
-    state.airspeed = 190.0;
-    state.timestamp = std::chrono::steady_clock::now();
-    ASSERT_EQ(narrow_body_fep.update(state), StatusCode::OK);
+    const auto update_and_coordinate = [&](double airspeed) {
+        state.airspeed = airspeed;
+        state.timestamp = std::chrono::steady_clock::now();
+        EXPECT_EQ(narrow_body_fep.update(state), StatusCode::OK);
+        const auto current_limits = narrow_body_fep.getLimits();
+        EXPECT_EQ(warning_coordinator->updateWarnings(current_limits, state), StatusCode::OK);
+        return current_limits;
+    };
+    const auto has_warning_type = [](const std::vector<FEPWarningState>& warnings,
+                                     FEPWarningType type) {
+        return std::any_of(warnings.begin(), warnings.end(), [type](const FEPWarningState& warning) {
+            return warning.type == type;
+        });
+    };
 
-    const auto limits = narrow_body_fep.getLimits();
-    const auto minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+    auto limits = update_and_coordinate(196.0);
+    auto minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MIN_SPEED;
+    });
+    auto maximum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MAX_SPEED;
+    });
+    ASSERT_NE(minimum_speed, limits.end());
+    ASSERT_NE(maximum_speed, limits.end());
+    EXPECT_NEAR(minimum_speed->hard_limit, 195.091, 0.001);
+    EXPECT_NEAR(minimum_speed->soft_limit, 204.591, 0.001);
+    EXPECT_NEAR(maximum_speed->hard_limit, 340.0, 0.001);
+    EXPECT_TRUE(minimum_speed->approaching);
+    EXPECT_FALSE(minimum_speed->exceeding);
+    EXPECT_FALSE(maximum_speed->approaching);
+    EXPECT_FALSE(maximum_speed->exceeding);
+
+    auto low_speed_status = narrow_body_fep.getProtectionStatus(LimitType::MIN_SPEED);
+    auto high_speed_status = narrow_body_fep.getProtectionStatus(LimitType::MAX_SPEED);
+    EXPECT_EQ(low_speed_status.system, ProtectionSystem::UNDERSPEED_PROTECTION);
+    EXPECT_TRUE(low_speed_status.active);
+    EXPECT_EQ(high_speed_status.system, ProtectionSystem::OVERSPEED_PROTECTION);
+    EXPECT_FALSE(high_speed_status.active);
+
+    auto active_warnings = warning_coordinator->getActiveWarnings();
+    EXPECT_TRUE(has_warning_type(active_warnings, FEPWarningType::UNDERSPEED_APPROACHING));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::OVERSPEED_APPROACHING));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::OVERSPEED_CRITICAL));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::STALL_APPROACHING));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::STALL_CRITICAL));
+    auto light_state = warning_coordinator->getCautionLightState();
+    EXPECT_TRUE(light_state.underspeed_light_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_FALSE(light_state.stall_warning_light_active);
+    EXPECT_TRUE(light_state.master_caution_active);
+    EXPECT_FALSE(light_state.master_warning_active);
+
+    auto display_status = display_status_builder.build(state);
+    EXPECT_TRUE(display_status.speed_margins.min_speed_margin.approaching_limit);
+    EXPECT_FALSE(display_status.speed_margins.min_speed_margin.at_limit);
+    EXPECT_GT(display_status.warning_intensity.overall_intensity, 0.8);
+    EXPECT_TRUE(display_status.warning_intensity.visual_caution_active);
+    EXPECT_FALSE(display_status.warning_intensity.visual_warning_active);
+    EXPECT_EQ(display_status.warning_intensity.recommended_display_color, 1);
+
+    limits = update_and_coordinate(190.0);
+    minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
         return limit.type == LimitType::MIN_SPEED;
     });
     ASSERT_NE(minimum_speed, limits.end());
-    EXPECT_NEAR(minimum_speed->hard_limit, 195.091, 0.001);
-    EXPECT_NEAR(minimum_speed->soft_limit, 204.591, 0.001);
     EXPECT_TRUE(minimum_speed->approaching);
     EXPECT_TRUE(minimum_speed->exceeding);
+    low_speed_status = narrow_body_fep.getProtectionStatus(LimitType::MIN_SPEED);
+    EXPECT_EQ(low_speed_status.system, ProtectionSystem::UNDERSPEED_PROTECTION);
+    EXPECT_TRUE(low_speed_status.active);
+
+    active_warnings = warning_coordinator->getActiveWarnings();
+    EXPECT_TRUE(has_warning_type(active_warnings, FEPWarningType::UNDERSPEED_CRITICAL));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::UNDERSPEED_APPROACHING));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::OVERSPEED_APPROACHING));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::OVERSPEED_CRITICAL));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::STALL_APPROACHING));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::STALL_CRITICAL));
+    light_state = warning_coordinator->getCautionLightState();
+    EXPECT_TRUE(light_state.underspeed_light_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_FALSE(light_state.stall_warning_light_active);
+    EXPECT_FALSE(light_state.master_caution_active);
+    EXPECT_TRUE(light_state.master_warning_active);
+
+    display_status = display_status_builder.build(state);
+    EXPECT_TRUE(display_status.speed_margins.min_speed_margin.approaching_limit);
+    EXPECT_TRUE(display_status.speed_margins.min_speed_margin.at_limit);
+    EXPECT_DOUBLE_EQ(display_status.warning_intensity.overall_intensity, 1.0);
+    EXPECT_FALSE(display_status.warning_intensity.visual_caution_active);
+    EXPECT_TRUE(display_status.warning_intensity.visual_warning_active);
+    EXPECT_EQ(display_status.warning_intensity.recommended_display_color, 2);
+
+    limits = update_and_coordinate(210.0);
+    minimum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MIN_SPEED;
+    });
+    ASSERT_NE(minimum_speed, limits.end());
+    EXPECT_FALSE(minimum_speed->approaching);
+    EXPECT_FALSE(minimum_speed->exceeding);
+    EXPECT_FALSE(narrow_body_fep.getProtectionStatus(LimitType::MIN_SPEED).active);
+    EXPECT_TRUE(warning_coordinator->getActiveWarnings().empty());
+    light_state = warning_coordinator->getCautionLightState();
+    EXPECT_FALSE(light_state.underspeed_light_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_FALSE(light_state.master_caution_active);
+    EXPECT_FALSE(light_state.master_warning_active);
+    display_status = display_status_builder.build(state);
+    EXPECT_FALSE(display_status.speed_margins.min_speed_margin.approaching_limit);
+    EXPECT_FALSE(display_status.speed_margins.min_speed_margin.at_limit);
+    EXPECT_DOUBLE_EQ(display_status.warning_intensity.overall_intensity, 0.0);
+    EXPECT_FALSE(display_status.warning_intensity.visual_caution_active);
+    EXPECT_FALSE(display_status.warning_intensity.visual_warning_active);
+    EXPECT_EQ(display_status.warning_intensity.recommended_display_color, 0);
+
+    maximum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MAX_SPEED;
+    });
+    ASSERT_NE(maximum_speed, limits.end());
+    limits = update_and_coordinate((maximum_speed->soft_limit + maximum_speed->hard_limit) / 2.0);
+    maximum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MAX_SPEED;
+    });
+    ASSERT_NE(maximum_speed, limits.end());
+    EXPECT_TRUE(maximum_speed->approaching);
+    EXPECT_FALSE(maximum_speed->exceeding);
+    EXPECT_FALSE(narrow_body_fep.getProtectionStatus(LimitType::MIN_SPEED).active);
+    high_speed_status = narrow_body_fep.getProtectionStatus(LimitType::MAX_SPEED);
+    EXPECT_EQ(high_speed_status.system, ProtectionSystem::OVERSPEED_PROTECTION);
+    EXPECT_TRUE(high_speed_status.active);
+    active_warnings = warning_coordinator->getActiveWarnings();
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::UNDERSPEED_APPROACHING));
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::UNDERSPEED_CRITICAL));
+    EXPECT_TRUE(has_warning_type(active_warnings, FEPWarningType::OVERSPEED_APPROACHING));
+    light_state = warning_coordinator->getCautionLightState();
+    EXPECT_FALSE(light_state.underspeed_light_active);
+    EXPECT_TRUE(light_state.overspeed_light_active);
+    EXPECT_TRUE(light_state.master_caution_active);
+    EXPECT_FALSE(light_state.master_warning_active);
+    display_status = display_status_builder.build(state);
+    EXPECT_TRUE(display_status.speed_margins.overspeed_margin.approaching_limit);
+    EXPECT_FALSE(display_status.speed_margins.overspeed_margin.at_limit);
+    EXPECT_TRUE(display_status.warning_intensity.visual_caution_active);
+    EXPECT_FALSE(display_status.warning_intensity.visual_warning_active);
+    EXPECT_EQ(display_status.warning_intensity.recommended_display_color, 1);
+
+    limits = update_and_coordinate(345.0);
+    maximum_speed = std::find_if(limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+        return limit.type == LimitType::MAX_SPEED;
+    });
+    ASSERT_NE(maximum_speed, limits.end());
+    EXPECT_TRUE(maximum_speed->approaching);
+    EXPECT_TRUE(maximum_speed->exceeding);
+    active_warnings = warning_coordinator->getActiveWarnings();
+    EXPECT_FALSE(has_warning_type(active_warnings, FEPWarningType::OVERSPEED_APPROACHING));
+    EXPECT_TRUE(has_warning_type(active_warnings, FEPWarningType::OVERSPEED_CRITICAL));
+    light_state = warning_coordinator->getCautionLightState();
+    EXPECT_FALSE(light_state.underspeed_light_active);
+    EXPECT_TRUE(light_state.overspeed_light_active);
+    EXPECT_FALSE(light_state.master_caution_active);
+    EXPECT_TRUE(light_state.master_warning_active);
+    display_status = display_status_builder.build(state);
+    EXPECT_TRUE(display_status.speed_margins.overspeed_margin.at_limit);
+    EXPECT_FALSE(display_status.warning_intensity.visual_caution_active);
+    EXPECT_TRUE(display_status.warning_intensity.visual_warning_active);
+    EXPECT_EQ(display_status.warning_intensity.recommended_display_color, 2);
+
+    limits = update_and_coordinate(300.0);
+    EXPECT_FALSE(narrow_body_fep.getProtectionStatus(LimitType::MAX_SPEED).active);
+    EXPECT_TRUE(warning_coordinator->getActiveWarnings().empty());
+    light_state = warning_coordinator->getCautionLightState();
+    EXPECT_FALSE(light_state.underspeed_light_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_FALSE(light_state.master_caution_active);
+    EXPECT_FALSE(light_state.master_warning_active);
 }
 
 } // namespace test

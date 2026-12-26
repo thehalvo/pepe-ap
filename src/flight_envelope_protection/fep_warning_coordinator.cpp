@@ -56,6 +56,7 @@ FEPWarningCoordinator::FEPWarningCoordinator(WarningSystem* warning_system,
     caution_light_state_.master_warning_active = false;
     caution_light_state_.master_caution_active = false;
     caution_light_state_.overspeed_light_active = false;
+    caution_light_state_.underspeed_light_active = false;
     caution_light_state_.stall_warning_light_active = false;
     caution_light_state_.envelope_protection_light_active = false;
     caution_light_state_.bank_angle_light_active = false;
@@ -413,6 +414,7 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
 
     // Track which lights should be active
     bool should_activate_overspeed = false;
+    bool should_activate_underspeed = false;
     bool should_activate_bank_angle = false;
     bool should_activate_load_factor = false;
     bool should_activate_envelope = false;
@@ -429,6 +431,9 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
             switch (limit.type) {
                 case LimitType::MAX_SPEED:
                     should_activate_overspeed = true;
+                    break;
+                case LimitType::MIN_SPEED:
+                    should_activate_underspeed = true;
                     break;
                 case LimitType::MAX_BANK_ANGLE:
                     should_activate_bank_angle = true;
@@ -449,6 +454,9 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
             switch (limit.type) {
                 case LimitType::MAX_SPEED:
                     should_activate_overspeed = true;
+                    break;
+                case LimitType::MIN_SPEED:
+                    should_activate_underspeed = true;
                     break;
                 case LimitType::MAX_BANK_ANGLE:
                     should_activate_bank_angle = true;
@@ -493,6 +501,15 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
             external_warning_->deactivateWarning("FEP_OVERSPEED");
         }
         caution_light_state_.overspeed_light_active = should_activate_overspeed;
+    }
+
+    if (should_activate_underspeed != caution_light_state_.underspeed_light_active) {
+        if (should_activate_underspeed) {
+            external_warning_->activateWarning("FEP_UNDERSPEED");
+        } else {
+            external_warning_->deactivateWarning("FEP_UNDERSPEED");
+        }
+        caution_light_state_.underspeed_light_active = should_activate_underspeed;
     }
 
     // Update bank angle light
@@ -703,6 +720,7 @@ std::string FEPWarningCoordinator::generateTimingCertificationReport() const {
     report << "  Master warning: " << (caution_light_state_.master_warning_active ? "ACTIVE" : "INACTIVE") << "\n";
     report << "  Master caution: " << (caution_light_state_.master_caution_active ? "ACTIVE" : "INACTIVE") << "\n";
     report << "  Overspeed: " << (caution_light_state_.overspeed_light_active ? "ACTIVE" : "INACTIVE") << "\n";
+    report << "  Underspeed: " << (caution_light_state_.underspeed_light_active ? "ACTIVE" : "INACTIVE") << "\n";
     report << "  Stall warning: " << (caution_light_state_.stall_warning_light_active ? "ACTIVE" : "INACTIVE") << "\n";
     report << "  Bank angle: " << (caution_light_state_.bank_angle_light_active ? "ACTIVE" : "INACTIVE") << "\n";
     report << "  Load factor: " << (caution_light_state_.load_factor_light_active ? "ACTIVE" : "INACTIVE") << "\n";
@@ -757,6 +775,8 @@ FEPWarningType FEPWarningCoordinator::determineWarningType(const EnvelopeLimit& 
     if (limit.exceeding) {
         // Red warning conditions
         switch (limit.type) {
+            case LimitType::MIN_SPEED:
+                return FEPWarningType::UNDERSPEED_CRITICAL;
             case LimitType::MAX_SPEED:
                 return FEPWarningType::OVERSPEED_CRITICAL;
             case LimitType::MAX_AOA:
@@ -772,6 +792,8 @@ FEPWarningType FEPWarningCoordinator::determineWarningType(const EnvelopeLimit& 
     } else if (limit.approaching) {
         // Amber caution conditions
         switch (limit.type) {
+            case LimitType::MIN_SPEED:
+                return FEPWarningType::UNDERSPEED_APPROACHING;
             case LimitType::MAX_SPEED:
                 return FEPWarningType::OVERSPEED_APPROACHING;
             case LimitType::MAX_AOA:
@@ -903,6 +925,7 @@ double FEPWarningCoordinator::calculateStickShakerIntensity(
 StatusCode FEPWarningCoordinator::updateMasterLights(FEPWarningType warning_type, bool active) {
     // Determine if master warning or caution should be activated
     bool is_critical = (warning_type == FEPWarningType::OVERSPEED_CRITICAL ||
+                       warning_type == FEPWarningType::UNDERSPEED_CRITICAL ||
                        warning_type == FEPWarningType::STALL_CRITICAL ||
                        warning_type == FEPWarningType::BANK_ANGLE_CRITICAL ||
                        warning_type == FEPWarningType::LOAD_FACTOR_CRITICAL ||
@@ -915,6 +938,7 @@ StatusCode FEPWarningCoordinator::updateMasterLights(FEPWarningType warning_type
 bool FEPWarningCoordinator::validateWarningTiming(FEPWarningState& warning_state) {
     // Check aural timing (200ms for critical warnings)
     bool is_critical = (warning_state.type == FEPWarningType::OVERSPEED_CRITICAL ||
+                       warning_state.type == FEPWarningType::UNDERSPEED_CRITICAL ||
                        warning_state.type == FEPWarningType::STALL_CRITICAL ||
                        warning_state.type == FEPWarningType::STICK_SHAKER_ACTIVE ||
                        warning_state.type == FEPWarningType::BANK_ANGLE_CRITICAL ||
@@ -970,6 +994,8 @@ StatusCode FEPWarningCoordinator::registerWarningConfigurations() {
     std::vector<std::pair<FEPWarningType, WarningPriority>> warnings = {
         {FEPWarningType::OVERSPEED_APPROACHING, WarningPriority::MEDIUM},
         {FEPWarningType::OVERSPEED_CRITICAL, WarningPriority::HIGH},
+        {FEPWarningType::UNDERSPEED_APPROACHING, WarningPriority::MEDIUM},
+        {FEPWarningType::UNDERSPEED_CRITICAL, WarningPriority::HIGH},
         {FEPWarningType::STALL_APPROACHING, WarningPriority::MEDIUM},
         {FEPWarningType::STALL_CRITICAL, WarningPriority::HIGH},
         {FEPWarningType::BANK_ANGLE_EXCESSIVE, WarningPriority::MEDIUM},
@@ -1012,6 +1038,7 @@ StatusCode FEPWarningCoordinator::registerWarningConfigurations() {
     // Register with external warning interface
     std::vector<std::tuple<std::string, MasterCautionPriority, std::string>> external_warnings = {
         {"FEP_OVERSPEED", MasterCautionPriority::WARNING, "OVERSPEED - FEP ACTIVE"},
+        {"FEP_UNDERSPEED", MasterCautionPriority::CAUTION, "MINIMUM SPEED FEP ACTIVE"},
         {"FEP_STALL_WARNING", MasterCautionPriority::WARNING, "STALL WARNING - FEP ACTIVE"},
         {"FEP_BANK_ANGLE", MasterCautionPriority::CAUTION, "BANK ANGLE - FEP ACTIVE"},
         {"FEP_LOAD_FACTOR", MasterCautionPriority::CAUTION, "LOAD FACTOR - FEP ACTIVE"},
@@ -1038,6 +1065,10 @@ std::string FEPWarningCoordinator::getWarningId(FEPWarningType type) const {
             return "FEP_OVERSPEED_APPROACHING";
         case FEPWarningType::OVERSPEED_CRITICAL:
             return "FEP_OVERSPEED_CRITICAL";
+        case FEPWarningType::UNDERSPEED_APPROACHING:
+            return "FEP_UNDERSPEED_APPROACHING";
+        case FEPWarningType::UNDERSPEED_CRITICAL:
+            return "FEP_UNDERSPEED_CRITICAL";
         case FEPWarningType::STALL_APPROACHING:
             return "FEP_STALL_APPROACHING";
         case FEPWarningType::STALL_CRITICAL:
@@ -1070,6 +1101,10 @@ std::string FEPWarningCoordinator::getWarningMessage(FEPWarningType type,
             return "APPROACHING MAXIMUM SPEED";
         case FEPWarningType::OVERSPEED_CRITICAL:
             return "OVERSPEED - REDUCE SPEED";
+        case FEPWarningType::UNDERSPEED_APPROACHING:
+            return "APPROACHING MINIMUM SPEED";
+        case FEPWarningType::UNDERSPEED_CRITICAL:
+            return "BELOW MINIMUM SPEED";
         case FEPWarningType::STALL_APPROACHING:
             return "APPROACHING STALL - INCREASE SPEED";
         case FEPWarningType::STALL_CRITICAL:
@@ -1098,6 +1133,7 @@ std::string FEPWarningCoordinator::getWarningMessage(FEPWarningType type,
 WarningPriority FEPWarningCoordinator::getWarningPriority(FEPWarningType type) const {
     switch (type) {
         case FEPWarningType::OVERSPEED_CRITICAL:
+        case FEPWarningType::UNDERSPEED_CRITICAL:
         case FEPWarningType::STALL_CRITICAL:
         case FEPWarningType::BANK_ANGLE_CRITICAL:
         case FEPWarningType::LOAD_FACTOR_CRITICAL:
@@ -1106,6 +1142,7 @@ WarningPriority FEPWarningCoordinator::getWarningPriority(FEPWarningType type) c
             return WarningPriority::HIGH;
 
         case FEPWarningType::OVERSPEED_APPROACHING:
+        case FEPWarningType::UNDERSPEED_APPROACHING:
         case FEPWarningType::STALL_APPROACHING:
         case FEPWarningType::BANK_ANGLE_EXCESSIVE:
         case FEPWarningType::PITCH_UP_EXCESSIVE:

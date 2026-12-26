@@ -269,11 +269,19 @@ FEPWarningIntensity FEPDisplayStatusBuilder::buildWarningIntensity(
     const AircraftState& state) {
 
     FEPWarningIntensity intensity;
+    double underspeed_intensity = 0.0;
 
     // Calculate per-parameter intensities
     const EnvelopeLimit* max_speed = findLimit(limits, LimitType::MAX_SPEED);
     if (max_speed) {
         intensity.overspeed_intensity = calculateWarningIntensity(*max_speed);
+    }
+
+    const EnvelopeLimit* min_speed = findLimit(limits, LimitType::MIN_SPEED);
+    const bool underspeed_approaching = min_speed && min_speed->approaching && !min_speed->exceeding;
+    const bool underspeed_exceeded = min_speed && min_speed->exceeding;
+    if (min_speed) {
+        underspeed_intensity = calculateWarningIntensity(*min_speed);
     }
 
     const EnvelopeLimit* max_aoa = findLimit(limits, LimitType::MAX_AOA);
@@ -297,13 +305,14 @@ FEPWarningIntensity FEPDisplayStatusBuilder::buildWarningIntensity(
     }
 
     // Overall intensity is the maximum of all
-    intensity.overall_intensity = std::max({
+    const double intensity_without_underspeed = std::max({
         intensity.overspeed_intensity,
         intensity.stall_intensity,
         intensity.bank_angle_intensity,
         intensity.pitch_intensity,
         intensity.load_factor_intensity
     });
+    intensity.overall_intensity = std::max(intensity_without_underspeed, underspeed_intensity);
 
     // Get stick shaker intensity from warning coordinator if available
     std::vector<FEPWarningState> active_warnings;
@@ -321,6 +330,7 @@ FEPWarningIntensity FEPDisplayStatusBuilder::buildWarningIntensity(
         active_warnings.begin(), active_warnings.end(),
         [](const FEPWarningState& warning) {
             return warning.type == FEPWarningType::OVERSPEED_CRITICAL ||
+                   warning.type == FEPWarningType::UNDERSPEED_CRITICAL ||
                    warning.type == FEPWarningType::STALL_CRITICAL ||
                    warning.type == FEPWarningType::STICK_SHAKER_ACTIVE ||
                    warning.type == FEPWarningType::BANK_ANGLE_CRITICAL ||
@@ -330,11 +340,11 @@ FEPWarningIntensity FEPDisplayStatusBuilder::buildWarningIntensity(
     const bool caution_warning_active = !active_warnings.empty();
 
     // Determine recommended display color
-    if (critical_warning_active || intensity.overall_intensity >= 0.8) {
+    if (critical_warning_active || underspeed_exceeded || intensity_without_underspeed >= 0.8) {
         intensity.recommended_display_color = 2;  // Red warning
         intensity.visual_warning_active = true;
         intensity.visual_caution_active = false;
-    } else if (caution_warning_active || intensity.overall_intensity >= 0.5) {
+    } else if (caution_warning_active || underspeed_approaching || intensity_without_underspeed >= 0.5) {
         intensity.recommended_display_color = 1;  // Amber caution
         intensity.visual_warning_active = false;
         intensity.visual_caution_active = true;

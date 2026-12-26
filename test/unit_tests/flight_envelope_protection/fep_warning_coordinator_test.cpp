@@ -194,6 +194,14 @@ protected:
         return limit;
     }
 
+    bool isExternalWarningActive(const std::string& warning_id) const {
+        const auto active_warnings = external_warning_->getActiveWarnings();
+        return std::any_of(active_warnings.begin(), active_warnings.end(),
+                           [&warning_id](const MasterWarningEvent& warning) {
+                               return warning.event_id == warning_id && warning.active;
+                           });
+    }
+
     std::unique_ptr<WarningSystem> warning_system_;
     std::unique_ptr<ExternalWarningInterface> external_warning_;
     std::unique_ptr<StickShaker> stick_shaker_;
@@ -228,7 +236,7 @@ TEST_F(FEPWarningCoordinatorTest, ApproachingEnvelopeWarningUsesAuralAndVisualOu
     EXPECT_EQ(approaching_warning->config.type, WarningType::COMBINED);
 }
 
-TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesMasterLightsWithoutOverspeedLight) {
+TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesUnderspeedWarningAndLight) {
     RecordProperty("requirements", "FR-FEP-07 FR-FEP-09");
     EnvelopeLimit limit = createLimit(
         LimitType::MIN_SPEED, 205.0, 195.0, 200.0, true, false,
@@ -238,7 +246,12 @@ TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesMasterLightsWithoutOverspeedLi
     auto light_state = coordinator_->getCautionLightState();
     EXPECT_TRUE(light_state.master_caution_active);
     EXPECT_FALSE(light_state.master_warning_active);
+    EXPECT_TRUE(light_state.underspeed_light_active);
     EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_UNDERSPEED_APPROACHING"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_OVERSPEED_APPROACHING"));
+    EXPECT_TRUE(isExternalWarningActive("FEP_UNDERSPEED"));
+    EXPECT_FALSE(isExternalWarningActive("FEP_OVERSPEED"));
 
     limit.current_value = 194.0;
     limit.exceeding = true;
@@ -247,7 +260,12 @@ TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesMasterLightsWithoutOverspeedLi
     light_state = coordinator_->getCautionLightState();
     EXPECT_FALSE(light_state.master_caution_active);
     EXPECT_TRUE(light_state.master_warning_active);
+    EXPECT_TRUE(light_state.underspeed_light_active);
     EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_UNDERSPEED_APPROACHING"));
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_UNDERSPEED_CRITICAL"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_OVERSPEED_CRITICAL"));
+    EXPECT_TRUE(isExternalWarningActive("FEP_UNDERSPEED"));
 
     limit.current_value = 206.0;
     limit.approaching = false;
@@ -257,7 +275,47 @@ TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesMasterLightsWithoutOverspeedLi
     light_state = coordinator_->getCautionLightState();
     EXPECT_FALSE(light_state.master_caution_active);
     EXPECT_FALSE(light_state.master_warning_active);
+    EXPECT_FALSE(light_state.underspeed_light_active);
     EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_UNDERSPEED_CRITICAL"));
+    EXPECT_FALSE(isExternalWarningActive("FEP_UNDERSPEED"));
+}
+
+TEST_F(FEPWarningCoordinatorTest, SimultaneousSpeedWarningsRemainDistinctAndClearIndependently) {
+    RecordProperty("requirements", "FR-FEP-07 FR-FEP-09");
+    const EnvelopeLimit low_speed = createLimit(
+        LimitType::MIN_SPEED, 205.0, 195.0, 200.0, true, false,
+        "Minimum Airspeed");
+    const EnvelopeLimit high_speed = createLimit(
+        LimitType::MAX_SPEED, 330.0, 340.0, 335.0, true, false,
+        "Maximum Airspeed");
+
+    ASSERT_EQ(coordinator_->updateWarnings({low_speed, high_speed}, state_), StatusCode::OK);
+    auto light_state = coordinator_->getCautionLightState();
+    EXPECT_TRUE(light_state.master_caution_active);
+    EXPECT_TRUE(light_state.underspeed_light_active);
+    EXPECT_TRUE(light_state.overspeed_light_active);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_UNDERSPEED_APPROACHING"));
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_OVERSPEED_APPROACHING"));
+    EXPECT_TRUE(isExternalWarningActive("FEP_UNDERSPEED"));
+    EXPECT_TRUE(isExternalWarningActive("FEP_OVERSPEED"));
+
+    ASSERT_EQ(coordinator_->updateWarnings({high_speed}, state_), StatusCode::OK);
+    light_state = coordinator_->getCautionLightState();
+    EXPECT_FALSE(light_state.underspeed_light_active);
+    EXPECT_TRUE(light_state.overspeed_light_active);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_UNDERSPEED_APPROACHING"));
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_OVERSPEED_APPROACHING"));
+    EXPECT_FALSE(isExternalWarningActive("FEP_UNDERSPEED"));
+    EXPECT_TRUE(isExternalWarningActive("FEP_OVERSPEED"));
+
+    ASSERT_EQ(coordinator_->updateWarnings({}, state_), StatusCode::OK);
+    light_state = coordinator_->getCautionLightState();
+    EXPECT_FALSE(light_state.master_caution_active);
+    EXPECT_FALSE(light_state.underspeed_light_active);
+    EXPECT_FALSE(light_state.overspeed_light_active);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_OVERSPEED_APPROACHING"));
+    EXPECT_FALSE(isExternalWarningActive("FEP_OVERSPEED"));
 }
 
 // Test 2: Stick shaker activation on stall AoA

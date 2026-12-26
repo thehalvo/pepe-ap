@@ -378,6 +378,7 @@ std::string FEPEnhancedIntegration::protectionSystemToString(ProtectionSystem sy
         case ProtectionSystem::NONE: return "None";
         case ProtectionSystem::STALL_PROTECTION: return "Stall Protection";
         case ProtectionSystem::OVERSPEED_PROTECTION: return "Overspeed Protection";
+        case ProtectionSystem::UNDERSPEED_PROTECTION: return "Underspeed Protection";
         case ProtectionSystem::BANK_ANGLE_PROTECTION: return "Bank Angle Protection";
         case ProtectionSystem::PITCH_PROTECTION: return "Pitch Protection";
         case ProtectionSystem::LOAD_FACTOR_PROTECTION: return "Load Factor Protection";

@@ -1956,6 +1956,7 @@ StatusCode StandardFEP::notifyProtectionStatus(const ProtectionStatus& status) {
 ProtectionSystem StandardFEP::limitTypeToProtectionSystem(LimitType type) const {
     switch (type) {
         case LimitType::MIN_SPEED:
+            return ProtectionSystem::UNDERSPEED_PROTECTION;
         case LimitType::MAX_SPEED:
             return ProtectionSystem::OVERSPEED_PROTECTION;
             
@@ -2908,6 +2909,7 @@ FEPCautionLightState StandardFEP::getCautionLightState() const {
         default_state.master_warning_active = false;
         default_state.master_caution_active = false;
         default_state.overspeed_light_active = false;
+        default_state.underspeed_light_active = false;
         default_state.stall_warning_light_active = false;
         default_state.envelope_protection_light_active = false;
         default_state.bank_angle_light_active = false;
