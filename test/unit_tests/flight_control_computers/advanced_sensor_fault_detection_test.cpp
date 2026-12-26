@@ -170,6 +170,30 @@ TEST_F(AdvancedSensorFaultDetectionTest, RealtimeEvaluationReportsCurrentFaults)
     EXPECT_EQ(recovered_report.highest_severity, FaultSeverity::NONE);
 }
 
+TEST_F(AdvancedSensorFaultDetectionTest, CriticalFlightConditionsKeepProtectionAvailable) {
+    RecordProperty("requirements", "FR-FEP-05 SR-FCC-04");
+    const auto check_excursion = [&](double speed, double pitch, double roll) {
+        SCOPED_TRACE(::testing::Message() << "Speed " << speed << ", pitch " << pitch
+                                         << ", roll " << roll);
+        auto input = createValidSensorData();
+        input.state.airspeed = speed;
+        input.state.attitude.pitch = pitch;
+        input.state.attitude.roll = roll;
+        const auto excursion = fault_detector_->evaluateRealtime(input, {}, 20.0, 40.0);
+        EXPECT_EQ(excursion.highest_severity, FaultSeverity::CRITICAL);
+        EXPECT_FALSE(excursion.critical_control_fault);
+
+        input.state.yaw_rate = std::numeric_limits<double>::quiet_NaN();
+        const auto simultaneous_fault = fault_detector_->evaluateRealtime(input, {}, 20.0, 40.0);
+        EXPECT_TRUE(simultaneous_fault.critical_control_fault);
+    };
+
+    check_excursion(49.0, 0.0, 0.0);
+    check_excursion(601.0, 0.0, 0.0);
+    check_excursion(250.0, 51.0, 0.0);
+    check_excursion(250.0, 0.0, -61.0);
+}
+
 TEST_F(AdvancedSensorFaultDetectionTest, CriticalAoAExcursionDoesNotHideControlPathFaults) {
     RecordProperty("requirements", "SR-FCC-04 SR-FCC-05");
     ControlCommands commands;

@@ -267,6 +267,41 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
                 actuator->lastCommand().position, 1e-9);
 }
 
+static SensorData createAoAProtectionSample(double angle_of_attack) {
+    SensorData sensor_data = createValidProtectionSensorData();
+    sensor_data.aoa_deg = angle_of_attack;
+    sensor_data.state.angle_of_attack = angle_of_attack;
+    auto& aoa_status = sensor_data.state.sensor_status;
+    aoa_status.aoa_primary_valid = true;
+    aoa_status.aoa_secondary_valid = true;
+    aoa_status.aoa_tertiary_valid = false;
+    aoa_status.aoa_computed_valid = false;
+    aoa_status.aoa_primary_reading_available = true;
+    aoa_status.aoa_secondary_reading_available = true;
+    aoa_status.aoa_primary_sensor_id = "AOA_LEFT";
+    aoa_status.aoa_secondary_sensor_id = "AOA_RIGHT";
+    aoa_status.aoa_primary_deg = angle_of_attack;
+    aoa_status.aoa_secondary_deg = angle_of_attack;
+    aoa_status.any_aoa_valid = true;
+    aoa_status.all_aoa_invalid = false;
+    aoa_status.any_airspeed_valid = true;
+    return sensor_data;
+}
+
+static void expectPitchDownOnBothElevators(const ControlSurfaceActuatorManager& actuator_manager) {
+    std::map<ControlSurfaceType, unsigned> links;
+    for (const auto& output : actuator_manager.getCurrentCommands()) {
+        if (output.surface_type != ControlSurfaceType::ELEVATOR_LEFT &&
+            output.surface_type != ControlSurfaceType::ELEVATOR_RIGHT) continue;
+        EXPECT_TRUE(output.command_valid);
+        EXPECT_TRUE(output.actuator_healthy);
+        EXPECT_GT(output.command.position, 0.0);
+        links[output.surface_type] |= output.redundant_path ? 2U : 1U;
+    }
+    EXPECT_EQ(links[ControlSurfaceType::ELEVATOR_LEFT], 3U);
+    EXPECT_EQ(links[ControlSurfaceType::ELEVATOR_RIGHT], 3U);
+}
+
 TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElevatorPaths) {
     RecordProperty("requirements", "SR-FCC-04 SR-FCC-05 IR-FCC-02 FR-SP-04 FR-SP-05 FR-SP-07 PR-SP-03");
     const auto run_at_aoa = [](double angle_of_attack) {
@@ -290,23 +325,7 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
         auto* actuator_manager = fcc->getControlSurfaceActuatorManager();
         ASSERT_NE(actuator_manager, nullptr);
 
-        SensorData sensor_data = createValidProtectionSensorData();
-        sensor_data.aoa_deg = angle_of_attack;
-        sensor_data.state.angle_of_attack = angle_of_attack;
-        auto& aoa_status = sensor_data.state.sensor_status;
-        aoa_status.aoa_primary_valid = true;
-        aoa_status.aoa_secondary_valid = true;
-        aoa_status.aoa_tertiary_valid = false;
-        aoa_status.aoa_computed_valid = false;
-        aoa_status.aoa_primary_reading_available = true;
-        aoa_status.aoa_secondary_reading_available = true;
-        aoa_status.aoa_primary_sensor_id = "AOA_LEFT";
-        aoa_status.aoa_secondary_sensor_id = "AOA_RIGHT";
-        aoa_status.aoa_primary_deg = angle_of_attack;
-        aoa_status.aoa_secondary_deg = angle_of_attack;
-        aoa_status.any_aoa_valid = true;
-        aoa_status.all_aoa_invalid = false;
-        aoa_status.any_airspeed_valid = true;
+        SensorData sensor_data = createAoAProtectionSample(angle_of_attack);
         sensor_data.timestamp = std::chrono::steady_clock::now();
         sensor_data.state.timestamp = sensor_data.timestamp;
         ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
@@ -346,17 +365,7 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
             ASSERT_TRUE(commands.valid);
             EXPECT_GT(commands.elevator, 0.0) << "The stick pusher commands positive elevator for pitch down";
 
-            std::map<ControlSurfaceType, unsigned> links;
-            for (const auto& output : actuator_manager->getCurrentCommands()) {
-                if (output.surface_type != ControlSurfaceType::ELEVATOR_LEFT &&
-                    output.surface_type != ControlSurfaceType::ELEVATOR_RIGHT) continue;
-                EXPECT_TRUE(output.command_valid);
-                EXPECT_TRUE(output.actuator_healthy);
-                EXPECT_GT(output.command.position, 0.0);
-                links[output.surface_type] |= output.redundant_path ? 2U : 1U;
-            }
-            EXPECT_EQ(links[ControlSurfaceType::ELEVATOR_LEFT], 3U);
-            EXPECT_EQ(links[ControlSurfaceType::ELEVATOR_RIGHT], 3U);
+            expectPitchDownOnBothElevators(*actuator_manager);
         };
 
         ASSERT_NO_FATAL_FAILURE(await_protection(3U));
@@ -371,6 +380,57 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
 
     run_at_aoa(20.0);
     run_at_aoa(21.0);
+}
+
+TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAUsesFEPWithoutAutopilotOrSPS) {
+    RecordProperty("requirements", "FR-FEP-02 FR-FEP-05 PR-FEP-01 DR-FEP-04");
+    AircraftConfiguration config;
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    auto fep = std::make_shared<StandardFEP>(config);
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    fcc->setFEP(fep);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->getMode(), AutopilotMode::NONE);
+
+    auto* actuator_manager = fcc->getControlSurfaceActuatorManager();
+    ASSERT_NE(actuator_manager, nullptr);
+    auto sensor_data = createAoAProtectionSample(21.0);
+    sensor_data.airspeed_knots = sensor_data.state.airspeed = 250.0;
+    const auto onset = std::chrono::steady_clock::now();
+    sensor_data.timestamp = sensor_data.state.timestamp = onset;
+    ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    const auto deadline = onset + std::chrono::milliseconds(200);
+    FCCActuatorDelivery delivery;
+    do {
+        delivery = fcc->getActuatorDelivery();
+        if (delivery.source != FCCActuatorSource::NONE) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->isInSafeState());
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::NONE);
+    EXPECT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_EQ(delivery.channel_mask, 3U);
+    EXPECT_NE(delivery.actuator_path_mask, 0U);
+    EXPECT_EQ(delivery.sample_time, onset);
+    EXPECT_GE(delivery.accepted_at, onset);
+    EXPECT_LE(delivery.accepted_at, deadline);
+    EXPECT_TRUE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
+    EXPECT_FALSE(fep->getProtectionStatus(LimitType::MIN_SPEED).active);
+    expectPitchDownOnBothElevators(*actuator_manager);
+    const auto vote = fcc->getAutopilotCommands();
+    const auto commands = fcc->getControlCommands();
+    ASSERT_EQ(fcc->stop(), StatusCode::OK);
+    ASSERT_TRUE(vote.valid);
+    ASSERT_TRUE(commands.valid);
+    EXPECT_GT(commands.elevator, vote.elevator);
+    EXPECT_GT(commands.elevator, 0.0);
 }
 
 TEST(FCCProtectionActuatorPathTest, ResolvesConflictingProtectionByPriority) {
