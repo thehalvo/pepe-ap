@@ -284,9 +284,13 @@ SensorReasonablenessBounds::checkReasonableness(const std::string& parameter_nam
     
     // Check rate of change if enabled
     if (bounds.rate_limiting_enabled && dt > 0.0) {
-        result.actual_rate = calculateRate(current_value, previous_value, dt);
-        result.rate_in_bounds = isRateInBounds(current_value, previous_value, dt, bounds);
-        
+        const double delta = current_value - previous_value;
+        const double change = parameter_name == "heading" ? std::remainder(delta, 360.0) : delta;
+        result.actual_rate = change / dt;
+        const double measurement_tolerance = bounds.units == "knots" ? 1.0 : 0.0;
+        result.rate_in_bounds = std::abs(result.actual_rate) <= bounds.max_rate_of_change ||
+                                std::abs(change) <= measurement_tolerance;
+
         if (!result.rate_in_bounds) {
             result.overall_reasonable = false;
             if (result.failure_reason.empty()) {
@@ -394,6 +398,82 @@ SensorReasonablenessBounds::checkAllSensorData(const SensorData& sensor_data,
     return results;
 }
 
+SensorReasonablenessBounds::ValidationDecision
+SensorReasonablenessBounds::evaluateSensorData(
+    const SensorData& sensor_data,
+    const SensorData& previous_data,
+    double dt,
+    const SensorData& flight_phase_context) const {
+    ValidationDecision decision;
+    decision.checks = checkAllSensorData(
+        sensor_data, previous_data, dt,
+        determineFlightPhase(flight_phase_context));
+    for (const auto& [parameter, check] : decision.checks) {
+        if (!check.overall_reasonable) {
+            decision.accepted = false;
+        }
+    }
+
+    const auto applySafetyLimit = [&decision](const std::string& parameter,
+                                               double value,
+                                               double minimum,
+                                               double maximum,
+                                               bool enabled) {
+        if (!enabled) return;
+        const bool in_bounds = std::isfinite(value) && value >= minimum && value <= maximum;
+        auto result = decision.checks.find(parameter);
+        if (result == decision.checks.end()) {
+            ReasonablenessCheckResult check{};
+            check.value_in_bounds = in_bounds;
+            check.rate_in_bounds = true;
+            check.acceleration_in_bounds = true;
+            check.overall_reasonable = in_bounds;
+            check.actual_value = value;
+            result = decision.checks.emplace(parameter, std::move(check)).first;
+        } else if (!in_bounds) {
+            result->second.value_in_bounds = false;
+            result->second.overall_reasonable = false;
+            result->second.actual_value = value;
+        }
+
+        if (!in_bounds) {
+            result->second.failure_reason =
+                "Value outside the configured sensor safety range";
+            decision.accepted = false;
+        }
+    };
+
+    applySafetyLimit("airspeed", sensor_data.state.airspeed, 40.0, 500.0,
+                     sensor_data.airspeed_valid);
+    applySafetyLimit("altitude", sensor_data.state.altitude, 0.0, 50000.0,
+                     sensor_data.altitude_valid);
+    applySafetyLimit("pitch", sensor_data.state.attitude.pitch, -60.0, 60.0,
+                     sensor_data.attitude_valid);
+    applySafetyLimit("roll", sensor_data.state.attitude.roll, -90.0, 90.0,
+                     sensor_data.attitude_valid);
+    applySafetyLimit("angle_of_attack", sensor_data.state.angle_of_attack,
+                     -20.0, 30.0, sensor_data.aoa_valid);
+    applySafetyLimit("pitch_rate", sensor_data.state.pitch_rate, -50.0, 50.0,
+                     sensor_data.rates_valid);
+    applySafetyLimit("roll_rate", sensor_data.state.roll_rate, -50.0, 50.0,
+                     sensor_data.rates_valid);
+    applySafetyLimit("yaw_rate", sensor_data.state.yaw_rate, -50.0, 50.0,
+                     sensor_data.rates_valid);
+    applySafetyLimit("nx", sensor_data.state.nx, -3.0, 6.0,
+                     sensor_data.rates_valid);
+    applySafetyLimit("ny", sensor_data.state.ny, -3.0, 3.0,
+                     sensor_data.rates_valid);
+    applySafetyLimit("nz", sensor_data.state.nz, -3.0, 6.0,
+                     sensor_data.rates_valid);
+    applySafetyLimit("sideslip", sensor_data.state.sideslip_angle, -30.0, 30.0,
+                     sensor_data.sideslip_valid);
+    applySafetyLimit("gps_latitude", sensor_data.gps_latitude_deg, -90.0, 90.0,
+                     sensor_data.gps_valid);
+    applySafetyLimit("gps_longitude", sensor_data.gps_longitude_deg, -180.0, 180.0,
+                     sensor_data.gps_valid);
+    return decision;
+}
+
 bool SensorReasonablenessBounds::loadConfiguration(const std::string& config_file) {
     // Implementation would parse JSON/XML configuration file
     // For now, return false as not implemented
@@ -455,28 +535,6 @@ SensorReasonablenessBounds::determineFlightPhase(const SensorData& sensor_data) 
 
 bool SensorReasonablenessBounds::isValueInBounds(double value, const ParameterBounds& bounds) const {
     return value >= bounds.min_value && value <= bounds.max_value;
-}
-
-bool SensorReasonablenessBounds::isRateInBounds(double current_value, double previous_value,
-                                               double dt, const ParameterBounds& bounds) const {
-    if (dt <= 0.0) {
-        return true;  // Can't calculate rate without valid time delta
-    }
-    
-    double rate = calculateRate(current_value, previous_value, dt);
-    const double measurement_tolerance = bounds.units == "knots" ? 1.0 : 0.0;
-    const double change = std::abs(current_value - previous_value);
-    return std::abs(rate) <= bounds.max_rate_of_change ||
-           change <= measurement_tolerance;
-}
-
-double SensorReasonablenessBounds::calculateRate(double current_value, double previous_value, 
-                                                double dt) const {
-    if (dt <= 0.0) {
-        return 0.0;
-    }
-    
-    return (current_value - previous_value) / dt;
 }
 
 } // namespace ap

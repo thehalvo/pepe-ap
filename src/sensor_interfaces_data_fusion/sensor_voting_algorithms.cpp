@@ -614,12 +614,43 @@ SensorVotingAlgorithms::twoOutOfThreeVoting(const std::vector<SensorMeasurement>
 
 SensorVotingAlgorithms::VotingResult 
 SensorVotingAlgorithms::adaptiveVoting(const std::vector<SensorMeasurement>& measurements,
-                                       RedundancyLevel redundancy_level) {
+                                       RedundancyLevel redundancy_level,
+                                       std::optional<double> absolute_tolerance) {
     // Select appropriate algorithm based on redundancy level and sensor count
     size_t valid_count = 0;
+    const SensorMeasurement* first_valid = nullptr;
+    const SensorMeasurement* second_valid = nullptr;
     for (const auto& m : measurements) {
         if (m.is_valid && m.health != SensorHealth::FAILED) {
+            if (valid_count == 0) first_valid = &m;
+            if (valid_count == 1) second_valid = &m;
             valid_count++;
+        }
+    }
+
+    if (valid_count == 2) {
+        const bool agree = absolute_tolerance
+            ? measurementsAgreeWithinTolerance(
+                  first_valid->value, second_valid->value, *absolute_tolerance)
+            : valuesAgree(first_valid->value, second_valid->value,
+                          config_.threshold_percent);
+        if (!agree) {
+            VotingResult rejected;
+            const auto start_time = std::chrono::steady_clock::now();
+            rejected.algorithm_used = VotingAlgorithm::WEIGHTED_AVERAGE;
+            rejected.voting_time = start_time;
+            rejected.degraded_mode = true;
+            rejected.unresolved_disagreement = true;
+            rejected.rejection_reason =
+                "Two sensors disagree and no independent evidence identifies a faulty source";
+            for (const auto& measurement : measurements) {
+                rejected.rejected_sensors.push_back(measurement.sensor_id);
+            }
+            rejected.voting_duration_us =
+                std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - start_time).count();
+            recordVotingMetrics(rejected, measurements);
+            return rejected;
         }
     }
     
@@ -633,15 +664,10 @@ SensorVotingAlgorithms::adaptiveVoting(const std::vector<SensorMeasurement>& mea
             break;
             
         case RedundancyLevel::DUPLEX:
-            if (valid_count >= 2) {
-                // Check if sensors agree
-                if (measurements.size() == 2 && 
-                    valuesAgree(measurements[0].value, measurements[1].value, 
-                               config_.threshold_percent)) {
-                    result = weightedAverageVoting(measurements);
-                } else {
-                    result = faultTolerantAverage(measurements);
-                }
+            if (valid_count == 2 || valid_count == 1) {
+                result = weightedAverageVoting(measurements);
+            } else if (valid_count > 2) {
+                result = faultTolerantAverage(measurements);
             }
             break;
             
@@ -678,6 +704,20 @@ SensorVotingAlgorithms::adaptiveVoting(const std::vector<SensorMeasurement>& mea
     }
     
     return result;
+}
+
+bool SensorVotingAlgorithms::measurementsAgreeWithinTolerance(
+    double first, double second, double tolerance) noexcept {
+    return std::isfinite(first) && std::isfinite(second) &&
+           std::isfinite(tolerance) && tolerance >= 0.0 &&
+           std::abs(first - second) <= tolerance;
+}
+
+bool SensorVotingAlgorithms::angularMeasurementsAgreeWithinTolerance(
+    double first, double second, double tolerance) noexcept {
+    return std::isfinite(first) && std::isfinite(second) &&
+           std::isfinite(tolerance) && tolerance >= 0.0 &&
+           std::abs(std::remainder(first - second, 360.0)) <= tolerance;
 }
 
 SensorVotingAlgorithms::VotingResult 

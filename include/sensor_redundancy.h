@@ -210,6 +210,9 @@ public:
     void setFaultDetectionCallback(std::function<void(const SensorFault&)> callback);
 
 private:
+    std::vector<SensorMeasurement> eligibleMeasurements(
+        const std::vector<SensorMeasurement>& measurements, TimePoint now) const;
+
     /**
      * @brief Perform voting algorithm on sensor measurements
      * @param group_name Name of the sensor group

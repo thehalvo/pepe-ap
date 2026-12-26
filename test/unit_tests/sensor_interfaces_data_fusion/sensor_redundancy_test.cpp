@@ -123,6 +123,87 @@ TEST_F(SensorRedundancyTest, CircularYawVotingAtWrapBoundary) {
     EXPECT_TRUE(redundancy_manager_->getActiveFaults("attitude_yaw").empty());
 }
 
+TEST_F(SensorRedundancyTest, WithholdsAnUnresolvedPairUntilTheReadingsAgree) {
+    RecordProperty("requirements", "SR-SIF-06 DR-SIF-01");
+    SensorGroupConfig config{};
+    config.group_name = "airspeed";
+    config.sensor_ids = {"left", "right"};
+    config.redundancy_level = RedundancyLevel::DUPLEX;
+    config.disagreement_threshold = 5.0;
+    for (auto algorithm : {VotingAlgorithm::SIMPLE_AVERAGE, VotingAlgorithm::WEIGHTED_AVERAGE,
+                           VotingAlgorithm::MEDIAN_SELECT, VotingAlgorithm::MAJORITY_VOTE}) {
+        config.voting_algorithm = algorithm;
+        ASSERT_EQ(redundancy_manager_->configureSensorGroup(config), StatusCode::OK);
+        const auto now = std::chrono::steady_clock::now();
+        SensorMeasurement left{"left", 160.0, 0.0, SensorHealth::HEALTHY, now, 1.0, true};
+        SensorMeasurement right{"right", 166.0, 0.0, SensorHealth::HEALTHY, now, 0.8, true};
+        ASSERT_EQ(redundancy_manager_->addMeasurement("airspeed", left), StatusCode::OK);
+        ASSERT_EQ(redundancy_manager_->addMeasurement("airspeed", right), StatusCode::OK);
+        const auto conflict = redundancy_manager_->getFusedData("airspeed");
+        EXPECT_FALSE(conflict.data.airspeed_valid);
+        EXPECT_TRUE(conflict.data.fusion_metadata.unresolved_disagreement);
+        EXPECT_DOUBLE_EQ(conflict.confidence, 0.0);
+        EXPECT_TRUE(conflict.contributing_sensors.empty());
+        EXPECT_EQ(conflict.data.fusion_metadata.rejected_sources, config.sensor_ids);
+        ASSERT_EQ(conflict.active_faults.size(), 2U);
+        EXPECT_DOUBLE_EQ(conflict.active_faults.front().fault_magnitude, 6.0);
+        ASSERT_EQ(redundancy_manager_->performFaultDetection(), StatusCode::OK);
+        EXPECT_EQ(redundancy_manager_->getSensorHealth("left"), SensorHealth::QUESTIONABLE);
+        EXPECT_EQ(redundancy_manager_->getSensorHealth("right"), SensorHealth::QUESTIONABLE);
+
+        right.value = 165.0;
+        right.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(redundancy_manager_->addMeasurement("airspeed", right), StatusCode::OK);
+        ASSERT_EQ(redundancy_manager_->performFaultDetection(), StatusCode::OK);
+        const auto recovered = redundancy_manager_->getFusedData("airspeed");
+        EXPECT_TRUE(recovered.data.airspeed_valid);
+        EXPECT_FALSE(recovered.data.fusion_metadata.unresolved_disagreement);
+        EXPECT_GT(recovered.confidence, 0.0);
+        EXPECT_TRUE(recovered.active_faults.empty());
+        EXPECT_EQ(recovered.contributing_sensors, config.sensor_ids);
+    }
+}
+
+TEST_F(SensorRedundancyTest, ExcludesUnavailableMeasurementsBeforeComparingThePair) {
+    RecordProperty("requirements", "SR-SIF-06 FR-SIF-07");
+    const auto now = std::chrono::steady_clock::now();
+    SensorMeasurement left{"airspeed_1", 190.0, 0.0, SensorHealth::FAILED, now, 1.0, true};
+    SensorMeasurement right{"airspeed_2", 160.0, 0.0, SensorHealth::HEALTHY, now, 1.0, true};
+    SensorMeasurement spare{"airspeed_3", 170.0, 0.0, SensorHealth::HEALTHY,
+                            now - std::chrono::seconds(1), 1.0, true};
+    for (const auto& reading : {left, right, spare}) {
+        ASSERT_EQ(redundancy_manager_->addMeasurement("test_airspeed", reading), StatusCode::OK);
+    }
+    const auto single = redundancy_manager_->getFusedData("test_airspeed");
+    ASSERT_TRUE(single.data.airspeed_valid);
+    EXPECT_DOUBLE_EQ(single.data.airspeed_knots, right.value);
+    EXPECT_EQ(single.contributing_sensors, std::vector<std::string>{"airspeed_2"});
+    spare.timestamp = now;
+    ASSERT_EQ(redundancy_manager_->addMeasurement("test_airspeed", spare), StatusCode::OK);
+    EXPECT_FALSE(redundancy_manager_->getFusedData("test_airspeed").data.airspeed_valid);
+}
+
+TEST_F(SensorRedundancyTest, ComparesTwoHeadingsAcrossNorth) {
+    RecordProperty("requirements", "SR-SIF-06 PR-SIF-07");
+    SensorGroupConfig config{};
+    config.group_name = "attitude_yaw";
+    config.sensor_ids = {"left", "right"};
+    config.redundancy_level = RedundancyLevel::DUPLEX;
+    config.voting_algorithm = VotingAlgorithm::WEIGHTED_AVERAGE;
+    config.disagreement_threshold = 2.0;
+    ASSERT_EQ(redundancy_manager_->configureSensorGroup(config), StatusCode::OK);
+    const auto now = std::chrono::steady_clock::now();
+    SensorMeasurement left{"left", 359.0, 0.0, SensorHealth::HEALTHY, now, 1.0, true};
+    SensorMeasurement right{"right", 1.0, 0.0, SensorHealth::HEALTHY, now, 1.0, true};
+    ASSERT_EQ(redundancy_manager_->addMeasurement(config.group_name, left), StatusCode::OK);
+    ASSERT_EQ(redundancy_manager_->addMeasurement(config.group_name, right), StatusCode::OK);
+    EXPECT_TRUE(redundancy_manager_->getFusedData(config.group_name).data.attitude_valid);
+    right.value = 2.0;
+    right.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(redundancy_manager_->addMeasurement(config.group_name, right), StatusCode::OK);
+    EXPECT_FALSE(redundancy_manager_->getFusedData(config.group_name).data.attitude_valid);
+}
+
 TEST_F(SensorRedundancyTest, CrossChannelFaultDetection) {
     AP_REQUIREMENT_VERIFY("SENSORS-3.1", ap::certification::VerificationStatus::VERIFIED, "Cross-channel fault detection within 200ms");
     

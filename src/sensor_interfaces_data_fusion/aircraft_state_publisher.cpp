@@ -1,8 +1,6 @@
 #include "aircraft_state_publisher.h"
-#include "circular_angle_math.h"
-#include "fault_detector.h"
-#include "fep_redundant_monitoring_channels.h"
-#include "sensor_accuracy_validation.h"
+#include "sensor_disagreement_limits.h"
+#include "sensor_voting_algorithms.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -162,22 +160,16 @@ bool AircraftStatePublisher::hasValidCriticalSensors(const AircraftState& state)
 
 bool AircraftStatePublisher::criticalMeasurementsAgree(
     const AircraftState& first, const AircraftState& second) {
-    const auto aligned = [](double first_angle, double second_angle, double tolerance) {
-        return std::isfinite(first_angle) && std::isfinite(second_angle) &&
-               std::abs(circularDifferenceDegrees(first_angle, second_angle)) <= tolerance;
-    };
-    constexpr double attitude_limit = SensorAccuracyValidation::ATTITUDE_ACCURACY_TOLERANCE_DEGREES;
-    constexpr double heading_limit = FaultDetector::SENSOR_TOLERANCE_ATTITUDE;
-    return std::abs(first.airspeed - second.airspeed) <=
-               FaultDetector::SENSOR_TOLERANCE_AIRSPEED &&
-           std::abs(first.altitude - second.altitude) <=
-               FaultDetector::SENSOR_TOLERANCE_ALTITUDE &&
-           std::abs(first.angle_of_attack - second.angle_of_attack) <=
-               RedundantMonitoringConfig{}.aoa_discrepancy_threshold_deg &&
-           std::abs(first.attitude.pitch - second.attitude.pitch) <= attitude_limit &&
-           aligned(first.attitude.roll, second.attitude.roll, attitude_limit) &&
-           aligned(first.attitude.yaw, second.attitude.yaw, heading_limit) &&
-           aligned(first.heading, second.heading, heading_limit);
+    using Limits = SensorDisagreementLimits;
+    const auto agree = SensorVotingAlgorithms::measurementsAgreeWithinTolerance;
+    const auto aligned = SensorVotingAlgorithms::angularMeasurementsAgreeWithinTolerance;
+    return agree(first.airspeed, second.airspeed, Limits::airspeed_knots) &&
+           agree(first.altitude, second.altitude, Limits::altitude_feet) &&
+           agree(first.angle_of_attack, second.angle_of_attack, Limits::aoa_degrees) &&
+           agree(first.attitude.pitch, second.attitude.pitch, Limits::attitude_degrees) &&
+           aligned(first.attitude.roll, second.attitude.roll, Limits::attitude_degrees) &&
+           aligned(first.attitude.yaw, second.attitude.yaw, Limits::heading_degrees) &&
+           aligned(first.heading, second.heading, Limits::heading_degrees);
 }
 
 StatusCode AircraftStatePublisher::validateControlSource(
@@ -199,7 +191,7 @@ StatusCode AircraftStatePublisher::validateControlSource(
     const auto valid_weight = [](double value) {
         return value > 0.0 && value <= 1.0;
     };
-    if (!source.valid || !valid_weight(source.quality_factor) ||
+    if (!source.valid || source.unresolved_disagreement || !valid_weight(source.quality_factor) ||
         !valid_weight(source.confidence) || !valid_weight(sample.signalQuality) ||
         !std::isfinite(source.uncertainty) || source.uncertainty < 0.0) {
         return StatusCode::ERROR_SENSOR_FAILURE;
@@ -233,7 +225,7 @@ bool AircraftStatePublisher::isValidPublication(
                    source.quality_factor <= 1.0;
         });
     const bool valid_metadata =
-        metadata.valid &&
+        metadata.valid && !metadata.unresolved_disagreement &&
         metadata.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
         metadata.fusion_time != TimePoint() &&
         std::isfinite(metadata.quality_factor) &&

@@ -4,6 +4,7 @@
 #include "logger.h"
 #include "subsystem_errors.h"
 #include "certification.h"
+#include "sensor_sample_validation.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -90,20 +91,26 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     std::chrono::steady_clock::time_point timestamp,
     std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time,
     AirspeedEncoding encoding,
-    const SensorData* motion_data) {
+    const SensorData* motion_data,
+    std::optional<std::chrono::steady_clock::time_point> observation_time) {
     
-    auto validation_start = std::chrono::steady_clock::now();
+    const auto validation_start = std::chrono::steady_clock::now();
+    const auto freshness_observation_time = observation_time.value_or(validation_start);
     std::unique_lock<std::mutex> lock(mutex_);
 
     // A second bus can complete a vote after a poll has already observed
     // the first word for this acquisition. Recheck it against the same
     // preceding sample, without counting another acquisition.
     auto& history = previous_readings_[sensor_id];
-    const bool timed_measurement = current_data.airspeed_valid || current_data.altitude_valid ||
-                                   current_data.attitude_valid;
+    const bool timed_measurement = current_data.airspeed_valid ||
+        current_data.altitude_valid || current_data.attitude_valid ||
+        current_data.aoa_valid || current_data.rates_valid ||
+        current_data.sideslip_valid || current_data.gps_valid ||
+        current_data.temperature_valid;
     const bool bus_measurement = encoding == AirspeedEncoding::ARINC429 && timed_measurement;
-    if (timed_measurement && (timestamp == TimePoint{} || timestamp > validation_start ||
-        (history.latest && timestamp < history.latest->timestamp))) {
+    if (timed_measurement &&
+        (!isSensorSampleFresh(timestamp, freshness_observation_time, MAX_SENSOR_SAMPLE_AGE) ||
+         timestamp < history.last_observed)) {
         ValidationResult rejected;
         rejected.is_valid = false;
         rejected.validation_time = timestamp;
@@ -112,8 +119,12 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
         rejected.failure_details = "Invalid sensor acquisition time";
         return rejected;
     }
-    const bool revised_vote = bus_measurement && history.latest &&
-                              timestamp == history.latest->timestamp;
+    const bool revised_vote = bus_measurement && timestamp == history.last_observed;
+    if (timed_measurement) history.last_observed = timestamp;
+    if (revised_vote && history.latest && timestamp == history.latest->timestamp) {
+        history.latest = std::move(history.previous);
+        history.previous.reset();
+    }
     real_time_metrics_.active_validations++;
     
     // Initialize validation result
@@ -166,17 +177,18 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     
     // 1. Range validation using reasonableness bounds
     if (config.enable_range_check && reasonableness_bounds_) {
-        auto range_result = validateRange(sensor_type, current_data);
+        auto range_result = validateRange(sensor_type, current_data, motion_data);
         if (!range_result.is_valid) {
             check_results.push_back(range_result);
         }
     }
     
     // 2. Rate of change validation
-    const auto& prior = revised_vote ? history.previous : history.latest;
+    const auto& prior = history.latest;
     if (config.enable_rate_check && prior && timestamp > prior->timestamp) {
         const double dt = std::chrono::duration<double>(timestamp - prior->timestamp).count();
-        const auto rate_result = validateRate(sensor_id, sensor_type, current_data, prior->data, dt);
+        const auto rate_result = validateRate(
+            sensor_id, sensor_type, current_data, prior->data, dt, motion_data);
         if (!rate_result.is_valid) {
             check_results.push_back(rate_result);
         }
@@ -258,11 +270,11 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateSenso
     auto validation_duration = validation_end - validation_start;
     result.validation_latency_ms = std::chrono::duration<double, std::milli>(validation_duration).count();
     
-    // Store current reading for next validation
-    if (bus_measurement && !revised_vote) {
-        history.previous = std::move(history.latest);
+    // Retain acquisition ordering even when a vote fails, but only learn rates from accepted data.
+    if (timed_measurement && result.is_valid) {
+        if (bus_measurement) history.previous = std::move(history.latest);
+        history.latest = Reading{current_data, timestamp};
     }
-    history.latest = Reading{current_data, timestamp};
     
     // Update real-time metrics
     real_time_metrics_.current_latency_ms = result.validation_latency_ms;
@@ -592,8 +604,10 @@ SensorValidationManager::RealTimeValidationMetrics SensorValidationManager::getR
     return result;
 }
 
-SensorValidationManager::ValidationResult SensorValidationManager::validateRange(const std::string& sensor_type,
-                                                       const SensorData& data) {
+SensorValidationManager::ValidationResult SensorValidationManager::validateRange(
+    const std::string& sensor_type,
+    const SensorData& data,
+    const SensorData* flight_phase_context) {
     ValidationResult result;
     result.is_valid = true;
     result.failure_type = ValidationFailureType::NO_FAILURE;
@@ -603,14 +617,10 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateRange
         return result;
     }
     
-    // Get current flight phase
-    auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(data);
-    
-    // Create a dummy previous data for range checking (rate not needed here)
-    SensorData dummy_prev = data;
-    
-    // Check all sensor data
-    auto checks = reasonableness_bounds_->checkAllSensorData(data, dummy_prev, 0.1, flight_phase);
+    const SensorData& context = flight_phase_context ? *flight_phase_context : data;
+    const auto decision = reasonableness_bounds_->evaluateSensorData(
+        data, data, 0.0, context);
+    const auto& checks = decision.checks;
     
     for (const auto& [param, check] : checks) {
         if (!check.value_in_bounds) {
@@ -631,7 +641,8 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateRate(
                                                       const std::string& sensor_type,
                                                       const SensorData& current_data,
                                                       const SensorData& previous_data,
-                                                      double dt) {
+                                                      double dt,
+                                                      const SensorData* flight_phase_context) {
     ValidationResult result;
     result.is_valid = true;
     result.failure_type = ValidationFailureType::NO_FAILURE;
@@ -641,11 +652,10 @@ SensorValidationManager::ValidationResult SensorValidationManager::validateRate(
         return result;
     }
     
-    // Get current flight phase
-    auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(current_data);
-    
-    // Check all sensor data rates
-    auto checks = reasonableness_bounds_->checkAllSensorData(current_data, previous_data, dt, flight_phase);
+    const SensorData& context = flight_phase_context ? *flight_phase_context : current_data;
+    const auto decision = reasonableness_bounds_->evaluateSensorData(
+        current_data, previous_data, dt, context);
+    const auto& checks = decision.checks;
     
     for (const auto& [param, check] : checks) {
         if (!check.rate_in_bounds) {

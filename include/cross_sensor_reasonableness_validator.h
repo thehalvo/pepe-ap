@@ -175,6 +175,10 @@ public:
         const std::vector<std::shared_ptr<Sensor>>& sensors,
         FlightPhase flightPhase);
 
+    ValidationResult validateCandidateData(
+        const ap::SensorData& sensor_data,
+        FlightPhase flightPhase) const;
+
     /**
      * @brief Validate specific physics-based relationship
      * @param relationship Type of physics relationship to validate
@@ -285,17 +289,17 @@ private:
     ValidationResult validateAirspeedAltitudeTemperature(
         const std::shared_ptr<Sensor>& airspeedSensor,
         const std::shared_ptr<Sensor>& altitudeSensor,
-        const std::shared_ptr<Sensor>& temperatureSensor);
+        const std::shared_ptr<Sensor>& temperatureSensor) const;
 
     ValidationResult validateMachNumberConsistency(
         const std::shared_ptr<Sensor>& airspeedSensor,
         const std::shared_ptr<Sensor>& altitudeSensor,
-        const std::shared_ptr<Sensor>& temperatureSensor);
+        const std::shared_ptr<Sensor>& temperatureSensor) const;
 
     ValidationResult validateCoordinatedTurn(
         const std::shared_ptr<Sensor>& bankAngleSensor,
         const std::shared_ptr<Sensor>& turnRateSensor,
-        const std::shared_ptr<Sensor>& airspeedSensor);
+        const std::shared_ptr<Sensor>& airspeedSensor) const;
 
     ValidationResult validateEnergyBalance(
         const std::shared_ptr<Sensor>& airspeedSensor,

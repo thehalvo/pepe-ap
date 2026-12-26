@@ -1,6 +1,8 @@
 #include "sensor_redundancy.h"
 #include "circular_angle_math.h"
 #include "sensor_interface.h"
+#include "sensor_sample_validation.h"
+#include "sensor_voting_algorithms.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <algorithm>
@@ -98,7 +100,8 @@ StatusCode SensorRedundancyManager::configureSensorGroup(const SensorGroupConfig
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
-    if (config.sensor_ids.empty()) {
+    if (config.sensor_ids.empty() || !std::isfinite(config.disagreement_threshold) ||
+        config.disagreement_threshold < 0.0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
@@ -194,6 +197,25 @@ StatusCode SensorRedundancyManager::addMeasurement(const std::string& group_name
     return StatusCode::OK;
 }
 
+std::vector<SensorMeasurement> SensorRedundancyManager::eligibleMeasurements(
+    const std::vector<SensorMeasurement>& measurements, TimePoint now) const {
+    const auto usable = [](SensorHealth health) {
+        return health != SensorHealth::FAILED && health != SensorHealth::NOT_AVAILABLE;
+    };
+    std::vector<SensorMeasurement> eligible;
+    eligible.reserve(measurements.size());
+    for (const auto& measurement : measurements) {
+        const auto health = sensor_health_.find(measurement.sensor_id);
+        if (measurement.is_valid && std::isfinite(measurement.value) &&
+            measurement.quality_factor > 0.0 && measurement.quality_factor <= 1.0 &&
+            usable(measurement.health) && health != sensor_health_.end() && usable(health->second) &&
+            isSensorSampleFresh(measurement.timestamp, now, SensorInterface::MAX_BUS_SOURCE_AGE)) {
+            eligible.push_back(measurement);
+        }
+    }
+    return eligible;
+}
+
 FusedSensorData SensorRedundancyManager::getFusedData(const std::string& group_name) {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -219,15 +241,21 @@ FusedSensorData SensorRedundancyManager::getFusedData(const std::string& group_n
         return fused_data;
     }
     
-    const auto& measurements = measurements_it->second;
-    
-    // Filter out invalid and failed sensor measurements
-    std::vector<SensorMeasurement> valid_measurements;
-    for (const auto& measurement : measurements) {
-        if (measurement.is_valid && 
-            sensor_health_[measurement.sensor_id] != SensorHealth::FAILED &&
-            sensor_health_[measurement.sensor_id] != SensorHealth::NOT_AVAILABLE) {
-            valid_measurements.push_back(measurement);
+    const auto valid_measurements = eligibleMeasurements(
+        measurements_it->second, fused_data.fusion_time);
+    if (valid_measurements.size() == 2) {
+        auto faults = detectCrossChannelFaults(group_name, valid_measurements);
+        if (!faults.empty()) {
+            // Neither member of an uncorroborated pair has a deciding vote.
+            fused_data.confidence = 0.0;
+            fused_data.effective_redundancy = RedundancyLevel::SIMPLEX;
+            fused_data.data.fusion_metadata.degraded = true;
+            fused_data.data.fusion_metadata.unresolved_disagreement = true;
+            fused_data.active_faults = std::move(faults);
+            for (const auto& fault : fused_data.active_faults) {
+                fused_data.data.fusion_metadata.rejected_sources.push_back(fault.sensor_id);
+            }
+            return fused_data;
         }
     }
     
@@ -328,8 +356,17 @@ StatusCode SensorRedundancyManager::performFaultDetection() {
         }
         
         // 1. Cross-channel fault detection
-        if (measurements.size() >= 2) {
-            auto cross_faults = detectCrossChannelFaults(group_name, measurements);
+        const auto eligible = eligibleMeasurements(measurements, detection_start_time);
+        if (eligible.size() >= 2) {
+            // Replace the previous comparison while retaining independent fault evidence.
+            for (const auto& measurement : eligible) {
+                auto& faults = active_faults_[measurement.sensor_id];
+                faults.erase(std::remove_if(faults.begin(), faults.end(), [](const SensorFault& fault) {
+                    return fault.detection_method == FaultDetectionMethod::CROSS_CHANNEL;
+                }), faults.end());
+                updateSensorHealth(measurement.sensor_id);
+            }
+            auto cross_faults = detectCrossChannelFaults(group_name, eligible);
             new_faults.insert(new_faults.end(), cross_faults.begin(), cross_faults.end());
             performance_metrics_["cross_channel_faults"] += cross_faults.size();
         }
@@ -725,6 +762,27 @@ std::vector<SensorFault> SensorRedundancyManager::detectCrossChannelFaults(
     }
     
     const bool circular_angle = isCircularAngleGroup(group_name);
+    if (measurements.size() == 2) {
+        const double first = measurements.front().value;
+        const double second = measurements.back().value;
+        const bool agree = circular_angle
+            ? SensorVotingAlgorithms::angularMeasurementsAgreeWithinTolerance(
+                  first, second, config.disagreement_threshold)
+            : SensorVotingAlgorithms::measurementsAgreeWithinTolerance(
+                  first, second, config.disagreement_threshold);
+        if (!agree) {
+            const double spread = std::abs(circular_angle
+                ? circularDifferenceDegrees(first, second) : first - second);
+            const auto now = std::chrono::steady_clock::now();
+            for (const auto& measurement : measurements) {
+                faults.push_back({measurement.sensor_id, FaultDetectionMethod::CROSS_CHANNEL,
+                                  SensorHealth::QUESTIONABLE, now, spread,
+                                  "Unresolved disagreement between two sensors", false});
+            }
+        }
+        return faults;
+    }
+
     double mean = 0.0;
     if (circular_angle) {
         CircularAngleMean circular_mean;

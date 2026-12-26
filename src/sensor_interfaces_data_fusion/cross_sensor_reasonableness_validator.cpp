@@ -32,6 +32,86 @@ namespace {
     double celsiusToKelvin(double celsius) {
         return celsius + 273.15;
     }
+
+    class CandidateAirDataSensor final : public ap::AirDataSensor {
+    public:
+        explicit CandidateAirDataSensor(const ap::SensorData& data) : data_(data) {}
+
+        ap::StatusCode initialize() override { return ap::StatusCode::OK; }
+        ap::StatusCode read() override { return ap::StatusCode::OK; }
+        bool isValid() const override {
+            return data_.airspeed_valid && data_.altitude_valid;
+        }
+        std::string getName() const override { return "candidate_air_data"; }
+        std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+            return data_.timestamp;
+        }
+        ap::Knots getAirspeed() const override { return data_.state.airspeed; }
+        ap::Feet getAltitude() const override { return data_.state.altitude; }
+        ap::Degrees getAngleOfAttack() const override {
+            return data_.state.angle_of_attack;
+        }
+        ap::Degrees getSideslipAngle() const override {
+            return data_.state.sideslip_angle;
+        }
+        double getMach() const override { return data_.state.mach_number; }
+
+    private:
+        const ap::SensorData& data_;
+    };
+
+    class CandidateInertialSensor final : public ap::InertialSensor {
+    public:
+        explicit CandidateInertialSensor(const ap::SensorData& data) : data_(data) {}
+
+        ap::StatusCode initialize() override { return ap::StatusCode::OK; }
+        ap::StatusCode read() override { return ap::StatusCode::OK; }
+        bool isValid() const override {
+            return data_.attitude_valid && data_.rates_valid;
+        }
+        std::string getName() const override { return "candidate_inertial"; }
+        std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+            return data_.timestamp;
+        }
+        ap::Attitude getAttitude() const override { return data_.state.attitude; }
+        void getAngularRates(ap::DegreesPerSecond& pitch_rate,
+                             ap::DegreesPerSecond& roll_rate,
+                             ap::DegreesPerSecond& yaw_rate) const override {
+            pitch_rate = data_.state.pitch_rate;
+            roll_rate = data_.state.roll_rate;
+            yaw_rate = data_.state.yaw_rate;
+        }
+        void getAccelerations(double& nx, double& ny, double& nz) const override {
+            nx = data_.state.nx;
+            ny = data_.state.ny;
+            nz = data_.state.nz;
+        }
+
+    private:
+        const ap::SensorData& data_;
+    };
+
+    class CandidateScalarSensor final : public ap::Sensor {
+    public:
+        CandidateScalarSensor(std::string name, std::string type,
+                              autopilot::SensorData data)
+            : name_(std::move(name)), type_(std::move(type)), data_(std::move(data)) {}
+
+        ap::StatusCode initialize() override { return ap::StatusCode::OK; }
+        ap::StatusCode read() override { return ap::StatusCode::OK; }
+        bool isValid() const override { return data_.valid; }
+        std::string getName() const override { return name_; }
+        std::string getType() const override { return type_; }
+        std::chrono::steady_clock::time_point getLastUpdateTime() const override {
+            return data_.timestamp;
+        }
+        autopilot::SensorData getSensorData() const override { return data_; }
+
+    private:
+        std::string name_;
+        std::string type_;
+        autopilot::SensorData data_;
+    };
 }
 
 CrossSensorReasonablenessValidator::CrossSensorReasonablenessValidator()
@@ -49,39 +129,152 @@ CrossSensorReasonablenessValidator::CrossSensorReasonablenessValidator(const Con
 }
 
 void CrossSensorReasonablenessValidator::initializePhysicsValidators() {
-    // Initialize physics-based validators with lambda functions
     physicsValidators_[PhysicsRelationship::AIRSPEED_ALTITUDE_TEMPERATURE] =
         [this](const std::vector<std::shared_ptr<Sensor>>& sensors) {
-            // Find required sensors (AirDataSensor provides airspeed and altitude)
             std::shared_ptr<Sensor> airDataSensor;
+            std::shared_ptr<Sensor> temperatureSensor;
             for (const auto& sensor : sensors) {
-                if (auto airData = std::dynamic_pointer_cast<ap::AirDataSensor>(sensor)) {
+                if (!airDataSensor &&
+                    std::dynamic_pointer_cast<ap::AirDataSensor>(sensor)) {
                     airDataSensor = sensor;
-                    break;
+                }
+                if (!temperatureSensor &&
+                    sensor->getType().find("temperature") != std::string::npos) {
+                    const auto data = sensor->getSensorData();
+                    if (sensor->isValid() && data.valid && std::isfinite(data.value)) {
+                        temperatureSensor = sensor;
+                    }
                 }
             }
 
-            if (!airDataSensor) {
+            if (!airDataSensor || !temperatureSensor) {
                 ValidationResult result;
-                result.passed = false;
-                result.failureReason = "Missing required air data sensor for validation";
+                result.warnings.push_back(
+                    "Airspeed altitude temperature relationship was not assessed because an operand was unavailable");
                 return result;
             }
 
-            return validateAirspeedAltitudeTemperature(airDataSensor, airDataSensor, airDataSensor);
+            return validateAirspeedAltitudeTemperature(
+                airDataSensor, airDataSensor, temperatureSensor);
         };
 
     physicsValidators_[PhysicsRelationship::MACH_AIRSPEED_TEMPERATURE] =
         [this](const std::vector<std::shared_ptr<Sensor>>& sensors) {
-            return validateMachNumberConsistency(nullptr, nullptr, nullptr); // Implementation follows
+            std::shared_ptr<Sensor> airDataSensor;
+            std::shared_ptr<Sensor> temperatureSensor;
+            for (const auto& sensor : sensors) {
+                if (!airDataSensor &&
+                    std::dynamic_pointer_cast<ap::AirDataSensor>(sensor)) {
+                    airDataSensor = sensor;
+                }
+                if (!temperatureSensor &&
+                    sensor->getType().find("temperature") != std::string::npos) {
+                    const auto data = sensor->getSensorData();
+                    if (sensor->isValid() && data.valid && std::isfinite(data.value)) {
+                        temperatureSensor = sensor;
+                    }
+                }
+            }
+
+            if (!airDataSensor || !temperatureSensor) {
+                ValidationResult result;
+                result.warnings.push_back(
+                    "Mach consistency was not assessed because an operand was unavailable");
+                return result;
+            }
+            return validateMachNumberConsistency(
+                airDataSensor, airDataSensor, temperatureSensor);
         };
 
     physicsValidators_[PhysicsRelationship::TURN_RATE_BANK_ANGLE] =
         [this](const std::vector<std::shared_ptr<Sensor>>& sensors) {
-            return validateCoordinatedTurn(nullptr, nullptr, nullptr); // Implementation follows
+            std::shared_ptr<Sensor> inertialSensor;
+            std::shared_ptr<Sensor> airDataSensor;
+            for (const auto& sensor : sensors) {
+                if (!inertialSensor &&
+                    std::dynamic_pointer_cast<ap::InertialSensor>(sensor)) {
+                    inertialSensor = sensor;
+                }
+                if (!airDataSensor &&
+                    std::dynamic_pointer_cast<ap::AirDataSensor>(sensor)) {
+                    airDataSensor = sensor;
+                }
+            }
+
+            if (!inertialSensor || !airDataSensor) {
+                ValidationResult result;
+                result.warnings.push_back(
+                    "Turn consistency was not assessed because an operand was unavailable");
+                return result;
+            }
+            return validateCoordinatedTurn(
+                inertialSensor, inertialSensor, airDataSensor);
         };
 
     // Add more physics validators...
+}
+
+CrossSensorReasonablenessValidator::ValidationResult
+CrossSensorReasonablenessValidator::validateCandidateData(
+    const ap::SensorData& sensor_data,
+    FlightPhase) const {
+    ValidationResult result;
+    result.timestamp = std::chrono::steady_clock::now();
+
+    const auto enabled = [this](PhysicsRelationship relationship) {
+        const auto found = enabledRelationships_.find(relationship);
+        return found != enabledRelationships_.end() && found->second;
+    };
+    const auto candidate_air_data = std::make_shared<CandidateAirDataSensor>(sensor_data);
+    const auto merge = [&result](const ValidationResult& check, bool hard_decision) {
+        result.warnings.insert(result.warnings.end(), check.warnings.begin(),
+                               check.warnings.end());
+        result.physicsConsistencyScores.insert(check.physicsConsistencyScores.begin(),
+                                               check.physicsConsistencyScores.end());
+        if (hard_decision && !check.passed) {
+            result.passed = false;
+            if (result.failureReason.empty()) result.failureReason = check.failureReason;
+        }
+    };
+
+    if (enabled(PhysicsRelationship::AIRSPEED_ALTITUDE_TEMPERATURE) &&
+        sensor_data.airspeed_valid && sensor_data.altitude_valid &&
+        sensor_data.temperature_valid) {
+        autopilot::SensorData temperature_data;
+        temperature_data.timestamp = sensor_data.timestamp;
+        temperature_data.valid = true;
+        temperature_data.value = sensor_data.state.temperature_c;
+        const auto temperature_sensor = std::make_shared<CandidateScalarSensor>(
+            "candidate_temperature", "temperature", temperature_data);
+        merge(validateAirspeedAltitudeTemperature(
+                  candidate_air_data, candidate_air_data, temperature_sensor), true);
+    }
+
+    if (enabled(PhysicsRelationship::MACH_AIRSPEED_TEMPERATURE) &&
+        sensor_data.airspeed_valid && sensor_data.altitude_valid &&
+        sensor_data.temperature_valid && std::isfinite(sensor_data.state.mach_number) &&
+        sensor_data.state.mach_number > 0.0) {
+        autopilot::SensorData temperature_data;
+        temperature_data.timestamp = sensor_data.timestamp;
+        temperature_data.valid = true;
+        temperature_data.value = sensor_data.state.temperature_c;
+        const auto temperature_sensor = std::make_shared<CandidateScalarSensor>(
+            "candidate_temperature", "temperature", temperature_data);
+        merge(validateMachNumberConsistency(
+                  candidate_air_data, candidate_air_data, temperature_sensor), true);
+    }
+
+    if (enabled(PhysicsRelationship::TURN_RATE_BANK_ANGLE) &&
+        sensor_data.airspeed_valid && sensor_data.attitude_valid &&
+        sensor_data.rates_valid) {
+        const auto candidate_inertial =
+            std::make_shared<CandidateInertialSensor>(sensor_data);
+        merge(validateCoordinatedTurn(
+                  candidate_inertial, candidate_inertial, candidate_air_data), false);
+    }
+
+    result.confidenceScore = result.passed ? 1.0 : 0.0;
+    return result;
 }
 
 void CrossSensorReasonablenessValidator::setPhysicsRelationshipEnabled(
@@ -183,7 +376,7 @@ CrossSensorReasonablenessValidator::ValidationResult
 CrossSensorReasonablenessValidator::validateAirspeedAltitudeTemperature(
     const std::shared_ptr<Sensor>& airspeedSensor,
     const std::shared_ptr<Sensor>& altitudeSensor,
-    const std::shared_ptr<Sensor>& temperatureSensor) {
+    const std::shared_ptr<Sensor>& temperatureSensor) const {
 
     ValidationResult result;
 
@@ -191,9 +384,8 @@ CrossSensorReasonablenessValidator::validateAirspeedAltitudeTemperature(
         // Get sensor values
         auto airData1 = std::dynamic_pointer_cast<ap::AirDataSensor>(airspeedSensor);
         auto airData2 = std::dynamic_pointer_cast<ap::AirDataSensor>(altitudeSensor);
-        auto airData3 = std::dynamic_pointer_cast<ap::AirDataSensor>(temperatureSensor);
-
-        if (!airData1 || !airData2 || !airData3) {
+        if (!airData1 || !airData2 || !temperatureSensor ||
+            !temperatureSensor->isValid()) {
             result.passed = false;
             result.failureReason = "Invalid sensor types for validation";
             return result;
@@ -201,16 +393,24 @@ CrossSensorReasonablenessValidator::validateAirspeedAltitudeTemperature(
 
         double airspeedKnots = airData1->getAirspeed();
         double altitudeFeet = airData2->getAltitude();
-        // Estimate temperature from altitude using standard atmosphere model
-        // Convert to SI units
+        const auto measured_temperature = temperatureSensor->getSensorData();
+        if (!measured_temperature.valid || !std::isfinite(measured_temperature.value)) {
+            result.passed = false;
+            result.failureReason = "Measured temperature is unavailable";
+            return result;
+        }
+
         double airspeedMs = airspeedKnots * KNOTS_TO_MS;
         double altitudeM = altitudeFeet * FEET_TO_METERS;
-        // Estimate temperature from standard atmosphere model
-        double temperatureCelsius = (SEA_LEVEL_TEMPERATURE + TEMPERATURE_LAPSE_RATE * altitudeM) - 273.15;
-        double temperatureK = celsiusToKelvin(temperatureCelsius);
+        double temperatureK = celsiusToKelvin(measured_temperature.value);
 
-        // Calculate expected temperature using standard atmosphere model
         double expectedTemperatureK = SEA_LEVEL_TEMPERATURE + TEMPERATURE_LAPSE_RATE * altitudeM;
+        if (!std::isfinite(temperatureK) || temperatureK <= 0.0 ||
+            !std::isfinite(expectedTemperatureK) || expectedTemperatureK <= 0.0) {
+            result.passed = false;
+            result.failureReason = "Temperature and altitude operands are outside physical limits";
+            return result;
+        }
         double temperatureRatio = temperatureK / expectedTemperatureK;
 
         // Calculate expected pressure ratio
@@ -272,7 +472,7 @@ CrossSensorReasonablenessValidator::ValidationResult
 CrossSensorReasonablenessValidator::validateMachNumberConsistency(
     const std::shared_ptr<Sensor>& airspeedSensor,
     const std::shared_ptr<Sensor>& altitudeSensor,
-    const std::shared_ptr<Sensor>& temperatureSensor) {
+    const std::shared_ptr<Sensor>& temperatureSensor) const {
 
     ValidationResult result;
 
@@ -280,9 +480,8 @@ CrossSensorReasonablenessValidator::validateMachNumberConsistency(
         // Get sensor values
         auto airData1 = std::dynamic_pointer_cast<ap::AirDataSensor>(airspeedSensor);
         auto airData2 = std::dynamic_pointer_cast<ap::AirDataSensor>(altitudeSensor);
-        auto airData3 = std::dynamic_pointer_cast<ap::AirDataSensor>(temperatureSensor);
-
-        if (!airData1 || !airData2 || !airData3) {
+        if (!airData1 || !airData2 || !temperatureSensor ||
+            !temperatureSensor->isValid()) {
             result.passed = false;
             result.failureReason = "Invalid sensor types for Mach validation";
             return result;
@@ -290,21 +489,29 @@ CrossSensorReasonablenessValidator::validateMachNumberConsistency(
 
         double airspeedKnots = airData1->getAirspeed();
         double altitudeFeet = airData2->getAltitude();
-        // Estimate temperature from altitude using standard atmosphere model
-        double altitudeM = altitudeFeet * FEET_TO_METERS;
-        double temperatureCelsius = (SEA_LEVEL_TEMPERATURE + TEMPERATURE_LAPSE_RATE * altitudeM) - 273.15;
-        double measuredMach = 0.0; // Mach number not directly available from sensor
+        const auto measured_temperature = temperatureSensor->getSensorData();
+        const double measuredMach = airData1->getMach();
+        if (!measured_temperature.valid ||
+            !std::isfinite(measured_temperature.value) ||
+            !std::isfinite(measuredMach) || measuredMach <= 0.0) {
+            result.warnings.push_back("Mach consistency operands are unavailable");
+            return result;
+        }
 
-        // Convert to SI units
         double airspeedMs = airspeedKnots * KNOTS_TO_MS;
-        double temperatureK = celsiusToKelvin(temperatureCelsius);
+        double temperatureK = celsiusToKelvin(measured_temperature.value);
+        if (!std::isfinite(temperatureK) || temperatureK <= 0.0 ||
+            !std::isfinite(altitudeFeet)) {
+            result.passed = false;
+            result.failureReason = "Temperature and altitude operands are outside physical limits";
+            return result;
+        }
 
         // Calculate speed of sound
         double speedOfSound = std::sqrt(GAMMA_AIR * GAS_CONSTANT_AIR * temperatureK);
         double calculatedMach = airspeedMs / speedOfSound;
 
-        // Compare with measured Mach if available
-        if (measuredMach > 0) {
+        if (std::isfinite(calculatedMach) && calculatedMach > 0.0) {
             double machDeviation = std::abs(calculatedMach - measuredMach) / calculatedMach;
 
             if (machDeviation > config_.machNumberTolerance) {
@@ -312,9 +519,15 @@ CrossSensorReasonablenessValidator::validateMachNumberConsistency(
                     "Mach number inconsistency: calculated=" + std::to_string(calculatedMach) +
                     ", measured=" + std::to_string(measuredMach));
                 result.confidenceScore *= (1.0 - machDeviation);
+                result.passed = false;
+                result.failureReason = "Measured Mach is inconsistent with airspeed and temperature";
             }
 
             result.physicsConsistencyScores["mach_deviation"] = 1.0 - machDeviation;
+        } else {
+            result.passed = false;
+            result.failureReason = "Calculated Mach is outside physical limits";
+            return result;
         }
 
         // Validate Mach number limits based on altitude
@@ -348,7 +561,7 @@ CrossSensorReasonablenessValidator::ValidationResult
 CrossSensorReasonablenessValidator::validateCoordinatedTurn(
     const std::shared_ptr<Sensor>& bankAngleSensor,
     const std::shared_ptr<Sensor>& turnRateSensor,
-    const std::shared_ptr<Sensor>& airspeedSensor) {
+    const std::shared_ptr<Sensor>& airspeedSensor) const {
 
     ValidationResult result;
 

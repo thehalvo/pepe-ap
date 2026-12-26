@@ -1,6 +1,8 @@
 #include "data_fusion.h"
+#include "sensor_disagreement_limits.h"
 #include "sensor_fusion_metadata.h"
 #include "sensor_coordinate_transform.h"
+#include "sensor_voting_algorithms.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -175,8 +177,15 @@ void applyBusSensorStatus(
 }
 
 bool measurementsAgree(double first, double second, double tolerance) {
-    return std::isfinite(first) && std::isfinite(second) &&
-           std::abs(first - second) <= tolerance;
+    return ap::SensorVotingAlgorithms::measurementsAgreeWithinTolerance(
+        first, second, tolerance);
+}
+
+bool angularRatesAgree(const ap::AircraftState& first, const ap::AircraftState& second) {
+    constexpr double limit = ap::SensorDisagreementLimits::angular_rate_degrees_per_second;
+    return measurementsAgree(first.pitch_rate, second.pitch_rate, limit) &&
+           measurementsAgree(first.roll_rate, second.roll_rate, limit) &&
+           measurementsAgree(first.yaw_rate, second.yaw_rate, limit);
 }
 
 bool independentMeasurementsAgree(const ap::SensorData& first,
@@ -187,23 +196,23 @@ bool independentMeasurementsAgree(const ap::SensorData& first,
     }
 
     if (first.rates_valid && second.rates_valid &&
-        (!measurementsAgree(first.state.pitch_rate, second.state.pitch_rate, 5.0) ||
-         !measurementsAgree(first.state.roll_rate, second.state.roll_rate, 5.0) ||
-         !measurementsAgree(first.state.yaw_rate, second.state.yaw_rate, 5.0))) {
+        !angularRatesAgree(first.state, second.state)) {
         return false;
     }
 
     if (first.sideslip_valid && second.sideslip_valid &&
         !measurementsAgree(first.state.sideslip_angle,
-                           second.state.sideslip_angle, 1.0)) {
+                           second.state.sideslip_angle,
+                           ap::SensorDisagreementLimits::sideslip_degrees)) {
         return false;
     }
 
     if (first.gps_valid && second.gps_valid) {
         if (!measurementsAgree(first.state.position.latitude,
                                second.state.position.latitude, 0.001) ||
-            std::abs(circularDelta(first.state.position.longitude,
-                                   second.state.position.longitude)) > 0.001) {
+            !ap::SensorVotingAlgorithms::angularMeasurementsAgreeWithinTolerance(
+                first.state.position.longitude,
+                second.state.position.longitude, 0.001)) {
             return false;
         }
         if (first.state.position_ecef_valid && second.state.position_ecef_valid &&
@@ -222,7 +231,8 @@ bool independentMeasurementsAgree(const ap::SensorData& first,
     }
 
     if (first.state.track_valid && second.state.track_valid &&
-        std::abs(circularDelta(first.state.track, second.state.track)) > 2.0) {
+        !ap::SensorVotingAlgorithms::angularMeasurementsAgreeWithinTolerance(
+            first.state.track, second.state.track, 2.0)) {
         return false;
     }
 
@@ -281,6 +291,9 @@ StatusCode DataFusionManager::initialize() {
 StatusCode DataFusionManager::update(const SensorData& sensor_data,
                                      const SensorData* accuracy_reference) {
     auto update_start = std::chrono::steady_clock::now();
+    if (sensor_data.fusion_metadata.unresolved_disagreement) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
     if (!AircraftStatePublisher::isFreshSensorSample(sensor_data, update_start)) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
@@ -350,6 +363,11 @@ StatusCode DataFusionManager::updateWithIndependentSources(
     const std::vector<SensorChannelInput>& source_inputs,
     const SensorData* accuracy_reference) {
     const auto update_start = std::chrono::steady_clock::now();
+    if (std::any_of(source_inputs.begin(), source_inputs.end(), [](const auto& input) {
+            return input.sensor_data.fusion_metadata.unresolved_disagreement;
+        })) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
     std::array<bool, 2> accepted_sources{};
     const bool bus_probes = std::any_of(source_inputs.begin(), source_inputs.end(),
         [](const auto& input) { return !input.physical_aoa_sensor_id.empty(); });
@@ -729,6 +747,9 @@ StatusCode DataFusionManager::updateWithSynchronizedData(
     const SynchronizedSensorData& synchronized_data,
     const SensorData* accuracy_reference) {
     const auto update_start = std::chrono::steady_clock::now();
+    if (synchronized_data.fused_data.fusion_metadata.unresolved_disagreement) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
     if (!std::isfinite(synchronized_data.max_time_offset_ms) ||
         synchronized_data.max_time_offset_ms < 0.0 ||
         synchronized_data.max_time_offset_ms >= 50.0) {
@@ -1341,6 +1362,10 @@ DataFusionManager::CrossValidationMetrics DataFusionManager::performCrossValidat
                 std::max({max_roll_pitch_disagreement, pitch_diff, roll_diff});
             max_yaw_heading_disagreement =
                 std::max({max_yaw_heading_disagreement, yaw_diff, heading_diff});
+
+            metrics.filters_consistent = metrics.filters_consistent &&
+                AircraftStatePublisher::criticalMeasurementsAgree(state1, state2) &&
+                angularRatesAgree(state1, state2);
 
             const double altitude_diff_meters =
                 (state1.position_ecef_valid && state2.position_ecef_valid)

@@ -94,18 +94,17 @@ public:
         attitude_.roll += roll_rate_ * dt;
         attitude_.yaw += yaw_rate_ * dt;
         
-        // Normalize yaw to [0, 360) range
+        // Add some sensor noise to attitude
+        attitude_.pitch += normal_dist_(random_engine_) * 0.05;  // 0.05 deg std dev
+        attitude_.roll += normal_dist_(random_engine_) * 0.05;   // 0.05 deg std dev
+        attitude_.yaw += normal_dist_(random_engine_) * 0.1;     // 0.1 deg std dev
+
         while (attitude_.yaw >= 360.0) {
             attitude_.yaw -= 360.0;
         }
         while (attitude_.yaw < 0.0) {
             attitude_.yaw += 360.0;
         }
-        
-        // Add some sensor noise to attitude
-        attitude_.pitch += normal_dist_(random_engine_) * 0.05;  // 0.05 deg std dev
-        attitude_.roll += normal_dist_(random_engine_) * 0.05;   // 0.05 deg std dev
-        attitude_.yaw += normal_dist_(random_engine_) * 0.1;     // 0.1 deg std dev
         
         // Limit to reasonable ranges
         pitch_rate_ = std::max(-20.0, std::min(20.0, pitch_rate_));

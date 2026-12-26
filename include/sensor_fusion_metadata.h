@@ -133,6 +133,8 @@ inline void mergeSensorFusionMetadata(SensorFusionMetadata& target,
         target.valid = true;
     }
     target.degraded = target.degraded || source.degraded;
+    target.unresolved_disagreement = target.unresolved_disagreement ||
+                                     source.unresolved_disagreement;
     if (source.fusion_time > target.fusion_time) {
         target.fusion_time = source.fusion_time;
     }

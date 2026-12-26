@@ -80,10 +80,11 @@ void registerAoAInputs(SensorInterface& sensor_interface,
 
 void transmitCompleteFrame(const std::shared_ptr<ARINC429Interface>& bus,
                            std::optional<double> angle_of_attack,
-                           double airspeed = 215.0, double altitude = 12000.0) {
+                           double airspeed = 215.0, double altitude = 12000.0,
+                           double heading = 90.0) {
     ASSERT_EQ(bus->transmitAirspeed(airspeed), StatusCode::OK);
     ASSERT_EQ(bus->transmitAltitude(altitude), StatusCode::OK);
-    ASSERT_EQ(bus->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+    ASSERT_EQ(bus->transmitAttitude(2.0, 1.0, heading), StatusCode::OK);
     if (angle_of_attack) {
         ASSERT_EQ(bus->transmitAngleOfAttack(*angle_of_attack), StatusCode::OK);
     }
@@ -134,12 +135,16 @@ TEST(ARINC429AoASPSFlowTest, CurrentFusionSnapshotPreservesRegisteredProbeSlots)
     EXPECT_FALSE(empty_snapshot.sensor_data.state.sensor_status.aoa_secondary_valid);
     EXPECT_FALSE(empty_snapshot.sensor_data.state.sensor_status.any_aoa_valid);
 
-    const auto wait_for_snapshot = [&](double primary_aoa, double secondary_aoa) {
+    const auto wait_for_snapshot = [&](double primary_aoa, double secondary_aoa,
+                                       double primary_heading = 90.0,
+                                       double secondary_heading = 90.0) {
         ARINC429SensorInputAdapter::SensorDataMapping snapshot;
         const auto deadline = std::chrono::steady_clock::now() + 2s;
         while (std::chrono::steady_clock::now() < deadline) {
-            transmitCompleteFrame(primary_bus, primary_aoa);
-            transmitCompleteFrame(secondary_bus, secondary_aoa);
+            transmitCompleteFrame(primary_bus, primary_aoa, 215.0, 12000.0,
+                                  primary_heading);
+            transmitCompleteFrame(secondary_bus, secondary_aoa, 215.0, 12000.0,
+                                  secondary_heading);
             snapshot = adapter.getCurrentSensorData();
             const auto& status = snapshot.sensor_data.state.sensor_status;
             if (status.aoa_primary_reading_available &&
@@ -153,7 +158,7 @@ TEST(ARINC429AoASPSFlowTest, CurrentFusionSnapshotPreservesRegisteredProbeSlots)
         return adapter.getCurrentSensorData();
     };
 
-    auto snapshot = wait_for_snapshot(4.0, 6.0);
+    auto snapshot = wait_for_snapshot(4.0, 6.0, 359.5, 0.5);
     const auto& initial_status = snapshot.sensor_data.state.sensor_status;
     ASSERT_TRUE(initial_status.aoa_primary_reading_available);
     ASSERT_TRUE(initial_status.aoa_secondary_reading_available);
@@ -168,7 +173,17 @@ TEST(ARINC429AoASPSFlowTest, CurrentFusionSnapshotPreservesRegisteredProbeSlots)
     EXPECT_NE(initial_status.aoa_primary_timestamp,
               initial_status.aoa_secondary_timestamp);
     EXPECT_EQ(initial_status.countValidPhysicalAoASensors(), 2);
-    EXPECT_TRUE(snapshot.sensor_data.aoa_valid);
+    EXPECT_FALSE(snapshot.sensor_data.aoa_valid);
+    EXPECT_FALSE(snapshot.aoa_from_arinc);
+    EXPECT_TRUE(snapshot.sensor_data.attitude_valid);
+    EXPECT_NEAR(std::remainder(snapshot.sensor_data.state.heading, 360.0), 0.0, 0.1);
+
+    snapshot = wait_for_snapshot(4.4, 4.8);
+    ASSERT_TRUE(snapshot.sensor_data.aoa_valid);
+    EXPECT_TRUE(snapshot.aoa_from_arinc);
+    EXPECT_NEAR(snapshot.sensor_data.state.angle_of_attack, 4.6, 0.1);
+    EXPECT_TRUE(snapshot.sensor_data.state.sensor_status.aoa_primary_valid);
+    EXPECT_TRUE(snapshot.sensor_data.state.sensor_status.aoa_secondary_valid);
 
     const auto quiet_bus_deadline = std::chrono::steady_clock::now() + 120ms;
     while (std::chrono::steady_clock::now() < quiet_bus_deadline) {
@@ -309,6 +324,43 @@ TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
     EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
     EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
     EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
+}
+
+TEST(ARINC429AoASPSFlowTest, PartialHeadingDoesNotMarkAttitudeComplete) {
+    RecordProperty("requirements", "IR-SIF-03 SR-SIF-06");
+    ARINC429SensorInputAdapter adapter;
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::shared_ptr<ARINC429Interface>(createARINC429Interface(bus_config));
+    ASSERT_NE(bus, nullptr);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("partial_attitude", bus), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    ARINC429SensorInputAdapter::SensorDataMapping snapshot;
+    while (std::chrono::steady_clock::now() < deadline) {
+        ASSERT_EQ(bus->transmitLabel(
+                      ARINC429Label::PITCH_ANGLE,
+                      ARINC429Interface::encodeFloatToARINC429(2.0F)), StatusCode::OK);
+        ASSERT_EQ(bus->transmitLabel(
+                      ARINC429Label::ROLL_ANGLE,
+                      ARINC429Interface::encodeFloatToARINC429(1.0F)), StatusCode::OK);
+        snapshot = adapter.getCurrentSensorData();
+        if (snapshot.pitch_from_arinc && snapshot.roll_from_arinc) break;
+        std::this_thread::sleep_for(5ms);
+    }
+
+    EXPECT_TRUE(snapshot.pitch_from_arinc);
+    EXPECT_TRUE(snapshot.roll_from_arinc);
+    EXPECT_FALSE(snapshot.heading_from_arinc);
+    EXPECT_FALSE(snapshot.attitude_from_arinc);
+    EXPECT_FALSE(snapshot.sensor_data.attitude_valid);
+
+    EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(bus->shutdown(), StatusCode::OK);
 }
 
 TEST(ARINC429AoASPSFlowTest, AoASourcesExpireAndRecoverIndependentlyAtAdapterLimit) {
@@ -473,6 +525,8 @@ TEST(ARINC429AoASPSFlowTest, MissingAndStaleSamplesDoNotFillRegisteredAoASlots) 
     EXPECT_TRUE(state.sensor_status.aoa_secondary_valid);
     EXPECT_DOUBLE_EQ(state.sensor_status.aoa_secondary_deg, 3.0);
 
+    // Allow one degree of motion at the configured limit of five degrees per second.
+    std::this_thread::sleep_until(now + 200ms);
     now = std::chrono::steady_clock::now();
     const auto stale_primary = makeAoASample(
         "primary", 0.0, 0.9, now - 250ms);

@@ -216,7 +216,7 @@ std::vector<SensorPeriodicBIT::TestResult> SensorPeriodicBIT::runTestNow(Periodi
     // Run the specified test
     switch (test_type) {
         case PeriodicTestType::CONNECTIVITY_CHECK:
-            results.push_back(runConnectivityCheck(sensor_id));
+            results = runConnectivityChecks(sensor_id);
             break;
             
         case PeriodicTestType::DATA_VALIDITY_CHECK:
@@ -252,27 +252,32 @@ std::vector<SensorPeriodicBIT::TestResult> SensorPeriodicBIT::runTestNow(Periodi
             break;
     }
     
-    // Update performance metrics
-    for (const auto& result : results) {
-        performance_metrics_.total_tests_executed++;
-        if (result.passed) {
-            performance_metrics_.total_tests_passed++;
-        } else {
-            performance_metrics_.total_tests_failed++;
-            performance_metrics_.failures_by_sensor[result.sensor_id]++;
+    if (test_type == PeriodicTestType::CONNECTIVITY_CHECK) {
+        for (const auto& result : results) {
+            recordConnectivityResult(result);
         }
-        
-        performance_metrics_.tests_by_type[test_type]++;
-        performance_metrics_.max_test_duration_ms = std::max(
-            performance_metrics_.max_test_duration_ms, 
-            result.test_duration_ms
-        );
-        
-        // Update average duration
-        double total_duration = performance_metrics_.average_test_duration_ms * 
-                               (performance_metrics_.total_tests_executed - 1);
-        performance_metrics_.average_test_duration_ms = 
-            (total_duration + result.test_duration_ms) / performance_metrics_.total_tests_executed;
+    } else {
+        for (const auto& result : results) {
+            performance_metrics_.total_tests_executed++;
+            if (result.passed) {
+                performance_metrics_.total_tests_passed++;
+            } else {
+                performance_metrics_.total_tests_failed++;
+                performance_metrics_.failures_by_sensor[result.sensor_id]++;
+            }
+
+            performance_metrics_.tests_by_type[test_type]++;
+            performance_metrics_.max_test_duration_ms = std::max(
+                performance_metrics_.max_test_duration_ms,
+                result.test_duration_ms
+            );
+
+            double total_duration = performance_metrics_.average_test_duration_ms *
+                                    (performance_metrics_.total_tests_executed - 1);
+            performance_metrics_.average_test_duration_ms =
+                (total_duration + result.test_duration_ms) /
+                performance_metrics_.total_tests_executed;
+        }
     }
     
     return results;
@@ -427,7 +432,7 @@ void SensorPeriodicBIT::executeScheduledTests() {
             
             switch (test_type) {
                 case PeriodicTestType::CONNECTIVITY_CHECK:
-                    results.push_back(runConnectivityCheck(""));
+                    results = runConnectivityChecks("");
                     break;
                     
                 case PeriodicTestType::DATA_VALIDITY_CHECK:
@@ -468,57 +473,175 @@ void SensorPeriodicBIT::executeScheduledTests() {
             
             // Process results
             for (const auto& result : results) {
-                // Update sensor health
+                if (test_type == PeriodicTestType::CONNECTIVITY_CHECK) {
+                    recordConnectivityResult(result);
+                    continue;
+                }
+
                 updateSensorHealth(result.sensor_id, result);
-                
-                // Store in history
                 test_history_[result.sensor_id].push_back(result);
                 if (test_history_[result.sensor_id].size() > MAX_HISTORY_SIZE) {
                     test_history_[result.sensor_id].erase(
-                        test_history_[result.sensor_id].begin()
-                    );
+                        test_history_[result.sensor_id].begin());
                 }
-                
-                // Update performance metrics
-                performance_metrics_.total_tests_executed++;
+
+                ++performance_metrics_.total_tests_executed;
                 if (result.passed) {
-                    performance_metrics_.total_tests_passed++;
+                    ++performance_metrics_.total_tests_passed;
                 } else {
-                    performance_metrics_.total_tests_failed++;
-                    performance_metrics_.failures_by_sensor[result.sensor_id]++;
+                    ++performance_metrics_.total_tests_failed;
+                    ++performance_metrics_.failures_by_sensor[result.sensor_id];
                 }
             }
         }
     }
 }
 
-SensorPeriodicBIT::TestResult SensorPeriodicBIT::runConnectivityCheck(const std::string& sensor_id) {
-    auto start_time = std::chrono::steady_clock::now();
-    
-    TestResult result;
-    result.test_type = PeriodicTestType::CONNECTIVITY_CHECK;
-    result.sensor_id = sensor_id.empty() ? "all_sensors" : sensor_id;
-    result.test_time = start_time;
-    
-    // Check sensor validity
-    int valid_air_data = sensor_interface_->getValidAirDataSensorCount();
-    int valid_inertial = sensor_interface_->getValidInertialSensorCount();
-    
-    if (valid_air_data == 0 || valid_inertial == 0) {
-        result.passed = false;
-        result.details = "No valid sensors detected";
-        result.confidence_score = 0.0;
-    } else {
-        result.passed = true;
-        result.details = "Sensors connected: Air data=" + std::to_string(valid_air_data) + 
-                        ", Inertial=" + std::to_string(valid_inertial);
-        result.confidence_score = 1.0;
+void SensorPeriodicBIT::recordConnectivityResult(const TestResult& result) {
+    updateSensorHealth(result.sensor_id, result);
+    auto& history = test_history_[result.sensor_id];
+    history.push_back(result);
+    if (history.size() > MAX_HISTORY_SIZE) {
+        history.erase(history.begin());
     }
-    
-    auto end_time = std::chrono::steady_clock::now();
-    result.test_duration_ms = std::chrono::duration<double, std::milli>(end_time - start_time).count();
-    
-    return result;
+
+    const int prior_total = performance_metrics_.total_tests_executed;
+    ++performance_metrics_.total_tests_executed;
+    ++performance_metrics_.tests_by_type[result.test_type];
+    if (result.passed) {
+        ++performance_metrics_.total_tests_passed;
+    } else {
+        ++performance_metrics_.total_tests_failed;
+        ++performance_metrics_.failures_by_sensor[result.sensor_id];
+    }
+    performance_metrics_.max_test_duration_ms = std::max(
+        performance_metrics_.max_test_duration_ms, result.test_duration_ms);
+    performance_metrics_.average_test_duration_ms =
+        (performance_metrics_.average_test_duration_ms * prior_total +
+         result.test_duration_ms) / performance_metrics_.total_tests_executed;
+}
+
+std::vector<SensorPeriodicBIT::TestResult>
+SensorPeriodicBIT::runConnectivityChecks(const std::string& sensor_id) {
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto connectivity = sensor_interface_->getSensorConnectivitySnapshot();
+    std::vector<TestResult> results;
+    results.reserve(connectivity.sources.size() + 1);
+
+    const auto previously_failed = [&](const std::string& source_id) {
+        const auto health = sensor_health_.find(source_id);
+        if (health == sensor_health_.end()) return false;
+        const auto previous = health->second.latest_test_results.find(
+            PeriodicTestType::CONNECTIVITY_CHECK);
+        return previous != health->second.latest_test_results.end() &&
+               !previous->second.passed;
+    };
+
+    const auto make_source_result = [&](
+        const SensorInterface::SensorSourceRuntimeStatus& source) {
+        TestResult result;
+        result.test_type = PeriodicTestType::CONNECTIVITY_CHECK;
+        result.sensor_id = source.source_id;
+        result.test_time = start_time;
+        result.passed = source.configured && source.valid && source.fresh;
+
+        std::string source_label = source.source_id;
+        if (source.kind == SensorInterface::SensorSourceKind::BUS) {
+            source_label += " (" + source.interface_name + ")";
+        }
+
+        if (result.passed) {
+            result.details = previously_failed(source.source_id)
+                ? source_label + " recovered and is available"
+                : source_label + " is available";
+            result.confidence_score = 1.0;
+        } else {
+            std::string reason;
+            if (!source.configured) {
+                reason = "source is not configured";
+            } else if (!source.fresh && source.last_update == TimePoint{}) {
+                reason = source.rejected_updates > 0
+                    ? "no accepted sample has been received"
+                    : "no sample has been received";
+            } else if (!source.fresh) {
+                reason = "last sample has expired";
+            } else if (source.kind == SensorInterface::SensorSourceKind::BUS) {
+                reason = "latest sample was rejected or invalid";
+            } else {
+                reason = "sensor reports invalid data";
+            }
+            result.details = source_label + " is unavailable: " + reason;
+            result.confidence_score = 0.0;
+        }
+
+        result.test_duration_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start_time).count();
+        return result;
+    };
+
+    if (!sensor_id.empty()) {
+        for (const auto& source : connectivity.sources) {
+            if (source.source_id == sensor_id) {
+                results.push_back(make_source_result(source));
+            }
+        }
+        if (results.empty()) {
+            for (const auto& source : connectivity.sources) {
+                if (source.interface_name == sensor_id) {
+                    results.push_back(make_source_result(source));
+                }
+            }
+        }
+        if (results.empty()) {
+            TestResult result;
+            result.test_type = PeriodicTestType::CONNECTIVITY_CHECK;
+            result.sensor_id = sensor_id;
+            result.test_time = start_time;
+            result.passed = false;
+            result.details = "Requested sensor source is not registered: " + sensor_id;
+            result.confidence_score = 0.0;
+            result.test_duration_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start_time).count();
+            results.push_back(std::move(result));
+        }
+        return results;
+    }
+
+    TestResult aggregate;
+    aggregate.test_type = PeriodicTestType::CONNECTIVITY_CHECK;
+    aggregate.sensor_id = "all_sensors";
+    aggregate.test_time = start_time;
+    aggregate.passed = connectivity.available_air_data_sources > 0 &&
+                       connectivity.available_inertial_sources > 0;
+    if (aggregate.passed) {
+        aggregate.details = previously_failed(aggregate.sensor_id)
+            ? "Aggregate sensor availability restored: air data=" +
+                  std::to_string(connectivity.available_air_data_sources) +
+                  ", inertial=" +
+                  std::to_string(connectivity.available_inertial_sources)
+            : "Aggregate sensor availability passed: air data=" +
+                  std::to_string(connectivity.available_air_data_sources) +
+                  ", inertial=" +
+                  std::to_string(connectivity.available_inertial_sources);
+        aggregate.confidence_score = 1.0;
+    } else {
+        aggregate.details = "Aggregate sensor availability failed:";
+        if (connectivity.available_air_data_sources == 0) {
+            aggregate.details += " no available air data source";
+        }
+        if (connectivity.available_inertial_sources == 0) {
+            aggregate.details += " no available inertial source";
+        }
+        aggregate.confidence_score = 0.0;
+    }
+    aggregate.test_duration_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start_time).count();
+    results.push_back(std::move(aggregate));
+
+    for (const auto& source : connectivity.sources) {
+        results.push_back(make_source_result(source));
+    }
+    return results;
 }
 
 SensorPeriodicBIT::TestResult SensorPeriodicBIT::runDataValidityCheck(const std::string& sensor_id, 
@@ -583,9 +706,8 @@ SensorPeriodicBIT::TestResult SensorPeriodicBIT::runRangeVerification(const std:
     // Use reasonableness bounds to verify ranges
     auto& bounds = sensor_interface_->getReasonablenessBounds();
     
-    // Dummy previous data for range checking only
-    SensorData dummy_prev = data;
-    auto checks = bounds.checkAllSensorData(data, dummy_prev, 0.1);
+    const auto decision = bounds.evaluateSensorData(data, data, 0.0, data);
+    const auto& checks = decision.checks;
     
     std::vector<std::string> failures;
     for (const auto& [param, check] : checks) {

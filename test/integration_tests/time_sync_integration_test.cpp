@@ -6,6 +6,7 @@
 #include <memory>
 #include <thread>
 #include <chrono>
+#include <cmath>
 
 namespace ap {
 namespace test {
@@ -40,11 +41,12 @@ public:
         
         // Only update if enough time has passed (simulate real sensor timing)
         if (actual_interval >= expected_interval * 0.8) {  // Allow 20% timing variation
-            // Add small variations to simulate realistic sensor data
-            airspeed_ += (rand() % 21 - 10) * 0.1;  // ±1 knot variation
-            altitude_ += (rand() % 21 - 10) * 1.0;  // ±10 feet variation
-            angle_of_attack_ += (rand() % 21 - 10) * 0.01;  // ±0.1 degree variation
-            
+            // Keep each independent probe near the same flight condition as it samples.
+            const double phase = 0.05 * ++sample_count_;
+            airspeed_ = 150.0 + std::sin(phase);
+            altitude_ = 10000.0 + 10.0 * std::sin(0.5 * phase);
+            angle_of_attack_ = 4.0 + 0.1 * std::sin(phase);
+
             last_update_time_ = now;
         }
         
@@ -65,6 +67,7 @@ private:
     double update_rate_hz_;
     bool valid_;
     bool initialized_ = false;
+    unsigned sample_count_{0};
     Knots airspeed_;
     Feet altitude_;
     Degrees angle_of_attack_;
@@ -104,15 +107,14 @@ public:
         auto actual_interval = now - last_update_time_;
         
         if (actual_interval >= expected_interval * 0.8) {
-            // Add small variations to simulate realistic sensor data
-            attitude_.pitch += (rand() % 21 - 10) * 0.01;  // ±0.1 degree variation
-            attitude_.roll += (rand() % 21 - 10) * 0.01;
-            attitude_.yaw += (rand() % 21 - 10) * 0.01;
-            
-            pitch_rate_ += (rand() % 21 - 10) * 0.001;  // Small rate variations
-            roll_rate_ += (rand() % 21 - 10) * 0.001;
-            yaw_rate_ += (rand() % 21 - 10) * 0.001;
-            
+            const double phase = 0.05 * ++sample_count_;
+            attitude_.pitch = 5.0 + 0.1 * std::sin(phase);
+            attitude_.roll = 2.0 + 0.1 * std::sin(0.5 * phase);
+            attitude_.yaw = 270.0 + 0.1 * std::sin(0.2 * phase);
+            pitch_rate_ = 0.1 + 0.01 * std::cos(phase);
+            roll_rate_ = 0.05 + 0.01 * std::cos(0.5 * phase);
+            yaw_rate_ = 0.02 + 0.01 * std::cos(0.2 * phase);
+
             last_update_time_ = now;
         }
         
@@ -143,6 +145,7 @@ private:
     double update_rate_hz_;
     bool valid_;
     bool initialized_ = false;
+    unsigned sample_count_{0};
     Attitude attitude_;
     DegreesPerSecond pitch_rate_, roll_rate_, yaw_rate_;
     double nx_, ny_, nz_;

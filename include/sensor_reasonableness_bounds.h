@@ -65,6 +65,30 @@ public:
         double actual_acceleration;
         std::string failure_reason;
     };
+
+    struct ValidationDecision {
+        bool accepted{true};
+        std::map<std::string, ReasonablenessCheckResult> checks;
+
+        bool fieldAccepted(const std::string& parameter) const {
+            const auto result = checks.find(parameter);
+            return result != checks.end() && result->second.overall_reasonable;
+        }
+
+        bool attitudeAccepted() const {
+            return fieldAccepted("pitch") && fieldAccepted("roll") && fieldAccepted("heading");
+        }
+
+        bool ratesAccepted() const {
+            return fieldAccepted("pitch_rate") && fieldAccepted("roll_rate") &&
+                   fieldAccepted("yaw_rate") && fieldAccepted("nx") &&
+                   fieldAccepted("ny") && fieldAccepted("nz");
+        }
+
+        bool positionAccepted() const {
+            return fieldAccepted("gps_latitude") && fieldAccepted("gps_longitude");
+        }
+    };
     
     SensorReasonablenessBounds();
     ~SensorReasonablenessBounds() = default;
@@ -128,6 +152,12 @@ public:
         const SensorData& previous_data,
         double dt,
         FlightPhase phase = FlightPhase::CRUISE) const;
+
+    ValidationDecision evaluateSensorData(
+        const SensorData& sensor_data,
+        const SensorData& previous_data,
+        double dt,
+        const SensorData& flight_phase_context) const;
     
     /**
      * @brief Load bounds configuration from file
@@ -193,26 +223,6 @@ private:
      * @return true if within bounds
      */
     bool isValueInBounds(double value, const ParameterBounds& bounds) const;
-    
-    /**
-     * @brief Check rate of change against bounds
-     * @param current_value Current value
-     * @param previous_value Previous value
-     * @param dt Time delta in seconds
-     * @param bounds Parameter bounds
-     * @return true if rate is reasonable
-     */
-    bool isRateInBounds(double current_value, double previous_value, 
-                       double dt, const ParameterBounds& bounds) const;
-    
-    /**
-     * @brief Calculate rate of change
-     * @param current_value Current value
-     * @param previous_value Previous value
-     * @param dt Time delta in seconds
-     * @return Rate of change
-     */
-    double calculateRate(double current_value, double previous_value, double dt) const;
     
     // Storage for parameter bounds
     std::map<std::string, ParameterBounds> default_bounds_;

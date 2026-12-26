@@ -15,6 +15,7 @@
 #include "multi_sensor_correlation_framework.h"
 #include "sensor_anomaly_detection_engine.h"
 #include "sensor_health_prediction_system.h"
+#include "sensor_sample_validation.h"
 #include <chrono>
 #include <memory>
 #include <mutex>
@@ -352,7 +353,7 @@ public:
         POSITION
     };
 
-    static constexpr std::chrono::milliseconds MAX_BUS_SOURCE_AGE{200};
+    static constexpr std::chrono::milliseconds MAX_BUS_SOURCE_AGE{MAX_SENSOR_SAMPLE_AGE};
     static constexpr std::chrono::milliseconds MAX_RATE_SAMPLE_AGE{50};
 
     struct SensorSourceRegistration {
@@ -389,6 +390,7 @@ public:
         std::string source_id;
         std::string interface_name;
         std::string physical_sensor_id;
+        SensorSourceKind kind{SensorSourceKind::BUS};
         SensorSourceType type{SensorSourceType::AIR_DATA};
         bool configured{false};
         bool valid{false};
@@ -397,6 +399,12 @@ public:
         uint64_t rejected_updates{0};
         std::chrono::steady_clock::time_point last_update{};
         std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
+    };
+
+    struct SensorConnectivitySnapshot {
+        std::vector<SensorSourceRuntimeStatus> sources;
+        size_t available_air_data_sources{0};
+        size_t available_inertial_sources{0};
     };
 
     struct SensorBusDiagnosticStatus {
@@ -542,6 +550,9 @@ public:
         InputValidationResult* result = nullptr);
 
     std::vector<SensorSourceRuntimeStatus> getSensorSourceRuntimeStatus() const;
+
+    SensorConnectivitySnapshot getSensorConnectivitySnapshot(
+        std::optional<TimePoint> requested_time = std::nullopt) const;
 
     static bool sourceSampleCoversType(
         const SensorData& sensor_data, SensorSourceType type);
@@ -914,7 +925,9 @@ public:
      * @param flightPhase Current flight phase for context-aware validation
      * @return Comprehensive validation result
      */
-    ComprehensiveCrossSensorValidationResult performCrossSensorValidation(autopilot::FlightPhase flightPhase);
+    ComprehensiveCrossSensorValidationResult performCrossSensorValidation(
+        autopilot::FlightPhase flightPhase,
+        const SensorData* candidate_data = nullptr);
 
     /**
      * @brief Get latest cross-sensor validation result
@@ -1041,6 +1054,7 @@ private:
     void applyMeasurementFreshnessLocked(SensorData& data, TimePoint now) const;
     bool hasFreshBusRedundancy(TimePoint now) const;
     void runCrossSensorValidation(const SensorData& sensor_data);
+    bool validateCandidateCrossSensorData(const SensorData& sensor_data) const;
 
     std::vector<std::unique_ptr<AirDataSensor>> air_data_sensors_;
     std::vector<std::unique_ptr<InertialSensor>> inertial_sensors_;
@@ -1097,9 +1111,9 @@ private:
     bool fallback_management_enabled_{true};
     bool validation_manager_enabled_{false};
     
-    // Previous sensor data for rate calculations
-    SensorData previous_sensor_data_;
-    std::chrono::steady_clock::time_point previous_data_time_;
+    // Diagnostic snapshots and rejected votes must not advance rate history.
+    SensorData last_accepted_direct_data_;
+    SensorData last_accepted_external_data_;
 
     std::optional<SensorData> accuracy_reference_data_;
     void resetReferenceMetricsLocked();
@@ -1148,7 +1162,7 @@ private:
 
     class SensorDataAdapter;
     std::vector<std::shared_ptr<autopilot::Sensor>>
-    createCurrentSensorDataAdapters() const;
+    createCurrentSensorDataAdapters(const SensorData* source_data = nullptr) const;
 
     /**
      * @brief Helper to check if validation should run based on frequency

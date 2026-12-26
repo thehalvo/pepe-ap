@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <cmath>
+#include <optional>
 
 namespace ap {
 
@@ -37,6 +38,7 @@ public:
         VotingAlgorithm algorithm_used;        // Which algorithm was applied
         std::string rejection_reason;          // Why sensors were rejected
         bool degraded_mode;                   // True if in degraded operation
+        bool unresolved_disagreement{false};
         double uncertainty;                   // Measurement uncertainty
         std::chrono::steady_clock::time_point voting_time;
         double voting_duration_us;            // Time to compute vote
@@ -168,7 +170,14 @@ public:
      * @return Voting result
      */
     VotingResult adaptiveVoting(const std::vector<SensorMeasurement>& measurements,
-                               RedundancyLevel redundancy_level);
+                               RedundancyLevel redundancy_level,
+                               std::optional<double> absolute_tolerance = std::nullopt);
+
+    static bool measurementsAgreeWithinTolerance(
+        double first, double second, double tolerance) noexcept;
+
+    static bool angularMeasurementsAgreeWithinTolerance(
+        double first, double second, double tolerance) noexcept;
     
     /**
      * @brief Analytical model-based voting with sensor fusion

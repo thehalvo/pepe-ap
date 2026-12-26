@@ -663,6 +663,7 @@ struct SensorFusionMetadata {
     double uncertainty = 0.0;
     bool valid = false;
     bool degraded = false;
+    bool unresolved_disagreement = false;
     SensorDataOrigin origin = SensorDataOrigin::DIRECT_SENSOR_CHANNEL;
     TimePoint fusion_time{};
 };

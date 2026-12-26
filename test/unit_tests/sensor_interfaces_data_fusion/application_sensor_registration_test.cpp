@@ -659,6 +659,180 @@ TEST(ApplicationSensorRegistrationTest, StartupAndPeriodicChecksRequireLiveBusMe
     EXPECT_FALSE(post.executePOST(sensors).overall_pass);
 }
 
+TEST(ApplicationSensorRegistrationTest, ConnectivitySnapshotReportsDirectBusAndExpiredSources) {
+    SensorInterface sensors;
+    ASSERT_EQ(registerApplicationSensors(sensors), StatusCode::OK);
+    ASSERT_EQ(registerApplicationBusSensors(sensors, "left", "right", "probe_a", "probe_b"),
+              StatusCode::OK);
+    ASSERT_EQ(sensors.initialize(), StatusCode::OK);
+    ASSERT_EQ(sensors.update(), StatusCode::OK);
+
+    const auto bus_data = makeBusSourceData(215.0, 40.0);
+    ASSERT_EQ(sensors.updateFromRedundantSources(
+                  {{"left", bus_data}, {"right", bus_data}}, bus_data),
+              StatusCode::OK);
+
+    const auto live = sensors.getSensorConnectivitySnapshot();
+    EXPECT_EQ(live.sources.size(), 12U);
+    EXPECT_EQ(live.available_air_data_sources, 4U);
+    EXPECT_EQ(live.available_inertial_sources, 4U);
+    EXPECT_TRUE(sensors.runBuiltInTests());
+
+    const auto primary_air_data = std::find_if(
+        live.sources.begin(), live.sources.end(), [](const auto& source) {
+            return source.source_id == "ARINC429_PRIMARY_AIR_DATA";
+        });
+    ASSERT_NE(primary_air_data, live.sources.end());
+    EXPECT_EQ(primary_air_data->kind, SensorInterface::SensorSourceKind::BUS);
+    EXPECT_TRUE(primary_air_data->configured);
+    EXPECT_TRUE(primary_air_data->valid);
+    EXPECT_TRUE(primary_air_data->fresh);
+
+    const auto direct_air_data = std::find_if(
+        live.sources.begin(), live.sources.end(), [](const auto& source) {
+            return source.source_id == "AIR_DATA_PRIMARY";
+        });
+    ASSERT_NE(direct_air_data, live.sources.end());
+    EXPECT_EQ(direct_air_data->kind, SensorInterface::SensorSourceKind::DIRECT);
+    EXPECT_TRUE(direct_air_data->valid);
+    EXPECT_TRUE(direct_air_data->fresh);
+
+    auto latest_sample = bus_data.timestamp;
+    for (const auto& source : live.sources) {
+        latest_sample = std::max(latest_sample, source.last_update);
+    }
+    const auto expired = sensors.getSensorConnectivitySnapshot(
+        latest_sample + SensorInterface::MAX_BUS_SOURCE_AGE + std::chrono::milliseconds(1));
+    EXPECT_EQ(expired.available_air_data_sources, 0U);
+    EXPECT_EQ(expired.available_inertial_sources, 0U);
+    EXPECT_TRUE(std::all_of(expired.sources.begin(), expired.sources.end(),
+                            [](const auto& source) { return !source.fresh && !source.valid; }));
+}
+
+TEST(ApplicationSensorRegistrationTest, ConnectivityBITReportsSpecificRejectionAndRecovery) {
+    using namespace std::chrono_literals;
+    SensorInterface sensors;
+    ASSERT_EQ(registerApplicationBusSensors(sensors, "left", "right", "probe_a", "probe_b"),
+              StatusCode::OK);
+    ASSERT_EQ(sensors.initialize(), StatusCode::OK);
+    auto& periodic_bit = sensors.getPeriodicBIT();
+    const auto primary_air_data_id = std::string("ARINC429_PRIMARY_AIR_DATA");
+
+    const auto missing = periodic_bit.runTestNow(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK);
+    ASSERT_EQ(missing.size(), 9U);
+    const auto missing_source = std::find_if(
+        missing.begin(), missing.end(), [&](const auto& result) {
+            return result.sensor_id == primary_air_data_id;
+        });
+    ASSERT_NE(missing_source, missing.end());
+    EXPECT_FALSE(missing_source->passed);
+    EXPECT_NE(missing_source->details.find("no sample"), std::string::npos);
+    EXPECT_FALSE(sensors.runBuiltInTests());
+
+    auto rejected_primary = makeBusSourceData(215.0, 40.0);
+    rejected_primary.airspeed_valid = false;
+    const auto healthy_secondary = makeBusSourceData(215.5, 40.001);
+    ASSERT_EQ(sensors.updateFromRedundantSources(
+                  {{"left", rejected_primary}, {"right", healthy_secondary}},
+                  healthy_secondary),
+              StatusCode::OK);
+
+    const auto rejected = periodic_bit.runTestNow(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK, primary_air_data_id);
+    ASSERT_EQ(rejected.size(), 1U);
+    EXPECT_FALSE(rejected.front().passed);
+    EXPECT_NE(rejected.front().details.find(primary_air_data_id), std::string::npos);
+    EXPECT_NE(rejected.front().details.find("rejected"), std::string::npos);
+    EXPECT_TRUE(sensors.runBuiltInTests());
+
+    const auto aggregate = periodic_bit.runTestNow(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK);
+    ASSERT_EQ(aggregate.size(), 9U);
+    const auto aggregate_result = std::find_if(
+        aggregate.begin(), aggregate.end(), [](const auto& result) {
+            return result.sensor_id == "all_sensors";
+        });
+    ASSERT_NE(aggregate_result, aggregate.end());
+    EXPECT_TRUE(aggregate_result->passed);
+
+    const auto recovered_primary = makeBusSourceData(216.0, 40.002);
+    const auto recovered_secondary = makeBusSourceData(216.5, 40.003);
+    ASSERT_EQ(sensors.updateFromRedundantSources(
+                  {{"left", recovered_primary}, {"right", recovered_secondary}},
+                  recovered_secondary),
+              StatusCode::OK);
+    const auto recovered = periodic_bit.runTestNow(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK, primary_air_data_id);
+    ASSERT_EQ(recovered.size(), 1U);
+    EXPECT_TRUE(recovered.front().passed);
+    EXPECT_NE(recovered.front().details.find("recovered"), std::string::npos);
+
+    SensorPeriodicBIT::TestSchedule schedule;
+    schedule.test_type = SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK;
+    schedule.interval = 1s;
+    schedule.enabled = true;
+    schedule.priority = 10;
+    schedule.run_in_flight = true;
+    schedule.run_on_ground = true;
+
+    auto scheduled_rejection = makeBusSourceData(217.0, 40.004);
+    scheduled_rejection.airspeed_valid = false;
+    const auto scheduled_peer = makeBusSourceData(217.5, 40.005);
+    ASSERT_EQ(sensors.updateFromRedundantSources(
+                  {{"left", scheduled_rejection}, {"right", scheduled_peer}},
+                  scheduled_peer),
+              StatusCode::OK);
+    const int tests_before_scheduled_failure = periodic_bit.getSensorHealthStatus(
+        primary_air_data_id).total_tests_run;
+    schedule.last_run = std::chrono::steady_clock::now();
+    schedule.next_scheduled = schedule.last_run;
+    ASSERT_EQ(periodic_bit.configureTestSchedule(schedule), StatusCode::OK);
+
+    const auto failure_deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < failure_deadline &&
+           periodic_bit.getSensorHealthStatus(primary_air_data_id).total_tests_run <=
+               tests_before_scheduled_failure) {
+        std::this_thread::sleep_for(5ms);
+    }
+    auto scheduled_failure = periodic_bit.getSensorHealthStatus(primary_air_data_id);
+    ASSERT_GT(scheduled_failure.total_tests_run, tests_before_scheduled_failure);
+    ASSERT_TRUE(scheduled_failure.latest_test_results.count(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK));
+    EXPECT_FALSE(scheduled_failure.latest_test_results.at(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK).passed);
+    EXPECT_NE(scheduled_failure.latest_test_results.at(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK).details.find("rejected"),
+        std::string::npos);
+
+    const auto scheduled_recovery = makeBusSourceData(218.0, 40.006);
+    const auto scheduled_recovery_peer = makeBusSourceData(218.5, 40.007);
+    ASSERT_EQ(sensors.updateFromRedundantSources(
+                  {{"left", scheduled_recovery}, {"right", scheduled_recovery_peer}},
+                  scheduled_recovery_peer),
+              StatusCode::OK);
+    const int tests_before_scheduled_recovery = scheduled_failure.total_tests_run;
+    schedule.last_run = std::chrono::steady_clock::now();
+    schedule.next_scheduled = schedule.last_run;
+    ASSERT_EQ(periodic_bit.configureTestSchedule(schedule), StatusCode::OK);
+
+    const auto recovery_deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < recovery_deadline &&
+           periodic_bit.getSensorHealthStatus(primary_air_data_id).total_tests_run <=
+               tests_before_scheduled_recovery) {
+        std::this_thread::sleep_for(5ms);
+    }
+    const auto scheduled_success = periodic_bit.getSensorHealthStatus(primary_air_data_id);
+    ASSERT_GT(scheduled_success.total_tests_run, tests_before_scheduled_recovery);
+    ASSERT_TRUE(scheduled_success.latest_test_results.count(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK));
+    EXPECT_TRUE(scheduled_success.latest_test_results.at(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK).passed);
+    EXPECT_NE(scheduled_success.latest_test_results.at(
+        SensorPeriodicBIT::PeriodicTestType::CONNECTIVITY_CHECK).details.find("recovered"),
+        std::string::npos);
+}
+
 TEST(ApplicationSensorRegistrationTest, SensorPOSTFailsOnReadStatusDespiteCachedValidity) {
     DiagnosticTestSensor sensor("cached_valid_sensor");
     SensorPowerOnSelfTest post;

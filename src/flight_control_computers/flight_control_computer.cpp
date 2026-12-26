@@ -2336,9 +2336,9 @@ bool FlightControlComputer::validateSensorReasonableness(
         dt = std::chrono::duration<double>(current_time - previous_time).count();
     }
 
-    const auto flight_phase = SensorReasonablenessBounds::determineFlightPhase(sensor_data);
-    const auto reasonableness_results = reasonableness_bounds_->checkAllSensorData(
-        sensor_data, previous, dt, flight_phase);
+    const auto reasonableness_decision = reasonableness_bounds_->evaluateSensorData(
+        sensor_data, previous, dt, sensor_data);
+    const auto& reasonableness_results = reasonableness_decision.checks;
 
     const auto make_state_view = [](const SensorData& source) {
         SensorData state_view = source;
@@ -2350,8 +2350,9 @@ bool FlightControlComputer::validateSensorReasonableness(
     };
     const SensorData state_view = make_state_view(sensor_data);
     const SensorData previous_state_view = make_state_view(previous);
-    const auto state_reasonableness_results = reasonableness_bounds_->checkAllSensorData(
-        state_view, previous_state_view, dt, flight_phase);
+    const auto state_reasonableness_decision = reasonableness_bounds_->evaluateSensorData(
+        state_view, previous_state_view, dt, state_view);
+    const auto& state_reasonableness_results = state_reasonableness_decision.checks;
 
     total_reasonableness_checks_++;
     bool any_failure = !isSensorDataStructurallyValid(sensor_data);
@@ -2438,7 +2439,8 @@ bool FlightControlComputer::validateSensorReasonableness(
 }
 
 bool FlightControlComputer::isSensorDataStructurallyValid(const SensorData& sensor_data) const {
-    if (!sensor_data.airspeed_valid ||
+    if (sensor_data.fusion_metadata.unresolved_disagreement ||
+        !sensor_data.airspeed_valid ||
         !sensor_data.altitude_valid ||
         !sensor_data.attitude_valid ||
         !sensor_data.aoa_valid ||

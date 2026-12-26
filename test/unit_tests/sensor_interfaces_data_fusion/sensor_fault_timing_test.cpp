@@ -77,6 +77,32 @@ TEST(SensorValidationConfiguration, PartialSettingsHaveDefinedValuesBeforeRegist
     }
 }
 
+TEST(SensorValidationTimestamp, RejectsStaleAoAAndRateSamples) {
+    SensorValidationManager manager;
+    ASSERT_EQ(manager.initialize(std::make_shared<SensorReasonablenessBounds>()), StatusCode::OK);
+    const auto stale_time = std::chrono::steady_clock::now() - std::chrono::milliseconds(201);
+    const auto check_stale = [&](const std::string& sensor_id,
+                                 const std::string& sensor_type,
+                                 SensorData sample) {
+        sample.timestamp = sample.state.timestamp = stale_time;
+        const auto result = manager.validateSensorData(
+            sensor_id, sensor_type, sample, stale_time);
+        EXPECT_FALSE(result.is_valid);
+        EXPECT_EQ(result.failure_type,
+                  SensorValidationManager::ValidationFailureType::TIMING_VIOLATION);
+    };
+
+    SensorData aoa;
+    aoa.aoa_valid = true;
+    aoa.aoa_deg = aoa.state.angle_of_attack = 2.0;
+    check_stale("stale_aoa", "aoa", aoa);
+
+    SensorData rates;
+    rates.rates_valid = true;
+    rates.state.nz = 1.0;
+    check_stale("stale_rates", "rates", rates);
+}
+
 class SensorFaultTimingTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -127,7 +153,8 @@ protected:
         data.timestamp = timestamp;
         data.airspeed_valid = true;
         data.state.airspeed = data.airspeed_knots = speed;
-        return manager_.validateSensorData(id, "airspeed", data, timestamp, std::nullopt, encoding);
+        return manager_.validateSensorData(
+            id, "airspeed", data, timestamp, std::nullopt, encoding, nullptr, timestamp);
     }
 
     void injectInvalidSamples(
@@ -142,6 +169,28 @@ protected:
 
     SensorValidationManager manager_;
 };
+
+TEST_F(SensorFaultTimingTest, RevisedAndRejectedVotesKeepTheLastAcceptedRateReference) {
+    RecordProperty("requirements", "DR-SIF-01 SR-SIF-06");
+    using Failure = SensorValidationManager::ValidationFailureType;
+    SensorValidationManager::ValidationConfig config{};
+    config.sensor_type = "airspeed";
+    config.enable_rate_check = true;
+    config.consecutive_failures_allowed = 3;
+    ASSERT_EQ(manager_.configureValidation(config), StatusCode::OK);
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(80);
+    const auto vote = [&](int elapsed_ms, double speed) {
+        return checkAirspeed("pair", speed, start + std::chrono::milliseconds(elapsed_ms),
+                             SensorValidationManager::AirspeedEncoding::ARINC429);
+    };
+    ASSERT_TRUE(vote(0, 240.0).is_valid);
+    ASSERT_TRUE(vote(20, 240.0).is_valid);
+    EXPECT_EQ(vote(20, 320.0).failure_type, Failure::RATE_EXCEEDED);
+    EXPECT_EQ(vote(40, 320.0).failure_type, Failure::RATE_EXCEEDED);
+    EXPECT_EQ(vote(30, 240.0).failure_type, Failure::TIMING_VIOLATION);
+    EXPECT_TRUE(vote(40, 240.0).is_valid);
+    EXPECT_TRUE(vote(60, 240.0).is_valid);
+}
 
 TEST_F(SensorFaultTimingTest, SteadyAirspeedAndAccelerationDoNotRegisterAsNoise) {
     RecordProperty("requirements", "FR-FCC-02 FR-SIF-06 DR-SIF-01 VR-SIF-01");
@@ -344,7 +393,9 @@ TEST(SensorFrozenTiming, ConfiguredCriticalMeasurementsFlagAtTheDetectionThresho
         const std::string sensor_id = sensor_type + "_frozen";
         const auto validate = [&](TimePoint timestamp, double reading) {
             const auto sample = makeFrozenSample(sensor_type, timestamp, reading);
-            return manager.validateSensorData(sensor_id, sensor_type, sample, timestamp);
+            return manager.validateSensorData(
+                sensor_id, sensor_type, sample, timestamp, std::nullopt,
+                SensorValidationManager::AirspeedEncoding::DIRECT, nullptr, timestamp);
         };
 
         ASSERT_TRUE(validate(start, value).is_valid) << sensor_type;
@@ -418,7 +469,9 @@ TEST(SensorFrozenTiming, ChangedMeasurementRestartsTheDetectionInterval) {
     const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
     const auto validate = [&](TimePoint timestamp, double value) {
         const auto sample = makeFrozenSample("airspeed", timestamp, value);
-        return manager.validateSensorData("recovering_pitot", "airspeed", sample, timestamp);
+        return manager.validateSensorData(
+            "recovering_pitot", "airspeed", sample, timestamp, std::nullopt,
+            SensorValidationManager::AirspeedEncoding::DIRECT, nullptr, timestamp);
     };
 
     ASSERT_TRUE(validate(start, 240.0).is_valid);
@@ -466,7 +519,7 @@ TEST(SensorFrozenTiming, QuantizedBusPlateausUseValidMotionContext) {
             motion.state.velocity_z = -(moving ? 300.0 : 169.0) * 0.3048 / 60.0;
             motion.state.pitch_rate = moving ? 1.0 : 0.0;
             return manager.validateSensorData(id, sensor_type, sample, timestamp,
-                                              std::nullopt, bus, &motion);
+                                              std::nullopt, bus, &motion, timestamp);
         };
 
         const std::string steady_id = sensor_type + "_quantized_plateau";

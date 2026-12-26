@@ -1,8 +1,13 @@
 #include "sensor_interface.h"
 #include "sensor_fallback_manager.h"
 #include "sensor_timing_validation.h"
+#include "sensor_voting_algorithms.h"
 #include "data_fusion.h"
 #include "sensor_fusion_metadata.h"
+#include "fault_detector.h"
+#include "fep_redundant_monitoring_channels.h"
+#include "cross_sensor_reasonableness_validator.h"
+#include "sensor_sample_validation.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -18,6 +23,126 @@
 
 namespace ap {
 namespace test {
+
+TEST(SensorSampleValidation, AppliesOneBoundedFreshnessRule) {
+    const TimePoint now = TimePoint(std::chrono::seconds(12));
+    const auto maximum_age = std::chrono::milliseconds(200);
+    EXPECT_FALSE(isSensorSampleFresh(TimePoint{}, now, maximum_age));
+    EXPECT_TRUE(isSensorSampleFresh(now - maximum_age, now, maximum_age));
+    EXPECT_FALSE(isSensorSampleFresh(now - maximum_age - std::chrono::milliseconds(1),
+                                     now, maximum_age));
+    EXPECT_FALSE(isSensorSampleFresh(now + std::chrono::milliseconds(1),
+                                     now, maximum_age));
+}
+
+TEST(SensorValidationDecision, SharesRangeAndRateAcceptanceByField) {
+    SensorReasonablenessBounds bounds;
+    SensorReasonablenessBounds::ParameterBounds airspeed_bounds;
+    airspeed_bounds.min_value = 40.0;
+    airspeed_bounds.max_value = 500.0;
+    airspeed_bounds.max_rate_of_change = 100.0;
+    airspeed_bounds.rate_limiting_enabled = true;
+    airspeed_bounds.units = "knots";
+    bounds.setParameterBounds("airspeed", airspeed_bounds);
+
+    SensorData previous;
+    previous.airspeed_valid = true;
+    previous.altitude_valid = true;
+    previous.airspeed_knots = previous.state.airspeed = 250.0;
+    previous.altitude_ft = previous.state.altitude = 10000.0;
+    SensorData candidate = previous;
+    candidate.airspeed_knots = candidate.state.airspeed = 260.0;
+
+    const auto rate_decision = bounds.evaluateSensorData(
+        candidate, previous, 0.05, candidate);
+    EXPECT_FALSE(rate_decision.accepted);
+    EXPECT_FALSE(rate_decision.fieldAccepted("airspeed"));
+
+    candidate.airspeed_knots = candidate.state.airspeed = 550.0;
+    const auto range_decision = bounds.evaluateSensorData(
+        candidate, previous, 1.0, candidate);
+    EXPECT_FALSE(range_decision.accepted);
+    EXPECT_FALSE(range_decision.fieldAccepted("airspeed"));
+}
+
+TEST(SensorValidationDecision, ChecksTurnRateAcrossNorthInBothDirections) {
+    SensorReasonablenessBounds bounds;
+    const auto right = bounds.checkReasonableness("heading", 0.25, 359.75, 0.02);
+    EXPECT_TRUE(right.overall_reasonable);
+    EXPECT_DOUBLE_EQ(right.actual_rate, 25.0);
+    const auto left = bounds.checkReasonableness("heading", 359.75, 0.25, 0.02);
+    EXPECT_TRUE(left.overall_reasonable);
+    EXPECT_DOUBLE_EQ(left.actual_rate, -25.0);
+    EXPECT_FALSE(bounds.checkReasonableness("heading", 0.5, 359.75, 0.02).rate_in_bounds);
+}
+
+TEST(SensorSourceCoverage, ChecksAoAAndInertialFieldsThroughSharedPolicy) {
+    SensorData data;
+    data.timestamp = std::chrono::steady_clock::now();
+    data.airspeed_valid = true;
+    data.altitude_valid = true;
+    data.attitude_valid = true;
+    data.aoa_valid = true;
+    data.rates_valid = true;
+    data.gps_valid = true;
+    data.state.airspeed = data.airspeed_knots = 200.0;
+    data.state.altitude = data.altitude_ft = 10000.0;
+    data.attitude = data.state.attitude = Attitude{2.0, 1.0, 45.0};
+    data.aoa_deg = data.state.angle_of_attack = 3.0;
+    data.state.nx = 0.0;
+    data.state.ny = 0.0;
+    data.state.nz = 1.0;
+    data.gps_latitude_deg = 41.0;
+    data.gps_longitude_deg = -87.0;
+
+    EXPECT_TRUE(SensorInterface::sourceSampleCoversType(
+        data, SensorInterface::SensorSourceType::AIR_DATA));
+    EXPECT_TRUE(SensorInterface::sourceSampleCoversType(
+        data, SensorInterface::SensorSourceType::INERTIAL));
+    EXPECT_TRUE(SensorInterface::sourceSampleCoversType(
+        data, SensorInterface::SensorSourceType::ANGLE_OF_ATTACK));
+    EXPECT_TRUE(SensorInterface::sourceSampleCoversType(
+        data, SensorInterface::SensorSourceType::POSITION));
+
+    data.aoa_deg = data.state.angle_of_attack = 31.0;
+    EXPECT_FALSE(SensorInterface::sourceSampleCoversType(
+        data, SensorInterface::SensorSourceType::ANGLE_OF_ATTACK));
+    data.aoa_deg = data.state.angle_of_attack = 3.0;
+    data.state.pitch_rate = 51.0;
+    EXPECT_FALSE(SensorInterface::sourceSampleCoversType(
+        data, SensorInterface::SensorSourceType::INERTIAL));
+}
+
+TEST(CrossSensorCandidateValidation, UsesMeasuredOperandsAndKeepsTurnAdvisory) {
+    autopilot::CrossSensorReasonablenessValidator validator;
+    SensorData candidate;
+    candidate.timestamp = std::chrono::steady_clock::now();
+    candidate.airspeed_valid = true;
+    candidate.altitude_valid = true;
+    candidate.temperature_valid = true;
+    candidate.attitude_valid = true;
+    candidate.rates_valid = true;
+    candidate.state.airspeed = 250.0;
+    candidate.state.altitude = 10000.0;
+    candidate.state.temperature_c = -5.0;
+    candidate.state.mach_number = 0.392;
+    candidate.state.attitude.roll = 45.0;
+    candidate.state.yaw_rate = 0.0;
+
+    auto decision = validator.validateCandidateData(candidate, FlightPhase::CRUISE);
+    EXPECT_TRUE(decision.passed);
+    EXPECT_FALSE(decision.warnings.empty());
+
+    candidate.state.mach_number = 0.7;
+    decision = validator.validateCandidateData(candidate, FlightPhase::CRUISE);
+    EXPECT_FALSE(decision.passed);
+
+    validator.setPhysicsRelationshipEnabled(
+        autopilot::CrossSensorReasonablenessValidator::PhysicsRelationship::MACH_AIRSPEED_TEMPERATURE,
+        false);
+    decision = validator.validateCandidateData(candidate, FlightPhase::CRUISE);
+    EXPECT_TRUE(decision.passed);
+}
 
 TEST(SensorFallbackTiming, DistinguishesGradualMotionFromFrozenMeasurements) {
     RecordProperty("requirements", "FR-SIF-06 FR-SIF-07 DR-SIF-01");
@@ -1235,6 +1360,10 @@ TEST(AircraftStatePublisherTest, RejectsInvalidAndOutOfOrderState) {
     EXPECT_EQ(publisher.publish(nonfinite_state, metadata),
               StatusCode::ERROR_INVALID_STATE);
 
+    metadata.unresolved_disagreement = true;
+    EXPECT_EQ(publisher.publish(state, metadata), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_FALSE(publisher.hasPublication());
+    metadata.unresolved_disagreement = false;
     EXPECT_EQ(publisher.publish(state, metadata), StatusCode::OK);
     AircraftState stale_state = state;
     stale_state.timestamp -= std::chrono::milliseconds(1);
@@ -1431,6 +1560,92 @@ TEST(SensorInterfaceVotingTest, UsesTriplexVoteForDriverAggregation) {
     EXPECT_DOUBLE_EQ(data.state.sensor_status.aoa_tertiary_deg, 20.0);
 }
 
+TEST(SensorVotingAlgorithmsTest, RejectsAnUnresolvedPairAndKeepsAnInvalidSourceOut) {
+    SensorVotingAlgorithms voter;
+    SensorVotingAlgorithms::VotingConfiguration config;
+    ASSERT_EQ(voter.initialize(config), StatusCode::OK);
+
+    SensorMeasurement first;
+    first.sensor_id = "FIRST";
+    first.value = 200.0;
+    first.health = SensorHealth::HEALTHY;
+    first.timestamp = std::chrono::steady_clock::now();
+    first.quality_factor = 1.0;
+    first.is_valid = true;
+    SensorMeasurement second = first;
+    second.sensor_id = "SECOND";
+    second.value = 230.0;
+
+    const auto disagreement = voter.adaptiveVoting(
+        {first, second}, RedundancyLevel::DUPLEX);
+    EXPECT_TRUE(disagreement.valid_sensors.empty());
+    EXPECT_EQ(disagreement.rejected_sensors,
+              (std::vector<std::string>{"FIRST", "SECOND"}));
+    EXPECT_FALSE(disagreement.rejection_reason.empty());
+
+    second.is_valid = false;
+    second.health = SensorHealth::FAILED;
+    const auto identified_failure = voter.adaptiveVoting(
+        {first, second}, RedundancyLevel::DUPLEX);
+    EXPECT_EQ(identified_failure.valid_sensors,
+              std::vector<std::string>{"FIRST"});
+    EXPECT_EQ(identified_failure.rejected_sensors,
+              std::vector<std::string>{"SECOND"});
+    EXPECT_DOUBLE_EQ(identified_failure.voted_value, first.value);
+}
+
+TEST(SensorVotingAlgorithmsTest, UsesSuppliedAbsoluteToleranceAndWrapsAngles) {
+    SensorVotingAlgorithms voter;
+    SensorVotingAlgorithms::VotingConfiguration config;
+    ASSERT_EQ(voter.initialize(config), StatusCode::OK);
+
+    SensorMeasurement first;
+    first.sensor_id = "FIRST";
+    first.value = 0.0;
+    first.health = SensorHealth::HEALTHY;
+    first.timestamp = std::chrono::steady_clock::now();
+    first.quality_factor = 1.0;
+    first.is_valid = true;
+    SensorMeasurement second = first;
+    second.sensor_id = "SECOND";
+    second.value = 0.4;
+
+    const auto agreement = voter.adaptiveVoting(
+        {first, second}, RedundancyLevel::DUPLEX, 0.5);
+    ASSERT_EQ(agreement.valid_sensors.size(), 2U);
+    EXPECT_DOUBLE_EQ(agreement.voted_value, 0.2);
+    EXPECT_TRUE(SensorVotingAlgorithms::angularMeasurementsAgreeWithinTolerance(
+        359.5, 0.5, 1.0));
+    EXPECT_FALSE(SensorVotingAlgorithms::angularMeasurementsAgreeWithinTolerance(
+        359.5, 0.5, 0.999));
+}
+
+TEST(SensorInterfaceVotingTest, WithholdsAnUnresolvedDuplexField) {
+    SensorInterface sensor_interface;
+    auto first = std::make_unique<MockAirDataSensor>("Air Data First", true);
+    auto second = std::make_unique<MockAirDataSensor>("Air Data Second", true);
+    first->setAirspeed(215.0);
+    second->setAirspeed(245.0);
+    ASSERT_EQ(sensor_interface.addAirDataSensor(std::move(first)), StatusCode::OK);
+    ASSERT_EQ(sensor_interface.addAirDataSensor(std::move(second)), StatusCode::OK);
+    ASSERT_EQ(sensor_interface.addInertialSensor(
+                  std::make_unique<MockInertialSensor>("Inertial First", true)),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.addInertialSensor(
+                  std::make_unique<MockInertialSensor>("Inertial Second", true)),
+              StatusCode::OK);
+    ASSERT_EQ(sensor_interface.initialize(), StatusCode::OK);
+    EXPECT_EQ(sensor_interface.update(), StatusCode::ERROR_SENSOR_FAILURE);
+
+    const auto data = sensor_interface.getSensorData();
+    EXPECT_FALSE(data.airspeed_valid);
+    EXPECT_TRUE(data.fusion_metadata.unresolved_disagreement);
+    EXPECT_TRUE(data.fusion_metadata.degraded);
+    EXPECT_NE(data.state.airspeed, 230.0);
+    EXPECT_TRUE(data.altitude_valid);
+    EXPECT_TRUE(data.attitude_valid);
+}
+
 TEST_F(SensorInterfaceTest, PreservesIndividualDirectAoAReadingsAndValidity) {
     RecordProperty("requirements", "IR-SIF-03 IR-SIF-05 SR-SIF-06");
     air_data_sensor1_ptr->setValid(false);
@@ -1482,6 +1697,25 @@ TEST_F(SensorInterfaceTest, ExternalUpdatePublishesValidatedData) {
     EXPECT_DOUBLE_EQ(output.attitude.pitch, 4.0);
     EXPECT_DOUBLE_EQ(output.state.attitude.yaw, 45.0);
     EXPECT_DOUBLE_EQ(output.state.heading, 123.0);
+}
+
+TEST_F(SensorInterfaceTest, ExternalCrossValidationUsesTheCurrentCandidate) {
+    SensorInterface::CrossSensorValidationConfig config;
+    config.enableCorrelationAnalysis = false;
+    config.enableAnomalyDetection = false;
+    config.enableHealthPrediction = false;
+    ASSERT_EQ(sensor_interface->initializeCrossSensorValidation(config), StatusCode::OK);
+
+    SensorData input = createExternalSensorData();
+    input.temperature_valid = true;
+    input.state.temperature_c = -5.0;
+    input.state.mach_number = 0.7;
+    EXPECT_EQ(sensor_interface->update(input), StatusCode::ERROR_SENSOR_FAILURE);
+
+    sensor_interface->setPhysicsValidationEnabled(
+        autopilot::CrossSensorReasonablenessValidator::PhysicsRelationship::MACH_AIRSPEED_TEMPERATURE,
+        false);
+    EXPECT_EQ(sensor_interface->update(input), StatusCode::OK);
 }
 
 TEST_F(SensorInterfaceTest, ExpiredFrameCannotAdvanceTheDeliveryRate) {
@@ -1590,6 +1824,21 @@ TEST_F(SensorInterfaceTest, ExternalUpdateUsesRecentFallbackForInvalidField) {
     EXPECT_LE(output.fusion_metadata.quality_factor, 0.5);
 }
 
+TEST_F(SensorInterfaceTest, ExpiredAttitudeCannotSubstituteForARejectedReading) {
+    RecordProperty("requirements", "DR-SIF-01 FR-SIF-07");
+    const auto previous = createExternalSensorData();
+    ASSERT_EQ(sensor_interface->update(previous), StatusCode::OK);
+    std::this_thread::sleep_until(previous.timestamp + SensorInterface::MAX_BUS_SOURCE_AGE +
+                                  std::chrono::milliseconds(1));
+
+    auto current = createExternalSensorData();
+    current.state.attitude.pitch = 95.0;
+    SensorInterface::InputValidationResult decision;
+    EXPECT_EQ(sensor_interface->update(current, &decision), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_FALSE(decision.current_control_inputs_accepted);
+    EXPECT_FALSE(decision.data.attitude_valid);
+}
+
 TEST_F(SensorInterfaceTest, ExternalUpdateRejectsInvalidDataWithoutFallback) {
     RecordProperty("requirements", "FR-SIF-07");
     SensorData invalid_input = createExternalSensorData();
@@ -1600,6 +1849,27 @@ TEST_F(SensorInterfaceTest, ExternalUpdateRejectsInvalidDataWithoutFallback) {
     EXPECT_FALSE(decision.current_control_inputs_accepted);
     EXPECT_FALSE(decision.current_airspeed_accepted);
     EXPECT_FALSE(sensor_interface->getSensorData().attitude_valid);
+}
+
+TEST_F(SensorInterfaceTest, UnresolvedDisagreementCannotRestorePreviousField) {
+    RecordProperty("requirements", "FR-SIF-07 SR-SIF-06");
+    SensorInterface::InputValidationResult decision;
+    SensorData valid_input = createExternalSensorData();
+    ASSERT_EQ(sensor_interface->update(valid_input, &decision), StatusCode::OK);
+    ASSERT_TRUE(decision.current_control_inputs_accepted);
+    ASSERT_TRUE(decision.data.aoa_valid);
+
+    SensorData unresolved = createExternalSensorData();
+    unresolved.timestamp = std::chrono::steady_clock::now();
+    unresolved.aoa_valid = false;
+    unresolved.fusion_metadata.unresolved_disagreement = true;
+    unresolved.state.sensor_status.all_aoa_invalid = false;
+    ASSERT_EQ(sensor_interface->update(unresolved, &decision), StatusCode::OK);
+
+    EXPECT_FALSE(decision.current_control_inputs_accepted);
+    EXPECT_FALSE(decision.data.aoa_valid);
+    EXPECT_TRUE(decision.data.fusion_metadata.unresolved_disagreement);
+    EXPECT_FALSE(sensor_interface->getSensorData().aoa_valid);
 }
 
 // Test sensor interface with one failed air data sensor
@@ -1659,6 +1929,20 @@ TEST_F(SensorInterfaceTest, SensorDataValidation) {
     
     // Update should fail due to validation
     EXPECT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
+}
+
+TEST_F(SensorInterfaceTest, RejectedDirectValuesDoNotBecomeTheRateReference) {
+    RecordProperty("requirements", "DR-SIF-01 FR-SIF-06");
+    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
+    air_data_sensor1_ptr->setAirspeed(350.0);
+    air_data_sensor2_ptr->setAirspeed(350.0);
+    EXPECT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_EQ(sensor_interface->update(), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_DOUBLE_EQ(sensor_interface->getSensorData().state.airspeed, 250.0);
+
+    air_data_sensor1_ptr->setAirspeed(250.0);
+    air_data_sensor2_ptr->setAirspeed(250.0);
+    EXPECT_EQ(sensor_interface->update(), StatusCode::OK);
 }
 
 TEST_F(SensorInterfaceTest, DirectProcessingRateUsesFreshDriverAcquisitions) {
@@ -2565,6 +2849,88 @@ TEST_F(DataFusionManagerTest, RejectsNonfiniteRatesAndAoaFromAnyFilter) {
         EXPECT_EQ(current->sequence_number, prior->sequence_number);
         EXPECT_FALSE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
     }
+}
+
+TEST_F(DataFusionManagerTest, RejectsDivergentFilteredCriticalMeasurements) {
+    RecordProperty("requirements", "FR-SIF-05 FR-SIF-06 SR-SIF-06");
+    SensorData data = createValidSensorData();
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto prior = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(prior);
+
+    const auto reject_divergence = [&](const auto& modify) {
+        AircraftState divergent = data.state;
+        modify(divergent);
+        filter2_ptr->setFilteredState(divergent);
+        data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+        EXPECT_EQ(data_fusion_manager->update(data), StatusCode::ERROR_SENSOR_FAILURE);
+        EXPECT_FALSE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+        const auto current = data_fusion_manager->getLatestPublishedState();
+        ASSERT_TRUE(current);
+        EXPECT_EQ(current->sequence_number, prior->sequence_number);
+        EXPECT_EQ(current->published_at, prior->published_at);
+    };
+
+    reject_divergence([](AircraftState& state) {
+        state.airspeed += FaultDetector::SENSOR_TOLERANCE_AIRSPEED + 0.1;
+    });
+    reject_divergence([](AircraftState& state) {
+        state.altitude += FaultDetector::SENSOR_TOLERANCE_ALTITUDE + 0.1;
+    });
+    reject_divergence([](AircraftState& state) {
+        state.angle_of_attack +=
+            RedundantMonitoringConfig{}.aoa_discrepancy_threshold_deg + 0.1;
+    });
+    reject_divergence([](AircraftState& state) {
+        state.pitch_rate += 5.1;
+    });
+
+    filter2_ptr->setFilteredState(data.state);
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto recovered = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(recovered);
+    EXPECT_GT(recovered->sequence_number, prior->sequence_number);
+    EXPECT_TRUE(data_fusion_manager->getCrossValidationMetrics().filters_consistent);
+}
+
+TEST_F(DataFusionManagerTest, RejectsUnresolvedAggregateBeforeUpdatingFilters) {
+    RecordProperty("requirements", "FR-SIF-06 SR-SIF-06");
+    auto data = createValidSensorData();
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(data_fusion_manager->update(data), StatusCode::OK);
+    const auto previous = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(previous);
+    const auto previous_primary_input = filter1_ptr->getLastInput().timestamp;
+    const auto previous_secondary_input = filter2_ptr->getLastInput().timestamp;
+
+    data.timestamp = data.state.timestamp = std::chrono::steady_clock::now();
+    data.fusion_metadata.unresolved_disagreement = true;
+    EXPECT_EQ(data_fusion_manager->update(data), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_EQ(filter1_ptr->getLastInput().timestamp, previous_primary_input);
+    EXPECT_EQ(filter2_ptr->getLastInput().timestamp, previous_secondary_input);
+
+    SynchronizedSensorData synchronized;
+    synchronized.sync_quality_acceptable = true;
+    synchronized.sync_timestamp = data.timestamp;
+    synchronized.fused_data = data;
+    EXPECT_EQ(data_fusion_manager->updateWithSynchronizedData(synchronized),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_EQ(filter1_ptr->getLastInput().timestamp, previous_primary_input);
+    EXPECT_EQ(filter2_ptr->getLastInput().timestamp, previous_secondary_input);
+
+    auto first = makeIndependentInput("PRIMARY", 3.0, std::chrono::steady_clock::now());
+    auto second = makeIndependentInput("SECONDARY", 3.0, first.sensor_data.timestamp);
+    first.sensor_data.fusion_metadata.unresolved_disagreement = true;
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources({first, second}),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_EQ(filter1_ptr->getLastInput().timestamp, previous_primary_input);
+    EXPECT_EQ(filter2_ptr->getLastInput().timestamp, previous_secondary_input);
+
+    const auto current = data_fusion_manager->getLatestPublishedState();
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->sequence_number, previous->sequence_number);
 }
 
 } // namespace test

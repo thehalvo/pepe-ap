@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include "application_sensor_registration.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc429_ins_gps_labels.h"
 #include "arinc_429_interface.h"
@@ -324,6 +325,20 @@ TEST_F(ARINC429SensorInputAdapterTest, RejectsRatesBelowTheFCCMinimumOrWithoutAR
     config.stale_data_timeout = std::chrono::milliseconds(0);
     ARINC429SensorInputAdapter adapter(config);
     EXPECT_EQ(adapter.initialize(), StatusCode::INVALID_PARAMETER);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, RejectsInvalidAuthoritativeSourcePriorities) {
+    const std::vector<std::vector<std::string>> invalid_priorities = {
+        {""},
+        {"primary", "primary"},
+        {"one", "two", "three", "four", "five"}};
+    for (const auto& priorities : invalid_priorities) {
+        ARINC429SensorInputAdapter::Config config;
+        config.authoritative_source_priority = priorities;
+        ARINC429SensorInputAdapter adapter(config);
+        EXPECT_EQ(adapter.initialize(), StatusCode::INVALID_PARAMETER);
+        EXPECT_FALSE(adapter.isInitialized());
+    }
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, DoubleInitializationReturnsAlreadyInitialized) {
@@ -1233,6 +1248,11 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsConfiguredSecondaryInputAfterPrimary
     EXPECT_EQ(delivery.channel_mask, 2U);
     EXPECT_TRUE(fcc_->getControlCommands().valid);
     EXPECT_TRUE(fcc_->getAutopilotCommands().valid);
+    SensorData secondary_channel_input;
+    uint64_t secondary_input_sequence = 0;
+    ASSERT_TRUE(architecture->getInstance(1)->getLastSensorData(
+        secondary_channel_input, secondary_input_sequence));
+    EXPECT_EQ(secondary_channel_input.fusion_metadata.source_id, "fcc_secondary");
     EXPECT_FALSE(adapter_->getValidatedSensorDataForSource("fcc_primary"));
     EXPECT_TRUE(adapter_->getValidatedSensorDataForSource("fcc_secondary"));
     EXPECT_TRUE(adapter_->getValidatedSensorDataForSource("fcc_backup"));
@@ -1247,6 +1267,155 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsConfiguredSecondaryInputAfterPrimary
     ASSERT_NE(selected_airspeed, reasonableness_results.end());
     EXPECT_TRUE(selected_airspeed->second.overall_reasonable);
     EXPECT_NEAR(selected_airspeed->second.actual_value, 217.0, 0.5);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, PreservesSecondarySlotAroundSpareAndPrimaryRecovery) {
+    RecordProperty("requirements", "DR-SIF-02 SR-FCC-05");
+    ARINC429SensorInputAdapter::Config config;
+    config.authoritative_source_priority = {"primary", "secondary", "spare"};
+    adapter_ = std::make_unique<ARINC429SensorInputAdapter>(config);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFCC(fcc_, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
+              StatusCode::OK);
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    std::vector<std::shared_ptr<ARINC429Interface>> buses;
+    for (const auto& source : config.authoritative_source_priority) {
+        bus_config.port_name = source;
+        auto bus = std::make_shared<ARINC429Interface>(bus_config);
+        ASSERT_EQ(bus->initialize(), StatusCode::OK);
+        ASSERT_EQ(adapter_->connectARINC429Interface(source, bus), StatusCode::OK);
+        buses.push_back(bus);
+    }
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    const auto check_pair = [&](bool primary_available) {
+        ARINC429SensorInputAdapter::ValidatedAcquisition inputs;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        do {
+            if (primary_available) transmit(buses[0], 215.0);
+            transmit(buses[1], 217.0);
+            transmit(buses[2], 218.0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            inputs = adapter_->acquireForFusion();
+        } while ((!inputs || inputs->size() != 2 ||
+                  (*inputs)[0].fusion_metadata.valid != primary_available ||
+                  !(*inputs)[1].fusion_metadata.valid ||
+                  !adapter_->getValidatedSensorDataForSource("spare")) &&
+                 std::chrono::steady_clock::now() < deadline);
+
+        ASSERT_TRUE(inputs);
+        ASSERT_EQ(inputs->size(), 2U);
+        ASSERT_TRUE(adapter_->getValidatedSensorDataForSource("spare"));
+        EXPECT_EQ((*inputs)[0].fusion_metadata.source_id, "primary");
+        EXPECT_EQ((*inputs)[0].fusion_metadata.valid, primary_available);
+        EXPECT_EQ((*inputs)[1].fusion_metadata.source_id, "secondary");
+        EXPECT_TRUE((*inputs)[1].fusion_metadata.valid);
+        EXPECT_NEAR((*inputs)[1].state.airspeed, 217.0, 0.5);
+        if (!primary_available) EXPECT_EQ((*inputs)[0].timestamp, ap::TimePoint{});
+    };
+    ASSERT_NO_FATAL_FAILURE(check_pair(false));
+    ASSERT_NO_FATAL_FAILURE(check_pair(true));
+    ASSERT_EQ(adapter_->disconnectARINC429Interface("primary"), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(check_pair(false));
+    EXPECT_EQ(adapter_->stopReception(), StatusCode::OK);
+    for (const auto& bus : buses) EXPECT_EQ(bus->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, KeepsBusRegistrationOrderWhenOnlyTheSecondBusConnects) {
+    RecordProperty("requirements", "DR-SIF-02 SR-FCC-05");
+    using Type = ap::SensorInterface::SensorSourceType;
+    ASSERT_EQ(sensor_interface_->registerBusSensorSource(
+                  "first", "right", Type::AIR_DATA, 50.0, "air"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->registerBusSensorSource(
+                  "second", "left", Type::AIR_DATA, 50.0, "air"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFCC(fcc_, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
+              StatusCode::OK);
+    ARINC429Interface::Config config;
+    config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::make_shared<ARINC429Interface>(config);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("left", bus), StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    ARINC429SensorInputAdapter::ValidatedAcquisition inputs;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    do {
+        transmit(bus, 217.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        inputs = adapter_->acquireForFusion();
+    } while (!inputs && std::chrono::steady_clock::now() < deadline);
+
+    ASSERT_TRUE(inputs);
+    ASSERT_EQ(inputs->size(), 2U);
+    EXPECT_EQ((*inputs)[0].fusion_metadata.source_id, "right");
+    EXPECT_FALSE((*inputs)[0].fusion_metadata.valid);
+    EXPECT_EQ((*inputs)[1].fusion_metadata.source_id, "left");
+    EXPECT_TRUE((*inputs)[1].fusion_metadata.valid);
+    EXPECT_EQ(adapter_->stopReception(), StatusCode::OK);
+    EXPECT_EQ(bus->shutdown(), StatusCode::OK);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest, KeepsAnUnresolvedPairSeparateUntilFusionCanDecide) {
+    RecordProperty("requirements", "SR-SIF-06 DR-SIF-01 DR-SIF-02");
+    ASSERT_EQ(ap::registerApplicationBusSensors(
+                  *sensor_interface_, "first", "second", "probe_a", "probe_b"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface_->initialize(), StatusCode::OK);
+    adapter_ = ARINC429SensorInputAdapterFactory::createDualRedundant({"first", "second"});
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectSensorInterface(sensor_interface_), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFCC(fcc_, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
+              StatusCode::OK);
+    ARINC429Interface::Config config;
+    config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto first = std::make_shared<ARINC429Interface>(config);
+    auto second = std::make_shared<ARINC429Interface>(config);
+    ASSERT_EQ(first->initialize(), StatusCode::OK);
+    ASSERT_EQ(second->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("first", first), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("second", second), StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+    ap::DataFusionManager fusion;
+    ASSERT_EQ(fusion.initialize(), StatusCode::OK);
+    const auto acquire = [&](double second_airspeed) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        do {
+            transmit(first, 215.0);
+            transmit(second, second_airspeed);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            const auto pair = adapter_->acquireForFusion();
+            if (pair && pair->size() == 2 && (*pair)[0].fusion_metadata.valid &&
+                (*pair)[1].fusion_metadata.valid &&
+                std::abs((*pair)[1].state.airspeed - second_airspeed) < 0.1) {
+                return std::vector<ap::DataFusionManager::SensorChannelInput>{
+                    {"first", (*pair)[0], true, "probe_a"},
+                    {"second", (*pair)[1], true, "probe_b"}};
+            }
+        } while (std::chrono::steady_clock::now() < deadline);
+        return std::vector<ap::DataFusionManager::SensorChannelInput>{};
+    };
+
+    const auto disputed = acquire(221.0);
+    ASSERT_EQ(disputed.size(), 2U);
+    EXPECT_EQ(fusion.updateWithIndependentSources(disputed), StatusCode::ERROR_SENSOR_FAILURE);
+    EXPECT_FALSE(fusion.getLatestPublishedState());
+    const auto aggregate = sensor_interface_->getSensorData();
+    EXPECT_TRUE(aggregate.fusion_metadata.unresolved_disagreement);
+    EXPECT_FALSE(aggregate.airspeed_valid);
+
+    const auto recovered = acquire(220.0);
+    ASSERT_EQ(recovered.size(), 2U);
+    ASSERT_EQ(fusion.updateWithIndependentSources(recovered), StatusCode::OK);
+    const auto publication = fusion.getLatestPublishedState();
+    ASSERT_TRUE(publication);
+    EXPECT_FALSE(publication->metadata.unresolved_disagreement);
+    EXPECT_EQ(publication->metadata.contributing_sources.size(), 2U);
+    EXPECT_EQ(adapter_->stopReception(), StatusCode::OK);
+    EXPECT_EQ(first->shutdown(), StatusCode::OK);
+    EXPECT_EQ(second->shutdown(), StatusCode::OK);
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, FCCStopsAndRecoversWhenSensorInterfaceRejectsItsSources) {

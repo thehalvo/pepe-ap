@@ -215,11 +215,12 @@ private:
      * @brief Execute scheduled tests
      */
     void executeScheduledTests();
+    void recordConnectivityResult(const TestResult& result);
     
     /**
      * @brief Run connectivity check
      */
-    TestResult runConnectivityCheck(const std::string& sensor_id);
+    std::vector<TestResult> runConnectivityChecks(const std::string& sensor_id);
     
     /**
      * @brief Run data validity check

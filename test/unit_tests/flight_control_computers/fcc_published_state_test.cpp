@@ -1099,6 +1099,7 @@ TEST_F(FCCPublishedStateTest, ChecksEachSourceQualityAndValidityFieldIndependent
         reject([&](auto& s) { s.signalQuality = value; });
     }
     reject([](auto& s) { s.fusion_metadata.valid = false; });
+    reject([](auto& s) { s.fusion_metadata.unresolved_disagreement = true; });
     reject([](auto& s) { s.fusion_metadata.uncertainty = -0.1; });
     reject([&](auto& s) { s.fusion_metadata.uncertainty = infinity; });
     reject([](auto& s) { s.airspeed_valid = false; });

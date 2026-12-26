@@ -28,6 +28,7 @@
 #include "sensor_fusion_metadata.h"
 #include "sensor_interface.h"
 #include <chrono>
+#include <cmath>
 #include <thread>
 #include <random>
 
@@ -38,13 +39,10 @@ class EnhancedSensorFusionIntegrationTest : public ::testing::Test {
 protected:
     void acquireSample(SensorData& sample) {
         constexpr auto update_period = std::chrono::milliseconds(20);
-        if (next_update_time_ == std::chrono::steady_clock::time_point{}) {
-            next_update_time_ = std::chrono::steady_clock::now();
-        } else {
-            next_update_time_ += update_period;
+        if (last_acquisition_ != TimePoint{}) {
+            std::this_thread::sleep_until(last_acquisition_ + update_period);
         }
-        std::this_thread::sleep_until(next_update_time_);
-        sample.timestamp = std::chrono::steady_clock::now();
+        sample.timestamp = last_acquisition_ = std::chrono::steady_clock::now();
         sample.state.timestamp = sample.timestamp;
     }
 
@@ -79,6 +77,14 @@ protected:
         fusion_manager_.reset();
     }
     
+    // Correlate adjacent readings while preserving the specified noise variance.
+    double correlatedNoise(double& previous, double noise) const {
+        constexpr double persistence = 0.99;
+        previous = last_acquisition_ == TimePoint{} ? noise :
+            persistence * previous + std::sqrt(1.0 - persistence * persistence) * noise;
+        return previous;
+    }
+
     SensorData generateRealisticSensorData(double time_sec) {
         SensorData sensor_data;
         
@@ -101,16 +107,21 @@ protected:
         sensor_data.sideslip_valid = true;
         sensor_data.gps_valid = true;
         
-        // Attitude with noise
-        sensor_data.state.attitude.pitch = pitch_angle + attitude_noise(random_engine_);
-        sensor_data.state.attitude.roll = bank_angle + attitude_noise(random_engine_);
-        sensor_data.state.attitude.yaw = fmod(time_sec * 5.0, 360.0) + attitude_noise(random_engine_);
-        
-        // Angular rates with noise
-        sensor_data.state.pitch_rate = 0.5 * cos(time_sec * 0.1) + rate_noise(random_engine_);
-        sensor_data.state.roll_rate = 1.5 * cos(time_sec * 0.1) + rate_noise(random_engine_);
-        sensor_data.state.yaw_rate = yaw_rate + rate_noise(random_engine_);
-        
+        sensor_data.state.attitude.pitch = pitch_angle +
+            correlatedNoise(attitude_error_.pitch, attitude_noise(random_engine_));
+        sensor_data.state.attitude.roll = bank_angle +
+            correlatedNoise(attitude_error_.roll, attitude_noise(random_engine_));
+        const double yaw = time_sec * 5.0 +
+            correlatedNoise(attitude_error_.yaw, attitude_noise(random_engine_));
+        sensor_data.state.attitude.yaw = std::fmod(yaw + 360.0, 360.0);
+
+        sensor_data.state.pitch_rate = 0.5 * cos(time_sec * 0.1) +
+            correlatedNoise(rate_error_.pitch, rate_noise(random_engine_));
+        sensor_data.state.roll_rate = 1.5 * cos(time_sec * 0.1) +
+            correlatedNoise(rate_error_.roll, rate_noise(random_engine_));
+        sensor_data.state.yaw_rate = yaw_rate +
+            correlatedNoise(rate_error_.yaw, rate_noise(random_engine_));
+
         // Air data with noise
         // Correlate consecutive probe readings while retaining 0.5 knot noise.
         airspeed_error_ = 0.96 * airspeed_error_ + 0.28 * airspeed_noise(random_engine_);
@@ -118,7 +129,8 @@ protected:
         sensor_data.state.altitude = 3000.0 + 100.0 * sin(time_sec * 0.02) + altitude_noise(random_engine_);
         
         // Flow angles with noise
-        sensor_data.state.angle_of_attack = 3.0 + 1.0 * sin(time_sec * 0.03) + attitude_noise(random_engine_);
+        sensor_data.state.angle_of_attack = 3.0 + sin(time_sec * 0.03) +
+            correlatedNoise(aoa_error_, attitude_noise(random_engine_));
         sensor_data.state.sideslip_angle = 0.5 * bank_angle / 15.0 + attitude_noise(random_engine_);
         
         // Accelerations (simplified)
@@ -141,7 +153,10 @@ protected:
     KalmanFilter* dynamic_filter_;  // Reference to filter with dynamic adjustment enabled
     std::default_random_engine random_engine_;
     double airspeed_error_{0.0};
-    std::chrono::steady_clock::time_point next_update_time_{};
+    double aoa_error_{0.0};
+    Attitude attitude_error_{};
+    Attitude rate_error_{};
+    TimePoint last_acquisition_{};
 };
 
 /**
@@ -408,17 +423,21 @@ TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
     std::vector<double> altitude_errors;
     std::vector<double> attitude_errors;
     
-    SensorData reference_data = generateRealisticSensorData(0.0);
+    // Continue from the warmup trajectory before holding the reference steady.
+    SensorData reference_data = generateRealisticSensorData(WARMUP_UPDATES * 0.025);
     reference_data.state.airspeed = 150.0;
     
+    Attitude steady_error{};
     for (int i = 0; i < TEST_UPDATES; ++i) {
         // Generate steady state sensor data with small variations
         SensorData sensor_data = reference_data;
         
         // Add small, realistic variations
         std::normal_distribution<double> small_noise(0.0, 0.1);
-        sensor_data.state.attitude.pitch += small_noise(random_engine_);
-        sensor_data.state.attitude.roll += small_noise(random_engine_);
+        sensor_data.state.attitude.pitch +=
+            correlatedNoise(steady_error.pitch, small_noise(random_engine_));
+        sensor_data.state.attitude.roll +=
+            correlatedNoise(steady_error.roll, small_noise(random_engine_));
         sensor_data.state.airspeed += small_noise(random_engine_);
         sensor_data.state.altitude += small_noise(random_engine_);
         

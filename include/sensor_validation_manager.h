@@ -188,6 +188,7 @@ public:
      * @param current_data Current sensor reading
      * @param timestamp Reading timestamp
      * @param motion_data Motion channels from the same acquisition as the isolated field
+     * @param observation_time Observation clock for acquisition freshness checks
      * @return Validation result
      */
     ValidationResult validateSensorData(const std::string& sensor_id,
@@ -196,7 +197,8 @@ public:
                                        std::chrono::steady_clock::time_point timestamp = std::chrono::steady_clock::now(),
                                        std::optional<std::chrono::steady_clock::time_point> fault_occurrence_time = std::nullopt,
                                        AirspeedEncoding encoding = AirspeedEncoding::DIRECT,
-                                       const SensorData* motion_data = nullptr);
+                                       const SensorData* motion_data = nullptr,
+                                       std::optional<std::chrono::steady_clock::time_point> observation_time = std::nullopt);
     
     /**
      * @brief Batch validate multiple sensors
@@ -336,7 +338,8 @@ private:
      * @brief Perform range validation
      */
     ValidationResult validateRange(const std::string& sensor_type,
-                                  const SensorData& data);
+                                  const SensorData& data,
+                                  const SensorData* flight_phase_context);
     
     /**
      * @brief Perform rate of change validation
@@ -345,7 +348,8 @@ private:
                                  const std::string& sensor_type,
                                  const SensorData& current_data,
                                  const SensorData& previous_data,
-                                 double dt);
+                                 double dt,
+                                 const SensorData* flight_phase_context);
     
     struct MovingStatistics {
         struct Sample {
@@ -412,6 +416,7 @@ private:
         TimePoint timestamp;
     };
     struct ReadingHistory {
+        TimePoint last_observed{};
         std::optional<Reading> latest;
         std::optional<Reading> previous;
         FrozenMeasurement frozen;
