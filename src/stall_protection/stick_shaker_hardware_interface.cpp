@@ -35,17 +35,17 @@ public:
     StickShakerHardwareInterface()
         : enabled_(false),
           shaker_active_(false),
+          self_test_passed_(false),
           current_intensity_(0.0),
           target_intensity_(0.0),
           vibration_frequency_(8.0), // 8 Hz default
           vibration_amplitude_(0.5),  // 50% default amplitude
           pattern_type_(0),          // Sine wave default
           ramp_time_ms_(100),        // 100ms default ramp
-          last_update_time_(std::chrono::steady_clock::now()),
+          vibration_phase_(0.0),
           fault_code_(0),
-          health_status_(ActuatorHealth::HEALTHY),
-          self_test_passed_(false),
-          vibration_phase_(0.0) {
+          health_status_(ActuatorHealth::UNKNOWN),
+          last_update_time_(std::chrono::steady_clock::now()) {
 
         // Initialize random number generator for random pattern
         std::random_device rd;
@@ -58,10 +58,6 @@ public:
         metrics_.frequency_accuracy_hz = 0.0;
         metrics_.amplitude_accuracy = 0.0;
         metrics_.update_rate_hz = 0.0;
-
-        // Initialize hardware simulation thread
-        hardware_thread_running_ = true;
-        hardware_thread_ = std::thread(&StickShakerHardwareInterface::hardwareSimulationLoop, this);
     }
 
     ~StickShakerHardwareInterface() override {
@@ -86,12 +82,8 @@ public:
                 return StatusCode::INVALID_ARGUMENT;
             }
 
-            // Perform initial self-test
-            StatusCode test_result = performSelfTest();
-            if (test_result != StatusCode::SUCCESS) {
-                AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
-                           "Stick shaker self-test failed");
-                return test_result;
+            if (hardware_thread_.joinable()) {
+                return StatusCode::ALREADY_INITIALIZED;
             }
 
             // Initialize vibration motors
@@ -110,6 +102,13 @@ public:
 
             // Configure safety limits
             configureSafetyLimits();
+            const StatusCode test_result = performSelfTestLocked();
+            if (test_result != StatusCode::OK) {
+                return test_result;
+            }
+            last_update_time_ = std::chrono::steady_clock::now();
+            hardware_thread_running_ = true;
+            hardware_thread_ = std::thread(&StickShakerHardwareInterface::hardwareSimulationLoop, this);
 
             AP_LOG_INFO(Subsystem::STALL_PROTECTION,
                        "Stick shaker hardware initialized successfully");
@@ -174,6 +173,11 @@ public:
     StatusCode getStatus(ActuatorStatus& status) override {
         std::lock_guard<std::mutex> lock(mutex_);
 
+        return readStatusLocked(status);
+    }
+
+private:
+    StatusCode readStatusLocked(ActuatorStatus& status) const {
         try {
             // Populate status structure
             status.actual_position = 0.0; // Not applicable for shaker
@@ -197,9 +201,14 @@ public:
         }
     }
 
+public:
     StatusCode performSelfTest() override {
         std::lock_guard<std::mutex> lock(mutex_);
+        return performSelfTestLocked();
+    }
 
+private:
+    StatusCode performSelfTestLocked() {
         AP_LOG_INFO(Subsystem::STALL_PROTECTION,
                    "Starting stick shaker self-test");
 
@@ -254,6 +263,7 @@ public:
         }
     }
 
+public:
     StatusCode setEnabled(bool enable) override {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -480,13 +490,12 @@ private:
 
     double generateRandomPattern() {
         // Band-limited random noise
-        static double last_random = 0.0;
         double new_random = noise_distribution_(rng_);
 
         // Low-pass filter to limit frequency content
         double alpha = 0.3; // Filter coefficient
-        double filtered = last_random * (1.0 - alpha) + new_random * alpha;
-        last_random = filtered;
+        double filtered = last_random_ * (1.0 - alpha) + new_random * alpha;
+        last_random_ = filtered;
 
         return filtered;
     }
@@ -514,29 +523,24 @@ private:
         max_continuous_duration_sec_ = 300.0; // 5 minutes max continuous operation
     }
 
-    // Self-test methods
-    bool testMotorControl() {
-        // Simulate motor control test
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        return true;
+    bool testMotorControl() const {
+        return std::isfinite(current_intensity_) && current_intensity_ >= 0.0 &&
+               current_intensity_ <= 1.0 && std::isfinite(target_intensity_) &&
+               target_intensity_ >= 0.0 && target_intensity_ <= 1.0;
     }
 
-    bool testVibrationSensor() {
-        // Simulate vibration sensor test
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        return true;
+    bool testVibrationSensor() const {
+        return std::isfinite(measured_amplitude_) && measured_amplitude_ >= 0.0 &&
+               measured_amplitude_ <= 1.0 && std::isfinite(measured_frequency_);
     }
 
-    bool testFrequencyResponse() {
-        // Simulate frequency response test
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        return true;
+    bool testFrequencyResponse() const {
+        return vibration_frequency_ >= 1.0 && vibration_frequency_ <= 20.0;
     }
 
-    bool testSafetyInterlock() {
-        // Simulate safety interlock test
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        return true;
+    bool testSafetyInterlock() const {
+        return motor_temperature_ < max_temperature_limit_ &&
+               motor_current_ < max_current_limit_;
     }
 
     void monitorHardwareHealth() {
@@ -586,7 +590,7 @@ private:
         if (status_callbacks_.empty()) return;
 
         ActuatorStatus status;
-        getStatus(status);
+        readStatusLocked(status);
 
         for (const auto& callback : status_callbacks_) {
             callback(status);
@@ -595,17 +599,14 @@ private:
 
     void updatePerformanceMetrics() {
         // Calculate update rate
-        static auto last_metric_update = std::chrono::steady_clock::now();
-        static int update_count = 0;
-
-        update_count++;
+        ++update_count_;
         auto now = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(now - last_metric_update).count();
+        double elapsed = std::chrono::duration<double>(now - last_metric_update_).count();
 
         if (elapsed >= 1.0) {
-            metrics_.update_rate_hz = update_count / elapsed;
-            update_count = 0;
-            last_metric_update = now;
+            metrics_.update_rate_hz = update_count_ / elapsed;
+            update_count_ = 0;
+            last_metric_update_ = now;
         }
 
         // Calculate frequency accuracy
@@ -635,22 +636,22 @@ private:
     int pattern_type_;             // 0=sine, 1=random, 2=mixed
     uint32_t ramp_time_ms_;        // Ramp time in milliseconds
     double vibration_phase_;       // Current phase for sine pattern
-    double current_vibration_output_; // Current output to motors
+    double current_vibration_output_{}; // Current output to motors
 
     // Measured values
-    double measured_amplitude_;     // Measured vibration amplitude
-    double measured_frequency_;     // Measured vibration frequency
+    double measured_amplitude_{};     // Measured vibration amplitude
+    double measured_frequency_{};     // Measured vibration frequency
 
     // Hardware state
-    double motor_temperature_;      // Motor temperature (celsius)
-    double motor_current_;         // Motor current (amps)
+    double motor_temperature_{};      // Motor temperature (celsius)
+    double motor_current_{};         // Motor current (amps)
     uint32_t fault_code_;         // Current fault code
     ActuatorHealth health_status_; // Health status
 
     // Safety limits
-    double max_temperature_limit_; // Maximum temperature (celsius)
-    double max_current_limit_;    // Maximum current (amps)
-    double max_continuous_duration_sec_; // Maximum continuous operation
+    double max_temperature_limit_{}; // Maximum temperature (celsius)
+    double max_current_limit_{};    // Maximum current (amps)
+    double max_continuous_duration_sec_{}; // Maximum continuous operation
 
     // Timing tracking
     std::chrono::steady_clock::time_point activation_start_time_;
@@ -669,8 +670,11 @@ private:
         double amplitude_accuracy;
         double update_rate_hz;
     } metrics_;
+    std::chrono::steady_clock::time_point last_metric_update_ = std::chrono::steady_clock::now();
+    unsigned update_count_ = 0;
 
     // Random number generation for random pattern
+    double last_random_ = 0.0;
     std::mt19937 rng_;
     std::uniform_real_distribution<> noise_distribution_;
 
@@ -679,12 +683,12 @@ private:
 
     // Hardware simulation thread
     std::thread hardware_thread_;
-    std::atomic<bool> hardware_thread_running_;
+    std::atomic<bool> hardware_thread_running_{false};
 };
 
 // Factory implementation
 std::unique_ptr<StickShakerInterface> ActuatorInterfaceFactory::createStickShaker(
-    const ActuatorConfig& config) {
+    const ActuatorConfig&) {
     return std::make_unique<StickShakerHardwareInterface>();
 }
 

@@ -2,9 +2,11 @@
 #define STICK_SHAKER_H
 
 #include "ap_types.h"
+#include "actuator_interface.h"
 #include <chrono>
 #include <memory>
 #include <array>
+#include <mutex>
 #include <random>
 #include <string>
 
@@ -20,6 +22,24 @@ namespace ap {
  */
 class StickShaker {
 public:
+    enum class RequestSource : std::size_t {
+        STANDALONE = 0,
+        FEP = 1,
+        SPS = 2,
+        COUNT = 3
+    };
+
+    struct DeviceState {
+        bool active = false;
+        double intensity = 0.0;
+        bool hardware_present = false;
+        bool hardware_faulted = false;
+        ActuatorHealth hardware_health = ActuatorHealth::UNKNOWN;
+        uint32_t fault_code = 0;
+        std::array<bool, static_cast<std::size_t>(RequestSource::COUNT)> requested{};
+        std::array<double, static_cast<std::size_t>(RequestSource::COUNT)> requested_intensity{};
+    };
+
     enum class SelfTestStatus {
         NOT_TESTED,
         RUNNING,
@@ -37,10 +57,15 @@ public:
     };
 
     StickShaker();
-    virtual ~StickShaker() = default;
+    virtual ~StickShaker();
 
     StatusCode activate(double intensity, double airspeed = 0.0, double stall_speed = 0.0);
     StatusCode deactivate();
+    StatusCode setRequest(RequestSource source, bool active, double intensity = 0.0,
+                          double airspeed = 0.0, double stall_speed = 0.0);
+    DeviceState getDeviceState() const;
+    bool hasRequest(RequestSource source) const;
+    double getRequestedIntensity(RequestSource source) const;
     bool isActive() const;
     double getIntensity() const;
     int getActivationCount() const;
@@ -59,6 +84,12 @@ public:
     void setVibrationFrequency(double freq_hz);
     double getVibrationFrequency() const;
     double getHardwareFeedback() const;
+    StatusCode installHardware(std::unique_ptr<StickShakerInterface> hardware);
+    bool hasHardware() const;
+    void setHardwareRequired(bool required);
+    void setHardwareHealth(ActuatorHealth health, uint32_t fault_code);
+    ActuatorHealth getHardwareHealth() const;
+    uint32_t getHardwareFaultCode() const;
 
 protected:
     bool active_;
@@ -78,6 +109,33 @@ protected:
     double hardware_feedback_;
     std::array<int, 4> fault_counts_;
     int threshold_margin_violations_;
+
+private:
+    struct Request {
+        bool active = false;
+        double intensity = 0.0;
+    };
+
+    StatusCode applyRequestsUnlocked();
+    void refreshHardwareHealthUnlocked();
+    void updateHardwareHealthFromPoll(const ActuatorStatus& status);
+    void setActualStateUnlocked(bool active, double intensity);
+    double updateSoftwareUnlocked(double delta_time_seconds);
+    static bool isValidRequestSource(RequestSource source);
+
+    mutable std::mutex mutex_;
+    mutable std::mutex hardware_health_mutex_;
+    std::array<Request, static_cast<std::size_t>(RequestSource::COUNT)> requests_{};
+    ActuatorHealth hardware_health_ = ActuatorHealth::UNKNOWN;
+    uint32_t hardware_fault_code_ = 0;
+    bool hardware_fault_latched_ = false;
+    bool hardware_required_ = false;
+    bool hardware_command_active_ = false;
+    bool hardware_command_pending_ = true;
+    bool hardware_command_fault_latched_ = false;
+    double hardware_command_intensity_ = 0.0;
+    uint32_t hardware_command_fault_code_ = 0;
+    std::unique_ptr<StickShakerInterface> hardware_;
 };
 
 std::unique_ptr<StickShaker> createStickShaker();

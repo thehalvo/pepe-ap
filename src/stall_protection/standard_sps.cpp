@@ -37,7 +37,8 @@ bool hasDistinctValidPhysicalAoASensors(const SensorStatus& status) {
 
 }
 
-StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* warning_system)
+StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* warning_system,
+                         std::shared_ptr<StickShaker> stick_shaker)
     : enabled_(true),
       state_(StallProtectionState::NORMAL),
       base_stall_aoa_(config.stall_params.base_stall_aoa_deg),
@@ -107,7 +108,12 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     stick_shaker_.activation_failed = false;
     stick_shaker_.hardware_faulted = false;
     stick_shaker_.hardware_fault_code = 0;
-    stick_shaker_controller_ = createStickShaker();
+    stick_shaker_controller_ = std::move(stick_shaker);
+    if (!stick_shaker_controller_) {
+        auto standalone_shaker = createStickShaker();
+        stick_shaker_controller_ =
+            std::shared_ptr<StickShaker>(std::move(standalone_shaker));
+    }
     
     // Initialize stick pusher
     stick_pusher_.active = false;
@@ -217,6 +223,12 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
     bayesian_model_initialized_ = false;
 }
 
+StandardSPS::~StandardSPS() {
+    if (stick_shaker_controller_) {
+        stick_shaker_controller_->setRequest(StickShaker::RequestSource::SPS, false);
+    }
+}
+
 StatusCode StandardSPS::initialize() {
     AP_REQUIREMENT_TRACE("STALL-1.1", "Initialize monitoring of AoA, airspeed trends, and pitch rates for stall detection");
     AP_REQUIREMENT_TRACE("STALL-3.1", "Initialize DAL A stall protection logic with DO-178C MC/DC coverage");
@@ -295,7 +307,11 @@ StatusCode StandardSPS::initialize() {
     total_update_count_ = 0;
     warning_activation_count_ = 0;
     pusher_activation_count_ = 0;
-    stick_shaker_controller_ = createStickShaker();
+    if (!stick_shaker_controller_) {
+        auto standalone_shaker = createStickShaker();
+        stick_shaker_controller_ =
+            std::shared_ptr<StickShaker>(std::move(standalone_shaker));
+    }
     stick_shaker_initialized_ = false;
     force_gradient_configuration_valid_ = false;
     pitch_rate_contribution_ = 0.0;
@@ -632,7 +648,16 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     
     if (!enabled_) {
         state_ = StallProtectionState::NORMAL;
-        stick_shaker_.active = false;
+        if (stick_shaker_controller_) {
+            stick_shaker_controller_->setRequest(StickShaker::RequestSource::SPS, false);
+            const StickShaker::DeviceState device_state =
+                stick_shaker_controller_->getDeviceState();
+            stick_shaker_.active = device_state.active;
+            stick_shaker_.intensity = device_state.intensity;
+        } else {
+            stick_shaker_.active = false;
+            stick_shaker_.intensity = 0.0;
+        }
         stick_pusher_.active = false;
         stick_pusher_.force_command_normalized = 0.0;
         stick_pusher_.commanded_force_newtons = {};
@@ -1334,7 +1359,16 @@ void StandardSPS::setEnabled(bool enabled) {
     
     if (!enabled_) {
         // Reset stick shaker and pusher when disabled
-        stick_shaker_.active = false;
+        if (stick_shaker_controller_) {
+            stick_shaker_controller_->setRequest(StickShaker::RequestSource::SPS, false);
+            const StickShaker::DeviceState device_state =
+                stick_shaker_controller_->getDeviceState();
+            stick_shaker_.active = device_state.active;
+            stick_shaker_.intensity = device_state.intensity;
+        } else {
+            stick_shaker_.active = false;
+            stick_shaker_.intensity = 0.0;
+        }
         stick_pusher_.active = false;
         stick_pusher_.force_command_normalized = 0.0;
         stick_pusher_.commanded_force_newtons = {};
@@ -1355,17 +1389,17 @@ StallProtectionState StandardSPS::getState() const {
 StickShakerStatus StandardSPS::getStickShakerStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
     StickShakerStatus status = stick_shaker_;
-    const int health = shaker_hardware_health_.load();
-    status.hardware_fault_code = shaker_hardware_fault_code_.load();
-    status.hardware_faulted =
-        health == static_cast<int>(ActuatorHealth::DEGRADED) ||
-        health == static_cast<int>(ActuatorHealth::FAILED);
-    const bool fault_latched = shaker_hardware_fault_latched_.load();
-    status.activation_failed = status.activation_failed || fault_latched;
-    if (status.hardware_faulted || fault_latched) {
-        status.active = false;
-        status.intensity = 0.0;
+    if (stick_shaker_controller_) {
+        const StickShaker::DeviceState device_state =
+            stick_shaker_controller_->getDeviceState();
+        status.active = device_state.active;
+        status.intensity = device_state.intensity;
+        status.hardware_fault_code = device_state.fault_code;
+        status.hardware_faulted = device_state.hardware_faulted ||
+            (!device_state.hardware_present &&
+             stick_shaker_controller_->getHealthStatus() == StickShaker::HealthStatus::FAILED);
     }
+    status.activation_failed = status.activation_failed || status.hardware_faulted;
     return status;
 }
 
@@ -1569,56 +1603,29 @@ StatusCode StandardSPS::activateStickShaker(const AircraftState& state,
                                            double intensity,
                                            double stall_speed) {
     if (!stick_shaker_controller_) {
-        stick_shaker_controller_ = createStickShaker();
+        auto standalone_shaker = createStickShaker();
+        stick_shaker_controller_ =
+            std::shared_ptr<StickShaker>(std::move(standalone_shaker));
         stick_shaker_initialized_ = false;
     }
 
-    const int hardware_health = shaker_hardware_health_.load();
-    const bool hardware_faulted =
-        hardware_health == static_cast<int>(ActuatorHealth::DEGRADED) ||
-        hardware_health == static_cast<int>(ActuatorHealth::FAILED);
-    if (hardware_faulted) {
-        stick_shaker_controller_->deactivate();
-        stick_shaker_.active = false;
-        stick_shaker_.intensity = 0.0;
-        stick_shaker_.last_activation_status = StatusCode::ERROR_HARDWARE_FAILURE;
-        stick_shaker_.activation_failed = true;
-        return StatusCode::ERROR_HARDWARE_FAILURE;
-    }
-
-    const bool hardware_fault_latched = shaker_hardware_fault_latched_.load();
-    if (hardware_fault_latched) {
-        stick_shaker_.active = false;
-        stick_shaker_.intensity = 0.0;
-    }
-    const bool was_active = stick_shaker_.active && !hardware_fault_latched;
     intensity = std::isfinite(intensity) ? std::clamp(intensity, 0.0, 1.0) : 0.0;
-    const bool intensity_changed =
-        std::abs(intensity - stick_shaker_.intensity) > 1.0e-6;
-    if (was_active && !intensity_changed) {
-        return StatusCode::OK;
+    const auto source_index =
+        static_cast<std::size_t>(StickShaker::RequestSource::SPS);
+    const bool was_requested =
+        stick_shaker_controller_->getDeviceState().requested[source_index];
+    if (!was_requested) {
+        stick_shaker_.start_time = std::chrono::steady_clock::now();
     }
-
-    StatusCode activation_status =
-        stick_shaker_controller_->activate(intensity, state.airspeed, stall_speed);
-    if (activation_status == StatusCode::OK && stick_shaker_hw_ &&
-        hardware_interfaces_initialized_) {
-        double amplitude = intensity;
-        if (current_config_data_.flap_position > 20.0) {
-            amplitude = std::min(1.0, intensity * 1.2);
-        }
-        activation_status = stick_shaker_hw_->activateShaker(amplitude, 100);
-    }
-
-    if (activation_status == StatusCode::OK &&
-        !stick_shaker_controller_->isActive()) {
-        activation_status = StatusCode::ERROR_HARDWARE_FAILURE;
-    }
+    const StatusCode activation_status = stick_shaker_controller_->setRequest(
+        StickShaker::RequestSource::SPS, true, intensity,
+        state.airspeed, stall_speed);
     stick_shaker_.last_activation_status = activation_status;
     if (activation_status != StatusCode::OK) {
-        stick_shaker_controller_->deactivate();
-        stick_shaker_.active = false;
-        stick_shaker_.intensity = 0.0;
+        const StickShaker::DeviceState device_state =
+            stick_shaker_controller_->getDeviceState();
+        stick_shaker_.active = device_state.active;
+        stick_shaker_.intensity = device_state.intensity;
         stick_shaker_.activation_failed = true;
         const SPSFailureMode failure_mode =
             activation_status == StatusCode::ERROR_SELF_TEST_FAILURE
@@ -1631,15 +1638,16 @@ StatusCode StandardSPS::activateStickShaker(const AircraftState& state,
         return activation_status;
     }
 
-    stick_shaker_.active = true;
-    stick_shaker_.intensity = stick_shaker_controller_->getIntensity();
+    const StickShaker::DeviceState device_state =
+        stick_shaker_controller_->getDeviceState();
+    stick_shaker_.active = device_state.active;
+    stick_shaker_.intensity = device_state.intensity;
     stick_shaker_.activation_failed = false;
-    shaker_hardware_fault_latched_.store(false);
-    shaker_hardware_fault_code_.store(0U);
-    if (!was_active) {
-        stick_shaker_.start_time = std::chrono::steady_clock::now();
+    if (!stick_shaker_.active) {
+        stick_shaker_.last_activation_status = StatusCode::ERROR_HARDWARE_FAILURE;
+        stick_shaker_.activation_failed = true;
+        return StatusCode::ERROR_HARDWARE_FAILURE;
     }
-
     clearSPSFailure(SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE);
     clearSPSFailure(SPSFailureMode::STICK_SHAKER_SELF_TEST_FAILURE);
     return StatusCode::OK;
@@ -1650,7 +1658,9 @@ StatusCode StandardSPS::updateStickShaker(const AircraftState& state) {
     
     // Access the stick shaker controller owned by this protection system
     if (!stick_shaker_controller_) {
-        stick_shaker_controller_ = createStickShaker();
+        auto standalone_shaker = createStickShaker();
+        stick_shaker_controller_ =
+            std::shared_ptr<StickShaker>(std::move(standalone_shaker));
         stick_shaker_initialized_ = false;
     }
 
@@ -1675,16 +1685,15 @@ StatusCode StandardSPS::updateStickShaker(const AircraftState& state) {
     double intensity = 0.0;
     double estimated_stall_speed = 0.0;
 
-    const int shaker_hardware_health = shaker_hardware_health_.load();
-    const bool shaker_hardware_faulted = shaker_hardware_fault_latched_.load() ||
-        shaker_hardware_health == static_cast<int>(ActuatorHealth::DEGRADED) ||
-        shaker_hardware_health == static_cast<int>(ActuatorHealth::FAILED);
-    if (shaker_hardware_faulted) {
-        stick_shaker_.active = false;
-        stick_shaker_.intensity = 0.0;
-    }
-    const bool was_active = stick_shaker_.active;
-    const double previous_intensity = stick_shaker_.intensity;
+    const StickShaker::DeviceState initial_device_state =
+        stick_shaker_controller_->getDeviceState();
+    const std::size_t sps_request_index =
+        static_cast<std::size_t>(StickShaker::RequestSource::SPS);
+    const bool was_requested = initial_device_state.requested[sps_request_index];
+    const double previous_intensity =
+        initial_device_state.requested_intensity[sps_request_index];
+    stick_shaker_.active = initial_device_state.active;
+    stick_shaker_.intensity = initial_device_state.intensity;
     
     // Calculate estimated stall speed based on current configuration
     if (std::isfinite(state.airspeed) && state.airspeed > 0.0) {
@@ -1700,7 +1709,7 @@ StatusCode StandardSPS::updateStickShaker(const AircraftState& state) {
         intensity = 1.0;
     } else if (state_ >= StallProtectionState::STALL_WARNING) {
         const bool safety_continuation =
-            state_ == StallProtectionState::STALL_PROTECTION || was_active;
+            state_ == StallProtectionState::STALL_PROTECTION || was_requested;
         if (!safety_continuation) {
             enforceWarningMargin(state.airspeed, estimated_stall_speed);
         }
@@ -1735,53 +1744,55 @@ StatusCode StandardSPS::updateStickShaker(const AircraftState& state) {
         }
     }
     
+    StatusCode command_status = StatusCode::OK;
     if (activate_shaker) {
-        if (!was_active && state_ != StallProtectionState::STALLED) {
+        if (!was_requested && state_ != StallProtectionState::STALLED) {
             validateStickShakerMargin(state.airspeed, estimated_stall_speed);
         }
-        const bool intensity_changed =
-            std::abs(intensity - previous_intensity) > 1.0e-6;
-        if (!was_active || intensity_changed) {
-            const StatusCode activation_status =
-                activateStickShaker(state, intensity, estimated_stall_speed);
-            if (activation_status != StatusCode::OK) {
-                AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
-                             "Stick shaker activation command failed");
-                return activation_status;
-            }
+        const StatusCode activation_status =
+            activateStickShaker(state, intensity, estimated_stall_speed);
+        if (activation_status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                         "Stick shaker activation command failed");
+            command_status = activation_status;
         }
     } else {
-        // Deactivate stick shaker
-        stick_shaker_controller_->deactivate();
-        
-        // Deactivate hardware shaker if available
-        if (stick_shaker_hw_ && hardware_interfaces_initialized_ &&
-            (was_active || shaker_hardware_faulted)) {
-            const StatusCode deactivate_status =
-                stick_shaker_hw_->deactivateShaker(200);
-            if (deactivate_status != StatusCode::OK) {
-                reportSPSFailure(
-                    SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE,
-                    "Stick shaker deactivation command failed with status " +
-                        std::to_string(static_cast<int>(deactivate_status)) + ".");
-            }
+        const StatusCode deactivate_status = stick_shaker_controller_->setRequest(
+            StickShaker::RequestSource::SPS, false);
+        stick_shaker_.last_activation_status = deactivate_status;
+        if (deactivate_status != StatusCode::OK) {
+            command_status = deactivate_status;
+            stick_shaker_.activation_failed = true;
+            reportSPSFailure(
+                SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE,
+                "Stick shaker deactivation command failed with status " +
+                    std::to_string(static_cast<int>(deactivate_status)) + ".");
+        } else {
+            stick_shaker_.activation_failed = false;
         }
-        
-        // Update internal status structure
-        stick_shaker_.active = false;
-        stick_shaker_.intensity = 0.0;
     }
     
-    // Update the stick shaker (generates vibration)
     stick_shaker_controller_->update();
+    const StickShaker::DeviceState device_state =
+        stick_shaker_controller_->getDeviceState();
+    stick_shaker_.active = device_state.active;
+    stick_shaker_.intensity = device_state.intensity;
 
-    // Check health status and log if degraded
+    if (device_state.hardware_present) {
+        shaker_hardware_health_.store(static_cast<int>(device_state.hardware_health));
+        shaker_hardware_fault_code_.store(device_state.fault_code);
+        ActuatorStatus hardware_status;
+        hardware_status.health = device_state.hardware_health;
+        hardware_status.fault_code = device_state.fault_code;
+        handleShakerHardwareStatus(hardware_status);
+    }
+
     if (stick_shaker_controller_->getHealthStatus() != StickShaker::HealthStatus::HEALTHY) {
         std::cout << "WARNING: Stick shaker health degraded: " 
                   << static_cast<int>(stick_shaker_controller_->getHealthStatus()) << std::endl;
     }
 
-    return StatusCode::OK;
+    return command_status;
 }
 
 bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed) const {
@@ -1884,7 +1895,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
             }
 
             // Use hardware interface if available
-            if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
+            if (stick_pusher_hw_ && pusher_hardware_initialized_) {
                 if (!was_active) {
                     activation_status = stick_pusher_hw_->activatePusher(
                         NormalizedPusherForceCommand::fromRaw(
@@ -1926,7 +1937,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
             }
 
             // Use hardware interface if available
-            if (stick_pusher_hw_ && hardware_interfaces_initialized_) {
+            if (stick_pusher_hw_ && pusher_hardware_initialized_) {
                 // Apply force modulation based on configuration
                 double modulation_amplitude = 0.0;
                 double modulation_frequency = 0.0;
@@ -1961,7 +1972,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
         }
 
         const bool pilot_override_active =
-            stick_pusher_hw_ && hardware_interfaces_initialized_ &&
+            stick_pusher_hw_ && pusher_hardware_initialized_ &&
             stick_pusher_hw_->isPilotOverriding(PILOT_OVERRIDE_FORCE_THRESHOLD);
         if (pilot_override_active && !pilot_override_detected_) {
             const double pilot_force = std::abs(stick_pusher_hw_->getPilotForce());
@@ -2038,7 +2049,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
         stick_pusher_.commanded_force_newtons = {};
 
         // Deactivate hardware pusher if available
-        if (stick_pusher_hw_ && hardware_interfaces_initialized_ &&
+        if (stick_pusher_hw_ && pusher_hardware_initialized_ &&
             (was_active || hardware_fault_latched)) {
             const StatusCode deactivate_status = stick_pusher_hw_->deactivatePusher(2.0);
             if (deactivate_status != StatusCode::OK) {
@@ -3129,7 +3140,12 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
 
     pilot_override_detected_ = false;
     stick_pusher_hw_.reset();
-    stick_shaker_hw_.reset();
+    if (!stick_shaker_controller_) {
+        auto standalone_shaker = createStickShaker();
+        stick_shaker_controller_ =
+            std::shared_ptr<StickShaker>(std::move(standalone_shaker));
+    }
+    stick_shaker_controller_->setHardwareRequired(hardware_required_at_startup_);
     shaker_hardware_health_.store(static_cast<int>(ActuatorHealth::UNKNOWN));
     pusher_hardware_health_.store(static_cast<int>(ActuatorHealth::UNKNOWN));
     shaker_hardware_fault_code_.store(0U);
@@ -3206,6 +3222,7 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
                            "Stick pusher hardware is unavailable. Using software simulation.");
         }
     }
+    pusher_hardware_initialized_ = pusher_initialized;
     
     // Create stick shaker hardware interface
     ActuatorConfig shaker_config;
@@ -3215,35 +3232,41 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
     shaker_config.channel_number = 1;
     shaker_config.update_rate_hz = 100.0;
     
-    bool shaker_initialized = false;
-    try {
-        stick_shaker_hw_ = hardware_required_at_startup_
-            ? ActuatorInterfaceFactory::createStickShakerProduction(shaker_config)
-            : ActuatorInterfaceFactory::createStickShaker(shaker_config);
-        if (stick_shaker_hw_ &&
-            stick_shaker_hw_->initialize(shaker_config) == StatusCode::OK &&
-            stick_shaker_hw_->setVibrationPattern(5.0, 0.8, 2) == StatusCode::OK) {
-            stick_shaker_hw_->registerStatusCallback(
-                [this](const ActuatorStatus& status) {
-                    handleShakerHardwareStatus(status);
-                });
-            shaker_initialized =
-                stick_shaker_hw_->setEnabled(true) == StatusCode::OK;
+    StickShaker::DeviceState shaker_device_state =
+        stick_shaker_controller_->getDeviceState();
+    bool shaker_initialized = shaker_device_state.hardware_present &&
+        !shaker_device_state.hardware_faulted &&
+        shaker_device_state.hardware_health == ActuatorHealth::HEALTHY &&
+        shaker_device_state.fault_code == 0U;
+    if (!shaker_device_state.hardware_present) {
+        std::unique_ptr<StickShakerInterface> shaker_hardware;
+        try {
+            shaker_hardware = hardware_required_at_startup_
+                ? ActuatorInterfaceFactory::createStickShakerProduction(shaker_config)
+                : ActuatorInterfaceFactory::createStickShaker(shaker_config);
+            if (shaker_hardware &&
+                shaker_hardware->initialize(shaker_config) == StatusCode::OK &&
+                shaker_hardware->setVibrationPattern(5.0, 0.8, 2) == StatusCode::OK &&
+                shaker_hardware->setEnabled(true) == StatusCode::OK) {
+                shaker_initialized =
+                    stick_shaker_controller_->installHardware(std::move(shaker_hardware)) ==
+                    StatusCode::OK;
+            }
+        } catch (const std::exception&) {
+            AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                           "Stick shaker interface setup raised an exception");
+        } catch (...) {
+            AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                           "Stick shaker interface setup failed unexpectedly");
         }
-    } catch (const std::exception&) {
-        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                       "Stick shaker interface setup raised an exception");
-    } catch (...) {
-        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                       "Stick shaker interface setup failed unexpectedly");
     }
     if (!shaker_initialized) {
         if (hardware_required_at_startup_) {
+            stick_shaker_controller_->setHardwareHealth(ActuatorHealth::FAILED, 0xF001U);
             reportSPSFailure(
                 SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE,
                 "Stick shaker hardware initialization failed.");
         }
-        stick_shaker_hw_.reset();
         if (hardware_required_at_startup_) {
             AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
                             "Required stick shaker hardware is unavailable");
@@ -3251,6 +3274,10 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
             AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
                            "Stick shaker hardware is unavailable. Using software simulation.");
         }
+    } else {
+        shaker_device_state = stick_shaker_controller_->getDeviceState();
+        shaker_hardware_health_.store(static_cast<int>(shaker_device_state.hardware_health));
+        shaker_hardware_fault_code_.store(shaker_device_state.fault_code);
     }
 
     hardware_interfaces_initialized_ = pusher_initialized && shaker_initialized;
@@ -3423,7 +3450,7 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
         std::abs(last_force_gradient_flap_position_ - current_config_data_.flap_position) > 1.0e-6 ||
         last_force_gradient_gear_extended_ != current_config_data_.gear_extended;
 
-    if (stick_pusher_hw_ && hardware_interfaces_initialized_ &&
+    if (stick_pusher_hw_ && pusher_hardware_initialized_ &&
         force_gradient_configuration_changed) {
         ForceGradient gradient = base_force_gradient_;
         
@@ -5371,8 +5398,10 @@ std::string StandardSPS::generateDeepStallCertificationReport() const {
 }
 
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
-                                               WarningSystem* warning_system) {
-    return std::make_unique<StandardSPS>(config, warning_system);
+                                               WarningSystem* warning_system,
+                                               std::shared_ptr<StickShaker> stick_shaker) {
+    return std::make_unique<StandardSPS>(
+        config, warning_system, std::move(stick_shaker));
 }
 
 bool StandardSPS::validateWarningThresholdAccuracy(const AircraftState& state) {

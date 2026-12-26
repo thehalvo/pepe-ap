@@ -593,9 +593,10 @@ public:
      * @param warning_system Optional pointer to warning system
      */
     explicit StandardSPS(const AircraftConfiguration& config, 
-                         WarningSystem* warning_system = nullptr);
+                         WarningSystem* warning_system = nullptr,
+                         std::shared_ptr<StickShaker> stick_shaker = {});
     
-    ~StandardSPS() override = default;
+    ~StandardSPS() override;
 
     static constexpr double WARNING_THRESHOLD_ACCURACY_TOLERANCE_DEG = 1.0;
     
@@ -1749,11 +1750,11 @@ private:
 
     // Hardware interface members
     std::unique_ptr<class StickPusherInterface> stick_pusher_hw_;
-    std::unique_ptr<class StickShakerInterface> stick_shaker_hw_;
-    std::unique_ptr<StickShaker> stick_shaker_controller_;
+    std::shared_ptr<StickShaker> stick_shaker_controller_;
     bool stick_shaker_initialized_{false};
     bool pilot_override_detected_{false};
     bool hardware_interfaces_initialized_;
+    bool pusher_hardware_initialized_{false};
     bool hardware_required_at_startup_{false};
     std::shared_ptr<SPSFailureAnnunciationController> failure_annunciation_controller_;
     std::atomic<int> shaker_hardware_health_{static_cast<int>(ActuatorHealth::UNKNOWN)};
@@ -2041,7 +2042,8 @@ public:
  * @return Unique pointer to SPS instance
  */
 std::unique_ptr<StallProtectionSystem> createSPS(const AircraftConfiguration& config,
-                                               WarningSystem* warning_system = nullptr);
+                                               WarningSystem* warning_system = nullptr,
+                                               std::shared_ptr<StickShaker> stick_shaker = {});
 
 /**
  * @brief Factory function to create predictive stall detector

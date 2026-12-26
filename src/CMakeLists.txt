@@ -143,6 +143,7 @@ add_library(autopilot_system STATIC
     catastrophic_defect_tracker.cpp
     # Actuator interfaces
     actuator_interface.cpp
+    stall_protection/stick_shaker_hardware_interface.cpp
     # Complete certification artifacts system
     certification_artifacts_complete.cpp
     # Formal verification evidence generation

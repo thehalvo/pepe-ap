@@ -308,7 +308,8 @@ public:
      */
     explicit StandardFEP(const AircraftConfiguration& config,
                         WarningSystem* warning_system = nullptr,
-                        RecoveryClock recovery_clock = {});
+                        RecoveryClock recovery_clock = {},
+                        std::shared_ptr<StickShaker> stick_shaker = {});
     
     ~StandardFEP() override;
     
@@ -936,13 +937,12 @@ private:
     std::atomic<size_t> total_interventions_;
     
     // Physical warning systems integration
-    std::unique_ptr<StickShaker> stick_shaker_;  // Stick shaker hardware control
+    std::shared_ptr<StickShaker> stick_shaker_;
     std::unique_ptr<ExternalWarningInterface> external_warning_;  // Master caution/warning lights
     std::unique_ptr<PilotOverrideManager> pilot_override_manager_;  // Pilot override coordination
     std::unique_ptr<FEPWarningCoordinator> fep_warning_coordinator_;  // FEP warning coordination system
 
     // Warning state tracking (deprecated - now handled by FEPWarningCoordinator)
-    bool stick_shaker_active_;
     bool visual_warnings_active_;
     bool overspeed_warning_active_;
     bool vmo_protection_active_;
@@ -991,7 +991,8 @@ private:
  * @param config Aircraft configuration
  * @return Unique pointer to FEP instance
  */
-std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config);
+std::unique_ptr<FlightEnvelopeProtection> createFEP(
+    const AircraftConfiguration& config, std::shared_ptr<StickShaker> stick_shaker = {});
 
 } // namespace ap
 

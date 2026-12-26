@@ -188,10 +188,11 @@ int main(int argc, char** argv) {
         auto data_fusion = std::make_unique<DataFusionManager>();
         
         // Create flight envelope protection
-        auto fep = createFEP(aircraft_config);
+        auto stick_shaker = std::make_shared<StickShaker>();
+        auto fep = createFEP(aircraft_config, stick_shaker);
         
         // Create stall protection system
-        auto sps = createSPS(aircraft_config);
+        auto sps = createSPS(aircraft_config, nullptr, stick_shaker);
         
         // Create autopilot flight director
         auto afdm = std::make_unique<AutopilotFlightDirector>(aircraft_config);

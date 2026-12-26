@@ -232,6 +232,7 @@ using InterlockCallback = std::function<void(bool interlock_engaged)>;
 class StickShakerMotorHAL {
 public:
     virtual ~StickShakerMotorHAL() = default;
+    virtual bool isSimulationMode() const = 0;
 
     /**
      * @brief Initialize motor driver and vibration sensor hardware
@@ -464,6 +465,7 @@ public:
 class StickShakerMotorHALImpl : public StickShakerMotorHAL {
 public:
     StickShakerMotorHALImpl();
+    explicit StickShakerMotorHALImpl(std::unique_ptr<ADCDriver> vibration_adc);
     ~StickShakerMotorHALImpl() override;
 
     StickShakerMotorHALImpl(const StickShakerMotorHALImpl&) = delete;
@@ -516,13 +518,14 @@ public:
     std::string generateComplianceReport() const override;
 
     void setSimulationMode(bool enable);
-    bool isSimulationMode() const;
+    bool isSimulationMode() const override;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> pImpl_;
 
     bool testMotorControlRegisters();
+    HALResult readVibrationSensorLocked(VibrationMeasurement& measurement);
     bool testVibrationSensor();
     bool testCurrentSensor();
     bool testTemperatureSensor();

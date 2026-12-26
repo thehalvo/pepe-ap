@@ -67,7 +67,8 @@ enum class StickShakerReason {
     OVERSPEED_STALL_RISK,          // During overspeed recovery with stall risk
     HIGH_AOA_BANK_ANGLE,           // High AoA during excessive bank angle
     LOAD_FACTOR_STALL_RISK,        // High load factor with stall risk
-    MULTIPLE_ENVELOPE_LIMITS       // Multiple envelope limits with stall risk
+    MULTIPLE_ENVELOPE_LIMITS,      // Multiple envelope limits with stall risk
+    STALL_PROTECTION
 };
 
 /**
@@ -81,6 +82,8 @@ struct StickShakerCoordinationState {
     std::chrono::steady_clock::time_point activation_time;
     std::chrono::milliseconds response_time{0};
     bool timing_compliant;
+    ActuatorHealth hardware_health = ActuatorHealth::UNKNOWN;
+    uint32_t fault_code = 0;
 };
 
 /**
@@ -135,10 +138,11 @@ public:
      * @brief Update warnings based on current envelope limits
      * @param limits Current envelope limits from FEP
      * @param state Current aircraft state
+     * @param shaker_enabled Allow FEP to request the shaker while continuing other alerts
      * @return Status code indicating success or failure
      */
     StatusCode updateWarnings(const std::vector<EnvelopeLimit>& limits,
-                             const AircraftState& state);
+                             const AircraftState& state, bool shaker_enabled = true);
 
     /**
      * @brief Coordinate stick shaker activation across multiple envelope conditions

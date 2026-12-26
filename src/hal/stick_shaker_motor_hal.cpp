@@ -8,6 +8,7 @@
 #include <sstream>
 #include <iomanip>
 #include <algorithm>
+#include <utility>
 
 namespace autopilot {
 namespace hal {
@@ -57,12 +58,16 @@ struct StickShakerMotorHALImpl::Impl {
 
     float simulated_current_{0.0f};
     float simulated_temperature_{25.0f};
-    float simulated_vibration_{0.0f};
     bool simulated_interlock_{true};
 };
 
 StickShakerMotorHALImpl::StickShakerMotorHALImpl()
     : pImpl_(std::make_unique<Impl>()) {
+}
+
+StickShakerMotorHALImpl::StickShakerMotorHALImpl(std::unique_ptr<ADCDriver> vibration_adc)
+    : StickShakerMotorHALImpl() {
+    pImpl_->adc_driver_ = std::move(vibration_adc);
 }
 
 StickShakerMotorHALImpl::~StickShakerMotorHALImpl() {
@@ -72,19 +77,26 @@ StickShakerMotorHALImpl::~StickShakerMotorHALImpl() {
 }
 
 HALResult StickShakerMotorHALImpl::initialize(const StickShakerMotorConfig& config) {
-    std::lock_guard<std::mutex> lock(pImpl_->mutex_);
+    std::unique_lock<std::mutex> lock(pImpl_->mutex_);
 
     if (pImpl_->initialized_.load()) {
         return HALResult::ERROR_ALREADY_INITIALIZED;
+    }
+    if (pImpl_->state_ == HALState::INITIALIZING) {
+        return HALResult::ERROR_BUSY;
     }
 
     pImpl_->state_ = HALState::INITIALIZING;
     pImpl_->config_ = config;
 
     if (!pImpl_->simulation_mode_.load()) {
-        if (config.motor_controller_base_address == 0) {
+        if (config.motor_controller_base_address == 0 || config.pwm_frequency_hz == 0) {
             pImpl_->state_ = HALState::ERROR;
             return HALResult::ERROR_INVALID_PARAMETER;
+        }
+        if (!pImpl_->adc_driver_ || !pImpl_->adc_driver_->isInitialized()) {
+            pImpl_->state_ = HALState::ERROR;
+            return HALResult::ERROR_NOT_INITIALIZED;
         }
 
         pImpl_->motor_regs_ = reinterpret_cast<volatile MotorControllerRegisters*>(
@@ -120,8 +132,11 @@ HALResult StickShakerMotorHALImpl::initialize(const StickShakerMotorConfig& conf
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
-    StickShakerBITResult post_result;
+    // Sensor reads in the power on test acquire the device lock.
+    lock.unlock();
+    StickShakerBITResult post_result{};
     HALResult post_status = executePowerOnSelfTest(post_result);
+    lock.lock();
     if (post_status != HALResult::SUCCESS || !post_result.passed) {
         pImpl_->state_ = HALState::ERROR;
         return HALResult::ERROR_SELF_TEST_FAILED;
@@ -280,6 +295,7 @@ HALResult StickShakerMotorHALImpl::disableMotorDriver() {
             pImpl_->redundant_regs_ : pImpl_->motor_regs_;
 
         if (regs) {
+            regs->PWM_DUTY = 0;
             regs->CTRL |= MotorCtrlBits::BRAKE_ENABLE;
             std::atomic_thread_fence(std::memory_order_seq_cst);
 
@@ -329,7 +345,8 @@ HALResult StickShakerMotorHALImpl::setMotorDuty(uint32_t duty_permille) {
 
         if (regs) {
             uint32_t period = regs->PWM_PERIOD;
-            uint32_t duty_count = (period * duty_permille) / 1000;
+            uint32_t duty_count = static_cast<uint32_t>(
+                (static_cast<uint64_t>(period) * duty_permille) / 1000U);
             regs->PWM_DUTY = duty_count;
             std::atomic_thread_fence(std::memory_order_seq_cst);
         }
@@ -443,13 +460,17 @@ HALResult StickShakerMotorHALImpl::readVibrationSensor(VibrationMeasurement& mea
         return HALResult::ERROR_NOT_INITIALIZED;
     }
 
+    return readVibrationSensorLocked(measurement);
+}
+
+HALResult StickShakerMotorHALImpl::readVibrationSensorLocked(VibrationMeasurement& measurement) {
     measurement.timestamp = std::chrono::steady_clock::now();
 
     if (pImpl_->simulation_mode_.load()) {
-        measurement.amplitude = pImpl_->simulated_vibration_;
+        measurement.amplitude = pImpl_->current_duty_percent_ / 100.0f;
         measurement.frequency_hz = pImpl_->current_frequency_hz_;
-        measurement.rms_value = pImpl_->simulated_vibration_ * 0.707f;
-        measurement.peak_value = pImpl_->simulated_vibration_;
+        measurement.rms_value = measurement.amplitude * 0.707f;
+        measurement.peak_value = measurement.amplitude;
         measurement.valid = true;
         measurement.sample_count = 1;
     } else {
@@ -458,7 +479,9 @@ HALResult StickShakerMotorHALImpl::readVibrationSensor(VibrationMeasurement& mea
             HALResult adc_status = pImpl_->adc_driver_->readChannel(
                 pImpl_->config_.adc_channel_vibration, adc_result);
 
-            if (adc_status == HALResult::SUCCESS && adc_result.valid) {
+            if (adc_status == HALResult::SUCCESS && adc_result.valid &&
+                std::isfinite(adc_result.voltage_v) && adc_result.voltage_v >= 0.0f &&
+                adc_result.voltage_v <= 3.3f) {
                 measurement.amplitude = adc_result.voltage_v / 3.3f;
                 measurement.frequency_hz = pImpl_->current_frequency_hz_;
                 measurement.rms_value = measurement.amplitude * 0.707f;
@@ -829,6 +852,7 @@ HALResult StickShakerMotorHALImpl::testMotorResponse(StickShakerBITResult& resul
 
     HALResult enable_result = enableMotorDriver();
     if (enable_result != HALResult::SUCCESS) {
+        disableMotorDriver();
         result.passed = false;
         result.motor_response_ok = false;
         result.failure_description = "Failed to enable motor driver for test";
@@ -836,18 +860,22 @@ HALResult StickShakerMotorHALImpl::testMotorResponse(StickShakerBITResult& resul
         return HALResult::SUCCESS;
     }
 
-    VibrationMeasurement baseline;
-    readVibrationSensor(baseline);
-
-    setMotorDuty(300);
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-    VibrationMeasurement activated;
-    readVibrationSensor(activated);
-
-    disableMotorDriver();
-
-    if (activated.valid && baseline.valid) {
+    VibrationMeasurement baseline{};
+    VibrationMeasurement activated{};
+    const bool baseline_ok =
+        readVibrationSensor(baseline) == HALResult::SUCCESS && baseline.valid;
+    const bool duty_ok = baseline_ok && setMotorDuty(300) == HALResult::SUCCESS;
+    bool response_ok = false;
+    if (duty_ok) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        response_ok = readVibrationSensor(activated) == HALResult::SUCCESS && activated.valid;
+    }
+    const bool stopped = disableMotorDriver() == HALResult::SUCCESS;
+    if (!stopped || (baseline_ok && !duty_ok)) {
+        result.passed = false;
+        result.motor_response_ok = false;
+        result.failure_description = stopped ? "Motor rejected test duty" : "Motor failed to stop";
+    } else if (response_ok) {
         float response_delta = activated.amplitude - baseline.amplitude;
         result.motor_response_ok = (response_delta > 0.1f);
 
@@ -1030,8 +1058,9 @@ bool StickShakerMotorHALImpl::testVibrationSensor() {
         return true;
     }
 
-    VibrationMeasurement measurement;
-    HALResult result = readVibrationSensor(measurement);
+    std::lock_guard<std::mutex> lock(pImpl_->mutex_);
+    VibrationMeasurement measurement{};
+    HALResult result = readVibrationSensorLocked(measurement);
 
     return (result == HALResult::SUCCESS && measurement.valid);
 }

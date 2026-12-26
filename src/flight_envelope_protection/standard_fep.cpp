@@ -277,7 +277,8 @@ bool applyRecoveryTrajectoryCommands(
 } // namespace
 
 StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* warning_system,
-                         RecoveryClock recovery_clock)
+                         RecoveryClock recovery_clock,
+                         std::shared_ptr<StickShaker> stick_shaker)
     : enabled_(true), aircraft_config_(config), warning_system_(warning_system),
       envelope_calculator_(std::make_unique<FlightEnvelopeCalculator>(config)),
       bank_angle_coordinator_(std::make_unique<FEPBankAngleCoordinator>(config)),
@@ -295,7 +296,7 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
       last_response_time_ms_(std::numeric_limits<double>::quiet_NaN()),
       last_aoa_control_error_deg_(std::numeric_limits<double>::quiet_NaN()),
       timing_violations_(0), total_interventions_(0),
-      stick_shaker_active_(false), visual_warnings_active_(false),
+      stick_shaker_(std::move(stick_shaker)), visual_warnings_active_(false),
       overspeed_warning_active_(false),
       vmo_protection_active_(false),
       pilot_override_active_(false), pilot_override_blend_factor_(0.0),
@@ -371,6 +372,9 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
 }
 
 StandardFEP::~StandardFEP() {
+    if (stick_shaker_) {
+        stick_shaker_->setRequest(StickShaker::RequestSource::FEP, false);
+    }
     if (fdr_logger_) {
         fdr_logger_->shutdown();
     }
@@ -575,7 +579,9 @@ StatusCode StandardFEP::initialize() {
     }
     
     // Initialize stick shaker hardware
-    stick_shaker_ = createStickShaker();
+    if (!stick_shaker_) {
+        stick_shaker_ = createStickShaker();
+    }
     if (stick_shaker_) {
         // Configure stick shaker per requirements (5 knot margin)
         stick_shaker_->setThresholdMargin(5.0);
@@ -935,6 +941,11 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         bool was_exceeding = limit.exceeding;
         
         updateLimit(limit, current_state_);
+        if (!fep_warning_coordinator_ && stick_shaker_ && limit.type == LimitType::MAX_AOA) {
+            if (updateStickShaker(current_state_, limit) != StatusCode::OK) {
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Stick shaker request failed");
+            }
+        }
         
         // If limit state changed, update protection status
         if (was_approaching != limit.approaching || was_exceeding != limit.exceeding) {
@@ -977,7 +988,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     if (warning_elapsed.count() >= 100) {
         if (fep_warning_coordinator_) {
             StatusCode warning_status = fep_warning_coordinator_->updateWarnings(
-                limits_, current_state_);
+                limits_, current_state_, enabled_);
             if (warning_status != StatusCode::OK) {
                 AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                               "Failed to update FEP warning coordinator");
@@ -1249,6 +1260,16 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
 void StandardFEP::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
+    if (!enabled_ && stick_shaker_) {
+        if (fep_warning_coordinator_) {
+            fep_warning_coordinator_->coordinateStickShaker({}, current_state_);
+        } else {
+            stick_shaker_->setRequest(StickShaker::RequestSource::FEP, false);
+            if (external_warning_) {
+                external_warning_->deactivateWarning("FEP_STALL_WARNING");
+            }
+        }
+    }
 }
 
 bool StandardFEP::isEnabled() const {
@@ -1646,17 +1667,6 @@ void StandardFEP::applyAoAProtections(
     if (!std::isfinite(state.angle_of_attack) || !state.sensor_status.any_aoa_valid ||
         state.sensor_status.all_aoa_invalid || !std::isfinite(commands.elevator)) {
         return;
-    }
-
-    // Note: Stick shaker activation is now handled by FEPWarningCoordinator
-    // The coordinator manages stick shaker for all envelope conditions, not just AoA
-    // Legacy code path maintained for compatibility:
-    if (!fep_warning_coordinator_ && max_aoa_it != limits_.end()) {
-        StatusCode shaker_status = updateStickShaker(state, *max_aoa_it);
-        if (shaker_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                          "Failed to update stick shaker status");
-        }
     }
 
     if (max_aoa_it != limits_.end()) {
@@ -2464,95 +2474,43 @@ StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const Enve
         return StatusCode::NOT_INITIALIZED;
     }
     
-    // Determine if stick shaker should be active based on AoA limit state
-    bool should_activate = false;
+    const bool should_activate = enabled_ && std::isfinite(state.angle_of_attack) &&
+        state.sensor_status.any_aoa_valid && !state.sensor_status.all_aoa_invalid &&
+        (limit.approaching || limit.exceeding);
     double intensity = 0.0;
-    
-    if (limit.type == LimitType::MAX_AOA) {
-        if (limit.approaching || limit.exceeding) {
-            should_activate = true;
-            
-            // Calculate intensity based on proximity to limit
-            if (limit.exceeding) {
-                // Full intensity when exceeding hard limit
-                intensity = 1.0;
-            } else {
-                // Scale intensity between soft and hard limit
-                double range = limit.hard_limit - limit.soft_limit;
-                if (range > 0.0) {
-                    double excess = state.angle_of_attack - limit.soft_limit;
-                    intensity = std::min(1.0, std::max(0.5, excess / range));
-                } else {
-                    intensity = 0.8;
-                }
-            }
+    if (should_activate) {
+        const double range = limit.hard_limit - limit.soft_limit;
+        if (limit.exceeding) {
+            intensity = 1.0;
+        } else if (range > 0.0) {
+            intensity = std::clamp((state.angle_of_attack - limit.soft_limit) / range, 0.5, 1.0);
+        } else {
+            intensity = 0.8;
         }
     }
-    
-    double estimated_stall_speed = state.vstall_current;
-    if (!std::isfinite(estimated_stall_speed) || estimated_stall_speed <= 0.0) {
-        AircraftState stall_estimate_state = state;
-        if ((!std::isfinite(stall_estimate_state.weight_kg) ||
-             stall_estimate_state.weight_kg <= 0.0) &&
-            std::isfinite(stall_estimate_state.weight) &&
-            stall_estimate_state.weight > 0.0) {
-            stall_estimate_state.weight_kg = stall_estimate_state.weight;
-        }
-        estimated_stall_speed = envelope_calculator_
-            ? envelope_calculator_->calculateLimits(stall_estimate_state).vstall_current
-            : 0.0;
-    }
 
-    // Activate or deactivate stick shaker based on state
-    if (should_activate && !stick_shaker_active_) {
-        StatusCode status = stick_shaker_->activate(intensity,
-                                                   state.airspeed,
-                                                   estimated_stall_speed);
-        if (status != StatusCode::OK) {
-            return status;
-        }
-        stick_shaker_active_ = true;
-
-        // Log activation per certification requirements
-        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                      "Stick shaker activated: AoA: " + std::to_string(state.angle_of_attack) +
-                      " deg, Speed: " + std::to_string(state.airspeed) + " kts");
-        
-        // Activate master warning light
-        if (external_warning_) {
+    const auto previous = stick_shaker_->getDeviceState();
+    const StatusCode request_status = stick_shaker_->setRequest(
+        StickShaker::RequestSource::FEP, should_activate, intensity,
+        state.airspeed, state.vstall_current);
+    if (external_warning_ &&
+        previous.requested[static_cast<size_t>(StickShaker::RequestSource::FEP)] != should_activate) {
+        if (should_activate) {
             external_warning_->activateWarning("FEP_STALL_WARNING");
-        }
-        
-    } else if (!should_activate && stick_shaker_active_) {
-        stick_shaker_->deactivate();
-        stick_shaker_active_ = false;
-        
-        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                   "Stick shaker deactivated");
-        
-        // Deactivate master warning light
-        if (external_warning_) {
+        } else {
             external_warning_->deactivateWarning("FEP_STALL_WARNING");
         }
-        
-    } else if (should_activate && stick_shaker_active_) {
-        // Update intensity if already active
-        if (stick_shaker_->getIntensity() != intensity) {
-            StatusCode status = stick_shaker_->activate(intensity,
-                                                       state.airspeed,
-                                                       estimated_stall_speed);
-            if (status != StatusCode::OK) {
-                return status;
-            }
-        }
     }
-    
-    // Update stick shaker physical output
-    if (stick_shaker_active_) {
-        stick_shaker_->update();
+
+    const bool active = stick_shaker_->getDeviceState().active;
+    if (active && !previous.active) {
+        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                       "Stick shaker activated at AoA " + std::to_string(state.angle_of_attack) +
+                       " deg and speed " + std::to_string(state.airspeed) + " kts");
+    } else if (!active && previous.active) {
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Stick shaker no longer active");
     }
-    
-    return StatusCode::OK;
+    return request_status;
 }
 
 StatusCode StandardFEP::updateVisualWarnings(const std::vector<EnvelopeLimit>& limits) {
@@ -3442,8 +3400,10 @@ std::string StandardFEP::generateConfigurationChangeDescription(
     return result;
 }
 
-std::unique_ptr<FlightEnvelopeProtection> createFEP(const AircraftConfiguration& config) {
-    return std::make_unique<StandardFEP>(config);
+std::unique_ptr<FlightEnvelopeProtection> createFEP(
+    const AircraftConfiguration& config, std::shared_ptr<StickShaker> stick_shaker) {
+    return std::make_unique<StandardFEP>(
+        config, nullptr, StandardFEP::RecoveryClock{}, std::move(stick_shaker));
 }
 
 } // namespace ap

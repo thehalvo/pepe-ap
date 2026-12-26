@@ -1,11 +1,117 @@
 #include <gtest/gtest.h>
+#include "actuator_interface.h"
 #include "../../include/hal/stick_shaker_motor_hal.h"
+#include <atomic>
 #include <chrono>
 #include <thread>
+#include <utility>
 
 namespace autopilot {
 namespace hal {
 namespace test {
+
+TEST(ShakerHardwareTest, MotorRequiresWorkingVibrationFeedbackBeforeStartup) {
+    RecordProperty("requirements", "FR-FEP-08 IR-SP-03 SR-SP-06");
+    MotorControllerRegisters registers{};
+    registers.STATUS = MotorStatusBits::READY;
+    auto config = StickShakerMotorHALFactory::getDefaultConfig(
+        StickShakerMotorType::ERM_DC_MOTOR);
+    config.motor_controller_base_address = reinterpret_cast<uintptr_t>(&registers);
+    config.enable_redundant_driver = false;
+    StickShakerMotorHALImpl disconnected;
+    EXPECT_EQ(disconnected.initialize(config), HALResult::ERROR_NOT_INITIALIZED);
+    EXPECT_EQ(registers.CTRL, 0U);
+
+    auto adc = ADCDriverFactory::createADCDriver(0, true);
+    ADCDriverConfig channels;
+    channels.channels.resize(1);
+    channels.channels.front().enabled = true;
+    channels.channels.front().input_range = ADCInputRange::RANGE_0_3V3;
+    ASSERT_EQ(adc->initialize(channels), HALResult::SUCCESS);
+    StickShakerMotorHALImpl connected(std::move(adc));
+    ASSERT_EQ(connected.initialize(config), HALResult::SUCCESS);
+    EXPECT_EQ(connected.getState(), HALState::READY);
+    EXPECT_FALSE(connected.isMotorDriverEnabled());
+    ASSERT_EQ(connected.setVibrationFrequency(5.0f), HALResult::SUCCESS);
+    ASSERT_EQ(connected.enableMotorDriver(), HALResult::SUCCESS);
+    ASSERT_EQ(connected.setMotorDuty(800), HALResult::SUCCESS);
+    EXPECT_EQ(registers.PWM_DUTY, (static_cast<uint64_t>(registers.PWM_PERIOD) * 800U) / 1000U);
+    ASSERT_EQ(connected.disableMotorDriver(), HALResult::SUCCESS);
+    EXPECT_EQ(registers.PWM_DUTY, 0U);
+}
+
+class ShakerMotorWithFaults final : public StickShakerMotorHALImpl {
+public:
+    ShakerMotorWithFaults() { setSimulationMode(true); }
+
+    HALResult setMotorDuty(uint32_t duty) override {
+        if (reject_duty && duty != 0) return HALResult::ERROR_HARDWARE_FAULT;
+        return StickShakerMotorHALImpl::setMotorDuty(duty);
+    }
+
+    HALResult disableMotorDriver() override {
+        if (reject_disable) return HALResult::ERROR_HARDWARE_FAULT;
+        return StickShakerMotorHALImpl::disableMotorDriver();
+    }
+
+    HALResult getMotorStatus(MotorDriverStatus& status) override {
+        if (reject_read) return HALResult::ERROR_COMMUNICATION;
+        return StickShakerMotorHALImpl::getMotorStatus(status);
+    }
+
+    std::atomic<bool> reject_duty{false};
+    std::atomic<bool> reject_disable{false};
+    std::atomic<bool> reject_read{false};
+};
+
+TEST(ShakerHardwareTest, AdapterReportsMotorCommandsAndReadFailures) {
+    RecordProperty("requirements", "FR-FEP-08 IR-FEP-04 IR-SP-03 SR-SP-06");
+    ap::ActuatorConfig config;
+    config.type = ap::ActuatorType::STICK_SHAKER;
+    auto motor = std::make_unique<ShakerMotorWithFaults>();
+    auto* driver = motor.get();
+    auto shaker = ap::ActuatorInterfaceFactory::createStickShakerProduction(
+        config, std::move(motor));
+    ASSERT_NE(shaker, nullptr);
+    ASSERT_EQ(shaker->initialize(config), ap::StatusCode::OK);
+    ASSERT_EQ(shaker->setEnabled(true), ap::StatusCode::OK);
+    ap::ActuatorStatus status;
+    ASSERT_EQ(shaker->getStatus(status), ap::StatusCode::OK);
+    EXPECT_EQ(status.health, ap::ActuatorHealth::HEALTHY);
+    EXPECT_FALSE(driver->isMotorDriverEnabled());
+
+    driver->reject_duty = true;
+    EXPECT_EQ(shaker->activateShaker(0.6, 100), ap::StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(driver->isMotorDriverEnabled());
+    driver->reject_duty = false;
+    ASSERT_EQ(shaker->activateShaker(0.6, 100), ap::StatusCode::OK);
+    EXPECT_TRUE(driver->isMotorDriverEnabled());
+    driver->reject_disable = true;
+    EXPECT_EQ(shaker->deactivateShaker(200), ap::StatusCode::ERROR_HARDWARE_FAILURE);
+    driver->reject_disable = false;
+    ASSERT_EQ(shaker->deactivateShaker(200), ap::StatusCode::OK);
+    EXPECT_FALSE(driver->isMotorDriverEnabled());
+
+    driver->reject_read = true;
+    EXPECT_EQ(shaker->getStatus(status), ap::StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(status.health, ap::ActuatorHealth::FAILED);
+    EXPECT_FALSE(status.force_valid);
+}
+
+TEST(ShakerHardwareTest, RejectedMotorTestCannotEnableTheShaker) {
+    RecordProperty("requirements", "FR-FEP-08 SR-SP-06");
+    ap::ActuatorConfig config;
+    config.type = ap::ActuatorType::STICK_SHAKER;
+    auto motor = std::make_unique<ShakerMotorWithFaults>();
+    auto* driver = motor.get();
+    driver->reject_duty = true;
+    auto shaker = ap::ActuatorInterfaceFactory::createStickShakerProduction(
+        config, std::move(motor));
+    ASSERT_NE(shaker, nullptr);
+    EXPECT_EQ(shaker->initialize(config), ap::StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(shaker->setEnabled(true), ap::StatusCode::NOT_INITIALIZED);
+    EXPECT_FALSE(driver->isMotorDriverEnabled());
+}
 
 class StickShakerMotorHALTest : public ::testing::Test {
 protected:

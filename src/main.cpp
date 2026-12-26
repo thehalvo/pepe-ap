@@ -478,10 +478,13 @@ int main(int argc, char** argv) {
 
     // Create data fusion manager
     auto data_fusion = std::make_shared<DataFusionManager>();
+
+    auto stick_shaker_control = std::make_shared<StickShaker>();
     
     // Create flight envelope protection
     auto fep = std::make_shared<StandardFEP>(
-        aircraft_config, warning_system.get());
+        aircraft_config, warning_system.get(), StandardFEP::RecoveryClock{},
+        stick_shaker_control);
 
     auto flight_data_recorder =
         std::make_shared<StandardFlightDataRecorderInterface>();
@@ -504,7 +507,7 @@ int main(int argc, char** argv) {
 
     // Create stall protection system with warning system
     std::shared_ptr<StallProtectionSystem> sps =
-        createSPS(aircraft_config, warning_system.get());
+        createSPS(aircraft_config, warning_system.get(), stick_shaker_control);
     auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
     if (!standard_sps) {
         std::cerr << "Failed to create standard stall protection system" << std::endl;

@@ -15,6 +15,7 @@
 namespace autopilot {
 namespace hal {
 class StickPusherMotorHAL;
+class StickShakerMotorHAL;
 }
 }
 
@@ -427,6 +428,10 @@ public:
      */
     static std::unique_ptr<StickShakerInterface> createStickShakerProduction(
         const ActuatorConfig& config);
+
+    static std::unique_ptr<StickShakerInterface> createStickShakerProduction(
+        const ActuatorConfig& config,
+        std::unique_ptr<autopilot::hal::StickShakerMotorHAL> motor_hal);
 };
 
 } // namespace ap

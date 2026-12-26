@@ -6,6 +6,7 @@
 #include <cmath>
 #include <unordered_set>
 #include <limits>
+#include <utility>
 
 namespace ap {
 
@@ -30,6 +31,21 @@ double getEstimatedStallSpeed(const AircraftState& state,
     }
 
     return std::numeric_limits<double>::quiet_NaN();
+}
+
+void applyDeviceState(StickShakerCoordinationState& state, const StickShaker::DeviceState& device) {
+    state.active = device.active;
+    state.intensity = device.intensity;
+    state.hardware_health = device.hardware_health;
+    state.fault_code = device.fault_code;
+    if (!device.active) {
+        state.primary_reason = StickShakerReason::NONE;
+        state.contributing_reasons.clear();
+    } else if (!device.requested[static_cast<size_t>(StickShaker::RequestSource::FEP)]) {
+        state.primary_reason = device.requested[static_cast<size_t>(StickShaker::RequestSource::SPS)]
+            ? StickShakerReason::STALL_PROTECTION : StickShakerReason::NONE;
+        state.contributing_reasons.clear();
+    }
 }
 
 } // namespace
@@ -88,7 +104,7 @@ StatusCode FEPWarningCoordinator::initialize() {
 }
 
 StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit>& limits,
-                                                 const AircraftState& state) {
+                                                 const AircraftState& state, bool shaker_enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!initialized_) {
@@ -133,7 +149,9 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
     }
 
     // Coordinate stick shaker activation
-    StatusCode shaker_status = coordinateStickShakerUnlocked(limits, state);
+    const StatusCode shaker_status = shaker_enabled
+        ? coordinateStickShakerUnlocked(limits, state)
+        : coordinateStickShakerUnlocked({}, state);
     if (shaker_status != StatusCode::OK) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                      "Stick shaker coordination issue");
@@ -146,7 +164,7 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
                      "Caution light update issue");
     }
 
-    return StatusCode::OK;
+    return shaker_status;
 }
 
 StatusCode FEPWarningCoordinator::coordinateStickShaker(
@@ -246,32 +264,37 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
         contributing_reasons.push_back(StickShakerReason::MULTIPLE_ENVELOPE_LIMITS);
     }
 
-    // Calculate intensity based on envelope state
-    double intensity = 0.0;
-    if (should_activate) {
-        intensity = calculateStickShakerIntensity(limits, state);
+    // Multiple limits can trigger the shaker without an individual limit requesting it.
+    const double intensity = should_activate
+        ? std::max(0.5, calculateStickShakerIntensity(limits, state)) : 0.0;
+
+    const bool was_active = stick_shaker_state_.active;
+    const double estimated_stall_speed = getEstimatedStallSpeed(state, limits);
+    const StatusCode request_status = stick_shaker_->setRequest(
+        StickShaker::RequestSource::FEP, should_activate, intensity,
+        state.airspeed, estimated_stall_speed);
+    if (request_status != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                    "Stick shaker request did not reach the device");
     }
 
-    // Activate or deactivate stick shaker
-    bool was_active = stick_shaker_state_.active;
-    const double estimated_stall_speed = getEstimatedStallSpeed(state, limits);
-
-    if (should_activate && !was_active) {
-        // Activate stick shaker
-        StatusCode status = stick_shaker_->activate(intensity,
-                                                   state.airspeed,
-                                                   estimated_stall_speed);
-        if (status != StatusCode::OK) {
-            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
-                        "Failed to activate stick shaker");
-            return status;
+    const auto device = stick_shaker_->getDeviceState();
+    const bool show_stall_warning = should_activate ||
+        device.requested[static_cast<size_t>(StickShaker::RequestSource::SPS)];
+    // Keep the stall warning available even if the motor rejects the request.
+    if (external_warning_ && show_stall_warning != caution_light_state_.stall_warning_light_active) {
+        if (show_stall_warning) {
+            external_warning_->activateWarning("FEP_STALL_WARNING");
+        } else {
+            external_warning_->deactivateWarning("FEP_STALL_WARNING");
         }
+        caution_light_state_.stall_warning_light_active = show_stall_warning;
+    }
 
-        // Update state
-        stick_shaker_state_.active = true;
-        stick_shaker_state_.primary_reason = primary_reason;
-        stick_shaker_state_.contributing_reasons = contributing_reasons;
-        stick_shaker_state_.intensity = intensity;
+    stick_shaker_state_.primary_reason = primary_reason;
+    stick_shaker_state_.contributing_reasons = std::move(contributing_reasons);
+    applyDeviceState(stick_shaker_state_, device);
+    if (stick_shaker_state_.active && !was_active) {
         stick_shaker_state_.activation_time = start_time;
         stick_shaker_activations_++;
 
@@ -297,8 +320,11 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
         // Log activation per certification requirements
         std::stringstream ss;
-        ss << "Stick shaker ACTIVATED - Reason: ";
-        switch (primary_reason) {
+        ss << "Stick shaker activated for ";
+        switch (stick_shaker_state_.primary_reason) {
+            case StickShakerReason::STALL_PROTECTION:
+                ss << "STALL PROTECTION";
+                break;
             case StickShakerReason::STALL_WARNING:
                 ss << "STALL WARNING";
                 break;
@@ -318,54 +344,21 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
                 ss << "UNKNOWN";
                 break;
         }
-        ss << ", Intensity: " << intensity
+        ss << ", Intensity: " << stick_shaker_state_.intensity
            << ", AoA: " << state.angle_of_attack << "°"
            << ", Speed: " << state.airspeed << " kts"
            << ", Response time: " << stick_shaker_state_.response_time.count() << "ms";
 
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, ss.str());
 
-        // Activate stall warning light
-        if (external_warning_) {
-            external_warning_->activateWarning("FEP_STALL_WARNING");
-            caution_light_state_.stall_warning_light_active = true;
-            caution_light_state_.master_warning_active = true;
-        }
-
-    } else if (!should_activate && was_active) {
-        // Deactivate stick shaker
-        stick_shaker_->deactivate();
-
-        stick_shaker_state_.active = false;
-        stick_shaker_state_.primary_reason = StickShakerReason::NONE;
-        stick_shaker_state_.contributing_reasons.clear();
-        stick_shaker_state_.intensity = 0.0;
-
-        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION,
-                   "Stick shaker deactivated");
-
-        // Deactivate stall warning light if no other stall warnings
-        if (external_warning_ && caution_light_state_.stall_warning_light_active) {
-            external_warning_->deactivateWarning("FEP_STALL_WARNING");
-            caution_light_state_.stall_warning_light_active = false;
-        }
-
-    } else if (should_activate && was_active) {
-        // Update intensity if already active
-        if (std::abs(stick_shaker_state_.intensity - intensity) > 0.1) {
-            StatusCode status = stick_shaker_->activate(intensity,
-                                                       state.airspeed,
-                                                       estimated_stall_speed);
-            if (status == StatusCode::OK) {
-                stick_shaker_state_.intensity = intensity;
-            }
-        }
+    } else if (!stick_shaker_state_.active && was_active) {
+        AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Stick shaker no longer active");
     }
 
     const auto shaker_warning = warning_states_.find(FEPWarningType::STICK_SHAKER_ACTIVE);
     const bool shaker_warning_active =
         shaker_warning != warning_states_.end() && shaker_warning->second.active;
-    if (should_activate && !shaker_warning_active) {
+    if (stick_shaker_state_.active && !shaker_warning_active) {
         EnvelopeLimit fallback_limit{
             LimitType::MAX_AOA,
             state.angle_of_attack,
@@ -373,7 +366,8 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
             state.angle_of_attack,
             false,
             false,
-            "Multiple envelope limits"};
+            stick_shaker_state_.primary_reason == StickShakerReason::STALL_PROTECTION
+                ? "Stall protection" : "Multiple envelope limits"};
         const EnvelopeLimit& warning_limit = shaker_trigger_limit != nullptr
             ? *shaker_trigger_limit
             : fallback_limit;
@@ -384,7 +378,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
                         "Failed to publish stick shaker warning to warning system");
             return warning_status;
         }
-    } else if (!should_activate && shaker_warning_active) {
+    } else if (!stick_shaker_state_.active && shaker_warning_active) {
         StatusCode warning_status = deactivateAuralWarning(
             FEPWarningType::STICK_SHAKER_ACTIVE);
         if (warning_status != StatusCode::OK) {
@@ -394,7 +388,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
         }
     }
 
-    return StatusCode::OK;
+    return request_status;
 }
 
 StatusCode FEPWarningCoordinator::updateCautionLights(const std::vector<EnvelopeLimit>& limits) {
@@ -650,7 +644,11 @@ std::vector<FEPWarningState> FEPWarningCoordinator::getActiveWarnings() const {
 
 StickShakerCoordinationState FEPWarningCoordinator::getStickShakerState() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return stick_shaker_state_;
+    StickShakerCoordinationState state = stick_shaker_state_;
+    if (stick_shaker_) {
+        applyDeviceState(state, stick_shaker_->getDeviceState());
+    }
+    return state;
 }
 
 FEPCautionLightState FEPWarningCoordinator::getCautionLightState() const {
@@ -709,8 +707,9 @@ std::string FEPWarningCoordinator::generateTimingCertificationReport() const {
     report << "  Compliance rate: " << std::fixed << std::setprecision(2) << compliance_rate << "%\n\n";
 
     report << "Current State:\n";
-    report << "  Stick shaker active: " << (stick_shaker_state_.active ? "YES" : "NO") << "\n";
-    if (stick_shaker_state_.active) {
+    const bool shaker_active = stick_shaker_ && stick_shaker_->getDeviceState().active;
+    report << "  Stick shaker active: " << (shaker_active ? "YES" : "NO") << "\n";
+    if (shaker_active) {
         report << "  Stick shaker response time: " << stick_shaker_state_.response_time.count() << "ms\n";
         report << "  Stick shaker timing compliant: "
                << (stick_shaker_state_.timing_compliant ? "YES" : "NO") << "\n";

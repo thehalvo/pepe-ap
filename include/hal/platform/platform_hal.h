@@ -5,6 +5,7 @@
 #include "../interrupt_controller.h"
 #include "../dma_controller.h"
 #include "../memory_protection.h"
+#include "../stick_shaker_motor_hal.h"
 #include <functional>
 #include <memory>
 
@@ -61,6 +62,12 @@ public:
     virtual std::shared_ptr<MemoryProtectionUnit> get_mpu() = 0;
     virtual std::shared_ptr<StackProtection> get_stack_protection() = 0;
     virtual std::shared_ptr<HeapProtection> get_heap_protection() = 0;
+
+    // The board supplies the motor, vibration input and matching register map.
+    virtual std::unique_ptr<StickShakerMotorHAL> create_stick_shaker_motor(
+        StickShakerMotorConfig&) {
+        return nullptr;
+    }
 
     virtual bool get_fcc_memory_protection_layout(
         FCCMemoryProtectionLayout& layout) const {

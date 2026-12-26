@@ -486,6 +486,81 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnMultipleLimits) {
     EXPECT_TRUE(has_multiple_reason);
 }
 
+TEST_F(FEPWarningCoordinatorTest, MissingMotorLeavesStallWarningAvailable) {
+    RecordProperty("requirements", "FR-FEP-08 IR-FEP-04 SR-SP-06");
+    stick_shaker_->setHardwareRequired(true);
+    state_.angle_of_attack = 16.0;
+    const auto limit = createLimit(LimitType::MAX_AOA, 12.0, 14.0, 16.0,
+                                   true, true, "Maximum AoA");
+    EXPECT_EQ(coordinator_->updateWarnings({limit}, state_), StatusCode::ERROR_HARDWARE_FAILURE);
+    const auto shaker = coordinator_->getStickShakerState();
+    EXPECT_FALSE(shaker.active);
+    EXPECT_DOUBLE_EQ(shaker.intensity, 0.0);
+    EXPECT_EQ(shaker.hardware_health, ActuatorHealth::FAILED);
+    EXPECT_NE(shaker.fault_code, 0U);
+    EXPECT_TRUE(coordinator_->getCautionLightState().stall_warning_light_active);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_STALL_CRITICAL"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+}
+
+TEST_F(FEPWarningCoordinatorTest, MultipleLimitsRequestNonzeroIntensityAndReleaseOnlyFEP) {
+    RecordProperty("requirements", "FR-FEP-08 FR-SP-04 SR-SP-03");
+    state_.angle_of_attack = 10.0;
+    const std::vector<EnvelopeLimit> limits{
+        createLimit(LimitType::MIN_SPEED, 205.0, 195.0, 190.0, false, true, "Minimum speed"),
+        createLimit(LimitType::MAX_PITCH_UP, 18.0, 20.0, 21.0, false, true, "Pitch")
+    };
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+    EXPECT_TRUE(stick_shaker_->isActive());
+    EXPECT_GT(stick_shaker_->getIntensity(), 0.0);
+    ASSERT_EQ(stick_shaker_->setRequest(StickShaker::RequestSource::SPS, true, 0.7), StatusCode::OK);
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_, false), StatusCode::OK);
+    EXPECT_FALSE(stick_shaker_->hasRequest(StickShaker::RequestSource::FEP));
+    const auto shaker = coordinator_->getStickShakerState();
+    EXPECT_TRUE(shaker.active);
+    EXPECT_DOUBLE_EQ(shaker.intensity, 0.7);
+    EXPECT_EQ(shaker.primary_reason, StickShakerReason::STALL_PROTECTION);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+    EXPECT_TRUE(coordinator_->getCautionLightState().master_warning_active);
+    ASSERT_EQ(stick_shaker_->setRequest(StickShaker::RequestSource::SPS, false), StatusCode::OK);
+    ASSERT_EQ(coordinator_->updateWarnings({}, state_), StatusCode::OK);
+    EXPECT_FALSE(coordinator_->getStickShakerState().active);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+}
+
+TEST_F(FEPWarningCoordinatorTest, StandaloneProtectionFactoriesShareOneSimulatedMotor) {
+    RecordProperty("requirements", "FR-FEP-08 IR-FEP-04 FR-SP-04 IR-SP-03");
+    AircraftConfiguration config;
+    auto device = std::make_shared<StickShaker>();
+    auto fep = createFEP(config, device);
+    auto sps = createSPS(config, nullptr, device);
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+    ASSERT_TRUE(device->getDeviceState().hardware_present);
+    state_.angle_of_attack = 21.0;
+    state_.airspeed = 155.0;
+    state_.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(fep->update(state_), StatusCode::OK);
+    ASSERT_TRUE(device->hasRequest(StickShaker::RequestSource::FEP));
+    ASSERT_TRUE(sps->getStickShakerStatus().active);
+    ASSERT_EQ(sps->update(state_), StatusCode::OK);
+    ASSERT_TRUE(device->hasRequest(StickShaker::RequestSource::SPS));
+    EXPECT_EQ(device->getActivationCount(), 1);
+
+    sps->setEnabled(false);
+    EXPECT_FALSE(device->hasRequest(StickShaker::RequestSource::SPS));
+    EXPECT_TRUE(device->isActive());
+    fep->setEnabled(false);
+    EXPECT_FALSE(device->isActive());
+    ASSERT_EQ(fep->update(state_), StatusCode::OK);
+    EXPECT_FALSE(device->hasRequest(StickShaker::RequestSource::FEP));
+    fep->setEnabled(true);
+    ASSERT_EQ(fep->update(state_), StatusCode::OK);
+    EXPECT_TRUE(device->isActive());
+    fep.reset();
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+}
+
 // Test 6: Caution lights activation for overspeed
 TEST_F(FEPWarningCoordinatorTest, CautionLightsActivationOverspeed) {
     std::vector<EnvelopeLimit> limits;

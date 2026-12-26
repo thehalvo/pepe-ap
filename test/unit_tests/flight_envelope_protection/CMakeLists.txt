@@ -182,6 +182,16 @@ target_link_libraries(fep_warning_coordinator_test PRIVATE
     flight_envelope_protection
 )
 
+add_executable(shared_stick_shaker_control_test shared_stick_shaker_control_test.cpp)
+target_link_libraries(shared_stick_shaker_control_test PRIVATE
+    gtest
+    gtest_main
+    fcc
+    flight_envelope_protection
+    stall_protection
+    autopilot_system
+)
+
 # FEP Configuration Change Interface unit tests (IR-FEP-05)
 add_executable(fep_configuration_change_interface_test fep_configuration_change_interface_test.cpp)
 target_link_libraries(fep_configuration_change_interface_test PRIVATE
@@ -236,6 +246,7 @@ target_link_libraries(fep_aoa_response_test PRIVATE
 add_test(NAME fep_aoa_response_test COMMAND fep_aoa_response_test)
 add_test(NAME fep_conflict_resolution_specification_test COMMAND fep_conflict_resolution_specification_test)
 add_test(NAME fep_warning_coordinator_test COMMAND fep_warning_coordinator_test)
+add_test(NAME shared_stick_shaker_control_test COMMAND shared_stick_shaker_control_test)
 add_test(NAME fep_configuration_change_interface_test COMMAND fep_configuration_change_interface_test)
 add_test(NAME fep_recovery_timeout_test COMMAND fep_recovery_timeout_test)
 add_test(NAME fep_vmo_margin_verifier_test COMMAND fep_vmo_margin_verifier_test)
