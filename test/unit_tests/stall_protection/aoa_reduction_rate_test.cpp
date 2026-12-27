@@ -31,13 +31,71 @@
 
 #include <gtest/gtest.h>
 #include "stall_protection.h"
+#include "stall_protection_metrics.h"
 #include "stall_protection/simplified_elevator_model.h"
 #include "test_helpers.h"
 #include <cmath>
+#include <chrono>
 #include <limits>
 
 namespace ap {
 namespace test {
+
+TEST(AoAReductionTrackerTest, RejectsDuplicateAndInvalidSamples) {
+    AoAReductionTracker tracker;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
+    tracker.startTracking(10.0, 2.0, start);
+
+    EXPECT_FALSE(tracker.hasValidRate());
+    tracker.updateTracking(10.0, 0.2, start);
+    EXPECT_FALSE(tracker.hasValidRate());
+    tracker.updateTracking(10.0, 0.2, start + std::chrono::milliseconds(50));
+    tracker.updateTracking(10.0, 0.2, start + std::chrono::milliseconds(100));
+    ASSERT_TRUE(tracker.hasValidRate());
+    EXPECT_NEAR(tracker.getTrackingStatus().at("achieved_rate"), 0.0, 1.0e-6);
+
+    tracker.updateTracking(
+        std::numeric_limits<double>::quiet_NaN(),
+        0.2,
+        start + std::chrono::milliseconds(150));
+    EXPECT_FALSE(tracker.hasValidRate());
+    EXPECT_FALSE(tracker.isAchievingTargetRate());
+
+    const AoAReductionEvent event = tracker.completeTracking();
+    EXPECT_FALSE(event.met_requirement);
+    EXPECT_DOUBLE_EQ(event.achieved_reduction_rate, 0.0);
+}
+
+TEST(AoAReductionTrackerTest, ReportsIncreasingAoAAsNegativeReductionRate) {
+    AoAReductionTracker tracker;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
+    tracker.startTracking(10.0, 2.0, start);
+    tracker.updateTracking(10.0, 0.2, start + std::chrono::milliseconds(50));
+    const double reduction_rate =
+        tracker.updateTracking(10.1, 0.2, start + std::chrono::milliseconds(100));
+
+    ASSERT_TRUE(tracker.hasValidRate());
+    EXPECT_LT(reduction_rate, 0.0);
+    EXPECT_FALSE(tracker.isAchievingTargetRate());
+}
+
+TEST(AoAReductionTrackerTest, CurrentShortfallDoesNotPassFromAnEarlierPeak) {
+    AoAReductionTracker tracker;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(400);
+    tracker.startTracking(10.0, 2.0, start);
+    tracker.updateTracking(9.8, 0.4, start + std::chrono::milliseconds(50));
+    tracker.updateTracking(9.6, 0.4, start + std::chrono::milliseconds(100));
+    ASSERT_TRUE(tracker.isAchievingTargetRate());
+
+    tracker.updateTracking(10.0, 0.4, start + std::chrono::milliseconds(150));
+    tracker.updateTracking(10.2, 0.4, start + std::chrono::milliseconds(200));
+    tracker.updateTracking(10.4, 0.4, start + std::chrono::milliseconds(250));
+
+    ASSERT_TRUE(tracker.hasValidRate());
+    const AoAReductionEvent event = tracker.completeTracking();
+    EXPECT_FALSE(event.met_requirement);
+    EXPECT_LT(event.achieved_reduction_rate, 2.0);
+}
 
 TEST(SimplifiedElevatorModelTest, PredictsReductionFromCommandAndFlightState) {
     EXPECT_NEAR(
@@ -113,19 +171,135 @@ protected:
         AircraftState state = createDefaultAircraftState();
         state.airspeed = 100.0;
         state.angle_of_attack = 18.0;  // Well beyond stall
-        
-        // Update multiple times to ensure stick pusher activates
-        for (int i = 0; i < 5; i++) {
-            sps_->update(state);
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        }
-        
+
+        const auto first_sample_time = std::chrono::steady_clock::now() -
+                                       std::chrono::milliseconds(60);
+        const auto second_sample_time = first_sample_time + std::chrono::milliseconds(20);
+        setMeasuredAoAAt(state, first_sample_time);
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
+        ASSERT_FALSE(sps_->getStickPusherStatus().active);
+
+        setMeasuredAoAAt(state, second_sample_time);
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
         ASSERT_TRUE(sps_->getStickPusherStatus().active);
+    }
+
+    static void setMeasuredAoAAt(AircraftState& state, TimePoint sample_time) {
+        state.timestamp = sample_time;
+        auto& sensor_status = state.sensor_status;
+        sensor_status.aoa_primary_valid = true;
+        sensor_status.aoa_secondary_valid = true;
+        sensor_status.aoa_tertiary_valid = false;
+        sensor_status.aoa_primary_reading_available = true;
+        sensor_status.aoa_secondary_reading_available = true;
+        sensor_status.aoa_primary_sensor_id = "AOA_LEFT";
+        sensor_status.aoa_secondary_sensor_id = "AOA_RIGHT";
+        sensor_status.aoa_primary_deg = state.angle_of_attack;
+        sensor_status.aoa_secondary_deg = state.angle_of_attack;
+        sensor_status.aoa_primary_timestamp = sample_time;
+        sensor_status.aoa_secondary_timestamp = sample_time;
+        sensor_status.any_aoa_valid = true;
+        sensor_status.all_aoa_invalid = false;
+    }
+
+    StatusCode updateWithFreshAoA(AircraftState& state) {
+        setMeasuredAoAAt(state, std::chrono::steady_clock::now());
+        return sps_->update(state);
     }
     
     AircraftConfiguration config_;
     std::unique_ptr<StallProtectionSystem> sps_;
 };
+
+TEST_F(AoAReductionRateTest, FlatMeasuredAoAAppliesBoundedCorrectiveFeedback) {
+    RecordProperty("requirements", "PR-SP-04 VR-SP-04");
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 150.0;
+    state.angle_of_attack = 18.0;
+    const auto sample_start =
+        std::chrono::steady_clock::now() - std::chrono::milliseconds(20);
+    setMeasuredAoAAt(state, sample_start);
+    ControlCommands commands;
+    commands.elevator = 0.1;
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    const double modeled_command = sps_->protectCommands(commands).elevator;
+    EXPECT_EQ(sps_->getPerformanceMetrics().at("aoa_reduction_rate_valid"), 0.0);
+    EXPECT_EQ(sps_->getPerformanceMetrics().at("aoa_reduction_target_met"), 0.0);
+
+    setMeasuredAoAAt(state, sample_start + std::chrono::milliseconds(20));
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    const double corrected_command = sps_->protectCommands(commands).elevator;
+
+    EXPECT_GT(corrected_command, modeled_command);
+    EXPECT_LE(corrected_command, 1.0);
+    EXPECT_GT(corrected_command, 0.0);
+    EXPECT_DOUBLE_EQ(sps_->protectCommands(commands).elevator, corrected_command);
+    const auto metrics = sps_->getPerformanceMetrics();
+    EXPECT_EQ(metrics.at("aoa_rate_violations"), 1.0);
+    EXPECT_EQ(metrics.at("aoa_reduction_rate_valid"), 1.0);
+    EXPECT_EQ(metrics.at("aoa_reduction_target_met"), 0.0);
+}
+
+TEST_F(AoAReductionRateTest, IncreasingMeasuredAoAAppliesBoundedCorrectiveFeedback) {
+    RecordProperty("requirements", "PR-SP-04 VR-SP-04");
+    activateStickPusher();
+
+    AircraftState state = createDefaultAircraftState();
+    state.airspeed = 150.0;
+    state.angle_of_attack = 18.0;
+    const auto sample_start =
+        std::chrono::steady_clock::now() - std::chrono::milliseconds(20);
+    setMeasuredAoAAt(state, sample_start);
+    ControlCommands commands;
+    commands.elevator = -0.4;
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    const double modeled_command = sps_->protectCommands(commands).elevator;
+
+    state.angle_of_attack += 0.1;
+    setMeasuredAoAAt(state, sample_start + std::chrono::milliseconds(20));
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    const double corrected_command = sps_->protectCommands(commands).elevator;
+
+    EXPECT_GT(corrected_command, modeled_command);
+    EXPECT_LE(corrected_command, 1.0);
+    EXPECT_GT(corrected_command, 0.0);
+}
+
+TEST_F(AoAReductionRateTest, FeedbackRespondsToSlowRecoveryAndStopsAtTarget) {
+    RecordProperty("requirements", "PR-SP-04 VR-SP-04");
+    auto state = createDefaultAircraftState();
+    state.airspeed = 150.0;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(80);
+    ControlCommands input{};
+    input.elevator = 0.1;
+    const auto observe = [&](int offset_ms, double aoa) {
+        state.angle_of_attack = aoa;
+        setMeasuredAoAAt(state, start + std::chrono::milliseconds(offset_ms));
+        EXPECT_EQ(sps_->update(state), StatusCode::OK);
+        return sps_->protectCommands(input).elevator;
+    };
+    observe(0, 18.0);
+    observe(20, 18.0);
+    ASSERT_TRUE(sps_->getStickPusherStatus().active);
+    observe(40, 17.998);
+    const double slow = observe(60, 17.996);
+    const double slow_model = SimplifiedElevatorModel::calculateRequiredElevator(
+        2.0, state.airspeed, state.angle_of_attack);
+    EXPECT_GT(slow, slow_model);
+    EXPECT_EQ(sps_->getPerformanceMetrics().at("aoa_reduction_target_met"), 0.0);
+    input.elevator = 1.0;
+    EXPECT_DOUBLE_EQ(sps_->protectCommands(input).elevator, 1.0);
+    input.elevator = 0.1;
+    const double recovered = observe(80, 17.8);
+    EXPECT_NEAR(recovered, SimplifiedElevatorModel::calculateRequiredElevator(
+        2.0, state.airspeed, state.angle_of_attack), 1.0e-9);
+    EXPECT_EQ(sps_->getPerformanceMetrics().at("aoa_reduction_target_met"), 1.0);
+    EXPECT_EQ(sps_->getPerformanceMetrics().at("aoa_rate_violations"), 1.0);
+}
 
 /**
  * @test Verify basic 2 deg/sec AoA reduction rate enforcement
@@ -166,14 +340,14 @@ TEST_F(AoAReductionRateTest, AoAReductionRateVaryingAirspeed) {
     AircraftState state_low = createDefaultAircraftState();
     state_low.airspeed = 80.0;
     state_low.angle_of_attack = 17.0;
-    sps_->update(state_low);
+    ASSERT_EQ(updateWithFreshAoA(state_low), StatusCode::OK);
     ControlCommands protected_low = sps_->protectCommands(commands);
     
     // Test at high airspeed
     AircraftState state_high = createDefaultAircraftState();
     state_high.airspeed = 180.0;
     state_high.angle_of_attack = 17.0;
-    sps_->update(state_high);
+    ASSERT_EQ(updateWithFreshAoA(state_high), StatusCode::OK);
     ControlCommands protected_high = sps_->protectCommands(commands);
     
     // At lower airspeed, more elevator deflection is needed
@@ -195,14 +369,14 @@ TEST_F(AoAReductionRateTest, AoAReductionRateVaryingAoA) {
     AircraftState state_moderate = createDefaultAircraftState();
     state_moderate.airspeed = 120.0;
     state_moderate.angle_of_attack = 16.0;
-    sps_->update(state_moderate);
+    ASSERT_EQ(updateWithFreshAoA(state_moderate), StatusCode::OK);
     ControlCommands protected_moderate = sps_->protectCommands(commands);
     
     // Test at high AoA
     AircraftState state_high = createDefaultAircraftState();
     state_high.airspeed = 120.0;
     state_high.angle_of_attack = 22.0;
-    sps_->update(state_high);
+    ASSERT_EQ(updateWithFreshAoA(state_high), StatusCode::OK);
     ControlCommands protected_high = sps_->protectCommands(commands);
     
     // At higher AoA, elevator effectiveness is reduced, so more deflection needed
@@ -216,7 +390,7 @@ TEST_F(AoAReductionRateTest, SufficientElevatorNotModified) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
     state.angle_of_attack = 17.0;
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     
     // Provide sufficient elevator command
     ControlCommands commands;
@@ -235,7 +409,7 @@ TEST_F(AoAReductionRateTest, ElevatorDeflectionLimits) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 70.0;  // Very low airspeed
     state.angle_of_attack = 25.0;  // Very high AoA
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     
     ControlCommands commands;
     commands.elevator = 0.05;  // Very small command
@@ -252,7 +426,7 @@ TEST_F(AoAReductionRateTest, RateEnforcementOnlyWhenPusherActive) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
     state.angle_of_attack = 11.5;  // Warning range but pusher not active
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     
     ASSERT_FALSE(sps_->getStickPusherStatus().active);
     
@@ -278,7 +452,7 @@ TEST_F(AoAReductionRateTest, PilotInputCoordination) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
     state.angle_of_attack = 17.0;
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     
     // Test with pilot pulling up (negative elevator)
     ControlCommands commands;
@@ -305,14 +479,14 @@ TEST_F(AoAReductionRateTest, TemporalRateEnforcement) {
     // Track elevator commands over time
     std::vector<double> elevator_history;
     
-    for (int i = 0; i < 10; i++) {
-        sps_->update(state);
+    for (int i = 0; i < 50; i++) {
+        ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
         ControlCommands protected_commands = sps_->protectCommands(commands);
         elevator_history.push_back(protected_commands.elevator);
         
-        // Simulate AoA reduction due to elevator input
-        state.angle_of_attack -= 0.2;  // 2°/s over 100ms
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        // Simulate a 2 degree per second measured reduction at 50 Hz.
+        state.angle_of_attack -= 0.04;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     
     // As AoA reduces, required elevator deflection might change
@@ -329,7 +503,7 @@ TEST_F(AoAReductionRateTest, ElevatorSafetyMargin) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
     state.angle_of_attack = 17.0;
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     
     // Test with command just at theoretical minimum
     ControlCommands commands;
@@ -348,7 +522,7 @@ TEST_F(AoAReductionRateTest, CertificationRequirement) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
     state.angle_of_attack = 18.0;
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     
     // Insufficient command to achieve 2°/s reduction
     ControlCommands commands;
@@ -378,16 +552,20 @@ TEST_F(AoAReductionRateTest, SequentialUpdateConsistency) {
     
     // Perform multiple updates without state change
     std::vector<double> enforced_elevators;
+    const auto sample_start =
+        std::chrono::steady_clock::now() - std::chrono::milliseconds(40);
     for (int i = 0; i < 5; i++) {
-        sps_->update(state);
+        setMeasuredAoAAt(state, sample_start + std::chrono::milliseconds(10 * i));
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
         ControlCommands protected_commands = sps_->protectCommands(commands);
         enforced_elevators.push_back(protected_commands.elevator);
     }
     
-    // Enforcement should be consistent across updates
+    // Valid flat AoA should produce a stable corrective command after rate estimation.
     double first_elevator = enforced_elevators[0];
-    for (const auto& elevator : enforced_elevators) {
-        EXPECT_NEAR(elevator, first_elevator, 0.05);  // Within 5% variation
+    EXPECT_GT(enforced_elevators[1], first_elevator);
+    for (size_t i = 2; i < enforced_elevators.size(); i++) {
+        EXPECT_NEAR(enforced_elevators[i], enforced_elevators[1], 0.05);
     }
 }
 
@@ -398,7 +576,7 @@ TEST_F(AoAReductionRateTest, ControlSurfaceCoordination) {
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 120.0;
     state.angle_of_attack = 17.0;
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
 
     ControlCommands commands;
     commands.elevator = 0.1;
@@ -442,11 +620,12 @@ TEST_F(AoAReductionRateTest, MeasuredAoAReductionRateValidation) {
     const int update_interval_ms = 50; // 50ms updates (20 Hz)
 
     for (int i = 0; i < num_samples; i++) {
+        state.timestamp = std::chrono::steady_clock::now();
         aoa_history.push_back(state.angle_of_attack);
         time_history.push_back(std::chrono::steady_clock::now());
 
         // Update SPS and get protected commands
-        sps_->update(state);
+        ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
         ControlCommands protected_commands = sps_->protectCommands(commands);
 
         const double aoa_reduction_rate =
@@ -501,7 +680,7 @@ TEST_F(AoAReductionRateTest, RealTimeAoAReductionTracking) {
     std::vector<double> measured_rates;
 
     for (int i = 0; i < num_updates; i++) {
-        sps_->update(state);
+        ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
         ControlCommands protected_commands = sps_->protectCommands(commands);
 
         // Simulate AoA reduction
@@ -542,7 +721,7 @@ TEST_F(AoAReductionRateTest, CorrectiveActionWhenRateBelowTarget) {
     commands.elevator = 0.15;  // Modest elevator command
 
     // First update - should detect insufficient rate
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     ControlCommands protected1 = sps_->protectCommands(commands);
     double first_elevator = protected1.elevator;
 
@@ -551,7 +730,7 @@ TEST_F(AoAReductionRateTest, CorrectiveActionWhenRateBelowTarget) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     // Second update - should apply corrective action
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     ControlCommands protected2 = sps_->protectCommands(commands);
     double second_elevator = protected2.elevator;
 
@@ -574,7 +753,7 @@ TEST_F(AoAReductionRateTest, MetricsRecordingForCertification) {
 
     // Run through stick pusher activation cycle
     for (int i = 0; i < 10; i++) {
-        sps_->update(state);
+        ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
         sps_->protectCommands(commands);
 
         // Simulate AoA reduction
@@ -588,7 +767,7 @@ TEST_F(AoAReductionRateTest, MetricsRecordingForCertification) {
     }
 
     // Update to deactivate pusher and complete tracking
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
 
     // At this point, metrics should have been recorded
     // This test verifies that the code path executes without errors
@@ -616,7 +795,7 @@ TEST_F(AoAReductionRateTest, SustainedAoAReductionRate) {
     auto prev_time = std::chrono::steady_clock::now();
 
     for (int i = 0; i < 30; i++) {
-        sps_->update(state);
+        ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
         ControlCommands protected_commands = sps_->protectCommands(commands);
 
         // Simulate AoA reduction
@@ -665,7 +844,7 @@ TEST_F(AoAReductionRateTest, LowAirspeedRateValidation) {
     commands.elevator = 0.1;
 
     // System should significantly increase elevator at low airspeed
-    sps_->update(state);
+    ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
     ControlCommands protected_commands = sps_->protectCommands(commands);
 
     std::cout << "Low airspeed protected elevator: " << protected_commands.elevator << std::endl;

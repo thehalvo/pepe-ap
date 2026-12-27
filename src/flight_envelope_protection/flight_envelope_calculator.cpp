@@ -78,10 +78,8 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
         : aircraft_config_.mass_kg;
     const double effective_load_factor = getEffectiveLoadFactor(state);
     const double load_speed_factor = std::sqrt(effective_load_factor);
-    const StallConfigurationData stall_configuration = getStallConfigurationData(
-        state.flap_position_deg,
-        state.gear_extended || state.gear_down,
-        aircraft_config_.stall_params);
+    const StallConfigurationData stall_configuration =
+        getStallConfigurationDataForState(state, aircraft_config_.stall_params);
     const Knots clean_physical_stall_speed = calculateStallSpeed(
         weight_kg, 0.0, 0.0, state.center_of_gravity_pct);
     const Knots zero_bank_flap_stall_speed = calculateStallSpeed(
@@ -236,8 +234,8 @@ Degrees FlightEnvelopeCalculator::angleOfAttackMargin(
         !std::isfinite(state.angle_of_attack)) {
         return std::numeric_limits<double>::infinity();
     }
-    const auto schedule = getStallConfigurationData(
-        state.flap_position_deg, state.gear_extended || state.gear_down, config.stall_params);
+    const auto schedule =
+        getStallConfigurationDataForState(state, config.stall_params);
     const auto critical = calculateCriticalStallAoA(state, schedule.stall_aoa_deg);
     return std::min(config.envelope_limits.max_aoa_deg.hard_limit, critical) -
            state.angle_of_attack;

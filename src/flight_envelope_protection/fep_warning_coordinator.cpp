@@ -140,7 +140,8 @@ StatusCode FEPWarningCoordinator::initialize() {
 }
 
 StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit>& limits,
-                                                 const AircraftState& state, bool shaker_enabled) {
+                                                 const AircraftState& state, bool shaker_enabled,
+                                                 const DynamicEnvelopeLimits* dynamic_limits) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!initialized_) {
@@ -191,8 +192,8 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
 
     // Coordinate stick shaker activation
     const StatusCode shaker_status = shaker_enabled
-        ? coordinateStickShakerUnlocked(limits, state)
-        : coordinateStickShakerUnlocked({}, state);
+        ? coordinateStickShakerUnlocked(limits, state, dynamic_limits)
+        : coordinateStickShakerUnlocked({}, state, dynamic_limits);
     if (shaker_status != StatusCode::OK) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                      "Stick shaker coordination issue");
@@ -210,16 +211,18 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
 
 StatusCode FEPWarningCoordinator::coordinateStickShaker(
     const std::vector<EnvelopeLimit>& limits,
-    const AircraftState& state) {
+    const AircraftState& state,
+    const DynamicEnvelopeLimits* dynamic_limits) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    return coordinateStickShakerUnlocked(limits, state);
+    return coordinateStickShakerUnlocked(limits, state, dynamic_limits);
 }
 
 StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
     const std::vector<EnvelopeLimit>& limits,
-    const AircraftState& state) {
+    const AircraftState& state,
+    const DynamicEnvelopeLimits* dynamic_limits) {
 
     if (!stick_shaker_) {
         return StatusCode::NOT_INITIALIZED;
@@ -236,7 +239,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
     // Check each limit for stick shaker activation conditions
     for (const auto& limit : limits) {
-        if (shouldActivateStickShaker(limit, state, limits)) {
+        if (shouldActivateStickShaker(limit, state, limits, dynamic_limits)) {
             should_activate = true;
             if (shaker_trigger_limit == nullptr || limit.exceeding) {
                 shaker_trigger_limit = &limit;
@@ -307,7 +310,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
     // Multiple limits can trigger the shaker without an individual limit requesting it.
     const double intensity = should_activate
-        ? std::max(0.5, calculateStickShakerIntensity(limits, state)) : 0.0;
+        ? std::max(0.5, calculateStickShakerIntensity(limits, state, dynamic_limits)) : 0.0;
 
     const bool was_active = stick_shaker_state_.active;
     const double estimated_stall_speed = getEstimatedStallSpeed(state, limits);
@@ -863,11 +866,15 @@ FEPWarningType FEPWarningCoordinator::determineWarningType(const EnvelopeLimit& 
 
 bool FEPWarningCoordinator::shouldActivateStickShaker(const EnvelopeLimit& limit,
                                                      const AircraftState& state,
-                                                     const std::vector<EnvelopeLimit>& limits) const {
+                                                     const std::vector<EnvelopeLimit>& limits,
+                                                     const DynamicEnvelopeLimits* dynamic_limits) const {
     // Primary stick shaker activation: Approaching or exceeding stall AoA
     if (limit.type == LimitType::MAX_AOA && hasValidAoA(state) &&
-        isUsableAoALimit(limit) && (limit.approaching || limit.exceeding)) {
-        return true;
+        isUsableAoALimit(limit)) {
+        if (dynamic_limits && std::isfinite(dynamic_limits->stick_shaker_aoa)) {
+            return state.angle_of_attack >= dynamic_limits->stick_shaker_aoa;
+        }
+        return limit.approaching || limit.exceeding;
     }
 
     // Secondary activation: High AoA during other envelope exceedances
@@ -939,19 +946,31 @@ StickShakerReason FEPWarningCoordinator::determineStickShakerReason(
 
 double FEPWarningCoordinator::calculateStickShakerIntensity(
     const std::vector<EnvelopeLimit>& limits,
-    const AircraftState& state) const {
+    const AircraftState& state,
+    const DynamicEnvelopeLimits* dynamic_limits) const {
 
     double max_intensity = 0.0;
 
     // Calculate intensity based on how far into the warning/protection zone we are
     for (const auto& limit : limits) {
-        if (!shouldActivateStickShaker(limit, state, limits)) {
+        if (!shouldActivateStickShaker(limit, state, limits, dynamic_limits)) {
             continue;
         }
 
         double intensity = 0.5; // Base intensity
 
-        if (limit.exceeding) {
+        if (limit.type == LimitType::MAX_AOA && dynamic_limits &&
+            std::isfinite(dynamic_limits->critical_stall_aoa) &&
+            std::isfinite(dynamic_limits->stick_shaker_aoa)) {
+            const double range = dynamic_limits->critical_stall_aoa -
+                dynamic_limits->stick_shaker_aoa;
+            intensity = range > 0.0
+                ? std::clamp(
+                    (state.angle_of_attack - dynamic_limits->stick_shaker_aoa) / range,
+                    0.5,
+                    1.0)
+                : 0.8;
+        } else if (limit.exceeding) {
             // Hard limit exceeded - full intensity
             double range = limit.hard_limit - limit.soft_limit;
             if (range > 0.0) {

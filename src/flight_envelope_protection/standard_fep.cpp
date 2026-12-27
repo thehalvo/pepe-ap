@@ -1220,6 +1220,15 @@ StatusCode StandardFEP::updateState(const AircraftState& state) {
     }
 
     refreshDynamicLimits(dynamic_limits);
+    const bool physical_stall_warning_active =
+        enabled_ && std::isfinite(current_state_.angle_of_attack) &&
+        current_state_.sensor_status.any_aoa_valid &&
+        !current_state_.sensor_status.all_aoa_invalid &&
+        std::isfinite(dynamic_limits.stick_shaker_aoa) &&
+        current_state_.angle_of_attack >= dynamic_limits.stick_shaker_aoa;
+    const bool physical_stall_warning_changed =
+        physical_stall_warning_active != physical_stall_warning_active_;
+    physical_stall_warning_active_ = physical_stall_warning_active;
     bool warning_changed = false;
     for (auto& limit : limits_) {
         bool was_approaching = limit.approaching;
@@ -1247,7 +1256,7 @@ StatusCode StandardFEP::updateState(const AircraftState& state) {
         record.active = exceeding;
 
         if (!fep_warning_coordinator_ && stick_shaker_ && limit.type == LimitType::MAX_AOA) {
-            if (updateStickShaker(current_state_, limit) != StatusCode::OK) {
+            if (updateStickShaker(current_state_, dynamic_limits) != StatusCode::OK) {
                 AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Stick shaker request failed");
             }
         }
@@ -1294,10 +1303,12 @@ StatusCode StandardFEP::updateState(const AircraftState& state) {
     const auto warning_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         warning_now - last_warning_update_);
     if ((fep_warning_coordinator_ || warning_system_ || external_warning_) &&
-        (warning_changed || warning_elapsed.count() >= 100 ||
+        (warning_changed || physical_stall_warning_changed ||
+         warning_elapsed.count() >= 100 ||
          last_monitored_sample_.load(std::memory_order_relaxed) == TimePoint{})) {
         const auto warning_status = fep_warning_coordinator_
-            ? fep_warning_coordinator_->updateWarnings(limits_, current_state_, enabled_)
+            ? fep_warning_coordinator_->updateWarnings(
+                  limits_, current_state_, enabled_, &dynamic_limits)
             : updateVisualWarnings(limits_);
         if (warning_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Failed to update FEP warnings");
@@ -2931,21 +2942,27 @@ void StandardFEP::applyConfigurableVMOPrevention(
                        before_protection, commands);
 }
 
-StatusCode StandardFEP::updateStickShaker(const AircraftState& state, const EnvelopeLimit& limit) {
+StatusCode StandardFEP::updateStickShaker(
+    const AircraftState& state, const DynamicEnvelopeLimits& dynamic_limits) {
     if (!stick_shaker_) {
         return StatusCode::NOT_INITIALIZED;
     }
     
     const bool should_activate = enabled_ && std::isfinite(state.angle_of_attack) &&
         state.sensor_status.any_aoa_valid && !state.sensor_status.all_aoa_invalid &&
-        (limit.approaching || limit.exceeding);
+        std::isfinite(dynamic_limits.stick_shaker_aoa) &&
+        state.angle_of_attack >= dynamic_limits.stick_shaker_aoa;
     double intensity = 0.0;
     if (should_activate) {
-        const double range = limit.hard_limit - limit.soft_limit;
-        if (limit.exceeding) {
+        const double range =
+            dynamic_limits.critical_stall_aoa - dynamic_limits.stick_shaker_aoa;
+        if (state.angle_of_attack >= dynamic_limits.critical_stall_aoa) {
             intensity = 1.0;
         } else if (range > 0.0) {
-            intensity = std::clamp((state.angle_of_attack - limit.soft_limit) / range, 0.5, 1.0);
+            intensity = std::clamp(
+                (state.angle_of_attack - dynamic_limits.stick_shaker_aoa) / range,
+                0.5,
+                1.0);
         } else {
             intensity = 0.8;
         }

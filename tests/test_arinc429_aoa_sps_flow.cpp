@@ -105,6 +105,56 @@ void initializeSps(ap::StandardSPS& sps) {
     ASSERT_EQ(sps.initialize(), StatusCode::OK);
 }
 
+ap::AircraftState makeMeasuredAoAState(double angle_of_attack) {
+    ap::AircraftState state;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.airspeed = 180.0;
+    state.altitude = 12000.0;
+    state.angle_of_attack = angle_of_attack;
+    state.sensor_status.any_airspeed_valid = true;
+    return state;
+}
+
+void setPhysicalAoAProbe(ap::AircraftState& state,
+                         std::size_t index,
+                         const std::string& sensor_id,
+                         double angle_of_attack,
+                         bool valid = true) {
+    auto channels = state.sensor_status.physicalAoAChannels();
+    channels[index].valid = valid;
+    channels[index].reading_available = true;
+    channels[index].sensor_id = sensor_id;
+    channels[index].value = angle_of_attack;
+    channels[index].quality = 1.0;
+    channels[index].timestamp = state.timestamp;
+    state.sensor_status.updateAggregateStatus();
+}
+
+void submitTwoAoASamples(ap::StandardSPS& sps, ap::AircraftState& state) {
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto sample : {now - 20ms, now}) {
+        state.timestamp = sample;
+        for (const auto& channel : state.sensor_status.physicalAoAChannels()) {
+            if (channel.reading_available) channel.timestamp = sample;
+        }
+        ASSERT_EQ(sps.update(state), StatusCode::OK);
+        if (sample != now) EXPECT_FALSE(sps.getStickPusherStatus().active);
+    }
+}
+
+class PredictiveTestSPS final : public ap::StandardSPS {
+public:
+    using ap::StandardSPS::StandardSPS;
+
+    void forcePrediction(double predicted_margin) {
+        state_ = ap::StallProtectionState::NORMAL;
+        predicted_stall_ = true;
+        predicted_time_to_stall_sec_ = 0.0;
+        prediction_confidence_ = 1.0;
+        predicted_aoa_margin_ = predicted_margin;
+    }
+};
+
 }
 
 TEST(ARINC429AoASPSFlowTest, CurrentFusionSnapshotPreservesRegisteredProbeSlots) {
@@ -322,6 +372,94 @@ TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
               secondary_source->state.sensor_status.aoa_primary_timestamp);
     EXPECT_FALSE(fused_state.sensor_status.aoa_tertiary_valid);
     EXPECT_FALSE(fused_state.sensor_status.aoa_tertiary_reading_available);
+
+    EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
+    EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
+}
+
+TEST(ARINC429AoASPSFlowTest, CriticalAoARequiresDistinctFreshProbeSamplesBeforePusher) {
+    RecordProperty("requirements", "SR-SP-05 PR-SP-03 IR-SP-01");
+    auto sensor_interface = std::make_shared<SensorInterface>();
+    ASSERT_EQ(ap::registerApplicationBusSensors(
+                  *sensor_interface, "primary", "secondary",
+                  "AOA_PROBE_A", "AOA_PROBE_B"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->initialize(), StatusCode::OK);
+
+    ARINC429SensorInputAdapter adapter;
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    auto secondary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    ASSERT_NE(primary_bus, nullptr);
+    ASSERT_NE(secondary_bus, nullptr);
+    ASSERT_EQ(primary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("primary", primary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("secondary", secondary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.connectSensorInterface(sensor_interface), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto transmitCriticalFrame = [&] {
+        transmitCompleteFrame(primary_bus, 20.0);
+        transmitCompleteFrame(secondary_bus, 20.0);
+    };
+    const auto waitForFreshCriticalSnapshot = [&](ap::TimePoint after)
+        -> std::optional<ap::AircraftState> {
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        const auto minimum_sample_time = after == ap::TimePoint{}
+            ? ap::TimePoint{}
+            : after + 20ms;
+        while (std::chrono::steady_clock::now() < deadline) {
+            transmitCriticalFrame();
+            const auto data = sensor_interface->getSensorData();
+            const auto& status = data.state.sensor_status;
+            if (status.aoa_primary_reading_available &&
+                status.aoa_secondary_reading_available &&
+                status.aoa_primary_valid && status.aoa_secondary_valid &&
+                status.aoa_primary_timestamp != ap::TimePoint{} &&
+                status.aoa_secondary_timestamp != ap::TimePoint{} &&
+                status.aoa_primary_timestamp >= minimum_sample_time &&
+                status.aoa_secondary_timestamp >= minimum_sample_time &&
+                status.aoa_primary_deg >= 20.0 &&
+                status.aoa_secondary_deg >= 20.0) {
+                return data.state;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        return std::nullopt;
+    };
+
+    ap::StandardSPS sps(ap::AircraftConfiguration{});
+    initializeSps(sps);
+    auto first_snapshot = waitForFreshCriticalSnapshot(ap::TimePoint{});
+    ASSERT_TRUE(first_snapshot.has_value())
+        << "No fresh critical probe snapshot arrived before the deadline";
+    auto first_state = *first_snapshot;
+    ASSERT_TRUE(first_state.sensor_status.aoa_primary_valid);
+    ASSERT_TRUE(first_state.sensor_status.aoa_secondary_valid);
+    ASSERT_EQ(first_state.sensor_status.countValidPhysicalAoASensors(), 2);
+    first_state.control_column_position = 0.0;
+    ASSERT_EQ(sps.update(first_state), StatusCode::OK);
+    EXPECT_EQ(sps.getState(), ap::StallProtectionState::STALLED);
+    EXPECT_TRUE(sps.getStickShakerStatus().active);
+    EXPECT_FALSE(sps.getStickPusherStatus().active);
+
+    std::this_thread::sleep_for(25ms);
+    auto second_snapshot = waitForFreshCriticalSnapshot(
+        std::max(first_state.sensor_status.aoa_primary_timestamp,
+                 first_state.sensor_status.aoa_secondary_timestamp));
+    ASSERT_TRUE(second_snapshot.has_value())
+        << "No second critical probe snapshot arrived 20 ms after the first";
+    auto second_state = *second_snapshot;
+    second_state.control_column_position = 0.0;
+    ASSERT_EQ(sps.update(second_state), StatusCode::OK);
+    EXPECT_EQ(sps.getState(), ap::StallProtectionState::STALLED);
+    EXPECT_TRUE(sps.getStickShakerStatus().active);
+    EXPECT_TRUE(sps.getStickPusherStatus().active);
 
     EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
     EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
@@ -661,7 +799,7 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
         ap::TimePoint last_publication{};
         const auto flight_start = std::chrono::steady_clock::now();
         // Start clear of the temperature adjusted stall warning and its hysteresis.
-        constexpr double initial_cruise_speed = 135.0;
+        constexpr double initial_cruise_speed = 155.0;
         double airspeed = initial_cruise_speed;
         const auto feed = [&](std::chrono::milliseconds duration, double target_airspeed,
                               std::optional<double> aoa) {
@@ -828,4 +966,174 @@ TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
     EXPECT_FALSE(sps->getStickShakerStatus().active);
     EXPECT_FALSE(sps->getStickPusherStatus().active);
     EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+TEST(ARINC429AoASPSFlowTest, CorrectivePusherUsesConfiguredReferenceAndMeasuredAoA) {
+    RecordProperty("requirements", "PR-SP-05 VR-SP-02");
+    ap::AircraftConfiguration configuration;
+    configuration.stall_params.base_stall_aoa_deg = 14.0;
+
+    ap::StandardSPS sps(configuration);
+    sps.setHardwareRequiredAtStartup(false);
+    sps.setStallAoA(8.0);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    auto state = makeMeasuredAoAState(8.0);
+    setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", 8.0);
+    setPhysicalAoAProbe(state, 1, "AOA_PROBE_B", 8.0);
+    ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+    EXPECT_EQ(sps.getState(), ap::StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps.getStickShakerStatus().active);
+    EXPECT_FALSE(sps.getStickPusherStatus().active);
+}
+
+TEST(ARINC429AoASPSFlowTest, CorrectivePusherAllowsConfiguredFiveDegreeBoundary) {
+    for (const double configured_stall_aoa : {14.0, 18.0}) {
+        SCOPED_TRACE(configured_stall_aoa);
+        ap::AircraftConfiguration configuration;
+        configuration.stall_params.base_stall_aoa_deg = configured_stall_aoa;
+
+        ap::StandardSPS sps(configuration);
+        sps.setHardwareRequiredAtStartup(false);
+        ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+        const double measured_aoa = configured_stall_aoa - 5.0;
+        auto state = makeMeasuredAoAState(measured_aoa);
+        state.mach_number = 1.0;
+        state.load_factor_g = 6.0;
+        setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", measured_aoa);
+        setPhysicalAoAProbe(state, 1, "AOA_PROBE_B", measured_aoa);
+        ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+        EXPECT_TRUE(sps.getStickPusherStatus().active);
+
+        state.timestamp = std::chrono::steady_clock::now();
+        setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", measured_aoa - 0.01);
+        ASSERT_EQ(sps.update(state), StatusCode::OK);
+        EXPECT_FALSE(sps.getStickPusherStatus().active);
+    }
+}
+
+TEST(ARINC429AoASPSFlowTest, RejectedAoAProbeDoesNotBlockAnAgreeingMeasuredPair) {
+    RecordProperty("requirements", "PR-SP-05 VR-SP-02");
+    ap::AircraftConfiguration configuration;
+    configuration.stall_params.base_stall_aoa_deg = 14.0;
+
+    ap::StandardSPS sps(configuration);
+    sps.setHardwareRequiredAtStartup(false);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    auto state = makeMeasuredAoAState(9.25);
+    state.mach_number = 1.0;
+    state.load_factor_g = 6.0;
+    setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", 9.0);
+    setPhysicalAoAProbe(state, 1, "AOA_PROBE_B", 9.5);
+    setPhysicalAoAProbe(state, 2, "AOA_PROBE_C", 8.0, false);
+
+    ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+    EXPECT_EQ(sps.getAoASensorVotingResult().valid_sensor_count, 2);
+    EXPECT_TRUE(sps.getAoASensorVotingResult().sensors_in_agreement);
+    EXPECT_TRUE(sps.getStickPusherStatus().active);
+}
+
+TEST(ARINC429AoASPSFlowTest, AoADisagreementCannotAuthorizePredictivePusher) {
+    RecordProperty("requirements", "PR-SP-05 VR-SP-02");
+    ap::AircraftConfiguration configuration;
+    configuration.stall_params.base_stall_aoa_deg = 14.0;
+
+    ap::StandardSPS sps(configuration);
+    sps.setHardwareRequiredAtStartup(false);
+    sps.setStallAoA(15.0);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    auto state = makeMeasuredAoAState(14.0);
+    state.mach_number = 1.0;
+    state.load_factor_g = 6.0;
+    setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", 8.0);
+    setPhysicalAoAProbe(state, 1, "AOA_PROBE_B", 14.0);
+
+    ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+    EXPECT_FALSE(sps.getAoASensorVotingResult().sensors_in_agreement);
+    EXPECT_GE(sps.getState(), ap::StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps.getStickShakerStatus().active);
+    EXPECT_FALSE(sps.getStickPusherStatus().active);
+}
+
+TEST(ARINC429AoASPSFlowTest, StaleOrSyntheticAoACannotAuthorizeCorrectivePusher) {
+    const auto check_unavailable_measurement = [](bool synthetic) {
+        ap::AircraftConfiguration configuration;
+        configuration.stall_params.base_stall_aoa_deg = 14.0;
+
+        ap::StandardSPS sps(configuration);
+        sps.setHardwareRequiredAtStartup(false);
+        sps.setStallAoA(15.0);
+        ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+        auto state = makeMeasuredAoAState(18.0);
+        if (synthetic) {
+            state.sensor_status.aoa_computed_valid = true;
+            state.sensor_status.updateAggregateStatus();
+        } else {
+            setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", 18.0);
+            setPhysicalAoAProbe(state, 1, "AOA_PROBE_B", 18.0);
+            state.sensor_status.aoa_primary_timestamp =
+                state.sensor_status.aoa_secondary_timestamp = state.timestamp - 1s;
+        }
+
+        state.timestamp -= 20ms;
+        ASSERT_EQ(sps.update(state), StatusCode::OK);
+        state.timestamp += 20ms;
+        ASSERT_EQ(sps.update(state), StatusCode::OK);
+        EXPECT_FALSE(sps.getStickPusherStatus().active);
+    };
+
+    check_unavailable_measurement(true);
+    check_unavailable_measurement(false);
+}
+
+TEST(ARINC429AoASPSFlowTest, PredictivePitchDownBiasRequiresConfiguredMeasuredMargin) {
+    RecordProperty("requirements", "PR-SP-05 VR-SP-02");
+    ap::AircraftConfiguration configuration;
+    configuration.stall_params.base_stall_aoa_deg = 14.0;
+
+    PredictiveTestSPS sps(configuration);
+    sps.setHardwareRequiredAtStartup(false);
+    sps.setStallAoA(11.0);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+
+    auto state = makeMeasuredAoAState(8.0);
+    setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", 8.0);
+    setPhysicalAoAProbe(state, 1, "AOA_PROBE_B", 8.0);
+    ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+
+    sps.forcePrediction(1.0);
+    ap::ControlCommands commands;
+    commands.elevator = 0.0;
+    EXPECT_DOUBLE_EQ(sps.protectCommands(commands).elevator, 0.0);
+
+    commands.elevator = -0.5;
+    const double pitch_up_limited = sps.protectCommands(commands).elevator;
+    EXPECT_LT(pitch_up_limited, 0.0);
+    EXPECT_GT(pitch_up_limited, -0.5);
+}
+
+TEST(ARINC429AoASPSFlowTest, OnlyTheAgreeingProbePairCanAuthorizeCorrection) {
+    RecordProperty("requirements", "PR-SP-03 PR-SP-05 SR-SP-05");
+    for (const bool critical : {false, true}) {
+        SCOPED_TRACE(critical);
+        ap::StandardSPS sps(ap::AircraftConfiguration{});
+        ASSERT_NO_FATAL_FAILURE(initializeSps(sps));
+        const double pair = critical ? 16.0 : 12.0;
+        auto state = makeMeasuredAoAState(pair);
+        setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", critical ? 8.0 : 20.0);
+        setPhysicalAoAProbe(state, 1, "AOA_PROBE_B", pair);
+        setPhysicalAoAProbe(state, 2, "AOA_PROBE_C", pair);
+        ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+        const auto vote = sps.getAoASensorVotingResult();
+        EXPECT_FALSE(vote.sensors_in_agreement);
+        EXPECT_DOUBLE_EQ(vote.minimum_agreeing_aoa_deg, pair);
+        EXPECT_FALSE(vote.primary_contributed);
+        EXPECT_TRUE(vote.secondary_contributed);
+        EXPECT_TRUE(vote.tertiary_contributed);
+        EXPECT_EQ(sps.getStickPusherStatus().active, critical);
+    }
 }

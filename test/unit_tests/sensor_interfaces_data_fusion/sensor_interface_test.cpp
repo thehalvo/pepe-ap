@@ -761,6 +761,42 @@ TEST(DataFusionManagerDefaultConfigurationTest, RedundantFiltersUseTheSameMeasur
     EXPECT_DOUBLE_EQ(first.getFilteredState().attitude.yaw, second.getFilteredState().attitude.yaw);
 }
 
+TEST(DataFusionManagerDefaultConfigurationTest, BothFiltersPublishCurrentStallScheduleInputs) {
+    RecordProperty("requirements", "IR-FEP-05 PR-SP-01 PR-SP-06");
+    DataFusionManager manager;
+    ASSERT_EQ(manager.addFilter(std::make_unique<KalmanFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.addFilter(std::make_unique<ComplementaryFilter>()), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto first = now - std::chrono::milliseconds(20);
+    auto primary = makeIndependentInput("PRIMARY", 3.0, first);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, first);
+    primary.physical_aoa_sensor_id = "LEFT";
+    secondary.physical_aoa_sensor_id = "RIGHT";
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+
+    primary = makeIndependentInput("PRIMARY", 3.0, now);
+    secondary = makeIndependentInput("SECONDARY", 3.0, now);
+    primary.physical_aoa_sensor_id = "LEFT";
+    secondary.physical_aoa_sensor_id = "RIGHT";
+    for (auto* input : {&primary, &secondary}) {
+        auto& state = input->sensor_data.state;
+        state.mach_number = 0.6;
+        state.center_of_gravity_pct = state.cg_mac = 28.0;
+        state.weight_kg = 60000.0;
+        state.weight_lbs = state.weight_kg * 2.20462;
+    }
+    ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);
+    const auto publication = manager.getLatestPublishedState();
+    ASSERT_TRUE(publication);
+    EXPECT_DOUBLE_EQ(publication->state.mach_number, 0.6);
+    EXPECT_DOUBLE_EQ(publication->state.center_of_gravity_pct, 28.0);
+    EXPECT_DOUBLE_EQ(publication->state.cg_mac, 28.0);
+    EXPECT_DOUBLE_EQ(publication->state.weight_kg, 60000.0);
+    EXPECT_DOUBLE_EQ(publication->state.weight_lbs, 60000.0 * 2.20462);
+}
+
 TEST(DataFusionManagerDefaultConfigurationTest, PublishesCorrectedHeadingFromRealFiltersAcrossWraparound) {
     RecordProperty("requirements", "PR-SIF-07 FR-SIF-05 FR-SIF-08");
     DataFusionManager manager;

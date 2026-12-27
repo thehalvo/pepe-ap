@@ -130,6 +130,9 @@ struct AoASensorVotingResult {
     bool sensors_in_agreement = true;    // All valid sensors agree within threshold
     double max_disagreement_deg = 0.0;   // Maximum disagreement between sensors
 
+    // The lowest reading in the agreeing set bounds corrective authority.
+    double minimum_agreeing_aoa_deg = std::numeric_limits<double>::quiet_NaN();
+
     // Fault detection
     bool fault_detected = false;         // Sensor fault was detected
     std::string fault_description;       // Description of detected fault
@@ -357,6 +360,9 @@ public:
      * @return Status code indicating success or failure
      */
     virtual StatusCode update(const AircraftState& state) = 0;
+
+    // Revoke corrective authority without fabricating a sensor sample.
+    virtual StatusCode invalidateAoAInput() = 0;
     
     /**
      * @brief Apply stall protection to control commands
@@ -622,6 +628,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode update(const AircraftState& state) override;
+    StatusCode invalidateAoAInput() override;
+
     
     /**
      * @brief Apply stall protection to control commands
@@ -1327,7 +1335,9 @@ protected:
      */
     bool enforceWarningTiming(const AircraftState& state);
     
-    void recordPusherTimingViolation(const AircraftState& state);
+    void updatePusherEvidence(double critical_aoa, TimePoint now);
+    bool isCriticalPusherCommandEligible() const;
+    void recordPusherTimingViolation();
     
     /**
      * @brief Enforce 2°/second AoA reduction rate for stick pusher
@@ -1483,10 +1493,13 @@ protected:
     mutable std::chrono::steady_clock::time_point warning_start_time_;
     mutable bool warning_duration_tracked_;
     
-    // Critical AoA exceedance tracking for 1-second stick pusher requirement
-    mutable std::chrono::steady_clock::time_point critical_aoa_start_time_;
-    mutable bool critical_aoa_tracked_;
-    
+    struct PusherEvidence {
+        TimePoint first_critical_sample{};
+        TimePoint latest_sample{};
+        double measured_aoa_deg = 0.0;
+        bool timing_violation_reported = false;
+    } pusher_evidence_;
+
     // Timing enforcement parameters
     static constexpr double MIN_WARNING_MARGIN_KNOTS = 5.0;  // 5-knot margin requirement
     static constexpr double MIN_WARNING_DURATION_SEC = 3.0;   // Three second warning requirement
@@ -1808,13 +1821,8 @@ private:
      */
     AoASensorVotingResult performAoASensorVoting(const AircraftState& state);
 
-    /**
-     * @brief Validate AoA sensor cross-check between sensors
-     * @requirement [SR-SIF-06] Sensor voting logic for redundant sensor inputs
-     * @param state Current aircraft state
-     * @return true if sensors pass cross-check validation
-     */
-    bool validateAoASensorCrossCheck(const AircraftState& state) const;
+    bool validateAoASensorCrossCheck(const std::vector<SensorMeasurement>& measurements,
+                                     AoASensorVotingResult& result) const;
 
     /**
      * @brief Build sensor measurements from aircraft state for voting

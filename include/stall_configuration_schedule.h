@@ -2,6 +2,8 @@
 #define STALL_CONFIGURATION_SCHEDULE_H
 
 #include "aircraft_configuration.h"
+#include "aircraft_state_publisher.h"
+#include <algorithm>
 #include <cmath>
 
 namespace ap {
@@ -79,6 +81,86 @@ inline StallConfigurationData getStallConfigurationData(
     }
 
     return *best_match;
+}
+
+inline StallConfigurationData getConservativeStallWarningData(
+    const StallProtectionParameters& stall_parameters) {
+    StallConfigurationData conservative{
+        0.0,
+        false,
+        stall_parameters.base_stall_aoa_deg,
+        1.0,
+        stall_parameters.warning_margin_deg,
+        stall_parameters.protection_margin_deg,
+        1.0};
+
+    double conservative_warning_aoa =
+        conservative.stall_aoa_deg - conservative.warning_margin_deg;
+    for (const StallConfigurationData& configuration :
+         stall_parameters.configuration_schedule) {
+        if (!std::isfinite(configuration.stall_aoa_deg) ||
+            !std::isfinite(configuration.warning_margin_deg)) {
+            continue;
+        }
+
+        const double configuration_warning_aoa =
+            configuration.stall_aoa_deg - configuration.warning_margin_deg;
+        if (configuration_warning_aoa < conservative_warning_aoa) {
+            conservative_warning_aoa = configuration_warning_aoa;
+            conservative.stall_aoa_deg = configuration.stall_aoa_deg;
+            conservative.warning_margin_deg = configuration.warning_margin_deg;
+        }
+    }
+    return conservative;
+}
+
+inline bool hasValidMeasuredAircraftConfiguration(
+    const AircraftState& state,
+    const StallProtectionParameters& stall_parameters) {
+    if (!std::isfinite(state.flap_position_deg) || state.flap_position_deg < 0.0) {
+        return false;
+    }
+
+    if (state.aircraft_configuration_required) {
+        const auto timestamp_difference =
+            state.timestamp - state.aircraft_configuration_timestamp;
+        const auto configuration_age = timestamp_difference < TimePoint::duration::zero()
+            ? -timestamp_difference
+            : timestamp_difference;
+        if (!state.aircraft_configuration_valid ||
+            state.aircraft_configuration_timestamp == TimePoint{} ||
+            state.timestamp == TimePoint{} ||
+            configuration_age >= AircraftStatePublisher::maximum_control_state_age) {
+            return false;
+        }
+    }
+
+    double max_scheduled_flap_position = 0.0;
+    for (const StallConfigurationData& configuration :
+         stall_parameters.configuration_schedule) {
+        if (std::isfinite(configuration.flap_position)) {
+            max_scheduled_flap_position = std::max(
+                max_scheduled_flap_position, configuration.flap_position);
+        }
+    }
+    return state.flap_position_deg <= max_scheduled_flap_position;
+}
+
+inline StallConfigurationData getStallConfigurationDataForState(
+    const AircraftState& state,
+    const StallProtectionParameters& stall_parameters) {
+    if (!hasValidMeasuredAircraftConfiguration(state, stall_parameters)) {
+        StallConfigurationData fallback =
+            getConservativeStallWarningData(stall_parameters);
+        fallback.flap_position = state.flap_position_deg;
+        fallback.gear_extended = state.gear_extended || state.gear_down;
+        return fallback;
+    }
+
+    return getStallConfigurationData(
+        state.flap_position_deg,
+        state.gear_extended || state.gear_down,
+        stall_parameters);
 }
 
 }

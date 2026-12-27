@@ -110,6 +110,12 @@ StatusCode ComplementaryFilter::update(const SensorData& sensor_data) {
     filtered_state_.sideslip_angle = alpha_ * filtered_state_.sideslip_angle + (1.0 - alpha_) * sensor_data.state.sideslip_angle;
     arinc429_aircraft_configuration::copyConfiguration(
         sensor_data.state, filtered_state_);
+    // Keep the stall schedule inputs together with the latest configuration.
+    filtered_state_.mach_number = sensor_data.state.mach_number;
+    filtered_state_.weight_kg = sensor_data.state.weight_kg;
+    filtered_state_.weight_lbs = sensor_data.state.weight_lbs;
+    filtered_state_.center_of_gravity_pct = sensor_data.state.center_of_gravity_pct;
+    filtered_state_.cg_mac = sensor_data.state.cg_mac;
     filtered_state_.timestamp = sensor_data.timestamp;
     
     return StatusCode::OK;

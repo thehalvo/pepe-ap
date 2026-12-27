@@ -79,6 +79,25 @@ protected:
         dangerous_commands_.aileron = 0.7;    // Strong bank
     }
 
+    void submitCriticalMeasurements(AircraftState& state) {
+        state.control_column_position = 0.0;
+        auto& status = state.sensor_status;
+        status.aoa_primary_sensor_id = "LEFT";
+        status.aoa_secondary_sensor_id = "RIGHT";
+        status.aoa_primary_valid = status.aoa_secondary_valid = true;
+        status.aoa_primary_reading_available = status.aoa_secondary_reading_available = true;
+        status.aoa_primary_deg = status.aoa_secondary_deg = state.angle_of_attack;
+        for (int i = 0; i < 2; ++i) {
+            state.timestamp = std::chrono::steady_clock::now();
+            status.aoa_primary_timestamp = status.aoa_secondary_timestamp = state.timestamp;
+            ASSERT_EQ(sps->update(state), StatusCode::OK);
+            if (i == 0) {
+                ASSERT_FALSE(sps->getStickPusherStatus().active);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        }
+    }
+
     void markAoASensorsUnavailable(AircraftState& state) {
         state.sensor_status.aoa_primary_valid = false;
         state.sensor_status.aoa_secondary_valid = false;
@@ -385,7 +404,7 @@ TEST_F(FEPStallProtectionIntegrationTest, FEPStallProtectionCoordination) {
     
     // Update both systems
     ASSERT_EQ(fep->update(severe_stall_state), StatusCode::OK);
-    ASSERT_EQ(sps->update(severe_stall_state), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(submitCriticalMeasurements(severe_stall_state));
     
     EXPECT_GE(static_cast<int>(sps->getState()),
               static_cast<int>(StallProtectionState::STALL_PROTECTION))
@@ -497,13 +516,16 @@ TEST_F(FEPStallProtectionIntegrationTest, StallDetection) {
     EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
     EXPECT_TRUE(sps->getStickShakerStatus().active);
     
-    // Progress to stall protection (stick pusher)
+    // Protection limits pitch before a measured stall can qualify the pusher.
     AircraftState protection_state = normal_state_;
     protection_state.angle_of_attack =
         config_.stall_params.base_stall_aoa_deg -
         config_.stall_params.protection_margin_deg + 0.25;
     ASSERT_EQ(sps->update(protection_state), StatusCode::OK);
     EXPECT_EQ(sps->getState(), StallProtectionState::STALL_PROTECTION);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    protection_state.angle_of_attack = config_.stall_params.base_stall_aoa_deg + 1.0;
+    ASSERT_NO_FATAL_FAILURE(submitCriticalMeasurements(protection_state));
     EXPECT_TRUE(sps->getStickPusherStatus().active);
 }
 
@@ -522,7 +544,7 @@ TEST_F(FEPStallProtectionIntegrationTest, StickPusherTiming) {
     auto start_time = std::chrono::steady_clock::now();
     
     // Update stall protection
-    ASSERT_EQ(sps->update(severe_stall_state), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(submitCriticalMeasurements(severe_stall_state));
     
     // Check if stick pusher was activated and when
     StickPusherStatus pusher = sps->getStickPusherStatus();
@@ -535,7 +557,8 @@ TEST_F(FEPStallProtectionIntegrationTest, StickPusherTiming) {
         pusher.start_time - start_time).count();
     
     // Requirement 5.2: Stick pusher shall activate within 1 second of sustained critical AoA
-    EXPECT_LT(activation_time, 1000) 
+    EXPECT_GE(activation_time, 20);
+    EXPECT_LT(activation_time, 1000)
         << "Stick pusher activation took " << activation_time << "ms, exceeding 1000ms requirement";
     
     // Verify that the stick pusher command significantly affects control
@@ -1204,10 +1227,9 @@ TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
     critical_stall_state.angle_of_attack = 18.0;  // Well beyond stall
     
     auto pusher_test_start = std::chrono::steady_clock::now();
-    ASSERT_EQ(sps->update(critical_stall_state), StatusCode::OK);
-    
-    // Check if pusher activated within 1 second
-    if (sps->getState() == StallProtectionState::STALL_PROTECTION) {
+    ASSERT_NO_FATAL_FAILURE(submitCriticalMeasurements(critical_stall_state));
+    ASSERT_GE(sps->getState(), StallProtectionState::STALL_PROTECTION);
+    {
         StickPusherStatus pusher = sps->getStickPusherStatus();
         EXPECT_TRUE(pusher.active) << "Stick pusher not active in critical stall";
         

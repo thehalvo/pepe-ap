@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "afd_sps_coordinator.h"
 #include "afdm_fcc_command_interface.h"
 #include "autopilot_flight_director.h"
 #include "flight_control_computer.h"
@@ -139,4 +140,39 @@ TEST_F(SPSAutopilotInterfaceTest, DetectsCommandInterfaceMismatch) {
     EXPECT_EQ(adapter_->notifyOverrideActivation(
                   SPSOverrideAuthority::PITCH_OVERRIDE, -0.25),
               StatusCode::NOT_CONFIGURED);
+}
+
+TEST_F(SPSAutopilotInterfaceTest, CoordinatorWaitsForPusherBeforeDisconnecting) {
+    RecordProperty("requirements", "PR-SP-03 PR-SP-05 FR-SP-06");
+    class ReportedStallStatus final : public StandardSPS {
+    public:
+        using StandardSPS::StandardSPS;
+        StallProtectionState getState() const override { return classification; }
+        StickPusherStatus getStickPusherStatus() const override { return pusher; }
+
+        StallProtectionState classification = StallProtectionState::STALL_PROTECTION;
+        StickPusherStatus pusher{};
+    };
+
+    auto status = std::make_shared<ReportedStallStatus>(config_, nullptr);
+    auto framework = std::make_shared<CrossSystemCoordinationFramework>();
+    AFDSPSCoordinationModule coordinator(afdm_, status, framework);
+    ASSERT_EQ(coordinator.initialize(), StatusCode::OK);
+    ASSERT_EQ(submitCruiseState(), StatusCode::OK);
+    ASSERT_EQ(afdm_->requestModeChange(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
+    for (const auto classification : {StallProtectionState::STALL_PROTECTION,
+                                      StallProtectionState::STALLED}) {
+        status->classification = classification;
+        ASSERT_EQ(coordinator.coordinate(AircraftState{}), StatusCode::OK);
+        EXPECT_EQ(afdm_->getCurrentMode(), AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_EQ(coordinator.getMetrics().at("pusher_disengagements"), 0.0);
+        EXPECT_FALSE(coordinator.isModeDegradationActive());
+    }
+
+    status->pusher.active = true;
+    ASSERT_EQ(coordinator.coordinate(AircraftState{}), StatusCode::OK);
+    EXPECT_EQ(afdm_->getCurrentMode(), AutopilotMode::NONE);
+    ASSERT_EQ(coordinator.coordinate(AircraftState{}), StatusCode::OK);
+    EXPECT_EQ(coordinator.getMetrics().at("pusher_disengagements"), 1.0);
 }

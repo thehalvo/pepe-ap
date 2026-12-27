@@ -89,6 +89,7 @@ protected:
         commands.aileron = aileron;
         commands.throttle = throttle;
         commands.rudder = 0.0;
+        commands.valid = true;
         return commands;
     }
 
@@ -231,13 +232,14 @@ TEST_F(SPSReversionaryBehaviorTest, ModeOverrideLogic) {
     EXPECT_NE(decision.target_mode, AutopilotMode::VNAV); // Should change from VNAV
     EXPECT_FALSE(decision.immediate_action); // Not immediate for warning
 
-    // Test stick pusher override
+    // A complex mode can be unsafe even before pusher engagement.
     event.new_state = StallProtectionState::STALL_PROTECTION;
     decision = override_manager_->processReversionaryEvent(event, state);
 
     EXPECT_TRUE(decision.override_required);
     EXPECT_EQ(decision.target_mode, AutopilotMode::NONE); // Should disengage
     EXPECT_TRUE(decision.immediate_action);
+    EXPECT_EQ(decision.reason.find("Stick pusher active"), std::string::npos);
 }
 
 /**
@@ -248,11 +250,10 @@ TEST_F(SPSReversionaryBehaviorTest, CommandBlending) {
     AircraftState state = createTestState(60.0, 14.0, 3000.0);
     sps_->update(state);
 
-    // Autopilot commands (nose down)
-    ControlCommands autopilot_cmd = createControlCommands(-0.3, 0.0, 0.7);
+    // A warning limits the autopilot pitch up command.
+    ControlCommands autopilot_cmd = createControlCommands(-0.6, 0.0, 0.7);
 
-    // SPS commands (nose down more aggressive)
-    ControlCommands sps_cmd = createControlCommands(-0.6, 0.0, 0.9);
+    ControlCommands sps_cmd = createControlCommands(-0.3, 0.0, 0.9);
 
     // Pilot input (minimal)
     ControlCommands pilot_input = createControlCommands(-0.1, 0.0, 0.5);
@@ -268,8 +269,8 @@ TEST_F(SPSReversionaryBehaviorTest, CommandBlending) {
     EXPECT_NE(blended.elevator, sps_cmd.elevator);
 
     // Should be between autopilot and SPS commands
-    EXPECT_LE(blended.elevator, autopilot_cmd.elevator); // More nose down
-    EXPECT_GE(blended.elevator, sps_cmd.elevator);
+    EXPECT_GT(blended.elevator, autopilot_cmd.elevator);
+    EXPECT_LT(blended.elevator, sps_cmd.elevator);
 }
 
 /**
@@ -346,21 +347,52 @@ TEST_F(SPSReversionaryBehaviorTest, StickPusherOverride) {
     ASSERT_EQ(submitState(FlightPhase::APPROACH, 500.0), StatusCode::OK);
     ASSERT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
 
-    // Critical AoA for pusher
+    RecordProperty("requirements", "PR-SP-03 PR-SP-05 FR-SP-06");
     AircraftState state = createTestState(50.0, 17.5, 500.0);
     sps_->setStallAoA(18.0);
-    sps_->setProtectionMargin(1.0); // Pusher at 17°
-    sps_->update(state);
+    sps_->setProtectionMargin(1.0);
+    const auto neutral = createControlCommands(0.0, 0.0, 0.5);
+    const auto corrective = createControlCommands(0.65, 0.0, 0.8);
+    auto& sensors = state.sensor_status;
+    sensors.aoa_primary_sensor_id = "LEFT";
+    sensors.aoa_secondary_sensor_id = "RIGHT";
+    sensors.aoa_primary_reading_available = sensors.aoa_secondary_reading_available = true;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(70);
+    const auto measure = [&](int elapsed_ms, double aoa, const ControlCommands& pilot) {
+        state.timestamp = start + std::chrono::milliseconds(elapsed_ms);
+        state.control_column_position = pilot.elevator;
+        state.angle_of_attack = sensors.aoa_primary_deg = sensors.aoa_secondary_deg = aoa;
+        sensors.aoa_primary_timestamp = sensors.aoa_secondary_timestamp = state.timestamp;
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
+        ASSERT_EQ(coordinator_->coordinate(state, pilot), StatusCode::OK);
+    };
 
+    ASSERT_NO_FATAL_FAILURE(measure(0, 17.5, neutral));
     EXPECT_EQ(sps_->getState(), StallProtectionState::STALL_PROTECTION);
+    EXPECT_FALSE(coordinator_->getCurrentState().stick_pusher_override);
+    ASSERT_NO_FATAL_FAILURE(measure(20, 18.5, neutral));
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALLED);
+    EXPECT_FALSE(coordinator_->getCurrentState().stick_pusher_override);
+    auto commands = coordinator_->applyReversionaryBehavior(neutral, corrective, neutral);
+    EXPECT_DOUBLE_EQ(commands.elevator, neutral.elevator);
+    EXPECT_DOUBLE_EQ(commands.throttle, neutral.throttle);
 
-    // Coordinate
-    coordinator_->coordinate(state, createControlCommands(0.0, 0.0, 0.5));
-
-    // Check full override
-    auto rev_state = coordinator_->getCurrentState();
+    ASSERT_NO_FATAL_FAILURE(measure(40, 18.5, neutral));
+    ASSERT_TRUE(sps_->getStickPusherStatus().active);
+    const auto rev_state = coordinator_->getCurrentState();
     EXPECT_TRUE(rev_state.stick_pusher_override);
-    EXPECT_GT(rev_state.sps_blend_factor, 0.8); // Nearly full SPS authority
+    EXPECT_GT(rev_state.sps_blend_factor, 0.8);
+    commands = coordinator_->applyReversionaryBehavior(neutral, corrective, neutral);
+    EXPECT_DOUBLE_EQ(commands.elevator, corrective.elevator);
+    EXPECT_GT(commands.throttle, neutral.throttle);
+
+    const auto pilot = createControlCommands(0.2, 0.0, 0.5);
+    commands = coordinator_->applyReversionaryBehavior(neutral, corrective, pilot);
+    EXPECT_DOUBLE_EQ(commands.throttle, neutral.throttle);
+    EXPECT_LE(commands.elevator, pilot.elevator);
+    ASSERT_NO_FATAL_FAILURE(measure(60, 18.5, pilot));
+    EXPECT_FALSE(sps_->getStickPusherStatus().active);
+    EXPECT_FALSE(coordinator_->getCurrentState().stick_pusher_override);
 
     // Should get pilot alert
     EXPECT_TRUE(pilot_alert_received_);

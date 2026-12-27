@@ -26,6 +26,7 @@
 #include "flight_envelope_protection.h"
 #include "aircraft_state_publisher.h"
 #include "flight_envelope_calculator.h"
+#include "stall_configuration_schedule.h"
 #include "fep_display_status_builder.h"
 #include "fep_monitor_warnings.h"
 #include "fep_warning_coordinator.h"
@@ -927,6 +928,71 @@ TEST_F(FlightEnvelopeProtectionTest, CriticalAoALimitsBoundCommandsAtTheBoundary
     ASSERT_NE(aoa_limit, limits.end());
     EXPECT_DOUBLE_EQ(8.0, aoa_limit->hard_limit);
     EXPECT_DOUBLE_EQ(7.0, aoa_limit->soft_limit);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, FEPShakerUsesSharedMeasuredConfigurationWarningThreshold) {
+    RecordProperty("requirements", "PR-SP-01 PR-SP-06 FR-FEP-02");
+    AircraftConfiguration config;
+    StandardWarningSystem warning_system;
+    ASSERT_EQ(StatusCode::OK, warning_system.initialize());
+    auto stick_shaker = std::make_shared<StickShaker>();
+    StandardFEP measured_fep(config, &warning_system, {}, stick_shaker);
+    ASSERT_EQ(StatusCode::OK, measured_fep.initialize());
+    measured_fep.setDynamicMarginsEnabled(false);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 170.0;
+    state.flap_position_deg = 30.0;
+    state.gear_down = true;
+    state.aircraft_configuration_required = true;
+    state.aircraft_configuration_valid = true;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.aircraft_configuration_timestamp = state.timestamp;
+    const StallConfigurationData schedule =
+        getStallConfigurationDataForState(state, config.stall_params);
+    FlightEnvelopeCalculator calculator(config);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator.initialize());
+    const DynamicEnvelopeLimits dynamic_limits = calculator.calculateLimits(state);
+    ASSERT_NEAR(dynamic_limits.critical_stall_aoa - schedule.warning_margin_deg,
+                dynamic_limits.stick_shaker_aoa, 1.0e-9);
+
+    state.angle_of_attack = dynamic_limits.stick_shaker_aoa - 0.01;
+    ASSERT_EQ(StatusCode::OK, measured_fep.update(state));
+    auto envelope_limits = measured_fep.getLimits();
+    auto aoa_limit = std::find_if(envelope_limits.begin(), envelope_limits.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(aoa_limit, envelope_limits.end());
+    EXPECT_TRUE(aoa_limit->approaching);
+    EXPECT_FALSE(stick_shaker->hasRequest(StickShaker::RequestSource::FEP));
+
+    state.angle_of_attack = dynamic_limits.stick_shaker_aoa;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.aircraft_configuration_timestamp = state.timestamp;
+    ASSERT_EQ(StatusCode::OK, measured_fep.update(state));
+    EXPECT_TRUE(stick_shaker->hasRequest(StickShaker::RequestSource::FEP));
+    EXPECT_GE(stick_shaker->getRequestedIntensity(StickShaker::RequestSource::FEP), 0.5);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, FEPShakerUsesConservativeWarningWhenRequiredConfigurationIsUnavailable) {
+    RecordProperty("requirements", "PR-SP-01 PR-SP-06");
+    AircraftConfiguration config;
+    StandardWarningSystem warning_system;
+    ASSERT_EQ(StatusCode::OK, warning_system.initialize());
+    auto stick_shaker = std::make_shared<StickShaker>();
+    StandardFEP measured_fep(config, &warning_system, {}, stick_shaker);
+    ASSERT_EQ(StatusCode::OK, measured_fep.initialize());
+    measured_fep.setDynamicMarginsEnabled(false);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 170.0;
+    state.aircraft_configuration_required = true;
+    state.aircraft_configuration_valid = false;
+    state.timestamp = std::chrono::steady_clock::now();
+    const StallConfigurationData fallback =
+        getStallConfigurationDataForState(state, config.stall_params);
+    state.angle_of_attack = fallback.stall_aoa_deg - fallback.warning_margin_deg;
+    ASSERT_EQ(StatusCode::OK, measured_fep.update(state));
+    EXPECT_TRUE(stick_shaker->hasRequest(StickShaker::RequestSource::FEP));
 }
 
 // Test combined AoA accuracy and VMO overspeed prevention

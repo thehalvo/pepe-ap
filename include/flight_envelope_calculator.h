@@ -205,7 +205,6 @@ public:
      */
     Knots calculateCornerSpeed(double weight_kg, Feet altitude_ft) const;
 
-private:
     /**
      * @brief Convert Mach number to indicated airspeed
      * @param mach Mach number
@@ -213,7 +212,8 @@ private:
      * @return Indicated airspeed in knots
      */
     Knots machToIAS(double mach, Feet altitude_ft) const;
-    
+
+private:
     /**
      * @brief Calculate air density ratio for altitude (ISA standard atmosphere)
      * @param altitude_ft Altitude in feet

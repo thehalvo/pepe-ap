@@ -288,10 +288,31 @@ static SensorData createAoAProtectionSample(double angle_of_attack) {
     aoa_status.aoa_secondary_sensor_id = "AOA_RIGHT";
     aoa_status.aoa_primary_deg = angle_of_attack;
     aoa_status.aoa_secondary_deg = angle_of_attack;
+    aoa_status.aoa_primary_timestamp = sensor_data.state.timestamp;
+    aoa_status.aoa_secondary_timestamp = sensor_data.state.timestamp;
     aoa_status.any_aoa_valid = true;
     aoa_status.all_aoa_invalid = false;
     aoa_status.any_airspeed_valid = true;
     return sensor_data;
+}
+
+static void refreshAoAProtectionSample(SensorData& sensor_data, TimePoint sample_time) {
+    sensor_data.timestamp = sample_time;
+    sensor_data.state.timestamp = sample_time;
+    sensor_data.state.oldest_contributing_sample = sample_time;
+    auto& aoa_status = sensor_data.state.sensor_status;
+    aoa_status.aoa_primary_valid = true;
+    aoa_status.aoa_secondary_valid = true;
+    aoa_status.aoa_primary_reading_available = true;
+    aoa_status.aoa_secondary_reading_available = true;
+    aoa_status.aoa_primary_sensor_id = "AOA_LEFT";
+    aoa_status.aoa_secondary_sensor_id = "AOA_RIGHT";
+    aoa_status.aoa_primary_deg = sensor_data.state.angle_of_attack;
+    aoa_status.aoa_secondary_deg = sensor_data.state.angle_of_attack;
+    aoa_status.aoa_primary_timestamp = sample_time;
+    aoa_status.aoa_secondary_timestamp = sample_time;
+    aoa_status.any_aoa_valid = true;
+    aoa_status.all_aoa_invalid = false;
 }
 
 static AircraftState createBankAndStallProtectionState(double bank_angle) {
@@ -533,6 +554,43 @@ static void expectAileronsCorrectTowardLevel(
     EXPECT_EQ(links[ControlSurfaceType::AILERON_RIGHT], 3U);
 }
 
+TEST(FCCProtectionActuatorPathTest, PusherRequiresCurrentElevatorInputAndReleasesForPilotCorrection) {
+    RecordProperty("requirements", "PR-SP-03 FR-FCC-06 SR-SP-07");
+    FlightControlComputer fcc(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    auto sps = std::make_shared<StandardSPS>(AircraftConfiguration{});
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+    fcc.setSPS(sps);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    auto sample = createAoAProtectionSample(18.0);
+    refreshAoAProtectionSample(sample, std::chrono::steady_clock::now());
+    ASSERT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+
+    const auto observe = [&](const ControlCommands* input, bool expected_active) {
+        const double baseline = sps->getPerformanceMetrics().at("total_updates");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        do {
+            if (input) ASSERT_EQ(fcc.setPilotInputs(*input), StatusCode::OK);
+            refreshAoAProtectionSample(sample, std::chrono::steady_clock::now());
+            ASSERT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (sps->getPerformanceMetrics().at("total_updates") < baseline + 5.0 &&
+                 std::chrono::steady_clock::now() < deadline);
+        ASSERT_GE(sps->getPerformanceMetrics().at("total_updates"), baseline + 5.0);
+        EXPECT_TRUE(sps->getStickShakerStatus().active);
+        EXPECT_EQ(sps->getStickPusherStatus().active, expected_active);
+    };
+    ControlCommands neutral{};
+    ControlCommands correcting{};
+    correcting.elevator = 0.2;
+    observe(nullptr, false);
+    observe(&correcting, false);
+    observe(&neutral, true);
+    observe(&correcting, false);
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+}
+
 TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElevatorPaths) {
     RecordProperty("requirements", "SR-FCC-04 SR-FCC-05 IR-FCC-02 FR-SP-04 FR-SP-05 FR-SP-07 PR-SP-03");
     const auto run_at_aoa = [](double angle_of_attack) {
@@ -559,10 +617,13 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
         ASSERT_NE(actuator_manager, nullptr);
 
         SensorData sensor_data = createAoAProtectionSample(angle_of_attack);
-        sensor_data.timestamp = std::chrono::steady_clock::now();
-        sensor_data.state.timestamp = sensor_data.timestamp;
+        refreshAoAProtectionSample(sensor_data, std::chrono::steady_clock::now());
         ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
         const auto exceedance_time = sensor_data.timestamp;
+        ControlCommands neutral_pilot_input;
+        neutral_pilot_input.elevator = 0.0;
+        neutral_pilot_input.valid = true;
+        ASSERT_EQ(fcc->setPilotInputs(neutral_pilot_input), StatusCode::OK);
         ASSERT_EQ(fcc->start(), StatusCode::OK);
 
         const auto await_protection = [&](uint32_t expected_channels) {
@@ -570,8 +631,9 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
             FCCActuatorDelivery delivery;
             DisplayStatusData status;
             do {
-                sensor_data.timestamp = std::chrono::steady_clock::now();
-                sensor_data.state.timestamp = sensor_data.timestamp;
+                refreshAoAProtectionSample(
+                    sensor_data, std::chrono::steady_clock::now());
+                ASSERT_EQ(fcc->setPilotInputs(neutral_pilot_input), StatusCode::OK);
                 ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
                 delivery = fcc->getActuatorDelivery();
                 status = fcc->getCurrentDisplayStatus();
@@ -653,10 +715,11 @@ TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAActivatesShakerWithoutFEPO
 
     auto sensor_data = createAoAProtectionSample(21.0);
     const auto onset = std::chrono::steady_clock::now();
-    sensor_data.timestamp = onset;
-    sensor_data.state.timestamp = onset;
-    sensor_data.state.sensor_status.aoa_primary_timestamp = onset;
-    sensor_data.state.sensor_status.aoa_secondary_timestamp = onset;
+    refreshAoAProtectionSample(sensor_data, onset);
+    ControlCommands neutral_pilot_input;
+    neutral_pilot_input.elevator = 0.0;
+    neutral_pilot_input.valid = true;
+    ASSERT_EQ(fcc->setPilotInputs(neutral_pilot_input), StatusCode::OK);
     ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
     ASSERT_EQ(fcc->start(), StatusCode::OK);
 
@@ -673,6 +736,7 @@ TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAActivatesShakerWithoutFEPO
     EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
     EXPECT_TRUE(shaker.active);
     EXPECT_FALSE(shaker.activation_failed);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
     EXPECT_GE(shaker.start_time, onset);
     EXPECT_LE(shaker.start_time, deadline);
     EXPECT_EQ(fcc->stop(), StatusCode::OK);
@@ -919,8 +983,7 @@ static void checkConnectedBankRecovery(
     sensor_data.state.airspeed = 155.0;
     sensor_data.state.attitude.roll = bank_angle;
     sensor_data.state.bank_angle = bank_angle;
-    sensor_data.timestamp = std::chrono::steady_clock::now();
-    sensor_data.state.timestamp = sensor_data.timestamp;
+    refreshAoAProtectionSample(sensor_data, std::chrono::steady_clock::now());
     ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
     const auto onset = sensor_data.timestamp;
     ASSERT_EQ(fcc->start(), StatusCode::OK);
@@ -929,8 +992,7 @@ static void checkConnectedBankRecovery(
     FCCActuatorDelivery delivery;
     ControlCommands commands;
     do {
-        sensor_data.timestamp = std::chrono::steady_clock::now();
-        sensor_data.state.timestamp = sensor_data.timestamp;
+        refreshAoAProtectionSample(sensor_data, std::chrono::steady_clock::now());
         ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
         ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
         delivery = fcc->getActuatorDelivery();
@@ -1607,6 +1669,7 @@ TEST(FCCProtectionActuatorPathTest, StallAuralWarningsProgressAndClearWithBothFC
                                     StallProtectionState expected_state,
                                     const std::string& warning_id) {
         SCOPED_TRACE("AoA target " + std::to_string(target_aoa));
+        const auto initial_updates = sps->getPerformanceMetrics().at("total_updates");
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(7);
         do {
@@ -1656,9 +1719,16 @@ TEST(FCCProtectionActuatorPathTest, StallAuralWarningsProgressAndClearWithBothFC
                 return true;
             }
         } while (std::chrono::steady_clock::now() < deadline);
-        ADD_FAILURE() << "Aural stall warning did not reach expected state "
-                      << static_cast<int>(expected_state) << " at AoA " << target_aoa
-                      << "; actual state was " << static_cast<int>(sps->getState());
+        const auto watchdog = fcc->getWatchdogStatus();
+        const auto metrics = sps->getPerformanceMetrics();
+        ADD_FAILURE() << "Expected aural warning state " << static_cast<int>(expected_state)
+                      << " at AoA " << target_aoa << ", actual state " << static_cast<int>(sps->getState())
+                      << ", supplied AoA " << current_aoa << ", SPS margin " << sps->getAoAMargin()
+                      << ", SPS updates " << metrics.at("total_updates") - initial_updates
+                      << ", last SPS update ms " << metrics.at("last_update_time_ms")
+                      << ", missed watchdog deadlines " << watchdog.missed_deadline_count
+                      << ", FCC overruns " << fcc->getExecutionBudgetOverrunCount()
+                      << ", maximum overrun ms " << fcc->getMaximumExecutionBudgetOverrun();
         return false;
     };
 

@@ -401,6 +401,9 @@ bool FormalMarginValidator::validateMarginConsistency(
 // AoAReductionTracker implementation
 AoAReductionTracker::AoAReductionTracker()
     : tracking_active_(false),
+      rate_valid_(false),
+      start_time_{},
+      last_sample_time_{},
       initial_aoa_(0.0),
       target_rate_(0.0),
       current_aoa_(0.0),
@@ -412,8 +415,19 @@ AoAReductionTracker::AoAReductionTracker()
 }
 
 void AoAReductionTracker::startTracking(double initial_aoa, double target_rate) {
-    tracking_active_ = true;
-    start_time_ = std::chrono::steady_clock::now();
+    startTracking(initial_aoa, target_rate, std::chrono::steady_clock::now());
+}
+
+void AoAReductionTracker::startTracking(
+    double initial_aoa, double target_rate, TimePoint sample_time) {
+    tracking_active_ = std::isfinite(initial_aoa) &&
+                       initial_aoa >= -20.0 && initial_aoa <= 40.0 &&
+                       std::isfinite(target_rate) && target_rate > 0.0 &&
+                       sample_time != TimePoint{} &&
+                       sample_time <= std::chrono::steady_clock::now();
+    rate_valid_ = false;
+    start_time_ = sample_time;
+    last_sample_time_ = sample_time;
     initial_aoa_ = initial_aoa;
     current_aoa_ = initial_aoa;
     target_rate_ = target_rate;
@@ -423,6 +437,10 @@ void AoAReductionTracker::startTracking(double initial_aoa, double target_rate) 
     elevator_command_sum_ = 0.0;
     sample_count_ = 0;
     aoa_samples_.clear();
+
+    if (!tracking_active_) {
+        return;
+    }
     
     // Add initial sample
     AoASample initial_sample;
@@ -432,15 +450,38 @@ void AoAReductionTracker::startTracking(double initial_aoa, double target_rate) 
 }
 
 double AoAReductionTracker::updateTracking(double current_aoa, double elevator_command) {
-    if (!tracking_active_) return 0.0;
+    return updateTracking(current_aoa, elevator_command, std::chrono::steady_clock::now());
+}
+
+double AoAReductionTracker::updateTracking(
+    double current_aoa, double elevator_command, TimePoint sample_time) {
+    if (!tracking_active_) {
+        return achieved_rate_;
+    }
+
+    if (!std::isfinite(current_aoa) || current_aoa < -20.0 || current_aoa > 40.0 ||
+        !std::isfinite(elevator_command) || sample_time == TimePoint{} ||
+        sample_time > std::chrono::steady_clock::now()) {
+        invalidateRate(sample_time);
+        return achieved_rate_;
+    }
+
+    if (sample_time < last_sample_time_) {
+        invalidateRate(sample_time);
+        return achieved_rate_;
+    }
+    if (sample_time == last_sample_time_) {
+        return achieved_rate_;
+    }
     
     current_aoa_ = current_aoa;
-    elevator_command_sum_ += std::abs(elevator_command);
+    elevator_command_sum_ += std::abs(std::clamp(elevator_command, -1.0, 1.0));
     sample_count_++;
+    last_sample_time_ = sample_time;
     
     // Add new sample
     AoASample sample;
-    sample.timestamp = std::chrono::steady_clock::now();
+    sample.timestamp = sample_time;
     sample.aoa = current_aoa;
     aoa_samples_.push_back(sample);
     
@@ -466,8 +507,13 @@ double AoAReductionTracker::updateTracking(double current_aoa, double elevator_c
         double denominator = n * sum_t2 - sum_t * sum_t;
         
         if (std::abs(denominator) > 1e-6) {
-            achieved_rate_ = -(n * sum_t_aoa - sum_t * sum_aoa) / denominator;
-            max_achieved_rate_ = std::max(max_achieved_rate_, achieved_rate_);
+            const double measured_rate =
+                -(n * sum_t_aoa - sum_t * sum_aoa) / denominator;
+            if (std::isfinite(measured_rate)) {
+                achieved_rate_ = measured_rate;
+                max_achieved_rate_ = std::max(max_achieved_rate_, achieved_rate_);
+                rate_valid_ = true;
+            }
         }
     }
     
@@ -481,12 +527,14 @@ AoAReductionEvent AoAReductionTracker::completeTracking() {
     event.timestamp = start_time_;
     event.initial_aoa = initial_aoa_;
     event.target_reduction_rate = target_rate_;
-    event.achieved_reduction_rate = max_achieved_rate_;
+    event.achieved_reduction_rate = rate_valid_ ? achieved_rate_ : 0.0;
     
     auto end_time = std::chrono::steady_clock::now();
-    event.enforcement_duration_seconds = std::chrono::duration<double>(end_time - start_time_).count();
+    event.enforcement_duration_seconds = tracking_active_
+        ? std::chrono::duration<double>(end_time - start_time_).count()
+        : 0.0;
     
-    event.met_requirement = max_achieved_rate_ >= target_rate_;
+    event.met_requirement = tracking_active_ && rate_valid_ && achieved_rate_ >= target_rate_;
     event.elevator_command_applied = sample_count_ > 0 ? elevator_command_sum_ / sample_count_ : 0.0;
     
     tracking_active_ = false;
@@ -495,7 +543,22 @@ AoAReductionEvent AoAReductionTracker::completeTracking() {
 }
 
 bool AoAReductionTracker::isAchievingTargetRate() const {
-    return tracking_active_ && achieved_rate_ >= target_rate_;
+    return tracking_active_ && rate_valid_ && achieved_rate_ >= target_rate_;
+}
+
+bool AoAReductionTracker::hasValidRate() const {
+    return tracking_active_ && rate_valid_;
+}
+
+void AoAReductionTracker::invalidateRate(TimePoint sample_time) {
+    if (sample_time != TimePoint{} &&
+        sample_time <= std::chrono::steady_clock::now() &&
+        sample_time >= last_sample_time_) {
+        last_sample_time_ = sample_time;
+    }
+    rate_valid_ = false;
+    achieved_rate_ = 0.0;
+    aoa_samples_.clear();
 }
 
 std::map<std::string, double> AoAReductionTracker::getTrackingStatus() const {

@@ -199,6 +199,16 @@ TEST_F(StickPusherPitchReductionRateValidationTest, MinimumPitchReductionRateReq
     // Validate pitch reduction rate
     auto result = validator_->validateCondition(sps_.get(), nullptr, condition);
 
+    ASSERT_FALSE(result.samples.empty());
+    EXPECT_GE(result.pusher_activation_time_ms, 20.0);
+    EXPECT_LE(result.pusher_activation_time_ms, 1000.0);
+    EXPECT_FALSE(sps_->getStickPusherStatus().active);
+    const auto& first = result.samples.front();
+    const auto& last = result.samples.back();
+    const auto duration = std::chrono::duration<double>(last.timestamp - first.timestamp);
+    EXPECT_NEAR(result.average_aoa_reduction_rate,
+                (first.aoa_deg - last.aoa_deg) / duration.count(), 1e-9);
+
     // Print results for certification evidence
     std::cout << "PR-SP-04 Validation Results:" << std::endl;
     std::cout << "  Peak reduction rate: " << result.peak_pitch_reduction_rate << " deg/sec" << std::endl;
@@ -213,6 +223,28 @@ TEST_F(StickPusherPitchReductionRateValidationTest, MinimumPitchReductionRateReq
               StickPusherPitchReductionRateValidator::MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC -
               StickPusherPitchReductionRateValidator::PITCH_RATE_TOLERANCE_DEG_SEC)
         << "Average AoA reduction rate must meet PR-SP-04 requirement";
+}
+
+TEST_F(StickPusherPitchReductionRateValidationTest, RejectsPusherOnFirstCriticalSample) {
+    RecordProperty("requirements", "PR-SP-03 PR-SP-04");
+    class ImmediatePusher final : public StandardSPS {
+    public:
+        using StandardSPS::StandardSPS;
+        StickPusherStatus getStickPusherStatus() const override {
+            StickPusherStatus status;
+            status.active = true;
+            return status;
+        }
+    } sps(config_, nullptr);
+
+    StickPusherPitchReductionRateValidator::ApproachToStallCondition condition;
+    condition.initial_aoa_deg = condition.stall_aoa_deg + 1.0;
+    const auto result = validator_->validateCondition(&sps, nullptr, condition);
+    EXPECT_FALSE(result.overall_compliant);
+    EXPECT_FALSE(result.meets_2_deg_sec_requirement);
+    EXPECT_TRUE(result.samples.empty());
+    ASSERT_EQ(result.failures.size(), 1U);
+    EXPECT_NE(result.failures.front().find("first critical sample"), std::string::npos);
 }
 
 /**

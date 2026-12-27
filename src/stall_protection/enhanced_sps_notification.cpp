@@ -125,7 +125,7 @@ public:
             case StallProtectionState::STALL_PROTECTION:
                 status.active = true;
                 status.priority = ProtectionPriority::EMERGENCY;
-                status.reason = "Stall protection active - stick pusher engaged";
+                status.reason = "Stall protection active";
                 break;
 
             case StallProtectionState::STALLED:

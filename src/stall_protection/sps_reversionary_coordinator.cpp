@@ -7,6 +7,15 @@
 
 namespace ap {
 
+namespace {
+
+bool permitsPusherOverride(const ControlCommands& pilot) {
+    return pilot.valid && std::isfinite(pilot.elevator) &&
+           pilot.elevator >= -1.0 && pilot.elevator <= 0.0;
+}
+
+}
+
 SPSReversionaryCoordinator::SPSReversionaryCoordinator(
     std::shared_ptr<StallProtectionSystem> sps,
     std::shared_ptr<AutopilotFlightDirector> afd,
@@ -83,6 +92,11 @@ StatusCode SPSReversionaryCoordinator::coordinate(
 
     // Get current SPS state
     StallProtectionState new_sps_state = sps_->getState();
+    const bool pusher_active = new_sps_state >= StallProtectionState::STALL_PROTECTION &&
+        permitsPusherOverride(pilot_input) && sps_->getStickPusherStatus().active;
+    const bool pusher_changed = pusher_active != current_state_.stick_pusher_override;
+    if (pusher_changed && pusher_active) ++metrics_.autopilot_overrides;
+    current_state_.stick_pusher_override = pusher_active;
 
     // Check for state transition
     if (new_sps_state != current_state_.sps_state) {
@@ -102,8 +116,8 @@ StatusCode SPSReversionaryCoordinator::coordinate(
     if (config_.enable_smooth_transitions) {
         auto now = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(now - last_update_time_).count();
-        if (new_sps_state >= StallProtectionState::STALL_WARNING &&
-            new_sps_state != current_state_.sps_state) {
+        if (pusher_changed || (new_sps_state >= StallProtectionState::STALL_WARNING &&
+                              new_sps_state != current_state_.sps_state)) {
             current_state_.sps_blend_factor = target_blend;
         } else {
             current_state_.sps_blend_factor = applySmoothTransition(
@@ -116,7 +130,6 @@ StatusCode SPSReversionaryCoordinator::coordinate(
 
     // Update reversionary mode status
     current_state_.reversionary_mode_active = (current_state_.sps_blend_factor > 0.0);
-    current_state_.stick_pusher_override = (new_sps_state == StallProtectionState::STALL_PROTECTION);
 
     // Generate mode recommendation if enabled
     if (config_.enable_mode_recommendations && current_state_.reversionary_mode_active) {
@@ -173,18 +186,20 @@ ControlCommands SPSReversionaryCoordinator::applyReversionaryBehavior(
 
     // Apply blending based on current blend factor
     if (current_state_.sps_blend_factor > 0.0) {
-        // Blend elevator command (primary concern for stall protection)
-        blended_commands.elevator = blendCommands(
-            autopilot_commands.elevator,
-            sps_commands.elevator,
-            current_state_.sps_blend_factor);
-
-        // For stick pusher, also blend throttle to maintain energy
-        if (current_state_.stick_pusher_override) {
+        // Recheck the pilot and actuator in case either changed after coordination.
+        const bool pusher_active = current_state_.stick_pusher_override &&
+            permitsPusherOverride(pilot_input) && sps_->getStickPusherStatus().active;
+        if (pusher_active) {
+            blended_commands.elevator = std::max(autopilot_commands.elevator, sps_commands.elevator);
             blended_commands.throttle = blendCommands(
                 autopilot_commands.throttle,
                 std::max(autopilot_commands.throttle, 0.8), // Ensure power
                 current_state_.sps_blend_factor);
+        } else if (autopilot_commands.elevator < 0.0) {
+            // A warning can limit pitch up without introducing a pitch down command.
+            const double limited = std::clamp(sps_commands.elevator, autopilot_commands.elevator, 0.0);
+            blended_commands.elevator = blendCommands(
+                autopilot_commands.elevator, limited, current_state_.sps_blend_factor);
         }
 
         // Limit bank angle during stall protection
@@ -335,10 +350,9 @@ void SPSReversionaryCoordinator::processSPSStateChange(
             break;
 
         case StallProtectionState::STALL_PROTECTION:
-            event.description = "Stall protection active - stick pusher engaged";
+            event.description = "Stall protection active";
             event.requires_autopilot_action = true;
             event.recommended_mode = AutopilotMode::NONE; // Disengage
-            metrics_.autopilot_overrides++;
             break;
 
         case StallProtectionState::STALLED:
@@ -411,11 +425,12 @@ double SPSReversionaryCoordinator::calculateBlendFactor(
             break;
 
         case StallProtectionState::STALL_PROTECTION:
-            target_blend = config_.pusher_blend_factor;
+            target_blend = current_state_.stick_pusher_override
+                ? config_.pusher_blend_factor : config_.shaker_blend_factor;
             break;
 
         case StallProtectionState::STALLED:
-            target_blend = 1.0; // Full SPS control
+            target_blend = current_state_.stick_pusher_override ? 1.0 : config_.shaker_blend_factor;
             break;
 
         default:
@@ -477,8 +492,8 @@ AutopilotMode SPSReversionaryCoordinator::recommendAutopilotMode(
     // Get current speed margin
     double speed_margin = sps_->getAoAMargin() * 2.0; // Approximate conversion
 
-    // For stick pusher, recommend disengagement
-    if (sps_state == StallProtectionState::STALL_PROTECTION) {
+    // Unsafe modes can require disengagement before the pusher engages.
+    if (sps_state >= StallProtectionState::STALL_PROTECTION) {
         return AutopilotMode::NONE;
     }
 

@@ -946,7 +946,8 @@ private:
      * @param limit Envelope limit being protected
      * @return Status code indicating success or failure
      */
-    StatusCode updateStickShaker(const AircraftState& state, const EnvelopeLimit& limit);
+    StatusCode updateStickShaker(
+        const AircraftState& state, const DynamicEnvelopeLimits& dynamic_limits);
     
     /**
      * @brief Update visual warning systems (caution lights, displays)
@@ -1058,6 +1059,7 @@ private:
     bool vmo_protection_active_;
     bool bank_coordination_log_active_{false};
     bool aoa_accuracy_log_active_{false};
+    bool physical_stall_warning_active_{false};
     std::chrono::steady_clock::time_point last_warning_update_;
     std::atomic<TimePoint> last_monitored_sample_{TimePoint{}};
     

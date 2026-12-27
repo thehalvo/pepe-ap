@@ -338,16 +338,14 @@ private:
 
     /**
      * @brief Simulate pitch response to pusher activation
-     * @param sps Stall Protection System
-     * @param pusher_interface Stick pusher interface (optional)
+     * @param pusher_status Captured SPS command for the modeled step response
      * @param state Current aircraft state
      * @param commands Protected commands
      * @param dt Time step
      * @return Updated aircraft state
      */
     AircraftState simulatePitchResponse(
-        StallProtectionSystem* sps,
-        StickPusherInterface* pusher_interface,
+        const StickPusherStatus& pusher_status,
         const AircraftState& state,
         const ControlCommands& commands,
         double dt) const;

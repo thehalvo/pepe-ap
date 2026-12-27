@@ -252,6 +252,7 @@ public:
      * @param target_rate Target reduction rate in deg/sec
      */
     void startTracking(double initial_aoa, double target_rate);
+    void startTracking(double initial_aoa, double target_rate, TimePoint sample_time);
     
     /**
      * @brief Update tracking with current AoA
@@ -260,6 +261,7 @@ public:
      * @return Current reduction rate in deg/sec
      */
     double updateTracking(double current_aoa, double elevator_command);
+    double updateTracking(double current_aoa, double elevator_command, TimePoint sample_time);
     
     /**
      * @brief Complete tracking and generate event
@@ -272,6 +274,11 @@ public:
      * @return true if rate meets or exceeds target
      */
     bool isAchievingTargetRate() const;
+
+    bool hasValidRate() const;
+    TimePoint lastSampleTime() const noexcept { return last_sample_time_; }
+
+    void invalidateRate(TimePoint sample_time = TimePoint{});
     
     /**
      * @brief Get current tracking status
@@ -281,7 +288,9 @@ public:
     
 private:
     bool tracking_active_;
+    bool rate_valid_;
     std::chrono::steady_clock::time_point start_time_;
+    TimePoint last_sample_time_;
     double initial_aoa_;
     double target_rate_;
     double current_aoa_;

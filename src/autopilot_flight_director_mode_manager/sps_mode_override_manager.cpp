@@ -92,11 +92,10 @@ public:
         // Handle specific state requirements
         switch (event.new_state) {
             case StallProtectionState::STALL_PROTECTION:
-                // Stick pusher active - must disengage complex modes
                 if (isComplexMode(current_mode)) {
                     decision.override_required = true;
                     decision.target_mode = AutopilotMode::NONE;
-                    decision.reason = "Stick pusher active - disengaging autopilot";
+                    decision.reason = "Stall protection requires autopilot disengagement";
                     decision.immediate_action = true;
                 }
                 break;

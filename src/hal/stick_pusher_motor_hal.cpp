@@ -607,8 +607,10 @@ HALResult StickPusherMotorHALImpl::readFeedback(StickPusherFeedback& feedback) {
 
 float StickPusherMotorHALImpl::readPilotForce() {
     StickPusherFeedback feedback;
-    if (readFeedback(feedback) != HALResult::SUCCESS) {
-        return 0.0F;
+    if (readFeedback(feedback) != HALResult::SUCCESS || !feedback.pilot_force_valid ||
+        !std::isfinite(feedback.pilot_force_normalized) ||
+        std::abs(feedback.pilot_force_normalized) > 1.0F) {
+        return std::numeric_limits<float>::quiet_NaN();
     }
     return feedback.pilot_force_normalized;
 }

@@ -138,107 +138,50 @@ TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
     state.angle_of_attack = 19.0;  // Beyond stall AoA
     state.altitude = 3000.0;
     
-    // Activate stick pusher
-    for (int i = 0; i < 5; i++) {
-        sps_->update(state);
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-    
-    ASSERT_TRUE(sps_->getStickPusherStatus().active) << "Stick pusher should be active";
-    
-    // Test AoA reduction over time with enforced commands
-    std::vector<double> aoa_history;
-    std::vector<double> time_history;
-    std::vector<double> elevator_history;
-    std::vector<bool> pusher_active_history;
-    
-    auto start_time = std::chrono::steady_clock::now();
-    double initial_aoa = state.angle_of_attack;
-    
-    // Simulate 3 seconds of stick pusher operation
-    for (int i = 0; i < 30; i++) {
-        // Apply insufficient pilot command
-        ControlCommands pilot_commands;
-        pilot_commands.elevator = 0.1;  // Weak nose down
-        
-        // Get protected commands with rate enforcement
-        ControlCommands protected_commands = sps_->protectCommands(pilot_commands);
-        
-        // Record data
-        auto current_time = std::chrono::steady_clock::now();
-        double elapsed = std::chrono::duration<double>(current_time - start_time).count();
-        
-        aoa_history.push_back(state.angle_of_attack);
-        time_history.push_back(elapsed);
-        elevator_history.push_back(protected_commands.elevator);
-        pusher_active_history.push_back(sps_->getStickPusherStatus().active);
-        
-        const double simulation_dt = i == 0
-            ? 0.1
-            : elapsed - time_history[i - 1];
-        const double aoa_reduction_rate =
-            SimplifiedElevatorModel::predictAoAReductionRate(
-                protected_commands.elevator,
-                state.airspeed,
-                state.angle_of_attack);
-        state.angle_of_attack -= aoa_reduction_rate * simulation_dt;
-        state.angle_of_attack = std::max(0.0, state.angle_of_attack);  // Limit to positive
-        
-        // Update SPS with new state
-        sps_->update(state);
-        
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    
-    // Analyze AoA reduction rate
-    std::vector<double> aoa_rates;
-    for (size_t i = 1; i < aoa_history.size(); i++) {
-        double dt = time_history[i] - time_history[i-1];
-        double d_aoa = aoa_history[i] - aoa_history[i-1];
-        double rate = d_aoa / dt;
-        aoa_rates.push_back(rate);
-    }
-    
-    // Calculate average reduction rate
-    double avg_rate = 0.0;
-    int valid_samples = 0;
-    for (size_t i = 5; i < aoa_rates.size() - 5; i++) {  // Skip initial transients
-        if (aoa_rates[i] < 0) {  // Only count reduction
-            avg_rate += aoa_rates[i];
-            valid_samples++;
-        }
-    }
-    avg_rate /= valid_samples;
-    
-    std::cout << "AoA Reduction Performance:" << std::endl;
-    std::cout << "  Initial AoA: " << initial_aoa << "°" << std::endl;
-    std::cout << "  Final AoA: " << aoa_history.back() << "°" << std::endl;
-    std::cout << "  Total reduction: " << (initial_aoa - aoa_history.back()) << "°" << std::endl;
-    std::cout << "  Average reduction rate: " << -avg_rate << "°/s" << std::endl;
-    std::cout << "  Average elevator command: " 
-              << std::accumulate(elevator_history.begin(), elevator_history.end(), 0.0) / elevator_history.size() 
-              << std::endl;
-    
-    // Verify 2°/second reduction rate is achieved
-    EXPECT_LE(avg_rate, -1.8) << "Average AoA reduction rate should be at least 1.8°/s (allowing 10% margin)";
-    
-    // Verify elevator commands were properly enforced while protection is active
-    size_t active_pusher_samples = 0;
-    for (size_t i = 0; i < elevator_history.size(); ++i) {
-        if (!pusher_active_history[i]) {
-            continue;
-        }
+    auto& sensors = state.sensor_status;
+    sensors.aoa_primary_sensor_id = "LEFT";
+    sensors.aoa_secondary_sensor_id = "RIGHT";
+    sensors.aoa_primary_reading_available = sensors.aoa_secondary_reading_available = true;
+    const auto sample = [&] {
+        state.timestamp = std::chrono::steady_clock::now();
+        sensors.aoa_primary_timestamp = sensors.aoa_secondary_timestamp = state.timestamp;
+        sensors.aoa_primary_deg = sensors.aoa_secondary_deg = state.angle_of_attack;
+        return sps_->update(state);
+    };
+    ASSERT_EQ(sample(), StatusCode::OK);
+    ASSERT_FALSE(sps_->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(sample(), StatusCode::OK);
+    ASSERT_TRUE(sps_->getStickPusherStatus().active);
 
-        ++active_pusher_samples;
-        const double required_elevator =
-            SimplifiedElevatorModel::calculateRequiredElevator(
-                2.0,
-                state.airspeed,
-                aoa_history[i]);
-        EXPECT_GE(elevator_history[i] + 1.0e-9, required_elevator)
-            << "Elevator must meet the modeled AoA reduction command while the pusher is active";
+    ControlCommands pilot_commands;
+    pilot_commands.elevator = 0.1;
+    double active_time = 0.0;
+    double active_reduction = 0.0;
+    for (int i = 0; i < 150; ++i) {
+        const bool active = sps_->getStickPusherStatus().active;
+        const auto commands = sps_->protectCommands(pilot_commands);
+        const double rate = SimplifiedElevatorModel::predictAoAReductionRate(
+            commands.elevator, state.airspeed, state.angle_of_attack);
+        if (active) {
+            const double required = SimplifiedElevatorModel::calculateRequiredElevator(
+                2.0, state.airspeed, state.angle_of_attack);
+            EXPECT_GE(commands.elevator + 1.0e-9, required);
+        }
+        constexpr double dt = 0.02;
+        const double previous = state.angle_of_attack;
+        state.angle_of_attack -= rate * dt;
+        if (active) {
+            active_time += dt;
+            active_reduction += previous - state.angle_of_attack;
+        }
+        std::this_thread::sleep_until(state.timestamp + std::chrono::milliseconds(20));
+        ASSERT_EQ(sample(), StatusCode::OK);
     }
-    EXPECT_GT(active_pusher_samples, 0U);
+    ASSERT_GT(active_time, 0.0);
+    EXPECT_GE(active_reduction / active_time, 2.0);
+    EXPECT_FALSE(sps_->getStickPusherStatus().active);
+
 }
 
 // Combined test: Pitch rate prediction prevents deep stall

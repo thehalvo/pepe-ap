@@ -1,12 +1,15 @@
 #include "stick_pusher_pitch_reduction_rate_validator.h"
 #include "certification.h"
+#include "flight_envelope_calculator.h"
 #include "logger.h"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <iomanip>
+#include <limits>
 #include <numeric>
 #include <sstream>
+#include <thread>
 
 namespace ap {
 
@@ -22,7 +25,7 @@ StickPusherPitchReductionRateValidator::StickPusherPitchReductionRateValidator(
 StickPusherPitchReductionRateValidator::ValidationResult
 StickPusherPitchReductionRateValidator::validateCondition(
     StallProtectionSystem* sps,
-    StickPusherInterface* pusher_interface,
+    StickPusherInterface*,
     const ApproachToStallCondition& condition) {
 
     AP_REQUIREMENT_TRACE("PR-SP-04", "Validate stick pusher achieves 2 deg/sec pitch reduction from approach-to-stall");
@@ -38,56 +41,88 @@ StickPusherPitchReductionRateValidator::validateCondition(
     result.initial_aoa = state.angle_of_attack;
     result.initial_pitch_rate = state.pitch_rate;
 
-    // Initialize SPS if needed
-    sps->initialize();
+    const double sample_count = test_duration_sec_ * sample_rate_hz_;
+    if (!sps || !std::isfinite(sample_count) || sample_count < 2.0 ||
+        sample_count > std::numeric_limits<int>::max() || sample_rate_hz_ < 1.0 ||
+        !std::isfinite(condition.initial_aoa_deg) || !std::isfinite(condition.stall_aoa_deg) ||
+        sps->initialize() != StatusCode::OK) {
+        result.failures.emplace_back("Invalid response trial or SPS initialization failure");
+        return result;
+    }
     if (auto* standard_sps = dynamic_cast<StandardSPS*>(sps)) {
         standard_sps->setStallAoA(condition.stall_aoa_deg);
     }
 
-    // Prepare data collection
+    const double dt = 1.0 / sample_rate_hz_;
+    const int num_samples = static_cast<int>(sample_count);
+    const auto period = std::chrono::duration_cast<TimePoint::duration>(
+        std::chrono::duration<double>(dt));
+    if (period <= TimePoint::duration::zero()) {
+        result.failures.emplace_back("Invalid sensor sample interval");
+        return result;
+    }
+
+    // Apply a step to the bench input. Record the response of the model to
+    // the issued command separately from the sensor stimulus.
+    const double critical = FlightEnvelopeCalculator::calculateCriticalStallAoA(
+        state, condition.stall_aoa_deg);
+    const double entry_rate = std::max(condition.pitch_rate_deg_sec,
+        aircraft_config_.stall_params.nominal_max_aoa_rate_deg_per_sec);
+    const double critical_input = std::max(state.angle_of_attack, critical + entry_rate * dt);
+    const auto submit_measurement = [&](TimePoint time) {
+        state.timestamp = time;
+        for (const auto& channel : state.sensor_status.physicalAoAChannels()) {
+            channel.value = state.angle_of_attack;
+            channel.timestamp = time;
+            channel.quality = 1.0;
+        }
+        return sps->update(state) == StatusCode::OK;
+    };
+
+    const auto onset = std::chrono::steady_clock::now();
+    if (state.angle_of_attack < critical &&
+        (!submit_measurement(onset - period) || sps->getStickPusherStatus().active)) {
+        result.failures.emplace_back("Invalid pusher response before critical AoA");
+        return result;
+    }
+    state.attitude.pitch += critical_input - state.angle_of_attack;
+    state.angle_of_attack = critical_input;
+    if (!submit_measurement(onset) || sps->getStickPusherStatus().active) {
+        result.failures.emplace_back("Invalid pusher response on the first critical sample");
+        return result;
+    }
+
+    const auto deadline = onset + std::chrono::seconds(1);
+    StickPusherStatus pusher_status;
+    while (state.timestamp + period <= deadline) {
+        std::this_thread::sleep_until(state.timestamp + period);
+        const auto now = std::chrono::steady_clock::now();
+        if (now > deadline || !submit_measurement(now)) break;
+        pusher_status = sps->getStickPusherStatus();
+        if (pusher_status.active) break;
+    }
+    if (!pusher_status.active || pusher_status.start_time < onset ||
+        pusher_status.start_time > deadline) {
+        result.failures.emplace_back("No qualified pusher activation within one second");
+        return result;
+    }
+    result.pusher_activation_time_ms = std::chrono::duration<double, std::milli>(
+        pusher_status.start_time - onset).count();
+
+    ControlCommands pilot_commands{};
+    pilot_commands.throttle = 0.5;
+    const auto protected_commands = sps->protectCommands(pilot_commands);
+    if (!std::isfinite(protected_commands.elevator) || protected_commands.elevator <= 0.0 ||
+        protected_commands.elevator > 1.0 || pusher_status.hardware_faulted ||
+        pusher_status.activation_failed) {
+        result.failures.emplace_back("Invalid corrective command at pusher activation");
+        return result;
+    }
+
     std::vector<PitchRateSample> samples;
-    samples.reserve(static_cast<size_t>(test_duration_sec_ * sample_rate_hz_));
-
-    double dt = 1.0 / sample_rate_hz_;
-    int num_samples = static_cast<int>(test_duration_sec_ * sample_rate_hz_);
-
-    auto test_start_time = std::chrono::steady_clock::now();
-    auto pusher_activation_time = test_start_time;
-    bool pusher_activated = false;
-
-    // Run simulation loop
+    samples.reserve(static_cast<size_t>(num_samples));
     for (int i = 0; i < num_samples; ++i) {
-        auto sample_time = test_start_time +
-            std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::duration<double>(static_cast<double>(i) * dt));
-
-        // Update SPS with current state
-        AircraftState sps_state = state;
-        if (pusher_activated) {
-            sps_state.angle_of_attack = std::max(
-                sps_state.angle_of_attack,
-                condition.stall_aoa_deg + 0.5);
-        }
-        sps->update(sps_state);
-
-        // Get pusher status
-        StickPusherStatus pusher_status = sps->getStickPusherStatus();
-
-        // Track pusher activation time
-        if (pusher_status.active && !pusher_activated) {
-            pusher_activated = true;
-            pusher_activation_time = sample_time;
-        }
-
-        // Get protected commands
-        ControlCommands pilot_commands;
-        pilot_commands.elevator = 0.0;  // Pilot not correcting
-        pilot_commands.aileron = 0.0;
-        pilot_commands.rudder = 0.0;
-        pilot_commands.throttle = 0.5;
-
-        ControlCommands protected_commands = sps->protectCommands(pilot_commands);
-
+        const auto sample_time = pusher_status.start_time + period * i;
         // Create sample record
         PitchRateSample sample;
         sample.timestamp = sample_time;
@@ -98,35 +133,23 @@ StickPusherPitchReductionRateValidator::validateCondition(
         sample.pusher_force = pusher_status.force_command_normalized;
         sample.pusher_active = pusher_status.active;
 
-        // Calculate AoA rate from previous sample
-        if (!samples.empty()) {
-            double prev_aoa = samples.back().aoa_deg;
-            double dt_actual = dt;
-            if (dt_actual > 0) {
-                sample.aoa_rate_deg_sec = (prev_aoa - state.angle_of_attack) / dt_actual;
-            } else {
-                sample.aoa_rate_deg_sec = 0.0;
-            }
-        } else {
-            sample.aoa_rate_deg_sec = 0.0;
-        }
-
+        sample.aoa_rate_deg_sec = samples.empty()
+            ? 0.0 : (samples.back().aoa_deg - state.angle_of_attack) / dt;
         samples.push_back(sample);
-
-        // Simulate pitch response to commands
-        state = simulatePitchResponse(sps, pusher_interface, state, protected_commands, dt);
-
+        if (i + 1 < num_samples) {
+            state = simulatePitchResponse(pusher_status, state, protected_commands, dt);
+        }
     }
 
     result.samples = samples;
-    result.final_aoa = state.angle_of_attack;
-    result.final_pitch_rate = state.pitch_rate;
+    result.initial_aoa = samples.front().aoa_deg;
+    result.final_aoa = samples.back().aoa_deg;
+    result.final_pitch_rate = samples.back().pitch_rate_deg_sec;
     result.total_aoa_reduction = result.initial_aoa - result.final_aoa;
-
-    // Calculate pusher activation time
-    if (pusher_activated) {
-        result.pusher_activation_time_ms = std::chrono::duration<double, std::milli>(
-            pusher_activation_time - test_start_time).count();
+    if (!submit_measurement(std::chrono::steady_clock::now()) ||
+        sps->getStickPusherStatus().active) {
+        result.failures.emplace_back("Pusher did not release after the modeled recovery");
+        return result;
     }
 
     // Calculate rate metrics
@@ -691,6 +714,10 @@ AircraftState StickPusherPitchReductionRateValidator::createStateFromCondition(
     state.ground_speed = condition.airspeed_kts * 0.95;
     state.flap_position_deg = condition.flap_position_deg;
     state.gear_down = condition.gear_extended;
+    state.gear_extended = condition.gear_extended;
+    state.weight_lbs = condition.weight_lbs;
+    state.center_of_gravity_pct = condition.cg_position_mac * 100.0;
+    state.cg_mac = state.center_of_gravity_pct;
     state.weight_kg = condition.weight_lbs * 0.453592;  // Convert to kg
     state.on_ground = false;
     state.nz = 1.0 / std::cos(condition.bank_angle_deg * M_PI / 180.0);
@@ -717,16 +744,12 @@ AircraftState StickPusherPitchReductionRateValidator::createStateFromCondition(
 }
 
 AircraftState StickPusherPitchReductionRateValidator::simulatePitchResponse(
-    StallProtectionSystem* sps,
-    StickPusherInterface* pusher_interface,
+    const StickPusherStatus& pusher_status,
     const AircraftState& state,
     const ControlCommands& commands,
     double dt) const {
 
     AircraftState new_state = state;
-
-    // Pusher force status is a normalized actuator demand, not an elevator command.
-    StickPusherStatus pusher_status = sps->getStickPusherStatus();
 
     // Elevator demand drives the pitch response. Pusher force has its own direct
     // AoA reduction model below and is never added to the normalized elevator demand.
@@ -810,17 +833,16 @@ double StickPusherPitchReductionRateValidator::calculateAoAReductionRate(
 
     if (samples.size() < 2) return 0.0;
 
-    // Calculate average AoA reduction rate when pusher is active
-    std::vector<double> aoa_rates;
-    for (const auto& sample : samples) {
-        if (sample.pusher_active && sample.aoa_rate_deg_sec > 0) {
-            aoa_rates.push_back(sample.aoa_rate_deg_sec);
-        }
+    // Include flat and rising AoA in the response measurement.
+    double reduction = 0.0;
+    double duration = 0.0;
+    for (size_t i = 1; i < samples.size(); ++i) {
+        if (!samples[i - 1].pusher_active) continue;
+        reduction += samples[i - 1].aoa_deg - samples[i].aoa_deg;
+        duration += std::chrono::duration<double>(
+            samples[i].timestamp - samples[i - 1].timestamp).count();
     }
-
-    if (aoa_rates.empty()) return 0.0;
-
-    return std::accumulate(aoa_rates.begin(), aoa_rates.end(), 0.0) / aoa_rates.size();
+    return duration > 0.0 ? reduction / duration : 0.0;
 }
 
 double StickPusherPitchReductionRateValidator::calculateResponseTime(
@@ -937,7 +959,7 @@ void StickPusherPitchReductionRateValidator::analyzeCompliance(
 
     // Compliance notes
     std::stringstream notes;
-    notes << "Peak rate: " << formatRate(result.peak_pitch_reduction_rate)
+    notes << "Modeled response to the captured SPS command. Peak rate: " << formatRate(result.peak_pitch_reduction_rate)
           << ", Total reduction: " << std::fixed << std::setprecision(1)
           << result.total_aoa_reduction << " deg";
     result.compliance_notes = notes.str();

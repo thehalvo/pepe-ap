@@ -131,14 +131,27 @@ TEST_F(SPSFEPCoordinationVerificationTest, CommandConflictDetection) {
 
     auto standard_sps = dynamic_cast<StandardSPS*>(sps_.get());
     ASSERT_NE(standard_sps, nullptr);
-    standard_sps->setStallAoA(12.0);
+    standard_sps->setStallAoA(conflict_state.angle_of_attack);
     standard_sps->setProtectionMargin(4.0);
 
     ControlCommands input_commands;
     input_commands.elevator = -0.5;  // Pilot pulling up
 
-    // Update both systems
-    ASSERT_EQ(sps_->update(conflict_state), StatusCode::OK);
+    auto& probes = conflict_state.sensor_status;
+    probes.aoa_primary_sensor_id = "LEFT";
+    probes.aoa_secondary_sensor_id = "RIGHT";
+    probes.aoa_primary_reading_available = probes.aoa_secondary_reading_available = true;
+    probes.aoa_primary_deg = probes.aoa_secondary_deg = conflict_state.angle_of_attack;
+    for (int i = 0; i < 2; ++i) {
+        conflict_state.timestamp = std::chrono::steady_clock::now();
+        probes.aoa_primary_timestamp = probes.aoa_secondary_timestamp = conflict_state.timestamp;
+        ASSERT_EQ(sps_->update(conflict_state), StatusCode::OK);
+        if (i == 0) {
+            EXPECT_FALSE(sps_->getStickPusherStatus().active);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    ASSERT_TRUE(sps_->getStickPusherStatus().active);
     ASSERT_EQ(fep_->update(conflict_state), StatusCode::OK);
 
     // Get individual protection commands

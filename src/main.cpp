@@ -14,6 +14,7 @@
 #include "application_sensor_registration.h"
 #include "arinc429_ins_gps_labels.h"
 #include "arinc429_aircraft_configuration_codec.h"
+#include "arinc429_air_data_labels.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc_429_interface.h"
 #include "sensor_interface.h"
@@ -28,6 +29,7 @@
 #include "sensor_data_coordinator.h"
 #include "system_integration_coordinator.h"
 #include "flight_envelope_protection.h"
+#include "flight_envelope_calculator.h"
 #include "flight_data_recorder_interface.h"
 #include "stall_protection.h"
 #include "sps_failure_annunciation.h"
@@ -122,6 +124,7 @@ SensorData makeSimulatedCruiseReference(TimePoint timestamp,
 // Replay a shallow cruise oscillation through the same receiver used by the aircraft.
 // Both buses sample the same trajectory with separate pressure measurement errors.
 StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
+                                         const FlightEnvelopeCalculator& envelope,
                                          TimePoint acquired, double seconds,
                                          double cruise_knots, bool secondary) {
     using avionics::ARINC429Label;
@@ -197,10 +200,22 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
         static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
     configuration_status.calculateParity();
 
+    const double mach = (indicated_airspeed + airspeed_error) / envelope.machToIAS(1.0, altitude);
+    if (!std::isfinite(mach) || mach < ARINC429AirDataValidityRequirements::MIN_MACH ||
+        mach > ARINC429AirDataValidityRequirements::MAX_MACH) {
+        return StatusCode::INVALID_PARAMETER;
+    }
+    ARINC429Word mach_word;
+    mach_word.setLabel(static_cast<uint8_t>(ARINC429Label::MACH_NUMBER));
+    mach_word.setData(arinc429_air_data_utils::encodeMach(mach));
+    mach_word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NORMAL_OPERATION));
+    mach_word.calculateParity();
+
     constexpr float velocity_scale =
         static_cast<float>(1.0 / ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS);
-    std::array<ARINC429Word, 21> words{{
+    std::array<ARINC429Word, 22> words{{
         encode::encodeAirspeed(indicated_airspeed + airspeed_error),
+        mach_word,
         encode::encodeAltitude(altitude + altitude_error),
         encode::encodeAttitude(pitch, ARINC429Label::PITCH_ANGLE),
         encode::encodeAttitude(0.0, ARINC429Label::ROLL_ANGLE),
@@ -231,8 +246,7 @@ bool waitForSensorInputReady(
     avionics::ARINC429SensorInputAdapter& adapter,
     const SensorInterface& sensors,
     const std::array<std::shared_ptr<avionics::ARINC429Interface>, 2>& buses,
-    const std::array<std::string, 2>& source_ids,
-    bool configuration_status_required) {
+    const std::array<std::string, 2>& source_ids) {
     const auto deadline = std::chrono::steady_clock::now() +
                           std::chrono::seconds(2);
     do {
@@ -262,8 +276,7 @@ bool waitForSensorInputReady(
             const auto& sample = (*acquisition)[index];
             return sample.fusion_metadata.valid &&
                    sample.state.normal_acceleration_valid &&
-                   (!configuration_status_required ||
-                    sample.state.aircraft_configuration_valid) &&
+                   sample.state.aircraft_configuration_valid &&
                    sample.fusion_metadata.source_id == source_ids[index] &&
                    AircraftStatePublisher::isFreshSensorSample(sample, now);
         };
@@ -669,8 +682,13 @@ int main(int argc, char** argv) {
 
     const char* configuration_status_setting =
         std::getenv("AP_ARINC429_CONFIGURATION_STATUS_FORMAT");
-    auto configuration_status_format =
-        avionics::AircraftConfigurationStatusFormat::UNSPECIFIED;
+    if (!simulation_mode && configuration_status_setting == nullptr) {
+        const char* message = "Measured flap, slat and gear status required. "
+            "AP_ARINC429_CONFIGURATION_STATUS_FORMAT is unspecified";
+        std::cerr << message << std::endl;
+        AP_LOG_ERROR(Subsystem::GENERAL, message);
+        return 1;
+    }
     if (configuration_status_setting != nullptr &&
         std::string(configuration_status_setting) != "PROJECT_V1") {
         std::cerr << "ARINC configuration status format setting is invalid" << std::endl;
@@ -678,17 +696,8 @@ int main(int argc, char** argv) {
                      "ARINC configuration status format setting is invalid");
         return 1;
     }
-    if (simulation_mode || configuration_status_setting != nullptr) {
-        configuration_status_format =
-            avionics::AircraftConfigurationStatusFormat::PROJECT_V1;
-    } else {
-        std::cerr << "ARINC configuration status is disabled because "
-                  << "AP_ARINC429_CONFIGURATION_STATUS_FORMAT is unspecified"
-                  << std::endl;
-        AP_LOG_WARNING(Subsystem::GENERAL,
-                       "ARINC configuration status is disabled because "
-                       "AP_ARINC429_CONFIGURATION_STATUS_FORMAT is unspecified");
-    }
+    constexpr auto configuration_status_format =
+        avionics::AircraftConfigurationStatusFormat::PROJECT_V1;
     auto arinc_sensor_adapter =
         avionics::ARINC429SensorInputAdapterFactory::createDualRedundant(
             application_fcc->sensor_sources, configuration_status_format);
@@ -1180,17 +1189,18 @@ int main(int argc, char** argv) {
 #if defined(__APPLE__)
                 pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
+                const FlightEnvelopeCalculator envelope(aircraft_config);
                 auto next_transmission = simulation_started;
                 while (simulation_source.running.load()) {
                     const auto acquired = std::chrono::steady_clock::now();
                     const double seconds = std::chrono::duration<double>(
                         acquired - simulation_started).count();
                     if (transmitSimulatedCruiseSample(
-                            *primary_sensor_bus, acquired, seconds,
+                            *primary_sensor_bus, envelope, acquired, seconds,
                             simulation_cruise_knots, false) !=
                             StatusCode::OK ||
                         transmitSimulatedCruiseSample(
-                            *secondary_sensor_bus, acquired, seconds,
+                            *secondary_sensor_bus, envelope, acquired, seconds,
                             simulation_cruise_knots, true) !=
                             StatusCode::OK) {
                         std::cerr << "ARINC sensor source transmission failed" << std::endl;
@@ -1221,9 +1231,7 @@ int main(int argc, char** argv) {
         runtime_config.secondary_sensor_bus};
     const bool sensor_input_ready =
         waitForSensorInputReady(*arinc_sensor_adapter, *sensor_interface,
-                                active_sensor_buses, fusion_source_ids,
-                                configuration_status_format ==
-                                    avionics::AircraftConfigurationStatusFormat::PROJECT_V1);
+                                active_sensor_buses, fusion_source_ids);
     const bool live_sensor_bus_diagnostics_recorded =
         sensor_interface->recordBusDiagnosticStatus(
             runtime_config.primary_sensor_bus,

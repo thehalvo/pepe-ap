@@ -57,8 +57,6 @@ StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* war
       kalman_filter_(nullptr),
       warning_start_time_(std::chrono::steady_clock::now()),
       warning_duration_tracked_(false),
-      critical_aoa_start_time_(std::chrono::steady_clock::now()),
-      critical_aoa_tracked_(false),
       margin_violations_(0),
       warning_timing_violations_(0),
       pusher_timing_violations_(0),
@@ -324,8 +322,7 @@ StatusCode StandardSPS::initialize() {
     force_gradient_configuration_valid_ = false;
     pitch_rate_contribution_ = 0.0;
     integrated_pitch_effect_ = 0.0;
-    critical_aoa_start_time_ = std::chrono::steady_clock::now();
-    critical_aoa_tracked_ = false;
+    pusher_evidence_ = {};
     warning_duration_tracker_.start_time = std::chrono::steady_clock::now();
     warning_duration_tracker_.last_state_timestamp = std::chrono::steady_clock::now();
     warning_duration_tracker_.last_wall_time = std::chrono::steady_clock::now();
@@ -656,6 +653,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     
     if (!enabled_) {
         state_ = StallProtectionState::NORMAL;
+        pusher_evidence_ = {};
         if (stick_shaker_controller_) {
             stick_shaker_controller_->setRequest(StickShaker::RequestSource::SPS, false);
             const StickShaker::DeviceState device_state =
@@ -740,6 +738,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         std::isfinite(state.angle_of_attack) &&
         state.angle_of_attack >= -20.0 &&
         state.angle_of_attack <= 40.0;
+
     const bool aoa_value_unavailable =
         areAllAoASensorsInvalid(state) ||
         (!fused_aoa_valid &&
@@ -765,6 +764,8 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
 
     // DR-SP-04: Check if all AOA sensors are invalid - use airspeed backup
     const bool backup_airspeed_usable = hasUsableBackupAirspeed(state);
+    const double critical_aoa = aoa_value_unavailable
+        ? std::numeric_limits<double>::quiet_NaN() : calculateStallAoA(state);
     if (aoa_value_unavailable) {
         AP_REQUIREMENT_TRACE("DR-SP-04", "Using airspeed backup when no trustworthy AoA source is available");
     }
@@ -815,25 +816,12 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
 
     } else {
         // A published estimate already accounts for probe voting and exclusions.
-        if (fused_aoa_valid) {
-            const double stall_aoa = calculateStallAoA(state);
-            aoa_margin_ = stall_aoa - fused_sensor_data.aoa_deg;
-        } else if (legacy_voted_aoa_usable) {
-            // Calculate stall AoA and use voted AoA for margin
-            double stall_aoa = calculateStallAoA(state);
-            aoa_margin_ = stall_aoa - aoa_voting_result_.voted_aoa_deg;
-
-            // Log use of voted AoA for traceability
-            if (std::abs(aoa_voting_result_.voted_aoa_deg - state.angle_of_attack) > 0.5) {
-                std::cout << "SR-SP-05: Using voted AoA " << aoa_voting_result_.voted_aoa_deg
-                          << " deg (state: " << state.angle_of_attack << " deg, diff: "
-                          << std::abs(aoa_voting_result_.voted_aoa_deg - state.angle_of_attack)
-                          << " deg)" << std::endl;
-            }
-        } else if (aggregate_aoa_usable) {
-            aoa_margin_ = calculateAoAMargin(state);
-        } else {
-            aoa_margin_ = filtered_aoa_margin_;
+        const double warning_input_aoa = legacy_voted_aoa_usable
+            ? aoa_voting_result_.voted_aoa_deg : state.angle_of_attack;
+        aoa_margin_ = critical_aoa - warning_input_aoa;
+        if (legacy_voted_aoa_usable && std::abs(warning_input_aoa - state.angle_of_attack) > 0.5) {
+            std::cout << "Using voted AoA " << warning_input_aoa
+                      << " degrees with state AoA " << state.angle_of_attack << std::endl;
         }
 
         // Integrate pitch rate effect into AoA margin calculation
@@ -868,9 +856,12 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         // Pitch rate can advance a warning. Only validated AoA can engage the pusher.
         if (aoa_margin_ < 0.0) {
             state_ = StallProtectionState::STALLED;
-        } else if (aoa_margin_ < protection_margin_ && hasCorrectiveAoAAuthority()) {
+        } else if (aoa_margin_ < protection_margin_ &&
+                   current_config_data_.stall_aoa_deg - warning_input_aoa <= NUISANCE_AOA_MARGIN_DEG &&
+                   hasValidMeasuredAircraftConfiguration(state, aircraft_config_.stall_params)) {
             state_ = StallProtectionState::STALL_PROTECTION;
-        } else if (pitch_adjusted_margin < warning_margin_) {
+        } else if (warning_input_aoa >= critical_aoa - warning_margin_ ||
+                   pitch_adjusted_margin <= warning_margin_) {
             // AoA exceeds warning threshold - apply nuisance prevention
             // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
             // The warning_margin_ is validated to be within +/- 1 degree of the specified
@@ -995,6 +986,8 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         updateProtectionStatus();
 
     }
+
+    updatePusherEvidence(critical_aoa, aoa_sample_time);
 
     // FR-SP-06: Update autopilot coordination based on current state
     updateAutopilotCoordination();
@@ -1173,7 +1166,7 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
     
     // Priority handling for deep stall if detected per DR-SP-01
     // Recovery guidance computed through DeepStallThresholdSpecification
-    if (deep_stall_detected_ && is_t_tail_aircraft_) {
+    if (deep_stall_detected_ && is_t_tail_aircraft_ && isCriticalPusherCommandEligible()) {
         DeepStallRecoveryGuidance guidance =
             deep_stall_specification_->computeRecoveryGuidance(
                 last_deep_stall_result_,
@@ -1210,7 +1203,7 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             }
             
             // Apply very subtle pitch down bias if prediction is strong
-            if (intervention_factor > 0.7 && hasCorrectiveAoAAuthority()) {
+            if (intervention_factor > 0.7 && isCriticalPusherCommandEligible()) {
                 double pitch_down_bias = 0.05 * (intervention_factor - 0.7) / 0.3; // 0-5% nose down bias
                 protected_commands.elevator += pitch_down_bias;
                 protected_commands.elevator = std::min(1.0, protected_commands.elevator);
@@ -1284,12 +1277,24 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             
         case StallProtectionState::STALL_PROTECTION:
         case StallProtectionState::STALLED:
+            // Preserve roll correction limits independently of pitch command
+            // eligibility while stall warnings and measured state persist.
+            protected_commands.aileron *= 0.5;
+            if (!isCriticalPusherCommandEligible()) {
+                if (protected_commands.elevator < 0.0) {
+                    const double scale_factor = std::clamp(
+                        filtered_aoa_margin_ / protection_margin_, 0.0, 1.0);
+                    protected_commands.elevator *= scale_factor;
+                }
+                break;
+            }
+
             // Active stall protection or recovery
             
             // If stick pusher is active, override elevator command with AoA reduction rate enforcement
             if (stick_pusher_.active) {
                 const NormalizedElevatorCommand required_elevator = calculateElevatorForAoARate(
-                    current_state_.angle_of_attack,
+                    pusher_evidence_.measured_aoa_deg,
                     TARGET_AOA_REDUCTION_RATE,
                     current_state_);
                 NormalizedElevatorCommand selected_elevator =
@@ -1304,10 +1309,12 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
                 }
                 protected_commands.elevator = selected_elevator.value;
                 
-                // Enforce 2°/second AoA reduction rate requirement
-                bool rate_enforced = enforceAoAReductionRate(current_state_, protected_commands);
-                if (!rate_enforced) {
-                    std::cout << "WARNING: AoA reduction rate enforcement failed" << std::endl;
+                // Count a measured shortfall once even if several channels request commands.
+                const bool new_sample = aoa_reduction_tracker_ &&
+                    pusher_evidence_.latest_sample > aoa_reduction_tracker_->lastSampleTime();
+                const bool rate_met = enforceAoAReductionRate(current_state_, protected_commands);
+                if (new_sample && !rate_met && aoa_reduction_tracker_->hasValidRate()) {
+                    ++aoa_rate_violations_;
                 }
             } else {
                 // Severely limit pull-up commands
@@ -1325,10 +1332,6 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
                     protected_commands.elevator = std::min(1.0, protected_commands.elevator);
                 }
             }
-            
-            // Limit bank angle to help recovery
-            // Reduce aileron authority to prevent excessive roll
-            protected_commands.aileron *= 0.5;
             
             break;
             
@@ -1366,10 +1369,10 @@ void StandardSPS::setEnabled(bool enabled) {
             stick_shaker_.active = false;
             stick_shaker_.intensity = 0.0;
         }
-        stick_pusher_.active = false;
-        stick_pusher_.force_command_normalized = 0.0;
-        stick_pusher_.commanded_force_newtons = {};
         state_ = StallProtectionState::NORMAL;
+        pusher_evidence_ = {};
+        updateAutopilotCoordination();
+        updateStickPusher(current_state_);
     }
 }
 
@@ -1438,6 +1441,11 @@ std::map<std::string, double> StandardSPS::getPerformanceMetrics() const {
     metrics["warning_activation_count"] = static_cast<double>(warning_activation_count_);
     metrics["pusher_activation_count"] = static_cast<double>(pusher_activation_count_);
     metrics["pusher_timing_violations"] = static_cast<double>(pusher_timing_violations_);
+    metrics["aoa_rate_violations"] = static_cast<double>(aoa_rate_violations_);
+    metrics["aoa_reduction_rate_valid"] = stick_pusher_.active && aoa_reduction_tracker_ &&
+        aoa_reduction_tracker_->hasValidRate();
+    metrics["aoa_reduction_target_met"] = stick_pusher_.active && aoa_reduction_tracker_ &&
+        aoa_reduction_tracker_->isAchievingTargetRate();
     metrics["warning_margin_deg"] = warning_margin_;
     if (metrics_) {
         const auto recent_activations = metrics_->getRecentActivations(1);
@@ -1507,13 +1515,13 @@ double StandardSPS::calculateStallAoA(const AircraftState& state) const {
 
     // Use flight envelope calculator for configuration-based calculations
     if (envelope_calculator_) {
-        DynamicEnvelopeLimits limits = envelope_calculator_->calculateLimits(state);
-        double stall_aoa = stall_aoa_overridden_
-            ? envelope_calculator_->calculateCriticalStallAoA(state, base_stall_aoa_)
-            : limits.critical_stall_aoa;
-        
-        // Apply ice contamination adjustments if present
+        const double reference = stall_aoa_overridden_ ? base_stall_aoa_ :
+            getStallConfigurationDataForState(state, aircraft_config_.stall_params).stall_aoa_deg;
+        double stall_aoa = FlightEnvelopeCalculator::calculateCriticalStallAoA(state, reference);
+
+        // Only the ice adjustment also needs the current stall speed.
         if (ice_contamination_factor_ > 0.0) {
+            const auto limits = envelope_calculator_->calculateLimits(state);
             auto ice_adjustments = applyIceContaminationAdjustments(stall_aoa, limits.vstall_current);
             stall_aoa = ice_adjustments.first;  // Adjusted stall AoA
         }
@@ -1547,8 +1555,12 @@ double StandardSPS::calculateAoAMargin(const AircraftState& state) const {
 }
 
 bool StandardSPS::hasCorrectiveAoAAuthority() const {
-    return !airspeed_backup_state_.active && std::isfinite(aoa_margin_) &&
-           aoa_margin_ <= NUISANCE_AOA_MARGIN_DEG;
+    const double measured = aoa_voting_result_.minimum_agreeing_aoa_deg;
+    const double configured_stall_aoa = current_config_data_.stall_aoa_deg;
+    return !airspeed_backup_state_.active &&
+           hasValidMeasuredAircraftConfiguration(current_state_, aircraft_config_.stall_params) &&
+           std::isfinite(measured) && std::isfinite(configured_stall_aoa) &&
+           configured_stall_aoa - measured <= NUISANCE_AOA_MARGIN_DEG;
 }
 
 double StandardSPS::calculatePredictedAoAMargin(const AircraftState& state) {
@@ -1789,10 +1801,21 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
     return meets_requirement;
 }
 
+StatusCode StandardSPS::invalidateAoAInput() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pusher_evidence_ = {};
+    if (autopilot_coordination_state_.override_active) {
+        updateAutopilotCoordination();
+    }
+    if (!stick_pusher_.active) return StatusCode::OK;
+    if (aoa_reduction_tracker_) aoa_reduction_tracker_->invalidateRate();
+    return updateStickPusher(current_state_);
+}
+
 StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-2.2", "Stick pusher activation with 1-second timing and 2°/second AoA reduction rate enforcement");
     
-    recordPusherTimingViolation(state);
+    recordPusherTimingViolation();
 
     const int hardware_health = pusher_hardware_health_.load();
     const bool hardware_faulted =
@@ -1817,7 +1840,8 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
     StatusCode activation_status = StatusCode::OK;
     
     // Update stick pusher status based on AoA margin
-    if (state_ >= StallProtectionState::STALL_PROTECTION && hasCorrectiveAoAAuthority()) {
+    if (state_ >= StallProtectionState::STALL_PROTECTION &&
+        isCriticalPusherCommandEligible()) {
         if (!was_active) {
             std::cout << "Stick pusher activated - AoA margin: " << aoa_margin_
                       << " deg, Protection margin: " << protection_margin_ << " deg" << std::endl;
@@ -1948,17 +1972,6 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
             
         }
 
-        const bool pilot_override_active =
-            stick_pusher_hw_ && pusher_hardware_initialized_ &&
-            stick_pusher_hw_->isPilotOverriding(PILOT_OVERRIDE_FORCE_THRESHOLD);
-        if (pilot_override_active && !pilot_override_detected_) {
-            const double pilot_force = std::abs(stick_pusher_hw_->getPilotForce());
-            std::cout << "Pilot override detected on stick pusher, force: "
-                      << pilot_force << std::endl;
-            handlePilotOverride(pilot_force);
-        }
-        pilot_override_detected_ = pilot_override_active;
-
         if (!was_active) {
             stick_pusher_.last_activation_status = activation_status;
             if (activation_status != StatusCode::OK) {
@@ -1985,9 +1998,11 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
             stick_pusher_.start_time = std::chrono::steady_clock::now();
             if (aoa_reduction_tracker_) {
                 aoa_reduction_tracker_->startTracking(
-                    state.angle_of_attack, TARGET_AOA_REDUCTION_RATE);
+                    pusher_evidence_.measured_aoa_deg,
+                    TARGET_AOA_REDUCTION_RATE,
+                    pusher_evidence_.latest_sample);
                 std::cout << "AoA reduction tracking started - Initial AoA: "
-                          << state.angle_of_attack << " deg, Target rate: "
+                          << pusher_evidence_.measured_aoa_deg << " deg, Target rate: "
                           << TARGET_AOA_REDUCTION_RATE << " deg/sec" << std::endl;
             }
             clearSPSFailure(SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE);
@@ -1999,8 +2014,6 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
                 aircraft_config_.stall_params.max_stick_pusher_force_newtons,
             aircraft_config_.stall_params.max_stick_pusher_force_newtons);
     } else {
-        pilot_override_detected_ = false;
-
         // Complete AoA reduction tracking before deactivating pusher
         if (stick_pusher_.active && aoa_reduction_tracker_) {
             AoAReductionEvent event = aoa_reduction_tracker_->completeTracking();
@@ -2034,6 +2047,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
                     SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE,
                     "Stick pusher deactivation command failed with status " +
                         std::to_string(static_cast<int>(deactivate_status)) + ".");
+                return deactivate_status;
             }
         }
     }
@@ -2535,33 +2549,105 @@ bool StandardSPS::enforceWarningMargin(double airspeed, double stall_speed) {
     return true;
 }
 
-void StandardSPS::recordPusherTimingViolation(const AircraftState& state) {
-    bool critical_aoa_exceeded = (state_ >= StallProtectionState::STALL_PROTECTION);
-    
-    if (critical_aoa_exceeded) {
-        if (!critical_aoa_tracked_) {
-            critical_aoa_start_time_ = std::chrono::steady_clock::now();
-            critical_aoa_tracked_ = true;
-        }
-        
-        auto current_time = std::chrono::steady_clock::now();
-        double exceedance_duration_sec = std::chrono::duration<double>(current_time - critical_aoa_start_time_).count();
-        
-        if (exceedance_duration_sec >= MAX_PUSHER_ACTIVATION_SEC && !stick_pusher_.active) {
-            pusher_timing_violations_++;
-            try {
-                AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
-                    "Stick pusher activation timing violation: critical AoA exceeded for " +
-                    std::to_string(exceedance_duration_sec) + " seconds, limit " +
-                    std::to_string(MAX_PUSHER_ACTIVATION_SEC) + " seconds, AoA " +
-                    std::to_string(state.angle_of_attack) + " degrees, violation count " +
-                    std::to_string(pusher_timing_violations_) +
-                    "; stick pusher activation remains permitted");
-            } catch (...) {
-            }
-        }
-    } else {
-        critical_aoa_tracked_ = false;
+void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
+    const auto& state = current_state_;
+    const double max_age_ms = sensor_fusion_contract_.max_data_age_ms;
+    const auto& vote = aoa_voting_result_;
+    // Warning voting may select the highest probe. A rejected outlier
+    // cannot establish a critical exceedance or drive the rate controller.
+    const double measured = vote.sensors_in_agreement
+        ? vote.voted_aoa_deg : vote.minimum_agreeing_aoa_deg;
+    if (!std::isfinite(critical_aoa) ||
+        !vote.voting_valid || !std::isfinite(vote.confidence) || vote.confidence < 0.7 ||
+        !std::isfinite(measured) || measured < critical_aoa ||
+        !hasCorrectiveAoAAuthority()) {
+        pilot_override_detected_ = false;
+        pusher_evidence_ = {};
+        return;
+    }
+
+    // The common observation interval starts at the newest initial reading
+    // and ends at the oldest current reading. A single probe cannot advance it.
+    const auto& sensors = state.sensor_status;
+    TimePoint sample = TimePoint::max();
+    TimePoint newest{};
+    const auto include = [&](TimePoint time) {
+        sample = std::min(sample, time);
+        newest = std::max(newest, time);
+    };
+    if (vote.primary_contributed) include(sensors.aoa_primary_timestamp);
+    if (vote.secondary_contributed) include(sensors.aoa_secondary_timestamp);
+    if (vote.tertiary_contributed) include(sensors.aoa_tertiary_timestamp);
+    if (sample == TimePoint{} || !isFreshSPSSensorTimestamp(sample, now, max_age_ms) ||
+        sample < pusher_evidence_.latest_sample) {
+        pilot_override_detected_ = false;
+        pusher_evidence_ = {};
+        return;
+    }
+
+    // The hardware override flag only applies after engagement. Check the
+    // force measurement itself before granting any corrective authority.
+    const double pilot_force = stick_pusher_hw_ && pusher_hardware_initialized_
+        ? stick_pusher_hw_->getPilotForce() : 0.0;
+    const bool hardware_override = pilot_force < -PILOT_OVERRIDE_FORCE_THRESHOLD;
+    if (stick_pusher_.active && hardware_override && !pilot_override_detected_) {
+        handlePilotOverride(std::abs(pilot_force));
+    }
+    pilot_override_detected_ = hardware_override;
+
+    const double column = state.control_column_position;
+    const bool pilot_not_correcting = std::isfinite(column) && column >= -1.0 &&
+        column <= 0.0 && std::isfinite(pilot_force) &&
+        std::abs(pilot_force) <= PILOT_OVERRIDE_FORCE_THRESHOLD &&
+        state.timestamp != TimePoint{} &&
+        isFreshSPSSensorTimestamp(state.timestamp, now, max_age_ms);
+    if (!pilot_not_correcting) {
+        pusher_evidence_ = {};
+        return;
+    }
+    if (sample == pusher_evidence_.latest_sample) return;
+    if (pusher_evidence_.first_critical_sample == TimePoint{} ||
+        !isFreshSPSSensorTimestamp(pusher_evidence_.latest_sample, sample, max_age_ms)) {
+        pusher_evidence_ = {};
+        pusher_evidence_.first_critical_sample = newest;
+    }
+    pusher_evidence_.latest_sample = sample;
+    pusher_evidence_.measured_aoa_deg = measured;
+}
+
+bool StandardSPS::isCriticalPusherCommandEligible() const {
+    if (pusher_evidence_.first_critical_sample == TimePoint{} ||
+        pusher_evidence_.latest_sample - pusher_evidence_.first_critical_sample <
+            std::chrono::duration<double>(WARNING_SAMPLE_PERIOD_SEC)) {
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const double max_age_ms = sensor_fusion_contract_.max_data_age_ms;
+    return isFreshSPSSensorTimestamp(pusher_evidence_.latest_sample, now, max_age_ms) &&
+           isFreshSPSSensorTimestamp(current_state_.timestamp, now, max_age_ms) &&
+           hasCorrectiveAoAAuthority();
+}
+
+void StandardSPS::recordPusherTimingViolation() {
+    if (!isCriticalPusherCommandEligible() || stick_pusher_.active ||
+        pusher_evidence_.timing_violation_reported) return;
+
+    const double exceedance_duration_sec = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - pusher_evidence_.first_critical_sample).count();
+    if (exceedance_duration_sec <= MAX_PUSHER_ACTIVATION_SEC) return;
+
+    pusher_evidence_.timing_violation_reported = true;
+    ++pusher_timing_violations_;
+    try {
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+            "Stick pusher activation timing violation: critical AoA exceeded for " +
+            std::to_string(exceedance_duration_sec) + " seconds, limit " +
+            std::to_string(MAX_PUSHER_ACTIVATION_SEC) + " seconds, voted AoA " +
+            std::to_string(pusher_evidence_.measured_aoa_deg) + " degrees, violation count " +
+            std::to_string(pusher_timing_violations_) +
+            "; stick pusher activation remains permitted");
+    } catch (...) {
     }
 }
 
@@ -2572,48 +2658,48 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
         return true; // No enforcement needed when pusher not active
     }
 
-    // Update AoA reduction tracker with current AoA and elevator command
+    const auto sample_time = pusher_evidence_.latest_sample;
+    const double measured_aoa = pusher_evidence_.measured_aoa_deg;
+    const bool valid_aoa_sample = sample_time != TimePoint{} &&
+        isFreshSPSSensorTimestamp(sample_time, std::chrono::steady_clock::now(),
+                                  sensor_fusion_contract_.max_data_age_ms);
+
     double current_reduction_rate = 0.0;
+    bool measured_rate_valid = false;
     if (aoa_reduction_tracker_) {
-        current_reduction_rate = aoa_reduction_tracker_->updateTracking(state.angle_of_attack, commands.elevator);
+        if (valid_aoa_sample) {
+            current_reduction_rate = aoa_reduction_tracker_->updateTracking(
+                measured_aoa, commands.elevator, sample_time);
+            measured_rate_valid = aoa_reduction_tracker_->hasValidRate();
+        } else {
+            aoa_reduction_tracker_->invalidateRate(sample_time);
+        }
     }
 
     // Calculate required elevator deflection for target AoA reduction rate
     NormalizedElevatorCommand required_elevator = calculateElevatorForAoARate(
-        state.angle_of_attack,
+        measured_aoa,
         TARGET_AOA_REDUCTION_RATE,
         state);
 
-    // Check if we're achieving the target rate in real-time
-    bool achieving_target_rate = false;
-    if (aoa_reduction_tracker_) {
-        achieving_target_rate = aoa_reduction_tracker_->isAchievingTargetRate();
-
-        // If not achieving target rate, apply corrective action
-        if (!achieving_target_rate && current_reduction_rate > 0.1) {
-            // Calculate correction factor based on how far off we are
-            double rate_deficit = TARGET_AOA_REDUCTION_RATE - current_reduction_rate;
-            double correction_factor = 1.0 + (rate_deficit / TARGET_AOA_REDUCTION_RATE) * 0.5; // Up to 50% increase
-
-            // Apply correction to required elevator
-            required_elevator = NormalizedElevatorCommand::fromRaw(
-                required_elevator.value * correction_factor);
-
-        }
+    if (measured_rate_valid && current_reduction_rate < TARGET_AOA_REDUCTION_RATE) {
+        const double normalized_rate_deficit =
+            (TARGET_AOA_REDUCTION_RATE - current_reduction_rate) /
+            TARGET_AOA_REDUCTION_RATE;
+        const double correction_factor = std::clamp(
+            1.0 + 0.5 * normalized_rate_deficit,
+            1.0,
+            1.5);
+        required_elevator = NormalizedElevatorCommand::fromRaw(
+            required_elevator.value * correction_factor);
     }
 
-    // Enforce minimum elevator deflection to achieve target rate
-    if (commands.elevator < required_elevator.value) {
-        aoa_rate_violations_++;
-        commands.elevator = required_elevator.value;
-    }
+    commands.elevator = std::max(
+        NormalizedElevatorCommand::fromRaw(commands.elevator).value,
+        required_elevator.value);
 
-    // Update previous state for rate calculations
-    previous_state_ = state;
-    previous_update_time_ = std::chrono::steady_clock::now();
-    previous_state_valid_ = true;
-
-    return true;
+    return measured_rate_valid &&
+           current_reduction_rate >= TARGET_AOA_REDUCTION_RATE;
 }
 
 NormalizedElevatorCommand StandardSPS::calculateElevatorForAoARate(
@@ -3406,9 +3492,10 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-5.1", "Update stall characteristics for different flap/gear configurations");
     
     // Get configuration data based on current flap position and gear state
-    current_config_data_ = getConfigurationStallData(
-        state.flap_position_deg,
-        state.gear_extended || state.gear_down);
+    current_config_data_ = getStallConfigurationDataForState(
+        state, aircraft_config_.stall_params);
+    const bool measured_configuration_valid =
+        hasValidMeasuredAircraftConfiguration(state, aircraft_config_.stall_params);
     
     // Update base stall parameters with configuration-specific values
     if (!stall_aoa_overridden_) {
@@ -3417,7 +3504,7 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
     if (!warning_margin_overridden_) {
         warning_margin_ = current_config_data_.warning_margin_deg;
     }
-    if (!protection_margin_overridden_) {
+    if (!protection_margin_overridden_ && measured_configuration_valid) {
         protection_margin_ = current_config_data_.protection_margin_deg;
     }
     
@@ -3427,7 +3514,7 @@ void StandardSPS::updateConfigurationData(const AircraftState& state) {
         std::abs(last_force_gradient_flap_position_ - current_config_data_.flap_position) > 1.0e-6 ||
         last_force_gradient_gear_extended_ != current_config_data_.gear_extended;
 
-    if (stick_pusher_hw_ && pusher_hardware_initialized_ &&
+    if (measured_configuration_valid && stick_pusher_hw_ && pusher_hardware_initialized_ &&
         force_gradient_configuration_changed) {
         ForceGradient gradient = base_force_gradient_;
         
@@ -4282,7 +4369,7 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
                                   measurements[2].is_valid;
 
     // Check sensor agreement
-    if (!validateAoASensorCrossCheck(normalized_state)) {
+    if (!validateAoASensorCrossCheck(measurements, result)) {
         result.sensors_in_agreement = false;
         result.fault_detected = true;
 
@@ -4297,18 +4384,6 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
         }
         result.max_disagreement_deg = max_val - min_val;
 
-        // Find rejected sensor (the outlier)
-        double mean = result.voted_aoa_deg;
-        double max_deviation = 0.0;
-        for (const auto& m : measurements) {
-            if (m.is_valid) {
-                double deviation = std::abs(m.value - mean);
-                if (deviation > max_deviation) {
-                    max_deviation = deviation;
-                    result.rejected_sensor = m.sensor_id;
-                }
-            }
-        }
         result.fault_description = "AoA sensor disagreement detected: " +
                                     std::to_string(result.max_disagreement_deg) + " deg";
     } else {
@@ -4322,33 +4397,46 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     return result;
 }
 
-bool StandardSPS::validateAoASensorCrossCheck(const AircraftState& state) const {
-    AP_REQUIREMENT_TRACE("SR-SIF-06", "Validate AoA sensor cross-check for redundant inputs");
-
-    // Collect one value per physical sensor identity
-    std::vector<double> values;
-    for (const auto& measurement : buildAoASensorMeasurements(state)) {
-        if (measurement.is_valid) {
-            values.push_back(measurement.value);
+bool StandardSPS::validateAoASensorCrossCheck(
+    const std::vector<SensorMeasurement>& measurements, AoASensorVotingResult& result) const {
+    AP_REQUIREMENT_TRACE("SR-SIF-06", "Validate independent AoA measurements");
+    size_t agreeing_pairs = 0;
+    size_t first = 0;
+    size_t second = 0;
+    double lowest = std::numeric_limits<double>::infinity();
+    bool all_agree = true;
+    for (size_t i = 0; i < measurements.size(); ++i) {
+        if (!measurements[i].is_valid) continue;
+        lowest = std::min(lowest, measurements[i].value);
+        for (size_t j = i + 1; j < measurements.size(); ++j) {
+            if (!measurements[j].is_valid) continue;
+            if (std::abs(measurements[i].value - measurements[j].value) >
+                aoa_voting_config_.disagreement_threshold_deg) {
+                all_agree = false;
+                continue;
+            }
+            ++agreeing_pairs;
+            first = i;
+            second = j;
         }
     }
 
-    // Need at least 2 sensors for cross-check
-    if (values.size() < 2) {
-        return true;  // Cannot cross-check with single sensor
-    }
-
-    // Check pairwise disagreement
-    for (size_t i = 0; i < values.size(); ++i) {
-        for (size_t j = i + 1; j < values.size(); ++j) {
-            double disagreement = std::abs(values[i] - values[j]);
-            if (disagreement > aoa_voting_config_.disagreement_threshold_deg) {
-                return false;  // Sensors disagree beyond threshold
+    // Only an unambiguous set of independent probes can authorize correction.
+    if (all_agree && agreeing_pairs > 0) {
+        result.minimum_agreeing_aoa_deg = lowest;
+    } else if (agreeing_pairs == 1) {
+        result.minimum_agreeing_aoa_deg =
+            std::min(measurements[first].value, measurements[second].value);
+        result.primary_contributed = first == 0;
+        result.secondary_contributed = first == 1 || second == 1;
+        result.tertiary_contributed = second == 2;
+        for (size_t i = 0; i < measurements.size(); ++i) {
+            if (measurements[i].is_valid && i != first && i != second) {
+                result.rejected_sensor = measurements[i].sensor_id;
             }
         }
     }
-
-    return true;
+    return all_agree;
 }
 
 std::vector<SensorMeasurement> StandardSPS::buildAoASensorMeasurements(
@@ -4688,7 +4776,8 @@ StatusCode StandardSPS::registerAutopilotStatusCallback(AutopilotStatusCallback 
 }
 
 SPSOverrideAuthority StandardSPS::determineOverrideAuthority() const {
-    if (state_ >= StallProtectionState::STALL_WARNING && !hasCorrectiveAoAAuthority()) {
+    if (state_ >= StallProtectionState::STALL_WARNING &&
+        !isCriticalPusherCommandEligible()) {
         return SPSOverrideAuthority::PITCH_LIMITING;
     }
 
@@ -4776,7 +4865,8 @@ void StandardSPS::updateAutopilotCoordination() {
 
     // Request autopilot disconnect for emergency states
     // Called directly through interface to avoid recursive mutex acquisition
-    if (state_ >= StallProtectionState::STALL_PROTECTION && should_override) {
+    if (state_ >= StallProtectionState::STALL_PROTECTION && should_override &&
+        isCriticalPusherCommandEligible()) {
         if (autopilot_interface_ && autopilot_interface_->isAutopilotEngaged() &&
             !autopilot_coordination_state_.disconnect_pending) {
 
@@ -4852,7 +4942,8 @@ ControlCommands StandardSPS::applyAutopilotOverride(const ControlCommands& comma
 
     ControlCommands modified_commands = commands;
 
-    if (!autopilot_coordination_state_.override_active) {
+    if (!autopilot_coordination_state_.override_active ||
+        !isCriticalPusherCommandEligible()) {
         return modified_commands;
     }
 

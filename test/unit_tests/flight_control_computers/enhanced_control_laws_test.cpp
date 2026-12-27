@@ -30,6 +30,7 @@ class MockStallProtectionSystem : public StallProtectionSystem {
 public:
     MOCK_METHOD(StatusCode, initialize, (), (override));
     MOCK_METHOD(StatusCode, update, (const AircraftState& state), (override));
+    MOCK_METHOD(StatusCode, invalidateAoAInput, (), (override));
     MOCK_METHOD(ControlCommands, protectCommands, (const ControlCommands& commands), (override));
     MOCK_METHOD(void, setEnabled, (bool enabled), (override));
     MOCK_METHOD(bool, isEnabled, (), (const, override));

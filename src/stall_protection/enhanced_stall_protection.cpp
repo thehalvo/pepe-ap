@@ -180,14 +180,17 @@ StatusCode EnhancedStallProtection::update(const AircraftState& state) {
     
     // Update AoA reduction tracking
     if (getStickPusherStatus().active) {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!aoa_reduction_tracking_active_) {
-            // Start tracking
-            aoa_tracker_->startTracking(state.angle_of_attack, 2.0); // 2°/sec target
+            aoa_tracker_->startTracking(pusher_evidence_.measured_aoa_deg,
+                                        TARGET_AOA_REDUCTION_RATE,
+                                        pusher_evidence_.latest_sample);
             aoa_reduction_tracking_active_ = true;
             timing_tracker_.pusher_activation_time = std::chrono::steady_clock::now();
         } else {
             // Update tracking
-            double achieved_rate = aoa_tracker_->updateTracking(state.angle_of_attack, 0.0);
+            aoa_tracker_->updateTracking(pusher_evidence_.measured_aoa_deg, 0.0,
+                                         pusher_evidence_.latest_sample);
             
             // Check if achieving target rate
             if (aoa_tracker_->isAchievingTargetRate()) {
@@ -304,10 +307,10 @@ AoAReductionEvent EnhancedStallProtection::trackAndEnforceAoAReduction(
     AoAReductionEvent event;
     event.timestamp = std::chrono::steady_clock::now();
     
-    if (!aoa_tracker_) return event;
-    
-    // Update tracking
-    double current_rate = aoa_tracker_->updateTracking(state.angle_of_attack, commands.elevator);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!aoa_tracker_ || !stick_pusher_.active || !isCriticalPusherCommandEligible()) {
+        return event;
+    }
     
     // Get tracking status
     auto status = aoa_tracker_->getTrackingStatus();
@@ -506,8 +509,10 @@ bool EnhancedStallProtection::applyFormalMarginEnforcement(
                   << (enforcement_factor * 80) << "%" << std::endl;
     }
     
-    // Add nose-down bias if deficit is severe
-    if (margin_deficit_knots > 3.0) {
+    // Airspeed alone cannot authorize a corrective elevator command.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (margin_deficit_knots > 3.0 && stick_pusher_.active &&
+        isCriticalPusherCommandEligible()) {
         double bias = 0.1 * (margin_deficit_knots - 3.0) / 2.0; // Up to 0.1 nose down
         commands.elevator = std::min(1.0, commands.elevator + bias);
         std::cout << "Margin enforcement: Adding nose-down bias of " << bias << std::endl;

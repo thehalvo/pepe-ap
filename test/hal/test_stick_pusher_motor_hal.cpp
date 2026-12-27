@@ -3,6 +3,7 @@
 #include "../../include/hal/stick_pusher_motor_hal.h"
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -100,6 +101,13 @@ TEST_F(StickPusherMotorHALTest, InitializeRunsPowerOnSelfTest) {
     EXPECT_TRUE(motor_hal_->isInitialized());
     EXPECT_EQ(motor_hal_->getState(), HALState::READY);
     EXPECT_LT(motor_hal_->getTimeSinceLastSelfTest().count(), 1000);
+}
+
+TEST_F(StickPusherMotorHALTest, MissingPilotForceIsDistinctFromNeutral) {
+    RecordProperty("requirements", "PR-SP-03 DR-SP-02");
+    EXPECT_TRUE(std::isnan(motor_hal_->readPilotForce()));
+    ASSERT_EQ(motor_hal_->initialize(makeConfig()), HALResult::SUCCESS);
+    EXPECT_FLOAT_EQ(motor_hal_->readPilotForce(), 0.0F);
 }
 
 TEST_F(StickPusherMotorHALTest, ForceCommandAndFeedbackUseHardwareContract) {

@@ -138,6 +138,8 @@ protected:
             input.timestamp = now - (i == 0 ? primary_age : 0ms);
             input.state.timestamp = input.timestamp;
             input.fusion_metadata.fusion_time = input.timestamp;
+            input.state.sensor_status.aoa_primary_timestamp = input.timestamp;
+            input.state.sensor_status.aoa_secondary_timestamp = input.timestamp;
         }
         const auto status = fusion.updateWithIndependentSources({
             {sources[0], channels[0], primary_available, registered_probes ? "left_vane" : ""},
@@ -2205,6 +2207,10 @@ TEST_F(FCCPublishedStateTest, FirstFusedCriticalAoAUsesSPSOnBothElevatorPaths) {
     ASSERT_DOUBLE_EQ(publication.state.angle_of_attack, 21.0);
     const TimePoint critical_aoa_time = publication.state.timestamp;
     ASSERT_EQ(adapter->updateFCCWithPublishedState(publication, channels), StatusCode::OK);
+    ControlCommands neutral_pilot_input;
+    neutral_pilot_input.elevator = 0.0;
+    neutral_pilot_input.valid = true;
+    ASSERT_EQ(fcc->setPilotInputs(neutral_pilot_input), StatusCode::OK);
     ASSERT_EQ(fcc->start(), StatusCode::OK);
 
     const auto deadline = critical_aoa_time + 1s;
@@ -2215,6 +2221,28 @@ TEST_F(FCCPublishedStateTest, FirstFusedCriticalAoAUsesSPSOnBothElevatorPaths) {
         std::this_thread::sleep_for(1ms);
     }
 
+    ASSERT_NE(delivery.cycle_id, 0U);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    std::this_thread::sleep_for(20ms);
+    ASSERT_NO_FATAL_FAILURE(publish(0ms, true, true));
+    const TimePoint second_critical_aoa_time = publication.state.timestamp;
+    ASSERT_GT(second_critical_aoa_time, critical_aoa_time);
+    ASSERT_EQ(fcc->setPilotInputs(neutral_pilot_input), StatusCode::OK);
+    ASSERT_EQ(adapter->updateFCCWithPublishedState(publication, channels), StatusCode::OK);
+
+    while (std::chrono::steady_clock::now() < deadline) {
+        delivery = fcc->getActuatorDelivery();
+        const auto current_commands = fcc->getControlCommands();
+        if (sps->getStickPusherStatus().active &&
+            delivery.sample_time == second_critical_aoa_time &&
+            current_commands.valid && current_commands.elevator > 0.0) {
+            break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+
+    delivery = fcc->getActuatorDelivery();
     const auto pusher = sps->getStickPusherStatus();
     const auto commands = fcc->getControlCommands();
     const auto outputs = actuator_manager->getCurrentCommands();
@@ -2235,12 +2263,12 @@ TEST_F(FCCPublishedStateTest, FirstFusedCriticalAoAUsesSPSOnBothElevatorPaths) {
     EXPECT_EQ(fcc->getMode(), AutopilotMode::NONE);
     EXPECT_TRUE(pusher.active);
     EXPECT_FALSE(pusher.activation_failed);
-    EXPECT_GE(pusher.start_time, critical_aoa_time);
+    EXPECT_GE(pusher.start_time, second_critical_aoa_time);
     EXPECT_LE(pusher.start_time - critical_aoa_time, 1s);
     EXPECT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
     EXPECT_EQ(delivery.channel_mask, 3U);
-    EXPECT_EQ(delivery.sample_time, critical_aoa_time);
-    EXPECT_GE(delivery.accepted_at, critical_aoa_time);
+    EXPECT_EQ(delivery.sample_time, second_critical_aoa_time);
+    EXPECT_GE(delivery.accepted_at, second_critical_aoa_time);
     EXPECT_LE(delivery.accepted_at - critical_aoa_time, 1s);
     EXPECT_NE(delivery.actuator_path_mask, 0U);
     EXPECT_EQ(elevator_paths[ControlSurfaceType::ELEVATOR_LEFT], 3U);

@@ -142,7 +142,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode updateWarnings(const std::vector<EnvelopeLimit>& limits,
-                             const AircraftState& state, bool shaker_enabled = true);
+                             const AircraftState& state, bool shaker_enabled = true,
+                             const DynamicEnvelopeLimits* dynamic_limits = nullptr);
 
     /**
      * @brief Coordinate stick shaker activation across multiple envelope conditions
@@ -151,7 +152,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode coordinateStickShaker(const std::vector<EnvelopeLimit>& limits,
-                                    const AircraftState& state);
+                                    const AircraftState& state,
+                                    const DynamicEnvelopeLimits* dynamic_limits = nullptr);
 
     /**
      * @brief Update explicit caution lights for FEP envelope states
@@ -233,7 +235,8 @@ private:
      */
     bool shouldActivateStickShaker(const EnvelopeLimit& limit,
                                   const AircraftState& state,
-                                  const std::vector<EnvelopeLimit>& limits) const;
+                                  const std::vector<EnvelopeLimit>& limits,
+                                  const DynamicEnvelopeLimits* dynamic_limits) const;
 
     /**
      * @brief Determine stick shaker reason from envelope state
@@ -252,7 +255,8 @@ private:
      * @return Intensity value (0.0 to 1.0)
      */
     double calculateStickShakerIntensity(const std::vector<EnvelopeLimit>& limits,
-                                        const AircraftState& state) const;
+                                        const AircraftState& state,
+                                        const DynamicEnvelopeLimits* dynamic_limits) const;
 
     /**
      * @brief Update master caution/warning light state
@@ -286,7 +290,8 @@ private:
     StatusCode registerWarningConfigurations();
 
     StatusCode coordinateStickShakerUnlocked(const std::vector<EnvelopeLimit>& limits,
-                                             const AircraftState& state);
+                                             const AircraftState& state,
+                                             const DynamicEnvelopeLimits* dynamic_limits);
 
     StatusCode updateCautionLightsUnlocked(const std::vector<EnvelopeLimit>& limits,
                                            const AircraftState* state = nullptr);

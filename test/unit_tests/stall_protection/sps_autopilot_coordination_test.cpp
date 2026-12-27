@@ -77,31 +77,59 @@ protected:
         state.temperature_c = 15.0;
         state.load_factor_g = 1.0;
         state.bank_angle = 0.0;
-        state.angle_of_attack = 5.0;
+        setMeasuredAoA(state, 5.0, state.timestamp);
         return state;
+    }
+
+    static void setMeasuredAoA(AircraftState& state, double angle_of_attack,
+                               TimePoint sample_time) {
+        state.timestamp = sample_time;
+        state.angle_of_attack = angle_of_attack;
+        auto& sensor_status = state.sensor_status;
+        sensor_status.aoa_primary_valid = true;
+        sensor_status.aoa_secondary_valid = true;
+        sensor_status.aoa_tertiary_valid = false;
+        sensor_status.aoa_primary_reading_available = true;
+        sensor_status.aoa_secondary_reading_available = true;
+        sensor_status.aoa_primary_sensor_id = "AOA_LEFT";
+        sensor_status.aoa_secondary_sensor_id = "AOA_RIGHT";
+        sensor_status.aoa_primary_deg = angle_of_attack;
+        sensor_status.aoa_secondary_deg = angle_of_attack;
+        sensor_status.aoa_primary_timestamp = sample_time;
+        sensor_status.aoa_secondary_timestamp = sample_time;
+        sensor_status.any_aoa_valid = true;
+        sensor_status.all_aoa_invalid = false;
+    }
+
+    void updateWithQualifiedCriticalAoA(AircraftState state, double angle_of_attack = 16.0) {
+        const auto second_sample_time = std::chrono::steady_clock::now() -
+                                        std::chrono::milliseconds(20);
+        const auto first_sample_time = second_sample_time -
+                                       std::chrono::milliseconds(20);
+        setMeasuredAoA(state, angle_of_attack, first_sample_time);
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
+        setMeasuredAoA(state, angle_of_attack, second_sample_time);
+        ASSERT_EQ(sps_->update(state), StatusCode::OK);
     }
 
     AircraftState createApproachingStallState() {
         AircraftState state = createNormalState();
-        state.angle_of_attack = 9.0;  // Close to stall warning threshold
         state.airspeed = 130.0;
-        state.angle_of_attack = 9.0;
+        setMeasuredAoA(state, 9.0, std::chrono::steady_clock::now());
         return state;
     }
 
     AircraftState createStallWarningState() {
         AircraftState state = createNormalState();
-        state.angle_of_attack = 12.0;  // In stall warning range
         state.airspeed = 120.0;
-        state.angle_of_attack = 12.0;
+        setMeasuredAoA(state, 12.0, std::chrono::steady_clock::now());
         return state;
     }
 
     AircraftState createStallProtectionState() {
         AircraftState state = createNormalState();
-        state.angle_of_attack = 14.0;  // In stall protection range
         state.airspeed = 115.0;
-        state.angle_of_attack = 14.0;
+        setMeasuredAoA(state, 14.0, std::chrono::steady_clock::now());
         return state;
     }
 
@@ -178,9 +206,10 @@ TEST_F(SPSAutopilotCoordinationTest, OverrideAuthorityStallWarning) {
     AircraftState state = createStallWarningState();
     sps_->update(state);
 
-    // Should have pitch override authority and be active
-    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::PITCH_OVERRIDE);
-    EXPECT_TRUE(sps_->isAutopilotOverrideActive());
+    // Warning annunciation and nose up limiting remain active without measured
+    // critical AoA evidence.
+    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::PITCH_LIMITING);
+    EXPECT_FALSE(sps_->isAutopilotOverrideActive());
 }
 
 TEST_F(SPSAutopilotCoordinationTest, OverrideAuthorityStallProtection) {
@@ -200,9 +229,42 @@ TEST_F(SPSAutopilotCoordinationTest, OverrideAuthorityStallProtection) {
     AircraftState state = createStallProtectionState();
     sps_->update(state);
 
-    // Should have full pitch control authority
-    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::FULL_PITCH_CONTROL);
+    // The protection margin alone does not establish sustained critical AoA.
+    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::PITCH_LIMITING);
+    EXPECT_FALSE(sps_->isAutopilotOverrideActive());
+}
+
+TEST_F(SPSAutopilotCoordinationTest, CriticalAoARequiresTwoFreshSamplesBeforeOverride) {
+    EXPECT_CALL(*mock_autopilot_, isAutopilotEngaged())
+        .WillRepeatedly(Return(true));
+    EXPECT_CALL(*mock_autopilot_, getCurrentMode())
+        .WillRepeatedly(Return(AutopilotMode::ALTITUDE_HOLD));
+    EXPECT_CALL(*mock_autopilot_, getAutopilotPitchCommand())
+        .WillRepeatedly(Return(0.0));
+    EXPECT_CALL(*mock_autopilot_, requestDisconnect(_))
+        .Times(1)
+        .WillOnce(Return(StatusCode::OK));
+    EXPECT_CALL(*mock_autopilot_, notifyOverrideActivation(_, _))
+        .WillRepeatedly(Return(StatusCode::OK));
+
+    sps_->setAutopilotInterface(mock_autopilot_.get());
+    AircraftState state = createStallProtectionState();
+    const auto second_sample_time = std::chrono::steady_clock::now() -
+                                    std::chrono::milliseconds(20);
+    const auto first_sample_time = second_sample_time -
+                                   std::chrono::milliseconds(20);
+    setMeasuredAoA(state, 16.0, first_sample_time);
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALLED);
+    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::PITCH_LIMITING);
+    EXPECT_FALSE(sps_->isAutopilotOverrideActive());
+    EXPECT_FALSE(sps_->getStickPusherStatus().active);
+
+    setMeasuredAoA(state, 16.0, second_sample_time);
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::EMERGENCY_OVERRIDE);
     EXPECT_TRUE(sps_->isAutopilotOverrideActive());
+    EXPECT_TRUE(sps_->getStickPusherStatus().active);
 }
 
 // Test: Autopilot disconnect request
@@ -270,7 +332,8 @@ TEST_F(SPSAutopilotCoordinationTest, ElevatorCommandModification) {
 
     sps_->setAutopilotInterface(mock_autopilot_.get());
 
-    // Enter stall warning state
+    // Enter the warning state. Corrective SPS elevator remains inhibited
+    // until measured critical AoA is sustained.
     AircraftState state = createStallWarningState();
     sps_->update(state);
     ASSERT_EQ(sps_->getState(), StallProtectionState::STALL_WARNING);
@@ -329,6 +392,8 @@ TEST_F(SPSAutopilotCoordinationTest, OverrideDeactivationOnRecovery) {
         .WillRepeatedly(Return(AutopilotMode::ALTITUDE_HOLD));
     EXPECT_CALL(*mock_autopilot_, getAutopilotPitchCommand())
         .WillRepeatedly(Return(0.0));
+    EXPECT_CALL(*mock_autopilot_, requestDisconnect(_))
+        .WillOnce(Return(StatusCode::OK));
     EXPECT_CALL(*mock_autopilot_, notifyOverrideActivation(_, _))
         .WillRepeatedly(Return(StatusCode::OK));
     EXPECT_CALL(*mock_autopilot_, notifyOverrideDeactivation())
@@ -336,9 +401,9 @@ TEST_F(SPSAutopilotCoordinationTest, OverrideDeactivationOnRecovery) {
 
     sps_->setAutopilotInterface(mock_autopilot_.get());
 
-    // Enter stall warning state
-    AircraftState warning_state = createStallWarningState();
-    sps_->update(warning_state);
+    // Enter sustained critical AoA and activate the full override.
+    AircraftState warning_state = createStallProtectionState();
+    updateWithQualifiedCriticalAoA(warning_state);
     EXPECT_TRUE(sps_->isAutopilotOverrideActive());
 
     // Return to normal state
@@ -391,9 +456,9 @@ TEST_F(SPSAutopilotCoordinationTest, CoordinationMetricsTracking) {
 
     sps_->setAutopilotInterface(mock_autopilot_.get());
 
-    // Trigger override activation
-    AircraftState state = createStallWarningState();
-    sps_->update(state);
+    // Trigger override activation with fresh sustained critical measurements.
+    AircraftState state = createStallProtectionState();
+    updateWithQualifiedCriticalAoA(state);
 
     // Request disconnect
     sps_->requestAutopilotDisconnect(AutopilotDisconnectReason::STICK_PUSHER_ACTIVE);
@@ -412,19 +477,22 @@ TEST_F(SPSAutopilotCoordinationTest, AuthorityBlendFactorRamping) {
         .WillRepeatedly(Return(AutopilotMode::ALTITUDE_HOLD));
     EXPECT_CALL(*mock_autopilot_, getAutopilotPitchCommand())
         .WillRepeatedly(Return(0.0));
+    EXPECT_CALL(*mock_autopilot_, requestDisconnect(_))
+        .WillOnce(Return(StatusCode::OK));
     EXPECT_CALL(*mock_autopilot_, notifyOverrideActivation(_, _))
         .WillRepeatedly(Return(StatusCode::OK));
 
     sps_->setAutopilotInterface(mock_autopilot_.get());
 
-    // Enter stall warning state
-    AircraftState state = createStallWarningState();
-    sps_->update(state);
+    // Enter sustained critical AoA before ramping full override authority.
+    AircraftState state = createStallProtectionState();
+    updateWithQualifiedCriticalAoA(state);
 
     double initial_blend = sps_->getAutopilotCoordinationState().authority_blend_factor;
 
     // Update several times
     for (int i = 0; i < 10; ++i) {
+        setMeasuredAoA(state, 16.0, std::chrono::steady_clock::now());
         sps_->update(state);
     }
 
@@ -444,17 +512,19 @@ TEST_F(SPSAutopilotCoordinationTest, FullPitchControlDuringPusher) {
         .WillRepeatedly(Return(AutopilotMode::ALTITUDE_HOLD));
     EXPECT_CALL(*mock_autopilot_, getAutopilotPitchCommand())
         .WillRepeatedly(Return(-5.0));  // AP commanding nose up
+    EXPECT_CALL(*mock_autopilot_, requestDisconnect(_))
+        .WillOnce(Return(StatusCode::OK));
     EXPECT_CALL(*mock_autopilot_, notifyOverrideActivation(_, _))
         .WillRepeatedly(Return(StatusCode::OK));
 
     sps_->setAutopilotInterface(mock_autopilot_.get());
 
-    // Enter stall protection state (stick pusher active)
+    // Enter sustained critical AoA and activate the pusher.
     AircraftState state = createStallProtectionState();
-    sps_->update(state);
+    updateWithQualifiedCriticalAoA(state);
 
-    // Verify full pitch control authority
-    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::FULL_PITCH_CONTROL);
+    // Verify emergency pitch authority after sustained critical AoA.
+    EXPECT_EQ(sps_->getOverrideAuthority(), SPSOverrideAuthority::EMERGENCY_OVERRIDE);
 
     // Commands should be fully controlled by SPS
     ControlCommands commands;
@@ -465,6 +535,7 @@ TEST_F(SPSAutopilotCoordinationTest, FullPitchControlDuringPusher) {
 
     // Wait for blend factor to ramp up
     for (int i = 0; i < 20; ++i) {
+        setMeasuredAoA(state, 16.0, std::chrono::steady_clock::now());
         sps_->update(state);
     }
     ASSERT_TRUE(sps_->getStickPusherStatus().active);

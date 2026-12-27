@@ -3,6 +3,7 @@
 #include "application_sensor_registration.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc429_aircraft_configuration_codec.h"
+#include "arinc429_air_data_labels.h"
 #include "arinc429_ins_gps_labels.h"
 #include "arinc_429_interface.h"
 #include "avionics_bus_manager.h"
@@ -13,6 +14,7 @@
 #include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "sensor_interface.h"
+#include "stall_protection.h"
 #include "../test/fcc_memory_protection_test_support.h"
 #include <algorithm>
 #include <thread>
@@ -987,6 +989,50 @@ TEST_F(ARINC429SensorInputAdapterTest,
               ap::MonitoringChannelStatus::ACTIVE);
 }
 
+TEST_F(ARINC429SensorInputAdapterTest, RejectsInvalidOrStaleMachUntilFreshDataArrives) {
+    RecordProperty("requirements", "PR-SP-01 PR-SP-06 DR-SIF-01");
+    using namespace std::chrono_literals;
+    ARINC429SensorInputAdapter::Config config;
+    config.stale_data_timeout = 100ms;
+    adapter_ = std::make_unique<ARINC429SensorInputAdapter>(config);
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto bus = std::make_shared<ARINC429Interface>(bus_config);
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("mach", bus), StatusCode::OK);
+    ASSERT_EQ(adapter_->startReception(), StatusCode::OK);
+
+    const auto send = [&](double mach) {
+        transmit(bus, 215.0);
+        ASSERT_EQ(bus->transmitLabel(ARINC429Label::MACH_NUMBER,
+                                    ap::arinc429_air_data_utils::encodeMach(mach)),
+                  StatusCode::OK);
+    };
+    const auto received = [&](double mach) {
+        const auto deadline = std::chrono::steady_clock::now() + 80ms;
+        do {
+            auto sample = adapter_->getValidatedSensorDataForSource("mach");
+            if (sample && std::abs(sample->state.mach_number - mach) < 0.001) return true;
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    send(0.6);
+    ASSERT_TRUE(received(0.6));
+    send(1.5);
+    std::this_thread::sleep_for(15ms);
+    EXPECT_FALSE(adapter_->getValidatedSensorDataForSource("mach"));
+    send(0.5);
+    ASSERT_TRUE(received(0.5));
+    std::this_thread::sleep_for(110ms);
+    transmit(bus, 215.0);
+    std::this_thread::sleep_for(15ms);
+    EXPECT_FALSE(adapter_->getValidatedSensorDataForSource("mach"));
+    send(0.4);
+    EXPECT_TRUE(received(0.4));
+}
+
 TEST_F(ARINC429SensorInputAdapterTest,
        InvalidAndStaleNormalAccelerationIsMarkedUnavailable) {
     RecordProperty("requirements", "DR-SIF-01 SR-FEP-06");
@@ -1801,7 +1847,7 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsAnUnresolvedPairSeparateUntilFusionC
 
 TEST_F(ARINC429SensorInputAdapterTest,
        ScheduledFusionPreservesAtomicFreshConfigurationForEnvelopeLimits) {
-    RecordProperty("requirements", "IR-FEP-05");
+    RecordProperty("requirements", "IR-FEP-05 PR-SP-01 PR-SP-06");
     constexpr uint32_t configuration_fixture = 0x544CCU;
     constexpr uint32_t conflicting_configuration_fixture = 0x544BCU;
     ASSERT_EQ(ap::registerApplicationBusSensors(
@@ -1839,6 +1885,7 @@ TEST_F(ARINC429SensorInputAdapterTest,
             return sample.airspeed_valid && sample.altitude_valid &&
                    sample.attitude_valid && sample.aoa_valid && sample.rates_valid &&
                    sample.state.normal_acceleration_valid &&
+                   std::abs(sample.state.mach_number - 0.6) < 0.001 &&
                    sample.state.aircraft_configuration_required &&
                    sample.state.aircraft_configuration_valid;
         });
@@ -1848,6 +1895,12 @@ TEST_F(ARINC429SensorInputAdapterTest,
     do {
         transmit(primary, 215.0);
         transmit(secondary, 215.0);
+        for (const auto& bus : {primary, secondary}) {
+            EXPECT_EQ(bus->transmitLabel(
+                          ARINC429Label::MACH_NUMBER,
+                          ap::arinc429_air_data_utils::encodeMach(0.6)),
+                      StatusCode::OK);
+        }
         EXPECT_EQ(transmitNormalAcceleration(
                       *primary, ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL, 1.0),
                   StatusCode::OK);
@@ -1885,8 +1938,26 @@ TEST_F(ARINC429SensorInputAdapterTest,
     EXPECT_TRUE(accepted_state->aircraft_configuration_valid);
     EXPECT_DOUBLE_EQ(accepted_state->slat_position_deg, 12.0);
 
-    ap::FlightEnvelopeCalculator calculator(ap::AircraftConfiguration{});
+    const ap::AircraftConfiguration config;
+    ap::FlightEnvelopeCalculator calculator(config);
+    ASSERT_EQ(calculator.initialize(), StatusCode::OK);
     const auto configured_limits = calculator.calculateLimits(*accepted_state);
+    EXPECT_NEAR(accepted_state->mach_number, 0.6, 0.001);
+    // At 17 degrees with gear down the schedule gives 11.92 degrees and a
+    // 3.2 degree margin. Mach 0.6 reduces both references by one degree.
+    EXPECT_NEAR(configured_limits.critical_stall_aoa, 10.92, 0.01);
+    EXPECT_NEAR(configured_limits.stick_shaker_aoa, 7.72, 0.01);
+    ap::StandardSPS sps(config);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+    ASSERT_EQ(sps.update(*accepted_state), StatusCode::OK);
+    EXPECT_NEAR(sps.getAoAMargin() + accepted_state->angle_of_attack,
+                configured_limits.critical_stall_aoa, 0.001);
+    double computed, specified, error;
+    bool within_tolerance;
+    ASSERT_TRUE(sps.getWarningThresholdAccuracyStatus(
+        computed, specified, error, within_tolerance));
+    EXPECT_NEAR(computed, configured_limits.stick_shaker_aoa, 0.001);
+    EXPECT_TRUE(within_tolerance);
     auto clean_state = publication->state;
     clean_state.flap_position_deg = 0.0;
     clean_state.flaps_extended = false;

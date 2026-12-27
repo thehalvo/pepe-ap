@@ -33,12 +33,15 @@
 #include "stall_protection.h"
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "stall_configuration_schedule.h"
 #include "logger.h"
 #include "test_utils.h"
 #include <gtest/gtest.h>
 #include <memory>
 #include <chrono>
+#include <limits>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace ap {
@@ -49,10 +52,10 @@ public:
     using StandardSPS::StandardSPS;
 
     void activateWithExpiredPusherDeadline(const AircraftState& state) {
-        state_ = StallProtectionState::STALL_PROTECTION;
-        critical_aoa_tracked_ = true;
-        critical_aoa_start_time_ = std::chrono::steady_clock::now() -
-                                   std::chrono::milliseconds(1200);
+        ASSERT_EQ(update(state), StatusCode::OK);
+        ASSERT_FALSE(getStickPusherStatus().active);
+        ASSERT_NE(pusher_evidence_.first_critical_sample, TimePoint{});
+        pusher_evidence_.first_critical_sample -= std::chrono::milliseconds(1200);
         updateStickPusher(state);
     }
 };
@@ -93,6 +96,16 @@ protected:
         state.nx = 0.0;
         state.ny = 0.0;
         state.nz = 1.0;                // 1g normal load
+        state.sensor_status.aoa_primary_sensor_id = "TEST_AOA_PRIMARY";
+        state.sensor_status.aoa_secondary_sensor_id = "TEST_AOA_SECONDARY";
+        state.sensor_status.aoa_primary_valid = true;
+        state.sensor_status.aoa_secondary_valid = true;
+        state.sensor_status.aoa_primary_reading_available = true;
+        state.sensor_status.aoa_secondary_reading_available = true;
+        state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+        state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+        state.sensor_status.aoa_primary_timestamp = state.timestamp;
+        state.sensor_status.aoa_secondary_timestamp = state.timestamp;
         return state;
     }
     
@@ -100,7 +113,18 @@ protected:
     static AircraftState createHighAoAState(double aoa) {
         AircraftState state = createNormalAircraftState();
         state.angle_of_attack = aoa;
+        state.sensor_status.aoa_primary_deg = aoa;
+        state.sensor_status.aoa_secondary_deg = aoa;
         return state;
+    }
+
+    static void refreshAoAMeasurement(AircraftState& state) {
+        const auto timestamp = std::chrono::steady_clock::now();
+        state.timestamp = timestamp;
+        state.sensor_status.aoa_primary_deg = state.angle_of_attack;
+        state.sensor_status.aoa_secondary_deg = state.angle_of_attack;
+        state.sensor_status.aoa_primary_timestamp = timestamp;
+        state.sensor_status.aoa_secondary_timestamp = timestamp;
     }
     
     // Helper to create neutral control commands
@@ -236,6 +260,129 @@ TEST_F(StallProtectionTest, SharedCriticalAoATracksDynamicStateAndExplicitStallO
                 overridden_sps->getAoAMargin(), 1.0e-9);
 }
 
+TEST_F(StallProtectionTest, MeasuredLandingConfigurationWarnsAtSharedPhysicalThreshold) {
+    RecordProperty("requirements", "PR-SP-01 PR-SP-06");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+
+    AircraftState state = createNormalAircraftState();
+    state.flap_position_deg = 30.0;
+    state.gear_down = true;
+    state.aircraft_configuration_required = true;
+    state.aircraft_configuration_valid = true;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.aircraft_configuration_timestamp = state.timestamp;
+
+    const StallConfigurationData schedule =
+        getStallConfigurationDataForState(state, config_.stall_params);
+    FlightEnvelopeCalculator calculator(config_);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator.initialize());
+    const DynamicEnvelopeLimits limits = calculator.calculateLimits(state);
+    ASSERT_NEAR(limits.stick_shaker_aoa,
+                limits.critical_stall_aoa - schedule.warning_margin_deg,
+                1.0e-9);
+
+    state.angle_of_attack = limits.stick_shaker_aoa - 0.01;
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(StatusCode::OK, standard_sps->update(state));
+    EXPECT_NE(sps->getState(), StallProtectionState::STALL_WARNING);
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+
+    state.angle_of_attack = limits.stick_shaker_aoa;
+    refreshAoAMeasurement(state);
+    state.aircraft_configuration_timestamp = state.timestamp;
+    ASSERT_EQ(StatusCode::OK, standard_sps->update(state));
+    EXPECT_EQ(StallProtectionState::STALL_WARNING, sps->getState());
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    double computed_threshold = 0.0;
+    double specified_threshold = 0.0;
+    double error = 0.0;
+    bool within_tolerance = false;
+    ASSERT_TRUE(standard_sps->getWarningThresholdAccuracyStatus(
+        computed_threshold, specified_threshold, error, within_tolerance));
+    EXPECT_NEAR(limits.stick_shaker_aoa, computed_threshold, 1.0e-9);
+    EXPECT_NEAR(computed_threshold, specified_threshold, 1.0e-9);
+    EXPECT_LE(error, 1.0);
+    EXPECT_TRUE(within_tolerance);
+}
+
+TEST_F(StallProtectionTest, MissingMachAndBalanceKeepSharedConfigurationReference) {
+    RecordProperty("requirements", "PR-SP-06");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+
+    AircraftState state = createNormalAircraftState();
+    state.flap_position_deg = 15.0;
+    state.gear_down = true;
+    state.mach_number = std::numeric_limits<double>::quiet_NaN();
+    state.center_of_gravity_pct = std::numeric_limits<double>::quiet_NaN();
+    state.cg_mac = std::numeric_limits<double>::quiet_NaN();
+
+    const StallConfigurationData schedule =
+        getStallConfigurationDataForState(state, config_.stall_params);
+    FlightEnvelopeCalculator calculator(config_);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator.initialize());
+    const DynamicEnvelopeLimits limits = calculator.calculateLimits(state);
+    ASSERT_NEAR(schedule.stall_aoa_deg, limits.critical_stall_aoa, 1.0e-9);
+    ASSERT_EQ(StatusCode::OK, standard_sps->update(state));
+    EXPECT_NEAR(limits.critical_stall_aoa - state.angle_of_attack,
+                sps->getAoAMargin(), 1.0e-9);
+}
+
+TEST_F(StallProtectionTest, UnavailableOrStaleRequiredConfigurationUsesWarningFallbackWithoutPusher) {
+    RecordProperty("requirements", "PR-SP-01 PR-SP-06 SR-SP-07");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+
+    AircraftState state = createNormalAircraftState();
+    state.aircraft_configuration_required = true;
+    state.aircraft_configuration_valid = false;
+    state.timestamp = std::chrono::steady_clock::now();
+    const StallConfigurationData fallback =
+        getStallConfigurationDataForState(state, config_.stall_params);
+    const auto clean = getStallConfigurationData(0.0, false, config_.stall_params);
+    EXPECT_LT(fallback.stall_aoa_deg - fallback.warning_margin_deg,
+              clean.stall_aoa_deg - clean.warning_margin_deg);
+
+    FlightEnvelopeCalculator calculator(config_);
+    ASSERT_EQ(StatusCode::SUCCESS, calculator.initialize());
+    DynamicEnvelopeLimits limits = calculator.calculateLimits(state);
+    ASSERT_NEAR(fallback.stall_aoa_deg, limits.critical_stall_aoa, 1.0e-9);
+    state.angle_of_attack = fallback.stall_aoa_deg + 0.1;
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(StatusCode::OK, standard_sps->update(state));
+    EXPECT_LT(sps->getAoAMargin(), 0.0);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    state.aircraft_configuration_valid = true;
+    state.aircraft_configuration_timestamp = state.timestamp -
+        std::chrono::milliseconds{51};
+    const StallConfigurationData stale_fallback =
+        getStallConfigurationDataForState(state, config_.stall_params);
+    EXPECT_DOUBLE_EQ(fallback.stall_aoa_deg, stale_fallback.stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(fallback.warning_margin_deg, stale_fallback.warning_margin_deg);
+    limits = calculator.calculateLimits(state);
+    ASSERT_NEAR(stale_fallback.stall_aoa_deg, limits.critical_stall_aoa, 1.0e-9);
+    ASSERT_EQ(StatusCode::OK, standard_sps->update(state));
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+}
+
+TEST_F(StallProtectionTest, ConservativeFallbackIncludesCleanWarningReference) {
+    StallProtectionParameters parameters = config_.stall_params;
+    parameters.base_stall_aoa_deg = 14.0;
+    parameters.warning_margin_deg = 3.0;
+    parameters.configuration_schedule = {
+        {10.0, false, 18.0, 0.9, 3.0, 2.0, 1.0},
+        {20.0, true, 17.0, 0.8, 4.0, 3.0, 1.1}};
+
+    const StallConfigurationData fallback =
+        getConservativeStallWarningData(parameters);
+    EXPECT_DOUBLE_EQ(14.0, fallback.stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(3.0, fallback.warning_margin_deg);
+}
+
 /**
  * @test Verify approach-to-stall detection
  * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify
@@ -309,6 +456,7 @@ TEST_F(StallProtectionTest, StallWarning) {
     
     // Increase AoA into warning range
     state.angle_of_attack = 13.0;
+    refreshAoAMeasurement(state);
     EXPECT_EQ(sps->update(state), StatusCode::OK);
     
     // State should eventually change to STALL_WARNING
@@ -390,35 +538,31 @@ TEST_F(StallProtectionTest, StallProtection) {
     std_sps->setWarningMargin(5.0);
     std_sps->setProtectionMargin(3.0);
     
-    // Create a state with AoA beyond the protection threshold
-    // At AoA 13 degrees, we're within protection margin (15 - 3 = 12 degrees)
+    // AoA at 13 degrees enters protection state but remains below current stall AoA.
     AircraftState state = createHighAoAState(13.0);
-    
-    // Update SPS multiple times to allow filtered AoA margin to update
-    for (int i = 0; i < 10; i++) {
-        EXPECT_EQ(sps->update(state), StatusCode::OK);
-    }
-    
-    // State should be STALL_PROTECTION
+    EXPECT_EQ(sps->update(state), StatusCode::OK);
     EXPECT_EQ(sps->getState(), StallProtectionState::STALL_PROTECTION);
-    
-    // Both stick shaker and pusher should be active
     EXPECT_TRUE(sps->getStickShakerStatus().active);
-    EXPECT_TRUE(sps->getStickPusherStatus().active);
-    EXPECT_GT(sps->getStickPusherStatus().force_command_normalized, 0.0);
-    
-    // AoA margin should be very small but still positive
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
     EXPECT_GT(sps->getAoAMargin(), 0.0);
     EXPECT_LT(sps->getAoAMargin(), 3.0);
-    
-    // Control commands should be strongly modified
+
+    state.angle_of_attack = 16.0;
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_TRUE(sps->getStickPusherStatus().active);
+    EXPECT_GT(sps->getStickPusherStatus().force_command_normalized, 0.0);
+    EXPECT_LT(sps->getAoAMargin(), 3.0);
+
     ControlCommands original_cmds = createClimbCommands();
     ControlCommands protected_cmds = sps->protectCommands(original_cmds);
-    
-    // Elevator command should be completely overridden with nose-down input
-    EXPECT_GT(protected_cmds.elevator, 0.0); // Force nose down (positive elevator)
-    
-    // Aileron should be reduced (to limit roll during recovery)
+    EXPECT_GT(protected_cmds.elevator, 0.0);
     EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
 }
 
@@ -453,7 +597,7 @@ TEST_F(StallProtectionTest, PitchRateCannotCreateCorrectiveAuthorityOutsideFiveD
     EXPECT_EQ(standard_sps->getOverrideAuthority(), SPSOverrideAuthority::PITCH_LIMITING);
 }
 
-TEST_F(StallProtectionTest, WideProtectionSettingStillReleasesPusherBeyondFiveDegrees) {
+TEST_F(StallProtectionTest, PusherReleasesBelowCriticalAoAWithWideProtectionMargin) {
     RecordProperty("requirements", "PR-SP-05 SR-SP-07 VR-SP-02");
     auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
     ASSERT_NE(standard_sps, nullptr);
@@ -461,14 +605,19 @@ TEST_F(StallProtectionTest, WideProtectionSettingStillReleasesPusherBeyondFiveDe
     standard_sps->setWarningMargin(7.0);
     standard_sps->setProtectionMargin(6.0);
 
-    auto state = createHighAoAState(9.5);
+    auto state = createHighAoAState(14.6);
     state.airspeed = 150.0;
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(state);
     ASSERT_EQ(sps->update(state), StatusCode::OK);
     ASSERT_TRUE(sps->getStickPusherStatus().active);
     ASSERT_GT(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
 
-    state.angle_of_attack = 9.49;
+    state.angle_of_attack = 14.49;
     state.pitch_rate = 10.0;
+    refreshAoAMeasurement(state);
     ASSERT_EQ(sps->update(state), StatusCode::OK);
     EXPECT_FALSE(sps->getStickPusherStatus().active);
     EXPECT_FALSE(standard_sps->isAutopilotOverrideActive());
@@ -486,16 +635,16 @@ TEST_F(StallProtectionTest, StalledCondition) {
     // Create a state with AoA beyond the stall threshold
     AircraftState state = createHighAoAState(17.0); // Well above the default stall AoA
     
-    // Update SPS multiple times to allow filtered AoA margin to update
-    for (int i = 0; i < 10; i++) {
-        EXPECT_EQ(sps->update(state), StatusCode::OK);
-    }
+    EXPECT_EQ(sps->update(state), StatusCode::OK);
     
     // State should be STALLED
     EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
-    
-    // Both stick shaker and pusher should be active
     EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(state);
+    EXPECT_EQ(sps->update(state), StatusCode::OK);
+
     EXPECT_TRUE(sps->getStickPusherStatus().active);
     
     // Stick pusher should be at max force
@@ -515,6 +664,115 @@ TEST_F(StallProtectionTest, StalledCondition) {
     EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
 }
 
+TEST_F(StallProtectionTest, PusherRequiresFreshCriticalSamplesAndCurrentNeutralPilotInput) {
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+    standard_sps->setStallAoA(15.0);
+
+    AircraftState state = createHighAoAState(16.0);
+    state.timestamp = TimePoint{};
+    state.sensor_status.aoa_primary_timestamp = TimePoint{};
+    state.sensor_status.aoa_secondary_timestamp = TimePoint{};
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_DOUBLE_EQ(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
+
+    state.control_column_position = std::numeric_limits<double>::quiet_NaN();
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    state.control_column_position = 0.2;
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    state.control_column_position = 0.0;
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    ASSERT_TRUE(sps->getStickPusherStatus().active);
+
+    state.sensor_status.aoa_primary_valid = false;
+    state.sensor_status.aoa_secondary_valid = false;
+    state.sensor_status.aoa_primary_reading_available = false;
+    state.sensor_status.aoa_secondary_reading_available = false;
+    state.sensor_status.aoa_computed_valid = false;
+    state.sensor_status.any_aoa_valid = false;
+    state.sensor_status.all_aoa_invalid = true;
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_EQ(sps->getState(), StallProtectionState::NORMAL);
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+}
+
+TEST_F(StallProtectionTest, BothProbeStreamsMustSustainCriticalAoA) {
+    RecordProperty("requirements", "PR-SP-03 SR-SP-05");
+    auto state = createHighAoAState(18.0);
+    const auto now = std::chrono::steady_clock::now();
+    auto& sensors = state.sensor_status;
+    state.timestamp = now - std::chrono::milliseconds(40);
+    sensors.aoa_primary_timestamp = now - std::chrono::milliseconds(70);
+    sensors.aoa_secondary_timestamp = state.timestamp;
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    // The second probe still holds its first reading.
+    state.timestamp = now - std::chrono::milliseconds(10);
+    sensors.aoa_primary_timestamp = state.timestamp;
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    state.timestamp = now;
+    sensors.aoa_secondary_timestamp = state.timestamp;
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_TRUE(sps->getStickPusherStatus().active);
+}
+
+TEST_F(StallProtectionTest, LostInputReleasesPusherAndRequiresNewCriticalMeasurements) {
+    RecordProperty("requirements", "PR-SP-03 PR-SP-05 SR-SP-07");
+    auto state = createHighAoAState(18.0);
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(80);
+    const auto measure = [&](int elapsed_ms) {
+        state.timestamp = start + std::chrono::milliseconds(elapsed_ms);
+        state.sensor_status.aoa_primary_timestamp = state.timestamp;
+        state.sensor_status.aoa_secondary_timestamp = state.timestamp;
+        return sps->update(state);
+    };
+    ASSERT_EQ(measure(0), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    state.timestamp += std::chrono::milliseconds(20);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    ASSERT_EQ(measure(20), StatusCode::OK);
+    ASSERT_TRUE(sps->getStickPusherStatus().active);
+    ASSERT_EQ(sps->invalidateAoAInput(), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(sps->isAutopilotOverrideActive());
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_DOUBLE_EQ(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
+    ASSERT_EQ(measure(40), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    ASSERT_EQ(measure(59), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    ASSERT_EQ(measure(60), StatusCode::OK);
+    EXPECT_TRUE(sps->getStickPusherStatus().active);
+    sps->setEnabled(false);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+}
+
 TEST_F(StallProtectionTest, PusherForceLimitDoesNotSetElevatorCommand) {
     AircraftConfiguration limited_config = config_;
     limited_config.stall_params.max_stick_pusher_force = 0.2;
@@ -523,11 +781,15 @@ TEST_F(StallProtectionTest, PusherForceLimitDoesNotSetElevatorCommand) {
     ASSERT_NE(limited_sps, nullptr);
     ASSERT_EQ(limited_sps->initialize(), StatusCode::OK);
 
-    const AircraftState state = createHighAoAState(17.0);
-    for (int i = 0; i < 10; ++i) {
-        ASSERT_EQ(sps->update(state), StatusCode::OK);
-        ASSERT_EQ(limited_sps->update(state), StatusCode::OK);
-    }
+    AircraftState state = createHighAoAState(17.0);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    ASSERT_EQ(limited_sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(limited_sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(state);
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    ASSERT_EQ(limited_sps->update(state), StatusCode::OK);
 
     ASSERT_EQ(sps->getState(), StallProtectionState::STALLED);
     ASSERT_EQ(limited_sps->getState(), StallProtectionState::STALLED);
@@ -563,10 +825,11 @@ TEST_F(StallProtectionTest, StallRecovery) {
     // First put the aircraft into a stall
     AircraftState stalled_state = createHighAoAState(17.0);
     
-    // Update SPS multiple times to stabilize
-    for (int i = 0; i < 10; i++) {
-        EXPECT_EQ(sps->update(stalled_state), StatusCode::OK);
-    }
+    EXPECT_EQ(sps->update(stalled_state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(stalled_state);
+    EXPECT_EQ(sps->update(stalled_state), StatusCode::OK);
     
     // Verify we're in STALLED state
     EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
@@ -583,11 +846,12 @@ TEST_F(StallProtectionTest, StallRecovery) {
         // As AoA decreases, check that the system progresses through the states
         if (aoa > 15.0) {
             EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
-        } else if (aoa > 12.0) {
-            // Once below stall AoA, we should move to protection state
-            EXPECT_EQ(sps->getState(), StallProtectionState::STALL_PROTECTION);
             EXPECT_TRUE(sps->getStickPusherStatus().active);
-        } else if (aoa > 10.0) {
+        } else if (aoa > 12.0) {
+            // Corrective pusher authority ends below measured critical AoA.
+            EXPECT_EQ(sps->getState(), StallProtectionState::STALL_PROTECTION);
+            EXPECT_EQ(sps->getStickPusherStatus().active, aoa >= 15.0);
+        } else if (aoa >= 10.0) {
             // Once below protection threshold, we should move to warning state
             EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
             EXPECT_FALSE(sps->getStickPusherStatus().active);
@@ -687,6 +951,7 @@ TEST_F(StallProtectionTest, TimingRequirements) {
     
     // Now quickly increase AoA to a high value (just above warning threshold)
     state.angle_of_attack = 10.2;
+    refreshAoAMeasurement(state);
     EXPECT_EQ(sps->update(state), StatusCode::OK);
     
     // Record time when we first cross into warning territory
@@ -703,6 +968,7 @@ TEST_F(StallProtectionTest, TimingRequirements) {
     // Gradually increase AoA until we reach stall
     for (double aoa = 10.5; aoa <= 16.0; aoa += 0.5) {
         state.angle_of_attack = aoa;
+        refreshAoAMeasurement(state);
         EXPECT_EQ(sps->update(state), StatusCode::OK);
         
         if (sps->getState() == StallProtectionState::STALLED) {
@@ -749,44 +1015,26 @@ TEST_F(StallProtectionTest, StickPusherTiming) {
     EXPECT_TRUE(sps->getStickShakerStatus().active);
     EXPECT_FALSE(sps->getStickPusherStatus().active);
     
-    // Now rapidly increase AoA to a critical value
-    AircraftState critical_state = createHighAoAState(13.0);
-    
-    // Update and record start time
-    EXPECT_EQ(sps->update(critical_state), StatusCode::OK);
-    auto start_time = std::chrono::steady_clock::now();
-    
-    // Continue updating until stick pusher activates or timeout
-    bool pusher_activated = false;
-    auto timeout = std::chrono::seconds(2);
-    auto pusher_activation_time = start_time;
-    
-    while (std::chrono::steady_clock::now() - start_time < timeout) {
-        EXPECT_EQ(sps->update(critical_state), StatusCode::OK);
-        
-        if (sps->getStickPusherStatus().active) {
-            pusher_activated = true;
-            pusher_activation_time = std::chrono::steady_clock::now();
-            break;
-        }
-        
-        // Small delay
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    
-    // Stick pusher should have activated
-    EXPECT_TRUE(pusher_activated) << "Stick pusher did not activate within timeout period";
-    
-    if (pusher_activated) {
-        // Calculate activation time
-        auto activation_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-            pusher_activation_time - start_time).count();
-        
-        // Should activate within 1 second
-        EXPECT_LE(activation_duration, 1000) 
-            << "Stick pusher activation took " << activation_duration 
-            << " ms, which exceeds the required 1 second (1000 ms)";
-    }
+    // A critical sample annunciates the stall but does not command the pusher alone.
+    AircraftState critical_state = createHighAoAState(16.0);
+    ASSERT_EQ(sps->update(critical_state), StatusCode::OK);
+    const auto exceedance_start = critical_state.timestamp;
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    ASSERT_EQ(sps->update(critical_state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    refreshAoAMeasurement(critical_state);
+    ASSERT_EQ(sps->update(critical_state), StatusCode::OK);
+
+    ASSERT_TRUE(sps->getStickPusherStatus().active);
+    const auto activation_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - exceedance_start).count();
+    EXPECT_LE(activation_duration, 1000)
+        << "Stick pusher activation took " << activation_duration
+        << " ms after the first fresh critical sample";
 }
 
 TEST_F(StallProtectionTest, LatePusherTimingViolationIsLoggedWithoutBlockingActivation) {
@@ -805,8 +1053,7 @@ TEST_F(StallProtectionTest, LatePusherTimingViolationIsLoggedWithoutBlockingActi
         },
         LogLevel::WARNING);
 
-    AircraftState critical_state = TestUtils::createTestAircraftState();
-    critical_state.angle_of_attack = 15.0;
+    AircraftState critical_state = createHighAoAState(18.0);
     timing_sps.activateWithExpiredPusherDeadline(critical_state);
     logger.removeLogHandler(handler_id);
 

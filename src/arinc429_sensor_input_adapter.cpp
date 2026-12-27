@@ -1,6 +1,7 @@
 #include "periodic_release.h"
 #include "sensor_disagreement_limits.h"
 #include "arinc429_aircraft_configuration_codec.h"
+#include "arinc429_air_data_labels.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc429_ins_gps_labels.h"
 #include "flight_control_computer.h"
@@ -728,6 +729,8 @@ bool ARINC429SensorInputAdapter::hasControlMeasurements(
         is_fresh(mapping.airspeed_timestamp) &&
         mapping.altitude_from_arinc &&
         is_fresh(mapping.altitude_timestamp) &&
+        (mapping.mach_timestamp == ap::TimePoint{} ||
+         (mapping.mach_from_arinc && is_fresh(mapping.mach_timestamp))) &&
         mapping.attitude_from_arinc &&
         mapping.pitch_from_arinc && is_fresh(mapping.pitch_timestamp) &&
         mapping.roll_from_arinc && is_fresh(mapping.roll_timestamp) &&
@@ -1499,6 +1502,9 @@ void ARINC429SensorInputAdapter::invalidateSensorComponentForInvalidWord(
             invalidate(mapping.aoa_from_arinc, mapping.aoa_timestamp);
             mapping.sensor_data.aoa_valid = mapping.aoa_from_arinc;
             return;
+        case static_cast<uint8_t>(ARINC429Label::MACH_NUMBER):
+            invalidate(mapping.mach_from_arinc, mapping.mach_timestamp);
+            return;
         case static_cast<uint8_t>(ARINC429Label::CONFIGURATION_STATUS):
             if (word.timestamp < mapping.configuration_timestamp) return;
             invalidate(mapping.configuration_from_arinc,
@@ -1918,9 +1924,13 @@ void ARINC429SensorInputAdapter::updateSensorDataFromWord(
 
         case static_cast<uint8_t>(ARINC429Label::MACH_NUMBER): {
             if (now <= current_sensor_data_.mach_timestamp) return;
-            float mach = ARINC429Interface::decodeARINC429ToFloat(word.getData(), 0.001f);
-            current_sensor_data_.sensor_data.state.mach_number = mach;
-            current_sensor_data_.mach_from_arinc = true;
+            const double mach = ap::arinc429_air_data_utils::decodeMach(word.getData());
+            current_sensor_data_.mach_from_arinc =
+                mach >= ap::ARINC429AirDataValidityRequirements::MIN_MACH &&
+                mach <= ap::ARINC429AirDataValidityRequirements::MAX_MACH;
+            if (current_sensor_data_.mach_from_arinc) {
+                current_sensor_data_.sensor_data.state.mach_number = mach;
+            }
             current_sensor_data_.mach_timestamp = now;
             break;
         }

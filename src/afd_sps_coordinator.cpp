@@ -217,10 +217,10 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
     // Check for pilot override
     current_state_.pilot_override_detected = detectPilotOverride(state);
 
-    // Handle stick pusher activation
+    // A stall indication can precede a pusher command or come from airspeed alone.
     if (config_.enable_pusher_disengagement &&
-        (sps_state == StallProtectionState::STALL_PROTECTION ||
-         sps_state == StallProtectionState::STALLED)) {
+        sps_->getStickPusherStatus().active &&
+        (current_mode != AutopilotMode::NONE || afd_->getCurrentState().engaged)) {
 
         auto status = handleStickPusherActivation(state);
         if (status != StatusCode::SUCCESS) {
@@ -629,16 +629,6 @@ std::vector<ModeDegradationStrategy> createDefaultDegradationStrategies() {
         "Alt hold may trade speed for altitude",
         false,
         std::chrono::milliseconds(1500)
-    });
-
-    // Any mode to manual during pusher
-    strategies.push_back({
-        AutopilotMode::ALTITUDE_HOLD, // Will match any mode in implementation
-        AutopilotMode::NONE,
-        StallProtectionState::STALL_PROTECTION,
-        "Stick pusher requires manual control",
-        true,
-        std::chrono::milliseconds(100)
     });
 
     return strategies;

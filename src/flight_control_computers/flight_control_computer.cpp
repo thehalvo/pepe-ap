@@ -3769,6 +3769,7 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
     CycleProtection protection;
     std::shared_ptr<FEPStallProtectionCoordinator> fep_sps_coordinator;
     std::shared_ptr<AFDSPSCoordinationModule> afd_sps_coordinator;
+    AircraftState sps_state = state;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         protection.fep = fep_;
@@ -3776,6 +3777,17 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
         protection.coordinator = fcc_fep_coordinator_;
         fep_sps_coordinator = fep_sps_coordinator_;
         afd_sps_coordinator = afd_sps_coordinator_;
+        const TimePoint pilot_elevator_timestamp =
+            pilot_input_state_.received_at[PilotInputSample::ELEVATOR];
+        const bool pilot_elevator_input_fresh = pilot_input_state_.inputs_valid &&
+            pilot_input_state_.timing_compliant &&
+            PilotInputSample::fresh(pilot_elevator_timestamp,
+                                    std::chrono::steady_clock::now(),
+                                    pilotInputAgeLimit());
+        sps_state.control_column_position = pilot_elevator_input_fresh &&
+            std::isfinite(pilot_input_state_.raw_inputs.elevator)
+                ? pilot_input_state_.raw_inputs.elevator
+                : std::numeric_limits<double>::quiet_NaN();
     }
 
     protection.complete = true;
@@ -3799,7 +3811,7 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
         }
     }
     if (protection.sps) {
-        const auto status = protection.sps->update(state);
+        const auto status = protection.sps->update(sps_state);
         if (status != StatusCode::OK) {
             failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, status, 2.0);
             protection.sps.reset();
@@ -3823,24 +3835,25 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
 
 void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id) {
     std::shared_ptr<StallProtectionSystem> sps;
-    AircraftState backup;
+    std::optional<AircraftState> backup;
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        if (!sps_ || !stall_protection_backup_input_) return;
-        const auto& input = *stall_protection_backup_input_;
-        const auto now = std::chrono::steady_clock::now();
-        if (input.timestamp <= last_backup_airspeed_timestamp_ || input.timestamp > now ||
-            now - input.timestamp >= maximum_publication_age) {
-            return;
-        }
-        backup = input;
         sps = sps_;
+        if (!sps) return;
+        if (stall_protection_backup_input_) {
+            const auto& input = *stall_protection_backup_input_;
+            const auto now = std::chrono::steady_clock::now();
+            if (input.timestamp > last_backup_airspeed_timestamp_ &&
+                input.timestamp <= now && now - input.timestamp < maximum_publication_age) {
+                backup = input;
+            }
+        }
     }
 
     // A repeated FCC cycle cannot turn a single measurement into an airspeed trend.
-    const StatusCode status = sps->update(backup);
+    const StatusCode status = backup ? sps->update(*backup) : sps->invalidateAoAInput();
     if (status == StatusCode::OK) {
-        last_backup_airspeed_timestamp_ = backup.timestamp;
+        if (backup) last_backup_airspeed_timestamp_ = backup->timestamp;
     } else {
         safety_event_recorder_.tryRecord({
             FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, cycle_id,
