@@ -1470,6 +1470,7 @@ private:
     void controlLoop();
     StatusCode startImpl(bool use_rtos_task);
     StatusCode setModeUnlocked(AutopilotMode mode);
+    bool directorGuidanceCurrentUnlocked() const;
     void resetDirectorGuidanceUnlocked(uint64_t authority);
     void latchAFDMCommunicationLossUnlocked(uint64_t authority);
     void clearAFDMCommunicationLossUnlocked();

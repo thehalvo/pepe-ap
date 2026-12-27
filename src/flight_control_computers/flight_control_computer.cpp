@@ -1622,14 +1622,18 @@ FCCModeAuthorityOwner FlightControlComputer::getModeAuthorityOwner() const {
         : FCCModeAuthorityOwner::FCC;
 }
 
-// Get the current autopilot mode
+bool FlightControlComputer::directorGuidanceCurrentUnlocked() const {
+    // Safe state can be visible before the control thread clears the last selection.
+    if (safe_state_behavior_.disengage_autopilot && isInSafeState()) {
+        return false;
+    }
+    return !afdm_command_interface_ ||
+           afdm_command_interface_->currentAuthority() == afdm_authority_generation_;
+}
+
 AutopilotMode FlightControlComputer::getMode() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    if (afdm_command_interface_ &&
-        afdm_command_interface_->currentAuthority() != afdm_authority_generation_) {
-        return AutopilotMode::NONE;
-    }
-    return current_mode_;
+    return directorGuidanceCurrentUnlocked() ? current_mode_ : AutopilotMode::NONE;
 }
 
 // Update sensor data
@@ -2603,11 +2607,7 @@ ControlCommands FlightControlComputer::getAutopilotCommands() const {
 
 Degrees FlightControlComputer::getAutopilotPitchGuidance() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    if (afdm_command_interface_ &&
-        afdm_command_interface_->currentAuthority() != afdm_authority_generation_) {
-        return 0.0;
-    }
-    return autopilot_pitch_guidance_;
+    return directorGuidanceCurrentUnlocked() ? autopilot_pitch_guidance_ : 0.0;
 }
 
 FMSGuidanceTargets FlightControlComputer::selectedGuidanceUnlocked() const {

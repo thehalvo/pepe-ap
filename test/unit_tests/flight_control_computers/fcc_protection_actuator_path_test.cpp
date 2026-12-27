@@ -1473,14 +1473,19 @@ TEST(FCCProtectionActuatorPathTest, RejectsNonfiniteProtectionCommands) {
 }
 
 TEST(FCCProtectionActuatorPathTest, SafeStateOverridesTheLastHealthySampleImmediately) {
-    RecordProperty("requirements", "SR-FCC-09 DR-FCC-06 IR-FCC-04");
+    RecordProperty("requirements", "SR-FCC-09 DR-FCC-06 IR-FCC-04 FR-SP-06");
     FlightControlComputer fcc(50.0);
     ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
     ASSERT_TRUE(fcc.isHealthy());
+    ASSERT_EQ(fcc.setMode(AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_EQ(fcc.getMode(), AutopilotMode::GO_AROUND);
+    ASSERT_GT(fcc.getAutopilotPitchGuidance(), 0.0);
     ASSERT_TRUE(fcc.triggerManualSafeState());
     EXPECT_TRUE(fcc.isInSafeState());
     EXPECT_FALSE(fcc.isHealthy());
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 0.0);
     EXPECT_NE(fcc.generateBITComplianceReport().find("FCC Status: UNHEALTHY"), std::string::npos);
 }
 

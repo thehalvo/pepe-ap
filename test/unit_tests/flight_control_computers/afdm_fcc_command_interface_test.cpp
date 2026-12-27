@@ -1904,6 +1904,80 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundCuesAndControlLawsAgreeAcrossThePitc
     }
 }
 
+TEST_F(AFDMFCCCommandInterfaceTest, PitchDemandAndElevatorDirectionAgree) {
+    RecordProperty("requirements", "FR-SP-06");
+    AircraftConfiguration config;
+    auto state = createValidatedSensorData("pitch_direction").state;
+    state.altitude = 10000.0;
+    state.attitude.pitch = 2.0;
+    state.pitch_rate = 0.0;
+    state.vertical_speed = 0.0;
+    auto fcc_state = state;
+    fcc_state.attitude.pitch = 10.0;
+
+    AutopilotFlightDirector director(config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(
+                  AutopilotMode::ALTITUDE_HOLD, state.altitude + 5000.0),
+              StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+
+    const ControlCommands director_nose_up =
+        director.generateControlCommands(state, {});
+    ASSERT_TRUE(director_nose_up.valid);
+    EXPECT_GT(director_nose_up.pitch_rate_command, 0.0);
+    EXPECT_LT(director_nose_up.elevator, 0.0);
+
+    ModeLogic mode_logic(config);
+    ASSERT_EQ(mode_logic.initialize(), StatusCode::OK);
+    const ControlCommands mode_logic_nose_up = mode_logic.generateCommands(
+        state, AutopilotMode::ALTITUDE_HOLD, state.altitude + 5000.0);
+    EXPECT_LT(mode_logic_nose_up.elevator, 0.0);
+    const ControlCommands mode_logic_climb = mode_logic.generateCommands(
+        state, AutopilotMode::CLIMB, 1000.0);
+    EXPECT_LT(mode_logic_climb.elevator, 0.0);
+
+    PitchControlLaw fcc_nose_up_law(config);
+    fcc_nose_up_law.setTargetPitch(15.0);
+    const ControlCommands fcc_nose_up = fcc_nose_up_law.execute(
+        fcc_state, AutopilotMode::GO_AROUND,
+        ControlLawFlightPhase::GO_AROUND, 0.02);
+    ASSERT_TRUE(fcc_nose_up.valid);
+    EXPECT_LT(fcc_nose_up.elevator, 0.0);
+
+    ASSERT_EQ(director.setModeTarget(
+                  AutopilotMode::ALTITUDE_HOLD, state.altitude - 5000.0),
+              StatusCode::OK);
+    const ControlCommands director_nose_down =
+        director.generateControlCommands(state, {});
+    ASSERT_TRUE(director_nose_down.valid);
+    EXPECT_LT(director_nose_down.pitch_rate_command, 0.0);
+    EXPECT_GT(director_nose_down.elevator, 0.0);
+
+    const ControlCommands mode_logic_nose_down = mode_logic.generateCommands(
+        state, AutopilotMode::ALTITUDE_HOLD, state.altitude - 5000.0);
+    EXPECT_GT(mode_logic_nose_down.elevator, 0.0);
+    const ControlCommands mode_logic_descent = mode_logic.generateCommands(
+        state, AutopilotMode::DESCENT, -1000.0);
+    EXPECT_GT(mode_logic_descent.elevator, 0.0);
+
+    PitchControlLaw fcc_nose_down_law(config);
+    fcc_nose_down_law.setTargetPitch(5.0);
+    const ControlCommands fcc_nose_down = fcc_nose_down_law.execute(
+        fcc_state, AutopilotMode::GO_AROUND,
+        ControlLawFlightPhase::GO_AROUND, 0.02);
+    ASSERT_TRUE(fcc_nose_down.valid);
+    EXPECT_GT(fcc_nose_down.elevator, 0.0);
+
+    const ControlCommands vnav_nose_up = mode_logic.generateCommands(
+        state, AutopilotMode::VNAV, state.altitude + 5000.0);
+    const ControlCommands approach_vnav_nose_down = mode_logic.generateCommands(
+        state, AutopilotMode::APPROACH_VNAV, state.altitude - 100.0);
+    EXPECT_LT(vnav_nose_up.elevator, 0.0);
+    EXPECT_GT(approach_vnav_nose_down.elevator, 0.0);
+}
+
 TEST_F(AFDMFCCCommandInterfaceTest, GoAroundReferencesRespectAircraftBoundsAndRejectBadSelections) {
     RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-FCC-07 PR-AFDM-06");
     AircraftConfiguration config;

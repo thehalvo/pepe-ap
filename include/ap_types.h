@@ -1,6 +1,7 @@
 #ifndef AP_TYPES_H
 #define AP_TYPES_H
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -559,7 +560,7 @@ struct AircraftState {
  * @brief Control surface commands from the flight control system
  */
 struct ControlCommands {
-    double elevator = 0.0;   // Elevator command (-1.0 to 1.0)
+    double elevator = 0.0;   // Normalized elevator command. Positive reduces angle of attack.
     double aileron = 0.0;    // Aileron command (-1.0 to 1.0)
     double rudder = 0.0;     // Rudder command (-1.0 to 1.0)
     double throttle = 0.0;   // Throttle command (0.0 to 1.0)
@@ -592,6 +593,11 @@ struct ControlCommands {
 
     bool valid = false;      // Commands are valid
 };
+
+inline double elevatorFromPitchDemand(
+    double nose_up_demand, double limit = 1.0) noexcept {
+    return std::clamp(-nose_up_demand, -limit, limit);
+}
 
 /**
  * @brief Pilot control inputs for override and runaway detection

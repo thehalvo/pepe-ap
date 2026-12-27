@@ -518,14 +518,14 @@ ControlCommands ModeLogic::generateVNAVCommands(const AircraftState& state, doub
         // Convert to pitch command
         double vs_error = target_vs - state.vertical_speed;
         const double kp_vs = 0.005;
-        commands.elevator = kp_vs * vs_error;
+        commands.elevator = elevatorFromPitchDemand(kp_vs * vs_error);
     } else {
         // Path mode - maintain optimal climb/descent rate
         double target_vs = (altitude_error > 0) ? 1500.0 : -1500.0; // fpm
 
         double vs_error = target_vs - state.vertical_speed;
         const double kp_vs = 0.003;
-        commands.elevator = kp_vs * vs_error;
+        commands.elevator = elevatorFromPitchDemand(kp_vs * vs_error);
 
         // Energy management - adjust throttle for climbs/descents
         if (altitude_error > 0) {
@@ -596,7 +596,8 @@ ControlCommands ModeLogic::generateApproachLNAVCommands(const AircraftState& sta
 
     // Maintain approach pitch attitude
     const double approach_pitch = 2.5; // Slight nose up
-    commands.elevator = 0.3 * (approach_pitch - state.attitude.pitch);
+    commands.elevator = elevatorFromPitchDemand(
+        0.3 * (approach_pitch - state.attitude.pitch));
 
     // Coordinated turn
     commands.rudder = 0.0;
@@ -630,7 +631,7 @@ ControlCommands ModeLogic::generateApproachVNAVCommands(const AircraftState& sta
 
         double vs_error = target_vs - state.vertical_speed;
         const double kp_vs = 0.008;
-        commands.elevator = kp_vs * vs_error;
+        commands.elevator = elevatorFromPitchDemand(kp_vs * vs_error);
     } else {
         // Standard 3-degree glideslope
         // VS = Ground Speed * tan(3 degrees) * 101.3
@@ -639,7 +640,7 @@ ControlCommands ModeLogic::generateApproachVNAVCommands(const AircraftState& sta
 
         double vs_error = target_vs - state.vertical_speed;
         const double kp_vs = 0.005;
-        commands.elevator = kp_vs * vs_error;
+        commands.elevator = elevatorFromPitchDemand(kp_vs * vs_error);
     }
 
     // Maintain wings level on approach

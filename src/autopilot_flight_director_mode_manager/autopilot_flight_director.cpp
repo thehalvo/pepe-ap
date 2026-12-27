@@ -4613,7 +4613,9 @@ ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
             autopilot_commands.speed_change_command = std::clamp(autopilot_commands.speed_change_command, -5.0, 5.0);
             
             if (active_mode_ != AutopilotMode::GO_AROUND) {
-                autopilot_commands.elevator = std::clamp(autopilot_commands.pitch_rate_command * 0.1, -0.5, 0.5);
+                autopilot_commands.elevator = elevatorFromPitchDemand(
+                    autopilot_commands.pitch_rate_command * 0.1,
+                    0.5);
                 autopilot_commands.aileron = std::clamp(autopilot_commands.roll_rate_command * 0.2, -0.5, 0.5);
             }
             
@@ -5181,9 +5183,8 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
                 pitch_error * 1.5,
                 -MAX_PITCH_RATE,
                 MAX_PITCH_RATE);
-            commands.elevator = std::clamp(
+            commands.elevator = elevatorFromPitchDemand(
                 commands.pitch_rate_command * 0.1,
-                -0.5,
                 0.5);
             return true;
         };
@@ -5210,7 +5211,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
                 commands.pitch_rate_command = std::clamp(pitch_error * 2.0, -MAX_PITCH_RATE, MAX_PITCH_RATE);
                 
                 // Convert to elevator command
-                commands.elevator = std::clamp(commands.pitch_rate_command * 0.1, -0.5, 0.5);
+                commands.elevator = elevatorFromPitchDemand(
+                    commands.pitch_rate_command * 0.1,
+                    0.5);
                 commands.pitch = desired_pitch;
                 
                 // Maintain current speed
@@ -5277,7 +5280,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
                 commands.pitch_rate_command = std::clamp(pitch_error * 1.5, -MAX_PITCH_RATE, MAX_PITCH_RATE);
                 
                 // Convert to elevator command
-                commands.elevator = std::clamp(commands.pitch_rate_command * 0.1, -0.3, 0.3);
+                commands.elevator = elevatorFromPitchDemand(
+                    commands.pitch_rate_command * 0.1,
+                    0.3);
                 commands.pitch = desired_pitch;
                 
                 // Throttle management for climb
@@ -5309,7 +5314,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
                 commands.pitch_rate_command = std::clamp(pitch_error * 1.5, -MAX_PITCH_RATE, MAX_PITCH_RATE);
                 
                 // Convert to elevator command
-                commands.elevator = std::clamp(commands.pitch_rate_command * 0.1, -0.3, 0.3);
+                commands.elevator = elevatorFromPitchDemand(
+                    commands.pitch_rate_command * 0.1,
+                    0.3);
                 commands.pitch = desired_pitch;
                 
                 // Throttle management for descent
@@ -5403,7 +5410,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
                                                         -MAX_PITCH_RATE * 0.7, MAX_PITCH_RATE * 0.7);
                 
                 // Convert to surface commands
-                commands.elevator = std::clamp(commands.pitch_rate_command * 0.15, -0.3, 0.3);
+                commands.elevator = elevatorFromPitchDemand(
+                    commands.pitch_rate_command * 0.15,
+                    0.3);
                 commands.aileron = std::clamp(commands.roll_rate_command * 0.2, -0.3, 0.3);
                 commands.pitch = desired_pitch;
                 commands.roll = desired_bank;
@@ -5454,7 +5463,9 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
                     commands.pitch_rate_command = std::clamp(pitch_error * 2.5, -MAX_PITCH_RATE, MAX_PITCH_RATE);
 
                     // Convert to elevator command (negative for pitch up)
-                    commands.elevator = std::clamp(-commands.pitch_rate_command * 0.12, -0.8, 0.8);
+                    commands.elevator = elevatorFromPitchDemand(
+                        commands.pitch_rate_command * 0.12,
+                        0.8);
 
                     // Set bank angle command (wings level during escape)
                     commands.bank_angle_command = fd_roll;

@@ -260,8 +260,7 @@ Degrees ControlSurfaceMixer::computeBaseDeflection(const ControlSurfaceConfig& c
     // Base deflection from primary axis
     Degrees deflection = 0.0;
 
-    // Pitch contribution (elevator command)
-    // Positive elevator command = nose up = trailing edge down
+    // Positive elevator command is nose down.
     deflection += config.pitch_coefficient * commands.elevator;
 
     // Roll contribution (aileron command)

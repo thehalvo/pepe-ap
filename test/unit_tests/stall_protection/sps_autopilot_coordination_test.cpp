@@ -257,6 +257,7 @@ TEST_F(SPSAutopilotCoordinationTest, DisconnectTimingCompliance) {
 
 // Test: Elevator command modification during override
 TEST_F(SPSAutopilotCoordinationTest, ElevatorCommandModification) {
+    RecordProperty("requirements", "FR-SP-06");
     // Set up autopilot interface
     EXPECT_CALL(*mock_autopilot_, isAutopilotEngaged())
         .WillRepeatedly(Return(true));
@@ -272,6 +273,7 @@ TEST_F(SPSAutopilotCoordinationTest, ElevatorCommandModification) {
     // Enter stall warning state
     AircraftState state = createStallWarningState();
     sps_->update(state);
+    ASSERT_EQ(sps_->getState(), StallProtectionState::STALL_WARNING);
 
     // Create commands with nose up pitch
     ControlCommands commands;
@@ -285,6 +287,14 @@ TEST_F(SPSAutopilotCoordinationTest, ElevatorCommandModification) {
 
     // Elevator should be modified towards nose down
     EXPECT_GT(protected_commands.elevator, commands.elevator);
+    EXPECT_LT(protected_commands.elevator, 0.0);
+
+    ControlCommands stronger_corrective_commands = commands;
+    stronger_corrective_commands.elevator = 0.9;
+    const ControlCommands stronger_protected_commands =
+        sps_->protectCommands(stronger_corrective_commands);
+    EXPECT_DOUBLE_EQ(stronger_protected_commands.elevator,
+                     stronger_corrective_commands.elevator);
 }
 
 // Test: Autopilot status callback notification
@@ -426,6 +436,7 @@ TEST_F(SPSAutopilotCoordinationTest, AuthorityBlendFactorRamping) {
 
 // Test: Full pitch control during stick pusher active
 TEST_F(SPSAutopilotCoordinationTest, FullPitchControlDuringPusher) {
+    RecordProperty("requirements", "FR-SP-06");
     // Set up autopilot interface
     EXPECT_CALL(*mock_autopilot_, isAutopilotEngaged())
         .WillRepeatedly(Return(true));
@@ -456,9 +467,18 @@ TEST_F(SPSAutopilotCoordinationTest, FullPitchControlDuringPusher) {
     for (int i = 0; i < 20; ++i) {
         sps_->update(state);
     }
+    ASSERT_TRUE(sps_->getStickPusherStatus().active);
 
     ControlCommands protected_commands = sps_->protectCommands(commands);
 
     // Elevator should be commanded nose down by SPS
     EXPECT_GT(protected_commands.elevator, 0.0);
+
+    ControlCommands stronger_corrective_commands = commands;
+    stronger_corrective_commands.elevator = 0.9;
+    const ControlCommands stronger_protected_commands =
+        sps_->protectCommands(stronger_corrective_commands);
+    EXPECT_GE(stronger_protected_commands.elevator,
+              stronger_corrective_commands.elevator);
+    EXPECT_LE(stronger_protected_commands.elevator, 1.0);
 }

@@ -146,10 +146,8 @@ ControlCommands ModeLogic::generateAltitudeHoldCommands(const AircraftState& sta
     
     // Set elevator command to achieve target pitch
     // This is a simplified calculation; a real implementation would be more complex
-    commands.elevator = 0.05 * (target_pitch - state.attitude.pitch);
-    
-    // Limit elevator command to valid range [-1.0, 1.0]
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    commands.elevator = elevatorFromPitchDemand(
+        0.05 * (target_pitch - state.attitude.pitch));
     
     // For altitude hold, we typically also want wings level
     // Set aileron command to level the wings
@@ -219,10 +217,8 @@ ControlCommands ModeLogic::generateApproachCommands(const AircraftState& state, 
     double target_pitch = -3.0; // 3 degrees nose down for approach
     
     // Set elevator command to achieve target pitch
-    commands.elevator = 0.1 * (target_pitch - state.attitude.pitch);
-    
-    // Limit elevator command to valid range [-1.0, 1.0]
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    commands.elevator = elevatorFromPitchDemand(
+        0.1 * (target_pitch - state.attitude.pitch));
     
     // For lateral control, we would typically follow a localizer signal
     // In this simplified implementation, we'll just maintain wings level
@@ -257,10 +253,8 @@ ControlCommands ModeLogic::generateClimbCommands(const AircraftState& state, dou
     target_pitch = std::max(0.0, std::min(15.0, target_pitch));
     
     // Set elevator command to achieve target pitch
-    commands.elevator = 0.1 * (target_pitch - state.attitude.pitch);
-    
-    // Limit elevator command to valid range [-1.0, 1.0]
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    commands.elevator = elevatorFromPitchDemand(
+        0.1 * (target_pitch - state.attitude.pitch));
     
     // For lateral control, we want wings level unless heading hold is also active
     commands.aileron = -0.1 * state.attitude.roll;
@@ -294,10 +288,8 @@ ControlCommands ModeLogic::generateDescentCommands(const AircraftState& state, d
     target_pitch = std::max(-10.0, std::min(0.0, target_pitch));
     
     // Set elevator command to achieve target pitch
-    commands.elevator = 0.1 * (target_pitch - state.attitude.pitch);
-    
-    // Limit elevator command to valid range [-1.0, 1.0]
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    commands.elevator = elevatorFromPitchDemand(
+        0.1 * (target_pitch - state.attitude.pitch));
     
     // For lateral control, we want wings level unless heading hold is also active
     commands.aileron = -0.1 * state.attitude.roll;
@@ -373,10 +365,8 @@ ControlCommands ModeLogic::generateVNAVCommands(const AircraftState& state, doub
     target_pitch = std::max(-8.0, std::min(8.0, target_pitch));
     
     // Set elevator command to achieve target pitch
-    commands.elevator = 0.08 * (target_pitch - state.attitude.pitch);
-    
-    // Limit elevator command to valid range [-1.0, 1.0]
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    commands.elevator = elevatorFromPitchDemand(
+        0.08 * (target_pitch - state.attitude.pitch));
     
     // VNAV maintains wings level unless LNAV is also active
     commands.aileron = -0.1 * state.attitude.roll;
@@ -431,8 +421,8 @@ ControlCommands ModeLogic::generateLNAVVNAVCommands(const AircraftState& state, 
     target_pitch = std::max(-8.0, std::min(8.0, target_pitch));
     
     // Set elevator command for vertical guidance
-    commands.elevator = 0.08 * (target_pitch - state.attitude.pitch);
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    commands.elevator = elevatorFromPitchDemand(
+        0.08 * (target_pitch - state.attitude.pitch));
     
     // Set rudder to maintain coordinated flight
     commands.rudder = 0.1 * (0.0 - state.sideslip_angle);
@@ -491,8 +481,8 @@ ControlCommands ModeLogic::generateApproachVNAVCommands(const AircraftState& sta
     target_pitch = std::max(-6.0, std::min(3.0, target_pitch));
     
     // More aggressive pitch control for approach
-    commands.elevator = 0.12 * (target_pitch - state.attitude.pitch);
-    commands.elevator = std::max(-1.0, std::min(1.0, commands.elevator));
+    commands.elevator = elevatorFromPitchDemand(
+        0.12 * (target_pitch - state.attitude.pitch));
     
     // Approach VNAV maintains wings level unless approach LNAV is active
     commands.aileron = -0.15 * state.attitude.roll;

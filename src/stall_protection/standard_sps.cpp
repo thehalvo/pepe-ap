@@ -1262,7 +1262,7 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             
         case StallProtectionState::STALL_WARNING:
             // Start limiting the ability to increase AoA further
-            if (commands.elevator < 0.0) {
+            if (protected_commands.elevator < 0.0) {
                 // Pilot is pulling up (increasing AoA)
                 // Scale back the pull-up command based on proximity to protection threshold
                 double effective_margin = std::min(
@@ -1311,14 +1311,14 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
                 }
             } else {
                 // Severely limit pull-up commands
-                if (commands.elevator < 0.0) {
+                if (protected_commands.elevator < 0.0) {
                     // Scale back the pull-up command
                     double scale_factor = std::max(0.0, filtered_aoa_margin_ / protection_margin_);
                     protected_commands.elevator *= scale_factor;
                 }
                 
                 // Encourage nose-down input
-                if (commands.elevator >= 0.0) {
+                if (protected_commands.elevator >= 0.0) {
                     // Enhance nose-down commands
                     double enhance_factor = 1.0 + (1.0 - std::min(1.0, filtered_aoa_margin_ / protection_margin_));
                     protected_commands.elevator *= enhance_factor;
@@ -4890,16 +4890,22 @@ ControlCommands StandardSPS::applyAutopilotOverride(const ControlCommands& comma
             break;
 
         case SPSOverrideAuthority::PITCH_OVERRIDE:
-            // Blend autopilot and SPS commands
-            modified_commands.elevator =
-                modified_commands.elevator * (1.0 - autopilot_coordination_state_.authority_blend_factor) +
-                sps_pitch_correction * autopilot_coordination_state_.authority_blend_factor;
+            // Gradually blend toward the SPS command unless the incoming command is stronger.
+            if (modified_commands.elevator < sps_pitch_correction) {
+                modified_commands.elevator =
+                    modified_commands.elevator *
+                        (1.0 - autopilot_coordination_state_.authority_blend_factor) +
+                    sps_pitch_correction *
+                        autopilot_coordination_state_.authority_blend_factor;
+            }
             break;
 
         case SPSOverrideAuthority::FULL_PITCH_CONTROL:
         case SPSOverrideAuthority::EMERGENCY_OVERRIDE:
-            // Full SPS control of pitch
-            modified_commands.elevator = sps_pitch_correction;
+            // Apply the stronger nose down demand from SPS or the incoming control law.
+            modified_commands.elevator = std::max(
+                sps_pitch_correction,
+                NormalizedElevatorCommand::fromRaw(modified_commands.elevator).value);
             break;
 
         default:
