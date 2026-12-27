@@ -1,4 +1,5 @@
 #include "flight_control_computer.h"
+#include "aural_alert_system.h"
 #include "fcc_memory_protection_test_support.h"
 #include "flight_envelope_protection.h"
 #include "redundancy_manager.h"
@@ -11,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <map>
@@ -1502,6 +1504,159 @@ TEST(FCCProtectionActuatorPathTest, SendsSafeStateCommandsWithUnhealthyFCC) {
     EXPECT_FALSE(status.health_status.status.bits.overall_healthy);
     EXPECT_GT(actuator->sendCount(), 0);
     EXPECT_GT(actuator->lastCommand().position, 0.5);
+    EXPECT_EQ(display->shutdown(), StatusCode::OK);
+}
+
+TEST(FCCProtectionActuatorPathTest, StallAuralWarningsProgressAndClearWithBothFCCChannelsFailed) {
+    RecordProperty("requirements", "FR-SP-08 SR-FCC-09");
+    std::shared_ptr<WarningSystem> warning_system = createWarningSystem();
+    ASSERT_NE(warning_system, nullptr);
+    ASSERT_EQ(warning_system->initialize(), StatusCode::OK);
+    const auto aural_alert_system = createAuralAlertSystem();
+    ASSERT_NE(aural_alert_system, nullptr);
+    ASSERT_EQ(aural_alert_system->initialize(warning_system), StatusCode::OK);
+
+    AircraftConfiguration config;
+    config.stall_params.base_stall_aoa_deg = 16.0;
+    config.stall_params.warning_margin_deg = 3.0;
+    config.stall_params.protection_margin_deg = 1.0;
+    const auto sps = std::make_shared<StandardSPS>(config, warning_system.get());
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+    auto display = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(display->initialize(DisplayStatusConfig{}), StatusCode::OK);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    fcc->setSPS(sps);
+    fcc->setCockpitDisplayStatusInterface(display);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+
+    auto sample_for_aoa = [](double angle_of_attack) {
+        SensorData sample = createAoAProtectionSample(angle_of_attack);
+        const auto sample_time = std::chrono::steady_clock::now();
+        sample.timestamp = sample_time;
+        sample.state.timestamp = sample_time;
+        sample.state.oldest_contributing_sample = sample_time;
+        sample.state.sensor_status.aoa_primary_timestamp = sample_time;
+        sample.state.sensor_status.aoa_secondary_timestamp = sample_time;
+        sample.airspeed_knots = 155.0;
+        sample.state.airspeed = 155.0;
+        return sample;
+    };
+
+    TimePoint last_sensor_sample_time{};
+    const auto update_fcc_sample = [&](double angle_of_attack) {
+        const SensorData sample = sample_for_aoa(angle_of_attack);
+        const StatusCode status = fcc->updateSensorData(sample);
+        if (status == StatusCode::OK) last_sensor_sample_time = sample.timestamp;
+        return status;
+    };
+    ASSERT_EQ(update_fcc_sample(3.0), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+    auto* redundancy_manager = fcc->getRedundancyManager();
+    ASSERT_NE(redundancy_manager, nullptr);
+    redundancy_manager->reportChannelFailure(0, "stall annunciation regression");
+    redundancy_manager->reportChannelFailure(1, "stall annunciation regression");
+
+    const auto safe_state_deadline = std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(500);
+    while ((!fcc->isInSafeState() || fcc->isHealthy() ||
+            fcc->getActuatorDelivery().source != FCCActuatorSource::SAFE_STATE ||
+            fcc->getActuatorDelivery().channel_mask != 0U) &&
+           std::chrono::steady_clock::now() < safe_state_deadline) {
+        ASSERT_EQ(update_fcc_sample(3.0), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(fcc->isInSafeState());
+    ASSERT_FALSE(fcc->isHealthy());
+    ASSERT_EQ(fcc->getActuatorDelivery().source, FCCActuatorSource::SAFE_STATE);
+    ASSERT_EQ(fcc->getActuatorDelivery().channel_mask, 0U);
+    EXPECT_FALSE(fcc->getAutopilotCommands().valid);
+    double current_aoa = 3.0;
+    const auto drive_and_wait = [&](double target_aoa,
+                                    StallProtectionState expected_state,
+                                    const std::string& warning_id) {
+        SCOPED_TRACE("AoA target " + std::to_string(target_aoa));
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::seconds(7);
+        do {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            const auto sample_time = std::chrono::steady_clock::now();
+            const double elapsed_seconds = std::chrono::duration<double>(
+                sample_time - last_sensor_sample_time).count();
+            const double max_aoa_step = 5.0 * std::max(0.0, elapsed_seconds);
+            const double aoa_difference = target_aoa - current_aoa;
+            current_aoa += std::copysign(
+                std::min(std::abs(aoa_difference), max_aoa_step), aoa_difference);
+            if (update_fcc_sample(current_aoa) != StatusCode::OK) {
+                ADD_FAILURE() << "Fresh stall sample was rejected";
+                return false;
+            }
+            if (aural_alert_system->update(0.02) != StatusCode::OK) {
+                ADD_FAILURE() << "Aural alert update failed";
+                return false;
+            }
+
+            const auto display_status = fcc->getCurrentDisplayStatus();
+            const bool both_warning_bits_active =
+                display_status.stall_warning_active &&
+                display_status.engagement_status.status.bits.stall_warning;
+            const bool expected_warning_bits_active =
+                expected_state != StallProtectionState::NORMAL;
+            const bool control_remains_in_safe_state = fcc->isInSafeState() &&
+                fcc->getActuatorDelivery().source == FCCActuatorSource::SAFE_STATE &&
+                fcc->getActuatorDelivery().channel_mask == 0U &&
+                !fcc->getAutopilotCommands().valid;
+            const auto active_aural_alerts = aural_alert_system->getActiveAlerts();
+            const auto active_aural_alert = active_aural_alerts.find(warning_id);
+            const bool expected_warning_is_active = warning_id.empty()
+                ? !warning_system->isWarningActive("STALL_APPROACHING") &&
+                  !warning_system->isWarningActive("STALL_WARNING") &&
+                  !warning_system->isWarningActive("STALL_PROTECTION") &&
+                  !warning_system->isWarningActive("AIRCRAFT_STALLED") &&
+                  active_aural_alerts.empty()
+                : warning_system->isWarningActive(warning_id) &&
+                  active_aural_alert != active_aural_alerts.end() &&
+                  active_aural_alert->second.play_count > 0 &&
+                  active_aural_alert->second.is_playing;
+            if (sps->getState() == expected_state &&
+                both_warning_bits_active == expected_warning_bits_active &&
+                control_remains_in_safe_state &&
+                expected_warning_is_active) {
+                return true;
+            }
+        } while (std::chrono::steady_clock::now() < deadline);
+        ADD_FAILURE() << "Aural stall warning did not reach expected state "
+                      << static_cast<int>(expected_state) << " at AoA " << target_aoa
+                      << "; actual state was " << static_cast<int>(sps->getState());
+        return false;
+    };
+
+    ASSERT_TRUE(drive_and_wait(
+        13.5, StallProtectionState::STALL_WARNING, "STALL_WARNING"));
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    ASSERT_TRUE(drive_and_wait(
+        15.5, StallProtectionState::STALL_PROTECTION, "STALL_PROTECTION"));
+    EXPECT_FALSE(warning_system->isWarningActive("STALL_WARNING"));
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+
+    ASSERT_TRUE(drive_and_wait(
+        17.0, StallProtectionState::STALLED, "AIRCRAFT_STALLED"));
+    EXPECT_FALSE(warning_system->isWarningActive("STALL_PROTECTION"));
+
+    ASSERT_TRUE(drive_and_wait(3.0, StallProtectionState::NORMAL, ""));
+    EXPECT_EQ(sps->getState(), StallProtectionState::NORMAL);
+    EXPECT_FALSE(fcc->getCurrentDisplayStatus().stall_warning_active);
+    EXPECT_FALSE(fcc->getCurrentDisplayStatus().engagement_status.status.bits.stall_warning);
+    EXPECT_TRUE(aural_alert_system->getActiveAlerts().empty());
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_TRUE(fcc->isInSafeState());
+    EXPECT_EQ(fcc->getActuatorDelivery().source, FCCActuatorSource::SAFE_STATE);
+    EXPECT_EQ(fcc->getActuatorDelivery().channel_mask, 0U);
+    EXPECT_FALSE(fcc->getAutopilotCommands().valid);
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
     EXPECT_EQ(display->shutdown(), StatusCode::OK);
 }
 
