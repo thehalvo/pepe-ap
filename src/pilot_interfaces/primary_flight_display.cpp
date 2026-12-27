@@ -352,9 +352,7 @@ void PrimaryFlightDisplay::updateWarningsAndLimits() {
             stall_protection_->getStickShakerStatus();
         display_data_.warnings.stall_warning =
             shaker_status.active ||
-            stall_state == ap::StallProtectionState::STALL_WARNING ||
-            stall_state == ap::StallProtectionState::STALL_PROTECTION ||
-            stall_state == ap::StallProtectionState::STALLED;
+            ap::isStallWarningAnnunciationActive(stall_state);
     } else if (fep_) {
         const auto stall_status = fep_->getProtectionStatus(ap::LimitType::MAX_AOA);
         display_data_.warnings.stall_warning = stall_status.active;

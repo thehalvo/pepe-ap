@@ -5491,9 +5491,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     const StallProtectionState stall_state = sps
         ? sps->getState()
         : StallProtectionState::NORMAL;
-    status.stall_warning_active = stall_state == StallProtectionState::STALL_WARNING ||
-                                  stall_state == StallProtectionState::STALL_PROTECTION ||
-                                  stall_state == StallProtectionState::STALLED;
+    status.stall_warning_active = isStallWarningAnnunciationActive(stall_state);
     status.engagement_status.status.bits.stall_warning = status.stall_warning_active;
 
     const bool sensor_interface_ok = validateCurrentSensorData();

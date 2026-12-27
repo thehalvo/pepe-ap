@@ -537,11 +537,13 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
     RecordProperty("requirements", "SR-FCC-04 SR-FCC-05 IR-FCC-02 FR-SP-04 FR-SP-05 FR-SP-07 PR-SP-03");
     const auto run_at_aoa = [](double angle_of_attack) {
         SCOPED_TRACE(angle_of_attack);
+        auto warning_system = std::make_shared<StandardWarningSystem>();
+        ASSERT_EQ(warning_system->initialize(), StatusCode::OK);
         AircraftConfiguration config;
         auto fcc = std::make_shared<FlightControlComputer>(50.0);
         ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
         auto fep = std::make_shared<StandardFEP>(config);
-        auto sps = std::make_shared<StandardSPS>(config);
+        auto sps = std::make_shared<StandardSPS>(config, warning_system.get());
         ASSERT_EQ(fep->initialize(), StatusCode::OK);
         ASSERT_EQ(sps->initialize(), StatusCode::OK);
         fcc->setFEP(fep);
@@ -573,10 +575,13 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
                 ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
                 delivery = fcc->getActuatorDelivery();
                 status = fcc->getCurrentDisplayStatus();
+                const bool stalled_warning_active =
+                    warning_system->isWarningActive("AIRCRAFT_STALLED");
                 if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
                     delivery.channel_mask == expected_channels &&
                     status.stall_warning_active && status.engagement_status.status.bits.stall_warning &&
-                    sps->getStickShakerStatus().active && sps->getStickPusherStatus().active) {
+                    sps->getStickShakerStatus().active && sps->getStickPusherStatus().active &&
+                    stalled_warning_active) {
                     break;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -588,10 +593,22 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
             ASSERT_EQ(delivery.channel_mask, expected_channels);
             EXPECT_NE(delivery.actuator_path_mask, 0U);
             EXPECT_TRUE(sps->getProtectionStatus().active);
+            EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
             EXPECT_TRUE(sps->getStickShakerStatus().active);
             EXPECT_TRUE(sps->getStickPusherStatus().active);
             EXPECT_TRUE(status.stall_warning_active);
             EXPECT_TRUE(status.engagement_status.status.bits.stall_warning);
+            EXPECT_TRUE(warning_system->isWarningActive("AIRCRAFT_STALLED"));
+            const auto active_warnings = warning_system->getActiveWarnings();
+            const auto stalled_warning = std::find_if(
+                active_warnings.begin(), active_warnings.end(),
+                [](const ActiveWarning& warning) {
+                    return warning.config.id == "AIRCRAFT_STALLED";
+                });
+            ASSERT_NE(stalled_warning, active_warnings.end());
+            EXPECT_EQ(stalled_warning->state, WarningState::ACTIVE);
+            EXPECT_EQ(stalled_warning->config.type, WarningType::COMBINED);
+            EXPECT_NE(stalled_warning->timing.visual_display_time, TimePoint{});
             const auto commands = fcc->getControlCommands();
             ASSERT_TRUE(commands.valid);
             EXPECT_GT(commands.elevator, 0.0) << "The stick pusher commands positive elevator for pitch down";
@@ -611,6 +628,15 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
 
     run_at_aoa(20.0);
     run_at_aoa(21.0);
+}
+
+TEST(FCCProtectionActuatorPathTest, StallWarningAnnunciationMatchesActiveStallStates) {
+    RecordProperty("requirements", "FR-SP-07");
+    EXPECT_FALSE(isStallWarningAnnunciationActive(StallProtectionState::NORMAL));
+    EXPECT_FALSE(isStallWarningAnnunciationActive(StallProtectionState::APPROACHING_STALL));
+    EXPECT_TRUE(isStallWarningAnnunciationActive(StallProtectionState::STALL_WARNING));
+    EXPECT_TRUE(isStallWarningAnnunciationActive(StallProtectionState::STALL_PROTECTION));
+    EXPECT_TRUE(isStallWarningAnnunciationActive(StallProtectionState::STALLED));
 }
 
 TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAActivatesShakerWithoutFEPOrAutopilot) {

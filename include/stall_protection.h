@@ -48,6 +48,12 @@ enum class StallProtectionState {
     STALLED               // Aircraft is stalled
 };
 
+constexpr bool isStallWarningAnnunciationActive(StallProtectionState state) noexcept {
+    return state == StallProtectionState::STALL_WARNING ||
+           state == StallProtectionState::STALL_PROTECTION ||
+           state == StallProtectionState::STALLED;
+}
+
 /**
  * @brief Protection priority levels
  * Used to determine which protection system has priority when multiple are active
