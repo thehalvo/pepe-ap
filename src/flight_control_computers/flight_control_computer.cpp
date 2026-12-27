@@ -738,6 +738,32 @@ void copyControlLoopSensorData(const SensorData& source,
     target.fault_occurrence_time = source.fault_occurrence_time;
 }
 
+AircraftState makeAirspeedBackup(const SensorData& sensor_data, TimePoint airspeed_timestamp) {
+    // Only protection systems may consume this partial state. It cannot establish control authority.
+    AircraftState backup = sensor_data.state;
+    backup.timestamp = airspeed_timestamp;
+    backup.oldest_contributing_sample = airspeed_timestamp;
+    backup.sensor_validity_flags = 0;
+    const double missing = std::numeric_limits<double>::quiet_NaN();
+    backup.angle_of_attack = missing;
+    backup.aoa_rate_deg_per_sec = missing;
+    if (!sensor_data.rates_valid) backup.pitch_rate = missing;
+    if (!sensor_data.attitude_valid) {
+        backup.attitude.pitch = missing;
+        backup.attitude.roll = missing;
+        backup.attitude.yaw = missing;
+    }
+    if (!sensor_data.altitude_valid) backup.altitude = missing;
+    auto& status = backup.sensor_status;
+    for (const auto& probe : status.physicalAoAChannels()) probe.clear();
+    status.aoa_computed_valid = false;
+    status.aoa_degraded = true;
+    status.any_aoa_valid = false;
+    status.all_aoa_invalid = true;
+    status.last_update = airspeed_timestamp;
+    return backup;
+}
+
 } // namespace
 
 static bool usesFMSLateralGuidance(AutopilotMode mode) noexcept {
@@ -1646,23 +1672,77 @@ StatusCode FlightControlComputer::updateSensorData(
     }
 
     const SensorData normalized_data = normalizeSensorData(data_copy);
+    bool supplied_fields_valid = false;
     const bool sensor_data_valid = validateSensorReasonableness(
-        normalized_data, previous_sensor_data_);
+        normalized_data, previous_sensor_data_, &supplied_fields_valid);
 
     if (!sensor_data_valid) {
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
                      "Rejected sensor sample at FCC input; safe fallback remains active");
         AP_RECORD_METRIC(MetricType::ERROR_COUNT, 1.0, MetricUnit::COUNT,
                          "FlightControlComputer", "rejectedSensorSample");
-        return rejectSensorInput(
-            StatusCode::ERROR_SENSOR_FAILURE,
-            data.fault_occurrence_time.value_or(data.timestamp));
+        recordSensorRejection(StatusCode::ERROR_SENSOR_FAILURE,
+                              data.fault_occurrence_time.value_or(data.timestamp));
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        invalidateControlInputUnlocked();
+        if (data.origin == SensorDataOrigin::DIRECT_SENSOR_CHANNEL) {
+            // Reject the control sample and replace the warning input atomically.
+            stall_protection_backup_input_ = supplied_fields_valid && data.timestamp != TimePoint{}
+                ? directAirspeedBackupUnlocked(normalized_data) : std::nullopt;
+        }
+        return StatusCode::ERROR_SENSOR_FAILURE;
     }
 
     const StatusCode accepted = acceptSensorInput(normalized_data, {});
     if (accepted != StatusCode::OK) return accepted;
     fault_detector_->clearInputDiscrepancy();
     return StatusCode::OK;
+}
+
+std::optional<AircraftState> FlightControlComputer::directAirspeedBackupUnlocked(
+    const SensorData& sample) const {
+    AP_REQUIREMENT_TRACE("FR-SP-02", "Monitor direct airspeed during complete AoA loss");
+    const auto& status = sample.state.sensor_status;
+    if (sample.aoa_valid || status.aoa_computed_valid ||
+        (status.aoa_primary_valid && status.aoa_primary_reading_available) ||
+        (status.aoa_secondary_valid && status.aoa_secondary_reading_available) ||
+        (status.aoa_tertiary_valid && status.aoa_tertiary_reading_available) ||
+        !sample.airspeed_valid || !status.any_airspeed_valid ||
+        !(status.airspeed_primary_valid || status.airspeed_secondary_valid ||
+          status.hasValidStandbyAirspeed()) ||
+        sample.state.origin != sample.origin || sample.fusion_metadata.origin != sample.origin ||
+        sample.fusion_metadata.unresolved_disagreement ||
+        !(sample.signalQuality > 0.0 && sample.signalQuality <= 1.0) ||
+        sample.airspeed_knots != sample.state.airspeed) {
+        return std::nullopt;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto timestamp = sample.state.oldest_contributing_sample == TimePoint{}
+        ? sample.timestamp : sample.state.oldest_contributing_sample;
+    if (sample.timestamp > now || timestamp > sample.timestamp ||
+        now - timestamp >= maximum_publication_age ||
+        (current_sensor_data_.airspeed_valid && timestamp <= current_sensor_data_.timestamp)) {
+        return std::nullopt;
+    }
+
+    // Partial samples never advance the control history. Check consecutive
+    // backup observations against each other as well as the last complete input.
+    if (stall_protection_backup_input_) {
+        const auto& previous = *stall_protection_backup_input_;
+        if (timestamp < previous.timestamp) return previous;
+        if (timestamp == previous.timestamp) {
+            return sample.state.airspeed == previous.airspeed
+                ? stall_protection_backup_input_ : std::nullopt;
+        }
+        const double dt = std::chrono::duration<double>(timestamp - previous.timestamp).count();
+        if (!reasonableness_bounds_->checkReasonableness(
+                "airspeed", sample.state.airspeed, previous.airspeed, dt,
+                SensorReasonablenessBounds::determineFlightPhase(sample)).overall_reasonable) {
+            return std::nullopt;
+        }
+    }
+    return makeAirspeedBackup(sample, timestamp);
 }
 
 StatusCode FlightControlComputer::storeProtectedSensorChannels(
@@ -1737,6 +1817,7 @@ StatusCode FlightControlComputer::acceptSensorInput(
     }
     std::lock_guard<std::mutex> lock(data_mutex_);
     current_sensor_data_ = std::move(protected_selected);
+    stall_protection_backup_input_.reset();
     const StatusCode storage_status = storeProtectedSensorChannels(std::move(channels));
     if (storage_status != StatusCode::OK) return storage_status;
     if (!sensorPayloadsFitTarget(current_sensor_data_) ||
@@ -2140,25 +2221,9 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
 
-    // Only protection systems may consume this partial state. It cannot establish control authority.
-    AircraftState backup = sensor_data.state;
-    backup.timestamp = airspeed_timestamp;
-    backup.oldest_contributing_sample = airspeed_timestamp;
-    backup.sensor_validity_flags = 0;
-    const double missing = std::numeric_limits<double>::quiet_NaN();
-    backup.angle_of_attack = missing;
-    backup.aoa_rate_deg_per_sec = missing;
-    if (!sensor_data.rates_valid) backup.pitch_rate = missing;
-    if (!sensor_data.attitude_valid) {
-        backup.attitude.pitch = missing;
-        backup.attitude.roll = missing;
-        backup.attitude.yaw = missing;
-    }
-    if (!sensor_data.altitude_valid) backup.altitude = missing;
+    AircraftState backup = makeAirspeedBackup(sensor_data, airspeed_timestamp);
     auto& status = backup.sensor_status;
-    for (const auto& probe : status.physicalAoAChannels()) probe.clear();
-    status.aoa_computed_valid = false;
-    status.aoa_degraded = true;
+    const double missing = std::numeric_limits<double>::quiet_NaN();
     // A validated aggregate is one observation, not three physical instruments.
     status.airspeed_primary_valid = false;
     status.airspeed_secondary_valid = false;
@@ -2168,7 +2233,6 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
     status.airspeed_secondary_kts = missing;
     status.airspeed_standby_kts = missing;
     status.any_airspeed_valid = true;
-    status.last_update = airspeed_timestamp;
 
     std::shared_ptr<FlightEnvelopeProtection> fep;
     {
@@ -2338,7 +2402,7 @@ StatusCode FlightControlComputer::updateFEPRedundantMonitoring(
 }
 
 bool FlightControlComputer::validateSensorReasonableness(
-    const SensorData& sensor_data, SensorData& previous) {
+    const SensorData& sensor_data, SensorData& previous, bool* supplied_fields_valid) {
     AP_REQUIREMENT_TRACE("SR-SIF-05", "Validate sensor data at FCC input");
 
     if (!reasonableness_bounds_) {
@@ -2375,6 +2439,10 @@ bool FlightControlComputer::validateSensorReasonableness(
     const auto state_reasonableness_decision = reasonableness_bounds_->evaluateSensorData(
         state_view, previous_state_view, dt, state_view);
     const auto& state_reasonableness_results = state_reasonableness_decision.checks;
+    if (supplied_fields_valid) {
+        *supplied_fields_valid = reasonableness_decision.accepted &&
+                                 state_reasonableness_decision.accepted;
+    }
 
     total_reasonableness_checks_++;
     bool any_failure = !isSensorDataStructurallyValid(sensor_data);

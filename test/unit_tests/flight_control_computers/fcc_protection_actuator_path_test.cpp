@@ -611,6 +611,45 @@ TEST(FCCProtectionActuatorPathTest, CriticalAoABoundaryKeepsProtectionOnBothElev
     run_at_aoa(21.0);
 }
 
+TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAActivatesShakerWithoutFEPOrAutopilot) {
+    RecordProperty("requirements", "FR-SP-01 FR-SP-04 IR-SP-03");
+    const AircraftConfiguration config;
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    auto sps = std::make_shared<StandardSPS>(config);
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+    fcc->setSPS(sps);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->getMode(), AutopilotMode::NONE);
+    ASSERT_FALSE(sps->getStickShakerStatus().active);
+
+    auto sensor_data = createAoAProtectionSample(21.0);
+    const auto onset = std::chrono::steady_clock::now();
+    sensor_data.timestamp = onset;
+    sensor_data.state.timestamp = onset;
+    sensor_data.state.sensor_status.aoa_primary_timestamp = onset;
+    sensor_data.state.sensor_status.aoa_secondary_timestamp = onset;
+    ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    const auto deadline = onset + std::chrono::milliseconds(200);
+    auto shaker = sps->getStickShakerStatus();
+    while (!shaker.active && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        shaker = sps->getStickShakerStatus();
+    }
+
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::NONE);
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->isInSafeState());
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    EXPECT_TRUE(shaker.active);
+    EXPECT_FALSE(shaker.activation_failed);
+    EXPECT_GE(shaker.start_time, onset);
+    EXPECT_LE(shaker.start_time, deadline);
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
 TEST(FCCProtectionActuatorPathTest, InitialCriticalAoAUsesFEPWithoutAutopilotOrSPS) {
     RecordProperty("requirements", "FR-FEP-02 FR-FEP-05 PR-FEP-01 DR-FEP-04");
     AircraftConfiguration config;

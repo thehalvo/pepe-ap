@@ -12,6 +12,7 @@
 #include "stall_protection.h"
 #include "../test/fcc_memory_protection_test_support.h"
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -750,4 +751,81 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
         EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
         EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
     }
+}
+
+TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
+    RecordProperty("requirements", "FR-SP-02 FR-SP-04 IR-SP-02 DR-SP-04 SR-SP-07");
+
+    auto fcc = std::make_shared<ap::FlightControlComputer>(50.0);
+    ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
+    auto sps = std::make_shared<ap::StandardSPS>(ap::AircraftConfiguration{});
+    ASSERT_NO_FATAL_FAILURE(initializeSps(*sps));
+    fcc->setSPS(sps);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->setMode(ap::AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(12000.0, 90.0);
+
+    const auto sample = [](double airspeed, ap::TimePoint timestamp, bool aoa_valid = false) {
+        auto data = makeAoAState(
+            aoa_valid ? 3.0 : std::numeric_limits<double>::quiet_NaN(), timestamp);
+        data.state.airspeed = data.airspeed_knots = airspeed;
+        data.aoa_valid = aoa_valid;
+        data.rates_valid = true;
+        data.state.vstall_current = 130.0;
+        return data;
+    };
+    const auto updates = [&] { return sps->getPerformanceMetrics().at("total_updates"); };
+    const auto reject_without_backup = [&](const SensorData& data) {
+        const double before = updates();
+        EXPECT_EQ(fcc->updateSensorData(data), StatusCode::ERROR_SENSOR_FAILURE);
+        std::this_thread::sleep_for(100ms);
+        EXPECT_DOUBLE_EQ(updates(), before);
+        EXPECT_NE(fcc->getActuatorDelivery().source, ap::FCCActuatorSource::CHANNEL_VOTE);
+        EXPECT_FALSE(sps->getStickPusherStatus().active);
+    };
+
+    // Both submissions arrive before the first cycle. Only one observation is fresh.
+    const auto first = sample(160.0, std::chrono::steady_clock::now());
+    const double before = updates();
+    ASSERT_EQ(fcc->updateSensorData(first), StatusCode::ERROR_SENSOR_FAILURE);
+    ASSERT_EQ(fcc->updateSensorData(first), StatusCode::ERROR_SENSOR_FAILURE);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+    std::this_thread::sleep_for(100ms);
+    ASSERT_DOUBLE_EQ(updates(), before + 1.0);
+    EXPECT_EQ(sps->getState(), ap::StallProtectionState::NORMAL);
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+
+    reject_without_backup(sample(80.0, std::chrono::steady_clock::now()));
+    reject_without_backup(sample(600.0, std::chrono::steady_clock::now()));
+    reject_without_backup(sample(160.0, {}));
+    reject_without_backup(sample(160.0, std::chrono::steady_clock::now() - 1s));
+    auto invalid_speed = sample(120.0, std::chrono::steady_clock::now());
+    invalid_speed.airspeed_valid = false;
+    reject_without_backup(invalid_speed);
+
+    const auto feed = [&](double from, double to, bool aoa_valid) {
+        const auto start = std::chrono::steady_clock::now();
+        const auto expected = aoa_valid ? StatusCode::OK : StatusCode::ERROR_SENSOR_FAILURE;
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            const double fraction = std::min(1.0, std::chrono::duration<double>(now - start) / 2s);
+            const double airspeed = from + (to - from) * fraction;
+            ASSERT_EQ(fcc->updateSensorData(sample(airspeed, now, aoa_valid)), expected);
+            std::this_thread::sleep_for(20ms);
+            if (fraction >= 1.0) break;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(feed(160.0, 124.0, false));
+    EXPECT_EQ(sps->getState(), ap::StallProtectionState::STALL_PROTECTION);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(sps->isAutopilotOverrideActive());
+    EXPECT_NE(fcc->getActuatorDelivery().source, ap::FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_FALSE(fcc->getAutopilotCommands().valid);
+
+    ASSERT_NO_FATAL_FAILURE(feed(124.0, 160.0, true));
+    EXPECT_EQ(sps->getState(), ap::StallProtectionState::NORMAL);
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
 }

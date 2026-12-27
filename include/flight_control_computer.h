@@ -1519,7 +1519,10 @@ private:
     static SensorData normalizeSensorData(const SensorData& sensor_data);
 
     bool validateSensorReasonableness(const SensorData& sensor_data,
-                                     SensorData& previous);
+                                     SensorData& previous,
+                                     bool* supplied_fields_valid = nullptr);
+    std::optional<AircraftState> directAirspeedBackupUnlocked(
+        const SensorData& sample) const;
 
     bool isSensorDataStructurallyValid(const SensorData& sensor_data) const;
     

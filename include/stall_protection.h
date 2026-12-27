@@ -1270,6 +1270,7 @@ protected:
      * @return AoA margin in degrees (negative means stalled)
      */
     double calculateAoAMargin(const AircraftState& state) const;
+    bool hasCorrectiveAoAAuthority() const;
     
     /**
      * @brief Calculate the predicted AoA margin to stall

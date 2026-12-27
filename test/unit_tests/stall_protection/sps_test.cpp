@@ -422,6 +422,60 @@ TEST_F(StallProtectionTest, StallProtection) {
     EXPECT_NEAR(protected_cmds.aileron, original_cmds.aileron * 0.5, 0.01);
 }
 
+TEST_F(StallProtectionTest, PitchRateCannotCreateCorrectiveAuthorityOutsideFiveDegreeMargin) {
+    RecordProperty("requirements", "FR-SP-01 FR-SP-03 PR-SP-05 SR-SP-07 VR-SP-02");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+
+    standard_sps->setStallAoA(14.5);
+    standard_sps->setWarningMargin(3.0);
+    standard_sps->setProtectionMargin(2.0);
+
+    AircraftState state = createHighAoAState(8.5);
+    state.airspeed = 150.0;
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    ASSERT_NEAR(sps->getAoAMargin(), 6.0, 1.0e-9);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    const auto neutral = createNeutralCommands();
+    state.pitch_rate = 10.0;
+    for (int update = 1; update <= 10; ++update) {
+        SCOPED_TRACE(update);
+        ASSERT_EQ(sps->update(state), StatusCode::OK);
+        EXPECT_LT(sps->getState(), StallProtectionState::STALL_PROTECTION);
+        EXPECT_FALSE(sps->getStickPusherStatus().active);
+        EXPECT_FALSE(standard_sps->isAutopilotOverrideActive());
+        EXPECT_DOUBLE_EQ(sps->protectCommands(neutral).elevator, 0.0);
+    }
+
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_EQ(standard_sps->getOverrideAuthority(), SPSOverrideAuthority::PITCH_LIMITING);
+}
+
+TEST_F(StallProtectionTest, WideProtectionSettingStillReleasesPusherBeyondFiveDegrees) {
+    RecordProperty("requirements", "PR-SP-05 SR-SP-07 VR-SP-02");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+    standard_sps->setStallAoA(14.5);
+    standard_sps->setWarningMargin(7.0);
+    standard_sps->setProtectionMargin(6.0);
+
+    auto state = createHighAoAState(9.5);
+    state.airspeed = 150.0;
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    ASSERT_TRUE(sps->getStickPusherStatus().active);
+    ASSERT_GT(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
+
+    state.angle_of_attack = 9.49;
+    state.pitch_rate = 10.0;
+    ASSERT_EQ(sps->update(state), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(standard_sps->isAutopilotOverrideActive());
+    EXPECT_DOUBLE_EQ(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
+    EXPECT_DOUBLE_EQ(standard_sps->getAutopilotCoordinationState().sps_pitch_command, 0.0);
+}
+
 /**
  * @test Verify stalled condition detection and maximum stick pusher response
  * @requirement [VR-SP-01] Tests shall induce near-stall flight conditions and verify

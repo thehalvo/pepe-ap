@@ -2180,6 +2180,79 @@ TEST_F(FCCPublishedStateTest, SPSUsesAcceptedAoAForStallProtectionWithDegradedPr
     EXPECT_GT(sps.getAoAMargin(), 5.0);
 }
 
+TEST_F(FCCPublishedStateTest, FirstFusedCriticalAoAUsesSPSOnBothElevatorPaths) {
+    RecordProperty("requirements",
+        "FR-SP-05 PR-SP-03 IR-SP-04 IR-SP-05 SR-SP-05");
+    auto fcc = std::make_shared<FlightControlComputer>(config);
+    auto sps = std::make_shared<StandardSPS>(config);
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    fcc->setSPS(sps);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    auto* actuator_manager = fcc->getControlSurfaceActuatorManager();
+    ASSERT_NE(actuator_manager, nullptr);
+
+    auto adapter = avionics::ARINC429SensorInputAdapterFactory::createDualRedundant(sources);
+    ASSERT_TRUE(adapter);
+    ASSERT_EQ(adapter->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter->connectFCC(fcc,
+        avionics::ARINC429SensorInputAdapter::FCCConnection::MONITORING_ONLY), StatusCode::OK);
+
+    for (auto& channel : channels) {
+        channel.aoa_deg = channel.state.angle_of_attack = 21.0;
+    }
+    ASSERT_NO_FATAL_FAILURE(publish(0ms, true, true));
+    ASSERT_DOUBLE_EQ(publication.state.angle_of_attack, 21.0);
+    const TimePoint critical_aoa_time = publication.state.timestamp;
+    ASSERT_EQ(adapter->updateFCCWithPublishedState(publication, channels), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    const auto deadline = critical_aoa_time + 1s;
+    FCCActuatorDelivery delivery;
+    while (std::chrono::steady_clock::now() < deadline) {
+        delivery = fcc->getActuatorDelivery();
+        if (delivery.cycle_id != 0U) break;
+        std::this_thread::sleep_for(1ms);
+    }
+
+    const auto pusher = sps->getStickPusherStatus();
+    const auto commands = fcc->getControlCommands();
+    const auto outputs = actuator_manager->getCurrentCommands();
+    std::map<ControlSurfaceType, unsigned> elevator_paths;
+    for (const auto& output : outputs) {
+        if (output.surface_type != ControlSurfaceType::ELEVATOR_LEFT &&
+            output.surface_type != ControlSurfaceType::ELEVATOR_RIGHT) {
+            continue;
+        }
+        EXPECT_TRUE(output.command_valid);
+        EXPECT_TRUE(output.actuator_healthy);
+        EXPECT_TRUE(std::isfinite(output.command.position));
+        EXPECT_GT(output.command.position, 0.0);
+        elevator_paths[output.surface_type] |= output.redundant_path ? 2U : 1U;
+    }
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->isInSafeState());
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::NONE);
+    EXPECT_TRUE(pusher.active);
+    EXPECT_FALSE(pusher.activation_failed);
+    EXPECT_GE(pusher.start_time, critical_aoa_time);
+    EXPECT_LE(pusher.start_time - critical_aoa_time, 1s);
+    EXPECT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_EQ(delivery.channel_mask, 3U);
+    EXPECT_EQ(delivery.sample_time, critical_aoa_time);
+    EXPECT_GE(delivery.accepted_at, critical_aoa_time);
+    EXPECT_LE(delivery.accepted_at - critical_aoa_time, 1s);
+    EXPECT_NE(delivery.actuator_path_mask, 0U);
+    EXPECT_EQ(elevator_paths[ControlSurfaceType::ELEVATOR_LEFT], 3U);
+    EXPECT_EQ(elevator_paths[ControlSurfaceType::ELEVATOR_RIGHT], 3U);
+    ASSERT_TRUE(commands.valid);
+    EXPECT_TRUE(std::isfinite(commands.elevator));
+    EXPECT_GT(commands.elevator, 0.0);
+    EXPECT_GT(actuator_manager->getTimingMetrics().at("total_commands_sent"), 0.0);
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+    EXPECT_EQ(adapter->shutdown(), StatusCode::OK);
+}
+
 TEST_F(FCCPublishedStateTest, SPSDoesNotRevivePublishedAoAAfterEveryProbeWasRejected) {
     RecordProperty("requirements", "FR-SIF-08 IR-SP-01 IR-SP-02");
     StandardSPS sps(config);

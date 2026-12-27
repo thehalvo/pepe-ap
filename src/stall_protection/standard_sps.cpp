@@ -859,20 +859,18 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         }
         predicted_aoa_margin_ = filtered_aoa_margin_ - pitch_prediction_adjustment;
 
-        const double classification_margin = pitch_adjusted_margin;
         const double warning_lead_margin = calculateWarningLeadMargin();
 
         // Check for nuisance conditions before state determination
         bool nuisance_detected = detectNuisanceConditions(state);
         double confidence_factor = nuisance_prevention_.activation_confidence;
 
-        if (classification_margin < 0.0) {
-            // AoA exceeds stall AoA
+        // Pitch rate can advance a warning. Only validated AoA can engage the pusher.
+        if (aoa_margin_ < 0.0) {
             state_ = StallProtectionState::STALLED;
-        } else if (classification_margin < protection_margin_) {
-            // AoA exceeds protection threshold
+        } else if (aoa_margin_ < protection_margin_ && hasCorrectiveAoAAuthority()) {
             state_ = StallProtectionState::STALL_PROTECTION;
-        } else if (classification_margin < warning_margin_) {
+        } else if (pitch_adjusted_margin < warning_margin_) {
             // AoA exceeds warning threshold - apply nuisance prevention
             // @requirement [PR-SP-06] Stall warning threshold accuracy of +/- 1 degree AOA
             // The warning_margin_ is validated to be within +/- 1 degree of the specified
@@ -886,10 +884,10 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
                 std::cout << "Nuisance prevention: Suppressing stall warning (confidence: "
                           << confidence_factor << ")" << std::endl;
             }
-        } else if (classification_margin < warning_lead_margin ||
+        } else if (pitch_adjusted_margin < warning_lead_margin ||
                    (previous_state != StallProtectionState::NORMAL &&
-                    classification_margin < warning_lead_margin +
-                                                APPROACH_WARNING_HYSTERESIS_DEG)) {
+                    pitch_adjusted_margin < warning_lead_margin +
+                                            APPROACH_WARNING_HYSTERESIS_DEG)) {
             state_ = StallProtectionState::APPROACHING_STALL;
         } else {
             // Normal operation
@@ -903,15 +901,6 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
             speed_margin <= activation_margin &&
             static_cast<int>(state_) < static_cast<int>(StallProtectionState::STALL_WARNING)) {
             state_ = StallProtectionState::STALL_WARNING;
-        }
-
-        if (stick_pusher_.active) {
-            const double actual_aoa_margin = calculateStallAoA(state) - state.angle_of_attack;
-            if (actual_aoa_margin < protection_margin_) {
-                state_ = actual_aoa_margin < 0.0
-                    ? StallProtectionState::STALLED
-                    : StallProtectionState::STALL_PROTECTION;
-            }
         }
 
         // FR-SP-03: Independent pitch rate trend monitoring can escalate state
@@ -1203,8 +1192,8 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
         return protected_commands;
     }
     
-    // Check for predictive stall first - if a stall is predicted and confidence is high,
-    // apply subtle interventions even in NORMAL state
+    // Keep predictive warnings active while bounding positive pitch bias by
+    // the validated stall margin.
     if (predicted_stall_ && state_ == StallProtectionState::NORMAL) {
         // Apply predictive protection proportional to confidence and time-to-stall
         double confidence_factor = prediction_confidence_;
@@ -1221,7 +1210,7 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
             }
             
             // Apply very subtle pitch down bias if prediction is strong
-            if (intervention_factor > 0.7) {
+            if (intervention_factor > 0.7 && hasCorrectiveAoAAuthority()) {
                 double pitch_down_bias = 0.05 * (intervention_factor - 0.7) / 0.3; // 0-5% nose down bias
                 protected_commands.elevator += pitch_down_bias;
                 protected_commands.elevator = std::min(1.0, protected_commands.elevator);
@@ -1557,6 +1546,11 @@ double StandardSPS::calculateAoAMargin(const AircraftState& state) const {
     return stall_aoa - state.angle_of_attack;
 }
 
+bool StandardSPS::hasCorrectiveAoAAuthority() const {
+    return !airspeed_backup_state_.active && std::isfinite(aoa_margin_) &&
+           aoa_margin_ <= NUISANCE_AOA_MARGIN_DEG;
+}
+
 double StandardSPS::calculatePredictedAoAMargin(const AircraftState& state) {
     // If stall detector is not available, return current margin
     if (!stall_detector_) {
@@ -1823,9 +1817,9 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
     StatusCode activation_status = StatusCode::OK;
     
     // Update stick pusher status based on AoA margin
-    if (!airspeed_backup_state_.active && state_ >= StallProtectionState::STALL_PROTECTION) {
+    if (state_ >= StallProtectionState::STALL_PROTECTION && hasCorrectiveAoAAuthority()) {
         if (!was_active) {
-            std::cout << "Stick pusher activated - AoA margin: " << filtered_aoa_margin_
+            std::cout << "Stick pusher activated - AoA margin: " << aoa_margin_
                       << " deg, Protection margin: " << protection_margin_ << " deg" << std::endl;
         }
         
@@ -4694,8 +4688,9 @@ StatusCode StandardSPS::registerAutopilotStatusCallback(AutopilotStatusCallback 
 }
 
 SPSOverrideAuthority StandardSPS::determineOverrideAuthority() const {
-    // Determine override authority based on current SPS state
-    // Higher states get more authority
+    if (state_ >= StallProtectionState::STALL_WARNING && !hasCorrectiveAoAAuthority()) {
+        return SPSOverrideAuthority::PITCH_LIMITING;
+    }
 
     switch (state_) {
         case StallProtectionState::NORMAL:
@@ -4751,6 +4746,7 @@ void StandardSPS::updateAutopilotCoordination() {
     } else if (!should_override && autopilot_coordination_state_.override_active) {
         autopilot_coordination_state_.override_active = false;
         autopilot_coordination_state_.authority_blend_factor = 0.0;
+        autopilot_coordination_state_.sps_pitch_command = 0.0;
 
         if (autopilot_interface_) {
             const StatusCode notification_status =
@@ -4780,7 +4776,7 @@ void StandardSPS::updateAutopilotCoordination() {
 
     // Request autopilot disconnect for emergency states
     // Called directly through interface to avoid recursive mutex acquisition
-    if (state_ >= StallProtectionState::STALL_PROTECTION) {
+    if (state_ >= StallProtectionState::STALL_PROTECTION && should_override) {
         if (autopilot_interface_ && autopilot_interface_->isAutopilotEngaged() &&
             !autopilot_coordination_state_.disconnect_pending) {
 
@@ -4860,22 +4856,21 @@ ControlCommands StandardSPS::applyAutopilotOverride(const ControlCommands& comma
         return modified_commands;
     }
 
-    // Calculate SPS pitch command based on stall margin
+    // Calculate SPS pitch command based on validated stall margin
     double sps_pitch_correction = 0.0;
-
-    if (filtered_aoa_margin_ < protection_margin_) {
+    if (aoa_margin_ < protection_margin_) {
         // Stall protection active: command nose down
         // More aggressive correction as margin decreases
-        double urgency = 1.0 - (filtered_aoa_margin_ / protection_margin_);
+        double urgency = 1.0 - (aoa_margin_ / protection_margin_);
         urgency = std::max(0.0, std::min(1.0, urgency));
 
         // Calculate required pitch down command
         // Target: reduce AoA by at least 2 deg/sec (PR-SP-04)
         sps_pitch_correction = urgency * 0.8; // Up to 80% nose down
 
-    } else if (filtered_aoa_margin_ < warning_margin_) {
+    } else if (aoa_margin_ < warning_margin_) {
         // Stall warning: gentle nose down pressure
-        double urgency = 1.0 - ((filtered_aoa_margin_ - protection_margin_) /
+        double urgency = 1.0 - ((aoa_margin_ - protection_margin_) /
                                 (warning_margin_ - protection_margin_));
         urgency = std::max(0.0, std::min(1.0, urgency));
 
