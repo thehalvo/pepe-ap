@@ -164,6 +164,17 @@ struct FEPInterventionDeliveryToken {
     std::array<uint64_t, FEP_LIMIT_TYPE_COUNT> event_ids{};
 };
 
+// Command authority and delivery evidence belong to the same observation.
+struct FEPCommandDecision {
+    ControlCommands commands{};
+    ProtectionStatus highest_priority{};
+    uint16_t active_limits = 0;
+    uint16_t applied_limits = 0;
+    FEPInterventionDeliveryToken delivery{};
+    std::vector<EnvelopeLimit> limits;
+    bool enabled = false;
+};
+
 struct FEPInterventionTimingEvidence {
     std::array<FEPInterventionTimingRecord, FEP_LIMIT_TYPE_COUNT> latest_by_limit{};
     uint64_t detected_events = 0;
@@ -210,6 +221,31 @@ public:
      * @return Status code indicating success or failure
      */
     virtual StatusCode update(const AircraftState& state) = 0;
+
+    /**
+     * @brief Update FEP from a validated fused state publication
+     * @param publication Validated publication from the independent state publisher
+     * @return Status code indicating success or failure
+     */
+    virtual StatusCode updateFromValidatedPublication(
+        const AircraftStatePublication& publication) {
+        return update(publication.state);
+    }
+
+    // A validated partial sample may sustain monitoring only.
+    virtual StatusCode updateFromAirspeedBackup(const AircraftState& state) {
+        return update(state);
+    }
+
+    /**
+     * @brief Check whether updates are supplied by an independent publication producer
+     */
+    virtual bool usesExternalPublicationUpdates() const { return false; }
+
+    /**
+     * @brief Check whether protection was evaluated from the requested state sample
+     */
+    virtual bool isProtectionStateCurrentFor(const AircraftState&) const { return false; }
     
     /**
      * @brief Apply FEP to control commands
@@ -217,6 +253,7 @@ public:
      * @return Protected control commands
      */
     virtual ControlCommands protectCommands(const ControlCommands& commands) = 0;
+    virtual FEPCommandDecision evaluateCommand(const ControlCommands& commands);
     
     /**
      * @brief Enable or disable the FEP
@@ -277,6 +314,7 @@ public:
     virtual ProtectionStatus getProtectionStatus(LimitType type) const = 0;
 
     virtual FEPWarningCoordinator* getWarningCoordinator() { return nullptr; }
+    virtual FEPDegradedModeController* getDegradedModeController() { return nullptr; }
     
     /**
      * @brief Register a callback for protection coordination
@@ -373,6 +411,12 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode update(const AircraftState& state) override;
+
+    StatusCode updateFromValidatedPublication(
+        const AircraftStatePublication& publication) override;
+    StatusCode updateFromAirspeedBackup(const AircraftState& state) override;
+    bool usesExternalPublicationUpdates() const override;
+    bool isProtectionStateCurrentFor(const AircraftState& state) const override;
     
     /**
      * @brief Apply FEP to control commands
@@ -380,6 +424,7 @@ public:
      * @return Protected control commands
      */
     ControlCommands protectCommands(const ControlCommands& commands) override;
+    FEPCommandDecision evaluateCommand(const ControlCommands& commands) override;
     
     /**
      * @brief Enable or disable the FEP
@@ -602,10 +647,18 @@ public:
     FEPRedundantMonitoringChannels* getRedundantMonitoring();
 
     /**
+     * @brief Get a lifetime safe handle for independent monitor consumers
+     */
+    std::shared_ptr<FEPRedundantMonitoringChannels> getRedundantMonitoringHandle();
+
+    /**
      * @brief Check if redundant monitoring is available
      * @return True if redundant monitoring channels are operational
      */
     bool isRedundantMonitoringAvailable() const;
+
+    // Read without waiting for the protection writer or a coordinator.
+    bool hasCurrentMonitoringUpdate() const;
 
     /**
      * @brief Get redundant monitoring certification report
@@ -630,7 +683,7 @@ public:
      * @brief Get degraded mode controller for SR-FEP-06 compliance
      * @return Pointer to degraded mode controller, or nullptr if not initialized
      */
-    FEPDegradedModeController* getDegradedModeController();
+    FEPDegradedModeController* getDegradedModeController() override;
 
     /**
      * @brief Check if FEP is operating in degraded mode
@@ -792,6 +845,7 @@ private:
      * @param state Current aircraft state
      */
     void updateLimit(EnvelopeLimit& limit, const AircraftState& state);
+    void refreshInterventionLimits();
     
     /**
      * @brief Apply protections for airspeed
@@ -945,6 +999,7 @@ protected:
     bool enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
+    std::vector<EnvelopeLimit> intervention_limits_;
     AircraftConfiguration aircraft_config_;
 
     bool isProtectionApplied(const ControlCommands& original, const ControlCommands& protected_cmds) const;
@@ -952,6 +1007,7 @@ protected:
 
 private:
     enum class RecoveryWarningAction { NONE, ACTIVATE, CLEAR };
+    StatusCode updateState(const AircraftState& state);
     DynamicMargins calculateDynamicMarginsForState(const AircraftState& state);
     void refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limits);
     RecoveryWarningAction updateRecoveryMonitoring(bool new_state_observed);
@@ -970,7 +1026,7 @@ private:
     std::unique_ptr<FEPAoAResponseModel> aoa_response_model_;
     std::unique_ptr<FEPRecoveryTrajectoryOptimizer> recovery_trajectory_optimizer_;  // Recovery trajectory optimization
     std::unique_ptr<FEPDynamicMarginAdjuster> dynamic_margin_adjuster_;  // Dynamic margin adjustment based on flight conditions
-    std::unique_ptr<FEPRedundantMonitoringChannels> redundant_monitoring_;  // Redundant monitoring channels per SR-FEP-04
+    std::shared_ptr<FEPRedundantMonitoringChannels> redundant_monitoring_;  // Redundant monitoring channels per SR-FEP-04
     std::unique_ptr<FEPDegradedModeController> degraded_mode_controller_;  // Degraded mode controller per SR-FEP-06
     std::unique_ptr<PitchAuthorityReserveEnforcer> pitch_authority_enforcer_;  // Pitch authority reserve enforcer per DR-FEP-02
     std::unique_ptr<FEPFlightDataLogger> fdr_logger_;
@@ -1003,6 +1059,7 @@ private:
     bool bank_coordination_log_active_{false};
     bool aoa_accuracy_log_active_{false};
     std::chrono::steady_clock::time_point last_warning_update_;
+    std::atomic<TimePoint> last_monitored_sample_{TimePoint{}};
     
     // Pilot override state
     bool pilot_override_active_;
@@ -1037,7 +1094,13 @@ private:
     static constexpr uint32_t CONFIG_CHANGE_TIMING_REQUIREMENT_MS = 100;
 
     std::mutex recovery_warning_dispatch_mutex_;
+    mutable std::mutex writer_guard_mutex_;
     mutable std::mutex mutex_;
+    std::atomic<bool> external_publication_updates_{false};
+    uint64_t last_external_publication_sequence_{0};
+    TimePoint last_external_publication_timestamp_{};
+    TimePoint last_airspeed_backup_timestamp_{};
+    AircraftState last_external_publication_state_{};
 };
 
 /**

@@ -1,4 +1,5 @@
 #include "fep_warning_coordinator.h"
+#include "flight_envelope_calculator.h"
 #include "logger.h"
 #include <algorithm>
 #include <sstream>
@@ -12,7 +13,42 @@ namespace ap {
 
 namespace {
 
-constexpr double kApproachSpeedToStallSpeedFactor = 1.3;
+bool hasValidAoA(const AircraftState& state) {
+    return state.sensor_status.any_aoa_valid &&
+           !state.sensor_status.all_aoa_invalid &&
+           std::isfinite(state.angle_of_attack);
+}
+
+bool isUsableAoALimit(const EnvelopeLimit& limit) {
+    return limit.type == LimitType::MAX_AOA &&
+           std::isfinite(limit.soft_limit) &&
+           std::isfinite(limit.hard_limit) &&
+           std::isfinite(limit.current_value) &&
+           limit.hard_limit > 0.0;
+}
+
+double getConfiguredAoAThreshold(const std::vector<EnvelopeLimit>& limits,
+                                 double fraction) {
+    const auto aoa_limit = std::find_if(
+        limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+            return limit.type == LimitType::MAX_AOA;
+        });
+    if (aoa_limit == limits.end() || !isUsableAoALimit(*aoa_limit) ||
+        !std::isfinite(fraction) || fraction <= 0.0 || fraction > 1.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    return aoa_limit->hard_limit * fraction;
+}
+
+bool hasElevatedAoA(const AircraftState& state,
+                    const std::vector<EnvelopeLimit>& limits,
+                    double fraction) {
+    if (!hasValidAoA(state)) {
+        return false;
+    }
+    const double threshold = getConfiguredAoAThreshold(limits, fraction);
+    return std::isfinite(threshold) && state.angle_of_attack > threshold;
+}
 
 double getEstimatedStallSpeed(const AircraftState& state,
                               const std::vector<EnvelopeLimit>& limits) {
@@ -27,7 +63,7 @@ double getEstimatedStallSpeed(const AircraftState& state,
     if (minimum_speed_limit != limits.end() &&
         std::isfinite(minimum_speed_limit->hard_limit) &&
         minimum_speed_limit->hard_limit > 0.0) {
-        return minimum_speed_limit->hard_limit / kApproachSpeedToStallSpeedFactor;
+        return minimum_speed_limit->hard_limit / FlightEnvelopeCalculator::STALL_MARGIN_FACTOR;
     }
 
     return std::numeric_limits<double>::quiet_NaN();
@@ -113,6 +149,11 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
 
     std::unordered_set<FEPWarningType> desired_warnings;
     for (const auto& limit : limits) {
+        if (limit.type == LimitType::MAX_AOA &&
+            (!hasValidAoA(state) || !isUsableAoALimit(limit))) {
+            continue;
+        }
+
         FEPWarningType warning_type = determineWarningType(limit);
 
         if (warning_type == FEPWarningType::NONE) {
@@ -158,7 +199,7 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
     }
 
     // Update caution lights
-    StatusCode lights_status = updateCautionLightsUnlocked(limits);
+    StatusCode lights_status = updateCautionLightsUnlocked(limits, &state);
     if (lights_status != StatusCode::OK) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                      "Caution light update issue");
@@ -195,7 +236,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
     // Check each limit for stick shaker activation conditions
     for (const auto& limit : limits) {
-        if (shouldActivateStickShaker(limit, state)) {
+        if (shouldActivateStickShaker(limit, state, limits)) {
             should_activate = true;
             if (shaker_trigger_limit == nullptr || limit.exceeding) {
                 shaker_trigger_limit = &limit;
@@ -215,7 +256,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
                 case LimitType::MAX_SPEED:
                     // Overspeed with potential stall risk during recovery
-                    if (state.angle_of_attack > 14.0 * 0.7) {
+                    if (hasElevatedAoA(state, limits, 0.7)) {
                         reason = StickShakerReason::OVERSPEED_STALL_RISK;
                         contributing_reasons.push_back(reason);
                         if (primary_reason == StickShakerReason::NONE) {
@@ -226,7 +267,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
                 case LimitType::MAX_BANK_ANGLE:
                     // High bank angle with elevated AoA
-                    if (state.angle_of_attack > 14.0 * 0.6) {
+                    if (hasElevatedAoA(state, limits, 0.6)) {
                         reason = StickShakerReason::HIGH_AOA_BANK_ANGLE;
                         contributing_reasons.push_back(reason);
                         if (primary_reason == StickShakerReason::NONE) {
@@ -237,7 +278,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
 
                 case LimitType::MAX_LOAD_FACTOR:
                     // High load factor with stall risk
-                    if (state.angle_of_attack > 14.0 * 0.7) {
+                    if (hasElevatedAoA(state, limits, 0.7)) {
                         reason = StickShakerReason::LOAD_FACTOR_STALL_RISK;
                         contributing_reasons.push_back(reason);
                         if (primary_reason == StickShakerReason::NONE) {
@@ -256,7 +297,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
     size_t critical_limits = std::count_if(limits.begin(), limits.end(),
                                           [](const EnvelopeLimit& l) { return l.exceeding; });
 
-    if (critical_limits >= 2 && state.angle_of_attack > 14.0 * 0.6) {
+    if (critical_limits >= 2 && hasElevatedAoA(state, limits, 0.6)) {
         should_activate = true;
         if (primary_reason == StickShakerReason::NONE) {
             primary_reason = StickShakerReason::MULTIPLE_ENVELOPE_LIMITS;
@@ -398,7 +439,8 @@ StatusCode FEPWarningCoordinator::updateCautionLights(const std::vector<Envelope
 }
 
 StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
-    const std::vector<EnvelopeLimit>& limits) {
+    const std::vector<EnvelopeLimit>& limits,
+    const AircraftState* state) {
 
     if (!external_warning_) {
         return StatusCode::NOT_INITIALIZED;
@@ -417,6 +459,11 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
 
     // Check each limit for caution light activation
     for (const auto& limit : limits) {
+        if (limit.type == LimitType::MAX_AOA && state != nullptr &&
+            (!hasValidAoA(*state) || !isUsableAoALimit(limit))) {
+            continue;
+        }
+
         if (limit.exceeding) {
             // Red warning conditions
             should_activate_master_warning = true;
@@ -815,30 +862,28 @@ FEPWarningType FEPWarningCoordinator::determineWarningType(const EnvelopeLimit& 
 }
 
 bool FEPWarningCoordinator::shouldActivateStickShaker(const EnvelopeLimit& limit,
-                                                     const AircraftState& state) const {
+                                                     const AircraftState& state,
+                                                     const std::vector<EnvelopeLimit>& limits) const {
     // Primary stick shaker activation: Approaching or exceeding stall AoA
-    if (limit.type == LimitType::MAX_AOA && (limit.approaching || limit.exceeding)) {
+    if (limit.type == LimitType::MAX_AOA && hasValidAoA(state) &&
+        isUsableAoALimit(limit) && (limit.approaching || limit.exceeding)) {
         return true;
     }
 
     // Secondary activation: High AoA during other envelope exceedances
-    bool high_aoa = (state.angle_of_attack > 14.0 * 0.6);
+    if (limit.type == LimitType::MAX_SPEED && limit.exceeding &&
+        hasElevatedAoA(state, limits, 0.7)) {
+        return true;
+    }
 
-    if (high_aoa) {
-        // During overspeed with potential stall risk in recovery
-        if (limit.type == LimitType::MAX_SPEED && limit.exceeding) {
-            return true;
-        }
+    if (limit.type == LimitType::MAX_BANK_ANGLE && limit.exceeding &&
+        hasElevatedAoA(state, limits, 0.6)) {
+        return true;
+    }
 
-        // During excessive bank angle with stall risk
-        if (limit.type == LimitType::MAX_BANK_ANGLE && limit.exceeding) {
-            return true;
-        }
-
-        // During high load factor with stall risk
-        if (limit.type == LimitType::MAX_LOAD_FACTOR && limit.exceeding) {
-            return true;
-        }
+    if (limit.type == LimitType::MAX_LOAD_FACTOR && limit.exceeding &&
+        hasElevatedAoA(state, limits, 0.7)) {
+        return true;
     }
 
     return false;
@@ -850,10 +895,9 @@ StickShakerReason FEPWarningCoordinator::determineStickShakerReason(
 
     // Find the most critical reason
     for (const auto& limit : limits) {
-        if (limit.exceeding) {
-            if (limit.type == LimitType::MAX_AOA) {
-                return StickShakerReason::STALL_WARNING;
-            }
+        if (limit.exceeding && limit.type == LimitType::MAX_AOA &&
+            hasValidAoA(state) && isUsableAoALimit(limit)) {
+            return StickShakerReason::STALL_WARNING;
         }
     }
 
@@ -861,22 +905,32 @@ StickShakerReason FEPWarningCoordinator::determineStickShakerReason(
     size_t critical_limits = std::count_if(limits.begin(), limits.end(),
                                           [](const EnvelopeLimit& l) { return l.exceeding; });
 
-    if (critical_limits >= 2) {
+    if (critical_limits >= 2 && hasElevatedAoA(state, limits, 0.6)) {
         return StickShakerReason::MULTIPLE_ENVELOPE_LIMITS;
     }
 
     for (const auto& limit : limits) {
-        if (limit.exceeding && state.angle_of_attack > 14.0 * 0.6) {
-            switch (limit.type) {
-                case LimitType::MAX_SPEED:
+        if (!limit.exceeding) {
+            continue;
+        }
+        switch (limit.type) {
+            case LimitType::MAX_SPEED:
+                if (hasElevatedAoA(state, limits, 0.7)) {
                     return StickShakerReason::OVERSPEED_STALL_RISK;
-                case LimitType::MAX_BANK_ANGLE:
+                }
+                break;
+            case LimitType::MAX_BANK_ANGLE:
+                if (hasElevatedAoA(state, limits, 0.6)) {
                     return StickShakerReason::HIGH_AOA_BANK_ANGLE;
-                case LimitType::MAX_LOAD_FACTOR:
+                }
+                break;
+            case LimitType::MAX_LOAD_FACTOR:
+                if (hasElevatedAoA(state, limits, 0.7)) {
                     return StickShakerReason::LOAD_FACTOR_STALL_RISK;
-                default:
-                    break;
-            }
+                }
+                break;
+            default:
+                break;
         }
     }
 
@@ -891,7 +945,7 @@ double FEPWarningCoordinator::calculateStickShakerIntensity(
 
     // Calculate intensity based on how far into the warning/protection zone we are
     for (const auto& limit : limits) {
-        if (!shouldActivateStickShaker(limit, state)) {
+        if (!shouldActivateStickShaker(limit, state, limits)) {
             continue;
         }
 

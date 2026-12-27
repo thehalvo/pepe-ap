@@ -19,6 +19,7 @@ class FlightControlComputer;
 class SensorInterface;
 class SensorVotingAlgorithms;
 struct AircraftStatePublication;
+class FEPRedundantMonitoringChannels;
 }
 
 namespace avionics {
@@ -303,6 +304,20 @@ public:
     StatusCode disconnectSensorInterface();
 
     /**
+     * @brief Connect direct per bus monitoring independent of FCC scheduling
+     *
+     * The monitor is held weakly. Each configured bus source maps to one
+     * channel and validated critical words update only that channel.
+     */
+    StatusCode connectFEPMonitoring(
+        const std::shared_ptr<ap::FEPRedundantMonitoringChannels>& monitoring);
+
+    /**
+     * @brief Disconnect the direct FEP monitoring path
+     */
+    void disconnectFEPMonitoring();
+
+    /**
      * Check whether a sensor interface is connected.
      *
      * @return True when the connected sensor interface still exists
@@ -503,6 +518,9 @@ private:
     double getCurrentUpdateRateHzLocked(ap::TimePoint now) const;
     void checkComplianceStatus();
     bool isWordValid(const ARINC429Word& word) const;
+    void processFEPMonitoringWord(const std::string& interface_name,
+                                  const ARINC429Word& word,
+                                  bool source_valid);
     ap::SensorData assembleSensorData() const;
     SensorDataMapping fuseSensorMappingsLocked(
         const std::vector<std::string>& source_ids = {}) const;
@@ -527,6 +545,10 @@ private:
     static bool isAHRSLabel(uint8_t label);
     static bool isNavigationLabel(uint8_t label);
     static bool isCriticalLabel(uint8_t label);
+
+    mutable std::mutex fep_monitoring_mutex_;
+    std::weak_ptr<ap::FEPRedundantMonitoringChannels> fep_monitoring_;
+    std::unordered_map<std::string, int> fep_monitoring_channels_;
 };
 
 /**

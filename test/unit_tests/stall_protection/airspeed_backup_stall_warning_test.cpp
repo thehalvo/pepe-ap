@@ -170,6 +170,50 @@ TEST_F(AirspeedBackupStallWarningTest, SeverityThresholdsRemainReachable) {
     EXPECT_EQ(sps_->getState(), StallProtectionState::STALL_WARNING);
 }
 
+TEST_F(AirspeedBackupStallWarningTest, BackupUsesSharedFlapAndGearStallSpeed) {
+    AircraftState state = createAoAFailedState();
+    state.altitude = 10000.0;
+    state.weight_kg = config_.mass_kg;
+    state.weight = config_.mass_kg;
+    state.center_of_gravity_pct = 25.0;
+    state.flap_position_deg = 20.0;
+    state.gear_extended = true;
+
+    FlightEnvelopeCalculator calculator(config_);
+    ASSERT_EQ(calculator.initialize(), StatusCode::SUCCESS);
+    const double shared_stall_speed = calculator.calculateLimits(state).vstall_current;
+    ASSERT_GT(shared_stall_speed, 45.0);
+    state.airspeed = shared_stall_speed - 6.0;
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALL_PROTECTION);
+}
+
+TEST_F(AirspeedBackupStallWarningTest, BackupRetainsIceAndMeasuredLoadMargins) {
+    AircraftState state = createAoAFailedState();
+    state.altitude = 10000.0;
+    state.weight_kg = config_.mass_kg;
+    state.weight = config_.mass_kg;
+    state.center_of_gravity_pct = 25.0;
+
+    FlightEnvelopeCalculator calculator(config_);
+    ASSERT_EQ(calculator.initialize(), StatusCode::SUCCESS);
+    const double shared_stall_speed = calculator.calculateLimits(state).vstall_current;
+    state.airspeed = shared_stall_speed + 6.0;
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALL_WARNING);
+
+    sps_->setIceContaminationFactor(1.0);
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALLED);
+
+    sps_->setIceContaminationFactor(0.0);
+    state.nz = 4.0;
+    state.load_factor_g = 4.0;
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+    EXPECT_EQ(sps_->getState(), StallProtectionState::STALLED);
+}
+
 TEST_F(AirspeedBackupStallWarningTest, BelowMinimumBackupAirspeedPreservesState) {
     AircraftState state = createAoAFailedState();
     state.airspeed = 50.0;

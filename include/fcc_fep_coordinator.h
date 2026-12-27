@@ -145,7 +145,8 @@ public:
      */
     ControlCommands coordinate(
         const ControlCommands& fcc_commands,
-        const AircraftState& state);
+        const AircraftState& state,
+        FEPCommandDecision* decision = nullptr);
 
     /**
      * @brief Get current coordination state
@@ -197,12 +198,8 @@ private:
         const ControlCommands& fep_cmds,
         double blend_factor);
 
-    /**
-     * @brief Update authority allocation
-     * @param state Current aircraft state
-     * @param fep_status FEP protection status
-     */
-    void updateAuthorityAllocation(const ProtectionStatus& fep_status);
+    void updateAuthorityAllocation(const ProtectionStatus& fep_status,
+                                   const std::vector<EnvelopeLimit>& limits);
 
     /**
      * @brief Apply smooth transitions

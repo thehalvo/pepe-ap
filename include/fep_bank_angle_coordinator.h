@@ -202,7 +202,7 @@ public:
 
 private:
     // Configuration
-    const AircraftConfiguration& aircraft_config_;
+    const AircraftConfiguration aircraft_config_;
     double normal_bank_limit_;
     double stall_bank_limit_;
     double overspeed_bank_limit_;

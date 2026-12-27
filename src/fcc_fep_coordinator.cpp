@@ -40,14 +40,9 @@ ProtectionStatus getMostSevereProtection(
     return selected;
 }
 
-double getMinimumEnvelopeMarginPercent(
-    const std::shared_ptr<FlightEnvelopeProtection>& fep) {
-    if (!fep) {
-        return 100.0;
-    }
-
+double getMinimumEnvelopeMarginPercent(const std::vector<EnvelopeLimit>& limits) {
     double minimum_margin = 100.0;
-    for (const auto& limit : fep->getLimits()) {
+    for (const auto& limit : limits) {
         const double span = std::abs(limit.hard_limit - limit.soft_limit);
         double margin = 100.0;
         if (limit.exceeding) {
@@ -179,7 +174,7 @@ std::map<std::string, double> FEPCoordinator::getCoordinationState() const {
 
     const auto status = getMostSevereProtection(fep_);
     state["fep_active"] = status.active ? 1.0 : 0.0;
-    state["fep_margin_percent"] = getMinimumEnvelopeMarginPercent(fep_);
+    state["fep_margin_percent"] = fep_ ? getMinimumEnvelopeMarginPercent(fep_->getLimits()) : 100.0;
     state["fep_priority"] = static_cast<double>(status.priority);
 
     return state;
@@ -267,7 +262,8 @@ bool FCCFEPCoordinationModule::isConfiguredFor(
 
 ControlCommands FCCFEPCoordinationModule::coordinate(
     const ControlCommands& fcc_commands,
-    const AircraftState& state) {
+    const AircraftState& state,
+    FEPCommandDecision* decision) {
 
     AP_REQUIREMENT_TRACE("FR-FEP-06",
         "Blend FEP protected commands and reduce FCC authority for envelope hazards");
@@ -275,9 +271,17 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     auto start_time = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
-    const bool fep_enabled = fep_ && fep_->isEnabled();
-    const auto fep_commands = fep_enabled ? fep_->protectCommands(fcc_commands) : fcc_commands;
-    ProtectionStatus fep_status = getMostSevereProtection(fep_);
+    FEPCommandDecision local;
+    auto& evaluation = decision ? *decision : local;
+    if (fep_) {
+        evaluation = fep_->evaluateCommand(fcc_commands);
+    } else {
+        evaluation = {};
+        evaluation.commands = fcc_commands;
+    }
+    const bool fep_enabled = evaluation.enabled;
+    const auto& fep_commands = evaluation.commands;
+    ProtectionStatus fep_status = evaluation.highest_priority;
 
     if (fep_enabled && surfaceCommandsChanged(fcc_commands, fep_commands)) {
         fep_status.active = true;
@@ -295,7 +299,7 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     current_state_.fep_commanded = fep_commands;
     current_state_.active_protection = fep_status;
     if (fep_enabled) {
-        updateAuthorityAllocation(fep_status);
+        updateAuthorityAllocation(fep_status, evaluation.limits);
     } else {
         current_state_.fep_override_active = false;
         current_state_.fep_command_authority = 0.0;
@@ -476,7 +480,7 @@ ControlCommands FCCFEPCoordinationModule::blendCommands(
 }
 
 void FCCFEPCoordinationModule::updateAuthorityAllocation(
-    const ProtectionStatus& fep_status) {
+    const ProtectionStatus& fep_status, const std::vector<EnvelopeLimit>& limits) {
 
     bool was_override_active = current_state_.fep_override_active;
 
@@ -491,10 +495,12 @@ void FCCFEPCoordinationModule::updateAuthorityAllocation(
             metrics_.fep_overrides++;
         }
     } else if (current_state_.fep_override_active) {
-        const double margin_percent = getMinimumEnvelopeMarginPercent(fep_);
+        const double margin_percent = getMinimumEnvelopeMarginPercent(limits);
         const double deactivation_margin_percent =
             (1.0 - config_.fep_deactivation_threshold) * 100.0;
-        if (margin_percent >= deactivation_margin_percent || !fep_->isProtectionActive()) {
+        const bool active = std::any_of(limits.begin(), limits.end(),
+            [](const auto& limit) { return limit.approaching || limit.exceeding; });
+        if (margin_percent >= deactivation_margin_percent || !active) {
             // Deactivate FEP override
             current_state_.fep_override_active = false;
             auto now = std::chrono::steady_clock::now();
@@ -522,11 +528,9 @@ void FCCFEPCoordinationModule::updateAuthorityAllocation(
     }
 
     current_state_.violated_limits.clear();
-    if (fep_) {
-        for (const auto& limit : fep_->getLimits()) {
-            if (limit.approaching || limit.exceeding) {
-                current_state_.violated_limits.push_back(limit.type);
-            }
+    for (const auto& limit : limits) {
+        if (limit.approaching || limit.exceeding) {
+            current_state_.violated_limits.push_back(limit.type);
         }
     }
 }

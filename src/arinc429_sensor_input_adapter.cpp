@@ -10,6 +10,7 @@
 #include "sensor_sample_validation.h"
 #include "sensor_coordinate_transform.h"
 #include "aircraft_state_publisher.h"
+#include "fep_redundant_monitoring_channels.h"
 #include "logger.h"
 #include <algorithm>
 #include <array>
@@ -38,7 +39,6 @@ namespace Configuration = ap::arinc429_aircraft_configuration;
 
 constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
 constexpr double METERS_PER_SECOND_PER_FOOT_PER_MINUTE = 0.3048 / 60.0;
-constexpr double NORMAL_ACCELERATION_DISAGREEMENT_TOLERANCE_G = 0.1;
 
 bool isNormalAccelerationLabel(uint8_t label) {
     return label == ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL ||
@@ -312,6 +312,12 @@ StatusCode ARINC429SensorInputAdapter::initialize() {
         source_sensor_data_.clear();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(fep_monitoring_mutex_);
+        fep_monitoring_channels_.clear();
+        fep_monitoring_.reset();
+    }
+
     initialized_.store(true);
     return StatusCode::OK;
 }
@@ -346,6 +352,12 @@ StatusCode ARINC429SensorInputAdapter::shutdown() {
     {
         std::lock_guard<std::mutex> lock(sensor_data_mutex_);
         source_sensor_data_.clear();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(fep_monitoring_mutex_);
+        fep_monitoring_channels_.clear();
+        fep_monitoring_.reset();
     }
 
     initialized_.store(false);
@@ -387,6 +399,39 @@ StatusCode ARINC429SensorInputAdapter::connectARINC429Interface(
     interfaces_[name] = interface;
 
     {
+        std::lock_guard<std::mutex> monitor_lock(fep_monitoring_mutex_);
+        int channel_id = -1;
+        if (!config_.authoritative_source_priority.empty()) {
+            const auto configured = std::find(
+                config_.authoritative_source_priority.begin(),
+                config_.authoritative_source_priority.end(), name);
+            if (configured != config_.authoritative_source_priority.end()) {
+                const auto index = std::distance(
+                    config_.authoritative_source_priority.begin(), configured);
+                if (index < 3) {
+                    channel_id = static_cast<int>(index);
+                }
+            }
+        } else {
+            for (int candidate = 0; candidate < 3; ++candidate) {
+                const bool already_bound = std::any_of(
+                    fep_monitoring_channels_.begin(),
+                    fep_monitoring_channels_.end(),
+                    [candidate](const auto& entry) {
+                        return entry.second == candidate;
+                    });
+                if (!already_bound) {
+                    channel_id = candidate;
+                    break;
+                }
+            }
+        }
+        if (channel_id >= 0) {
+            fep_monitoring_channels_[name] = channel_id;
+        }
+    }
+
+    {
         std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
         auto& mapping = source_sensor_data_.try_emplace(name).first->second;
         mapping.sensor_data.state.normal_acceleration_valid = false;
@@ -407,6 +452,10 @@ StatusCode ARINC429SensorInputAdapter::disconnectARINC429Interface(const std::st
     unregisterLabelHandlers(it->second.get());
 
     interfaces_.erase(it);
+    {
+        std::lock_guard<std::mutex> monitor_lock(fep_monitoring_mutex_);
+        fep_monitoring_channels_.erase(name);
+    }
     {
         std::lock_guard<std::mutex> data_lock(sensor_data_mutex_);
         source_sensor_data_.erase(name);
@@ -530,6 +579,57 @@ StatusCode ARINC429SensorInputAdapter::disconnectSensorInterface() {
     ++connection_revision_;
     validated_acquisition_.reset();
     return StatusCode::OK;
+}
+
+StatusCode ARINC429SensorInputAdapter::connectFEPMonitoring(
+    const std::shared_ptr<ap::FEPRedundantMonitoringChannels>& monitoring) {
+    if (!monitoring) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    std::vector<std::pair<std::string, int>> source_bindings;
+    {
+        std::lock_guard<std::mutex> lock(fep_monitoring_mutex_);
+        source_bindings.reserve(fep_monitoring_channels_.size());
+        for (const auto& binding : fep_monitoring_channels_) {
+            if (binding.second >= 0 &&
+                static_cast<size_t>(binding.second) < monitoring->getChannelCount()) {
+                source_bindings.push_back(binding);
+            }
+        }
+    }
+
+    std::unordered_map<int, std::string> unique_channels;
+    for (const auto& [source_id, channel_id] : source_bindings) {
+        const auto inserted = unique_channels.emplace(channel_id, source_id);
+        if (!inserted.second && inserted.first->second != source_id) {
+            return StatusCode::ERROR_INVALID_PARAMETER;
+        }
+    }
+    if (unique_channels.size() != monitoring->getChannelCount()) {
+        return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+    }
+    for (size_t channel_id = 0; channel_id < monitoring->getChannelCount(); ++channel_id) {
+        if (unique_channels.find(static_cast<int>(channel_id)) == unique_channels.end()) {
+            return StatusCode::ERROR_INSUFFICIENT_REDUNDANCY;
+        }
+    }
+    for (const auto& [channel_id, source_id] : unique_channels) {
+        const StatusCode status = monitoring->bindChannelSourceIdentity(
+            channel_id, source_id);
+        if (status != StatusCode::OK) {
+            return status;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(fep_monitoring_mutex_);
+    fep_monitoring_ = monitoring;
+    return StatusCode::OK;
+}
+
+void ARINC429SensorInputAdapter::disconnectFEPMonitoring() {
+    std::lock_guard<std::mutex> lock(fep_monitoring_mutex_);
+    fep_monitoring_.reset();
 }
 
 bool ARINC429SensorInputAdapter::isSensorInterfaceConnected() const {
@@ -1236,6 +1336,7 @@ void ARINC429SensorInputAdapter::processReceivedWord(
         const bool parity_error = !word.validateParity();
         if ((test_or_fault || invalid_normal_acceleration) &&
             !invalid_time && !parity_error) {
+            processFEPMonitoringWord(interface_name, word, false);
             invalidateSensorComponentForInvalidWord(interface_name, word);
         }
         std::lock_guard<std::mutex> lock(stats_mutex_);
@@ -1251,8 +1352,70 @@ void ARINC429SensorInputAdapter::processReceivedWord(
     uint8_t label = word.getLabel();
     total_words_received_.fetch_add(1);
 
+    processFEPMonitoringWord(interface_name, word, true);
     updateLabelStatistics(static_cast<ARINC429Label>(label), word);
     updateSensorDataFromWord(interface_name, word);
+}
+
+void ARINC429SensorInputAdapter::processFEPMonitoringWord(
+    const std::string& interface_name, const ARINC429Word& word,
+    bool source_valid) {
+    std::shared_ptr<ap::FEPRedundantMonitoringChannels> monitoring;
+    int channel_id = -1;
+    {
+        std::lock_guard<std::mutex> lock(fep_monitoring_mutex_);
+        const auto channel = fep_monitoring_channels_.find(interface_name);
+        if (channel == fep_monitoring_channels_.end()) {
+            return;
+        }
+        channel_id = channel->second;
+        monitoring = fep_monitoring_.lock();
+    }
+    if (!monitoring || channel_id < 0 ||
+        static_cast<size_t>(channel_id) >= monitoring->getChannelCount()) {
+        return;
+    }
+
+    ap::EnvelopeParameterType type;
+    double value = 0.0;
+    switch (word.getLabel()) {
+        case static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED):
+            type = ap::EnvelopeParameterType::AIRSPEED;
+            if (source_valid) value = arinc429_utils::decodeAirspeed(word);
+            break;
+        case static_cast<uint8_t>(ARINC429Label::ANGLE_OF_ATTACK):
+            type = ap::EnvelopeParameterType::AOA;
+            if (source_valid) value = arinc429_utils::decodeAngleOfAttack(word);
+            break;
+        case static_cast<uint8_t>(ARINC429Label::ROLL_ANGLE):
+            type = ap::EnvelopeParameterType::BANK_ANGLE;
+            if (source_valid) value = arinc429_utils::decodeAttitude(word);
+            break;
+        case static_cast<uint8_t>(ARINC429Label::PITCH_ANGLE):
+            type = ap::EnvelopeParameterType::PITCH_ANGLE;
+            if (source_valid) value = arinc429_utils::decodeAttitude(word);
+            break;
+        case ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL:
+        case static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL):
+            type = ap::EnvelopeParameterType::LOAD_FACTOR;
+            if (source_valid) {
+                value = ap::arinc429_ins_gps_utils::decodeAcceleration(word.getData());
+            }
+            break;
+        default:
+            return;
+    }
+
+    const StatusCode status = source_valid
+        ? monitoring->updateChannelMeasurement(
+              channel_id, type, value, word.timestamp, interface_name, true)
+        : monitoring->invalidateChannelMeasurement(
+              channel_id, type, word.timestamp, interface_name);
+    if (status != StatusCode::OK && status != StatusCode::ERROR_SENSOR_FAILURE &&
+        status != StatusCode::ERROR_INVALID_PARAMETER) {
+        AP_LOG_WARNING(ap::Subsystem::ENVELOPE_PROTECTION,
+                       "Direct FEP monitoring rejected ARINC source " + interface_name);
+    }
 }
 
 void ARINC429SensorInputAdapter::invalidateSensorComponentForInvalidWord(
@@ -2960,7 +3123,7 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
             return source.normal_acceleration_timestamp;
         },
         "normal_acceleration",
-        NORMAL_ACCELERATION_DISAGREEMENT_TOLERANCE_G);
+        ap::SensorDisagreementLimits::normal_load_g);
     apply_quality(normal_acceleration);
     if (normal_acceleration.valid) {
         fused.sensor_data.state.nz = normal_acceleration.value;
@@ -3525,7 +3688,12 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
         sensor_data.fusion_metadata.contributing_sources.clear();
     }
 
-    if (fcc && fep_source_activity) {
+    bool direct_fep_monitoring_bound = false;
+    {
+        std::lock_guard<std::mutex> lock(fep_monitoring_mutex_);
+        direct_fep_monitoring_bound = !fep_monitoring_.expired();
+    }
+    if (fcc && fep_source_activity && !direct_fep_monitoring_bound) {
         const ap::StatusCode fep_status =
             fcc->updateFEPRedundantMonitoring(fep_channel_states);
         if (fep_status != ap::StatusCode::OK &&

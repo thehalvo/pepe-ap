@@ -13,6 +13,7 @@
 #include "fep_redundant_monitoring_channels.h"
 #include "flight_envelope_protection.h"
 #include "aircraft_configuration.h"
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <thread>
@@ -121,6 +122,31 @@ TEST_F(FEPRedundantMonitoringChannelsTest, LoadFactorMeasurementPreservesZeroG) 
     EXPECT_DOUBLE_EQ(measurement.value, 0.0);
 }
 
+TEST_F(FEPRedundantMonitoringChannelsTest, RepeatedStateCannotRefreshRejectedReadings) {
+    RecordProperty("requirements", "SR-FEP-04 SR-FEP-06");
+    FEPMonitoringChannel channel(0, config_);
+    ASSERT_EQ(channel.initialize(), StatusCode::OK);
+    auto state = createNominalState(210.0, 19.0);
+    state.sensor_status.any_aoa_valid = false;
+    state.sensor_status.all_aoa_invalid = true;
+    state.nz = 7.0;
+    state.attitude.pitch = 95.0;
+    ASSERT_EQ(channel.update(state), StatusCode::OK);
+    ASSERT_EQ(channel.update(state), StatusCode::OK);
+    EXPECT_FALSE(channel.getMeasurement(EnvelopeParameterType::AOA).valid);
+    EXPECT_FALSE(channel.getMeasurement(EnvelopeParameterType::LOAD_FACTOR).valid);
+    EXPECT_FALSE(channel.getMeasurement(EnvelopeParameterType::PITCH_ANGLE).valid);
+    const auto first_speed = channel.getMeasurement(EnvelopeParameterType::AIRSPEED);
+    ASSERT_TRUE(first_speed.valid);
+    EXPECT_EQ(first_speed.timestamp, state.timestamp);
+    state.airspeed = 360.0;
+    state.oldest_contributing_sample = state.timestamp - std::chrono::milliseconds(51);
+    EXPECT_EQ(channel.update(state), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_DOUBLE_EQ(channel.getMeasurement(EnvelopeParameterType::AIRSPEED).value, 210.0);
+    channel.markFailed("Invalid source");
+    EXPECT_FALSE(channel.getMeasurement(EnvelopeParameterType::AIRSPEED).valid);
+}
+
 TEST_F(FEPRedundantMonitoringChannelsTest, LoadFactorMeasurementSupportsLegacyField) {
     RecordProperty("requirements", "PR-FEP-05 SR-FEP-04");
     FEPMonitoringChannel channel(0, config_);
@@ -133,6 +159,127 @@ TEST_F(FEPRedundantMonitoringChannelsTest, LoadFactorMeasurementSupportsLegacyFi
     const auto measurement = channel.getMeasurement(EnvelopeParameterType::LOAD_FACTOR);
     ASSERT_TRUE(measurement.valid);
     EXPECT_DOUBLE_EQ(measurement.value, 2.25);
+}
+
+TEST_F(FEPRedundantMonitoringChannelsTest,
+       IndependentParameterSamplesExposeLimitAndSourceStatus) {
+    RedundantMonitoringConfig config;
+    config.num_channels = 2;
+    config.min_channels_for_protection = 1;
+    FEPRedundantMonitoringChannels monitoring(config_, config);
+    ASSERT_EQ(monitoring.initialize(), StatusCode::OK);
+    ASSERT_EQ(monitoring.bindChannelSourceIdentity(0, "primary_bus"), StatusCode::OK);
+    ASSERT_EQ(monitoring.bindChannelSourceIdentity(1, "secondary_bus"), StatusCode::OK);
+
+    const auto now = std::chrono::steady_clock::now();
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  0, EnvelopeParameterType::AIRSPEED, 356.0, now,
+                  "primary_bus"), StatusCode::OK);
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  1, EnvelopeParameterType::AIRSPEED, 350.0, now,
+                  "secondary_bus"), StatusCode::OK);
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  0, EnvelopeParameterType::AOA, 11.0, now,
+                  "primary_bus"), StatusCode::OK);
+
+    EXPECT_EQ(monitoring.updateChannelMeasurement(
+                  0, EnvelopeParameterType::AOA, 5.0,
+                  now + std::chrono::milliseconds(1), "secondary_bus"),
+              StatusCode::ERROR_INVALID_PARAMETER);
+
+    const auto observations = monitoring.getEnvelopeLimitObservations();
+    ASSERT_EQ(observations.size(), 10U);
+    const auto find_observation = [&observations](
+                                      int channel_id,
+                                      EnvelopeParameterType type) -> const EnvelopeLimitObservation* {
+        const auto found = std::find_if(
+            observations.begin(), observations.end(),
+            [channel_id, type](const EnvelopeLimitObservation& item) {
+                return item.channel_id == channel_id && item.parameter_type == type;
+            });
+        return found == observations.end() ? nullptr : &*found;
+    };
+
+    const auto* primary_speed = find_observation(0, EnvelopeParameterType::AIRSPEED);
+    ASSERT_NE(primary_speed, nullptr);
+    EXPECT_EQ(primary_speed->source_sensor_id, "primary_bus");
+    EXPECT_TRUE(primary_speed->measurement_received);
+    EXPECT_TRUE(primary_speed->measurement_valid);
+    EXPECT_TRUE(primary_speed->hard_limit_exceeded);
+    EXPECT_TRUE(primary_speed->conflicting);
+
+    const auto* secondary_speed = find_observation(1, EnvelopeParameterType::AIRSPEED);
+    ASSERT_NE(secondary_speed, nullptr);
+    EXPECT_TRUE(secondary_speed->measurement_valid);
+    EXPECT_FALSE(secondary_speed->hard_limit_exceeded);
+    EXPECT_TRUE(secondary_speed->conflicting);
+
+    const auto alerts = monitoring.getCriticalEnvelopeAlerts();
+    ASSERT_EQ(alerts.size(), 2U);
+    for (const auto& alert : alerts) {
+        EXPECT_FALSE(alert.lower_limit);
+        EXPECT_EQ(alert.source_sensor_id, "primary_bus");
+    }
+
+    ASSERT_EQ(monitoring.invalidateChannelMeasurement(
+                  0, EnvelopeParameterType::AOA,
+                  std::chrono::steady_clock::now(), "primary_bus"),
+              StatusCode::OK);
+    const auto updated_observations = monitoring.getEnvelopeLimitObservations();
+    const auto invalid_primary_aoa = std::find_if(
+        updated_observations.begin(), updated_observations.end(),
+        [](const EnvelopeLimitObservation& item) {
+            return item.channel_id == 0 && item.parameter_type == EnvelopeParameterType::AOA;
+        });
+    ASSERT_NE(invalid_primary_aoa, updated_observations.end());
+    EXPECT_TRUE(invalid_primary_aoa->measurement_received);
+    EXPECT_FALSE(invalid_primary_aoa->measurement_valid);
+    EXPECT_EQ(monitoring.getChannelHealth(0).status,
+              MonitoringChannelStatus::ACTIVE);
+}
+
+TEST_F(FEPRedundantMonitoringChannelsTest,
+       IndependentAlertsUseStrictSignedLimitCrossings) {
+    RedundantMonitoringConfig config;
+    config.num_channels = 2;
+    config.min_channels_for_protection = 1;
+    FEPRedundantMonitoringChannels monitoring(config_, config);
+    ASSERT_EQ(monitoring.initialize(), StatusCode::OK);
+    ASSERT_EQ(monitoring.bindChannelSourceIdentity(0, "primary_bus"), StatusCode::OK);
+    ASSERT_EQ(monitoring.bindChannelSourceIdentity(1, "secondary_bus"), StatusCode::OK);
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto& limits = config_.envelope_limits;
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  0, EnvelopeParameterType::AIRSPEED,
+                  limits.min_speed_knots.hard_limit, now, "primary_bus"),
+              StatusCode::OK);
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  0, EnvelopeParameterType::BANK_ANGLE,
+                  -limits.max_bank_angle_deg.hard_limit, now, "primary_bus"),
+              StatusCode::OK);
+    EXPECT_TRUE(monitoring.getCriticalEnvelopeAlerts().empty());
+
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  1, EnvelopeParameterType::AIRSPEED,
+                  limits.min_speed_knots.hard_limit - 1.0,
+                  now, "secondary_bus"), StatusCode::OK);
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  1, EnvelopeParameterType::BANK_ANGLE,
+                  -limits.max_bank_angle_deg.hard_limit - 1.0,
+                  now, "secondary_bus"), StatusCode::OK);
+    ASSERT_EQ(monitoring.updateChannelMeasurement(
+                  1, EnvelopeParameterType::PITCH_ANGLE,
+                  -limits.max_pitch_down_deg.hard_limit - 1.0,
+                  now, "secondary_bus"), StatusCode::OK);
+
+    const auto alerts = monitoring.getCriticalEnvelopeAlerts();
+    ASSERT_EQ(alerts.size(), 3U);
+    for (const auto& alert : alerts) {
+        EXPECT_TRUE(alert.lower_limit);
+        EXPECT_EQ(alert.channel_id, 1);
+        EXPECT_EQ(alert.source_sensor_id, "secondary_bus");
+    }
 }
 
 TEST_F(FEPRedundantMonitoringChannelsTest, VotedAirspeedMatchesInputWithAgreement) {
@@ -555,6 +702,37 @@ TEST_F(FEPRedundantMonitoringChannelsTest,
     EXPECT_EQ(monitoring->getChannelHealth(1).status,
               MonitoringChannelStatus::ACTIVE);
     EXPECT_NEAR(monitoring->getVotedAirspeed(), 250.0, 1.0);
+}
+
+TEST_F(FEPRedundantMonitoringChannelsTest, DirectMonitorVotesCannotReplaceValidatedControlInputs) {
+    RecordProperty("requirements", "SR-FEP-04 SR-FEP-05 DR-FEP-04");
+    StandardFEP fep(config_);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    fep.setRedundantMonitoringEnabled(true);
+    auto monitors = fep.getRedundantMonitoringHandle();
+    ASSERT_NE(monitors, nullptr);
+    const auto now = std::chrono::steady_clock::now();
+    for (int channel : {0, 1}) {
+        const auto source = std::to_string(channel);
+        ASSERT_EQ(monitors->bindChannelSourceIdentity(channel, source), StatusCode::OK);
+        ASSERT_EQ(monitors->updateChannelMeasurement(
+                      channel, EnvelopeParameterType::AOA, 18.0, now, source),
+                  StatusCode::OK);
+    }
+    const auto vote = monitors->getVotedMeasurement(EnvelopeParameterType::AOA);
+    ASSERT_TRUE(vote.valid);
+    EXPECT_TRUE(vote.monitoring_only);
+    EXPECT_DOUBLE_EQ(vote.voted_value, 18.0);
+    ASSERT_EQ(monitors->getCriticalEnvelopeAlerts().size(), 2U);
+    const auto accepted = createNominalState(250.0, 2.0);
+    ASSERT_EQ(fep.update(accepted), StatusCode::OK);
+    EXPECT_FALSE(fep.getProtectionStatus(LimitType::MAX_AOA).active);
+    const auto limits = fep.getLimits();
+    const auto upper = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+        return limit.type == LimitType::MAX_AOA;
+    });
+    ASSERT_NE(upper, limits.end());
+    EXPECT_DOUBLE_EQ(upper->current_value, accepted.angle_of_attack);
 }
 
 TEST_F(FEPRedundantMonitoringChannelsTest, HandlesExtremeValues) {

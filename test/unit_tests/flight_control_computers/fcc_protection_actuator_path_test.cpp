@@ -1015,6 +1015,62 @@ TEST(FCCProtectionActuatorPathTest, FEPDeliveryTimingKeepsOriginAcrossFailureAnd
     EXPECT_EQ(fep.getInterventionTimingEvidence().delivered_events, 2U);
 }
 
+TEST(FCCProtectionActuatorPathTest, NewObservationDuringArbitrationCannotClaimAnEarlierDelivery) {
+    RecordProperty("requirements", "DR-FEP-04 PR-FEP-01 IR-FEP-02");
+    class UpdatingSPS final : public StandardSPS {
+    public:
+        UpdatingSPS(const AircraftConfiguration& config, StandardFEP& fep)
+            : StandardSPS(config), fep_(fep) {}
+
+        ControlCommands protectCommands(const ControlCommands& request) override {
+            for (const double aoa : {3.0, 21.0}) {
+                auto next = createAoAProtectionSample(aoa).state;
+                next.airspeed = 250.0;
+                EXPECT_EQ(fep_.update(next), StatusCode::OK);
+            }
+            return request;
+        }
+
+    private:
+        StandardFEP& fep_;
+    };
+
+    const AircraftConfiguration config;
+    for (const bool coordinated : {false, true}) {
+        SCOPED_TRACE(coordinated);
+        auto fep = std::make_shared<StandardFEP>(config);
+        ASSERT_EQ(fep->initialize(), StatusCode::OK);
+        auto state = createAoAProtectionSample(21.0).state;
+        state.airspeed = 250.0;
+        ASSERT_EQ(fep->update(state), StatusCode::OK);
+        constexpr auto index = static_cast<size_t>(LimitType::MAX_AOA);
+        const auto event = fep->getInterventionTimingEvidence().latest_by_limit[index].event_id;
+        ASSERT_NE(event, 0U);
+
+        auto fcc = std::make_shared<FlightControlComputer>(50.0);
+        auto coordinator = createFCCFEPCoordinator(
+            fcc, fep, std::make_shared<CrossSystemCoordinationFramework>());
+        ASSERT_NE(coordinator, nullptr);
+        ASSERT_EQ(coordinator->initialize(), StatusCode::SUCCESS);
+        UpdatingSPS sps(config, *fep);
+        ASSERT_EQ(sps.initialize(), StatusCode::OK);
+        ControlCommands request;
+        request.valid = true;
+        request.elevator = -0.6;
+        const auto result = ProtectionCommandArbiter{}.arbitrate(
+            request, state, fep.get(), &sps, coordinated ? coordinator.get() : nullptr, true);
+        ASSERT_TRUE(result.command_valid);
+        EXPECT_GT(result.commands.elevator, request.elevator);
+        ASSERT_NE(result.fep_delivery.limit_mask & interventionLimitBit(LimitType::MAX_AOA), 0U);
+        EXPECT_EQ(result.fep_delivery.event_ids[index], event);
+        fep->recordInterventionDeliveryAttempt(
+            result.fep_delivery, std::chrono::steady_clock::now(), true);
+        const auto latest = fep->getInterventionTimingEvidence().latest_by_limit[index];
+        EXPECT_GT(latest.event_id, event);
+        EXPECT_FALSE(latest.delivered);
+    }
+}
+
 TEST(FCCProtectionActuatorPathTest, FEPDeliveryAtBudgetBoundaryIsCompliant) {
     RecordProperty("requirements", "PR-FEP-01 VR-FEP-04");
     AircraftConfiguration config;

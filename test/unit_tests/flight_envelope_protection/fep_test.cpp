@@ -24,8 +24,12 @@
  */
 
 #include "flight_envelope_protection.h"
+#include "aircraft_state_publisher.h"
+#include "flight_envelope_calculator.h"
 #include "fep_display_status_builder.h"
+#include "fep_monitor_warnings.h"
 #include "fep_warning_coordinator.h"
+#include "fep_load_factor_coordinator.h"
 #include "flight_phase_sensor_weighting_adapter.h"
 #include "pitch_authority_reserve_enforcer.h"
 #include "ap_types.h"
@@ -34,6 +38,7 @@
 #include <memory>
 #include <algorithm>
 #include <chrono>
+#include <limits>
 
 namespace ap {
 namespace test {
@@ -183,10 +188,9 @@ TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedProtection) {
     // Check that no protection is active
     EXPECT_FALSE(fep->isProtectionActive());
     
-    // Create descent commands
-    ControlCommands original_cmds = createDescentCommands();
+    // Create a climb command that would further reduce airspeed
+    ControlCommands original_cmds = createClimbCommands();
     
-    // Set the speed below the minimum limit (StandardFEP sets MIN_SPEED.hard_limit = 80.0)
     state.airspeed = 75.0;
     
     // Update with low airspeed state
@@ -198,9 +202,10 @@ TEST_F(FlightEnvelopeProtectionTest, MinimumSpeedProtection) {
     // Apply protection
     ControlCommands protected_cmds = fep->protectCommands(original_cmds);
     
-    // Elevator command should be modified to prevent further descent
-    // For min speed, the FEP limits nose-down input (positive elevator)
-    EXPECT_LT(protected_cmds.elevator, original_cmds.elevator);
+    // Elevator command should be limited to prevent further climb
+    EXPECT_GT(protected_cmds.elevator, original_cmds.elevator);
+    const auto corrective = createDescentCommands();
+    EXPECT_DOUBLE_EQ(fep->protectCommands(corrective).elevator, corrective.elevator);
     
     // Other controls should remain unchanged
     EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
@@ -319,6 +324,44 @@ TEST_F(FlightEnvelopeProtectionTest, DegradedAoAFeedsEnvelopeMonitoring) {
     ASSERT_NE(maximum_aoa, limits.end());
     EXPECT_NEAR(maximum_aoa->current_value, 16.5, 0.001);
     EXPECT_TRUE(maximum_aoa->exceeding);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, DisplayRetainsValidMarginsDuringAoALossAndRecovery) {
+    RecordProperty("requirements", "SR FEP 06, IR FEP 03");
+    FEPDisplayStatusBuilder display(fep.get());
+    auto state = createNormalAircraftState();
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+    ASSERT_TRUE(display.build(state).aoa_margins.data_valid);
+
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.oldest_contributing_sample = state.timestamp;
+    state.angle_of_attack = std::numeric_limits<double>::quiet_NaN();
+    state.sensor_status.aoa_primary_valid = false;
+    state.sensor_status.aoa_secondary_valid = false;
+    state.sensor_status.updateAggregateStatus();
+    state.attitude.pitch = 7.0;
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+    const auto status = display.build(createNormalAircraftState());
+    EXPECT_TRUE(status.data_valid);
+    EXPECT_TRUE(status.speed_margins.data_valid);
+    EXPECT_TRUE(status.attitude_margins.data_valid);
+    EXPECT_DOUBLE_EQ(status.attitude_margins.current_pitch_deg, state.attitude.pitch);
+    EXPECT_FALSE(status.aoa_margins.data_valid);
+    EXPECT_FALSE(status.aoa_margins.aoa_margin.data_valid);
+    EXPECT_TRUE(std::isfinite(status.aoa_margins.aoa_margin.margin_to_soft));
+    EXPECT_TRUE(std::isfinite(status.aoa_margins.stick_shaker_proximity));
+    EXPECT_TRUE(status.degradation_status.aoa_protection_degraded);
+    EXPECT_FALSE(status.degradation_status.using_backup_aoa);
+    EXPECT_EQ(status.degradation_status.active_aoa_sensors, 0);
+    EXPECT_DOUBLE_EQ(status.degradation_status.aoa_confidence, 0.0);
+
+    state = createNormalAircraftState();
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+    const auto restored = display.build(state);
+    EXPECT_TRUE(restored.aoa_margins.data_valid);
+    EXPECT_FALSE(restored.degradation_status.aoa_protection_degraded);
+    EXPECT_GT(restored.degradation_status.aoa_confidence, 0.0);
 }
 
 /**
@@ -596,8 +639,8 @@ TEST_F(FlightEnvelopeProtectionTest, DisablingFEP) {
     // Update with this state
     EXPECT_EQ(fep->update(state), StatusCode::OK);
     
-    // Create descent commands (which would further decrease airspeed)
-    ControlCommands original_cmds = createDescentCommands();
+    // Create a climb command that would further reduce airspeed
+    ControlCommands original_cmds = createClimbCommands();
     
     // Apply protection with FEP enabled
     ControlCommands protected_cmds_enabled = fep->protectCommands(original_cmds);
@@ -1418,6 +1461,309 @@ TEST_F(FlightEnvelopeProtectionTest, ProductionNarrowBodyAt190KnotsReportsMinimu
     EXPECT_FALSE(light_state.overspeed_light_active);
     EXPECT_FALSE(light_state.master_caution_active);
     EXPECT_FALSE(light_state.master_warning_active);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, IndependentCrewAlertsRequireFreshUncontestedEvidence) {
+    RecordProperty("requirements", "SR-FEP-04 SR-FEP-05 DR-FEP-04");
+    auto warnings = createWarningSystem();
+    ASSERT_EQ(warnings->initialize(), StatusCode::OK);
+    FEPMonitorWarnings alerts(*warnings);
+    ASSERT_EQ(alerts.initialize(), StatusCode::OK);
+    const AircraftConfiguration config;
+    FEPRedundantMonitoringChannels monitors(config);
+    ASSERT_EQ(monitors.initialize(), StatusCode::OK);
+    ASSERT_EQ(monitors.bindChannelSourceIdentity(0, "primary"), StatusCode::OK);
+    ASSERT_EQ(monitors.bindChannelSourceIdentity(1, "secondary"), StatusCode::OK);
+    constexpr auto speed = EnvelopeParameterType::AIRSPEED;
+    const auto now = std::chrono::steady_clock::now();
+    ASSERT_EQ(monitors.updateChannelMeasurement(1, speed, 90.0, now, "secondary"), StatusCode::OK);
+    ASSERT_EQ(alerts.update(monitors, false), StatusCode::OK);
+    EXPECT_TRUE(warnings->isWarningActive("FEP_MONITOR_UNDERSPEED"));
+    EXPECT_FALSE(warnings->isWarningActive("FEP_MONITOR_OVERSPEED"));
+
+    ASSERT_EQ(monitors.updateChannelMeasurement(0, speed, 250.0, now, "primary"), StatusCode::OK);
+    ASSERT_EQ(alerts.update(monitors, false), StatusCode::OK);
+    EXPECT_TRUE(warnings->isWarningActive("FEP_MONITOR_DISAGREE"));
+    EXPECT_FALSE(warnings->isWarningActive("FEP_MONITOR_UNDERSPEED"));
+
+    ASSERT_EQ(monitors.updateChannelMeasurement(0, EnvelopeParameterType::AOA, 19.0,
+                                               now, "primary"), StatusCode::OK);
+    ASSERT_EQ(alerts.update(monitors, false), StatusCode::OK);
+    EXPECT_TRUE(warnings->isWarningActive("FEP_MONITOR_HIGH_AOA"));
+    ASSERT_EQ(alerts.update(monitors, true), StatusCode::OK);
+    EXPECT_TRUE(warnings->getActiveWarnings().empty());
+}
+
+TEST_F(FlightEnvelopeProtectionTest, ValidatedPublicationUpdatesStayOrderedAndIdempotent) {
+    RecordProperty("requirements", "DR-FEP-04 SR-FEP-06 SR-FEP-05");
+    AircraftConfiguration config;
+    StandardFEP publication_fep(config);
+    ASSERT_EQ(publication_fep.initialize(), StatusCode::OK);
+
+    const auto first_sample_time = std::chrono::steady_clock::now() -
+                                   std::chrono::milliseconds(5);
+    const auto make_publication = [](uint64_t sequence_number,
+                                     TimePoint sample_time,
+                                     double angle_of_attack) {
+        AircraftState state;
+        state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+        state.timestamp = sample_time;
+        state.oldest_contributing_sample = sample_time;
+        state.airspeed = 250.0;
+        state.altitude = 10000.0;
+        state.angle_of_attack = angle_of_attack;
+        state.attitude.pitch = 2.0;
+        state.attitude.roll = 0.0;
+        state.nz = 1.0;
+        state.sensor_validity_flags = 0x3FU;
+        state.sensor_status.any_aoa_valid = true;
+        state.sensor_status.all_aoa_invalid = false;
+        state.sensor_status.any_airspeed_valid = true;
+
+        SensorFusionMetadata metadata;
+        metadata.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+        metadata.source_id = "primary";
+        metadata.contributing_sources = {"primary", "secondary"};
+        metadata.source_quality = {{"primary", 1.0, true}, {"secondary", 1.0, true}};
+        metadata.valid = true;
+        metadata.quality_factor = 1.0;
+        metadata.confidence = 1.0;
+        metadata.fusion_time = sample_time;
+
+        return AircraftStatePublication{
+            state,
+            metadata,
+            sequence_number,
+            sample_time + std::chrono::milliseconds(1)};
+    };
+
+    const double critical_aoa = config.envelope_limits.max_aoa_deg.hard_limit + 2.0;
+    const auto first = make_publication(1, first_sample_time, critical_aoa);
+    const auto second = make_publication(
+        2, first_sample_time + std::chrono::milliseconds(1), 3.0);
+
+    auto rejected = first;
+    rejected.metadata.confidence = 0.0;
+    EXPECT_EQ(publication_fep.updateFromValidatedPublication(rejected), StatusCode::ERROR_INVALID_SOURCE);
+    rejected = first;
+    rejected.metadata.source_quality.front().valid = false;
+    EXPECT_EQ(publication_fep.updateFromValidatedPublication(rejected), StatusCode::ERROR_INVALID_SOURCE);
+    EXPECT_FALSE(publication_fep.usesExternalPublicationUpdates());
+    EXPECT_FALSE(publication_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+
+    ASSERT_EQ(publication_fep.updateFromValidatedPublication(first), StatusCode::OK);
+    ASSERT_EQ(publication_fep.updateFromValidatedPublication(first), StatusCode::OK);
+    EXPECT_TRUE(publication_fep.usesExternalPublicationUpdates());
+    EXPECT_TRUE(publication_fep.isProtectionStateCurrentFor(first.state));
+    EXPECT_TRUE(publication_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+
+    ASSERT_EQ(publication_fep.updateFromValidatedPublication(second), StatusCode::OK);
+    EXPECT_TRUE(publication_fep.isProtectionStateCurrentFor(second.state));
+    EXPECT_TRUE(publication_fep.isProtectionStateCurrentFor(first.state));
+    EXPECT_FALSE(publication_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+
+    auto duplicate = second;
+    duplicate.state.angle_of_attack = critical_aoa;
+    EXPECT_EQ(publication_fep.updateFromValidatedPublication(duplicate), StatusCode::ERROR_INVALID_SOURCE);
+    const auto limits_after_duplicate = publication_fep.getLimits();
+    const auto aoa_after_duplicate = std::find_if(
+        limits_after_duplicate.begin(), limits_after_duplicate.end(),
+        [](const EnvelopeLimit& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(aoa_after_duplicate, limits_after_duplicate.end());
+    EXPECT_DOUBLE_EQ(aoa_after_duplicate->current_value, 3.0);
+
+    EXPECT_EQ(publication_fep.updateFromValidatedPublication(first), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_FALSE(publication_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+    EXPECT_TRUE(publication_fep.isProtectionStateCurrentFor(second.state));
+
+    auto backup = second.state;
+    backup.timestamp += std::chrono::milliseconds(1);
+    backup.oldest_contributing_sample = backup.timestamp;
+    backup.sensor_validity_flags = 0;
+    backup.sensor_status.aoa_primary_valid = false;
+    backup.sensor_status.aoa_secondary_valid = false;
+    backup.sensor_status.updateAggregateStatus();
+    backup.angle_of_attack = std::numeric_limits<double>::quiet_NaN();
+    backup.airspeed = 100.0;
+    ASSERT_EQ(publication_fep.updateFromAirspeedBackup(backup), StatusCode::OK);
+    EXPECT_FALSE(publication_fep.isProtectionStateCurrentFor(second.state));
+    EXPECT_FALSE(publication_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+    EXPECT_TRUE(publication_fep.getProtectionStatus(LimitType::MIN_SPEED).active);
+    const auto requested = createClimbCommands();
+    EXPECT_DOUBLE_EQ(publication_fep.protectCommands(requested).elevator, requested.elevator);
+    const auto backup_decision = publication_fep.evaluateCommand(requested);
+    EXPECT_FALSE(backup_decision.enabled);
+    EXPECT_FALSE(backup_decision.highest_priority.active);
+    EXPECT_EQ(backup_decision.active_limits, 0U);
+    EXPECT_EQ(backup_decision.delivery.limit_mask, 0U);
+    EXPECT_DOUBLE_EQ(backup_decision.commands.elevator, requested.elevator);
+    EXPECT_EQ(publication_fep.updateFromValidatedPublication(second), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(publication_fep.update(second.state), StatusCode::ERROR_TIMING_VIOLATION);
+    const auto restored = make_publication(
+        3, backup.timestamp + std::chrono::milliseconds(1), critical_aoa);
+    ASSERT_EQ(publication_fep.updateFromValidatedPublication(restored), StatusCode::OK);
+    EXPECT_EQ(publication_fep.updateFromAirspeedBackup(backup), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_TRUE(publication_fep.isProtectionStateCurrentFor(restored.state));
+    EXPECT_TRUE(publication_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+
+    StandardFEP standalone_fep(config);
+    ASSERT_EQ(standalone_fep.initialize(), StatusCode::OK);
+    AircraftState standalone_state;
+    standalone_state.timestamp = first_sample_time;
+    standalone_state.airspeed = 250.0;
+    standalone_state.angle_of_attack = 3.0;
+    ASSERT_EQ(standalone_fep.update(standalone_state), StatusCode::OK);
+    standalone_state.angle_of_attack = critical_aoa;
+    ASSERT_EQ(standalone_fep.update(standalone_state), StatusCode::OK);
+    const auto standalone_limits = standalone_fep.getLimits();
+    const auto standalone_aoa = std::find_if(
+        standalone_limits.begin(), standalone_limits.end(),
+        [](const EnvelopeLimit& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(standalone_aoa, standalone_limits.end());
+    EXPECT_DOUBLE_EQ(standalone_aoa->current_value, critical_aoa);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, CollapsedLiftEnvelopeDoesNotCreateLoadWarningsNearOneG) {
+    RecordProperty("requirements", "FR-FEP-05 FR-FEP-09");
+    AircraftConfiguration config;
+    FlightEnvelopeCalculator calculator(config);
+    ASSERT_EQ(calculator.initialize(), StatusCode::SUCCESS);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = 50.0;
+    state.nz = 1.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    const DynamicEnvelopeLimits aerodynamic_limits = calculator.calculateLimits(state);
+    EXPECT_DOUBLE_EQ(aerodynamic_limits.max_load_factor, 1.0);
+    EXPECT_DOUBLE_EQ(aerodynamic_limits.min_load_factor, 1.0);
+
+    FEPDisplayStatusBuilder builder(fep.get());
+    for (const double load_factor : {1.0, 0.98, 1.02}) {
+        state.nz = load_factor;
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+        const auto limits = fep->getLimits();
+        const auto max_g = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MAX_LOAD_FACTOR;
+        });
+        const auto min_g = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MIN_LOAD_FACTOR;
+        });
+        ASSERT_NE(max_g, limits.end());
+        ASSERT_NE(min_g, limits.end());
+        EXPECT_DOUBLE_EQ(max_g->hard_limit, config.envelope_limits.max_load_factor_g.hard_limit);
+        EXPECT_DOUBLE_EQ(min_g->hard_limit, config.envelope_limits.min_load_factor_g.hard_limit);
+        EXPECT_FALSE(max_g->approaching);
+        EXPECT_FALSE(max_g->exceeding);
+        EXPECT_FALSE(min_g->approaching);
+        EXPECT_FALSE(min_g->exceeding);
+        EXPECT_FALSE(fep->getProtectionStatus(LimitType::MAX_LOAD_FACTOR).active);
+        EXPECT_FALSE(fep->getProtectionStatus(LimitType::MIN_LOAD_FACTOR).active);
+        EXPECT_DOUBLE_EQ(builder.build(state).warning_intensity.load_factor_intensity, 0.0);
+    }
+}
+
+TEST_F(FlightEnvelopeProtectionTest, OverlappingLiftLoadWarningsDoNotWarnBothDirections) {
+    RecordProperty("requirements", "FR-FEP-05 FR-FEP-09");
+    AircraftConfiguration config;
+    FlightEnvelopeCalculator calculator(config);
+    ASSERT_EQ(calculator.initialize(), StatusCode::SUCCESS);
+
+    AircraftState state = createNormalAircraftState();
+    state.airspeed = calculator.calculateStallSpeed(config.mass_kg, 0.0, 0.0, 25.0) * 1.01;
+    state.timestamp = std::chrono::steady_clock::now();
+    const DynamicEnvelopeLimits aerodynamic_limits = calculator.calculateLimits(state);
+    ASSERT_GT(aerodynamic_limits.max_load_factor, aerodynamic_limits.min_load_factor);
+    EXPECT_LT(aerodynamic_limits.max_load_factor - aerodynamic_limits.min_load_factor, 0.1);
+
+    for (const double load_factor : {0.99, 1.0, 1.01}) {
+        state.nz = load_factor;
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fep->update(state), StatusCode::OK);
+        const auto limits = fep->getLimits();
+        const auto max_g = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MAX_LOAD_FACTOR;
+        });
+        const auto min_g = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MIN_LOAD_FACTOR;
+        });
+        ASSERT_NE(max_g, limits.end());
+        ASSERT_NE(min_g, limits.end());
+        EXPECT_DOUBLE_EQ(max_g->soft_limit, max_g->hard_limit);
+        EXPECT_DOUBLE_EQ(min_g->soft_limit, min_g->hard_limit);
+        EXPECT_FALSE(max_g->approaching);
+        EXPECT_FALSE(max_g->exceeding);
+        EXPECT_FALSE(min_g->approaching);
+        EXPECT_FALSE(min_g->exceeding);
+    }
+}
+
+TEST_F(FlightEnvelopeProtectionTest, NegativeLoadFactorUsesSignedCorrectionAndDisplayIntensity) {
+    RecordProperty("requirements", "FR-FEP-05 FR-FEP-09");
+    auto* standard_fep = dynamic_cast<StandardFEP*>(fep.get());
+    ASSERT_NE(standard_fep, nullptr);
+    auto* load_factor_coordinator = standard_fep->getLoadFactorCoordinator();
+    ASSERT_NE(load_factor_coordinator, nullptr);
+    load_factor_coordinator->setEnabled(false);
+
+    AircraftState state = createNormalAircraftState();
+    state.nz = -2.0;
+    state.attitude.roll = 10.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+    const auto limits = fep->getLimits();
+    const auto min_g = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+        return limit.type == LimitType::MIN_LOAD_FACTOR;
+    });
+    ASSERT_NE(min_g, limits.end());
+    EXPECT_TRUE(min_g->exceeding);
+
+    const ControlCommands protected_commands = fep->protectCommands(createDescentCommands());
+    EXPECT_LT(protected_commands.elevator, 0.0);
+    EXPECT_DOUBLE_EQ(protected_commands.aileron, 0.0);
+
+    FEPDisplayStatusBuilder builder(fep.get());
+    const auto display_status = builder.build(state);
+    EXPECT_DOUBLE_EQ(display_status.warning_intensity.load_factor_intensity, 1.0);
+    EXPECT_TRUE(display_status.warning_intensity.visual_warning_active);
+    EXPECT_EQ(display_status.warning_intensity.recommended_display_color, 2);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, InvalidFiniteAoACannotActivateFEPProtection) {
+    RecordProperty("requirements", "FR-FEP-02 FR-FEP-05");
+    AircraftConfiguration config;
+    StandardWarningSystem warning_system;
+    ASSERT_EQ(warning_system.initialize(), StatusCode::OK);
+    auto stick_shaker = std::make_shared<StickShaker>();
+    StandardFEP invalid_fep(config, &warning_system, {}, stick_shaker);
+    ASSERT_EQ(invalid_fep.initialize(), StatusCode::OK);
+
+    AircraftState state = createNormalAircraftState();
+    state.angle_of_attack = 20.0;
+    state.sensor_status.any_aoa_valid = false;
+    state.sensor_status.all_aoa_invalid = true;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(invalid_fep.update(state), StatusCode::OK);
+
+    const auto limits = invalid_fep.getLimits();
+    const auto max_aoa = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+        return limit.type == LimitType::MAX_AOA;
+    });
+    ASSERT_NE(max_aoa, limits.end());
+    EXPECT_FALSE(max_aoa->approaching);
+    EXPECT_FALSE(max_aoa->exceeding);
+    EXPECT_FALSE(invalid_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+
+    auto* warning_coordinator = invalid_fep.getWarningCoordinator();
+    ASSERT_NE(warning_coordinator, nullptr);
+    EXPECT_FALSE(std::isfinite(max_aoa->current_value));
+    const auto warnings = warning_coordinator->getActiveWarnings();
+    EXPECT_TRUE(std::none_of(warnings.begin(), warnings.end(), [](const auto& warning) {
+        return warning.type == FEPWarningType::STALL_APPROACHING ||
+               warning.type == FEPWarningType::STALL_CRITICAL;
+    }));
 }
 
 } // namespace test

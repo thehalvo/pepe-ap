@@ -192,7 +192,7 @@ FEPBankAngleCoordinator::calculateProtectionLimits(
     // Stall protection bank limit
     if (protection_states.stall_protection_active) {
         // Reduce bank limit based on proximity to stall
-        double aoa_margin = aircraft_config_.envelope_limits.max_aoa_deg.hard_limit - state.angle_of_attack;
+        double aoa_margin = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
         if (aoa_margin < 10.0) {  // Within 10° of critical AoA
             double reduction_factor = aoa_margin / 10.0;
             limits[ProtectionType::STALL] = std::min(
@@ -222,7 +222,7 @@ FEPBankAngleCoordinator::calculateProtectionLimits(
     // Load factor protection bank limit
     if (protection_states.load_factor_protection_active) {
         // Calculate bank limit based on available g margin
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
+        double g_margin = FlightEnvelopeCalculator::loadFactorMargin(state, aircraft_config_);
         if (g_margin < 0.5) {  // Within 0.5g of limit
             // Bank angle that would produce remaining g at current speed
             double max_bank_for_g = calculateBankForLoadFactor(state, g_margin);
@@ -392,7 +392,7 @@ FEPBankAngleCoordinator::ConflictResolution FEPBankAngleCoordinator::resolveConf
 
         double margin_to_limit = 0.0;
         if (highest_severity->type1 == ProtectionType::STALL) {
-            margin_to_limit = aircraft_config_.envelope_limits.max_aoa_deg.hard_limit - state.angle_of_attack;
+            margin_to_limit = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
         }
 
         double computed_adjustment = conflict_resolution_spec_->computeAdjustment(
@@ -415,7 +415,7 @@ FEPBankAngleCoordinator::ConflictResolution FEPBankAngleCoordinator::resolveConf
 
 double FEPBankAngleCoordinator::calculateStallActivationLevel(const AircraftState& state) {
     // Calculate activation level based on AoA margin
-    double aoa_margin = aircraft_config_.envelope_limits.max_aoa_deg.hard_limit - state.angle_of_attack;
+    double aoa_margin = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
     if (aoa_margin <= 0) return 1.0;  // Full activation
     if (aoa_margin >= 10.0) return 0.0;  // No activation
     return 1.0 - (aoa_margin / 10.0);
@@ -431,8 +431,7 @@ double FEPBankAngleCoordinator::calculateOverspeedActivationLevel(const Aircraft
 
 double FEPBankAngleCoordinator::calculateLoadFactorActivationLevel(const AircraftState& state) {
     // Calculate activation level based on g margin
-    double g_limit = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit;
-    double g_margin = g_limit - std::abs(state.nz);
+    double g_margin = FlightEnvelopeCalculator::loadFactorMargin(state, aircraft_config_);
     if (g_margin <= 0) return 1.0;  // Full activation
     if (g_margin >= 0.5) return 0.0;  // No activation
     return 1.0 - (g_margin / 0.5);

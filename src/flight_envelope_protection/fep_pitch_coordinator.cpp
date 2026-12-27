@@ -18,7 +18,7 @@ FEPPitchCoordinator::FEPPitchCoordinator(const AircraftConfiguration& config,
       fep_(fep),
       pitch_enforcer_(pitch_enforcer),
       max_pitch_up_deg_(config.envelope_limits.max_pitch_up_deg.hard_limit),
-      max_pitch_down_deg_(config.envelope_limits.max_pitch_down_deg.hard_limit),
+      max_pitch_down_deg_(-std::abs(config.envelope_limits.max_pitch_down_deg.hard_limit)),
       max_pitch_rate_deg_sec_(10.0),
       aoa_margin_deg_(5.0),
       speed_margin_knots_(10.0),
@@ -303,7 +303,7 @@ double FEPPitchCoordinator::getPitchLimit(const AircraftState& state) const {
     double limit = max_pitch_rate_deg_sec_;
 
     if (isProtectionTypeEnabled(PitchProtectionType::STALL)) {
-        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
+        double aoa_margin = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
         if (aoa_margin < aoa_margin_deg_) {
             double stall_limit = calculateStallPitchLimit(state, aoa_margin);
             limit = std::min(limit, stall_limit);
@@ -319,7 +319,7 @@ double FEPPitchCoordinator::getPitchLimit(const AircraftState& state) const {
     }
 
     if (isProtectionTypeEnabled(PitchProtectionType::LOAD_FACTOR)) {
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
+        double g_margin = FlightEnvelopeCalculator::loadFactorMargin(state, aircraft_config_);
         if (g_margin < 0.5) {
             double load_limit = calculateLoadFactorPitchLimit(state, g_margin);
             limit = std::min(limit, load_limit);
@@ -333,7 +333,7 @@ double FEPPitchCoordinator::getNoseUpLimit(const AircraftState& state) const {
     double base_limit = getPitchLimit(state);
 
     if (isProtectionTypeEnabled(PitchProtectionType::STALL)) {
-        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
+        double aoa_margin = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
         if (aoa_margin < aoa_margin_deg_ * 2.0) {
             double reduction = 1.0 - (aoa_margin / (aoa_margin_deg_ * 2.0));
             base_limit *= (1.0 - reduction * 0.5);
@@ -669,7 +669,7 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
         ap.activation_level = calculateStallActivationLevel(state);
         ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::STALL);
         ap.commanded_limit = calculateStallPitchLimit(
-            state, aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack);
+            state, FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_));
         ap.reason = "AoA approaching critical limit";
         active.push_back(ap);
     }
@@ -691,7 +691,7 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
         ap.type = PitchProtectionType::LOAD_FACTOR;
         ap.activation_level = calculateLoadFactorActivationLevel(state);
         ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::LOAD_FACTOR);
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
+        double g_margin = FlightEnvelopeCalculator::loadFactorMargin(state, aircraft_config_);
         ap.commanded_limit = calculateLoadFactorPitchLimit(state, g_margin);
         ap.reason = "Load factor approaching limit";
         active.push_back(ap);
@@ -718,7 +718,7 @@ std::vector<ActivePitchProtection> FEPPitchCoordinator::identifyActiveProtection
         ap.type = PitchProtectionType::ANGLE_OF_ATTACK;
         ap.activation_level = aoa_activation;
         ap.priority = getProtectionPriorityUnlocked(PitchProtectionType::ANGLE_OF_ATTACK);
-        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
+        double aoa_margin = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
         ap.commanded_limit = calculateStallPitchLimit(state, aoa_margin);
         ap.reason = "AoA protection engaged";
         active.push_back(ap);
@@ -739,7 +739,7 @@ std::map<PitchProtectionType, double> FEPPitchCoordinator::calculateProtectionLi
     limits[PitchProtectionType::PITCH_ATTITUDE] = max_pitch_rate_deg_sec_;
 
     if (protection_states.stall_protection_active) {
-        double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
+        double aoa_margin = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
         if (aoa_margin < aoa_margin_deg_ * 2.0) {
             limits[PitchProtectionType::STALL] = calculateStallPitchLimit(state, aoa_margin);
         } else {
@@ -757,7 +757,7 @@ std::map<PitchProtectionType, double> FEPPitchCoordinator::calculateProtectionLi
     }
 
     if (protection_states.load_factor_protection_active) {
-        double g_margin = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit - std::abs(state.nz);
+        double g_margin = FlightEnvelopeCalculator::loadFactorMargin(state, aircraft_config_);
         if (g_margin < 0.5) {
             limits[PitchProtectionType::LOAD_FACTOR] = calculateLoadFactorPitchLimit(state, g_margin);
         } else {
@@ -895,7 +895,7 @@ PitchConflictResolution FEPPitchCoordinator::resolveConflicts(
 }
 
 double FEPPitchCoordinator::calculateStallActivationLevel(const AircraftState& state) const {
-    double aoa_margin = aircraft_config_.stall_params.base_stall_aoa_deg - state.angle_of_attack;
+    double aoa_margin = FlightEnvelopeCalculator::angleOfAttackMargin(state, aircraft_config_);
     if (aoa_margin <= 0) return 1.0;
     if (aoa_margin >= aoa_margin_deg_ * 2.0) return 0.0;
     return 1.0 - (aoa_margin / (aoa_margin_deg_ * 2.0));
@@ -909,8 +909,7 @@ double FEPPitchCoordinator::calculateOverspeedActivationLevel(const AircraftStat
 }
 
 double FEPPitchCoordinator::calculateLoadFactorActivationLevel(const AircraftState& state) const {
-    double g_limit = aircraft_config_.envelope_limits.max_load_factor_g.hard_limit;
-    double g_margin = g_limit - std::abs(state.nz);
+    double g_margin = FlightEnvelopeCalculator::loadFactorMargin(state, aircraft_config_);
     if (g_margin <= 0) return 1.0;
     if (g_margin >= 0.5) return 0.0;
     return 1.0 - (g_margin / 0.5);

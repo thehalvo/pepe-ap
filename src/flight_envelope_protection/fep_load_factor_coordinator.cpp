@@ -12,8 +12,7 @@ namespace ap {
 FEPLoadFactorCoordinator::FEPLoadFactorCoordinator(
     const AircraftConfiguration& config,
     FlightEnvelopeProtection* fep)
-    : aircraft_config_(config),
-      fep_(fep),
+    : fep_(fep),
       max_positive_g_(config.envelope_limits.max_load_factor_g.hard_limit),
       max_negative_g_(config.envelope_limits.min_load_factor_g.hard_limit),
       positive_margin_(std::max(0.01,
@@ -115,20 +114,26 @@ StatusCode FEPLoadFactorCoordinator::update(const AircraftState& state, double d
 
     AP_REQUIREMENT_TRACE("PR-FEP-01", "Load factor protection update within 200ms");
 
-    double rate = calculateRateOfChange(state.nz, dt);
+    const double load = state.normalLoadFactorG();
+    if (!std::isfinite(load)) {
+        last_load_factor_ = load;
+        last_trigger_ = checkInterventionRequired(state);
+        return deactivateProtection();
+    }
+    const double rate = calculateRateOfChange(load, dt);
 
     LoadFactorSample sample;
     sample.timestamp = start_time;
-    sample.load_factor = state.nz;
+    sample.load_factor = load;
     sample.rate_of_change = rate;
     sample.protection_active = protection_active_;
     addToHistory(sample);
 
-    if (state.nz > max_positive_g_recorded_) {
-        max_positive_g_recorded_ = state.nz;
+    if (load > max_positive_g_recorded_) {
+        max_positive_g_recorded_ = load;
     }
-    if (state.nz < max_negative_g_recorded_) {
-        max_negative_g_recorded_ = state.nz;
+    if (load < max_negative_g_recorded_) {
+        max_negative_g_recorded_ = load;
     }
 
     LoadFactorTrigger trigger = checkInterventionRequired(state);
@@ -158,7 +163,7 @@ StatusCode FEPLoadFactorCoordinator::update(const AircraftState& state, double d
         updateProtectionTimer(dt);
     }
 
-    last_load_factor_ = state.nz;
+    last_load_factor_ = load;
     last_update_time_ = std::chrono::steady_clock::now();
 
     if (!validateTimingRequirements(start_time)) {
@@ -172,23 +177,28 @@ StatusCode FEPLoadFactorCoordinator::update(const AircraftState& state, double d
 LoadFactorTrigger FEPLoadFactorCoordinator::checkInterventionRequired(
     const AircraftState& state) const {
 
-    LoadFactorTrigger trigger;
-    trigger.current_load_factor = state.nz;
+    const double load = state.normalLoadFactorG();
+    LoadFactorTrigger trigger{};
+    trigger.current_load_factor = load;
     trigger.positive_limit = max_positive_g_;
     trigger.negative_limit = max_negative_g_;
+    if (!std::isfinite(load)) {
+        trigger.margin_to_limit = load;
+        return trigger;
+    }
 
     double pos_threshold_soft = max_positive_g_ - positive_margin_;
     double pos_threshold_hard = max_positive_g_;
     double neg_threshold_soft = max_negative_g_ + negative_margin_;
     double neg_threshold_hard = max_negative_g_;
 
-    trigger.positive_limit_approaching = (state.nz > pos_threshold_soft);
-    trigger.positive_limit_exceeded = (state.nz > pos_threshold_hard);
-    trigger.negative_limit_approaching = (state.nz < neg_threshold_soft);
-    trigger.negative_limit_exceeded = (state.nz < neg_threshold_hard);
+    trigger.positive_limit_approaching = (load > pos_threshold_soft);
+    trigger.positive_limit_exceeded = (load > pos_threshold_hard);
+    trigger.negative_limit_approaching = (load < neg_threshold_soft);
+    trigger.negative_limit_exceeded = (load < neg_threshold_hard);
 
-    double pos_margin = max_positive_g_ - state.nz;
-    double neg_margin = state.nz - max_negative_g_;
+    double pos_margin = max_positive_g_ - load;
+    double neg_margin = load - max_negative_g_;
     trigger.margin_to_limit = std::min(pos_margin, neg_margin);
 
     if (!load_factor_history_.empty()) {
@@ -287,7 +297,10 @@ StatusCode FEPLoadFactorCoordinator::deactivateProtection() {
 
     current_status_.active = false;
     current_status_.intervention_type = LoadFactorInterventionType::NONE;
-    current_status_.protection_reason = "Protection deactivated: recovery complete";
+    const bool measured = std::isfinite(last_trigger_.current_load_factor);
+    current_status_.protection_reason = measured
+        ? "Protection deactivated: recovery complete"
+        : "Protection deactivated: normal acceleration unavailable";
     current_status_.priority = ProtectionPriority::NONE;
     current_status_.time_in_protection = time_in_protection_;
 
@@ -297,7 +310,9 @@ StatusCode FEPLoadFactorCoordinator::deactivateProtection() {
     event.intervention = LoadFactorInterventionType::NONE;
     event.actual_load_factor = last_trigger_.current_load_factor;
     event.protection_active = false;
-    event.reason = "Recovery complete after " + std::to_string(time_in_protection_) + " seconds";
+    event.reason = measured
+        ? "Recovery complete after " + std::to_string(time_in_protection_) + " seconds"
+        : current_status_.protection_reason;
     logCoordinationEvent(event);
 
     notifyStatusChange();
@@ -319,7 +334,8 @@ StatusCode FEPLoadFactorCoordinator::deactivateProtection() {
 }
 
 double FEPLoadFactorCoordinator::applyProtection(double commanded_pitch, const AircraftState& state) {
-    if (!enabled_ || !protection_active_) {
+    const double load = state.normalLoadFactorG();
+    if (!enabled_ || !protection_active_ || !std::isfinite(load)) {
         return commanded_pitch;
     }
 
@@ -327,19 +343,21 @@ double FEPLoadFactorCoordinator::applyProtection(double commanded_pitch, const A
 
     double protected_pitch = commanded_pitch;
 
-    if (state.nz > max_positive_g_ - positive_margin_) {
+    if (load > max_positive_g_ - positive_margin_) {
         if (commanded_pitch < 0.0) {
-            const double margin_fraction = std::clamp(
-                (max_positive_g_ - state.nz) / positive_margin_, 0.0, 1.0);
+            const double margin_fraction = positive_margin_ > 0.0
+                ? std::clamp((max_positive_g_ - load) / positive_margin_, 0.0, 1.0)
+                : 0.0;
             const double allowed_pull_up = 0.5 * margin_fraction;
             protected_pitch = std::max(commanded_pitch, -allowed_pull_up);
         }
     }
 
-    if (state.nz < max_negative_g_ + negative_margin_) {
+    if (load < max_negative_g_ + negative_margin_) {
         if (commanded_pitch > 0.0) {
-            const double margin_fraction = std::clamp(
-                (state.nz - max_negative_g_) / negative_margin_, 0.0, 1.0);
+            const double margin_fraction = negative_margin_ > 0.0
+                ? std::clamp((load - max_negative_g_) / negative_margin_, 0.0, 1.0)
+                : 0.0;
             const double allowed_push_down = 0.5 * margin_fraction;
             protected_pitch = std::min(commanded_pitch, allowed_push_down);
         }
@@ -349,8 +367,12 @@ double FEPLoadFactorCoordinator::applyProtection(double commanded_pitch, const A
 }
 
 double FEPLoadFactorCoordinator::getPitchLimit(const AircraftState& state) const {
-    double g_margin_pos = max_positive_g_ - state.nz;
-    double g_margin_neg = state.nz - max_negative_g_;
+    const double load = state.normalLoadFactorG();
+    if (!std::isfinite(load)) {
+        return load;
+    }
+    double g_margin_pos = max_positive_g_ - load;
+    double g_margin_neg = load - max_negative_g_;
 
     double g_margin = std::min(g_margin_pos, g_margin_neg);
 
@@ -563,7 +585,7 @@ std::pair<size_t, size_t> FEPLoadFactorCoordinator::getTimingComplianceStats() c
 }
 
 double FEPLoadFactorCoordinator::calculateRateOfChange(double current_nz, double dt) {
-    if (dt <= 0.001) {
+    if (dt <= 0.001 || !std::isfinite(last_load_factor_)) {
         return 0.0;
     }
     return (current_nz - last_load_factor_) / dt;
@@ -600,8 +622,9 @@ bool FEPLoadFactorCoordinator::checkRecoveryConditions(const AircraftState& stat
     double exit_pos_threshold = max_positive_g_ * hysteresis_config_.exit_threshold_pct;
     double exit_neg_threshold = max_negative_g_ * hysteresis_config_.exit_threshold_pct;
 
-    bool within_pos = state.nz < exit_pos_threshold;
-    bool within_neg = state.nz > exit_neg_threshold;
+    const double load = state.normalLoadFactorG();
+    bool within_pos = load < exit_pos_threshold;
+    bool within_neg = load > exit_neg_threshold;
 
     double rate = 0.0;
     if (!load_factor_history_.empty()) {

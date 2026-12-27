@@ -595,7 +595,7 @@ private:
     std::string getCurrentTimestamp() const;
 
     // Configuration
-    const AircraftConfiguration& aircraft_config_;
+    const AircraftConfiguration aircraft_config_;
     FlightEnvelopeProtection* fep_;
     PitchAuthorityReserveEnforcer* pitch_enforcer_;
     double max_pitch_up_deg_;

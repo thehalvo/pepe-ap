@@ -15,6 +15,7 @@
 #include "fep_performance_metrics.h"
 #include "pitch_authority_reserve_enforcer.h"
 #include "flight_phase_sensor_weighting_adapter.h"
+#include "aircraft_state_publisher.h"
 #include "warning_system.h"
 #include "stall_protection.h"
 #include "external_warning_interface.h"
@@ -33,6 +34,7 @@ namespace ap {
 
 namespace {
 
+constexpr double LOAD_FACTOR_ENVELOPE_COLLAPSE_EPSILON_G = 1.0e-6;
 constexpr double FEP_ATTITUDE_RESPONSE_DELAY_SEC = 0.06;
 constexpr double FEP_MAX_BANK_CORRECTION_COMMAND = 0.5;
 constexpr double FEP_MAX_PITCH_CORRECTION_COMMAND = 0.5;
@@ -41,6 +43,37 @@ constexpr double ATTITUDE_RESPONSE_UNCERTAINTY_MARGIN_DEG = 1.5;
 constexpr double KNOTS_TO_METERS_PER_SECOND = 0.5144;
 constexpr double DEGREES_TO_RADIANS = M_PI / 180.0;
 constexpr double RADIANS_TO_DEGREES = 180.0 / M_PI;
+
+bool sameFEPInputState(const AircraftState& first, const AircraftState& second) {
+    return first.origin == second.origin &&
+           first.timestamp == second.timestamp &&
+           first.oldest_contributing_sample == second.oldest_contributing_sample &&
+           first.airspeed == second.airspeed &&
+           first.altitude == second.altitude &&
+           first.angle_of_attack == second.angle_of_attack &&
+           first.aoa_rate_deg_per_sec == second.aoa_rate_deg_per_sec &&
+           first.attitude.pitch == second.attitude.pitch &&
+           first.attitude.roll == second.attitude.roll &&
+           first.attitude.yaw == second.attitude.yaw &&
+           first.roll_rate == second.roll_rate &&
+           first.pitch_rate == second.pitch_rate &&
+           first.yaw_rate == second.yaw_rate &&
+           first.normal_acceleration_valid == second.normal_acceleration_valid &&
+           first.nz == second.nz &&
+           first.load_factor_g == second.load_factor_g &&
+           first.weight_kg == second.weight_kg &&
+           first.weight == second.weight &&
+           first.temperature_c == second.temperature_c &&
+           first.center_of_gravity_pct == second.center_of_gravity_pct &&
+           first.flap_position_deg == second.flap_position_deg &&
+           first.slat_position_deg == second.slat_position_deg &&
+           first.gear_extended == second.gear_extended &&
+           first.gear_down == second.gear_down &&
+           first.gear_in_transit == second.gear_in_transit &&
+           first.flaps_extended == second.flaps_extended &&
+           first.flap_position == second.flap_position &&
+           first.mach_number == second.mach_number;
+}
 
 FEPEngagementType engagementTypeForLimit(LimitType type) {
     switch (type) {
@@ -355,6 +388,8 @@ StandardFEP::StandardFEP(const AircraftConfiguration& config, WarningSystem* war
                       envelope.min_load_factor_g.hard_limit,
                       0.0, false, false, "Minimum Load Factor"});
     
+    refreshInterventionLimits();
+
     // Initialize protection statuses for each limit type
     for (const auto& limit : limits_) {
         ProtectionStatus status;
@@ -417,6 +452,17 @@ StatusCode StandardFEP::setFlightDataRecorder(
 StatusCode StandardFEP::initialize() {
     std::unique_lock<std::mutex> lock(mutex_);
 
+    std::string envelope_validation_error;
+    if (!validateEnvelopeLimits(aircraft_config_.envelope_limits,
+                                &envelope_validation_error) ||
+        !validateStallProtectionParameters(aircraft_config_.stall_params,
+                                           &envelope_validation_error)) {
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Invalid aircraft envelope configuration: " +
+                         envelope_validation_error);
+        return StatusCode::INVALID_CONFIGURATION;
+    }
+
     if (!aoa_response_model_->isConfigurationValid()) {
         AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                      "Invalid angle of attack response configuration");
@@ -442,6 +488,7 @@ StatusCode StandardFEP::initialize() {
         limit.approaching = false;
         limit.exceeding = false;
     }
+    refreshInterventionLimits();
     bank_coordination_log_active_ = false;
     aoa_accuracy_log_active_ = false;
     
@@ -771,6 +818,15 @@ DynamicMargins StandardFEP::calculateDynamicMarginsForState(const AircraftState&
 
 void StandardFEP::refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limits) {
     const DynamicMargins adaptive_margins = calculateDynamicMarginsForState(current_state_);
+    const auto& configured = aircraft_config_.envelope_limits;
+    const bool lift_limited_load_envelope_collapsed =
+        !std::isfinite(dynamic_limits.max_load_factor) ||
+        !std::isfinite(dynamic_limits.min_load_factor) ||
+        dynamic_limits.max_load_factor <= dynamic_limits.min_load_factor +
+            LOAD_FACTOR_ENVELOPE_COLLAPSE_EPSILON_G;
+    const bool warning_reaches_nominal_load =
+        dynamic_limits.max_load_factor - adaptive_margins.max_load_factor_warning_margin <= 1.0 ||
+        dynamic_limits.min_load_factor + adaptive_margins.min_load_factor_warning_margin >= 1.0;
 
     // Update limit values with dynamic calculations and adaptive margins
     for (auto& limit : limits_) {
@@ -784,51 +840,264 @@ void StandardFEP::refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limi
             }
         } else {
             switch (limit.type) {
-                case LimitType::MIN_SPEED:
-                    limit.soft_limit = dynamic_limits.min_speed + adaptive_margins.min_speed_warning_margin_kts;
-                    limit.hard_limit = dynamic_limits.min_speed;
+                case LimitType::MIN_SPEED: {
+                    limit.hard_limit = std::max(
+                        dynamic_limits.min_speed,
+                        configured.min_speed_knots.hard_limit);
+                    limit.soft_limit = std::max({
+                        configured.min_speed_knots.soft_limit,
+                        dynamic_limits.min_speed +
+                            adaptive_margins.min_speed_warning_margin_kts,
+                        limit.hard_limit});
                     break;
-                case LimitType::MAX_SPEED:
-                    limit.soft_limit = dynamic_limits.max_speed - adaptive_margins.max_speed_warning_margin_kts;
-                    limit.hard_limit = dynamic_limits.max_speed;
-                    break;
-                case LimitType::MAX_AOA:
-                    limit.hard_limit = dynamic_limits.max_aoa;
+                }
+                case LimitType::MAX_SPEED: {
+                    limit.hard_limit = std::min(
+                        dynamic_limits.max_speed,
+                        configured.max_speed_knots.hard_limit);
                     limit.soft_limit = std::min({
-                        aircraft_config_.envelope_limits.max_aoa_deg.soft_limit,
+                        configured.max_speed_knots.soft_limit,
+                        limit.hard_limit - adaptive_margins.max_speed_warning_margin_kts,
+                        limit.hard_limit});
+                    break;
+                }
+                case LimitType::MAX_AOA: {
+                    limit.hard_limit = std::min(
+                        dynamic_limits.max_aoa,
+                        configured.max_aoa_deg.hard_limit);
+                    limit.soft_limit = std::min({
+                        configured.max_aoa_deg.soft_limit,
                         dynamic_limits.stick_shaker_aoa,
                         limit.hard_limit - adaptive_margins.max_aoa_warning_margin_deg});
                     break;
-                case LimitType::MIN_AOA:
-                    limit.soft_limit = dynamic_limits.min_aoa + adaptive_margins.min_aoa_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.min_aoa;
+                }
+                case LimitType::MIN_AOA: {
+                    limit.hard_limit = std::max(
+                        dynamic_limits.min_aoa,
+                        configured.min_aoa_deg.hard_limit);
+                    limit.soft_limit = std::max({
+                        configured.min_aoa_deg.soft_limit,
+                        limit.hard_limit + adaptive_margins.min_aoa_warning_margin_deg,
+                        limit.hard_limit});
                     break;
-                case LimitType::MAX_BANK_ANGLE:
-                    limit.soft_limit = dynamic_limits.max_bank_angle - adaptive_margins.max_bank_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.max_bank_angle;
+                }
+                case LimitType::MAX_BANK_ANGLE: {
+                    limit.hard_limit = std::min(
+                        dynamic_limits.max_bank_angle,
+                        configured.max_bank_angle_deg.hard_limit);
+                    limit.soft_limit = std::min({
+                        configured.max_bank_angle_deg.soft_limit,
+                        limit.hard_limit - adaptive_margins.max_bank_warning_margin_deg,
+                        limit.hard_limit});
                     break;
-                case LimitType::MAX_PITCH_UP:
-                    limit.soft_limit = dynamic_limits.max_pitch_up - adaptive_margins.max_pitch_up_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.max_pitch_up;
+                }
+                case LimitType::MAX_PITCH_UP: {
+                    limit.hard_limit = std::min(
+                        dynamic_limits.max_pitch_up,
+                        configured.max_pitch_up_deg.hard_limit);
+                    limit.soft_limit = std::min({
+                        configured.max_pitch_up_deg.soft_limit,
+                        limit.hard_limit -
+                            adaptive_margins.max_pitch_up_warning_margin_deg,
+                        limit.hard_limit});
                     break;
-                case LimitType::MAX_PITCH_DOWN:
-                    limit.soft_limit = dynamic_limits.max_pitch_down + adaptive_margins.max_pitch_down_warning_margin_deg;
-                    limit.hard_limit = dynamic_limits.max_pitch_down;
+                }
+                case LimitType::MAX_PITCH_DOWN: {
+                    limit.hard_limit = std::max(
+                        dynamic_limits.max_pitch_down,
+                        -std::abs(configured.max_pitch_down_deg.hard_limit));
+                    limit.soft_limit = std::max({
+                        -std::abs(configured.max_pitch_down_deg.soft_limit),
+                        limit.hard_limit +
+                            adaptive_margins.max_pitch_down_warning_margin_deg,
+                        limit.hard_limit});
                     break;
-                case LimitType::MAX_LOAD_FACTOR:
-                    limit.soft_limit = dynamic_limits.max_load_factor - adaptive_margins.max_load_factor_warning_margin;
-                    limit.hard_limit = dynamic_limits.max_load_factor;
+                }
+                case LimitType::MAX_LOAD_FACTOR: {
+                    if (lift_limited_load_envelope_collapsed) {
+                        limit.soft_limit = configured.max_load_factor_g.soft_limit;
+                        limit.hard_limit = configured.max_load_factor_g.hard_limit;
+                        break;
+                    }
+                    limit.hard_limit = std::min(
+                        dynamic_limits.max_load_factor,
+                        configured.max_load_factor_g.hard_limit);
+                    limit.soft_limit = std::min({
+                        configured.max_load_factor_g.soft_limit,
+                        warning_reaches_nominal_load ? limit.hard_limit :
+                            limit.hard_limit - adaptive_margins.max_load_factor_warning_margin,
+                        limit.hard_limit});
                     break;
-                case LimitType::MIN_LOAD_FACTOR:
-                    limit.soft_limit = dynamic_limits.min_load_factor + adaptive_margins.min_load_factor_warning_margin;
-                    limit.hard_limit = dynamic_limits.min_load_factor;
+                }
+                case LimitType::MIN_LOAD_FACTOR: {
+                    if (lift_limited_load_envelope_collapsed) {
+                        limit.soft_limit = configured.min_load_factor_g.soft_limit;
+                        limit.hard_limit = configured.min_load_factor_g.hard_limit;
+                        break;
+                    }
+                    limit.hard_limit = std::max(
+                        dynamic_limits.min_load_factor,
+                        configured.min_load_factor_g.hard_limit);
+                    limit.soft_limit = std::max({
+                        configured.min_load_factor_g.soft_limit,
+                        warning_reaches_nominal_load ? limit.hard_limit :
+                            limit.hard_limit + adaptive_margins.min_load_factor_warning_margin,
+                        limit.hard_limit});
                     break;
+                }
             }
         }
     }
 }
 
 StatusCode StandardFEP::update(const AircraftState& state) {
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
+    if (last_airspeed_backup_timestamp_ != TimePoint{} &&
+        state.timestamp <= last_airspeed_backup_timestamp_) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    if (external_publication_updates_.load(std::memory_order_acquire)) {
+        if (state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+            state.timestamp == TimePoint{}) {
+            return StatusCode::ERROR_INVALID_SOURCE;
+        }
+        if (state.timestamp < last_external_publication_timestamp_) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        if (sameFEPInputState(state, last_external_publication_state_)) {
+            return StatusCode::OK;
+        }
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
+    const auto result = updateState(state);
+    if (result == StatusCode::OK) last_airspeed_backup_timestamp_ = {};
+    return result;
+}
+
+StatusCode StandardFEP::updateFromAirspeedBackup(const AircraftState& state) {
+    if (state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+        state.sensor_validity_flags != 0 || !state.sensor_status.all_aoa_invalid ||
+        state.sensor_status.any_aoa_valid || std::isfinite(state.angle_of_attack) ||
+        !state.sensor_status.any_airspeed_valid || !std::isfinite(state.airspeed) ||
+        state.airspeed < 40.0 || state.airspeed > 500.0) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
+    if (!AircraftStatePublisher::isFreshForControl(state) ||
+        state.timestamp < last_airspeed_backup_timestamp_) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    if (state.timestamp == last_airspeed_backup_timestamp_) return StatusCode::OK;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (current_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+            current_state_.timestamp > state.timestamp) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+    }
+    const auto result = updateState(state);
+    if (result == StatusCode::OK) last_airspeed_backup_timestamp_ = state.timestamp;
+    return result;
+}
+
+StatusCode StandardFEP::updateFromValidatedPublication(
+    const AircraftStatePublication& publication) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto& metadata = publication.metadata;
+    if (publication.sequence_number == 0 ||
+        publication.published_at == TimePoint{} ||
+        publication.published_at < publication.state.timestamp ||
+        publication.published_at > now ||
+        !AircraftStatePublisher::isValidPublication(
+            publication.state, metadata) ||
+        metadata.fusion_time != publication.state.timestamp ||
+        metadata.quality_factor <= 0.0 || metadata.confidence <= 0.0 ||
+        metadata.contributing_sources.empty() || metadata.contributing_sources.size() > 2 ||
+        metadata.source_quality.size() > 3 || metadata.source_id.empty() ||
+        metadata.source_id != metadata.contributing_sources.front() ||
+        std::any_of(metadata.contributing_sources.begin(),
+                    metadata.contributing_sources.end(),
+                    [](const std::string& source_id) { return source_id.empty(); })) {
+        return StatusCode::ERROR_INVALID_SOURCE;
+    }
+    for (const auto& source : metadata.contributing_sources) {
+        const auto matches = [&](const auto& entry) { return entry.source_id == source; };
+        const auto quality = std::find_if(metadata.source_quality.begin(), metadata.source_quality.end(), matches);
+        if (std::count(metadata.contributing_sources.begin(), metadata.contributing_sources.end(), source) != 1 ||
+            std::find(metadata.rejected_sources.begin(), metadata.rejected_sources.end(), source) !=
+                metadata.rejected_sources.end() ||
+            quality == metadata.source_quality.end() || !quality->valid ||
+            quality->quality_factor < metadata.quality_factor ||
+            std::count_if(metadata.source_quality.begin(), metadata.source_quality.end(), matches) != 1) {
+            return StatusCode::ERROR_INVALID_SOURCE;
+        }
+    }
+    if (!AircraftStatePublisher::hasValidCriticalSensors(publication.state)) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
+    const auto accepted_at = std::chrono::steady_clock::now();
+    if (publication.state.timestamp <= last_airspeed_backup_timestamp_ ||
+        !AircraftStatePublisher::isFreshForControl(publication.state, accepted_at)) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    if (external_publication_updates_.load(std::memory_order_acquire)) {
+        if (publication.sequence_number == last_external_publication_sequence_ &&
+            publication.state.timestamp == last_external_publication_timestamp_) {
+            return sameFEPInputState(
+                       publication.state, last_external_publication_state_)
+                ? StatusCode::OK
+                : StatusCode::ERROR_INVALID_SOURCE;
+        }
+        if (publication.sequence_number <= last_external_publication_sequence_ ||
+            publication.state.timestamp <= last_external_publication_timestamp_) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (current_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+            current_state_.timestamp > publication.state.timestamp) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+    }
+
+    const StatusCode status = updateState(publication.state);
+    if (status == StatusCode::OK) {
+        last_airspeed_backup_timestamp_ = {};
+        last_external_publication_sequence_ = publication.sequence_number;
+        last_external_publication_timestamp_ = publication.state.timestamp;
+        last_external_publication_state_ = publication.state;
+        external_publication_updates_.store(true, std::memory_order_release);
+    }
+    return status;
+}
+
+bool StandardFEP::usesExternalPublicationUpdates() const {
+    return external_publication_updates_.load(std::memory_order_acquire);
+}
+
+bool StandardFEP::isProtectionStateCurrentFor(const AircraftState& state) const {
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
+    if (!external_publication_updates_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (!AircraftStatePublisher::isFreshForControl(state, now)) {
+        return false;
+    }
+    if (state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+        last_airspeed_backup_timestamp_ != TimePoint{} ||
+        state.timestamp == TimePoint{} ||
+        state.timestamp > last_external_publication_timestamp_ ||
+        !AircraftStatePublisher::isFreshForControl(
+            last_external_publication_state_, now)) {
+        return false;
+    }
+    return state.timestamp < last_external_publication_timestamp_ ||
+           sameFEPInputState(state, last_external_publication_state_);
+}
+
+StatusCode StandardFEP::updateState(const AircraftState& state) {
     std::unique_lock<std::mutex> lock(mutex_);
 
     // Record update time for timing certification
@@ -839,11 +1108,14 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Store the current state
     current_state_ = state;
-    if (current_configuration_.valid && isConfigurationChangeInterfaceActive()) {
-        applyEnvelopeConfiguration(current_state_, current_configuration_);
-    }
     const bool published_state_is_authoritative =
         current_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    const bool published_configuration_valid =
+        published_state_is_authoritative && state.aircraft_configuration_valid;
+    if (!published_configuration_valid && current_configuration_.valid &&
+        isConfigurationChangeInterfaceActive()) {
+        applyEnvelopeConfiguration(current_state_, current_configuration_);
+    }
     if ((!std::isfinite(current_state_.weight_kg) || current_state_.weight_kg <= 0.0) &&
         std::isfinite(current_state_.weight) && current_state_.weight > 0.0) {
         current_state_.weight_kg = current_state_.weight;
@@ -900,8 +1172,8 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         // Keep voting for diagnostics without replacing the accepted control state.
         const auto apply_voted_value = [published_state_is_authoritative](
             const VotedMeasurement& measurement, double& target) {
-            if (!published_state_is_authoritative && measurement.valid &&
-                std::isfinite(measurement.voted_value)) {
+            if (!published_state_is_authoritative && !measurement.monitoring_only &&
+                measurement.valid && std::isfinite(measurement.voted_value)) {
                 target = measurement.voted_value;
             }
         };
@@ -948,6 +1220,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     }
 
     refreshDynamicLimits(dynamic_limits);
+    bool warning_changed = false;
     for (auto& limit : limits_) {
         bool was_approaching = limit.approaching;
         bool was_exceeding = limit.exceeding;
@@ -981,10 +1254,12 @@ StatusCode StandardFEP::update(const AircraftState& state) {
         
         // If limit state changed, update protection status
         if (was_approaching != limit.approaching || was_exceeding != limit.exceeding) {
+            warning_changed = true;
             updateProtectionStatus(limit);
         }
     }
 
+    refreshInterventionLimits();
     const auto recovery_warning_action = updateRecoveryMonitoring(true);
     if (recovery_warning_action != RecoveryWarningAction::NONE) {
         lock.unlock();
@@ -994,7 +1269,7 @@ StatusCode StandardFEP::update(const AircraftState& state) {
 
     // Update intervention strategies
     if (intervention_logic_) {
-        StatusCode strategy_status = intervention_logic_->updateStrategies(current_state_, limits_);
+        StatusCode strategy_status = intervention_logic_->updateStrategies(current_state_, intervention_limits_);
         if (strategy_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                           "Failed to update intervention strategies");
@@ -1002,11 +1277,12 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     }
 
     // Update load factor coordinator with current state
-    if (load_factor_coordinator_ && std::isfinite(current_state_.nz)) {
+    if (load_factor_coordinator_) {
         double dt = std::max(0.001, std::min(elapsed_since_last_update, 0.1));
+        const AircraftState load_factor_state = current_state_;
 
         lock.unlock();
-        StatusCode load_factor_status = load_factor_coordinator_->update(current_state_, dt);
+        StatusCode load_factor_status = load_factor_coordinator_->update(load_factor_state, dt);
         lock.lock();
         if (load_factor_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
@@ -1017,25 +1293,65 @@ StatusCode StandardFEP::update(const AircraftState& state) {
     const auto warning_now = std::chrono::steady_clock::now();
     const auto warning_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         warning_now - last_warning_update_);
-    if (warning_elapsed.count() >= 100) {
-        if (fep_warning_coordinator_) {
-            StatusCode warning_status = fep_warning_coordinator_->updateWarnings(
-                limits_, current_state_, enabled_);
-            if (warning_status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                              "Failed to update FEP warning coordinator");
-            }
-        } else {
-            StatusCode warning_status = updateVisualWarnings(limits_);
-            if (warning_status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                              "Failed to update visual warnings");
-            }
+    if ((fep_warning_coordinator_ || warning_system_ || external_warning_) &&
+        (warning_changed || warning_elapsed.count() >= 100 ||
+         last_monitored_sample_.load(std::memory_order_relaxed) == TimePoint{})) {
+        const auto warning_status = fep_warning_coordinator_
+            ? fep_warning_coordinator_->updateWarnings(limits_, current_state_, enabled_)
+            : updateVisualWarnings(limits_);
+        if (warning_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Failed to update FEP warnings");
+            last_monitored_sample_.store(TimePoint{}, std::memory_order_release);
+            return StatusCode::OK;
         }
         last_warning_update_ = warning_now;
     }
-
+    last_monitored_sample_.store(detection_time, std::memory_order_release);
     return StatusCode::OK;
+}
+
+bool StandardFEP::hasCurrentMonitoringUpdate() const {
+    const auto sample = last_monitored_sample_.load(std::memory_order_acquire);
+    const auto now = std::chrono::steady_clock::now();
+    return sample != TimePoint{} && sample <= now &&
+           now - sample < AircraftStatePublisher::maximum_control_state_age;
+}
+
+FEPCommandDecision FlightEnvelopeProtection::evaluateCommand(const ControlCommands& commands) {
+    FEPCommandDecision decision;
+    decision.enabled = isEnabled();
+    decision.commands = decision.enabled ? protectCommands(commands) : commands;
+    if (!decision.enabled) return decision;
+
+    decision.limits = getLimits();
+    for (const auto& limit : decision.limits) {
+        const auto status = getProtectionStatus(limit.type);
+        if (!status.active) continue;
+        decision.active_limits |= interventionLimitBit(limit.type);
+        auto& highest = decision.highest_priority;
+        if (!highest.active || status.priority > highest.priority ||
+            (status.priority == highest.priority && status.activation_time < highest.activation_time)) {
+            highest = status;
+        }
+    }
+    decision.applied_limits = getLastAppliedProtectionLimitMask();
+    if (decision.applied_limits != 0U) {
+        decision.delivery = getInterventionDeliveryToken(decision.applied_limits);
+    }
+    return decision;
+}
+
+FEPCommandDecision StandardFEP::evaluateCommand(const ControlCommands& commands) {
+    // Release the observation before calling the FCC coordinator or SPS.
+    std::lock_guard<std::mutex> guard(writer_guard_mutex_);
+    if (last_airspeed_backup_timestamp_ != TimePoint{} ||
+        (usesExternalPublicationUpdates() &&
+         !AircraftStatePublisher::isFreshForControl(last_external_publication_state_))) {
+        FEPCommandDecision unavailable;
+        unavailable.commands = commands;
+        return unavailable;
+    }
+    return FlightEnvelopeProtection::evaluateCommand(commands);
 }
 
 ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
@@ -1045,8 +1361,9 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
     std::unique_lock<std::mutex> lock(mutex_);
     last_applied_protection_limit_mask_ = 0;
     
-    if (!enabled_) {
-        return commands; // FEP is disabled, return original commands
+    if (!enabled_ || (current_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+                      current_state_.sensor_validity_flags == 0)) {
+        return commands;
     }
 
     const auto recovery_warning_action = updateRecoveryMonitoring(false);
@@ -1062,7 +1379,8 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
 
     if (intervention_logic_) {
         // Apply enhanced intervention logic
-        const auto intervention_result = intervention_logic_->applyIntervention(commands, current_state_, limits_);
+        const auto intervention_result = intervention_logic_->applyIntervention(
+            commands, current_state_, intervention_limits_);
         protected_commands = intervention_result.modified;
         applied_protection_limits = intervention_result.limits_applied;
 
@@ -1091,7 +1409,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
         std::vector<EnvelopeLimit> violated_limits;
         std::vector<EnvelopeLimit> approaching_limits;
 
-        for (const auto& limit : limits_) {
+        for (const auto& limit : intervention_limits_) {
             if (limit.exceeding) {
                 limits_violated = true;
                 violated_limits.push_back(limit);
@@ -1272,6 +1590,7 @@ ControlCommands StandardFEP::protectCommands(const ControlCommands& commands) {
 }
 
 void StandardFEP::setEnabled(bool enabled) {
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
     if (!enabled_) {
@@ -1309,7 +1628,9 @@ bool StandardFEP::isProtectionActiveUnlocked() const {
 }
 
 StandardFEP::RecoveryWarningAction StandardFEP::updateRecoveryMonitoring(bool new_state_observed) {
-    const bool limits_active = isProtectionActiveUnlocked();
+    const bool limits_active = std::any_of(
+        intervention_limits_.begin(), intervention_limits_.end(),
+        [](const auto& limit) { return limit.approaching || limit.exceeding; });
     const bool sensors_available = !degraded_mode_controller_ ||
         degraded_mode_controller_->getFusedSensorValues().protection_feasible;
     const bool state_valid = sensors_available && current_state_.timestamp != TimePoint{} &&
@@ -1420,9 +1741,9 @@ void StandardFEP::applyRecoveryDeadlineAction(
     }
 
     const auto find_limit = [this](LimitType type) -> const EnvelopeLimit* {
-        const auto it = std::find_if(limits_.begin(), limits_.end(),
+        const auto it = std::find_if(intervention_limits_.begin(), intervention_limits_.end(),
             [type](const EnvelopeLimit& limit) { return limit.type == type; });
-        return it == limits_.end() ? nullptr : &*it;
+        return it == intervention_limits_.end() ? nullptr : &*it;
     };
     const auto correction_ratio = [](const EnvelopeLimit* limit,
                                      bool lower_limit) -> double {
@@ -1530,6 +1851,7 @@ std::vector<EnvelopeLimit> StandardFEP::getLimits() const {
 }
 
 void StandardFEP::setLimit(LimitType type, double soft_limit, double hard_limit) {
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
     
     // Find the limit with the specified type
@@ -1545,6 +1867,22 @@ void StandardFEP::setLimit(LimitType type, double soft_limit, double hard_limit)
         }
         it->soft_limit = soft_limit;
         it->hard_limit = hard_limit;
+        refreshInterventionLimits();
+    }
+}
+
+void StandardFEP::refreshInterventionLimits() {
+    // An early VMO caution must not start a recovery or move the elevator.
+    // A tighter flap, gear or Mach limit retains its own protection threshold.
+    intervention_limits_ = limits_;
+    const auto& envelope = aircraft_config_.envelope_limits;
+    for (auto& limit : intervention_limits_) {
+        if (limit.type == LimitType::MAX_SPEED &&
+            limit.hard_limit == envelope.max_operating_speed) {
+            limit.soft_limit = envelope.max_operating_speed - envelope.vmo_overspeed_margin_knots;
+            limit.approaching = limit.current_value >= limit.soft_limit;
+            break;
+        }
     }
 }
 
@@ -1595,6 +1933,15 @@ void StandardFEP::updateLimit(EnvelopeLimit& limit, const AircraftState& state) 
     }
 
     limit.current_value = current_value;
+
+    if ((limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA) &&
+        (!state.sensor_status.any_aoa_valid || state.sensor_status.all_aoa_invalid ||
+         !std::isfinite(current_value))) {
+        limit.current_value = std::numeric_limits<double>::quiet_NaN();
+        limit.approaching = false;
+        limit.exceeding = false;
+        return;
+    }
 
     // Recompute both flags directly each cycle. Protection hysteresis is
     // handled separately, so prior flag values never affect these thresholds.
@@ -1926,7 +2273,11 @@ void StandardFEP::applyLoadFactorProtections(
     if (min_load_factor_it != limits_.end() && min_load_factor_it->exceeding) {
         const ControlCommands before_protection = commands;
         if (commands.elevator > 0.0) {
-            double load_ratio = std::max(0.0, (min_load_factor_it->hard_limit - state.nz) / min_load_factor_it->hard_limit);
+            const double hard_limit_magnitude = std::abs(min_load_factor_it->hard_limit);
+            const double load_ratio = hard_limit_magnitude > 1.0e-9
+                ? std::max(0.0,
+                    (min_load_factor_it->hard_limit - state.nz) / hard_limit_magnitude)
+                : 0.0;
             commands.elevator *= std::max(0.0, 1.0 - load_ratio * 2.0);
 
             if (load_ratio > 0.1) {
@@ -2273,6 +2624,7 @@ StatusCode StandardFEP::initializeFEPWarnings() {
 }
 
 StatusCode StandardFEP::setVMOOverspeedMargin(double margin_knots) {
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
 
     const double vmo = aircraft_config_.envelope_limits.max_operating_speed;
@@ -2285,7 +2637,14 @@ StatusCode StandardFEP::setVMOOverspeedMargin(double margin_knots) {
         return StatusCode::INVALID_CONFIGURATION;
     }
 
-    aircraft_config_.envelope_limits.vmo_overspeed_margin_knots = margin_knots;
+    auto limits = aircraft_config_.envelope_limits;
+    limits.vmo_overspeed_margin_knots = margin_knots;
+    if (!validateEnvelopeLimits(limits)) {
+        return StatusCode::INVALID_CONFIGURATION;
+    }
+    aircraft_config_.envelope_limits = limits;
+    envelope_calculator_ = std::make_unique<FlightEnvelopeCalculator>(aircraft_config_);
+    refreshInterventionLimits();
     return StatusCode::OK;
 }
 
@@ -2855,11 +3214,28 @@ ProtectionStates StandardFEP::getCurrentProtectionStates() const {
     }
     
     // Check load factor protection state
-    auto g_limit = std::find_if(limits_.begin(), limits_.end(),
-                               [](const auto& limit) { return limit.type == LimitType::MAX_LOAD_FACTOR; });
-    if (g_limit != limits_.end()) {
-        states.load_factor_protection_active = g_limit->exceeding || g_limit->approaching;
-        states.g_margin = g_limit->hard_limit - std::abs(current_state_.nz);
+    const auto max_g_limit = std::find_if(limits_.begin(), limits_.end(),
+        [](const auto& limit) { return limit.type == LimitType::MAX_LOAD_FACTOR; });
+    const auto min_g_limit = std::find_if(limits_.begin(), limits_.end(),
+        [](const auto& limit) { return limit.type == LimitType::MIN_LOAD_FACTOR; });
+    if (std::isfinite(current_state_.nz) &&
+        (max_g_limit != limits_.end() || min_g_limit != limits_.end())) {
+        const bool positive_limit_active = max_g_limit != limits_.end() &&
+            (max_g_limit->exceeding || max_g_limit->approaching);
+        const bool negative_limit_active = min_g_limit != limits_.end() &&
+            (min_g_limit->exceeding || min_g_limit->approaching);
+        states.load_factor_protection_active =
+            positive_limit_active || negative_limit_active;
+
+        double positive_margin = std::numeric_limits<double>::infinity();
+        if (max_g_limit != limits_.end() && std::isfinite(max_g_limit->hard_limit)) {
+            positive_margin = max_g_limit->hard_limit - current_state_.nz;
+        }
+        double negative_margin = std::numeric_limits<double>::infinity();
+        if (min_g_limit != limits_.end() && std::isfinite(min_g_limit->hard_limit)) {
+            negative_margin = current_state_.nz - min_g_limit->hard_limit;
+        }
+        states.g_margin = std::min(positive_margin, negative_margin);
     }
     
     // Check pitch protection state
@@ -2985,6 +3361,12 @@ FEPRedundantMonitoringChannels* StandardFEP::getRedundantMonitoring() {
     return redundant_monitoring_.get();
 }
 
+std::shared_ptr<FEPRedundantMonitoringChannels>
+StandardFEP::getRedundantMonitoringHandle() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return redundant_monitoring_;
+}
+
 bool StandardFEP::isRedundantMonitoringAvailable() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!redundant_monitoring_) {
@@ -3014,7 +3396,7 @@ void StandardFEP::setRedundantMonitoringEnabled(bool enabled) {
         config.aoa_discrepancy_threshold_deg = 1.0;
         config.bank_angle_discrepancy_threshold_deg = 2.0;
 
-        redundant_monitoring_ = std::make_unique<FEPRedundantMonitoringChannels>(
+        redundant_monitoring_ = std::make_shared<FEPRedundantMonitoringChannels>(
             aircraft_config_, config);
 
         StatusCode status = redundant_monitoring_->initialize();
@@ -3256,6 +3638,7 @@ std::string StandardFEP::getPitchCoordinationCertificationReport() const {
 StatusCode StandardFEP::onAircraftConfigurationChange(
     const AircraftConfigurationChangeData& config_data) {
     auto start_time = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
     std::lock_guard<std::mutex> lock(mutex_);
 
     configuration_changes_received_++;
@@ -3263,6 +3646,16 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
     if (!config_data.valid || !std::isfinite(config_data.flap_position_deg) ||
         !std::isfinite(config_data.slat_position_deg) ||
         !std::isfinite(config_data.cg_position_pct) || !std::isfinite(config_data.weight_kg) ||
+        !std::isfinite(config_data.speedbrake_position_pct) ||
+        config_data.flap_position_deg < 0.0 ||
+        aircraft_config_.flight_envelope_params.flap_configurations.empty() ||
+        config_data.flap_position_deg >
+            aircraft_config_.flight_envelope_params.flap_configurations.back().position_deg ||
+        config_data.flap_detent < 0 ||
+        config_data.slat_position_deg < 0.0 || config_data.slat_position_deg > 90.0 ||
+        config_data.speedbrake_position_pct < 0.0 ||
+        config_data.speedbrake_position_pct > 100.0 ||
+        config_data.cg_position_pct < 0.0 || config_data.cg_position_pct > 100.0 ||
         config_data.weight_kg < 0.0) {
         AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
                       "IR-FEP-05: Received invalid configuration data");
@@ -3289,6 +3682,7 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
 
     if (envelope_calculator_) {
         refreshDynamicLimits(envelope_calculator_->calculateLimits(current_state_));
+        refreshInterventionLimits();
     }
 
     ConfigurationChangeEvent event;

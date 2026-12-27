@@ -6,6 +6,7 @@
 #include "data_fusion.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
+#include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "sensor_interface.h"
 #include "stall_protection.h"
@@ -621,6 +622,10 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
         auto fcc = std::make_shared<ap::FlightControlComputer>(50.0);
         ASSERT_EQ(fcc->setMultiFCCHardwareArchitecture(architecture), StatusCode::OK);
         ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
+        auto fep = std::make_shared<ap::StandardFEP>(ap::AircraftConfiguration{});
+        ASSERT_EQ(fep->initialize(), StatusCode::OK);
+        fep->setRedundantMonitoringEnabled(true);
+        fcc->setFEP(fep);
         auto sps = std::make_shared<ap::StandardSPS>(ap::AircraftConfiguration{});
         initializeSps(*sps);
         fcc->setSPS(sps);
@@ -654,7 +659,9 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
         ASSERT_EQ(fusion_manager.initialize(), StatusCode::OK);
         ap::TimePoint last_publication{};
         const auto flight_start = std::chrono::steady_clock::now();
-        double airspeed = 125.0;
+        // Start clear of the temperature adjusted stall warning and its hysteresis.
+        constexpr double initial_cruise_speed = 135.0;
+        double airspeed = initial_cruise_speed;
         const auto feed = [&](std::chrono::milliseconds duration, double target_airspeed,
                               std::optional<double> aoa) {
             const auto start = std::chrono::steady_clock::now();
@@ -691,20 +698,26 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
         };
 
         ASSERT_EQ(architecture->startAll(), StatusCode::OK);
-        feed(120ms, 125.0, 3.0);
+        feed(120ms, initial_cruise_speed, 3.0);
         ASSERT_GT(adapter.getComplianceStatus().total_fcc_updates, 0U);
         ASSERT_EQ(fcc->start(), StatusCode::OK);
-        feed(200ms, 125.0, 3.0);
+        feed(200ms, initial_cruise_speed, 3.0);
         ASSERT_EQ(sps->getState(), ap::StallProtectionState::NORMAL);
         EXPECT_GT(sps->getAoAMargin(), 0.0);
 
-        feed(160ms, 125.0, std::nullopt);
+        feed(160ms, initial_cruise_speed, std::nullopt);
         const auto complete_updates = adapter.getComplianceStatus().total_fcc_updates;
         EXPECT_FALSE(adapter.getValidatedSensorDataForSource("primary"));
         EXPECT_FALSE(adapter.getValidatedSensorDataForSource("secondary"));
         EXPECT_FALSE(adapter.getValidatedAcquisition());
         EXPECT_FALSE(fcc->getPublishedAircraftState());
         EXPECT_EQ(sps->getState(), ap::StallProtectionState::NORMAL);
+        auto remaining_protection = fep->getFusedSensorValues();
+        EXPECT_TRUE(remaining_protection.airspeed_valid);
+        EXPECT_FALSE(remaining_protection.aoa_valid);
+        EXPECT_TRUE(remaining_protection.bank_angle_valid);
+        EXPECT_NEAR(remaining_protection.airspeed_kts,
+                    sensor_interface->getSensorData().state.airspeed, 0.1);
 
         feed(2s, 88.0, std::nullopt);
         EXPECT_EQ(adapter.getComplianceStatus().total_fcc_updates, complete_updates);
@@ -715,15 +728,24 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
         EXPECT_TRUE(sps->getStickShakerStatus().active);
         EXPECT_FALSE(sps->getStickPusherStatus().active);
 
-        feed(2s, 125.0, std::nullopt);
+        feed(2s, initial_cruise_speed, std::nullopt);
         EXPECT_GT(sps->getAoAMargin(), 0.0);
-        feed(350ms, 125.0, 3.0);
+        feed(350ms, initial_cruise_speed, 3.0);
         EXPECT_GT(adapter.getComplianceStatus().total_fcc_updates, complete_updates);
         EXPECT_EQ(sps->getState(), ap::StallProtectionState::NORMAL);
         EXPECT_FALSE(sps->getStickPusherStatus().active);
 
+        ASSERT_EQ(fcc->stop(), StatusCode::OK);
+        feed(500ms, initial_cruise_speed - 5.0, std::nullopt);
+        feed(120ms, initial_cruise_speed - 5.0, std::nullopt);
+        remaining_protection = fep->getFusedSensorValues();
+        EXPECT_TRUE(remaining_protection.airspeed_valid);
+        EXPECT_FALSE(remaining_protection.aoa_valid);
+        EXPECT_NEAR(remaining_protection.airspeed_kts,
+                    sensor_interface->getSensorData().state.airspeed, 0.1);
+        EXPECT_FALSE(fcc->getPublishedAircraftState());
+
         EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
-        EXPECT_EQ(fcc->stop(), StatusCode::OK);
         EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
         EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
         EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);

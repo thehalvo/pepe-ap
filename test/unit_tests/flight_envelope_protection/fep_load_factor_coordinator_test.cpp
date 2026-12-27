@@ -123,6 +123,32 @@ TEST_F(FEPLoadFactorCoordinatorTest, StructuralBoundariesLimitCommandsAtAndBeyon
     verify_boundary(config_.envelope_limits.min_load_factor_g.hard_limit - 0.5, 5.0);
 }
 
+TEST_F(FEPLoadFactorCoordinatorTest, SignedLoadProtectionClearsOnLossAndResumesWithFreshData) {
+    RecordProperty("requirements", "PR-FEP-05 SR-FEP-05 SR-FEP-06");
+    auto state = createTestState();
+    state.load_factor_g = -1.2;
+    ASSERT_TRUE(coordinator_->checkInterventionRequired(state).negative_limit_exceeded);
+    ASSERT_EQ(coordinator_->update(state, 0.02), StatusCode::OK);
+    ASSERT_TRUE(coordinator_->isProtectionActive());
+    EXPECT_DOUBLE_EQ(coordinator_->applyProtection(0.8, state), 0.0);
+    EXPECT_DOUBLE_EQ(coordinator_->applyProtection(-0.8, state), -0.8);
+
+    state.normal_acceleration_valid = false;
+    EXPECT_FALSE(coordinator_->checkInterventionRequired(state).negative_limit_exceeded);
+    EXPECT_DOUBLE_EQ(coordinator_->applyProtection(0.8, state), 0.8);
+    ASSERT_EQ(coordinator_->update(state, 0.02), StatusCode::OK);
+    EXPECT_FALSE(coordinator_->isProtectionActive());
+    ASSERT_EQ(coordinator_->getLoadFactorHistory().size(), 1U);
+
+    state.normal_acceleration_valid = true;
+    state.nz = 2.6;
+    ASSERT_EQ(coordinator_->update(state, 0.02), StatusCode::OK);
+    EXPECT_TRUE(coordinator_->isProtectionActive());
+    EXPECT_DOUBLE_EQ(coordinator_->applyProtection(-0.8, state), 0.0);
+    EXPECT_DOUBLE_EQ(coordinator_->applyProtection(0.8, state), 0.8);
+    EXPECT_DOUBLE_EQ(coordinator_->getLoadFactorHistory().back().rate_of_change, 0.0);
+}
+
 TEST_F(FEPLoadFactorCoordinatorTest, UnavailableLoadIsExcludedUntilAValidChannelReports) {
     RecordProperty("requirements", "PR-FEP-05 SR-FEP-04 SR-FEP-06");
     StandardFEP fep(config_);

@@ -7,7 +7,7 @@ namespace ap {
 FEPDisplayStatusBuilder::FEPDisplayStatusBuilder(FlightEnvelopeProtection* fep)
     : fep_(fep)
     , intervention_logic_(nullptr)
-    , degraded_mode_controller_(nullptr)
+    , degraded_mode_controller_(fep ? fep->getDegradedModeController() : nullptr)
     , warning_coordinator_(nullptr)
     , sequence_number_(0) {
 }
@@ -99,7 +99,8 @@ FEPSpeedMargins FEPDisplayStatusBuilder::buildSpeedMargins(
     margins.safe_speed_band_low = margins.min_maneuver_speed_kts;
     margins.safe_speed_band_high = margins.vmo_limit_kts - 5.0;  // 5 kt margin below VMO
 
-    margins.data_valid = (max_speed != nullptr || min_speed != nullptr);
+    margins.data_valid = max_speed && min_speed && margins.overspeed_margin.data_valid &&
+                         margins.min_speed_margin.data_valid;
     return margins;
 }
 
@@ -110,8 +111,13 @@ FEPAoAMargins FEPDisplayStatusBuilder::buildAoAMargins(
     FEPAoAMargins margins;
 
     const EnvelopeLimit* max_aoa = findLimit(limits, LimitType::MAX_AOA);
+    margins.aoa_margin.data_valid = false;
     if (max_aoa) {
         margins.aoa_margin = limitToMarginData(*max_aoa);
+        if (!margins.aoa_margin.data_valid) {
+            margins.data_valid = false;
+            return margins;
+        }
         margins.stall_aoa_deg = max_aoa->hard_limit;
         margins.stick_shaker_aoa_deg = max_aoa->soft_limit;
         margins.alpha_prot_deg = max_aoa->soft_limit - 1.0;  // 1 deg before stick shaker
@@ -135,7 +141,7 @@ FEPAoAMargins FEPDisplayStatusBuilder::buildAoAMargins(
 
 FEPAttitudeMargins FEPDisplayStatusBuilder::buildAttitudeMargins(
     const std::vector<EnvelopeLimit>& limits,
-    const AircraftState& state) {
+    const AircraftState&) {
 
     FEPAttitudeMargins margins;
 
@@ -144,7 +150,7 @@ FEPAttitudeMargins FEPDisplayStatusBuilder::buildAttitudeMargins(
     if (max_bank) {
         margins.bank_margin = limitToMarginData(*max_bank);
         margins.max_bank_limit_deg = max_bank->hard_limit;
-        margins.current_bank_deg = max_bank->current_value;
+        margins.current_bank_deg = margins.bank_margin.current_value;
     }
 
     // Pitch up margins
@@ -161,8 +167,10 @@ FEPAttitudeMargins FEPDisplayStatusBuilder::buildAttitudeMargins(
         margins.max_pitch_down_deg = max_pitch_down->hard_limit;
     }
 
-    margins.current_pitch_deg = state.attitude.pitch;
-    margins.data_valid = (max_bank != nullptr || max_pitch_up != nullptr);
+    margins.current_pitch_deg = margins.pitch_up_margin.current_value;
+    margins.data_valid = max_bank && max_pitch_up && max_pitch_down &&
+                         margins.bank_margin.data_valid && margins.pitch_up_margin.data_valid &&
+                         margins.pitch_down_margin.data_valid;
     return margins;
 }
 
@@ -176,7 +184,7 @@ FEPLoadFactorMargins FEPDisplayStatusBuilder::buildLoadFactorMargins(
     if (max_g) {
         margins.positive_g_margin = limitToMarginData(*max_g);
         margins.max_positive_g = max_g->hard_limit;
-        margins.current_load_factor = max_g->current_value;
+        margins.current_load_factor = margins.positive_g_margin.current_value;
     }
 
     const EnvelopeLimit* min_g = findLimit(limits, LimitType::MIN_LOAD_FACTOR);
@@ -190,7 +198,8 @@ FEPLoadFactorMargins FEPDisplayStatusBuilder::buildLoadFactorMargins(
         margins.buffet_onset_g = max_g->soft_limit;
     }
 
-    margins.data_valid = (max_g != nullptr);
+    margins.data_valid = max_g && min_g && margins.positive_g_margin.data_valid &&
+                         margins.negative_g_margin.data_valid;
     return margins;
 }
 
@@ -304,6 +313,12 @@ FEPWarningIntensity FEPDisplayStatusBuilder::buildWarningIntensity(
         intensity.load_factor_intensity = calculateWarningIntensity(*max_g);
     }
 
+    const EnvelopeLimit* min_g = findLimit(limits, LimitType::MIN_LOAD_FACTOR);
+    if (min_g) {
+        intensity.load_factor_intensity = std::max(
+            intensity.load_factor_intensity, calculateWarningIntensity(*min_g));
+    }
+
     // Overall intensity is the maximum of all
     const double intensity_without_underspeed = std::max({
         intensity.overspeed_intensity,
@@ -387,21 +402,21 @@ FEPDegradationStatus FEPDisplayStatusBuilder::buildDegradationStatus() {
         status.load_factor_protection_degraded = degraded_state.load_factor_degraded;
 
         // Check backup sensor usage
-        status.using_backup_airspeed =
+        const auto fused = degraded_mode_controller_->getFusedSensorValues();
+        status.using_backup_airspeed = fused.airspeed_valid &&
             (degraded_state.active_airspeed_source != FEPSensorType::AIRSPEED_PRIMARY);
-        status.using_backup_aoa =
+        status.using_backup_aoa = fused.aoa_valid &&
             (degraded_state.active_aoa_source != FEPSensorType::AOA_PRIMARY);
-        status.using_computed_aoa =
+        status.using_computed_aoa = fused.aoa_valid &&
             (degraded_state.active_aoa_source == FEPSensorType::AOA_COMPUTED);
-        status.using_backup_attitude =
+        status.using_backup_attitude = fused.bank_angle_valid &&
             (degraded_state.active_bank_source != FEPSensorType::BANK_ANGLE_PRIMARY);
 
         // Get confidence levels from fused sensor values
-        FEPFusedSensorValues fused = degraded_mode_controller_->getFusedSensorValues();
-        status.airspeed_confidence = fused.airspeed_confidence;
-        status.aoa_confidence = fused.aoa_confidence;
-        status.attitude_confidence = fused.bank_angle_confidence;
-        status.load_factor_confidence = fused.load_factor_confidence;
+        status.airspeed_confidence = fused.airspeed_valid ? fused.airspeed_confidence : 0.0;
+        status.aoa_confidence = fused.aoa_valid ? fused.aoa_confidence : 0.0;
+        status.attitude_confidence = fused.bank_angle_valid ? fused.bank_angle_confidence : 0.0;
+        status.load_factor_confidence = fused.load_factor_valid ? fused.load_factor_confidence : 0.0;
 
         // Count active sensors
         auto all_health = degraded_mode_controller_->getAllSensorHealth();
@@ -443,6 +458,11 @@ FEPDegradationStatus FEPDisplayStatusBuilder::buildDegradationStatus() {
 
 EnvelopeMarginData FEPDisplayStatusBuilder::limitToMarginData(const EnvelopeLimit& limit) {
     EnvelopeMarginData data;
+    if (!std::isfinite(limit.current_value) || !std::isfinite(limit.soft_limit) ||
+        !std::isfinite(limit.hard_limit)) {
+        data.data_valid = false;
+        return data;
+    }
 
     data.current_value = limit.current_value;
     data.soft_limit = limit.soft_limit;
@@ -451,7 +471,7 @@ EnvelopeMarginData FEPDisplayStatusBuilder::limitToMarginData(const EnvelopeLimi
     // Calculate margins (positive = within limit, negative = exceeded)
     // Handle both min and max type limits
     if (limit.type == LimitType::MIN_SPEED || limit.type == LimitType::MIN_LOAD_FACTOR ||
-        limit.type == LimitType::MIN_AOA) {
+        limit.type == LimitType::MIN_AOA || limit.type == LimitType::MAX_PITCH_DOWN) {
         // For minimum limits, margin is current minus limit
         data.margin_to_soft = limit.current_value - limit.soft_limit;
         data.margin_to_hard = limit.current_value - limit.hard_limit;

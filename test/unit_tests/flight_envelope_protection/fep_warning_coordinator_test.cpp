@@ -250,6 +250,8 @@ TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesUnderspeedWarningAndLight) {
     EXPECT_FALSE(light_state.overspeed_light_active);
     EXPECT_TRUE(warning_system_->isWarningActive("FEP_UNDERSPEED_APPROACHING"));
     EXPECT_FALSE(warning_system_->isWarningActive("FEP_OVERSPEED_APPROACHING"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STALL_APPROACHING"));
+    EXPECT_FALSE(coordinator_->getStickShakerState().active);
     EXPECT_TRUE(isExternalWarningActive("FEP_UNDERSPEED"));
     EXPECT_FALSE(isExternalWarningActive("FEP_OVERSPEED"));
 
@@ -265,6 +267,8 @@ TEST_F(FEPWarningCoordinatorTest, MinimumSpeedUsesUnderspeedWarningAndLight) {
     EXPECT_FALSE(warning_system_->isWarningActive("FEP_UNDERSPEED_APPROACHING"));
     EXPECT_TRUE(warning_system_->isWarningActive("FEP_UNDERSPEED_CRITICAL"));
     EXPECT_FALSE(warning_system_->isWarningActive("FEP_OVERSPEED_CRITICAL"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STALL_CRITICAL"));
+    EXPECT_FALSE(coordinator_->getStickShakerState().active);
     EXPECT_TRUE(isExternalWarningActive("FEP_UNDERSPEED"));
 
     limit.current_value = 206.0;
@@ -399,6 +403,8 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnOverspeedStallRisk) {
     // Create MAX_SPEED limit exceeding with elevated AoA
     state_.airspeed = 260.0;
     state_.angle_of_attack = 11.0;  // 70% of stall AoA (15.0 * 0.7 = 10.5)
+    limits.push_back(createLimit(LimitType::MAX_AOA, 12.0, 15.0, 11.0,
+                                false, false, "Maximum Angle of Attack"));
     limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 260.0,
                                 false, true, "Maximum Speed"));
 
@@ -422,6 +428,29 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnOverspeedStallRisk) {
     EXPECT_TRUE(has_overspeed_reason);
 }
 
+TEST_F(FEPWarningCoordinatorTest, SecondaryShakerThresholdUsesConfiguredAoALimit) {
+    state_.airspeed = 260.0;
+    state_.angle_of_attack = 11.0;
+    std::vector<EnvelopeLimit> limits{
+        createLimit(LimitType::MAX_AOA, 16.0, 20.0, 11.0,
+                    false, false, "Maximum Angle of Attack"),
+        createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 260.0,
+                    false, true, "Maximum Speed")
+    };
+
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+    EXPECT_FALSE(coordinator_->getStickShakerState().active);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STALL_APPROACHING"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+
+    state_.angle_of_attack = 15.0;
+    limits.front().current_value = 15.0;
+    ASSERT_EQ(coordinator_->updateWarnings(limits, state_), StatusCode::OK);
+    const auto shaker_state = coordinator_->getStickShakerState();
+    EXPECT_TRUE(shaker_state.active);
+    EXPECT_EQ(shaker_state.primary_reason, StickShakerReason::OVERSPEED_STALL_RISK);
+}
+
 // Test 4: Stick shaker activation on high AoA during bank angle
 TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnHighAoABankAngle) {
     std::vector<EnvelopeLimit> limits;
@@ -429,6 +458,8 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnHighAoABankAngle) {
     // Create MAX_BANK_ANGLE limit exceeding with elevated AoA
     state_.attitude.roll = 70.0;
     state_.angle_of_attack = 10.0;  // 60% of stall AoA (15.0 * 0.6 = 9.0)
+    limits.push_back(createLimit(LimitType::MAX_AOA, 12.0, 15.0, 10.0,
+                                false, false, "Maximum Angle of Attack"));
     limits.push_back(createLimit(LimitType::MAX_BANK_ANGLE, 60.0, 67.0, 70.0,
                                 false, true, "Maximum Bank Angle"));
 
@@ -461,6 +492,8 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnMultipleLimits) {
     state_.attitude.roll = 70.0;
     state_.angle_of_attack = 10.0;  // 60% of stall AoA
 
+    limits.push_back(createLimit(LimitType::MAX_AOA, 12.0, 15.0, 10.0,
+                                false, false, "Maximum Angle of Attack"));
     limits.push_back(createLimit(LimitType::MAX_SPEED, 250.0, 260.0, 260.0,
                                 false, true, "Maximum Speed"));
     limits.push_back(createLimit(LimitType::MAX_BANK_ANGLE, 60.0, 67.0, 70.0,
@@ -486,6 +519,30 @@ TEST_F(FEPWarningCoordinatorTest, StickShakerActivationOnMultipleLimits) {
     EXPECT_TRUE(has_multiple_reason);
 }
 
+TEST_F(FEPWarningCoordinatorTest, InvalidFiniteAoAClearsStaleStallWarningAndShaker) {
+    state_.angle_of_attack = 13.0;
+    const EnvelopeLimit approaching_stall = createLimit(
+        LimitType::MAX_AOA, 12.0, 15.0, 13.0, true, false,
+        "Maximum Angle of Attack");
+
+    ASSERT_EQ(coordinator_->updateWarnings({approaching_stall}, state_), StatusCode::OK);
+    EXPECT_TRUE(coordinator_->getStickShakerState().active);
+    EXPECT_TRUE(warning_system_->isWarningActive("FEP_STALL_APPROACHING"));
+    EXPECT_TRUE(coordinator_->getCautionLightState().stall_warning_light_active);
+
+    state_.sensor_status.any_aoa_valid = false;
+    state_.sensor_status.all_aoa_invalid = true;
+    ASSERT_EQ(coordinator_->updateWarnings({approaching_stall}, state_), StatusCode::OK);
+
+    EXPECT_FALSE(coordinator_->getStickShakerState().active);
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STALL_APPROACHING"));
+    EXPECT_FALSE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+    const auto lights = coordinator_->getCautionLightState();
+    EXPECT_FALSE(lights.stall_warning_light_active);
+    EXPECT_FALSE(lights.master_caution_active);
+    EXPECT_FALSE(lights.master_warning_active);
+}
+
 TEST_F(FEPWarningCoordinatorTest, MissingMotorLeavesStallWarningAvailable) {
     RecordProperty("requirements", "FR-FEP-08 IR-FEP-04 SR-SP-06");
     stick_shaker_->setHardwareRequired(true);
@@ -507,6 +564,7 @@ TEST_F(FEPWarningCoordinatorTest, MultipleLimitsRequestNonzeroIntensityAndReleas
     RecordProperty("requirements", "FR-FEP-08 FR-SP-04 SR-SP-03");
     state_.angle_of_attack = 10.0;
     const std::vector<EnvelopeLimit> limits{
+        createLimit(LimitType::MAX_AOA, 12.0, 15.0, 10.0, false, false, "Maximum AoA"),
         createLimit(LimitType::MIN_SPEED, 205.0, 195.0, 190.0, false, true, "Minimum speed"),
         createLimit(LimitType::MAX_PITCH_UP, 18.0, 20.0, 21.0, false, true, "Pitch")
     };

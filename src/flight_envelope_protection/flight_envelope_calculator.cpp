@@ -3,8 +3,34 @@
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
+#include <limits>
 
 namespace ap {
+
+namespace {
+
+double getBankAngleDegrees(const AircraftState& state) {
+    if (std::isfinite(state.bank_angle) && state.bank_angle != 0.0) {
+        return state.bank_angle;
+    }
+    return std::isfinite(state.attitude.roll) ? state.attitude.roll : 0.0;
+}
+
+double getBankLoadFactor(const AircraftState& state) {
+    const double bank_angle_rad = std::clamp(
+        std::abs(getBankAngleDegrees(state)), 0.0, 80.0) * M_PI / 180.0;
+    return 1.0 / std::max(0.17, std::cos(bank_angle_rad));
+}
+
+double getEffectiveLoadFactor(const AircraftState& state) {
+    const double measured_load_factor = state.normalLoadFactorG();
+    return std::max({
+        1.0,
+        getBankLoadFactor(state),
+        std::isfinite(measured_load_factor) ? measured_load_factor : 1.0});
+}
+
+}  // namespace
 
 FlightEnvelopeCalculator::FlightEnvelopeCalculator(const AircraftConfiguration& config)
     : aircraft_config_(config),
@@ -12,7 +38,9 @@ FlightEnvelopeCalculator::FlightEnvelopeCalculator(const AircraftConfiguration& 
 }
 
 StatusCode FlightEnvelopeCalculator::initialize() {
-    if (!validateFlightEnvelopeParameters(aircraft_config_.flight_envelope_params)) {
+    if (!validateFlightEnvelopeParameters(aircraft_config_.flight_envelope_params) ||
+        !validateEnvelopeLimits(aircraft_config_.envelope_limits) ||
+        !validateStallProtectionParameters(aircraft_config_.stall_params)) {
         return StatusCode::INVALID_CONFIGURATION;
     }
 
@@ -39,25 +67,67 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     limits.temperature_adjustment = calculateTemperatureAdjustment(state.altitude, state.temperature_c);
 
     // Calculate indicated stall speeds with temperature correction
-    double weight_kg = state.weight_kg > 0 ? state.weight_kg : aircraft_config_.mass_kg;
-    limits.vstall_current = calculateStallSpeed(weight_kg, state.flap_position_deg,
-                                                state.attitude.roll, state.center_of_gravity_pct);
-    limits.vs = calculateStallSpeed(weight_kg, 0.0, 0.0, state.center_of_gravity_pct);
+    const bool state_weight_is_valid = std::isfinite(state.weight_kg) && state.weight_kg > 0.0;
+    const bool legacy_weight_is_valid = std::isfinite(state.weight) && state.weight > 0.0;
+    const bool measured_weight_is_valid = state_weight_is_valid || legacy_weight_is_valid;
+    const double measured_weight_kg = state_weight_is_valid
+        ? state.weight_kg
+        : state.weight;
+    const double weight_kg = measured_weight_is_valid
+        ? measured_weight_kg
+        : aircraft_config_.mass_kg;
+    const double effective_load_factor = getEffectiveLoadFactor(state);
+    const double load_speed_factor = std::sqrt(effective_load_factor);
+    const StallConfigurationData stall_configuration = getStallConfigurationData(
+        state.flap_position_deg,
+        state.gear_extended || state.gear_down,
+        aircraft_config_.stall_params);
+    const Knots clean_physical_stall_speed = calculateStallSpeed(
+        weight_kg, 0.0, 0.0, state.center_of_gravity_pct);
+    const Knots zero_bank_flap_stall_speed = calculateStallSpeed(
+        weight_kg, state.flap_position_deg, 0.0, state.center_of_gravity_pct);
+    const double physical_flap_speed_factor =
+        std::isfinite(clean_physical_stall_speed) && clean_physical_stall_speed > 0.0
+            ? zero_bank_flap_stall_speed / clean_physical_stall_speed
+            : 1.0;
+    const double configured_speed_factor = std::max(
+        stall_configuration.stall_speed_factor,
+        physical_flap_speed_factor);
+    const double reference_weight_kg =
+        std::isfinite(aircraft_config_.mtow_kg) && aircraft_config_.mtow_kg > 0.0
+            ? aircraft_config_.mtow_kg
+            : aircraft_config_.mass_kg;
+    const double calibrated_weight_factor =
+        measured_weight_is_valid &&
+        std::isfinite(reference_weight_kg) && reference_weight_kg > 0.0
+            ? std::sqrt(std::clamp(weight_kg / reference_weight_kg, 0.25, 4.0))
+            : 1.0;
+    limits.vstall_current = aircraft_config_.stall_params.base_stall_speed_kts *
+        calibrated_weight_factor * configured_speed_factor * load_speed_factor;
+    Knots flap_lift_stall_speed = zero_bank_flap_stall_speed *
+        std::sqrt(std::min(3.0, getBankLoadFactor(state)));
+    limits.vs = clean_physical_stall_speed;
     limits.vs0 = calculateStallSpeed(weight_kg, 30.0, 0.0, state.center_of_gravity_pct);
     limits.vs1 = calculateStallSpeed(weight_kg, 5.0, 0.0, state.center_of_gravity_pct);
     if (limits.temperature_adjustment.temperature_data_valid) {
         const double stall_speed_factor = limits.temperature_adjustment.stall_speed_factor;
         limits.vstall_current *= stall_speed_factor;
+        flap_lift_stall_speed *= stall_speed_factor;
         limits.vs *= stall_speed_factor;
         limits.vs0 *= stall_speed_factor;
         limits.vs1 *= stall_speed_factor;
     }
 
     // Minimum speed with margin
-    limits.min_speed = limits.vstall_current * STALL_MARGIN_FACTOR;
+    limits.min_speed = std::max(
+        std::max(limits.vstall_current, flap_lift_stall_speed) * STALL_MARGIN_FACTOR,
+        aircraft_config_.envelope_limits.min_speed_knots.hard_limit);
     
     // Maximum speed (lesser of VMO/MMO and configuration limits)
-    limits.max_speed = std::min({limits.current_vmo_mmo, limits.vfe});
+    limits.max_speed = std::min({
+        limits.current_vmo_mmo,
+        limits.vfe,
+        aircraft_config_.envelope_limits.max_speed_knots.hard_limit});
     if (state.gear_in_transit) {
         limits.max_speed = std::min(
             limits.max_speed,
@@ -81,18 +151,19 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     } else {
         limits.max_bank_angle = aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
     }
+    limits.max_bank_angle = std::min(
+        limits.max_bank_angle,
+        aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit);
     // Reduce bank angle limits when control effectiveness is degraded due to hot/thin air
     if (state.flap_position_deg <= 0.0 &&
         control_factor < 1.0 && limits.temperature_adjustment.temperature_data_valid) {
         limits.max_bank_angle *= control_factor;
-        limits.max_bank_angle = std::max(limits.max_bank_angle, 20.0);  // Floor at 20 degrees
+        limits.max_bank_angle = std::min(
+            aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit,
+            std::max(limits.max_bank_angle, 20.0));
     }
 
     // Angle of attack limits
-    const StallConfigurationData stall_configuration = getStallConfigurationData(
-        state.flap_position_deg,
-        state.gear_extended || state.gear_down,
-        aircraft_config_.stall_params);
     limits.critical_stall_aoa =
         calculateCriticalStallAoA(state, stall_configuration.stall_aoa_deg);
     limits.max_aoa = std::min(
@@ -111,8 +182,12 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
     if (control_factor < 1.0 && limits.temperature_adjustment.temperature_data_valid) {
         limits.max_pitch_up *= control_factor;
         limits.max_pitch_down *= control_factor;
-        limits.max_pitch_up = std::max(limits.max_pitch_up, 15.0);   // Floor at 15 degrees
-        limits.max_pitch_down = std::min(limits.max_pitch_down, -10.0); // Floor at 10 degrees
+        limits.max_pitch_up = std::min(
+            aircraft_config_.envelope_limits.max_pitch_up_deg.hard_limit,
+            std::max(limits.max_pitch_up, 15.0));
+        limits.max_pitch_down = std::max(
+            -std::abs(aircraft_config_.envelope_limits.max_pitch_down_deg.hard_limit),
+            std::min(limits.max_pitch_down, -10.0));
     }
     
     // Adjust all limits for CG position
@@ -133,7 +208,7 @@ DynamicEnvelopeLimits FlightEnvelopeCalculator::calculateLimits(const AircraftSt
 }
 
 Degrees FlightEnvelopeCalculator::calculateCriticalStallAoA(
-    const AircraftState& state, Degrees base_stall_aoa) const {
+    const AircraftState& state, Degrees base_stall_aoa) {
     double critical_stall_aoa = base_stall_aoa;
 
     double center_of_gravity_pct = state.center_of_gravity_pct;
@@ -147,23 +222,35 @@ Degrees FlightEnvelopeCalculator::calculateCriticalStallAoA(
         critical_stall_aoa -= (state.mach_number - 0.4) * 5.0;
     }
 
-    const double bank_angle = std::abs(
-        state.bank_angle != 0.0 ? state.bank_angle : state.attitude.roll);
-    const double bounded_bank_angle = std::clamp(
-        std::isfinite(bank_angle) ? bank_angle : 0.0,
-        0.0,
-        80.0);
-    const double bank_radians = bounded_bank_angle * M_PI / 180.0;
-    // A measured turn load already includes the load due to bank.
-    const double bank_load_factor = 1.0 / std::cos(bank_radians);
-    const double measured_load = state.normalLoadFactorG();
-    const double effective_load_factor = std::isfinite(measured_load)
-        ? std::max(bank_load_factor, measured_load) : bank_load_factor;
+    const double effective_load_factor = getEffectiveLoadFactor(state);
     if (effective_load_factor > 1.0) {
         critical_stall_aoa -= 2.0 * (std::sqrt(effective_load_factor) - 1.0);
     }
 
     return critical_stall_aoa;
+}
+
+Degrees FlightEnvelopeCalculator::angleOfAttackMargin(
+    const AircraftState& state, const AircraftConfiguration& config) {
+    if (!state.sensor_status.any_aoa_valid || state.sensor_status.all_aoa_invalid ||
+        !std::isfinite(state.angle_of_attack)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const auto schedule = getStallConfigurationData(
+        state.flap_position_deg, state.gear_extended || state.gear_down, config.stall_params);
+    const auto critical = calculateCriticalStallAoA(state, schedule.stall_aoa_deg);
+    return std::min(config.envelope_limits.max_aoa_deg.hard_limit, critical) -
+           state.angle_of_attack;
+}
+
+double FlightEnvelopeCalculator::loadFactorMargin(
+    const AircraftState& state, const AircraftConfiguration& config) {
+    const double load = state.normalLoadFactorG();
+    if (!std::isfinite(load)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return std::min(config.envelope_limits.max_load_factor_g.hard_limit - load,
+                    load - config.envelope_limits.min_load_factor_g.hard_limit);
 }
 
 Knots FlightEnvelopeCalculator::calculateVmoMmoLimit(Feet altitude_ft, double) const {

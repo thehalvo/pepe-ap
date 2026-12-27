@@ -357,7 +357,6 @@ private:
     double calculatePitchLimitForGMargin(double g_margin, const AircraftState& state) const;
 
     // Configuration
-    const AircraftConfiguration& aircraft_config_;
     FlightEnvelopeProtection* fep_;
     double max_positive_g_;
     double max_negative_g_;

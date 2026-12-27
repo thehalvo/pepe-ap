@@ -1901,6 +1901,13 @@ StatusCode FlightControlComputer::acceptPublicationLocked(
         channel_data[0].fusion_metadata.source_id == channel_data[1].fusion_metadata.source_id) {
         return rejectSensorInput(StatusCode::ERROR_INVALID_SOURCE);
     }
+    auto channels = channel_data;
+    const auto configured_sources = getConfiguredSensorSourceIds();
+    if (configured_sources &&
+        channels[0].fusion_metadata.source_id == configured_sources->back() &&
+        channels[1].fusion_metadata.source_id == configured_sources->front()) {
+        std::swap(channels[0], channels[1]);
+    }
     for (const auto& quality : metadata.source_quality) {
         if (quality.source_id.empty() || quality.valid != contributed(quality.source_id) ||
             std::count_if(metadata.source_quality.begin(), metadata.source_quality.end(),
@@ -1953,7 +1960,6 @@ StatusCode FlightControlComputer::acceptPublicationLocked(
     TimePoint newest_input{};
     std::size_t accepted = 0;
     std::optional<TimePoint> excluded_source_onset;
-    auto channels = channel_data;
     for (std::size_t index = 0; index < channels.size(); ++index) {
         auto& sample = channels[index];
         const auto& source = sample.fusion_metadata;
@@ -2104,7 +2110,7 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
 StatusCode FlightControlComputer::updateStallProtectionBackupInput(
     const SensorData& sensor_data, TimePoint airspeed_timestamp) {
     AP_REQUIREMENT_TRACE("DR-SP-04", "Use validated airspeed for stall warnings after AoA loss");
-    std::lock_guard<std::mutex> update_lock(sensor_update_mutex_);
+    std::unique_lock<std::mutex> update_lock(sensor_update_mutex_);
     const auto now = std::chrono::steady_clock::now();
     const auto& metadata = sensor_data.fusion_metadata;
     if (sensor_data.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
@@ -2134,7 +2140,7 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
 
-    // Only SPS may consume this partial state. It cannot establish control authority.
+    // Only protection systems may consume this partial state. It cannot establish control authority.
     AircraftState backup = sensor_data.state;
     backup.timestamp = airspeed_timestamp;
     backup.oldest_contributing_sample = airspeed_timestamp;
@@ -2164,15 +2170,31 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
     status.any_airspeed_valid = true;
     status.last_update = airspeed_timestamp;
 
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    if (airspeed_timestamp < current_sensor_data_.timestamp ||
-        (stall_protection_backup_input_ &&
-         airspeed_timestamp < stall_protection_backup_input_->timestamp)) {
-        return StatusCode::ERROR_TIMING_VIOLATION;
+    std::shared_ptr<FlightEnvelopeProtection> fep;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (airspeed_timestamp < current_sensor_data_.timestamp ||
+            (stall_protection_backup_input_ &&
+             airspeed_timestamp < stall_protection_backup_input_->timestamp)) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        // A previous complete sample cannot outlive a confirmed loss of both probes.
+        if (!sensor_input_rejected_) invalidateControlInputUnlocked();
+        stall_protection_backup_input_ = backup;
+        fep = fep_;
     }
-    // A previous complete sample cannot outlive a confirmed loss of both probes.
-    if (!sensor_input_rejected_) invalidateControlInputUnlocked();
-    stall_protection_backup_input_ = std::move(backup);
+
+    // Run FEP on validated fresh data even when the FCC loop is stopped.
+    // This update has no command path and cannot restore FCC control authority.
+    update_lock.unlock();
+    if (fep) {
+        const auto status = fep->updateFromAirspeedBackup(backup);
+        if (status != StatusCode::OK) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, 0,
+                static_cast<double>(static_cast<int>(status)), 1.0});
+        }
+    }
     return StatusCode::OK;
 }
 
@@ -3697,7 +3719,11 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
 
     // A failed update invalidates only that protection source for this cycle.
     if (protection.fep) {
-        const auto status = protection.fep->update(state);
+        const auto status = protection.fep->usesExternalPublicationUpdates()
+            ? (protection.fep->isProtectionStateCurrentFor(state)
+                   ? StatusCode::OK
+                   : StatusCode::ERROR_TIMING_VIOLATION)
+            : protection.fep->update(state);
         if (status != StatusCode::OK) {
             failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, status, 1.0);
             protection.fep.reset();
@@ -3762,11 +3788,7 @@ ControlCommands FlightControlComputer::applyProtectionCommands(
         commands, state, protection.fep.get(), protection.sps.get(),
         protection.coordinator.get(), true);
     if (arbitration.command_valid && arbitration.commands.valid) {
-        if (protection.fep && arbitration.fep_intervention_limit_mask != 0U) {
-            protection.intervention_delivery_token =
-                protection.fep->getInterventionDeliveryToken(
-                    arbitration.fep_intervention_limit_mask);
-        }
+        protection.intervention_delivery_token = arbitration.fep_delivery;
         return arbitration.commands;
     }
 
@@ -5447,7 +5469,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     status.health_status.status.bits.arinc_tx_ok = arinc_tx_ok ? 1 : 0;
     status.health_status.status.bits.arinc_rx_ok = arinc_rx_ok ? 1 : 0;
     status.health_status.status.bits.fep_active =
-        (fep_ && fep_->isEnabled()) ? 1 : 0;
+        (fep && fep->isEnabled()) ? 1 : 0;
     status.health_status.status.bits.sps_active =
         (sps && sps->isEnabled()) ? 1 : 0;
     status.health_status.status.bits.data_valid = health_data_valid ? 1 : 0;
@@ -5458,8 +5480,8 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
     status.input_output_latency = getInputToOutputLatency();
 
     // Protection status
-    status.envelope_protection_active = (fep_ && fep_->isProtectionActive());
-    status.overspeed_warning_active = (fep_ && fep_->getProtectionStatus(LimitType::MAX_SPEED).active);
+    status.envelope_protection_active = (fep && fep->isProtectionActive());
+    status.overspeed_warning_active = (fep && fep->getProtectionStatus(LimitType::MAX_SPEED).active);
 
     // Mark data as valid
     status.data_valid = true;

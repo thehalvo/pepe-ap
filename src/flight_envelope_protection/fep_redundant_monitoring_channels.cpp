@@ -1,5 +1,6 @@
 #include "fep_redundant_monitoring_channels.h"
 #include "logger.h"
+#include "sensor_disagreement_limits.h"
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -12,8 +13,12 @@ namespace ap {
 // FEPMonitoringChannel Implementation
 // ============================================================================
 
-FEPMonitoringChannel::FEPMonitoringChannel(int channel_id, const AircraftConfiguration& config)
-    : channel_id_(channel_id), config_(config) {
+FEPMonitoringChannel::FEPMonitoringChannel(
+    int channel_id, const AircraftConfiguration& config,
+    std::chrono::milliseconds max_measurement_age)
+    : channel_id_(channel_id), config_(config),
+      max_measurement_age_(max_measurement_age),
+      source_sensor_id_("channel_" + std::to_string(channel_id)) {
     health_.status = MonitoringChannelStatus::STANDBY;
     health_.health_percentage = 100.0;
     health_.accuracy_factor = 1.0;
@@ -32,9 +37,9 @@ FEPMonitoringChannel::FEPMonitoringChannel(int channel_id, const AircraftConfigu
         m.value = 0.0;
         m.uncertainty = 0.0;
         m.valid = false;
-        m.timestamp = std::chrono::steady_clock::now();
+        m.timestamp = std::chrono::steady_clock::time_point{};
         m.quality_factor = 0.0;
-        m.source_sensor_id = "channel_" + std::to_string(channel_id_);
+        m.source_sensor_id = source_sensor_id_;
         measurements_[type] = m;
     }
 }
@@ -69,129 +74,41 @@ StatusCode FEPMonitoringChannel::update(const AircraftState& state) {
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
 
-    auto now = std::chrono::steady_clock::now();
-    bool any_failure = false;
-
-    // Update airspeed measurement
-    {
-        double airspeed = state.airspeed;
-        bool valid = validateMeasurement(EnvelopeParameterType::AIRSPEED, airspeed);
-
-        ChannelMeasurement& m = measurements_[EnvelopeParameterType::AIRSPEED];
-        m.value = airspeed;
-        m.valid = valid;
-        m.timestamp = now;
-        m.uncertainty = calculateUncertainty(EnvelopeParameterType::AIRSPEED, state);
-        m.quality_factor = valid ? (1.0 - m.uncertainty / 10.0) : 0.0;
-        m.quality_factor = std::max(0.0, std::min(1.0, m.quality_factor));
-
-        if (!valid) {
-            any_failure = true;
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                          "Channel " + std::to_string(channel_id_) + " airspeed validation failed: " + std::to_string(airspeed) + " kts");
-        }
-
-        previous_values_[EnvelopeParameterType::AIRSPEED] = airspeed;
-        previous_timestamps_[EnvelopeParameterType::AIRSPEED] = now;
+    const auto now = std::chrono::steady_clock::now();
+    const auto sampled_at = state.oldest_contributing_sample == TimePoint{}
+        ? state.timestamp : state.oldest_contributing_sample;
+    if (sampled_at == TimePoint{} || sampled_at > state.timestamp ||
+        state.timestamp > now || now - sampled_at >= max_measurement_age_) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
     }
+    bool any_valid_measurement = false;
+    const auto update = [this, sampled_at, &any_valid_measurement](
+                            EnvelopeParameterType type, double value,
+                            double uncertainty, bool source_valid = true) {
+        auto& current = measurements_.at(type);
+        if (sampled_at < current.timestamp) return;
+        if (sampled_at == current.timestamp && source_valid && current.value == value) return;
+        const bool valid = updateMeasurementLocked(
+            type, value, sampled_at, source_valid, uncertainty, source_sensor_id_, false);
+        any_valid_measurement = any_valid_measurement || valid;
+    };
 
-    // Update AOA measurement
-    {
-        double aoa = state.angle_of_attack;
-        bool valid = validateMeasurement(EnvelopeParameterType::AOA, aoa);
+    update(EnvelopeParameterType::AIRSPEED, state.airspeed,
+           calculateUncertainty(EnvelopeParameterType::AIRSPEED, state),
+           state.sensor_status.any_airspeed_valid);
+    update(EnvelopeParameterType::AOA, state.angle_of_attack,
+           calculateUncertainty(EnvelopeParameterType::AOA, state),
+           state.sensor_status.any_aoa_valid && !state.sensor_status.all_aoa_invalid);
+    update(EnvelopeParameterType::BANK_ANGLE, state.attitude.roll,
+           calculateUncertainty(EnvelopeParameterType::BANK_ANGLE, state));
+    update(EnvelopeParameterType::PITCH_ANGLE, state.attitude.pitch,
+           calculateUncertainty(EnvelopeParameterType::PITCH_ANGLE, state));
+    update(EnvelopeParameterType::LOAD_FACTOR, state.normalLoadFactorG(), 0.1);
 
-        ChannelMeasurement& m = measurements_[EnvelopeParameterType::AOA];
-        m.value = aoa;
-        m.valid = valid;
-        m.timestamp = now;
-        m.uncertainty = calculateUncertainty(EnvelopeParameterType::AOA, state);
-        m.quality_factor = valid ? (1.0 - m.uncertainty / 5.0) : 0.0;
-        m.quality_factor = std::max(0.0, std::min(1.0, m.quality_factor));
-
-        if (!valid) {
-            any_failure = true;
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                          "Channel " + std::to_string(channel_id_) + " AOA validation failed: " + std::to_string(aoa) + " deg");
-        }
-
-        previous_values_[EnvelopeParameterType::AOA] = aoa;
-        previous_timestamps_[EnvelopeParameterType::AOA] = now;
-    }
-
-    // Update bank angle measurement
-    {
-        double bank = state.attitude.roll;
-        bool valid = validateMeasurement(EnvelopeParameterType::BANK_ANGLE, bank);
-
-        ChannelMeasurement& m = measurements_[EnvelopeParameterType::BANK_ANGLE];
-        m.value = bank;
-        m.valid = valid;
-        m.timestamp = now;
-        m.uncertainty = calculateUncertainty(EnvelopeParameterType::BANK_ANGLE, state);
-        m.quality_factor = valid ? (1.0 - m.uncertainty / 5.0) : 0.0;
-        m.quality_factor = std::max(0.0, std::min(1.0, m.quality_factor));
-
-        if (!valid) {
-            any_failure = true;
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                          "Channel " + std::to_string(channel_id_) + " bank angle validation failed: " + std::to_string(bank) + " deg");
-        }
-
-        previous_values_[EnvelopeParameterType::BANK_ANGLE] = bank;
-        previous_timestamps_[EnvelopeParameterType::BANK_ANGLE] = now;
-    }
-
-    // Update pitch angle measurement
-    {
-        double pitch = state.attitude.pitch;
-        bool valid = std::abs(pitch) <= 90.0;
-
-        ChannelMeasurement& m = measurements_[EnvelopeParameterType::PITCH_ANGLE];
-        m.value = pitch;
-        m.valid = valid;
-        m.timestamp = now;
-        m.uncertainty = calculateUncertainty(EnvelopeParameterType::PITCH_ANGLE, state);
-        m.quality_factor = valid ? 0.95 : 0.0;
-
-        previous_values_[EnvelopeParameterType::PITCH_ANGLE] = pitch;
-        previous_timestamps_[EnvelopeParameterType::PITCH_ANGLE] = now;
-    }
-
-    // Update load factor measurement
-    {
-        const double load_factor = state.normalLoadFactorG();
-        const bool valid = AircraftState::normalLoadInSensorRange(load_factor);
-
-        ChannelMeasurement& m = measurements_[EnvelopeParameterType::LOAD_FACTOR];
-        m.value = load_factor;
-        m.valid = valid;
-        m.timestamp = now;
-        m.uncertainty = 0.1;
-        m.quality_factor = valid ? 0.95 : 0.0;
-
-        previous_values_[EnvelopeParameterType::LOAD_FACTOR] = load_factor;
-        previous_timestamps_[EnvelopeParameterType::LOAD_FACTOR] = now;
-    }
-
-    last_update_time_ = now;
-
-    // Update channel health based on measurement validity
-    if (any_failure) {
-        health_.consecutive_failures++;
-        health_.total_failures++;
-        health_.last_failure_time = now;
-
-        // Degrade health based on consecutive failures
-        if (health_.consecutive_failures >= 5) {
-            health_.status = MonitoringChannelStatus::FAILED;
-            health_.failure_reason = "Multiple consecutive measurement failures";
-        } else if (health_.consecutive_failures >= 2) {
-            health_.status = MonitoringChannelStatus::DEGRADED;
-            health_.health_percentage = std::max(50.0, health_.health_percentage - 10.0);
-        }
-    } else {
+    if (any_valid_measurement) {
+        last_update_time_ = sampled_at;
         health_.consecutive_failures = 0;
-        health_.last_valid_reading = now;
+        health_.last_valid_reading = sampled_at;
 
         // Gradually recover health
         if (health_.status == MonitoringChannelStatus::DEGRADED) {
@@ -202,6 +119,104 @@ StatusCode FEPMonitoringChannel::update(const AircraftState& state) {
         }
     }
 
+    return StatusCode::OK;
+}
+
+StatusCode FEPMonitoringChannel::updateMeasurement(
+    EnvelopeParameterType type, double value,
+    std::chrono::steady_clock::time_point timestamp,
+    const std::string& source_sensor_id, bool source_valid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (health_.status == MonitoringChannelStatus::FAILED) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+    if (source_sensor_id.empty() || source_sensor_id != source_sensor_id_) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (timestamp == std::chrono::steady_clock::time_point{} || timestamp > now ||
+        now - timestamp >= max_measurement_age_) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+
+    const auto current = measurements_.find(type);
+    if (current == measurements_.end() || timestamp <= current->second.timestamp) {
+        return StatusCode::ERROR_SENSOR_FAILURE;
+    }
+
+    double base_uncertainty = 0.1;
+    switch (type) {
+        case EnvelopeParameterType::AIRSPEED: base_uncertainty = 2.0; break;
+        case EnvelopeParameterType::AOA: base_uncertainty = 0.5; break;
+        case EnvelopeParameterType::BANK_ANGLE: base_uncertainty = 0.3; break;
+        case EnvelopeParameterType::PITCH_ANGLE: base_uncertainty = 0.3; break;
+        case EnvelopeParameterType::LOAD_FACTOR: base_uncertainty = 0.1; break;
+    }
+    const bool valid = updateMeasurementLocked(
+        type, value, timestamp, source_valid, base_uncertainty, source_sensor_id, true);
+    if (valid) {
+        health_.last_valid_reading = timestamp;
+        if (health_.status == MonitoringChannelStatus::DEGRADED) {
+            health_.health_percentage = std::min(100.0, health_.health_percentage + 1.0);
+            if (health_.health_percentage >= 90.0) {
+                health_.status = MonitoringChannelStatus::ACTIVE;
+            }
+        }
+    }
+    last_update_time_ = timestamp;
+    return StatusCode::OK;
+}
+
+StatusCode FEPMonitoringChannel::invalidateMeasurement(
+    EnvelopeParameterType type,
+    std::chrono::steady_clock::time_point timestamp,
+    const std::string& source_sensor_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (source_sensor_id.empty() || source_sensor_id != source_sensor_id_) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (timestamp == std::chrono::steady_clock::time_point{} || timestamp > now) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    const auto current = measurements_.find(type);
+    if (current == measurements_.end()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    if (timestamp < current->second.timestamp) {
+        return StatusCode::OK;
+    }
+
+    current->second.valid = false;
+    current->second.timestamp = timestamp;
+    current->second.quality_factor = 0.0;
+    current->second.source_sensor_id = source_sensor_id;
+    previous_values_.erase(type);
+    previous_timestamps_.erase(type);
+    return StatusCode::OK;
+}
+
+StatusCode FEPMonitoringChannel::bindSourceIdentity(
+    const std::string& source_sensor_id) {
+    if (source_sensor_id.empty()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [type, measurement] : measurements_) {
+        (void)type;
+        if (measurement.timestamp != std::chrono::steady_clock::time_point{}) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+    }
+    source_sensor_id_ = source_sensor_id;
+    for (auto& [type, measurement] : measurements_) {
+        (void)type;
+        measurement.source_sensor_id = source_sensor_id_;
+    }
     return StatusCode::OK;
 }
 
@@ -218,6 +233,61 @@ ChannelMeasurement FEPMonitoringChannel::getMeasurement(EnvelopeParameterType ty
     invalid.channel_id = channel_id_;
     invalid.valid = false;
     return invalid;
+}
+
+bool FEPMonitoringChannel::tryGetMeasurement(
+    EnvelopeParameterType type, ChannelMeasurement& measurement) const {
+    measurement.channel_id = channel_id_;
+    measurement.parameter_type = type;
+    measurement.valid = false;
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock() || health_.status == MonitoringChannelStatus::FAILED) {
+        return false;
+    }
+    const auto found = measurements_.find(type);
+    if (found == measurements_.end()) {
+        measurement = ChannelMeasurement{};
+        measurement.parameter_type = type;
+        measurement.channel_id = channel_id_;
+        measurement.source_sensor_id = source_sensor_id_;
+        return true;
+    }
+    measurement = found->second;
+    return true;
+}
+
+bool FEPMonitoringChannel::updateMeasurementLocked(
+    EnvelopeParameterType type, double value,
+    std::chrono::steady_clock::time_point timestamp, bool source_valid,
+    double uncertainty, const std::string& source_sensor_id, bool monitoring_only) {
+    const auto found = measurements_.find(type);
+    if (found == measurements_.end()) {
+        return false;
+    }
+
+    const bool valid = source_valid && validateMeasurement(type, value, timestamp);
+    ChannelMeasurement& measurement = found->second;
+    measurement.parameter_type = type;
+    measurement.channel_id = channel_id_;
+    measurement.value = value;
+    measurement.valid = valid;
+    measurement.timestamp = timestamp;
+    measurement.uncertainty = uncertainty;
+    measurement.monitoring_only = monitoring_only;
+    double quality_divisor = 5.0;
+    if (type == EnvelopeParameterType::AIRSPEED) quality_divisor = 10.0;
+    if (type == EnvelopeParameterType::LOAD_FACTOR ||
+        type == EnvelopeParameterType::PITCH_ANGLE) quality_divisor = 2.0;
+    measurement.quality_factor = valid
+        ? std::clamp(1.0 - uncertainty / quality_divisor, 0.0, 1.0)
+        : 0.0;
+    measurement.source_sensor_id = source_sensor_id;
+
+    if (valid) {
+        previous_values_[type] = value;
+        previous_timestamps_[type] = timestamp;
+    }
+    return valid;
 }
 
 std::vector<ChannelMeasurement> FEPMonitoringChannel::getAllMeasurements() const {
@@ -263,6 +333,12 @@ void FEPMonitoringChannel::markFailed(const std::string& reason) {
     health_.failure_reason = reason;
     health_.last_failure_time = std::chrono::steady_clock::now();
     health_.health_percentage = 0.0;
+    for (auto& entry : measurements_) {
+        entry.second.valid = false;
+        entry.second.quality_factor = 0.0;
+    }
+    previous_values_.clear();
+    previous_timestamps_.clear();
 
     AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                 "Channel " + std::to_string(channel_id_) + " marked as failed: " + reason);
@@ -299,7 +375,9 @@ bool FEPMonitoringChannel::isValid() const {
            health_.status == MonitoringChannelStatus::DEGRADED;
 }
 
-bool FEPMonitoringChannel::validateMeasurement(EnvelopeParameterType type, double value) const {
+bool FEPMonitoringChannel::validateMeasurement(
+    EnvelopeParameterType type, double value,
+    std::chrono::steady_clock::time_point timestamp) const {
     // Check for NaN or Inf
     if (!std::isfinite(value)) {
         return false;
@@ -325,7 +403,12 @@ bool FEPMonitoringChannel::validateMeasurement(EnvelopeParameterType type, doubl
             }
             break;
 
-        default:
+        case EnvelopeParameterType::PITCH_ANGLE:
+            if (std::abs(value) > 90.0) return false;
+            break;
+
+        case EnvelopeParameterType::LOAD_FACTOR:
+            if (!AircraftState::normalLoadInSensorRange(value)) return false;
             break;
     }
 
@@ -333,9 +416,11 @@ bool FEPMonitoringChannel::validateMeasurement(EnvelopeParameterType type, doubl
     auto prev_it = previous_values_.find(type);
     auto prev_time_it = previous_timestamps_.find(type);
     if (prev_it != previous_values_.end() && prev_time_it != previous_timestamps_.end()) {
-        auto now = std::chrono::steady_clock::now();
-        double dt = std::chrono::duration<double>(now - prev_time_it->second).count();
+        double dt = std::chrono::duration<double>(timestamp - prev_time_it->second).count();
 
+        if (dt <= 0.0) {
+            return false;
+        }
         if (dt > 0.01) { // Avoid division by very small numbers
             double rate = std::abs(value - prev_it->second) / dt;
 
@@ -422,7 +507,8 @@ FEPRedundantMonitoringChannels::FEPRedundantMonitoringChannels(
 
     // Create monitoring channels
     for (int i = 0; i < monitoring_config_.num_channels; ++i) {
-        channels_.push_back(std::make_unique<FEPMonitoringChannel>(i, config));
+        channels_.push_back(std::make_unique<FEPMonitoringChannel>(
+            i, config, monitoring_config_.max_channel_age));
     }
 
     // Initialize voting algorithms
@@ -539,6 +625,218 @@ StatusCode FEPRedundantMonitoringChannels::updateChannel(int channel_id, const A
     return status;
 }
 
+StatusCode FEPRedundantMonitoringChannels::bindChannelSourceIdentity(
+    int channel_id, const std::string& source_sensor_id) {
+    if (channel_id < 0 || channel_id >= static_cast<int>(channels_.size())) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    return channels_[channel_id]->bindSourceIdentity(source_sensor_id);
+}
+
+StatusCode FEPRedundantMonitoringChannels::updateChannelMeasurement(
+    int channel_id, EnvelopeParameterType type, double value,
+    std::chrono::steady_clock::time_point timestamp,
+    const std::string& source_sensor_id, bool source_valid) {
+    if (channel_id < 0 || channel_id >= static_cast<int>(channels_.size())) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    // Channel input uses only that channel's lock. It does not wait for voting,
+    // the other channel, or FEP coordination.
+    const StatusCode status = channels_[channel_id]->updateMeasurement(
+        type, value, timestamp, source_sensor_id, source_valid);
+    if (status == StatusCode::OK) {
+        independent_channel_update_counts_[channel_id].fetch_add(1);
+    }
+    return status;
+}
+
+StatusCode FEPRedundantMonitoringChannels::invalidateChannelMeasurement(
+    int channel_id, EnvelopeParameterType type,
+    std::chrono::steady_clock::time_point timestamp,
+    const std::string& source_sensor_id) {
+    if (channel_id < 0 || channel_id >= static_cast<int>(channels_.size())) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    const StatusCode status = channels_[channel_id]->invalidateMeasurement(
+        type, timestamp, source_sensor_id);
+    if (status == StatusCode::OK) {
+        independent_channel_update_counts_[channel_id].fetch_add(1);
+    }
+    return status;
+}
+
+std::vector<EnvelopeLimitObservation>
+FEPRedundantMonitoringChannels::getEnvelopeLimitObservations() const {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<EnvelopeLimitObservation> observations;
+    observations.reserve(channels_.size() * 5);
+
+    constexpr std::array<EnvelopeParameterType, 5> parameter_types = {
+        EnvelopeParameterType::AIRSPEED,
+        EnvelopeParameterType::AOA,
+        EnvelopeParameterType::BANK_ANGLE,
+        EnvelopeParameterType::PITCH_ANGLE,
+        EnvelopeParameterType::LOAD_FACTOR};
+
+    for (const auto& channel : channels_) {
+        for (const auto type : parameter_types) {
+            ChannelMeasurement measurement{};
+            measurement.channel_id = channel->getChannelId();
+            measurement.parameter_type = type;
+            const bool snapshot_available =
+                channel->tryGetMeasurement(type, measurement);
+            observations.push_back(makeLimitObservation(
+                measurement, snapshot_available, now));
+        }
+    }
+
+    for (std::size_t first = 0; first < observations.size(); ++first) {
+        auto& first_observation = observations[first];
+        if (!first_observation.snapshot_available ||
+            !first_observation.measurement_valid ||
+            first_observation.measurement_stale) {
+            continue;
+        }
+        for (std::size_t second = first + 1; second < observations.size(); ++second) {
+            auto& second_observation = observations[second];
+            if (second_observation.parameter_type != first_observation.parameter_type ||
+                second_observation.channel_id == first_observation.channel_id ||
+                !second_observation.snapshot_available ||
+                !second_observation.measurement_valid ||
+                second_observation.measurement_stale) {
+                continue;
+            }
+            if (std::abs(first_observation.value - second_observation.value) >
+                getDiscrepancyThreshold(first_observation.parameter_type)) {
+                first_observation.conflicting = true;
+                second_observation.conflicting = true;
+            }
+        }
+    }
+    return observations;
+}
+
+std::vector<EnvelopeLimitAlert>
+FEPRedundantMonitoringChannels::getCriticalEnvelopeAlerts() const {
+    std::vector<EnvelopeLimitAlert> alerts;
+    const auto observations = getEnvelopeLimitObservations();
+    for (const auto& observation : observations) {
+        if (!observation.snapshot_available || !observation.measurement_received ||
+            !observation.measurement_valid || observation.measurement_stale ||
+            !observation.hard_limit_exceeded) {
+            continue;
+        }
+
+        bool lower_limit = observation.lower_limit_present &&
+                           observation.value < observation.lower_hard_limit;
+        if (observation.parameter_type == EnvelopeParameterType::BANK_ANGLE) {
+            lower_limit = observation.value < 0.0;
+        }
+        alerts.push_back(EnvelopeLimitAlert{
+            observation.channel_id, observation.source_sensor_id,
+            observation.parameter_type, observation.value,
+            observation.timestamp, lower_limit});
+    }
+    return alerts;
+}
+
+EnvelopeLimitObservation FEPRedundantMonitoringChannels::makeLimitObservation(
+    const ChannelMeasurement& measurement, bool snapshot_available,
+    std::chrono::steady_clock::time_point now) const {
+    EnvelopeLimitObservation observation;
+    observation.channel_id = measurement.channel_id;
+    observation.source_sensor_id = measurement.source_sensor_id;
+    observation.parameter_type = measurement.parameter_type;
+    observation.value = measurement.value;
+    observation.timestamp = measurement.timestamp;
+    observation.snapshot_available = snapshot_available;
+    observation.measurement_received =
+        measurement.timestamp != std::chrono::steady_clock::time_point{};
+    observation.measurement_valid = snapshot_available && measurement.valid &&
+                                    std::isfinite(measurement.value);
+    observation.measurement_stale = !observation.measurement_received ||
+        measurement.timestamp > now ||
+        now - measurement.timestamp >= monitoring_config_.max_channel_age;
+    if (!snapshot_available) {
+        observation.measurement_valid = false;
+        observation.measurement_stale = true;
+        return observation;
+    }
+
+    const auto& limits = aircraft_config_.envelope_limits;
+    switch (measurement.parameter_type) {
+        case EnvelopeParameterType::AIRSPEED:
+            observation.lower_limit_present = true;
+            observation.lower_soft_limit = limits.min_speed_knots.soft_limit;
+            observation.lower_hard_limit = limits.min_speed_knots.hard_limit;
+            observation.upper_limit_present = true;
+            observation.upper_hard_limit = std::min(
+                limits.max_speed_knots.hard_limit, limits.max_operating_speed);
+            observation.upper_soft_limit = std::min(
+                limits.max_speed_knots.soft_limit,
+                observation.upper_hard_limit - limits.vmo_overspeed_margin_knots);
+            break;
+        case EnvelopeParameterType::AOA:
+            observation.lower_limit_present = true;
+            observation.lower_soft_limit = limits.min_aoa_deg.soft_limit;
+            observation.lower_hard_limit = limits.min_aoa_deg.hard_limit;
+            observation.upper_limit_present = true;
+            observation.upper_soft_limit = limits.max_aoa_deg.soft_limit;
+            observation.upper_hard_limit = limits.max_aoa_deg.hard_limit;
+            break;
+        case EnvelopeParameterType::BANK_ANGLE:
+            observation.lower_limit_present = true;
+            observation.lower_soft_limit = -limits.max_bank_angle_deg.soft_limit;
+            observation.lower_hard_limit = -limits.max_bank_angle_deg.hard_limit;
+            observation.upper_limit_present = true;
+            observation.upper_soft_limit = limits.max_bank_angle_deg.soft_limit;
+            observation.upper_hard_limit = limits.max_bank_angle_deg.hard_limit;
+            break;
+        case EnvelopeParameterType::PITCH_ANGLE:
+            observation.lower_limit_present = true;
+            observation.lower_soft_limit = -std::abs(limits.max_pitch_down_deg.soft_limit);
+            observation.lower_hard_limit = -std::abs(limits.max_pitch_down_deg.hard_limit);
+            observation.upper_limit_present = true;
+            observation.upper_soft_limit = limits.max_pitch_up_deg.soft_limit;
+            observation.upper_hard_limit = limits.max_pitch_up_deg.hard_limit;
+            break;
+        case EnvelopeParameterType::LOAD_FACTOR:
+            observation.lower_limit_present = true;
+            observation.lower_soft_limit = limits.min_load_factor_g.soft_limit;
+            observation.lower_hard_limit = limits.min_load_factor_g.hard_limit;
+            observation.upper_limit_present = true;
+            observation.upper_soft_limit = limits.max_load_factor_g.soft_limit;
+            observation.upper_hard_limit = limits.max_load_factor_g.hard_limit;
+            break;
+    }
+
+    if (!observation.measurement_valid || observation.measurement_stale) {
+        return observation;
+    }
+    if (measurement.parameter_type == EnvelopeParameterType::BANK_ANGLE) {
+        const double bank_magnitude = std::abs(measurement.value);
+        observation.warning_active =
+            bank_magnitude > aircraft_config_.envelope_limits.max_bank_angle_deg.soft_limit;
+        observation.hard_limit_exceeded =
+            bank_magnitude > aircraft_config_.envelope_limits.max_bank_angle_deg.hard_limit;
+    } else {
+        if (observation.lower_limit_present) {
+            observation.warning_active = observation.warning_active ||
+                measurement.value < observation.lower_soft_limit;
+            observation.hard_limit_exceeded = observation.hard_limit_exceeded ||
+                measurement.value < observation.lower_hard_limit;
+        }
+        if (observation.upper_limit_present) {
+            observation.warning_active = observation.warning_active ||
+                measurement.value > observation.upper_soft_limit;
+            observation.hard_limit_exceeded = observation.hard_limit_exceeded ||
+                measurement.value > observation.upper_hard_limit;
+        }
+    }
+    return observation;
+}
+
 VotedMeasurement FEPRedundantMonitoringChannels::getVotedMeasurement(EnvelopeParameterType type) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -557,6 +855,9 @@ VotedMeasurement FEPRedundantMonitoringChannels::getVotedMeasurement(EnvelopePar
 
     // Perform voting
     VotedMeasurement result = performVoting(type, measurements);
+    // A bus observation can raise an alert without becoming a control input.
+    result.monitoring_only = std::any_of(measurements.begin(), measurements.end(),
+        [](const ChannelMeasurement& sample) { return sample.monitoring_only; });
 
     // Calculate voting duration
     auto voting_end = std::chrono::steady_clock::now();
@@ -673,7 +974,12 @@ std::vector<ChannelDiscrepancy> FEPRedundantMonitoringChannels::getRecentDiscrep
 
 RedundantMonitoringStats FEPRedundantMonitoringChannels::getStatistics() const {
     std::lock_guard<std::mutex> stats_lock(stats_mutex_);
-    return stats_;
+    RedundantMonitoringStats result = stats_;
+    for (size_t channel_id = 0; channel_id < result.channel_update_counts.size(); ++channel_id) {
+        result.channel_update_counts[channel_id] +=
+            independent_channel_update_counts_[channel_id].load();
+    }
+    return result;
 }
 
 StatusCode FEPRedundantMonitoringChannels::runSelfTest() {
@@ -969,6 +1275,10 @@ double FEPRedundantMonitoringChannels::getDiscrepancyThreshold(EnvelopeParameter
             return monitoring_config_.aoa_discrepancy_threshold_deg;
         case EnvelopeParameterType::BANK_ANGLE:
             return monitoring_config_.bank_angle_discrepancy_threshold_deg;
+        case EnvelopeParameterType::PITCH_ANGLE:
+            return SensorDisagreementLimits::attitude_degrees;
+        case EnvelopeParameterType::LOAD_FACTOR:
+            return SensorDisagreementLimits::normal_load_g;
         default:
             return 5.0; // Default threshold
     }
@@ -1032,9 +1342,9 @@ void FEPRedundantMonitoringChannels::logDiscrepancy(const ChannelDiscrepancy& di
 }
 
 bool FEPRedundantMonitoringChannels::isMeasurementStale(const ChannelMeasurement& measurement) const {
-    auto now = std::chrono::steady_clock::now();
-    auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - measurement.timestamp);
-    return age > monitoring_config_.max_channel_age;
+    const auto now = std::chrono::steady_clock::now();
+    return measurement.timestamp == TimePoint{} || measurement.timestamp > now ||
+           now - measurement.timestamp >= monitoring_config_.max_channel_age;
 }
 
 std::vector<SensorMeasurement> FEPRedundantMonitoringChannels::convertToSensorMeasurements(

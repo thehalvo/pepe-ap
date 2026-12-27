@@ -300,6 +300,29 @@ TEST_F(FEPPitchCoordinatorTest, TimingCompliance) {
     EXPECT_TRUE(coordinator_->isTimingCompliant());
 }
 
+TEST_F(FEPPitchCoordinatorTest, CoordinatedAoAMarginFollowsFlapsAndProbeValidity) {
+    RecordProperty("requirements", "DR-FEP-01 SR-FEP-05 SR-FEP-06");
+    auto state = createTestState(0.0, 0.0, 4.0);
+    ASSERT_FALSE(coordinator_->isCoordinationRequired(state));
+    state.gear_down = true;
+    state.flap_position_deg = 30.0;
+    EXPECT_TRUE(coordinator_->isCoordinationRequired(state));
+    state.sensor_status.any_aoa_valid = false;
+    state.sensor_status.all_aoa_invalid = true;
+    EXPECT_FALSE(coordinator_->isCoordinationRequired(state));
+}
+
+TEST_F(FEPPitchCoordinatorTest, NegativeLoadUsesConfiguredMinimumLimit) {
+    RecordProperty("requirements", "FR-FEP-05 FR-FEP-09");
+    AircraftState state = createTestState(0.0, 0.0, 2.0, 250.0);
+    state.load_factor_g = -1.3;
+    state.normal_acceleration_valid = false;
+    EXPECT_FALSE(coordinator_->isCoordinationRequired(state));
+    state.normal_acceleration_valid = true;
+    EXPECT_TRUE(coordinator_->isCoordinationRequired(state));
+    EXPECT_LT(coordinator_->getPitchLimit(state), 10.0);
+}
+
 /**
  * @test Verify protection priority ordering
  * @requirement [SR-FEP-01] DAL A priority management

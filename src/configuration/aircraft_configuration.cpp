@@ -146,6 +146,164 @@ bool readFlapConfigurations(const Json::Value& value,
     return true;
 }
 
+bool readLimitRange(const Json::Value& root,
+                    std::initializer_list<const char*> names,
+                    LimitRange& destination,
+                    const std::string& path,
+                    std::string& error) {
+    const Json::Value* value = findMember(root, names);
+    if (value == nullptr) {
+        return true;
+    }
+    if (!value->isObject()) {
+        error = path + " must be an object";
+        return false;
+    }
+    return readNumber(*value, {"soft_limit"}, destination.soft_limit,
+                      path + ".soft_limit", error, true) &&
+           readNumber(*value, {"hard_limit"}, destination.hard_limit,
+                      path + ".hard_limit", error, true);
+}
+
+bool readEnvelopeLimits(const Json::Value& root,
+                        EnvelopeLimits& limits,
+                        std::string& error) {
+    const Json::Value* values = findMember(root, {"envelope_limits", "flight_envelope_limits"});
+    if (values == nullptr) {
+        return true;
+    }
+    if (!values->isObject()) {
+        error = "envelope_limits must be an object";
+        return false;
+    }
+
+    return readLimitRange(*values, {"min_speed_knots", "min_speed"},
+                          limits.min_speed_knots, "envelope_limits.min_speed_knots", error) &&
+           readLimitRange(*values, {"max_speed_knots", "max_speed"},
+                          limits.max_speed_knots, "envelope_limits.max_speed_knots", error) &&
+           readLimitRange(*values, {"max_aoa_deg", "max_aoa"},
+                          limits.max_aoa_deg, "envelope_limits.max_aoa_deg", error) &&
+           readLimitRange(*values, {"min_aoa_deg", "min_aoa"},
+                          limits.min_aoa_deg, "envelope_limits.min_aoa_deg", error) &&
+           readLimitRange(*values, {"max_bank_angle_deg", "max_bank_angle"},
+                          limits.max_bank_angle_deg, "envelope_limits.max_bank_angle_deg", error) &&
+           readLimitRange(*values, {"max_pitch_up_deg", "max_pitch_up"},
+                          limits.max_pitch_up_deg, "envelope_limits.max_pitch_up_deg", error) &&
+           readLimitRange(*values, {"max_pitch_down_deg", "max_pitch_down"},
+                          limits.max_pitch_down_deg, "envelope_limits.max_pitch_down_deg", error) &&
+           readLimitRange(*values, {"max_load_factor_g", "max_load_factor"},
+                          limits.max_load_factor_g, "envelope_limits.max_load_factor_g", error) &&
+           readLimitRange(*values, {"min_load_factor_g", "min_load_factor"},
+                          limits.min_load_factor_g, "envelope_limits.min_load_factor_g", error) &&
+           readNumber(*values, {"vmo_overspeed_margin_knots"},
+                      limits.vmo_overspeed_margin_knots,
+                      "envelope_limits.vmo_overspeed_margin_knots", error, false) &&
+           readNumber(*values, {"aoa_control_accuracy_deg"},
+                      limits.aoa_control_accuracy_deg,
+                      "envelope_limits.aoa_control_accuracy_deg", error, false) &&
+           readNumber(*values, {"max_operating_speed", "vmo_knots"},
+                      limits.max_operating_speed,
+                      "envelope_limits.max_operating_speed", error, false);
+}
+
+bool readStallConfigurationSchedule(const Json::Value& value,
+                                    std::vector<StallConfigurationData>& destination,
+                                    std::string& error) {
+    if (!value.isArray() || value.empty()) {
+        error = "stall_protection.configuration_schedule must be a nonempty array";
+        return false;
+    }
+
+    std::vector<StallConfigurationData> parsed;
+    parsed.reserve(value.size());
+    for (Json::ArrayIndex index = 0; index < value.size(); ++index) {
+        const Json::Value& entry = value[index];
+        const std::string path = "stall_protection.configuration_schedule[" +
+                                 std::to_string(index) + "]";
+        if (!entry.isObject()) {
+            error = path + " must be an object";
+            return false;
+        }
+
+        StallConfigurationData configuration;
+        if (!readNumber(entry, {"flap_position_deg"}, configuration.flap_position,
+                        path + ".flap_position_deg", error, true) ||
+            !readBoolean(entry, {"gear_extended"}, configuration.gear_extended,
+                         path + ".gear_extended", error) ||
+            !readNumber(entry, {"stall_aoa_deg"}, configuration.stall_aoa_deg,
+                        path + ".stall_aoa_deg", error, true) ||
+            !readNumber(entry, {"stall_speed_factor"}, configuration.stall_speed_factor,
+                        path + ".stall_speed_factor", error, true) ||
+            !readNumber(entry, {"warning_margin_deg"}, configuration.warning_margin_deg,
+                        path + ".warning_margin_deg", error, true) ||
+            !readNumber(entry, {"protection_margin_deg"}, configuration.protection_margin_deg,
+                        path + ".protection_margin_deg", error, true) ||
+            !readNumber(entry, {"force_gradient_mult"}, configuration.force_gradient_mult,
+                        path + ".force_gradient_mult", error, true)) {
+            return false;
+        }
+        if (!entry.isMember("gear_extended")) {
+            error = path + ".gear_extended is required";
+            return false;
+        }
+        parsed.push_back(configuration);
+    }
+
+    destination = std::move(parsed);
+    return true;
+}
+
+bool readStallProtectionParameters(const Json::Value& root,
+                                   StallProtectionParameters& parameters,
+                                   std::string& error) {
+    const Json::Value* values = findMember(
+        root, {"stall_protection", "stall_protection_params", "stall_params"});
+    if (values == nullptr) {
+        return true;
+    }
+    if (!values->isObject()) {
+        error = "stall_protection must be an object";
+        return false;
+    }
+
+    if (!readNumber(*values, {"base_stall_aoa_deg"}, parameters.base_stall_aoa_deg,
+                    "stall_protection.base_stall_aoa_deg", error, false) ||
+        !readNumber(*values, {"base_stall_speed_kts"}, parameters.base_stall_speed_kts,
+                    "stall_protection.base_stall_speed_kts", error, false) ||
+        !readNumber(*values, {"warning_margin_deg"}, parameters.warning_margin_deg,
+                    "stall_protection.warning_margin_deg", error, false) ||
+        !readNumber(*values, {"protection_margin_deg"}, parameters.protection_margin_deg,
+                    "stall_protection.protection_margin_deg", error, false) ||
+        !readNumber(*values, {"nominal_max_aoa_rate_deg_per_sec"},
+                    parameters.nominal_max_aoa_rate_deg_per_sec,
+                    "stall_protection.nominal_max_aoa_rate_deg_per_sec", error, false) ||
+        !readNumber(*values, {"nominal_max_deceleration_kts_per_sec"},
+                    parameters.nominal_max_deceleration_kts_per_sec,
+                    "stall_protection.nominal_max_deceleration_kts_per_sec", error, false) ||
+        !readNumber(*values, {"warning_annunciation_latency_sec"},
+                    parameters.warning_annunciation_latency_sec,
+                    "stall_protection.warning_annunciation_latency_sec", error, false) ||
+        !readNumber(*values, {"max_stick_shaker_intensity"},
+                    parameters.max_stick_shaker_intensity,
+                    "stall_protection.max_stick_shaker_intensity", error, false) ||
+        !readNumber(*values, {"max_stick_pusher_force"},
+                    parameters.max_stick_pusher_force,
+                    "stall_protection.max_stick_pusher_force", error, false) ||
+        !readNumber(*values, {"max_stick_pusher_force_newtons"},
+                    parameters.max_stick_pusher_force_newtons,
+                    "stall_protection.max_stick_pusher_force_newtons", error, false) ||
+        !readNumber(*values, {"max_stick_pusher_pitch_rate_deg_per_sec"},
+                    parameters.max_stick_pusher_pitch_rate_deg_per_sec,
+                    "stall_protection.max_stick_pusher_pitch_rate_deg_per_sec", error, false)) {
+        return false;
+    }
+
+    const Json::Value* schedule = findMember(
+        *values, {"configuration_schedule", "stall_schedule"});
+    return schedule == nullptr ||
+           readStallConfigurationSchedule(*schedule, parameters.configuration_schedule, error);
+}
+
 bool readFlightEnvelopeParameters(const Json::Value& root,
                                   FlightEnvelopeParameters& parameters,
                                   std::string& error) {
@@ -460,7 +618,9 @@ bool validateConfiguration(const AircraftConfiguration& config, std::string& err
         return false;
     }
 
-    if (!validateControlLawParameters(config.control_law_params, error) ||
+    if (!validateEnvelopeLimits(config.envelope_limits, &error) ||
+        !validateStallProtectionParameters(config.stall_params, &error) ||
+        !validateControlLawParameters(config.control_law_params, error) ||
         !validateControlSurfaces(config, &error)) {
         return false;
     }
@@ -679,6 +839,167 @@ bool validateFlightEnvelopeParameters(
         previous_position = flap.position_deg;
         previous_max_speed = flap.max_speed_knots;
         previous_min_speed = flap.min_speed_knots;
+    }
+
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
+bool validateEnvelopeLimits(const EnvelopeLimits& limits, std::string* error) {
+    const auto fail = [error](const std::string& message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    const auto finiteRange = [](const LimitRange& range) {
+        return std::isfinite(range.soft_limit) && std::isfinite(range.hard_limit);
+    };
+
+    if (!finiteRange(limits.min_speed_knots) ||
+        limits.min_speed_knots.hard_limit <= 0.0 ||
+        limits.min_speed_knots.soft_limit < limits.min_speed_knots.hard_limit) {
+        return fail("minimum speed limits must be finite, positive and ordered");
+    }
+    if (!finiteRange(limits.max_speed_knots) ||
+        limits.max_speed_knots.soft_limit <= 0.0 ||
+        limits.max_speed_knots.hard_limit < limits.max_speed_knots.soft_limit) {
+        return fail("maximum speed limits must be finite, positive and ordered");
+    }
+    if (limits.min_speed_knots.soft_limit >= limits.max_speed_knots.soft_limit ||
+        limits.min_speed_knots.soft_limit >= limits.max_operating_speed - limits.vmo_overspeed_margin_knots) {
+        return fail("minimum and maximum speed warning ranges must leave a normal operating band");
+    }
+    if (!finiteRange(limits.max_aoa_deg) ||
+        limits.max_aoa_deg.soft_limit <= 0.0 ||
+        limits.max_aoa_deg.hard_limit < limits.max_aoa_deg.soft_limit) {
+        return fail("maximum AoA limits must be finite, positive and ordered");
+    }
+    if (!finiteRange(limits.min_aoa_deg) ||
+        limits.min_aoa_deg.soft_limit < limits.min_aoa_deg.hard_limit ||
+        limits.min_aoa_deg.soft_limit >= limits.max_aoa_deg.soft_limit) {
+        return fail("minimum AoA limits must be finite and ordered");
+    }
+    if (!finiteRange(limits.max_bank_angle_deg) ||
+        limits.max_bank_angle_deg.soft_limit <= 0.0 ||
+        limits.max_bank_angle_deg.hard_limit >= 90.0 ||
+        limits.max_bank_angle_deg.hard_limit < limits.max_bank_angle_deg.soft_limit) {
+        return fail("bank angle limits must be finite, positive and ordered below 90 degrees");
+    }
+    if (!finiteRange(limits.max_pitch_up_deg) ||
+        limits.max_pitch_up_deg.soft_limit <= 0.0 ||
+        limits.max_pitch_up_deg.hard_limit < limits.max_pitch_up_deg.soft_limit) {
+        return fail("pitch up limits must be finite, positive and ordered");
+    }
+    const bool pitch_down_limits_are_positive =
+        limits.max_pitch_down_deg.soft_limit > 0.0 &&
+        limits.max_pitch_down_deg.hard_limit > 0.0;
+    const bool pitch_down_limits_are_negative =
+        limits.max_pitch_down_deg.soft_limit < 0.0 &&
+        limits.max_pitch_down_deg.hard_limit < 0.0;
+    if (!finiteRange(limits.max_pitch_down_deg) ||
+        (!pitch_down_limits_are_positive && !pitch_down_limits_are_negative) ||
+        std::abs(limits.max_pitch_down_deg.hard_limit) <
+            std::abs(limits.max_pitch_down_deg.soft_limit)) {
+        return fail("pitch down limits must have one sign and ordered magnitudes");
+    }
+    if (!finiteRange(limits.max_load_factor_g) ||
+        limits.max_load_factor_g.soft_limit <= 1.0 ||
+        limits.max_load_factor_g.hard_limit < limits.max_load_factor_g.soft_limit) {
+        return fail("maximum load factor limits must be finite and ordered above 1 g");
+    }
+    if (!finiteRange(limits.min_load_factor_g) ||
+        limits.min_load_factor_g.soft_limit >= 1.0 ||
+        limits.min_load_factor_g.soft_limit < limits.min_load_factor_g.hard_limit) {
+        return fail("minimum load factor limits must be finite and ordered");
+    }
+    if (!std::isfinite(limits.vmo_overspeed_margin_knots) ||
+        limits.vmo_overspeed_margin_knots < REQUIRED_VMO_OVERSPEED_MARGIN_KNOTS ||
+        !std::isfinite(limits.max_operating_speed) ||
+        limits.max_operating_speed <= limits.vmo_overspeed_margin_knots) {
+        return fail("VMO and its protection margin are invalid");
+    }
+    if (!std::isfinite(limits.aoa_control_accuracy_deg) ||
+        limits.aoa_control_accuracy_deg <= 0.0) {
+        return fail("AoA control accuracy must be finite and positive");
+    }
+
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
+bool validateStallProtectionParameters(
+    const StallProtectionParameters& parameters,
+    std::string* error) {
+    const auto fail = [error](const std::string& message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+
+    if (!std::isfinite(parameters.base_stall_aoa_deg) ||
+        parameters.base_stall_aoa_deg <= parameters.warning_margin_deg ||
+        parameters.base_stall_aoa_deg > 40.0 ||
+        !std::isfinite(parameters.base_stall_speed_kts) ||
+        parameters.base_stall_speed_kts <= 0.0 ||
+        !std::isfinite(parameters.warning_margin_deg) ||
+        parameters.warning_margin_deg <= 0.0 ||
+        !std::isfinite(parameters.protection_margin_deg) ||
+        parameters.protection_margin_deg <= 0.0 ||
+        parameters.protection_margin_deg > parameters.warning_margin_deg ||
+        !std::isfinite(parameters.nominal_max_aoa_rate_deg_per_sec) ||
+        parameters.nominal_max_aoa_rate_deg_per_sec <= 0.0 ||
+        !std::isfinite(parameters.nominal_max_deceleration_kts_per_sec) ||
+        parameters.nominal_max_deceleration_kts_per_sec <= 0.0 ||
+        !std::isfinite(parameters.warning_annunciation_latency_sec) ||
+        parameters.warning_annunciation_latency_sec < 0.0 ||
+        !std::isfinite(parameters.max_stick_shaker_intensity) ||
+        parameters.max_stick_shaker_intensity <= 0.0 ||
+        parameters.max_stick_shaker_intensity > 1.0 ||
+        !std::isfinite(parameters.max_stick_pusher_force) ||
+        parameters.max_stick_pusher_force <= 0.0 ||
+        parameters.max_stick_pusher_force > 1.0 ||
+        !std::isfinite(parameters.max_stick_pusher_force_newtons) ||
+        parameters.max_stick_pusher_force_newtons <= 0.0 ||
+        !std::isfinite(parameters.max_stick_pusher_pitch_rate_deg_per_sec) ||
+        parameters.max_stick_pusher_pitch_rate_deg_per_sec <= 0.0) {
+        return fail("stall protection parameters are outside valid ranges");
+    }
+
+    for (std::size_t index = 0; index < parameters.configuration_schedule.size(); ++index) {
+        const auto& configuration = parameters.configuration_schedule[index];
+        if (!std::isfinite(configuration.flap_position) ||
+            configuration.flap_position < 0.0 ||
+            (configuration.flap_position == 0.0 && !configuration.gear_extended) ||
+            configuration.flap_position > 90.0 ||
+            !std::isfinite(configuration.stall_aoa_deg) ||
+            configuration.stall_aoa_deg <= configuration.warning_margin_deg ||
+            configuration.stall_aoa_deg > 40.0 ||
+            !std::isfinite(configuration.stall_speed_factor) ||
+            configuration.stall_speed_factor <= 0.0 ||
+            configuration.stall_speed_factor > 10.0 ||
+            !std::isfinite(configuration.warning_margin_deg) ||
+            configuration.warning_margin_deg <= 0.0 ||
+            !std::isfinite(configuration.protection_margin_deg) ||
+            configuration.protection_margin_deg <= 0.0 ||
+            configuration.protection_margin_deg > configuration.warning_margin_deg ||
+            !std::isfinite(configuration.force_gradient_mult) ||
+            configuration.force_gradient_mult <= 0.0 ||
+            configuration.force_gradient_mult > 10.0) {
+            return fail("stall configuration schedule contains invalid entries");
+        }
+        for (std::size_t previous = 0; previous < index; ++previous) {
+            const auto& other = parameters.configuration_schedule[previous];
+            if (other.gear_extended == configuration.gear_extended &&
+                std::abs(other.flap_position - configuration.flap_position) <= 1.0e-6) {
+                return fail("stall configuration schedule contains duplicate flap and gear entries");
+            }
+        }
     }
 
     if (error != nullptr) {
@@ -1024,6 +1345,12 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
         return false;
     }
 
+    if (!readEnvelopeLimits(root, loaded.envelope_limits, parse_error) ||
+        !readStallProtectionParameters(root, loaded.stall_params, parse_error)) {
+        last_error_ = parse_error;
+        return false;
+    }
+
     const Json::Value* control_values = findMember(
         root, {"control_law_params", "control_law_parameters", "control_law",
                "control_law_gains", "gains"});
@@ -1199,13 +1526,18 @@ const std::string& AircraftConfigurationManager::getLastError() const noexcept {
 
 // Set a custom aircraft configuration
 void AircraftConfigurationManager::setCustomConfiguration(const AircraftConfiguration& config) {
-    if (!validateControlSurfaces(config, &last_error_)) return;
-    // Make a copy and ensure it's marked as custom
-    current_config_ = config;
-    current_config_.type = AircraftType::CUSTOM;
-    if (current_config_.name.empty()) {
-        current_config_.name = "Custom Aircraft";
+    AircraftConfiguration candidate = config;
+    candidate.type = AircraftType::CUSTOM;
+    if (candidate.name.empty()) {
+        candidate.name = "Custom Aircraft";
     }
+    if (!validateEnvelopeLimits(candidate.envelope_limits, &last_error_) ||
+        !validateFlightEnvelopeParameters(candidate.flight_envelope_params, &last_error_) ||
+        !validateStallProtectionParameters(candidate.stall_params, &last_error_) ||
+        !validateControlSurfaces(candidate, &last_error_)) {
+        return;
+    }
+    current_config_ = std::move(candidate);
     
     // Also store in configurations map
     configurations_[AircraftType::CUSTOM] = current_config_;
@@ -1214,7 +1546,12 @@ void AircraftConfigurationManager::setCustomConfiguration(const AircraftConfigur
 
 // Register a new aircraft configuration
 void AircraftConfigurationManager::registerConfiguration(AircraftType type, const AircraftConfiguration& config) {
-    if (!validateControlSurfaces(config, &last_error_)) return;
+    if (!validateEnvelopeLimits(config.envelope_limits, &last_error_) ||
+        !validateFlightEnvelopeParameters(config.flight_envelope_params, &last_error_) ||
+        !validateStallProtectionParameters(config.stall_params, &last_error_) ||
+        !validateControlSurfaces(config, &last_error_)) {
+        return;
+    }
     configurations_[type] = config;
     last_error_.clear();
 }

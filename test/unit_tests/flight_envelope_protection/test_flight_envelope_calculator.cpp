@@ -1,7 +1,14 @@
 #include <gtest/gtest.h>
 #include "flight_envelope_calculator.h"
 #include "aircraft_configuration.h"
+#include "stall_configuration_schedule.h"
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <string>
 
 using namespace ap;
 
@@ -212,6 +219,251 @@ TEST_F(FlightEnvelopeCalculatorTest, ConfiguredEnvelopeParametersSetDynamicLimit
     EXPECT_EQ(230.0, limits.max_speed);
 }
 
+TEST_F(FlightEnvelopeCalculatorTest, DynamicSpeedLimitsRetainConfiguredHardBounds) {
+    AircraftConfiguration bounded_config = config_;
+    bounded_config.envelope_limits.min_speed_knots = {190.0, 180.0};
+    bounded_config.envelope_limits.max_speed_knots = {195.0, 200.0};
+
+    FlightEnvelopeCalculator bounded_calculator(bounded_config);
+    ASSERT_EQ(StatusCode::SUCCESS, bounded_calculator.initialize());
+
+    const auto limits = bounded_calculator.calculateLimits(state_);
+    EXPECT_GE(limits.min_speed, 180.0);
+    EXPECT_LE(limits.max_speed, 200.0);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, TemperatureAdjustmentsRespectTighterAircraftLimits) {
+    RecordProperty("requirements", "DR-FEP-01 SR-FEP-05");
+    config_.envelope_limits.max_bank_angle_deg = {12.0, 16.0};
+    config_.envelope_limits.max_pitch_up_deg = {9.0, 12.0};
+    config_.envelope_limits.max_pitch_down_deg = {6.0, 8.0};
+    FlightEnvelopeCalculator calculator(config_);
+    ASSERT_EQ(calculator.initialize(), StatusCode::SUCCESS);
+    state_.flap_position_deg = 0.0;
+    state_.temperature_c = 35.0;
+    state_.altitude = 4000.0;
+    const auto limits = calculator.calculateLimits(state_);
+    ASSERT_LT(limits.temperature_adjustment.control_effectiveness_factor, 1.0);
+    EXPECT_LE(limits.max_bank_angle, 16.0);
+    EXPECT_LE(limits.max_pitch_up, 12.0);
+    EXPECT_GE(limits.max_pitch_down, -8.0);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, ConfiguredFlapAndGearScheduleDrivesSharedAoALimits) {
+    AircraftConfiguration scheduled_config = config_;
+    auto& gear_down_flap_fifteen =
+        scheduled_config.stall_params.configuration_schedule[3];
+    gear_down_flap_fifteen.stall_aoa_deg = 11.2;
+    gear_down_flap_fifteen.stall_speed_factor = 1.2;
+    gear_down_flap_fifteen.warning_margin_deg = 2.5;
+    gear_down_flap_fifteen.protection_margin_deg = 1.5;
+
+    FlightEnvelopeCalculator scheduled_calculator(scheduled_config);
+    ASSERT_EQ(StatusCode::SUCCESS, scheduled_calculator.initialize());
+
+    state_.flap_position_deg = 15.0;
+    state_.gear_extended = true;
+    state_.normal_acceleration_valid = true;
+    state_.nz = 1.0;
+    state_.load_factor_g = 1.0;
+    const auto limits = scheduled_calculator.calculateLimits(state_);
+    const auto scheduled = getStallConfigurationData(
+        state_.flap_position_deg,
+        state_.gear_extended,
+        scheduled_config.stall_params);
+
+    EXPECT_DOUBLE_EQ(11.2, scheduled.stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(11.2, limits.critical_stall_aoa);
+    EXPECT_DOUBLE_EQ(8.7, limits.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(9.7, limits.stick_pusher_aoa);
+    const double flap_lift_stall_speed = scheduled_calculator.calculateStallSpeed(
+        state_.weight_kg,
+        state_.flap_position_deg,
+        state_.attitude.roll,
+        state_.center_of_gravity_pct);
+    const double clean_physical_stall_speed = scheduled_calculator.calculateStallSpeed(
+        state_.weight_kg,
+        0.0,
+        state_.attitude.roll,
+        state_.center_of_gravity_pct);
+    const double physical_flap_factor =
+        flap_lift_stall_speed / clean_physical_stall_speed;
+    const auto temperature_adjustment = scheduled_calculator.calculateTemperatureAdjustment(
+        state_.altitude, state_.temperature_c);
+    const double temperature_factor = temperature_adjustment.temperature_data_valid
+        ? temperature_adjustment.stall_speed_factor
+        : 1.0;
+    const double calibrated_clean_speed =
+        scheduled_config.stall_params.base_stall_speed_kts *
+        std::sqrt(state_.weight_kg / scheduled_config.mtow_kg) * temperature_factor;
+    const double configured_stall_speed = calibrated_clean_speed *
+        std::max(physical_flap_factor, gear_down_flap_fifteen.stall_speed_factor);
+    EXPECT_DOUBLE_EQ(configured_stall_speed, limits.vstall_current);
+    EXPECT_GE(limits.min_speed, flap_lift_stall_speed * temperature_factor *
+                                    FlightEnvelopeCalculator::STALL_MARGIN_FACTOR);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, FlapLiftCoefficientRemainsActiveInCalibratedSpeed) {
+    AircraftConfiguration lowLift_config = config_;
+    lowLift_config.stall_params.configuration_schedule[2].stall_speed_factor = 0.7;
+    lowLift_config.flight_envelope_params.flap_configurations[3].lift_coefficient_mult = 1.1;
+
+    AircraftConfiguration highLift_config = lowLift_config;
+    highLift_config.flight_envelope_params.flap_configurations[3].lift_coefficient_mult = 1.8;
+
+    FlightEnvelopeCalculator lowLift_calculator(lowLift_config);
+    FlightEnvelopeCalculator highLift_calculator(highLift_config);
+    ASSERT_EQ(StatusCode::SUCCESS, lowLift_calculator.initialize());
+    ASSERT_EQ(StatusCode::SUCCESS, highLift_calculator.initialize());
+
+    state_.flap_position_deg = 15.0;
+    const double lowLift_stall_speed =
+        lowLift_calculator.calculateLimits(state_).vstall_current;
+    const double highLift_stall_speed =
+        highLift_calculator.calculateLimits(state_).vstall_current;
+
+    EXPECT_GT(lowLift_stall_speed, highLift_stall_speed);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, CurrentStallSpeedUsesSignedSharedLoadFactor) {
+    state_.altitude = 0.0;
+    state_.temperature_c = 15.0;
+    state_.weight_kg = config_.mtow_kg;
+    state_.normal_acceleration_valid = true;
+    state_.nz = 3.0;
+    state_.load_factor_g = 3.0;
+    const double positive_load_speed = calculator_->calculateLimits(state_).vstall_current;
+
+    state_.nz = -3.0;
+    state_.load_factor_g = -3.0;
+    const double negative_load_speed = calculator_->calculateLimits(state_).vstall_current;
+
+    EXPECT_GT(positive_load_speed, negative_load_speed);
+    EXPECT_NEAR(config_.stall_params.base_stall_speed_kts,
+                negative_load_speed, 1.0e-9);
+
+    state_.nz = 1.0;
+    state_.load_factor_g = 1.0;
+    state_.weight_kg = 0.0;
+    state_.weight = 0.0;
+    const double unweighted_stall_speed = calculator_->calculateLimits(state_).vstall_current;
+    EXPECT_NEAR(config_.stall_params.base_stall_speed_kts,
+                unweighted_stall_speed, 1.0e-9);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, MeasuredLoadDoesNotRescalePhysicalOperatingFloor) {
+    AircraftConfiguration low_calibration_config = config_;
+    low_calibration_config.stall_params.base_stall_speed_kts = 60.0;
+    FlightEnvelopeCalculator low_calibration_calculator(low_calibration_config);
+    ASSERT_EQ(StatusCode::SUCCESS, low_calibration_calculator.initialize());
+
+    state_.weight_kg = low_calibration_config.mtow_kg;
+    state_.nz = 4.0;
+    state_.load_factor_g = 4.0;
+    const auto limits = low_calibration_calculator.calculateLimits(state_);
+    const auto temperature_adjustment = low_calibration_calculator.calculateTemperatureAdjustment(
+        state_.altitude, state_.temperature_c);
+    const double temperature_factor = temperature_adjustment.temperature_data_valid
+        ? temperature_adjustment.stall_speed_factor
+        : 1.0;
+    const double physical_stall_speed = low_calibration_calculator.calculateStallSpeed(
+        state_.weight_kg,
+        state_.flap_position_deg,
+        state_.attitude.roll,
+        state_.center_of_gravity_pct) * temperature_factor;
+
+    EXPECT_GT(limits.vstall_current, 60.0);
+    EXPECT_DOUBLE_EQ(std::max(limits.vstall_current, physical_stall_speed) *
+                         FlightEnvelopeCalculator::STALL_MARGIN_FACTOR,
+                     limits.min_speed);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, InterpolatesConfiguredFlapThresholdsFromCleanBaseline) {
+    const StallConfigurationData clean = getStallConfigurationData(
+        0.0, false, config_.stall_params);
+    const StallConfigurationData intermediate = getStallConfigurationData(
+        10.0, false, config_.stall_params);
+
+    EXPECT_DOUBLE_EQ(config_.stall_params.base_stall_aoa_deg, clean.stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(12.75, intermediate.stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(0.875, intermediate.stall_speed_factor);
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, RejectsInvalidConfiguredSafetyThresholds) {
+    EnvelopeLimits invalid_envelope = config_.envelope_limits;
+    invalid_envelope.max_speed_knots.soft_limit =
+        invalid_envelope.max_speed_knots.hard_limit + 1.0;
+    EXPECT_FALSE(validateEnvelopeLimits(invalid_envelope));
+    invalid_envelope = config_.envelope_limits;
+    invalid_envelope.min_speed_knots.soft_limit = invalid_envelope.max_speed_knots.soft_limit;
+    EXPECT_FALSE(validateEnvelopeLimits(invalid_envelope));
+    invalid_envelope = config_.envelope_limits;
+    invalid_envelope.min_aoa_deg.soft_limit = invalid_envelope.max_aoa_deg.soft_limit;
+    EXPECT_FALSE(validateEnvelopeLimits(invalid_envelope));
+    invalid_envelope = config_.envelope_limits;
+    invalid_envelope.min_load_factor_g.soft_limit = 1.0;
+    EXPECT_FALSE(validateEnvelopeLimits(invalid_envelope));
+
+    StallProtectionParameters invalid_stall = config_.stall_params;
+    invalid_stall.configuration_schedule[4].warning_margin_deg =
+        std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(validateStallProtectionParameters(invalid_stall));
+}
+
+TEST_F(FlightEnvelopeCalculatorTest, LoadsConfiguredEnvelopeAndStallSchedules) {
+    const auto unique_stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto path = std::filesystem::temp_directory_path() /
+        ("ap_envelope_configuration_" + std::to_string(unique_stamp) + ".json");
+    const std::string configuration = R"json({
+        "aircraft_type": "CUSTOM",
+        "name": "Envelope Test Aircraft",
+        "aircraft_id": "ENV_TEST",
+        "control_law_params": {
+            "pitch_attitude": {"p_gain": 1.0, "i_gain": 0.0, "d_gain": 0.0},
+            "roll_attitude": {"p_gain": 1.0, "i_gain": 0.0, "d_gain": 0.0},
+            "yaw_damper": {"p_gain": 1.0, "i_gain": 0.0, "d_gain": 0.0}
+        },
+        "envelope_limits": {
+            "min_speed_knots": {"soft_limit": 125.0, "hard_limit": 115.0},
+            "max_speed_knots": {"soft_limit": 300.0, "hard_limit": 320.0},
+            "max_aoa_deg": {"soft_limit": 7.0, "hard_limit": 9.0}
+        },
+        "stall_protection": {
+            "base_stall_aoa_deg": 14.2,
+            "configuration_schedule": [
+                {"flap_position_deg": 15.0, "gear_extended": true,
+                 "stall_aoa_deg": 11.8, "stall_speed_factor": 0.88,
+                 "warning_margin_deg": 2.8, "protection_margin_deg": 1.8,
+                 "force_gradient_mult": 1.2}
+            ]
+        }
+    })json";
+
+    bool wrote_configuration = false;
+    {
+        std::ofstream output(path);
+        if (output.is_open()) {
+            output << configuration;
+            wrote_configuration = output.good();
+        }
+    }
+    ASSERT_TRUE(wrote_configuration);
+
+    auto& manager = AircraftConfigurationManager::getInstance();
+    ASSERT_TRUE(manager.loadConfiguration(AircraftType::GENERIC_NARROW_BODY));
+    const bool loaded = manager.loadConfigurationFromFile(path.string());
+    std::filesystem::remove(path);
+    ASSERT_TRUE(loaded) << manager.getLastError();
+
+    const auto& loaded_config = manager.getConfiguration();
+    EXPECT_DOUBLE_EQ(115.0, loaded_config.envelope_limits.min_speed_knots.hard_limit);
+    EXPECT_DOUBLE_EQ(9.0, loaded_config.envelope_limits.max_aoa_deg.hard_limit);
+    ASSERT_EQ(1U, loaded_config.stall_params.configuration_schedule.size());
+    EXPECT_DOUBLE_EQ(11.8,
+                     loaded_config.stall_params.configuration_schedule[0].stall_aoa_deg);
+    ASSERT_TRUE(manager.loadConfiguration(AircraftType::GENERIC_NARROW_BODY));
+}
+
 TEST_F(FlightEnvelopeCalculatorTest, RejectsInvalidFlapScheduleWithoutReplacingValidSchedule) {
     const auto original = calculator_->getFlapConfiguration(15.0);
     const std::vector<FlapConfiguration> invalid_schedule = {
@@ -295,8 +547,20 @@ TEST_F(FlightEnvelopeCalculatorTest, SafetyMargins) {
     EXPECT_LT(limits.stick_pusher_aoa, config_.stall_params.base_stall_aoa_deg);
     
     // Check minimum speed has proper margin above stall
-    double margin = limits.min_speed / limits.vstall_current;
-    EXPECT_NEAR(1.3, margin, 0.05);  // Should be approximately 1.3 * Vs
+    const auto temperature_adjustment = calculator_->calculateTemperatureAdjustment(
+        state_.altitude, state_.temperature_c);
+    const double temperature_factor = temperature_adjustment.temperature_data_valid
+        ? temperature_adjustment.stall_speed_factor
+        : 1.0;
+    const double physical_stall_speed = calculator_->calculateStallSpeed(
+        state_.weight_kg,
+        state_.flap_position_deg,
+        state_.attitude.roll,
+        state_.center_of_gravity_pct) * temperature_factor;
+    const double conservative_stall_speed =
+        std::max(limits.vstall_current, physical_stall_speed);
+    const double margin = limits.min_speed / conservative_stall_speed;
+    EXPECT_NEAR(FlightEnvelopeCalculator::STALL_MARGIN_FACTOR, margin, 0.05);
 }
 
 TEST_F(FlightEnvelopeCalculatorTest, MoreRestrictivePhysicalStallCapsOperatingAoA) {

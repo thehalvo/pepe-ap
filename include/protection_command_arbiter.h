@@ -2,11 +2,11 @@
 #define PROTECTION_COMMAND_ARBITER_H
 
 #include "ap_types.h"
+#include "flight_envelope_protection.h"
 #include <cstdint>
 
 namespace ap {
 
-class FlightEnvelopeProtection;
 class StallProtectionSystem;
 class FCCFEPCoordinationModule;
 
@@ -21,6 +21,7 @@ enum class ProtectionCommandSource : uint8_t {
 struct ProtectionCommandArbitrationResult {
     ControlCommands commands{};
     uint16_t fep_intervention_limit_mask = 0;
+    FEPInterventionDeliveryToken fep_delivery{};
     ProtectionCommandSource source = ProtectionCommandSource::CONTROL_LAW;
     bool command_valid = true;
     bool protection_active = false;

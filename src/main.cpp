@@ -1,6 +1,7 @@
 #include "periodic_release.h"
 #include "flight_control_computer.h"
 #include "fcc_control_warning.h"
+#include "fep_monitor_warnings.h"
 #include "application_fcc.h"
 #include "director_process.h"
 #include "fcc_command_process.h"
@@ -872,6 +873,12 @@ int main(int argc, char** argv) {
     }
     AP_LOG_INFO(Subsystem::GENERAL,
                 "Redundant FEP monitoring is active on two independent sensor paths");
+    const auto independent_monitors = fep->getRedundantMonitoringHandle();
+    FEPMonitorWarnings monitor_warnings(*warning_system);
+    if (!independent_monitors || monitor_warnings.initialize() != StatusCode::OK) {
+        AP_LOG_CRITICAL(Subsystem::ENVELOPE_PROTECTION, "Failed to register independent envelope alerts");
+        return 1;
+    }
     
     if (sps->initialize() != StatusCode::OK) {
         std::cerr << "Failed to initialize stall protection system" << std::endl;
@@ -1006,6 +1013,7 @@ int main(int argc, char** argv) {
             runtime_config.primary_sensor_bus, primary_sensor_bus) != StatusCode::OK ||
         arinc_sensor_adapter->connectARINC429Interface(
             runtime_config.secondary_sensor_bus, secondary_sensor_bus) != StatusCode::OK ||
+        arinc_sensor_adapter->connectFEPMonitoring(independent_monitors) != StatusCode::OK ||
         arinc_sensor_adapter->connectSensorInterface(sensor_interface) != StatusCode::OK ||
         arinc_sensor_adapter->connectFCC(
             fcc, avionics::ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION) !=
@@ -1293,6 +1301,11 @@ int main(int argc, char** argv) {
                 publication->state, publication->published_at)) {
             return StatusCode::ERROR_TIMING_VIOLATION;
         }
+        const StatusCode fep_status =
+            fep->updateFromValidatedPublication(*publication);
+        if (fep_status != StatusCode::OK) {
+            return fep_status;
+        }
         return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, acquisition);
     };
     const auto initial_acquisition = arinc_sensor_adapter->getValidatedAcquisition();
@@ -1452,6 +1465,10 @@ int main(int argc, char** argv) {
         }
 
         const auto cycle_start_time = std::chrono::steady_clock::now();
+        if (monitor_warnings.update(*independent_monitors, fep->hasCurrentMonitoringUpdate()) !=
+            StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Independent envelope alert update failed");
+        }
         if (cycle_start_time >= next_sensor_health_update_time) {
             const StatusCode health_update_status =
                 sensor_health_maintenance_interface->updatePeriodicHealthStatus(sensor_interface.get());

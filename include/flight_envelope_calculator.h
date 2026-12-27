@@ -79,6 +79,8 @@ struct DynamicEnvelopeLimits {
  */
 class FlightEnvelopeCalculator {
 public:
+    static constexpr double STALL_MARGIN_FACTOR = 1.3;
+
     /**
      * @brief Constructor
      * @param config Aircraft configuration
@@ -106,8 +108,12 @@ public:
      * @param base_stall_aoa Physical stall AoA before state adjustments
      * @return Critical stall AoA after CG, Mach and load effects
      */
-    Degrees calculateCriticalStallAoA(const AircraftState& state,
-                                     Degrees base_stall_aoa) const;
+    static Degrees calculateCriticalStallAoA(const AircraftState& state,
+                                             Degrees base_stall_aoa);
+    static Degrees angleOfAttackMargin(const AircraftState& state,
+                                       const AircraftConfiguration& config);
+    static double loadFactorMargin(const AircraftState& state,
+                                   const AircraftConfiguration& config);
     
     /**
      * @brief Calculate VMO/MMO limit for given altitude
@@ -268,7 +274,6 @@ private:
     static constexpr double KNOTS_TO_M_S = 0.514444;
     
     // Safety margins per DO-178C
-    static constexpr double STALL_MARGIN_FACTOR = 1.3;  // 1.3 * Vs for approach
     static constexpr double VMO_WARNING_MARGIN_KNOTS = 10.0;
     static constexpr double LOAD_FACTOR_MARGIN = 0.2;   // 20% margin on g-limits
 };

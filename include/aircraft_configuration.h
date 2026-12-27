@@ -182,6 +182,16 @@ struct ControlLawParameters {
     double max_yaw_rate_deg_s = 5.0;   // Maximum yaw rate in degrees/second
 };
 
+struct StallConfigurationData {
+    double flap_position = 0.0;
+    bool gear_extended = false;
+    double stall_aoa_deg = 0.0;
+    double stall_speed_factor = 1.0;
+    double warning_margin_deg = 0.0;
+    double protection_margin_deg = 0.0;
+    double force_gradient_mult = 1.0;
+};
+
 /**
  * @brief Stall protection parameters structure
  * 
@@ -199,6 +209,16 @@ struct StallProtectionParameters {
     double max_stick_pusher_force = 1.0;     // Maximum normalized stick pusher force command (0.0 to 1.0)
     double max_stick_pusher_force_newtons = 1.0; // Simulation default. Set the rated actuator force in newtons for aircraft use.
     double max_stick_pusher_pitch_rate_deg_per_sec = 5.0; // Simulation default pitch rate contribution at rated actuator force.
+    std::vector<StallConfigurationData> configuration_schedule = {
+        {1.0, false, 13.5, 0.95, 3.0, 2.0, 1.05},
+        {5.0, false, 13.0, 0.90, 3.0, 2.0, 1.1},
+        {15.0, false, 12.5, 0.85, 3.0, 2.5, 1.2},
+        {15.0, true, 12.2, 0.87, 3.0, 2.5, 1.25},
+        {20.0, true, 11.5, 0.82, 3.5, 2.5, 1.3},
+        {25.0, true, 11.0, 0.80, 4.0, 3.0, 1.4},
+        {30.0, true, 10.6, 0.78, 3.5, 3.0, 1.5},
+        {40.0, true, 9.55, 0.75, 3.5, 3.0, 1.6}
+    };
 };
 
 /**
@@ -296,6 +316,14 @@ bool validateApproachEnvelopeMargins(
 
 bool validateFlightEnvelopeParameters(
     const FlightEnvelopeParameters& parameters,
+    std::string* error = nullptr);
+
+bool validateEnvelopeLimits(
+    const EnvelopeLimits& limits,
+    std::string* error = nullptr);
+
+bool validateStallProtectionParameters(
+    const StallProtectionParameters& parameters,
     std::string* error = nullptr);
 
 /**

@@ -232,7 +232,8 @@ private:
      * @return true if stick shaker should activate
      */
     bool shouldActivateStickShaker(const EnvelopeLimit& limit,
-                                  const AircraftState& state) const;
+                                  const AircraftState& state,
+                                  const std::vector<EnvelopeLimit>& limits) const;
 
     /**
      * @brief Determine stick shaker reason from envelope state
@@ -287,7 +288,8 @@ private:
     StatusCode coordinateStickShakerUnlocked(const std::vector<EnvelopeLimit>& limits,
                                              const AircraftState& state);
 
-    StatusCode updateCautionLightsUnlocked(const std::vector<EnvelopeLimit>& limits);
+    StatusCode updateCautionLightsUnlocked(const std::vector<EnvelopeLimit>& limits,
+                                           const AircraftState* state = nullptr);
 
     /**
      * @brief Get warning ID string from type

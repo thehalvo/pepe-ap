@@ -172,7 +172,7 @@ InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommand
     std::vector<InterventionStrategy> active_strategies;
     for (const auto& limit : limits) {
         auto it = strategies_.find(limit.type);
-        if (it != strategies_.end() &&
+        if (std::isfinite(limit.current_value) && it != strategies_.end() &&
             (it->second.current_level != InterventionLevel::NONE ||
              it->second.target_level != InterventionLevel::NONE)) {
             active_strategies.push_back(it->second);
@@ -295,6 +295,9 @@ InterventionCommand FEPInterventionLogic::applyIntervention(const ControlCommand
 
 InterventionLevel FEPInterventionLogic::calculateInterventionLevel(const EnvelopeLimit& limit,
                                                                  const AircraftState& state) {
+    if (!std::isfinite(limit.current_value)) {
+        return InterventionLevel::NONE;
+    }
     if (!limit.approaching && !limit.exceeding) {
         const auto strategy_it = strategies_.find(limit.type);
         if (strategy_it != strategies_.end() &&
@@ -486,12 +489,12 @@ void FEPInterventionLogic::applyGraduatedLimiting(ControlCommands& commands,
             double elevator_correction = 0.0;
 
             if (limit.type == LimitType::MAX_LOAD_FACTOR) {
-                g_error = state.nz - limit.soft_limit;
+                g_error = state.normalLoadFactorG() - limit.soft_limit;
                 if (g_error > 0) {
                     elevator_correction = std::min(0.6, g_error / 2.0); // Reduce g
                 }
             } else {
-                g_error = limit.soft_limit - state.nz;
+                g_error = limit.soft_limit - state.normalLoadFactorG();
                 if (g_error > 0) {
                     elevator_correction = -std::min(0.6, g_error / 2.0); // Increase g
                 }
@@ -720,7 +723,7 @@ double FEPInterventionLogic::predictFutureValue(const AircraftState& state,
         case LimitType::MAX_LOAD_FACTOR:
         case LimitType::MIN_LOAD_FACTOR: {
             // For now, assume load factor remains similar
-            return state.nz;
+            return state.normalLoadFactorG();
         }
 
         default:

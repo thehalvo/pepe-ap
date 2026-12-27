@@ -377,6 +377,107 @@ TEST_F(FEPConfigurationChangeInterfaceTest, MaximumAoATracksOperatingAndPhysical
     expect_aoa_limits(6.5, 9.5, false, false);
 }
 
+TEST_F(FEPConfigurationChangeInterfaceTest, ConfiguredEnvelopeLimitsBoundDynamicWarnings) {
+    RecordProperty("requirements", "FR-FEP-01 FR-FEP-02 DR-FEP-01");
+    AircraftConfiguration bounded_config = createTestConfiguration();
+    bounded_config.envelope_limits.min_speed_knots = {225.0, 210.0};
+    bounded_config.envelope_limits.max_speed_knots = {240.0, 260.0};
+    bounded_config.envelope_limits.max_aoa_deg = {3.0, 7.0};
+    bounded_config.envelope_limits.min_aoa_deg = {-2.0, -5.0};
+
+    StandardFEP bounded_fep(bounded_config);
+    ASSERT_EQ(bounded_fep.initialize(), StatusCode::OK);
+
+    AircraftState state;
+    state.airspeed = 240.0;
+    state.altitude = 10000.0;
+    state.weight_kg = bounded_config.mass_kg;
+    state.weight = bounded_config.mass_kg;
+    state.center_of_gravity_pct = 25.0;
+    state.angle_of_attack = 0.0;
+    ASSERT_EQ(bounded_fep.update(state), StatusCode::OK);
+
+    const auto limits = bounded_fep.getLimits();
+    const auto find_limit = [&limits](LimitType type) -> const EnvelopeLimit* {
+        const auto found = std::find_if(limits.begin(), limits.end(),
+                                        [type](const auto& limit) {
+                                            return limit.type == type;
+                                        });
+        return found == limits.end() ? nullptr : &*found;
+    };
+
+    const auto* minimum_speed = find_limit(LimitType::MIN_SPEED);
+    ASSERT_NE(minimum_speed, nullptr);
+    EXPECT_DOUBLE_EQ(210.0, minimum_speed->hard_limit);
+    EXPECT_DOUBLE_EQ(225.0, minimum_speed->soft_limit);
+
+    const auto* maximum_speed = find_limit(LimitType::MAX_SPEED);
+    ASSERT_NE(maximum_speed, nullptr);
+    EXPECT_DOUBLE_EQ(260.0, maximum_speed->hard_limit);
+    EXPECT_DOUBLE_EQ(240.0, maximum_speed->soft_limit);
+
+    const auto* maximum_aoa = find_limit(LimitType::MAX_AOA);
+    ASSERT_NE(maximum_aoa, nullptr);
+    EXPECT_DOUBLE_EQ(7.0, maximum_aoa->hard_limit);
+    EXPECT_DOUBLE_EQ(3.0, maximum_aoa->soft_limit);
+
+    const auto* minimum_aoa = find_limit(LimitType::MIN_AOA);
+    ASSERT_NE(minimum_aoa, nullptr);
+    EXPECT_DOUBLE_EQ(-5.0, minimum_aoa->hard_limit);
+    EXPECT_DOUBLE_EQ(-2.0, minimum_aoa->soft_limit);
+}
+
+TEST_F(FEPConfigurationChangeInterfaceTest, RuntimeFlapAndGearChangesUseConfiguredStallSchedule) {
+    RecordProperty("requirements", "FR-FEP-02 IR-FEP-05 DR-FEP-01");
+    AircraftConfiguration scheduled_config = createTestConfiguration();
+    auto& gear_down_flap_fifteen =
+        scheduled_config.stall_params.configuration_schedule[3];
+    gear_down_flap_fifteen.stall_aoa_deg = 11.0;
+    gear_down_flap_fifteen.warning_margin_deg = 2.0;
+    gear_down_flap_fifteen.protection_margin_deg = 1.5;
+
+    StandardFEP scheduled_fep(scheduled_config);
+    ASSERT_EQ(scheduled_fep.initialize(), StatusCode::OK);
+
+    AircraftState state;
+    state.airspeed = 200.0;
+    state.altitude = 10000.0;
+    state.weight_kg = scheduled_config.mass_kg;
+    state.weight = scheduled_config.mass_kg;
+    state.center_of_gravity_pct = 25.0;
+    ASSERT_EQ(scheduled_fep.update(state), StatusCode::OK);
+
+    const auto clean_limits = scheduled_fep.getLimits();
+    const auto clean_aoa = std::find_if(clean_limits.begin(), clean_limits.end(), [](const auto& limit) {
+        return limit.type == LimitType::MAX_AOA;
+    });
+    ASSERT_NE(clean_aoa, clean_limits.end());
+    EXPECT_DOUBLE_EQ(14.0, clean_aoa->hard_limit);
+
+    auto config_data = createValidConfigData();
+    config_data.flap_position_deg = 15.0;
+    config_data.flap_detent = 2;
+    config_data.gear_extended = true;
+    config_data.gear_locked = true;
+    config_data.weight_kg = scheduled_config.mass_kg;
+    config_data.cg_position_pct = 25.0;
+    ASSERT_EQ(scheduled_fep.onAircraftConfigurationChange(config_data), StatusCode::OK);
+
+    const auto configured_limits = scheduled_fep.getLimits();
+    const auto configured_aoa = std::find_if(
+        configured_limits.begin(), configured_limits.end(), [](const auto& limit) {
+            return limit.type == LimitType::MAX_AOA;
+        });
+    ASSERT_NE(configured_aoa, configured_limits.end());
+    EXPECT_DOUBLE_EQ(11.0, configured_aoa->hard_limit);
+    EXPECT_DOUBLE_EQ(8.0, configured_aoa->soft_limit);
+
+    auto invalid_config = config_data;
+    invalid_config.flap_position_deg = 45.0;
+    EXPECT_EQ(scheduled_fep.onAircraftConfigurationChange(invalid_config),
+              StatusCode::INVALID_PARAMETER);
+}
+
 TEST_F(FEPConfigurationChangeInterfaceTest, GearInTransitTracked) {
     AircraftConfigurationChangeData config_data = createValidConfigData();
     config_data.gear_extended = false;

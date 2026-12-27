@@ -634,6 +634,10 @@ TEST_F(FEPDegradedModeTest, PublishedEstimateFreshnessAndQualityControlAvailabil
     state.timestamp = now;
     state.oldest_contributing_sample = now - std::chrono::milliseconds(5);
     state.sensor_degradation = 0.0;
+    state.airspeed = 245.0;
+    state.angle_of_attack = std::numeric_limits<double>::quiet_NaN();
+    state.attitude.roll = 14.0;
+    state.attitude.pitch = 4.0;
     state.sensor_status.any_aoa_valid = false;
     state.sensor_status.all_aoa_invalid = true;
     state.sensor_status.aoa_primary_valid = false;
@@ -642,8 +646,14 @@ TEST_F(FEPDegradedModeTest, PublishedEstimateFreshnessAndQualityControlAvailabil
     state.sensor_status.aoa_computed_valid = false;
     controller_->updateSensorStatus(state);
     values = controller_->getFusedSensorValues();
-    EXPECT_DOUBLE_EQ(values.aoa_deg, state.angle_of_attack);
+    EXPECT_TRUE(values.airspeed_valid);
+    EXPECT_DOUBLE_EQ(values.airspeed_kts, state.airspeed);
+    EXPECT_TRUE(values.bank_angle_valid);
+    EXPECT_DOUBLE_EQ(values.bank_angle_deg, state.attitude.roll);
+    EXPECT_TRUE(values.pitch_valid);
+    EXPECT_DOUBLE_EQ(values.pitch_angle_deg, state.attitude.pitch);
     EXPECT_FALSE(values.aoa_valid);
+    EXPECT_TRUE(std::isnan(values.aoa_deg));
     EXPECT_FALSE(values.protection_feasible);
 }
 

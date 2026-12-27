@@ -16,6 +16,7 @@ struct SensorDisagreementLimits {
     static constexpr double heading_degrees = FaultDetector::SENSOR_TOLERANCE_ATTITUDE;
     static constexpr double aoa_degrees = RedundantMonitoringConfig{}.aoa_discrepancy_threshold_deg;
     static constexpr double sideslip_degrees = 1.0;
+    static constexpr double normal_load_g = 0.1;
     static constexpr double angular_rate_degrees_per_second = 5.0;
 };
 

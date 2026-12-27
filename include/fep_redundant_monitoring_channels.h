@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -97,6 +98,7 @@ struct ChannelMeasurement {
     std::chrono::steady_clock::time_point timestamp;
     double quality_factor;                  // Quality factor (0.0-1.0)
     std::string source_sensor_id;           // Source sensor identifier
+    bool monitoring_only = false;
 };
 
 /**
@@ -114,6 +116,7 @@ struct VotedMeasurement {
     bool degraded_operation;                // True if operating with reduced redundancy
     std::chrono::steady_clock::time_point voting_timestamp;
     std::string rejection_reason;           // Reason for channel rejections
+    bool monitoring_only = false;
 };
 
 /**
@@ -130,6 +133,44 @@ struct ChannelDiscrepancy {
     std::chrono::steady_clock::time_point detection_time;
     std::string resolution;                 // How discrepancy was resolved
     bool protection_affected;               // Whether protection capability was affected
+};
+
+/**
+ * @brief Independent observation of one channel against its configured limits
+ *
+ * These observations are read only and do not authorize control commands.
+ */
+struct EnvelopeLimitObservation {
+    int channel_id = -1;
+    std::string source_sensor_id;
+    EnvelopeParameterType parameter_type = EnvelopeParameterType::AIRSPEED;
+    double value = std::numeric_limits<double>::quiet_NaN();
+    std::chrono::steady_clock::time_point timestamp{};
+    bool snapshot_available = false;
+    bool measurement_received = false;
+    bool measurement_valid = false;
+    bool measurement_stale = true;
+    bool conflicting = false;
+    bool lower_limit_present = false;
+    bool upper_limit_present = false;
+    double lower_soft_limit = 0.0;
+    double lower_hard_limit = 0.0;
+    double upper_soft_limit = 0.0;
+    double upper_hard_limit = 0.0;
+    bool warning_active = false;
+    bool hard_limit_exceeded = false;
+};
+
+/**
+ * @brief One fresh channel observation beyond a configured hard limit
+ */
+struct EnvelopeLimitAlert {
+    int channel_id = -1;
+    std::string source_sensor_id;
+    EnvelopeParameterType parameter_type = EnvelopeParameterType::AIRSPEED;
+    double value = std::numeric_limits<double>::quiet_NaN();
+    std::chrono::steady_clock::time_point timestamp{};
+    bool lower_limit = false;
 };
 
 /**
@@ -211,7 +252,9 @@ public:
      * @param channel_id Unique identifier for this channel (0, 1, or 2)
      * @param config Aircraft configuration
      */
-    FEPMonitoringChannel(int channel_id, const AircraftConfiguration& config);
+    FEPMonitoringChannel(int channel_id, const AircraftConfiguration& config,
+                         std::chrono::milliseconds max_measurement_age =
+                             std::chrono::milliseconds(50));
 
     ~FEPMonitoringChannel() = default;
 
@@ -229,11 +272,41 @@ public:
     StatusCode update(const AircraftState& state);
 
     /**
+     * @brief Update one independently received critical parameter sample
+     *
+     * The configured source identity must match. A rejected measurement is
+     * stored as invalid without failing the rest of the channel.
+     */
+    StatusCode updateMeasurement(EnvelopeParameterType type, double value,
+                                 std::chrono::steady_clock::time_point timestamp,
+                                 const std::string& source_sensor_id,
+                                 bool source_valid = true);
+
+    /**
+     * @brief Invalidate one parameter after a newer invalid ARINC word
+     */
+    StatusCode invalidateMeasurement(EnvelopeParameterType type,
+                                     std::chrono::steady_clock::time_point timestamp,
+                                     const std::string& source_sensor_id);
+
+    /**
+     * @brief Bind the channel to its configured external source identity
+     */
+    StatusCode bindSourceIdentity(const std::string& source_sensor_id);
+
+    /**
      * @brief Get the current measurement for a parameter type
      * @param type Parameter type to get
      * @return Channel measurement
      */
     ChannelMeasurement getMeasurement(EnvelopeParameterType type) const;
+
+    /**
+     * @brief Attempt a nonblocking snapshot of one parameter
+     * @return True when the channel mutex was available and the snapshot was copied
+     */
+    bool tryGetMeasurement(EnvelopeParameterType type,
+                           ChannelMeasurement& measurement) const;
 
     /**
      * @brief Get all current measurements from this channel
@@ -281,7 +354,13 @@ private:
     /**
      * @brief Validate measurement against expected ranges
      */
-    bool validateMeasurement(EnvelopeParameterType type, double value) const;
+    bool validateMeasurement(EnvelopeParameterType type, double value,
+                             std::chrono::steady_clock::time_point timestamp) const;
+
+    bool updateMeasurementLocked(EnvelopeParameterType type, double value,
+                                 std::chrono::steady_clock::time_point timestamp,
+                                 bool source_valid, double uncertainty,
+                                 const std::string& source_sensor_id, bool monitoring_only);
 
     /**
      * @brief Calculate measurement uncertainty
@@ -295,6 +374,8 @@ private:
 
     int channel_id_;
     AircraftConfiguration config_;
+    std::chrono::milliseconds max_measurement_age_;
+    std::string source_sensor_id_;
     MonitoringChannelHealth health_;
     std::unordered_map<EnvelopeParameterType, ChannelMeasurement> measurements_;
     std::chrono::steady_clock::time_point last_update_time_;
@@ -378,6 +459,40 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode updateChannel(int channel_id, const AircraftState& state);
+
+    /**
+     * @brief Bind one independent monitor channel to its bus source identity
+     */
+    StatusCode bindChannelSourceIdentity(int channel_id,
+                                         const std::string& source_sensor_id);
+
+    /**
+     * @brief Update one validated, timestamped parameter without the manager lock
+     */
+    StatusCode updateChannelMeasurement(
+        int channel_id, EnvelopeParameterType type, double value,
+        std::chrono::steady_clock::time_point timestamp,
+        const std::string& source_sensor_id, bool source_valid = true);
+
+    /**
+     * @brief Invalidate one parameter without failing other parameters on its channel
+     */
+    StatusCode invalidateChannelMeasurement(
+        int channel_id, EnvelopeParameterType type,
+        std::chrono::steady_clock::time_point timestamp,
+        const std::string& source_sensor_id);
+
+    /**
+     * @brief Return current per channel hard limit alarms independently of FEP updates
+     */
+    std::vector<EnvelopeLimitAlert> getCriticalEnvelopeAlerts() const;
+
+    /**
+     * @brief Return nonblocking per channel limit and source health observations
+     */
+    std::vector<EnvelopeLimitObservation> getEnvelopeLimitObservations() const;
+
+    size_t getChannelCount() const noexcept { return channels_.size(); }
 
     /**
      * @brief Get voted measurement for a parameter type
@@ -540,6 +655,10 @@ private:
      */
     bool isMeasurementStale(const ChannelMeasurement& measurement) const;
 
+    EnvelopeLimitObservation makeLimitObservation(
+        const ChannelMeasurement& measurement, bool snapshot_available,
+        std::chrono::steady_clock::time_point now) const;
+
     /**
      * @brief Convert channel measurements to sensor measurements for voting
      */
@@ -568,6 +687,7 @@ private:
     // Timing tracking
     std::chrono::steady_clock::time_point last_voting_time_;
     std::atomic<uint64_t> timing_violations_{0};
+    std::array<std::atomic<uint64_t>, 3> independent_channel_update_counts_{{0, 0, 0}};
 
     mutable std::mutex mutex_;
     mutable std::mutex stats_mutex_;

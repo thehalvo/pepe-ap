@@ -234,6 +234,14 @@ StatusCode StandardSPS::initialize() {
     AP_REQUIREMENT_TRACE("STALL-3.1", "Initialize DAL A stall protection logic with DO-178C MC/DC coverage");
 
     const auto& stall_parameters = aircraft_config_.stall_params;
+    std::string stall_configuration_error;
+    if (!validateStallProtectionParameters(stall_parameters,
+                                          &stall_configuration_error)) {
+        AP_LOG_CRITICAL(Subsystem::STALL_PROTECTION,
+                        "Stall protection configuration is invalid: " +
+                            stall_configuration_error);
+        return StatusCode::INVALID_CONFIGURATION;
+    }
     if (!std::isfinite(stall_parameters.nominal_max_aoa_rate_deg_per_sec) ||
         stall_parameters.nominal_max_aoa_rate_deg_per_sec <= 0.0 ||
         !std::isfinite(stall_parameters.nominal_max_deceleration_kts_per_sec) ||
@@ -3596,53 +3604,18 @@ double StandardSPS::estimateStallSpeedFromConfiguration(const AircraftState& sta
         return state.vstall_current;
     }
 
-    // Use configuration data to estimate stall speed
-    // Base stall speed from aircraft configuration
-    double base_stall_speed = aircraft_config_.stall_params.base_stall_speed_kts;
-    if (!std::isfinite(base_stall_speed) || base_stall_speed <= 0.0) {
-        base_stall_speed = 100.0;  // Default fallback
+    double estimated_stall_speed = envelope_calculator_
+        ? envelope_calculator_->calculateLimits(state).vstall_current
+        : std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(estimated_stall_speed) || estimated_stall_speed <= 0.0) {
+        return std::numeric_limits<double>::quiet_NaN();
     }
 
-    // Apply configuration-specific factor
-    double config_factor = current_config_data_.stall_speed_factor;
-    if (!std::isfinite(config_factor) || config_factor <= 0.0) {
-        config_factor = 1.0;
-    }
-
-    // Apply weight correction (stall speed varies with sqrt of weight ratio)
-    double weight_factor = 1.0;
-    const double current_weight_kg = state.weight_kg > 0.0 ? state.weight_kg : state.weight;
-    if (std::isfinite(current_weight_kg) && current_weight_kg > 0.0 &&
-        std::isfinite(aircraft_config_.mtow_kg) && aircraft_config_.mtow_kg > 0.0) {
-        weight_factor = std::sqrt(std::clamp(
-            current_weight_kg / aircraft_config_.mtow_kg, 0.25, 4.0));
-    }
-
-    // Apply ice contamination if present
-    double ice_factor = 1.0;
     if (std::isfinite(ice_contamination_factor_) && ice_contamination_factor_ > 0.0) {
-        ice_factor = 1.0 + (std::min(1.0, ice_contamination_factor_) * 0.25);
+        estimated_stall_speed *= 1.0 + std::min(1.0, ice_contamination_factor_) * 0.25;
     }
 
-    const double bank_rad = std::clamp(
-        std::isfinite(state.attitude.roll) ? std::abs(state.attitude.roll) * M_PI / 180.0 : 0.0,
-        0.0,
-        80.0 * M_PI / 180.0);
-    const double bank_load_factor = 1.0 / std::max(0.17, std::cos(bank_rad));
-    const double measured_nz = std::isfinite(state.nz) ? std::abs(state.nz) : 1.0;
-    const double measured_load_factor = std::isfinite(state.load_factor_g)
-        ? std::abs(state.load_factor_g)
-        : 1.0;
-    const double effective_load_factor = std::max(
-        {1.0, bank_load_factor, measured_nz, measured_load_factor});
-    const double load_factor_adjustment = std::sqrt(effective_load_factor);
-
-    double estimated_stall_speed = base_stall_speed * config_factor * weight_factor *
-                                   ice_factor * load_factor_adjustment;
-
-    return std::isfinite(estimated_stall_speed) && estimated_stall_speed > 0.0
-        ? estimated_stall_speed
-        : base_stall_speed;
+    return estimated_stall_speed;
 }
 
 double StandardSPS::calculateAirspeedTrend() const {

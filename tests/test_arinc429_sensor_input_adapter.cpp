@@ -908,6 +908,86 @@ TEST_F(ARINC429SensorInputAdapterTest,
 }
 
 TEST_F(ARINC429SensorInputAdapterTest,
+       DirectFEPMonitoringUsesValidatedBusWordsWithoutFCCScheduling) {
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.authoritative_source_priority = {"fcc_primary", "fcc_secondary"};
+    adapter_ = std::make_unique<ARINC429SensorInputAdapter>(adapter_config);
+    auto protection = std::make_shared<ap::StandardFEP>(ap::AircraftConfiguration{});
+    ASSERT_EQ(protection->initialize(), StatusCode::OK);
+    protection->setRedundantMonitoringEnabled(true);
+    auto monitoring = protection->getRedundantMonitoringHandle();
+    ASSERT_NE(monitoring, nullptr);
+
+    ASSERT_EQ(adapter_->initialize(), StatusCode::OK);
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary = std::make_shared<ARINC429Interface>(bus_config);
+    auto secondary = std::make_shared<ARINC429Interface>(bus_config);
+    ASSERT_EQ(primary->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("fcc_primary", primary), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectARINC429Interface("fcc_secondary", secondary), StatusCode::OK);
+    ASSERT_EQ(adapter_->connectFEPMonitoring(monitoring), StatusCode::OK);
+
+    ASSERT_EQ(primary->transmitAirspeed(356.0), StatusCode::OK);
+    ASSERT_EQ(primary->transmitAngleOfAttack(11.0), StatusCode::OK);
+    ASSERT_EQ(secondary->transmitAirspeed(350.0), StatusCode::OK);
+
+    bool primary_alert_received = false;
+    bool primary_aoa_received = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const auto observations = monitoring->getEnvelopeLimitObservations();
+        const auto alerts = monitoring->getCriticalEnvelopeAlerts();
+        primary_alert_received = std::any_of(
+            alerts.begin(), alerts.end(), [](const ap::EnvelopeLimitAlert& alert) {
+                return alert.channel_id == 0 &&
+                       alert.source_sensor_id == "fcc_primary" &&
+                       alert.parameter_type == ap::EnvelopeParameterType::AIRSPEED &&
+                       !alert.lower_limit;
+            });
+        primary_aoa_received = std::any_of(
+            observations.begin(), observations.end(),
+            [](const ap::EnvelopeLimitObservation& item) {
+                return item.channel_id == 0 &&
+                       item.parameter_type == ap::EnvelopeParameterType::AOA &&
+                       item.measurement_valid &&
+                       std::abs(item.value - 11.0) < 0.1 &&
+                       item.source_sensor_id == "fcc_primary";
+            });
+        if (primary_alert_received && primary_aoa_received) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_TRUE(primary_alert_received);
+    EXPECT_TRUE(primary_aoa_received);
+
+    ARINC429Word invalid_speed = arinc429_utils::encodeAirspeed(280.0);
+    invalid_speed.setSSM(static_cast<uint8_t>(ARINC429SSM::FUNCTIONAL_TEST));
+    invalid_speed.calculateParity();
+    invalid_speed.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(primary->transmitWord(invalid_speed), StatusCode::OK);
+
+    bool primary_speed_invalidated = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        const auto latest = monitoring->getEnvelopeLimitObservations();
+        const auto measurement = std::find_if(
+            latest.begin(), latest.end(), [](const ap::EnvelopeLimitObservation& item) {
+                return item.channel_id == 0 &&
+                       item.parameter_type == ap::EnvelopeParameterType::AIRSPEED;
+            });
+        if (measurement != latest.end() &&
+            measurement->timestamp >= invalid_speed.timestamp &&
+            !measurement->measurement_valid) {
+            primary_speed_invalidated = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(primary_speed_invalidated);
+    EXPECT_EQ(monitoring->getChannelHealth(0).status,
+              ap::MonitoringChannelStatus::ACTIVE);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest,
        InvalidAndStaleNormalAccelerationIsMarkedUnavailable) {
     RecordProperty("requirements", "DR-SIF-01 SR-FEP-06");
     ARINC429SensorInputAdapter::Config adapter_config;

@@ -58,56 +58,18 @@ bool commandsDiffer(const ControlCommands& left, const ControlCommands& right) {
     });
 }
 
-void updateAuthority(ProtectionAuthority& authority,
-                     const ProtectionStatus& candidate) {
-    if (!candidate.active) {
-        return;
-    }
-
-    authority.reported_active = true;
-    if (!authority.status.active ||
-        static_cast<int>(candidate.priority) >
-            static_cast<int>(authority.status.priority) ||
-        (candidate.priority == authority.status.priority &&
-         candidate.activation_time < authority.status.activation_time)) {
-        authority.status = candidate;
-    }
-}
-
-ProtectionAuthority getFEPAuthority(
-    const FlightEnvelopeProtection* fep,
-    const FCCFEPCoordinationModule* coordinator) {
+ProtectionAuthority getFEPAuthority(const FEPCommandDecision& decision) {
     ProtectionAuthority authority;
-
-    const auto record_limit = [&authority](LimitType type) {
-        if (type == LimitType::MAX_AOA || type == LimitType::MIN_AOA) {
-            authority.aoa_limit_active = true;
-        }
-        if (type == LimitType::MAX_AOA || type == LimitType::MIN_SPEED ||
-            type == LimitType::MAX_PITCH_UP || type == LimitType::MAX_LOAD_FACTOR) {
-            authority.pitch_down_recovery_active = true;
-        }
-        if (type == LimitType::MAX_BANK_ANGLE) {
-            authority.bank_limit_active = true;
-        }
+    authority.status = decision.highest_priority;
+    authority.reported_active = decision.highest_priority.active;
+    const auto active = [&](LimitType type) {
+        return (decision.active_limits & interventionLimitBit(type)) != 0U;
     };
-
-    if (fep) {
-        if (!fep->isEnabled()) return authority;
-        for (const auto& limit : fep->getLimits()) {
-            const ProtectionStatus status = fep->getProtectionStatus(limit.type);
-            if (!status.active) continue;
-            updateAuthority(authority, status);
-            record_limit(limit.type);
-        }
-    } else if (coordinator) {
-        const auto state = coordinator->getCurrentState();
-        updateAuthority(authority, state.active_protection);
-        for (const auto type : state.violated_limits) {
-            record_limit(type);
-        }
-    }
-
+    authority.aoa_limit_active = active(LimitType::MAX_AOA) || active(LimitType::MIN_AOA);
+    authority.pitch_down_recovery_active =
+        active(LimitType::MAX_AOA) || active(LimitType::MIN_SPEED) ||
+        active(LimitType::MAX_PITCH_UP) || active(LimitType::MAX_LOAD_FACTOR);
+    authority.bank_limit_active = active(LimitType::MAX_BANK_ANGLE);
     return authority;
 }
 
@@ -211,16 +173,16 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     const double base_elevator = result.commands.elevator;
     const double base_aileron = result.commands.aileron;
     ControlCommands fep_commands = result.commands;
-    ProtectionAuthority fep_authority;
+    FEPCommandDecision decision;
     const bool coordinator_matches_fep = fep_coordinator &&
         (!fep || fep_coordinator->isConfiguredFor(fep));
     if (coordinator_matches_fep) {
-        fep_commands = fep_coordinator->coordinate(fep_commands, state);
-        fep_authority = getFEPAuthority(fep, fep_coordinator);
+        fep_commands = fep_coordinator->coordinate(fep_commands, state, &decision);
     } else if (fep) {
-        fep_commands = fep->protectCommands(fep_commands);
-        fep_authority = getFEPAuthority(fep, nullptr);
+        decision = fep->evaluateCommand(fep_commands);
+        fep_commands = decision.commands;
     }
+    auto fep_authority = getFEPAuthority(decision);
 
     if ((control_law_commands.valid && !fep_commands.valid) || !commandsAreFinite(fep_commands)) {
         return failSafeResult(ProtectionCommandSource::FLIGHT_ENVELOPE);
@@ -337,7 +299,7 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
                              result.command_limited;
     if (fep && fep_changed) {
         // Only credit an applied limit when its correction survived arbitration.
-        const auto applied = fep->getLastAppliedProtectionLimitMask();
+        const auto applied = decision.applied_limits;
         constexpr auto bank = interventionLimitBit(LimitType::MAX_BANK_ANGLE);
         const double fep_pitch_delta = fep_commands.elevator - base_elevator;
         const double delivered_pitch_delta = result.commands.elevator - base_elevator;
@@ -352,6 +314,8 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
              result.commands.aileron * fep_commands.aileron > 0.0)) {
             result.fep_intervention_limit_mask |= applied & bank;
         }
+        result.fep_delivery = decision.delivery;
+        result.fep_delivery.limit_mask &= result.fep_intervention_limit_mask;
     }
     return result;
 }

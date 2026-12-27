@@ -133,6 +133,22 @@ TEST_F(FEPBankAngleCoordinationTest, BankCoordinationWithLoadFactorProtection) {
     EXPECT_EQ(result.active_protections[0].priority, 1);  // Highest priority
 }
 
+TEST_F(FEPBankAngleCoordinationTest, NegativeLoadUsesConfiguredMinimumLimit) {
+    RecordProperty("requirements", "FR-FEP-05 FR-FEP-09");
+    AircraftState state = createTestState(0.0, 5.0, 250.0, -1.3);
+    ProtectionStates protection_states = createProtectionStates(false, false, true);
+
+    const auto result = coordinator_->coordinateBankProtection(
+        state, protection_states, 45.0);
+
+    ASSERT_EQ(result.active_protections.size(), 1U);
+    EXPECT_EQ(result.active_protections.front().type,
+              FEPBankAngleCoordinator::ProtectionType::LOAD_FACTOR);
+    EXPECT_GT(result.active_protections.front().activation_level, 0.0);
+    EXPECT_LT(result.applied_limits.at(
+                  FEPBankAngleCoordinator::ProtectionType::LOAD_FACTOR), 35.0);
+}
+
 /**
  * @test Test conflict detection - coffin corner scenario
  * @requirement [VR-FEP-01] Tests approach edges of flight envelope with multiple conditions

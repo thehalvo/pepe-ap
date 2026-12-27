@@ -1816,6 +1816,42 @@ TEST_F(FCCPublishedStateTest, RoutesDirectInputsByConfiguredSourceIdentity) {
     EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
 }
 
+TEST_F(FCCPublishedStateTest, CriticalAoAMonitoringSurvivesRejectedFCCInputs) {
+    RecordProperty("requirements", "SR-FEP-04 DR-FEP-04 SR-FEP-06");
+    FlightControlComputer fcc(config);
+    ASSERT_NO_FATAL_FAILURE(configureArchitecture(fcc));
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    auto fep = std::make_shared<StandardFEP>(config);
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    fcc.setFEP(fep);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    for (auto& channel : channels) {
+        channel.aoa_deg = channel.state.angle_of_attack = 18.0;
+        channel.state.sensor_status.aoa_primary_deg = 18.0;
+        channel.state.sensor_status.aoa_secondary_deg = 18.0;
+    }
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    ASSERT_EQ(fep->updateFromValidatedPublication(publication), StatusCode::OK);
+    EXPECT_TRUE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
+
+    auto invalid = channels;
+    invalid[0] = channels[1];
+    EXPECT_EQ(fcc.updatePublishedAircraftState(publication, invalid), StatusCode::ERROR_INVALID_SOURCE);
+    invalid[1].fusion_metadata.source_id = "unknown";
+    EXPECT_EQ(fcc.updatePublishedAircraftState(publication, invalid), StatusCode::ERROR_INVALID_SOURCE);
+    EXPECT_FALSE(fcc.getPublishedAircraftState());
+    EXPECT_TRUE(fep->isProtectionStateCurrentFor(publication.state));
+    EXPECT_TRUE(fep->getProtectionStatus(LimitType::MAX_AOA).active);
+    EXPECT_EQ(fep->getInterventionTimingEvidence().delivered_events, 0U);
+
+    auto reversed = channels;
+    std::swap(reversed[0], reversed[1]);
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, reversed), StatusCode::OK);
+    const auto accepted = fcc.getPublishedAircraftState();
+    ASSERT_TRUE(accepted);
+    EXPECT_TRUE(fep->isProtectionStateCurrentFor(*accepted));
+}
+
 TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleChannelControl) {
     RecordProperty("requirements", "FR-FCC-02 IR-FCC-05 SR-FCC-03 SR-FCC-05 FR-SIF-07 IR-SIF-04");
     FlightControlComputer fcc(config);
@@ -1841,8 +1877,7 @@ TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleCha
     EXPECT_EQ(status.aoa_secondary_sensor_id, "right_vane");
     auto swapped = channels;
     std::swap(swapped[0], swapped[1]);
-    EXPECT_EQ(fcc.updatePublishedAircraftState(publication, swapped), StatusCode::ERROR_INVALID_SOURCE);
-    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, swapped), StatusCode::OK);
     const auto timing = fcc.getSensorReasonablenessStatistics();
     EXPECT_EQ(timing.at("timed_discrepancies"), 1.0);
     EXPECT_GE(timing.at("max_discrepancy_detection_ms"), 200.0);
