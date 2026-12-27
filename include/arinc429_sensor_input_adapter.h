@@ -531,6 +531,7 @@ private:
         const std::vector<std::optional<ap::SensorData>>& source_snapshot) const;
     std::optional<ap::SensorData> getValidatedSensorDataForSourceLocked(
         const std::string& interface_name,
+        const std::string& probe_id,
         const SensorDataMapping& mapping,
         ap::TimePoint now) const;
     struct SourceActivity {

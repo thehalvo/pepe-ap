@@ -42,6 +42,7 @@
 #include "flight_envelope_protection.h"
 #include "stall_protection.h"
 #include "fep_stall_protection_coordinator.h"
+#include "protection_command_arbiter.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -49,6 +50,10 @@
 #include <chrono>
 #include <cmath>
 #include <algorithm>
+#include <array>
+#include <map>
+#include <mutex>
+#include <utility>
 
 namespace ap {
 namespace test {
@@ -79,7 +84,10 @@ protected:
         dangerous_commands_.aileron = 0.7;    // Strong bank
     }
 
-    void submitCriticalMeasurements(AircraftState& state) {
+    void submitCriticalMeasurements(
+        AircraftState& state, StallProtectionSystem* target_sps = nullptr) {
+        StallProtectionSystem* active_sps = target_sps ? target_sps : sps.get();
+        ASSERT_NE(active_sps, nullptr);
         state.control_column_position = 0.0;
         auto& status = state.sensor_status;
         status.aoa_primary_sensor_id = "LEFT";
@@ -89,10 +97,13 @@ protected:
         status.aoa_primary_deg = status.aoa_secondary_deg = state.angle_of_attack;
         for (int i = 0; i < 2; ++i) {
             state.timestamp = std::chrono::steady_clock::now();
+            if (state.aircraft_configuration_required) {
+                state.aircraft_configuration_timestamp = state.timestamp;
+            }
             status.aoa_primary_timestamp = status.aoa_secondary_timestamp = state.timestamp;
-            ASSERT_EQ(sps->update(state), StatusCode::OK);
+            ASSERT_EQ(active_sps->update(state), StatusCode::OK);
             if (i == 0) {
-                ASSERT_FALSE(sps->getStickPusherStatus().active);
+                ASSERT_FALSE(active_sps->getStickPusherStatus().active);
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
         }
@@ -112,6 +123,60 @@ protected:
     ControlCommands neutral_commands_;
     ControlCommands dangerous_commands_;
 };
+
+class RecordingStandardFEP final : public StandardFEP {
+public:
+    using StandardFEP::StandardFEP;
+
+    StatusCode notifyProtectionStatus(const ProtectionStatus& status) override {
+        {
+            std::lock_guard<std::mutex> lock(received_status_mutex_);
+            received_statuses_[status.system] = status;
+        }
+        return StandardFEP::notifyProtectionStatus(status);
+    }
+
+    ProtectionStatus receivedStatus(ProtectionSystem system) const {
+        std::lock_guard<std::mutex> lock(received_status_mutex_);
+        const auto found = received_statuses_.find(system);
+        return found == received_statuses_.end() ? ProtectionStatus{} : found->second;
+    }
+
+private:
+    mutable std::mutex received_status_mutex_;
+    std::map<ProtectionSystem, ProtectionStatus> received_statuses_;
+};
+
+class OpposingOverspeedFEP final : public StandardFEP {
+public:
+    using StandardFEP::StandardFEP;
+
+    FEPCommandDecision evaluateCommand(const ControlCommands& commands) override {
+        FEPCommandDecision decision;
+        decision.enabled = true;
+        decision.commands = commands;
+        decision.commands.elevator = -0.4;
+        decision.highest_priority.system = ProtectionSystem::OVERSPEED_PROTECTION;
+        decision.highest_priority.priority = ProtectionPriority::HIGH;
+        decision.highest_priority.active = true;
+        decision.highest_priority.activation_time =
+            std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        decision.active_limits = interventionLimitBit(LimitType::MAX_SPEED);
+        return decision;
+    }
+};
+
+void setMeasuredConfiguration(
+    AircraftState& state, double flap_position_deg, bool gear_extended) {
+    state.timestamp = std::chrono::steady_clock::now();
+    state.flap_position_deg = flap_position_deg;
+    state.flaps_extended = flap_position_deg > 0.0;
+    state.gear_extended = gear_extended;
+    state.gear_down = gear_extended;
+    state.aircraft_configuration_required = true;
+    state.aircraft_configuration_valid = true;
+    state.aircraft_configuration_timestamp = state.timestamp;
+}
 
 TEST_F(FEPStallProtectionIntegrationTest, RuntimeCoordinatorRelaysProtectionStatus) {
     auto runtime_fep = std::make_shared<StandardFEP>(config_);
@@ -144,6 +209,254 @@ TEST_F(FEPStallProtectionIntegrationTest, RuntimeCoordinatorRelaysProtectionStat
     const int statuses_after_change = changed_status_count;
     ASSERT_EQ(coordinator.synchronize(), StatusCode::OK);
     EXPECT_EQ(changed_status_count, statuses_after_change);
+}
+
+TEST_F(FEPStallProtectionIntegrationTest, ExchangesStatusesAndClearsDisabledPeerAuthority) {
+    auto runtime_fep = std::make_shared<RecordingStandardFEP>(config_);
+    auto runtime_sps = std::make_shared<StandardSPS>(config_);
+    ASSERT_EQ(runtime_fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(runtime_sps->initialize(), StatusCode::OK);
+
+    FEPStallProtectionCoordinator coordinator(runtime_fep, runtime_sps);
+    ASSERT_EQ(coordinator.initialize(), StatusCode::OK);
+
+    std::map<ProtectionSystem, ProtectionStatus> received_by_sps;
+    ASSERT_EQ(runtime_sps->registerCoordinationCallback(
+        [&](const ProtectionStatus& status) {
+            received_by_sps[status.system] = status;
+        }), StatusCode::OK);
+
+    AircraftState state = normal_state_;
+    state.airspeed = 350.0;
+    state.angle_of_attack = 12.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    submitCriticalMeasurements(state, runtime_sps.get());
+    ASSERT_EQ(runtime_sps->getProtectionStatus().priority,
+              ProtectionPriority::MEDIUM);
+
+    ASSERT_EQ(coordinator.prepareForUpdate(state), StatusCode::OK);
+    ASSERT_EQ(runtime_fep->update(state), StatusCode::OK);
+    ASSERT_TRUE(runtime_fep->getProtectionStatus(LimitType::MAX_SPEED).active);
+    ASSERT_EQ(coordinator.synchronize(), StatusCode::OK);
+
+    const ProtectionStatus received_stall =
+        runtime_fep->receivedStatus(ProtectionSystem::STALL_PROTECTION);
+    EXPECT_TRUE(received_stall.active);
+    EXPECT_EQ(received_stall.priority, ProtectionPriority::MEDIUM);
+
+    const auto overspeed_from_fep = received_by_sps.find(
+        ProtectionSystem::OVERSPEED_PROTECTION);
+    ASSERT_NE(overspeed_from_fep, received_by_sps.end());
+    EXPECT_TRUE(overspeed_from_fep->second.active);
+
+    runtime_fep->setEnabled(false);
+    ASSERT_EQ(coordinator.synchronize(), StatusCode::OK);
+    EXPECT_FALSE(runtime_fep->getProtectionStatus(LimitType::MAX_SPEED).active);
+    EXPECT_FALSE(received_by_sps.at(
+        ProtectionSystem::OVERSPEED_PROTECTION).active);
+
+    runtime_sps->setEnabled(false);
+    ASSERT_EQ(coordinator.synchronize(), StatusCode::OK);
+    const ProtectionStatus disabled_stall =
+        runtime_fep->receivedStatus(ProtectionSystem::STALL_PROTECTION);
+    EXPECT_FALSE(disabled_stall.active);
+    EXPECT_EQ(disabled_stall.priority, ProtectionPriority::NONE);
+}
+
+TEST_F(FEPStallProtectionIntegrationTest, AppliesConfiguredStallThresholdsBeforeEachFEPUpdate) {
+    const std::array<std::pair<double, bool>, 2> configurations = {{{0.0, false}, {25.0, true}}};
+    for (const auto& [flap_position, gear_extended] : configurations) {
+        SCOPED_TRACE(flap_position);
+        auto runtime_fep = std::make_shared<StandardFEP>(config_);
+        auto runtime_sps = std::make_shared<StandardSPS>(config_);
+        ASSERT_EQ(runtime_fep->initialize(), StatusCode::OK);
+        ASSERT_EQ(runtime_sps->initialize(), StatusCode::OK);
+
+        FEPStallProtectionCoordinator coordinator(runtime_fep, runtime_sps);
+        ASSERT_EQ(coordinator.initialize(), StatusCode::OK);
+        AircraftState state = normal_state_;
+        state.angle_of_attack = 5.0;
+        state.nz = 1.4;
+        setMeasuredConfiguration(state, flap_position, gear_extended);
+
+        const StallProtectionThresholds thresholds =
+            runtime_sps->getThresholdsForState(state);
+        ASSERT_TRUE(thresholds.valid);
+        const DynamicEnvelopeLimits expected =
+            FlightEnvelopeCalculator(config_).calculateLimits(state);
+        EXPECT_NEAR(thresholds.critical_aoa_deg,
+                    expected.critical_stall_aoa, 1e-9);
+        EXPECT_NEAR(thresholds.warning_aoa_deg,
+                    expected.stick_shaker_aoa, 1e-9);
+
+        ASSERT_EQ(coordinator.prepareForUpdate(state), StatusCode::OK);
+        ASSERT_EQ(runtime_fep->update(state), StatusCode::OK);
+        const auto limits = runtime_fep->getLimits();
+        const auto max_aoa = std::find_if(
+            limits.begin(), limits.end(),
+            [](const EnvelopeLimit& limit) { return limit.type == LimitType::MAX_AOA; });
+        const auto min_speed = std::find_if(
+            limits.begin(), limits.end(),
+            [](const EnvelopeLimit& limit) { return limit.type == LimitType::MIN_SPEED; });
+        ASSERT_NE(max_aoa, limits.end());
+        ASSERT_NE(min_speed, limits.end());
+        EXPECT_NEAR(max_aoa->hard_limit, expected.max_aoa, 1e-9);
+        EXPECT_LE(max_aoa->soft_limit, thresholds.warning_aoa_deg);
+        EXPECT_GE(min_speed->hard_limit,
+                   thresholds.stall_speed_knots *
+                       FlightEnvelopeCalculator::STALL_MARGIN_FACTOR);
+    }
+
+    auto runtime_fep = std::make_shared<StandardFEP>(config_);
+    auto runtime_sps = std::make_shared<StandardSPS>(config_);
+    ASSERT_EQ(runtime_fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(runtime_sps->initialize(), StatusCode::OK);
+    runtime_sps->setWarningMargin(2.0);
+    runtime_sps->setProtectionMargin(1.0);
+    FEPStallProtectionCoordinator coordinator(runtime_fep, runtime_sps);
+    ASSERT_EQ(coordinator.initialize(), StatusCode::OK);
+
+    AircraftState customized_state = normal_state_;
+    customized_state.angle_of_attack = 8.0;
+    setMeasuredConfiguration(customized_state, 5.0, false);
+    const auto unshared = FlightEnvelopeCalculator(config_).calculateLimits(customized_state);
+    runtime_sps->setStallAoA(unshared.max_aoa - 1.0);
+    const auto customized_thresholds =
+        runtime_sps->getThresholdsForState(customized_state);
+    ASSERT_TRUE(customized_thresholds.valid);
+    ASSERT_LT(customized_thresholds.critical_aoa_deg, unshared.max_aoa);
+    ASSERT_EQ(coordinator.prepareForUpdate(customized_state), StatusCode::OK);
+    ASSERT_EQ(runtime_fep->update(customized_state), StatusCode::OK);
+    auto customized_limits = runtime_fep->getLimits();
+    auto customized_max_aoa = std::find_if(
+        customized_limits.begin(), customized_limits.end(),
+        [](const EnvelopeLimit& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(customized_max_aoa, customized_limits.end());
+    EXPECT_NEAR(customized_max_aoa->hard_limit,
+                customized_thresholds.critical_aoa_deg, 1e-9);
+    EXPECT_LE(customized_max_aoa->soft_limit,
+              customized_thresholds.warning_aoa_deg);
+
+    customized_state.timestamp = std::chrono::steady_clock::now();
+    customized_state.aircraft_configuration_timestamp = customized_state.timestamp;
+    ASSERT_EQ(runtime_fep->update(customized_state), StatusCode::OK);
+    customized_limits = runtime_fep->getLimits();
+    customized_max_aoa = std::find_if(
+        customized_limits.begin(), customized_limits.end(),
+        [](const EnvelopeLimit& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(customized_max_aoa, customized_limits.end());
+    EXPECT_NEAR(customized_max_aoa->hard_limit, unshared.max_aoa, 1e-9);
+
+    runtime_sps->setStallAoA(unshared.max_aoa + 2.0);
+    ASSERT_EQ(coordinator.prepareForUpdate(customized_state), StatusCode::OK);
+    ASSERT_EQ(runtime_fep->update(customized_state), StatusCode::OK);
+    customized_limits = runtime_fep->getLimits();
+    customized_max_aoa = std::find_if(
+        customized_limits.begin(), customized_limits.end(),
+        [](const EnvelopeLimit& limit) { return limit.type == LimitType::MAX_AOA; });
+    ASSERT_NE(customized_max_aoa, customized_limits.end());
+    EXPECT_NEAR(customized_max_aoa->hard_limit, unshared.max_aoa, 1e-9);
+}
+
+TEST_F(FEPStallProtectionIntegrationTest, OpposingOverspeedCannotEraseExistingPusherRecovery) {
+    auto runtime_fep = std::make_shared<OpposingOverspeedFEP>(config_);
+    auto runtime_sps = std::make_shared<StandardSPS>(config_);
+    ASSERT_EQ(runtime_fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(runtime_sps->initialize(), StatusCode::OK);
+
+    AircraftState state = normal_state_;
+    state.airspeed = 350.0;
+    state.angle_of_attack = 17.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    submitCriticalMeasurements(state, runtime_sps.get());
+    ASSERT_EQ(runtime_sps->getState(), StallProtectionState::STALLED);
+    ASSERT_EQ(runtime_sps->getProtectionStatus().priority,
+              ProtectionPriority::EMERGENCY);
+
+    ControlCommands requested;
+    requested.elevator = 1.0;
+    requested.aileron = 0.25;
+    requested.throttle = 0.7;
+    requested.valid = true;
+    const ControlCommands sps_recovery = runtime_sps->protectCommands(requested);
+    ASSERT_DOUBLE_EQ(sps_recovery.elevator, requested.elevator);
+    ASSERT_DOUBLE_EQ(sps_recovery.aileron, requested.aileron * 0.5);
+
+    ProtectionCommandArbiter arbiter;
+    const auto result = arbiter.arbitrate(
+        requested, state, runtime_fep.get(), runtime_sps.get(), nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::STALL_PROTECTION);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, requested.elevator);
+    EXPECT_DOUBLE_EQ(result.commands.aileron, sps_recovery.aileron);
+    EXPECT_DOUBLE_EQ(result.commands.throttle, sps_recovery.throttle);
+}
+
+TEST_F(FEPStallProtectionIntegrationTest, OlderEqualPriorityOverspeedRetainsEstablishedOrder) {
+    auto runtime_fep = std::make_shared<OpposingOverspeedFEP>(config_);
+    auto runtime_sps = std::make_shared<StandardSPS>(config_);
+    ASSERT_EQ(runtime_fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(runtime_sps->initialize(), StatusCode::OK);
+    runtime_sps->setStallAoA(14.0);
+    runtime_sps->setWarningMargin(3.0);
+    runtime_sps->setProtectionMargin(2.0);
+
+    AircraftState state = normal_state_;
+    state.airspeed = 350.0;
+    state.angle_of_attack = 12.5;
+    state.timestamp = std::chrono::steady_clock::now();
+    submitCriticalMeasurements(state, runtime_sps.get());
+    ASSERT_EQ(runtime_sps->getState(), StallProtectionState::STALL_PROTECTION);
+    ASSERT_EQ(runtime_sps->getProtectionStatus().priority,
+              ProtectionPriority::HIGH);
+
+    ControlCommands requested;
+    requested.elevator = 0.3;
+    requested.valid = true;
+    const auto result = ProtectionCommandArbiter{}.arbitrate(
+        requested, state, runtime_fep.get(), runtime_sps.get(), nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, -0.4);
+}
+
+TEST_F(FEPStallProtectionIntegrationTest, OverspeedOutranksWarningAndRetainsThrottleSafety) {
+    auto runtime_fep = std::make_shared<StandardFEP>(config_);
+    auto runtime_sps = std::make_shared<StandardSPS>(config_);
+    ASSERT_EQ(runtime_fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(runtime_sps->initialize(), StatusCode::OK);
+    runtime_sps->setStallAoA(13.0);
+    runtime_sps->setWarningMargin(3.0);
+
+    FEPStallProtectionCoordinator coordinator(runtime_fep, runtime_sps);
+    ASSERT_EQ(coordinator.initialize(), StatusCode::OK);
+    AircraftState state = normal_state_;
+    state.airspeed = 400.0;
+    state.angle_of_attack = 10.5;
+    state.timestamp = std::chrono::steady_clock::now();
+    submitCriticalMeasurements(state, runtime_sps.get());
+    ASSERT_EQ(runtime_sps->getState(), StallProtectionState::STALL_WARNING);
+
+    ASSERT_EQ(coordinator.prepareForUpdate(state), StatusCode::OK);
+    ASSERT_EQ(runtime_fep->update(state), StatusCode::OK);
+    ASSERT_TRUE(runtime_fep->getProtectionStatus(LimitType::MAX_SPEED).active);
+    ASSERT_EQ(coordinator.synchronize(), StatusCode::OK);
+
+    ControlCommands requested;
+    requested.elevator = 0.3;
+    requested.aileron = 0.25;
+    requested.throttle = 0.75;
+    requested.valid = true;
+    const auto result = ProtectionCommandArbiter{}.arbitrate(
+        requested, state, runtime_fep.get(), runtime_sps.get(), nullptr, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+    EXPECT_LT(result.commands.elevator, requested.elevator);
+    EXPECT_LE(result.commands.throttle, requested.throttle);
+    EXPECT_DOUBLE_EQ(result.commands.aileron, requested.aileron);
 }
 
 /**

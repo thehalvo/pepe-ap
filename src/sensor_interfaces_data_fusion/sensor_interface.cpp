@@ -31,6 +31,17 @@ bool freshRateMeasurement(TimePoint timestamp, TimePoint now) {
         timestamp, now, SensorInterface::MAX_RATE_SAMPLE_AGE);
 }
 
+bool sourceSampleCoversAirspeed(const SensorData& sensor_data) {
+    static const SensorReasonablenessBounds bounds;
+    SensorData field;
+    field.timestamp = sensor_data.timestamp;
+    field.airspeed_valid = sensor_data.airspeed_valid;
+    field.state.airspeed = field.airspeed_knots = sensor_data.state.airspeed;
+    const auto decision = bounds.evaluateSensorData(
+        field, field, 0.0, sensor_data);
+    return decision.fieldAccepted("airspeed");
+}
+
 
 FlightPhase validationFlightPhase(const SensorData& data) {
     using Phase = SensorReasonablenessBounds::FlightPhase;
@@ -1981,14 +1992,15 @@ StatusCode SensorInterface::processExternalSensorData(
         std::lock_guard<std::mutex> lock(mutex_);
         if (!data_valid) sensor_fault_status_ |= FAULT_DATA_QUALITY;
         if (!latency_compliant || expired_fallback) sensor_fault_status_ |= FAULT_PIPELINE_LATENCY;
+        if (encoding == SensorValidationManager::AirspeedEncoding::ARINC429 &&
+            latency_compliant) {
+            applyMeasurementFreshnessLocked(processed_data, validation_end);
+            current_airspeed = current_airspeed && processed_data.airspeed_valid;
+        }
         if (data_valid && latency_compliant) {
-            if (encoding == SensorValidationManager::AirspeedEncoding::ARINC429) {
-                applyMeasurementFreshnessLocked(processed_data, validation_end);
-                current_airspeed = current_airspeed && processed_data.airspeed_valid;
-                current_inputs = current_inputs && current_airspeed &&
-                    processed_data.altitude_valid && processed_data.attitude_valid &&
-                    processed_data.rates_valid && processed_data.aoa_valid;
-            }
+            current_inputs = current_inputs && current_airspeed &&
+                processed_data.altitude_valid && processed_data.attitude_valid &&
+                processed_data.rates_valid && processed_data.aoa_valid;
             if (!fallback_used && !unresolved_sensor_disagreement) {
                 last_accepted_external_data_ = processed_data;
             }
@@ -1998,6 +2010,13 @@ StatusCode SensorInterface::processExternalSensorData(
             data_valid && latency_compliant && current_inputs ? oldest : TimePoint{});
     }
 
+    if (!data_valid && result && encoding == SensorValidationManager::AirspeedEncoding::ARINC429 &&
+        latency_compliant && (!reference_data || reference_accuracy_valid) &&
+        current_airspeed && reasonableness_decision.fieldAccepted("airspeed")) {
+        // The FCC may use this validated speed for warnings without accepting control data.
+        result->current_airspeed_accepted = true;
+        result->data = make_airspeed_data(processed_data);
+    }
     if (!provided_fields_recovered && expired_fallback) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
@@ -2221,6 +2240,20 @@ StatusCode SensorInterface::updateFromRedundantSources(
                 }
             }
 
+            if (registration.type == SensorSourceType::AIR_DATA) {
+                auto& status = runtime_status->second;
+                const TimePoint airspeed_timestamp = sample == source_samples.end()
+                    ? TimePoint{}
+                    : sample->airspeed_timestamp.value_or(sample_timestamp);
+                status.airspeed_fresh = sample != source_samples.end() &&
+                    freshBusSample(airspeed_timestamp, now, status.freshness_timeout) &&
+                    airspeed_timestamp <= sample->sensor_data.timestamp &&
+                    airspeed_timestamp >= status.airspeed_last_update;
+                status.airspeed_valid = status.airspeed_fresh &&
+                    (valid || sourceSampleCoversAirspeed(sample->sensor_data));
+                if (status.airspeed_fresh) status.airspeed_last_update = airspeed_timestamp;
+            }
+
             if (is_aoa_source) {
                 const bool reading_available =
                     sample != source_samples.end() && fresh &&
@@ -2345,6 +2378,10 @@ SensorInterface::getSensorSourceRuntimeStatus() const {
         status.fresh = status.fresh && freshBusSample(
             status.last_update, now, status.freshness_timeout);
         status.valid = status.valid && status.fresh;
+        status.airspeed_fresh = status.airspeed_fresh && freshBusSample(
+            status.airspeed_last_update, now,
+            status.freshness_timeout);
+        status.airspeed_valid = status.airspeed_valid && status.airspeed_fresh;
     }
     std::sort(result.begin(), result.end(),
               [](const SensorSourceRuntimeStatus& left,
@@ -2413,6 +2450,19 @@ int SensorInterface::countFreshBusSources(SensorSourceType type, TimePoint now) 
         }));
 }
 
+int SensorInterface::countFreshBusAirspeedSources(TimePoint now) const {
+    return static_cast<int>(std::count_if(
+        source_runtime_status_.begin(), source_runtime_status_.end(),
+        [&](const auto& entry) {
+            const auto& sensor = entry.second;
+            return sensor.type == SensorSourceType::AIR_DATA &&
+                   sensor.configured && sensor.airspeed_valid &&
+                   sensor.airspeed_fresh &&
+                   freshBusSample(sensor.airspeed_last_update, now,
+                                  sensor.freshness_timeout);
+        }));
+}
+
 bool SensorInterface::hasFreshBusRedundancy(TimePoint now) const {
     // Registration enforces one source per interface and measurement type.
     // Two interfaces reporting the same physical probe still count as one.
@@ -2460,10 +2510,13 @@ void SensorInterface::applyMeasurementFreshnessLocked(SensorData& data, TimePoin
             });
     };
 
-    if (has_bus_registration(SensorSourceType::AIR_DATA) &&
-        countFreshBusSources(SensorSourceType::AIR_DATA, now) == 0) {
-        data.airspeed_valid = false;
-        data.altitude_valid = false;
+    if (has_bus_registration(SensorSourceType::AIR_DATA)) {
+        if (countFreshBusAirspeedSources(now) == 0) {
+            data.airspeed_valid = false;
+        }
+        if (countFreshBusSources(SensorSourceType::AIR_DATA, now) == 0) {
+            data.altitude_valid = false;
+        }
     }
     if (has_bus_registration(SensorSourceType::INERTIAL) &&
         countFreshBusSources(SensorSourceType::INERTIAL, now) == 0) {

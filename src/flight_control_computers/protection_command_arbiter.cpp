@@ -260,6 +260,16 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
                 continue;
             }
 
+            if (field == &ControlCommands::elevator &&
+                prefer_sps && sps_authority.reported_active &&
+                sps_authority.status.priority >= ProtectionPriority::HIGH &&
+                base_value > 0.0 && fep_value < base_value &&
+                fep_changed_field && !sps_changed_field) {
+                result.commands.elevator = base_value;
+                selected_sps = true;
+                continue;
+            }
+
             if (fep_changed_field && sps_changed_field) {
                 if (fep_value == sps_value) {
                     result.commands.*field = fep_value;

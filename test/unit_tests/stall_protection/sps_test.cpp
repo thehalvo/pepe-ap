@@ -33,6 +33,8 @@
 #include "stall_protection.h"
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "actuator_interface.h"
+#include "sps_failure_annunciation.h"
 #include "stall_configuration_schedule.h"
 #include "logger.h"
 #include "test_utils.h"
@@ -45,7 +47,124 @@
 #include <vector>
 
 namespace ap {
+
+class StandardSPSTestAccess {
+public:
+    static void installPusherHardware(
+        StandardSPS& sps,
+        std::unique_ptr<StickPusherInterface> hardware) {
+        std::lock_guard<std::mutex> lock(sps.mutex_);
+        sps.stick_pusher_hw_ = std::move(hardware);
+        sps.pusher_hardware_initialized_ = true;
+        sps.pusher_hardware_health_.store(
+            static_cast<int>(ActuatorHealth::HEALTHY));
+        sps.pusher_hardware_fault_latched_.store(false);
+        sps.pusher_deactivation_pending_.store(false);
+        sps.stick_pusher_hw_->registerStatusCallback(
+            [&sps](const ActuatorStatus& status) {
+                sps.handlePusherHardwareStatus(status);
+            });
+    }
+};
+
 namespace test {
+
+class RecordingStickPusher final : public StickPusherInterface {
+public:
+    StatusCode initialize(const ActuatorConfig& config) override {
+        config_ = config;
+        return StatusCode::OK;
+    }
+
+    StatusCode sendCommand(const ActuatorCommand&) override {
+        return StatusCode::OK;
+    }
+
+    StatusCode getStatus(ActuatorStatus& status) override {
+        status = status_;
+        return StatusCode::OK;
+    }
+
+    StatusCode performSelfTest() override {
+        return StatusCode::OK;
+    }
+
+    StatusCode setEnabled(bool enabled) override {
+        enabled_ = enabled;
+        return StatusCode::OK;
+    }
+
+    bool isEnabled() const override {
+        return enabled_;
+    }
+
+    const ActuatorConfig& getConfig() const override {
+        return config_;
+    }
+
+    void registerStatusCallback(
+        std::function<void(const ActuatorStatus&)> callback) override {
+        callback_ = std::move(callback);
+    }
+
+    std::map<std::string, double> getTimingMetrics() const override {
+        return {};
+    }
+
+    StatusCode setForceGradient(const ForceGradient& gradient) override {
+        gradient_ = gradient;
+        return StatusCode::OK;
+    }
+
+    const ForceGradient& getForceGradient() const override {
+        return gradient_;
+    }
+
+    StatusCode activatePusher(double, double, double) override {
+        ++activation_count;
+        return StatusCode::OK;
+    }
+
+    StatusCode deactivatePusher(double) override {
+        ++deactivation_count;
+        if (fail_deactivation) {
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+        status_.actual_force = 0.0;
+        return StatusCode::OK;
+    }
+
+    void publishHealth(ActuatorHealth health, uint32_t fault_code) {
+        status_.health = health;
+        status_.fault_code = fault_code;
+        if (callback_) {
+            callback_(status_);
+        }
+    }
+
+    StatusCode applyForceModulation(double, double) override {
+        return StatusCode::OK;
+    }
+
+    double getPilotForce() const override {
+        return 0.0;
+    }
+
+    bool isPilotOverriding(double) const override {
+        return false;
+    }
+
+    bool fail_deactivation = false;
+    int activation_count = 0;
+    int deactivation_count = 0;
+
+private:
+    ActuatorConfig config_;
+    ActuatorStatus status_;
+    ForceGradient gradient_;
+    std::function<void(const ActuatorStatus&)> callback_;
+    bool enabled_ = true;
+};
 
 class TimingInspectableStandardSPS final : public StandardSPS {
 public:
@@ -177,6 +296,36 @@ TEST_F(StallProtectionTest, Initialization) {
     StickPusherStatus pusher = sps->getStickPusherStatus();
     EXPECT_FALSE(pusher.active);
     EXPECT_DOUBLE_EQ(pusher.force_command_normalized, 0.0);
+}
+
+TEST_F(StallProtectionTest, CruiseVoteUsesTwoIndependentProbesWithinConfiguredTolerance) {
+    RecordProperty("requirements", "IR-SP-01 SR-SP-05 SR-SIF-06");
+    auto* standard = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard, nullptr);
+    standard->configureAoASensorVoting(1.0, 2, true);
+    auto state = createNormalAircraftState();
+    refreshAoAMeasurement(state);
+    state.sensor_status.aoa_secondary_deg += 0.5;
+    ASSERT_EQ(standard->update(state), StatusCode::OK);
+    const auto accepted = standard->getAoASensorVotingResult();
+    ASSERT_EQ(accepted.valid_sensor_count, 2);
+    EXPECT_TRUE(accepted.voting_valid);
+    EXPECT_TRUE(accepted.primary_contributed);
+    EXPECT_TRUE(accepted.secondary_contributed);
+    EXPECT_FALSE(accepted.tertiary_contributed);
+    EXPECT_DOUBLE_EQ(accepted.voted_aoa_deg, state.angle_of_attack + 0.25);
+
+    refreshAoAMeasurement(state);
+    state.sensor_status.aoa_secondary_deg += 1.5;
+    ASSERT_EQ(standard->update(state), StatusCode::OK);
+    const auto rejected = standard->getAoASensorVotingResult();
+    EXPECT_EQ(rejected.valid_sensor_count, 2);
+    EXPECT_FALSE(rejected.voting_valid);
+    EXPECT_FALSE(rejected.sensors_in_agreement);
+    EXPECT_TRUE(rejected.fault_detected);
+    EXPECT_FALSE(rejected.primary_contributed);
+    EXPECT_FALSE(rejected.secondary_contributed);
+    EXPECT_FALSE(standard->getStickPusherStatus().active);
 }
 
 /**
@@ -917,6 +1066,97 @@ TEST_F(StallProtectionTest, DisablingSPS) {
     EXPECT_DOUBLE_EQ(protected_cmds.aileron, original_cmds.aileron);
     EXPECT_DOUBLE_EQ(protected_cmds.rudder, original_cmds.rudder);
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
+}
+
+TEST_F(StallProtectionTest, DisableRetriesFailedPusherReleaseAndKeepsFEPShakerDemand) {
+    RecordProperty("requirements", "IR-SP-04 SR-SP-06");
+    auto shared_shaker = std::make_shared<StickShaker>();
+    auto standard_sps = std::make_shared<StandardSPS>(config_, nullptr, shared_shaker);
+    auto failure_annunciation =
+        std::make_shared<SPSFailureAnnunciationController>(nullptr);
+    ASSERT_EQ(standard_sps->setFailureAnnunciationController(failure_annunciation),
+              StatusCode::OK);
+    ASSERT_EQ(standard_sps->initialize(), StatusCode::OK);
+
+    auto hardware = std::make_unique<RecordingStickPusher>();
+    RecordingStickPusher* hardware_view = hardware.get();
+    StandardSPSTestAccess::installPusherHardware(*standard_sps, std::move(hardware));
+
+    ASSERT_EQ(shared_shaker->setRequest(StickShaker::RequestSource::FEP, true, 0.4),
+              StatusCode::OK);
+
+    auto stall_state = createHighAoAState(18.0);
+    const auto now = std::chrono::steady_clock::now();
+    stall_state.timestamp = now - std::chrono::milliseconds(20);
+    stall_state.sensor_status.aoa_primary_timestamp = stall_state.timestamp;
+    stall_state.sensor_status.aoa_secondary_timestamp = stall_state.timestamp;
+    ASSERT_EQ(standard_sps->update(stall_state), StatusCode::OK);
+    ASSERT_FALSE(standard_sps->getStickPusherStatus().active);
+    stall_state.timestamp = now;
+    stall_state.sensor_status.aoa_primary_timestamp = now;
+    stall_state.sensor_status.aoa_secondary_timestamp = now;
+    ASSERT_EQ(standard_sps->update(stall_state), StatusCode::OK);
+    ASSERT_TRUE(standard_sps->getProtectionStatus().active);
+    ASSERT_TRUE(shared_shaker->hasRequest(StickShaker::RequestSource::SPS));
+    ASSERT_TRUE(standard_sps->getStickPusherStatus().active);
+    ASSERT_EQ(hardware_view->activation_count, 1);
+
+    hardware_view->fail_deactivation = true;
+    standard_sps->setEnabled(false);
+    EXPECT_FALSE(standard_sps->getProtectionStatus().active);
+    EXPECT_EQ(standard_sps->getProtectionStatus().priority, ProtectionPriority::NONE);
+    EXPECT_EQ(hardware_view->deactivation_count, 1);
+    EXPECT_TRUE(standard_sps->getStickPusherStatus().active);
+    EXPECT_TRUE(standard_sps->getStickPusherStatus().activation_failed);
+    EXPECT_TRUE(failure_annunciation->isFailureActive(
+        SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
+
+    standard_sps->setEnabled(false);
+    EXPECT_EQ(hardware_view->deactivation_count, 2);
+    EXPECT_TRUE(failure_annunciation->isFailureActive(
+        SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
+
+    hardware_view->publishHealth(ActuatorHealth::DEGRADED, 0x2101U);
+    hardware_view->publishHealth(ActuatorHealth::HEALTHY, 0U);
+    EXPECT_TRUE(failure_annunciation->isFailureActive(
+        SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
+    EXPECT_EQ(standard_sps->update(createNormalAircraftState()),
+              StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(hardware_view->deactivation_count, 3);
+    EXPECT_EQ(hardware_view->activation_count, 1);
+    EXPECT_TRUE(failure_annunciation->isFailureActive(
+        SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
+
+    EXPECT_EQ(standard_sps->invalidateAoAInput(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(hardware_view->deactivation_count, 4);
+    EXPECT_EQ(hardware_view->activation_count, 1);
+
+    standard_sps->setEnabled(false);
+    EXPECT_EQ(hardware_view->deactivation_count, 5);
+    EXPECT_TRUE(standard_sps->getStickPusherStatus().active);
+    EXPECT_TRUE(failure_annunciation->isFailureActive(
+        SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
+
+    hardware_view->fail_deactivation = false;
+    ASSERT_EQ(standard_sps->update(createNormalAircraftState()), StatusCode::OK);
+    EXPECT_EQ(hardware_view->deactivation_count, 6);
+    EXPECT_FALSE(standard_sps->getStickPusherStatus().active);
+    EXPECT_FALSE(standard_sps->getStickPusherStatus().activation_failed);
+    EXPECT_FALSE(failure_annunciation->isFailureActive(
+        SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
+
+    const auto shaker_state = shared_shaker->getDeviceState();
+    EXPECT_TRUE(shaker_state.requested[
+        static_cast<std::size_t>(StickShaker::RequestSource::FEP)]);
+    EXPECT_FALSE(shaker_state.requested[
+        static_cast<std::size_t>(StickShaker::RequestSource::SPS)]);
+    EXPECT_TRUE(shaker_state.active);
+    EXPECT_DOUBLE_EQ(shaker_state.intensity, 0.4);
+    EXPECT_TRUE(standard_sps->getStickShakerStatus().active);
+    EXPECT_DOUBLE_EQ(standard_sps->getStickShakerStatus().intensity, 0.4);
+
+    ASSERT_EQ(standard_sps->update(createNormalAircraftState()), StatusCode::OK);
+    EXPECT_EQ(hardware_view->deactivation_count, 6);
 }
 
 /**

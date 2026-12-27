@@ -363,6 +363,9 @@ public:
 
     // Revoke corrective authority without fabricating a sensor sample.
     virtual StatusCode invalidateAoAInput() = 0;
+
+    // Report the latest FCC update result to the stall protection status layer.
+    virtual void notifyUpdateStatus(StatusCode status) { (void)status; }
     
     /**
      * @brief Apply stall protection to control commands
@@ -447,6 +450,11 @@ public:
      * @return Protection status information
      */
     virtual ProtectionStatus getProtectionStatus() const = 0;
+
+    virtual StallProtectionThresholds getThresholdsForState(
+        const AircraftState&) const {
+        return {};
+    }
     
     /**
      * @brief Register a callback for protection coordination
@@ -629,6 +637,7 @@ public:
      */
     StatusCode update(const AircraftState& state) override;
     StatusCode invalidateAoAInput() override;
+    void notifyUpdateStatus(StatusCode status) override;
 
     
     /**
@@ -711,6 +720,8 @@ public:
      * @return Protection status information
      */
     ProtectionStatus getProtectionStatus() const override;
+    StallProtectionThresholds getThresholdsForState(
+        const AircraftState& state) const override;
     
     /**
      * @brief Register a callback for protection coordination
@@ -1644,6 +1655,10 @@ protected:
     mutable std::mutex mutex_;
     
 private:
+    friend class StandardSPSTestAccess;
+
+    StatusCode releaseStickShaker();
+    StatusCode releaseDisabledDevices();
     StatusCode activateStickShaker(const AircraftState& state,
                                    double intensity,
                                    double stall_speed);
@@ -1775,6 +1790,7 @@ private:
     bool pilot_override_detected_{false};
     bool hardware_interfaces_initialized_;
     bool pusher_hardware_initialized_{false};
+    std::atomic<bool> pusher_deactivation_pending_{false};
     bool hardware_required_at_startup_{false};
     std::shared_ptr<SPSFailureAnnunciationController> failure_annunciation_controller_;
     std::atomic<int> shaker_hardware_health_{static_cast<int>(ActuatorHealth::UNKNOWN)};

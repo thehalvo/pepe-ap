@@ -383,6 +383,7 @@ add_test(NAME active_actuator_configuration_test COMMAND active_actuator_configu
 add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)
 add_test(NAME fcc_protection_actuator_path_test COMMAND fcc_protection_actuator_path_test)
 set_tests_properties(fcc_protection_actuator_path_test PROPERTIES
+    LABELS "IR-SP-05;IR-SP-06"
     ENVIRONMENT "AP_AUDIO_BACKEND=simulator")
 add_test(NAME fcc_pilot_input_integration_test COMMAND fcc_pilot_input_integration_test)
 add_test(NAME fcc_sensor_reasonableness_test COMMAND fcc_sensor_reasonableness_test)

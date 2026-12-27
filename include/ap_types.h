@@ -556,6 +556,16 @@ struct AircraftState {
     }
 };
 
+struct StallProtectionThresholds {
+    bool valid = false;
+    TimePoint state_timestamp{};
+    TimePoint configuration_timestamp{};
+    double critical_aoa_deg = std::numeric_limits<double>::quiet_NaN();
+    double warning_aoa_deg = std::numeric_limits<double>::quiet_NaN();
+    double protection_aoa_deg = std::numeric_limits<double>::quiet_NaN();
+    double stall_speed_knots = std::numeric_limits<double>::quiet_NaN();
+};
+
 /**
  * @brief Control surface commands from the flight control system
  */

@@ -46,6 +46,12 @@ std::map<ProtectionSystem, ProtectionStatus> collectFEPStatuses(
     return statuses;
 }
 
+void markDisabled(ProtectionStatus& status, const char* reason) {
+    status.priority = ProtectionPriority::NONE;
+    status.active = false;
+    status.reason = reason;
+}
+
 } // namespace
 
 FEPStallProtectionCoordinator::FEPStallProtectionCoordinator(
@@ -66,6 +72,23 @@ StatusCode FEPStallProtectionCoordinator::initialize() {
     return status;
 }
 
+StatusCode FEPStallProtectionCoordinator::prepareForUpdate(
+    const AircraftState& state) {
+    std::lock_guard<std::mutex> lock(synchronization_mutex_);
+    if (!initialized_.load()) {
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    if (!fep_ || !sps_) {
+        return StatusCode::INVALID_ARGUMENT;
+    }
+
+    const StallProtectionThresholds thresholds = sps_->isEnabled()
+        ? sps_->getThresholdsForState(state)
+        : StallProtectionThresholds{};
+    fep_->setCoordinatedStallThresholds(thresholds);
+    return StatusCode::OK;
+}
+
 StatusCode FEPStallProtectionCoordinator::synchronize() {
     std::lock_guard<std::mutex> lock(synchronization_mutex_);
     if (!initialized_.load()) {
@@ -79,7 +102,13 @@ StatusCode FEPStallProtectionCoordinator::synchronize() {
     if (limits.empty()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-    const auto fep_statuses = collectFEPStatuses(*fep_, limits);
+    auto fep_statuses = collectFEPStatuses(*fep_, limits);
+    if (!fep_->isEnabled()) {
+        for (auto& [system, status] : fep_statuses) {
+            (void)system;
+            markDisabled(status, "FEP disabled");
+        }
+    }
 
     StatusCode result = StatusCode::OK;
     for (const auto& [system, status] : fep_statuses) {
@@ -89,7 +118,11 @@ StatusCode FEPStallProtectionCoordinator::synchronize() {
         }
     }
 
-    if (fep_->notifyProtectionStatus(sps_->getProtectionStatus()) != StatusCode::OK) {
+    ProtectionStatus sps_status = sps_->getProtectionStatus();
+    if (!sps_->isEnabled()) {
+        markDisabled(sps_status, "SPS disabled");
+    }
+    if (fep_->notifyProtectionStatus(sps_status) != StatusCode::OK) {
         result = StatusCode::ERROR_GENERAL;
     }
 

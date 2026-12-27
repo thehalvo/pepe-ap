@@ -376,6 +376,7 @@ public:
         std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
         std::optional<TimePoint> inertial_timestamp{};
         std::optional<TimePoint> position_timestamp{};
+        std::optional<TimePoint> airspeed_timestamp{};
     };
 
     // These decisions belong to the same acquisition as the returned data.
@@ -399,6 +400,9 @@ public:
         uint64_t rejected_updates{0};
         std::chrono::steady_clock::time_point last_update{};
         std::chrono::milliseconds freshness_timeout{SensorInterface::MAX_BUS_SOURCE_AGE};
+        bool airspeed_valid{false};
+        bool airspeed_fresh{false};
+        TimePoint airspeed_last_update{};
     };
 
     struct SensorConnectivitySnapshot {
@@ -1051,6 +1055,7 @@ private:
         std::optional<TimePoint> airspeed_timestamp = std::nullopt,
         InputValidationResult* result = nullptr);
     int countFreshBusSources(SensorSourceType type, TimePoint now) const;
+    int countFreshBusAirspeedSources(TimePoint now) const;
     void applyMeasurementFreshnessLocked(SensorData& data, TimePoint now) const;
     bool hasFreshBusRedundancy(TimePoint now) const;
     void runCrossSensorValidation(const SensorData& sensor_data);

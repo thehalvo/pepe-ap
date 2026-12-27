@@ -41,6 +41,21 @@ namespace Configuration = ap::arinc429_aircraft_configuration;
 constexpr double METERS_PER_SECOND_PER_KNOT = 0.514444444444444;
 constexpr double METERS_PER_SECOND_PER_FOOT_PER_MINUTE = 0.3048 / 60.0;
 
+using SensorRegistrations = std::vector<ap::SensorInterface::SensorSourceRegistration>;
+
+std::string busAoAProbeId(const SensorRegistrations& registrations,
+                         const std::string& interface_name) {
+    using Sensor = ap::SensorInterface;
+    for (const auto& source : registrations) {
+        if (source.kind == Sensor::SensorSourceKind::BUS && source.critical &&
+            source.type == Sensor::SensorSourceType::ANGLE_OF_ATTACK &&
+            source.interface_name == interface_name) {
+            return source.physical_sensor_id;
+        }
+    }
+    return {};
+}
+
 bool isNormalAccelerationLabel(uint8_t label) {
     return label == ap::arinc429_ins_labels::INS_BODY_NORMAL_ACCEL ||
            label == static_cast<uint8_t>(ARINC429Label::BODY_NORMAL_ACCEL);
@@ -704,6 +719,14 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
         return std::nullopt;
     }
 
+    std::shared_ptr<ap::SensorInterface> sensor_interface;
+    {
+        std::lock_guard<std::mutex> lock(sensor_interface_mutex_);
+        sensor_interface = sensor_interface_.lock();
+    }
+    const auto probe_id = sensor_interface
+        ? busAoAProbeId(sensor_interface->getRegisteredSensorSources(), interface_name)
+        : std::string{};
     std::lock_guard<std::mutex> lock(sensor_data_mutex_);
     const auto source = source_sensor_data_.find(interface_name);
     if (source == source_sensor_data_.end()) {
@@ -711,7 +734,7 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSource(
     }
 
     return getValidatedSensorDataForSourceLocked(
-        interface_name, source->second, std::chrono::steady_clock::now());
+        interface_name, probe_id, source->second, std::chrono::steady_clock::now());
 }
 
 bool ARINC429SensorInputAdapter::hasControlMeasurements(
@@ -746,6 +769,7 @@ bool ARINC429SensorInputAdapter::hasControlMeasurements(
 std::optional<ap::SensorData>
 ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
     const std::string& interface_name,
+    const std::string& probe_id,
     const SensorDataMapping& mapping,
     ap::TimePoint now) const {
     if (!hasControlMeasurements(mapping, now)) return std::nullopt;
@@ -803,6 +827,7 @@ ARINC429SensorInputAdapter::getValidatedSensorDataForSourceLocked(
     const auto probes = aoa_status.physicalAoAChannels();
     for (const auto& probe : probes) probe.clear();
     const auto& probe = probes.front();
+    probe.sensor_id = probe_id;
     probe.value = sensor_data.state.angle_of_attack;
     probe.quality = sensor_data.fusion_metadata.quality_factor;
     probe.timestamp = mapping.aoa_timestamp;
@@ -1479,6 +1504,15 @@ void ARINC429SensorInputAdapter::invalidateSensorComponentForInvalidWord(
                 mapping.gps_horizontal_accuracy_timestamp = word.timestamp;
             }
             break;
+        case static_cast<uint8_t>(ARINC429Label::COMPUTED_AIRSPEED):
+            // A test word neither replaces nor refreshes the last operational reading.
+            if (word.getSSM() != static_cast<uint8_t>(ARINC429SSM::FUNCTIONAL_TEST) &&
+                word.timestamp >= mapping.airspeed_timestamp) {
+                invalidate(mapping.airspeed_from_arinc,
+                           mapping.airspeed_timestamp);
+                mapping.sensor_data.airspeed_valid = false;
+            }
+            break;
         case static_cast<uint8_t>(ARINC429Label::PITCH_RATE):
             invalidate(mapping.pitch_rate_from_arinc, mapping.pitch_rate_timestamp);
             break;
@@ -1533,6 +1567,9 @@ StatusCode ARINC429SensorInputAdapter::registerLabelHandlers(
 
     for (uint16_t label = 200; label <= 219; ++label) {
         ARINC429LabelHandler handler(handler_func, std::chrono::milliseconds{50}, true);
+        handler.receive_failure_status =
+            label == static_cast<uint16_t>(ARINC429Label::COMPUTED_AIRSPEED) ||
+            label == static_cast<uint16_t>(ARINC429Label::ANGLE_OF_ATTACK);
         const StatusCode status = interface->registerLabelHandler(
             static_cast<ARINC429Label>(label), handler);
         if (status != StatusCode::OK) {
@@ -3456,9 +3493,10 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
                 : first_priority < second_priority;
         });
     };
+    SensorRegistrations registrations;
     if (sensor_interface) {
-        for (const auto& registration :
-             sensor_interface->getRegisteredSensorSources()) {
+        registrations = sensor_interface->getRegisteredSensorSources();
+        for (const auto& registration : registrations) {
             if (registration.kind ==
                     ap::SensorInterface::SensorSourceKind::BUS &&
                 registration.type ==
@@ -3518,7 +3556,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
             std::optional<ap::SensorData> validated_sample;
             if (source != source_sensor_data_.end()) {
                 validated_sample = getValidatedSensorDataForSourceLocked(
-                    source_id, source->second, now);
+                    source_id, busAoAProbeId(registrations, source_id), source->second, now);
             }
             validated_source_samples.push_back(validated_sample);
 
@@ -3530,6 +3568,7 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
                 sample.air_data_timestamp = std::min(
                     source->second.airspeed_timestamp,
                     source->second.altitude_timestamp);
+                sample.airspeed_timestamp = source->second.airspeed_timestamp;
                 sample.aoa_timestamp = source->second.aoa_from_arinc
                     ? source->second.aoa_timestamp
                     : ap::TimePoint{};
@@ -3677,11 +3716,13 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
     }
 
     if (fcc && sensor_interface_required) {
-        const bool backup_available = accepted && decision.current_airspeed_accepted &&
-            fused_mapping.airspeed_from_arinc && !sensor_data.aoa_valid &&
-            sensor_data.state.sensor_status.all_aoa_invalid;
+        const ap::SensorData& backup_data = accepted
+            ? sensor_data
+            : decision.data;
+        const bool backup_available = !control_accepted && !independent_fusion_inputs_available &&
+            decision.current_airspeed_accepted && fused_mapping.airspeed_from_arinc;
         if (!backup_available ||
-            fcc->updateStallProtectionBackupInput(sensor_data, fused_mapping.airspeed_timestamp) !=
+            fcc->updateStallProtectionBackupInput(backup_data, fused_mapping.airspeed_timestamp) !=
                 ap::StatusCode::OK) {
             fcc->invalidateStallProtectionBackupInput();
         }

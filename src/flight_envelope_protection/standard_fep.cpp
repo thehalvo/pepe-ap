@@ -816,6 +816,39 @@ DynamicMargins StandardFEP::calculateDynamicMarginsForState(const AircraftState&
         state, flight_factors, config_factors);
 }
 
+void StandardFEP::applyCoordinatedStallThresholds(
+    DynamicEnvelopeLimits& limits) const {
+    const auto& thresholds = coordinated_stall_thresholds_;
+    if (!thresholds.valid ||
+        thresholds.state_timestamp != current_state_.timestamp ||
+        thresholds.configuration_timestamp !=
+            current_state_.aircraft_configuration_timestamp) {
+        return;
+    }
+
+    if (std::isfinite(thresholds.critical_aoa_deg)) {
+        limits.critical_stall_aoa = std::min(
+            limits.critical_stall_aoa, thresholds.critical_aoa_deg);
+        limits.max_aoa = std::min(limits.max_aoa, limits.critical_stall_aoa);
+    }
+    if (std::isfinite(thresholds.warning_aoa_deg)) {
+        limits.stick_shaker_aoa = std::min(
+            limits.stick_shaker_aoa, thresholds.warning_aoa_deg);
+    }
+    if (std::isfinite(thresholds.protection_aoa_deg)) {
+        limits.stick_pusher_aoa = std::min(
+            limits.stick_pusher_aoa, thresholds.protection_aoa_deg);
+    }
+    if (std::isfinite(thresholds.stall_speed_knots) &&
+        thresholds.stall_speed_knots > 0.0) {
+        limits.vstall_current = std::max(
+            limits.vstall_current, thresholds.stall_speed_knots);
+        limits.min_speed = std::max(
+            limits.min_speed,
+            limits.vstall_current * FlightEnvelopeCalculator::STALL_MARGIN_FACTOR);
+    }
+}
+
 void StandardFEP::refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limits) {
     const DynamicMargins adaptive_margins = calculateDynamicMarginsForState(current_state_);
     const auto& configured = aircraft_config_.envelope_limits;
@@ -1204,6 +1237,7 @@ StatusCode StandardFEP::updateState(const AircraftState& state) {
 
     // Calculate dynamic envelope limits based on current state
     DynamicEnvelopeLimits dynamic_limits = envelope_calculator_->calculateLimits(current_state_);
+    applyCoordinatedStallThresholds(dynamic_limits);
     if (!std::isfinite(current_state_.vstall_current) ||
         current_state_.vstall_current <= 0.0) {
         current_state_.vstall_current = dynamic_limits.vstall_current;
@@ -1606,6 +1640,17 @@ void StandardFEP::setEnabled(bool enabled) {
     enabled_ = enabled;
     if (!enabled_) {
         last_applied_protection_limit_mask_ = 0;
+        coordinated_stall_thresholds_ = {};
+        const auto disabled_at = std::chrono::steady_clock::now();
+        for (auto& [type, status] : protection_statuses_) {
+            (void)type;
+            if (status.active || status.priority != ProtectionPriority::NONE) {
+                status.priority = ProtectionPriority::NONE;
+                status.active = false;
+                status.activation_time = disabled_at;
+                status.reason = "FEP disabled";
+            }
+        }
         for (auto& record : intervention_timing_.latest_by_limit) {
             record.active = false;
         }
@@ -1625,6 +1670,19 @@ void StandardFEP::setEnabled(bool enabled) {
 bool StandardFEP::isEnabled() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return enabled_;
+}
+
+void StandardFEP::setCoordinatedStallThresholds(
+    const StallProtectionThresholds& thresholds) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (thresholds.valid &&
+        std::isfinite(thresholds.critical_aoa_deg) &&
+        std::isfinite(thresholds.warning_aoa_deg) &&
+        std::isfinite(thresholds.protection_aoa_deg)) {
+        coordinated_stall_thresholds_ = thresholds;
+    } else {
+        coordinated_stall_thresholds_ = {};
+    }
 }
 
 bool StandardFEP::isProtectionActive() const {
@@ -3685,6 +3743,7 @@ StatusCode StandardFEP::onAircraftConfigurationChange(
     current_configuration_.timestamp = std::chrono::steady_clock::now();
     last_configuration_update_ = current_configuration_.timestamp;
     configuration_interface_active_ = true;
+    coordinated_stall_thresholds_ = {};
 
     ConfigurationChangeType change_type = determineConfigurationChangeType(
         previous_configuration_, current_configuration_);

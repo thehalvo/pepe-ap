@@ -198,6 +198,7 @@ struct ARINC429LabelHandler {
     std::chrono::milliseconds max_age{1000};
     std::chrono::steady_clock::time_point last_received;
     bool is_critical{false};
+    bool receive_failure_status{false};
 
     ARINC429LabelHandler() = default;
 

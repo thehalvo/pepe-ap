@@ -68,6 +68,10 @@ def verify(text):
     if not rate or int(rate[1]) < 50:
         raise RuntimeError("Fresh sensor delivery to the FCC fell below 50 Hz in the final second")
     print(rate.group())
+    vote = re.search(r"SPS accepted the AoA vote with 2 valid probes and 2 contributing buses\.", text)
+    if not vote:
+        raise RuntimeError("The two simulated AoA probes did not produce a valid SPS vote")
+    print(vote.group())
     if min(cycles, states, outputs) < MINIMUM_CYCLES or accepted < 40:
         raise RuntimeError("Application control or guidance stopped processing new samples")
     commands = re.search(r"FCC received (\d+) director commands and rejected (\d+) frames\.", text)
@@ -104,7 +108,7 @@ if __name__ == "__main__":
                     r"Validation rejected|Frozen value detected|Primary sensor failure detected|"
                     r"\bcycle\b.{0,40}\blate\b|\bcontrol\b.{0,40}\bunavailable\b|"
                     r"\bunavailable\b.{0,40}\bcontrol\b|Simulation recorded|"
-                    r"FCC (?:accepted|received|transmitted)|failed|violation",
+                    r"FCC (?:accepted|received|transmitted)|SPS .*?the AoA vote|failed|violation",
                     re.IGNORECASE,
                 )
                 faults = [line for line in lines[:-15] if diagnostic.search(line)]

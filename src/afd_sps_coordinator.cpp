@@ -208,6 +208,7 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
     auto current_mode = afd_->getCurrentMode();
 
     // Update coordination state
+    current_state_.sps_update_failed = false;
     current_state_.stall_protection_active = (sps_state != StallProtectionState::NORMAL);
     current_state_.sps_state = sps_state;
     current_state_.current_mode = current_mode;
@@ -291,6 +292,17 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
     return StatusCode::SUCCESS;
 }
 
+void AFDSPSCoordinationModule::invalidateSPSUpdate() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Withdraw stale authority without undoing an earlier mode reversion.
+    current_state_.sps_update_failed = true;
+    current_state_.stall_protection_active = false;
+    current_state_.sps_state = StallProtectionState::NORMAL;
+    current_state_.sps_command_authority = 0.0;
+    current_state_.afd_command_authority = 1.0;
+    current_state_.coordination_actions.clear();
+}
+
 AFDSPSCoordinationState AFDSPSCoordinationModule::getCurrentState() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return current_state_;
@@ -304,8 +316,9 @@ bool AFDSPSCoordinationModule::isModeDegradationActive() const {
 AutopilotMode AFDSPSCoordinationModule::getRecommendedMode(const AircraftState& state) const {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    auto sps_state = sps_->getState();
     auto current_mode = afd_->getCurrentMode();
+    if (current_state_.sps_update_failed) return current_mode;
+    auto sps_state = sps_->getState();
 
     // If stall protection active, recommend safer modes
     if (sps_state != StallProtectionState::NORMAL) {

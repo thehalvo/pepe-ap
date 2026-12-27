@@ -47,6 +47,16 @@ bool ARINC429Word::isValid() const {
            validateParity();
 }
 
+static bool isAirDataFailureStatus(const ARINC429Word& word) {
+    const auto label = static_cast<ARINC429Label>(word.getLabel());
+    const auto status = static_cast<ARINC429SSM>(word.getSSM());
+    return (label == ARINC429Label::COMPUTED_AIRSPEED ||
+            label == ARINC429Label::ANGLE_OF_ATTACK) &&
+           (status == ARINC429SSM::FAILURE_WARNING ||
+            status == ARINC429SSM::NO_COMPUTED_DATA) &&
+           word.validateParity();
+}
+
 double ARINC429Interface::PerformanceMetrics::getErrorRate() const {
     uint64_t total_words = words_transmitted.load() + words_received.load();
     uint64_t total_errors = parity_errors.load() + timeout_errors.load();
@@ -461,8 +471,10 @@ StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
     }
     
     if (!validateWord(word)) {
-        updatePerformanceMetrics(false, true);
-        return StatusCode::INVALID_PARAMETER;
+        if (!hardware_->isSimulationBackend() || !isAirDataFailureStatus(word)) {
+            updatePerformanceMetrics(false, true);
+            return StatusCode::INVALID_PARAMETER;
+        }
     }
     
     if (tx_buffer_.size() >= config_.tx_buffer_size) {
@@ -758,6 +770,16 @@ void ARINC429Interface::monitorThreadFunction() {
 
 void ARINC429Interface::processReceivedWord(const ARINC429Word& word) {
     if (!validateWord(word)) {
+        // Notify monitoring clients without queuing a measurement or refreshing its age.
+        if (isAirDataFailureStatus(word)) {
+            std::lock_guard<std::mutex> lock(handler_mutex_);
+            const auto entry = label_handlers_.find(word.getLabel());
+            if (initialized_ && entry != label_handlers_.end() &&
+                entry->second.receive_failure_status) {
+                entry->second.handler(word);
+            }
+            return;
+        }
         updatePerformanceMetrics(false, true);
         return;
     }

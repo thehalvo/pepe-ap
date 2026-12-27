@@ -631,7 +631,8 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         shaker_hardware_fault_code_.store(0U);
     }
     if (pusher_hardware_fault_latched_.load() &&
-        pusher_hardware_health_.load() == static_cast<int>(ActuatorHealth::HEALTHY)) {
+        pusher_hardware_health_.load() == static_cast<int>(ActuatorHealth::HEALTHY) &&
+        !pusher_deactivation_pending_.load()) {
         stick_pusher_.active = false;
         stick_pusher_.force_command_normalized = 0.0;
         stick_pusher_.commanded_force_newtons = {};
@@ -652,25 +653,10 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     timingValidator.recordPhase("stall_protection_start");
     
     if (!enabled_) {
-        state_ = StallProtectionState::NORMAL;
-        pusher_evidence_ = {};
-        if (stick_shaker_controller_) {
-            stick_shaker_controller_->setRequest(StickShaker::RequestSource::SPS, false);
-            const StickShaker::DeviceState device_state =
-                stick_shaker_controller_->getDeviceState();
-            stick_shaker_.active = device_state.active;
-            stick_shaker_.intensity = device_state.intensity;
-        } else {
-            stick_shaker_.active = false;
-            stick_shaker_.intensity = 0.0;
-        }
-        stick_pusher_.active = false;
-        stick_pusher_.force_command_normalized = 0.0;
-        stick_pusher_.commanded_force_newtons = {};
-        predicted_stall_ = false;
+        const StatusCode release_status = releaseDisabledDevices();
         last_update_time_ms_ = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - update_start_time).count();
-        return StatusCode::OK;
+        return release_status;
     }
     
     // Store the current state
@@ -1358,22 +1344,26 @@ void StandardSPS::setEnabled(bool enabled) {
     enabled_ = enabled;
     
     if (!enabled_) {
-        // Reset stick shaker and pusher when disabled
-        if (stick_shaker_controller_) {
-            stick_shaker_controller_->setRequest(StickShaker::RequestSource::SPS, false);
-            const StickShaker::DeviceState device_state =
-                stick_shaker_controller_->getDeviceState();
-            stick_shaker_.active = device_state.active;
-            stick_shaker_.intensity = device_state.intensity;
-        } else {
-            stick_shaker_.active = false;
-            stick_shaker_.intensity = 0.0;
-        }
+        const auto previous_state = state_;
+        const bool predicted = predicted_stall_;
         state_ = StallProtectionState::NORMAL;
+        predicted_stall_ = false;
         pusher_evidence_ = {};
+        releaseDisabledDevices();
+        updateProtectionStatus();
         updateAutopilotCoordination();
-        updateStickPusher(current_state_);
+        if (previous_state != StallProtectionState::NORMAL) updateWarnings(previous_state);
+        if (predicted && warning_system_ && warnings_initialized_) {
+            warning_system_->deactivateWarning("STALL_PREDICTED");
+        }
     }
+}
+
+StatusCode StandardSPS::releaseDisabledDevices() {
+    AP_REQUIREMENT_TRACE("IR-SP-04", "Release both devices when stall protection is disabled");
+    const auto shaker_status = releaseStickShaker();
+    const auto pusher_status = updateStickPusher(current_state_);
+    return shaker_status != StatusCode::OK ? shaker_status : pusher_status;
 }
 
 bool StandardSPS::isEnabled() const {
@@ -1395,9 +1385,7 @@ StickShakerStatus StandardSPS::getStickShakerStatus() const {
         status.active = device_state.active;
         status.intensity = device_state.intensity;
         status.hardware_fault_code = device_state.fault_code;
-        status.hardware_faulted = device_state.hardware_faulted ||
-            (!device_state.hardware_present &&
-             stick_shaker_controller_->getHealthStatus() == StickShaker::HealthStatus::FAILED);
+        status.hardware_faulted = device_state.hardware_faulted;
     }
     status.activation_failed = status.activation_failed || status.hardware_faulted;
     return status;
@@ -1413,7 +1401,7 @@ StickPusherStatus StandardSPS::getStickPusherStatus() const {
         health == static_cast<int>(ActuatorHealth::FAILED);
     const bool fault_latched = pusher_hardware_fault_latched_.load();
     status.activation_failed = status.activation_failed || fault_latched;
-    if (status.hardware_faulted || fault_latched) {
+    if ((status.hardware_faulted || fault_latched) && !pusher_deactivation_pending_.load()) {
         status.active = false;
         status.force_command_normalized = 0.0;
         status.commanded_force_newtons = {};
@@ -1642,6 +1630,27 @@ StatusCode StandardSPS::activateStickShaker(const AircraftState& state,
     return StatusCode::OK;
 }
 
+StatusCode StandardSPS::releaseStickShaker() {
+    const StatusCode release_status = stick_shaker_controller_->setRequest(
+        StickShaker::RequestSource::SPS, false);
+    const StickShaker::DeviceState device_state =
+        stick_shaker_controller_->getDeviceState();
+    stick_shaker_.active = device_state.active;
+    stick_shaker_.intensity = device_state.intensity;
+    stick_shaker_.last_activation_status = release_status;
+    stick_shaker_.activation_failed = release_status != StatusCode::OK ||
+        device_state.hardware_faulted;
+    if (release_status != StatusCode::OK) {
+        reportSPSFailure(
+            SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE,
+            "Stick shaker deactivation command failed with status " +
+                std::to_string(static_cast<int>(release_status)) + ".");
+    } else if (!device_state.hardware_faulted) {
+        clearSPSFailure(SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE);
+    }
+    return release_status;
+}
+
 StatusCode StandardSPS::updateStickShaker(const AircraftState& state) {
     AP_REQUIREMENT_TRACE("STALL-2.1", "Validate stick shaker activation with formal 5-knot margin above stall speed");
     
@@ -1746,21 +1755,9 @@ StatusCode StandardSPS::updateStickShaker(const AircraftState& state) {
             command_status = activation_status;
         }
     } else {
-        const StatusCode deactivate_status = stick_shaker_controller_->setRequest(
-            StickShaker::RequestSource::SPS, false);
-        stick_shaker_.last_activation_status = deactivate_status;
-        if (deactivate_status != StatusCode::OK) {
-            command_status = deactivate_status;
-            stick_shaker_.activation_failed = true;
-            reportSPSFailure(
-                SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE,
-                "Stick shaker deactivation command failed with status " +
-                    std::to_string(static_cast<int>(deactivate_status)) + ".");
-        } else {
-            stick_shaker_.activation_failed = false;
-        }
+        command_status = releaseStickShaker();
     }
-    
+
     stick_shaker_controller_->update();
     const StickShaker::DeviceState device_state =
         stick_shaker_controller_->getDeviceState();
@@ -1803,11 +1800,14 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
 
 StatusCode StandardSPS::invalidateAoAInput() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled_) return releaseDisabledDevices();
     pusher_evidence_ = {};
     if (autopilot_coordination_state_.override_active) {
         updateAutopilotCoordination();
     }
-    if (!stick_pusher_.active) return StatusCode::OK;
+    if (!stick_pusher_.active && !pusher_deactivation_pending_.load()) {
+        return StatusCode::OK;
+    }
     if (aoa_reduction_tracker_) aoa_reduction_tracker_->invalidateRate();
     return updateStickPusher(current_state_);
 }
@@ -1821,7 +1821,8 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
     const bool hardware_faulted =
         hardware_health == static_cast<int>(ActuatorHealth::DEGRADED) ||
         hardware_health == static_cast<int>(ActuatorHealth::FAILED);
-    if (hardware_faulted) {
+    const bool releasing = !enabled_ || pusher_deactivation_pending_.load();
+    if (hardware_faulted && !releasing) {
         stick_pusher_.active = false;
         stick_pusher_.force_command_normalized = 0.0;
         stick_pusher_.commanded_force_newtons = {};
@@ -1831,7 +1832,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
     }
 
     const bool hardware_fault_latched = pusher_hardware_fault_latched_.load();
-    if (hardware_fault_latched) {
+    if (hardware_fault_latched && !releasing) {
         stick_pusher_.active = false;
         stick_pusher_.force_command_normalized = 0.0;
         stick_pusher_.commanded_force_newtons = {};
@@ -1840,7 +1841,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
     StatusCode activation_status = StatusCode::OK;
     
     // Update stick pusher status based on AoA margin
-    if (state_ >= StallProtectionState::STALL_PROTECTION &&
+    if (!releasing && state_ >= StallProtectionState::STALL_PROTECTION &&
         isCriticalPusherCommandEligible()) {
         if (!was_active) {
             std::cout << "Stick pusher activated - AoA margin: " << aoa_margin_
@@ -2015,7 +2016,8 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
             aircraft_config_.stall_params.max_stick_pusher_force_newtons);
     } else {
         // Complete AoA reduction tracking before deactivating pusher
-        if (stick_pusher_.active && aoa_reduction_tracker_) {
+        if (stick_pusher_.active && aoa_reduction_tracker_ &&
+            !pusher_deactivation_pending_.load()) {
             AoAReductionEvent event = aoa_reduction_tracker_->completeTracking();
 
             // Record metrics for certification compliance
@@ -2032,23 +2034,42 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
             }
         }
 
-        // Deactivate stick pusher
-        bool was_active = stick_pusher_.active;
-        stick_pusher_.active = false;
-        stick_pusher_.force_command_normalized = 0.0;
-        stick_pusher_.commanded_force_newtons = {};
-
-        // Deactivate hardware pusher if available
-        if (stick_pusher_hw_ && pusher_hardware_initialized_ &&
-            (was_active || hardware_fault_latched)) {
+        // Keep the commanded state until hardware confirms release. A rejected
+        // stop must remain visible and be retried by the next update.
+        const bool hardware_release_required = stick_pusher_hw_ &&
+            pusher_hardware_initialized_ &&
+            (was_active || hardware_fault_latched || hardware_faulted ||
+             pusher_deactivation_pending_.load());
+        if (hardware_release_required) {
             const StatusCode deactivate_status = stick_pusher_hw_->deactivatePusher(2.0);
             if (deactivate_status != StatusCode::OK) {
+                pusher_deactivation_pending_.store(true);
+                stick_pusher_.last_activation_status = deactivate_status;
+                stick_pusher_.activation_failed = true;
                 reportSPSFailure(
                     SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE,
                     "Stick pusher deactivation command failed with status " +
                         std::to_string(static_cast<int>(deactivate_status)) + ".");
                 return deactivate_status;
             }
+        }
+
+        pusher_deactivation_pending_.store(false);
+        stick_pusher_.active = false;
+        stick_pusher_.force_command_normalized = 0.0;
+        stick_pusher_.commanded_force_newtons = {};
+        stick_pusher_.last_activation_status = StatusCode::OK;
+        stick_pusher_.activation_failed = false;
+        if (hardware_release_required &&
+            pusher_hardware_health_.load() ==
+                static_cast<int>(ActuatorHealth::HEALTHY)) {
+            pusher_hardware_fault_latched_.store(false);
+            pusher_hardware_fault_code_.store(0U);
+            int expected_mode = static_cast<int>(
+                SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE);
+            pusher_monitor_failure_mode_.compare_exchange_strong(
+                expected_mode, static_cast<int>(SPSFailureMode::NONE));
+            clearSPSFailure(SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE);
         }
     }
 
@@ -2294,6 +2315,36 @@ ProtectionStatus StandardSPS::getProtectionStatus() const {
     return protection_status_;
 }
 
+StallProtectionThresholds StandardSPS::getThresholdsForState(
+    const AircraftState& state) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    StallProtectionThresholds thresholds;
+    if (!enabled_ || !envelope_calculator_) {
+        return thresholds;
+    }
+
+    const StallConfigurationData scheduled = getStallConfigurationDataForState(
+        state, aircraft_config_.stall_params);
+    const double critical_aoa = calculateStallAoA(state);
+    const double warning_margin = warning_margin_overridden_
+        ? warning_margin_ : scheduled.warning_margin_deg;
+    const double protection_margin = protection_margin_overridden_
+        ? protection_margin_ : scheduled.protection_margin_deg;
+    if (!std::isfinite(critical_aoa) || !std::isfinite(warning_margin) ||
+        !std::isfinite(protection_margin)) {
+        return thresholds;
+    }
+
+    thresholds.valid = true;
+    thresholds.state_timestamp = state.timestamp;
+    thresholds.configuration_timestamp = state.aircraft_configuration_timestamp;
+    thresholds.critical_aoa_deg = critical_aoa;
+    thresholds.warning_aoa_deg = critical_aoa - warning_margin;
+    thresholds.protection_aoa_deg = critical_aoa - protection_margin;
+    thresholds.stall_speed_knots = estimateStallSpeedFromConfiguration(state);
+    return thresholds;
+}
+
 StatusCode StandardSPS::registerCoordinationCallback(ProtectionCoordinationCallback callback) {
     std::lock_guard<std::mutex> lock(mutex_);
     
@@ -2372,7 +2423,8 @@ ProtectionPriority StandardSPS::determineCurrentPriority() const {
 
 void StandardSPS::updateProtectionStatus() {
     // Determine current priority based on state
-    ProtectionPriority priority = determineCurrentPriority();
+    ProtectionPriority priority = enabled_
+        ? determineCurrentPriority() : ProtectionPriority::NONE;
     bool active = (priority != ProtectionPriority::NONE);
     
     // Only update if there's been a change
@@ -3407,6 +3459,18 @@ void StandardSPS::clearSPSFailure(SPSFailureMode mode) {
     }
 }
 
+void StandardSPS::notifyUpdateStatus(StatusCode status) {
+    if (status == StatusCode::OK) {
+        clearSPSFailure(SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE);
+        return;
+    }
+
+    reportSPSFailure(
+        SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE,
+        "SPS update is unavailable with status " +
+            std::to_string(static_cast<int>(status)) + ".");
+}
+
 void StandardSPS::handleShakerHardwareStatus(const ActuatorStatus& status) {
     if (status.health == ActuatorHealth::UNKNOWN) {
         return;
@@ -3456,6 +3520,9 @@ void StandardSPS::handlePusherHardwareStatus(const ActuatorStatus& status) {
 
     pusher_hardware_health_.store(static_cast<int>(status.health));
     if (status.health == ActuatorHealth::HEALTHY && status.fault_code == 0U) {
+        if (pusher_deactivation_pending_.load()) {
+            return;
+        }
         if (!pusher_hardware_fault_latched_.load()) {
             pusher_hardware_fault_code_.store(0U);
         }
@@ -4337,7 +4404,11 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     // Perform voting using SensorVotingAlgorithms
     SensorVotingAlgorithms::VotingResult voting_result;
 
-    if (aoa_sensor_voter_) {
+    if (aoa_sensor_voter_ && !near_stall && result.valid_sensor_count == 2) {
+        // A pair has no third probe to resolve a disagreement. Compare angles in degrees.
+        voting_result = aoa_sensor_voter_->adaptiveVoting(
+            measurements, RedundancyLevel::DUPLEX, aoa_voting_config_.disagreement_threshold_deg);
+    } else if (aoa_sensor_voter_) {
         // Use specialized AoA voting which selects most conservative value near stall
         voting_result = SpecializedSensorVoting::aoaVoting(measurements, near_stall);
     } else {
@@ -4362,11 +4433,11 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     result.degraded_mode = (result.valid_sensor_count < 3);
 
     // Track sensor contributions
-    result.primary_contributed = !measurements.empty() && measurements[0].is_valid;
-    result.secondary_contributed = measurements.size() > 1 &&
-                                   measurements[1].is_valid;
-    result.tertiary_contributed = measurements.size() > 2 &&
-                                  measurements[2].is_valid;
+    if (!voting_result.unresolved_disagreement) {
+        result.primary_contributed = !measurements.empty() && measurements[0].is_valid;
+        result.secondary_contributed = measurements.size() > 1 && measurements[1].is_valid;
+        result.tertiary_contributed = measurements.size() > 2 && measurements[2].is_valid;
+    }
 
     // Check sensor agreement
     if (!validateAoASensorCrossCheck(measurements, result)) {

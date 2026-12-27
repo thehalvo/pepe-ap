@@ -23,6 +23,7 @@ struct AFDSPSCoordinationState {
     std::chrono::steady_clock::time_point coordination_start_time;
     std::vector<std::string> coordination_actions;
     bool pilot_override_detected;
+    bool sps_update_failed{false};
 };
 
 /**
@@ -149,6 +150,7 @@ public:
      * @return Status code
      */
     StatusCode coordinate(const AircraftState& state);
+    void invalidateSPSUpdate();
 
     /**
      * @brief Get current coordination state

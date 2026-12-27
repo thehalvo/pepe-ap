@@ -7,6 +7,9 @@
 #include "control_surface_actuator_manager.h"
 #include "cockpit_display_status_interface.h"
 #include "fcc_fep_coordinator.h"
+#include "afd_sps_coordinator.h"
+#include "fep_stall_protection_coordinator.h"
+#include "autopilot_flight_director.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -109,6 +112,42 @@ public:
         static_cast<int>(ProtectionPriority::NONE)};
     std::atomic<bool> emit_nonfinite{false};
     AircraftState last_state{};
+};
+
+class ToggleUpdateSPS final : public StandardSPS {
+public:
+    explicit ToggleUpdateSPS(const AircraftConfiguration& config)
+        : StandardSPS(config) {}
+
+    StatusCode update(const AircraftState& state) override {
+        if (fail_update.load(std::memory_order_acquire)) {
+            return StatusCode::ERROR_GENERAL;
+        }
+        (void)state;
+        return StatusCode::OK;
+    }
+
+    ControlCommands protectCommands(const ControlCommands& commands) override {
+        protect_count.fetch_add(1, std::memory_order_release);
+        ControlCommands protected_commands = commands;
+        protected_commands.elevator = 0.8;
+        return protected_commands;
+    }
+
+    StallProtectionState getState() const override {
+        return StallProtectionState::STALLED;
+    }
+
+    ProtectionStatus getProtectionStatus() const override {
+        ProtectionStatus status;
+        status.system = ProtectionSystem::STALL_PROTECTION;
+        status.active = true;
+        status.priority = ProtectionPriority::HIGH;
+        return status;
+    }
+
+    std::atomic<bool> fail_update{false};
+    std::atomic<uint32_t> protect_count{0};
 };
 
 class RecordingActuator final : public ActuatorInterface {
@@ -347,6 +386,177 @@ static AircraftState createBankAndStallProtectionState(double bank_angle) {
     sensor_status.any_airspeed_valid = true;
     sensor_status.updateAggregateStatus();
     return state;
+}
+
+TEST(FCCProtectionActuatorPathTest, SPSUpdateFailureIsIsolatedAndReportsRecovery) {
+    RecordProperty("requirements", "IR-SP-05 SR-SP-06 SR-FCC-04");
+    class ObservingFEP final : public StandardFEP {
+    public:
+        using StandardFEP::StandardFEP;
+        StatusCode notifyProtectionStatus(const ProtectionStatus& status) override {
+            if (status.system == ProtectionSystem::STALL_PROTECTION) {
+                stall_active.store(status.active);
+            }
+            return StandardFEP::notifyProtectionStatus(status);
+        }
+        std::atomic<bool> stall_active{false};
+    };
+
+    AircraftConfiguration config;
+    auto failure_annunciation =
+        std::make_shared<SPSFailureAnnunciationController>();
+    auto sps = std::make_shared<ToggleUpdateSPS>(config);
+    ASSERT_EQ(sps->setFailureAnnunciationController(failure_annunciation), StatusCode::OK);
+    ASSERT_EQ(sps->initialize(), StatusCode::OK);
+    auto fep = std::make_shared<ObservingFEP>(config);
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    auto envelope_coordinator = std::make_shared<FEPStallProtectionCoordinator>(fep, sps);
+    ASSERT_EQ(envelope_coordinator->initialize(), StatusCode::OK);
+    ASSERT_TRUE(fep->stall_active.load());
+
+    auto afd = std::make_shared<AutopilotFlightDirector>(config);
+    ASSERT_EQ(afd->initialize(), StatusCode::OK);
+    auto coordination_framework =
+        std::make_shared<CrossSystemCoordinationFramework>();
+    auto afd_sps_coordinator = createAFDSPSCoordinator(
+        afd, sps, coordination_framework);
+    ASSERT_NE(afd_sps_coordinator, nullptr);
+    ASSERT_EQ(afd_sps_coordinator->initialize(), StatusCode::SUCCESS);
+    auto connected_afd_sps_coordinator =
+        std::shared_ptr<AFDSPSCoordinationModule>(std::move(afd_sps_coordinator));
+    auto sensor_data = createAoAProtectionSample(3.0);
+    sensor_data.airspeed_knots = sensor_data.state.airspeed = 250.0;
+    ASSERT_EQ(connected_afd_sps_coordinator->coordinate(sensor_data.state), StatusCode::OK);
+    ASSERT_TRUE(connected_afd_sps_coordinator->getCurrentState().stall_protection_active);
+    sps->fail_update.store(true, std::memory_order_release);
+
+    auto display = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(display->initialize(DisplayStatusConfig{}), StatusCode::OK);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    fcc->setFEP(fep);
+    fcc->setSPS(sps);
+    fcc->setFEPStallProtectionCoordinator(envelope_coordinator);
+    fcc->setAFDSPSCoordinationModule(connected_afd_sps_coordinator);
+    fcc->setCockpitDisplayStatusInterface(display);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(sensor_data.state.altitude, sensor_data.state.heading);
+    ASSERT_EQ(fcc->setPilotInputIntegrationMode(
+                  PilotInputIntegrationMode::PILOT_ONLY), StatusCode::OK);
+
+    ControlCommands pilot_input;
+    pilot_input.elevator = -0.2;
+    pilot_input.aileron = 0.1;
+    pilot_input.valid = true;
+    ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
+    refreshAoAProtectionSample(sensor_data, std::chrono::steady_clock::now());
+    ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    const auto update_inputs = [&]() {
+        refreshAoAProtectionSample(sensor_data, std::chrono::steady_clock::now());
+        const auto pilot_status = fcc->setPilotInputs(pilot_input);
+        return pilot_status == StatusCode::OK
+            ? fcc->updateSensorData(sensor_data)
+            : pilot_status;
+    };
+
+    FCCActuatorDelivery failure_delivery;
+    DisplayStatusData failure_display;
+    const auto failure_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    do {
+        ASSERT_EQ(update_inputs(), StatusCode::OK);
+        failure_delivery = fcc->getActuatorDelivery();
+        failure_display = fcc->getCurrentDisplayStatus();
+        if (failure_delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+            failure_delivery.cycle_id != 0U &&
+            failure_annunciation->isFailureActive(
+                SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE) &&
+            !connected_afd_sps_coordinator->getCurrentState().stall_protection_active &&
+            !failure_display.stall_warning_active &&
+            !failure_display.health_status.status.bits.sps_active) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < failure_deadline);
+
+    ASSERT_EQ(failure_delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_NE(failure_delivery.actuator_path_mask, 0U);
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->isInSafeState());
+    EXPECT_FALSE(failure_display.engagement_status.status.bits.stall_warning);
+    EXPECT_FALSE(failure_display.health_status.status.bits.sps_active);
+    EXPECT_TRUE(failure_annunciation->isFailureActive(
+        SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE));
+    const auto failed_coordination = connected_afd_sps_coordinator->getCurrentState();
+    EXPECT_FALSE(fep->isProtectionActive());
+    EXPECT_FALSE(fep->stall_active.load());
+    EXPECT_TRUE(failed_coordination.sps_update_failed);
+    EXPECT_FALSE(failed_coordination.stall_protection_active);
+    EXPECT_DOUBLE_EQ(failed_coordination.sps_command_authority, 0.0);
+    EXPECT_EQ(sps->protect_count.load(std::memory_order_acquire), 0U);
+    const auto delivered_commands = fcc->getControlCommands();
+    ASSERT_TRUE(delivered_commands.valid);
+    const auto pilot_state = fcc->getPilotInputState();
+    ASSERT_TRUE(pilot_state.processed_inputs.valid);
+    EXPECT_DOUBLE_EQ(delivered_commands.elevator,
+                     pilot_state.processed_inputs.elevator);
+
+    sps->fail_update.store(false, std::memory_order_release);
+    FCCActuatorDelivery recovery_delivery;
+    DisplayStatusData recovery_display;
+    const auto recovery_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    do {
+        ASSERT_EQ(update_inputs(), StatusCode::OK);
+        recovery_delivery = fcc->getActuatorDelivery();
+        recovery_display = fcc->getCurrentDisplayStatus();
+        if (recovery_delivery.cycle_id > failure_delivery.cycle_id &&
+            recovery_delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+            sps->protect_count.load(std::memory_order_acquire) > 0U &&
+            !failure_annunciation->isFailureActive(
+                SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE) &&
+            connected_afd_sps_coordinator->getCurrentState().stall_protection_active &&
+            recovery_display.stall_warning_active &&
+            recovery_display.health_status.status.bits.sps_active) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < recovery_deadline);
+
+    ASSERT_GT(recovery_delivery.cycle_id, failure_delivery.cycle_id);
+    EXPECT_EQ(recovery_delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->isInSafeState());
+    EXPECT_FALSE(failure_annunciation->isFailureActive(
+        SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE));
+    EXPECT_TRUE(fep->stall_active.load());
+    EXPECT_FALSE(connected_afd_sps_coordinator->getCurrentState().sps_update_failed);
+    EXPECT_TRUE(connected_afd_sps_coordinator->getCurrentState().stall_protection_active);
+    EXPECT_TRUE(recovery_display.stall_warning_active);
+    EXPECT_TRUE(recovery_display.engagement_status.status.bits.stall_warning);
+    EXPECT_TRUE(recovery_display.health_status.status.bits.sps_active);
+    const auto recovered_vote = fcc->getAutopilotCommands();
+    const auto protected_commands = fcc->getControlCommands();
+    ASSERT_TRUE(recovered_vote.valid);
+    ASSERT_TRUE(protected_commands.valid);
+    EXPECT_DOUBLE_EQ(protected_commands.elevator, 0.8);
+
+    ASSERT_EQ(fcc->stop(), StatusCode::OK);
+    FCCSafetyEvent event;
+    bool failure_recorded = false;
+    bool recovery_recorded = false;
+    while (fcc->tryReadSafetyEvent(event)) {
+        failure_recorded = failure_recorded ||
+            event.code == FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE;
+        recovery_recorded = recovery_recorded ||
+            event.code == FCCSafetyEventCode::PROTECTION_UPDATE_RECOVERED;
+    }
+    EXPECT_TRUE(failure_recorded);
+    EXPECT_TRUE(recovery_recorded);
+    EXPECT_EQ(display->shutdown(), StatusCode::OK);
 }
 
 class FixedElevatorFEP final : public StandardFEP {

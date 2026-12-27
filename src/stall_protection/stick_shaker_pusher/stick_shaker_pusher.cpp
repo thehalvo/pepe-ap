@@ -59,12 +59,16 @@ StickShaker::DeviceState StickShaker::getDeviceState() const {
     const bool actuator_faulted = (hardware_required_ && !hardware_) ||
         (hardware_ && (hardware_health_ != ActuatorHealth::HEALTHY ||
                        hardware_fault_code_ != 0U || hardware_fault_latched_));
-    state.hardware_faulted = actuator_faulted || hardware_command_fault_latched_;
+    const bool controller_faulted = health_status_ == HealthStatus::FAILED;
+    state.hardware_faulted = actuator_faulted || hardware_command_fault_latched_ ||
+        controller_faulted;
     state.hardware_health = hardware_health_;
     state.fault_code = hardware_fault_code_ != 0U
         ? hardware_fault_code_
         : hardware_command_fault_code_;
-    if (state.hardware_faulted && state.hardware_health == ActuatorHealth::HEALTHY) {
+    if (state.hardware_faulted &&
+        (state.hardware_health == ActuatorHealth::HEALTHY ||
+         state.hardware_health == ActuatorHealth::UNKNOWN)) {
         state.hardware_health = ActuatorHealth::FAILED;
     }
     state.active = active_ && !actuator_faulted &&
@@ -115,23 +119,11 @@ double StickShaker::getRequestedIntensity(RequestSource source) const {
 }
 
 bool StickShaker::isActive() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (hardware_required_ && !hardware_) {
-        return false;
-    }
-    if (hardware_ && getHardwareHealth() != ActuatorHealth::HEALTHY) {
-        return false;
-    }
-    return active_;
+    return getDeviceState().active;
 }
 
 double StickShaker::getIntensity() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if ((hardware_required_ && !hardware_) ||
-        (hardware_ && getHardwareHealth() != ActuatorHealth::HEALTHY)) {
-        return 0.0;
-    }
-    return active_ ? intensity_ : 0.0;
+    return getDeviceState().intensity;
 }
 
 int StickShaker::getActivationCount() const {

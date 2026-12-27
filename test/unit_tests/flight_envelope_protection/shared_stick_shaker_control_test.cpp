@@ -155,6 +155,13 @@ public:
     }
 };
 
+class FailedHealthStickShaker final : public StickShaker {
+public:
+    void markControllerFailed() {
+        health_status_ = HealthStatus::FAILED;
+    }
+};
+
 EnvelopeLimit makeAoALimit(bool approaching, bool exceeding = false) {
     EnvelopeLimit limit{};
     limit.type = LimitType::MAX_AOA;
@@ -211,6 +218,8 @@ TEST(SharedStickShakerControlTest, KeepsRequestsThroughHardwareFaultAndRecoversF
     EXPECT_TRUE(state.hardware_faulted);
     EXPECT_EQ(state.hardware_health, ActuatorHealth::DEGRADED);
     EXPECT_EQ(state.fault_code, 0x2101U);
+    EXPECT_FALSE(control->isActive());
+    EXPECT_DOUBLE_EQ(control->getIntensity(), 0.0);
 
     hardware_view->publishHealth(ActuatorHealth::HEALTHY, 0U);
     control->update(0.02);
@@ -218,6 +227,8 @@ TEST(SharedStickShakerControlTest, KeepsRequestsThroughHardwareFaultAndRecoversF
     EXPECT_TRUE(state.active);
     EXPECT_FALSE(state.hardware_faulted);
     EXPECT_EQ(hardware_view->activation_count, 2);
+    EXPECT_TRUE(control->isActive());
+    EXPECT_DOUBLE_EQ(control->getIntensity(), 0.8);
 }
 
 TEST(SharedStickShakerControlTest, FailedCommandRemainsVisibleUntilSuccessfulRetry) {
@@ -235,6 +246,8 @@ TEST(SharedStickShakerControlTest, FailedCommandRemainsVisibleUntilSuccessfulRet
     EXPECT_EQ(state.hardware_health, ActuatorHealth::FAILED);
     EXPECT_EQ(state.fault_code, 0xF005U);
     EXPECT_FALSE(state.active);
+    EXPECT_FALSE(control->isActive());
+    EXPECT_DOUBLE_EQ(control->getIntensity(), 0.0);
 
     control->update(0.02);
     state = control->getDeviceState();
@@ -267,6 +280,8 @@ TEST(SharedStickShakerControlTest, FailedStopPreservesFeedbackAndRetries) {
     EXPECT_DOUBLE_EQ(state.intensity, 0.6);
     EXPECT_TRUE(state.hardware_faulted);
     EXPECT_EQ(state.fault_code, 0xF006U);
+    EXPECT_TRUE(control->isActive());
+    EXPECT_DOUBLE_EQ(control->getIntensity(), 0.6);
 
     hardware_view->fail_deactivation = false;
     control->update(0.02);
@@ -274,7 +289,39 @@ TEST(SharedStickShakerControlTest, FailedStopPreservesFeedbackAndRetries) {
     EXPECT_FALSE(state.active);
     EXPECT_FALSE(state.hardware_faulted);
     EXPECT_EQ(state.fault_code, 0U);
+    EXPECT_FALSE(control->isActive());
+    EXPECT_DOUBLE_EQ(control->getIntensity(), 0.0);
     EXPECT_EQ(hardware_view->deactivation_count, 2);
+}
+
+TEST(SharedStickShakerControlTest, FailedSoftwareHealthIsConsistentAcrossFEPAndSPSViews) {
+    RecordProperty("requirements", "IR-SP-03");
+    auto control = std::make_shared<FailedHealthStickShaker>();
+    ASSERT_EQ(control->setRequest(StickShaker::RequestSource::FEP, true, 0.7),
+              StatusCode::OK);
+    ASSERT_EQ(control->setRequest(StickShaker::RequestSource::SPS, true, 0.5),
+              StatusCode::OK);
+    control->markControllerFailed();
+
+    const auto device = control->getDeviceState();
+    EXPECT_TRUE(device.hardware_faulted);
+    EXPECT_EQ(device.hardware_health, ActuatorHealth::FAILED);
+    EXPECT_FALSE(device.active);
+    EXPECT_DOUBLE_EQ(device.intensity, 0.0);
+    EXPECT_FALSE(control->isActive());
+    EXPECT_DOUBLE_EQ(control->getIntensity(), 0.0);
+
+    FEPWarningCoordinator fep_coordinator(nullptr, nullptr, control.get());
+    const auto fep_state = fep_coordinator.getStickShakerState();
+    EXPECT_FALSE(fep_state.active);
+    EXPECT_EQ(fep_state.hardware_health, ActuatorHealth::FAILED);
+
+    AircraftConfiguration config;
+    StandardSPS sps(config, nullptr, control);
+    const auto sps_state = sps.getStickShakerStatus();
+    EXPECT_FALSE(sps_state.active);
+    EXPECT_TRUE(sps_state.hardware_faulted);
+    EXPECT_TRUE(sps_state.activation_failed);
 }
 
 TEST(SharedStickShakerControlTest, InstallsHealthyHardwareWithoutIdleStopAndAppliesPendingRequest) {
@@ -535,6 +582,52 @@ TEST(SharedStickShakerControlTest, SPSDestructorReleasesOnlyItsRequest) {
     EXPECT_FALSE(control->hasRequest(StickShaker::RequestSource::SPS));
     EXPECT_TRUE(control->isActive());
     EXPECT_DOUBLE_EQ(control->getIntensity(), 0.4);
+}
+
+TEST(SharedStickShakerControlTest, DisabledSPSRetriesFailedStopWithoutNewSensorData) {
+    RecordProperty("requirements", "IR-SP-03 IR-SP-04");
+    auto control = std::make_shared<StickShaker>();
+    auto hardware = makeHealthyHardware();
+    auto* motor = hardware.get();
+    ASSERT_EQ(control->installHardware(std::move(hardware)), StatusCode::OK);
+    StandardSPS sps(AircraftConfiguration{}, nullptr, control);
+    ASSERT_EQ(control->setRequest(StickShaker::RequestSource::SPS, true, 0.6),
+              StatusCode::OK);
+
+    motor->fail_deactivation = true;
+    sps.setEnabled(false);
+    EXPECT_EQ(motor->deactivation_count, 1);
+    EXPECT_TRUE(sps.getStickShakerStatus().active);
+    EXPECT_TRUE(sps.getStickShakerStatus().hardware_faulted);
+    motor->fail_deactivation = false;
+    ASSERT_EQ(sps.invalidateAoAInput(), StatusCode::OK);
+    EXPECT_EQ(motor->deactivation_count, 2);
+    EXPECT_FALSE(sps.getStickShakerStatus().active);
+    EXPECT_FALSE(sps.getStickShakerStatus().hardware_faulted);
+}
+
+TEST(SharedStickShakerControlTest, SPSDisableReleasesOnlyItsRequest) {
+    RecordProperty("requirements", "IR-SP-03 IR-SP-04");
+    auto control = std::make_shared<StickShaker>();
+    ASSERT_EQ(control->setRequest(StickShaker::RequestSource::FEP, true, 0.4),
+              StatusCode::OK);
+    ASSERT_EQ(control->setRequest(StickShaker::RequestSource::SPS, true, 0.7),
+              StatusCode::OK);
+
+    AircraftConfiguration config;
+    StandardSPS sps(config, nullptr, control);
+    sps.setEnabled(false);
+
+    const auto device = control->getDeviceState();
+    EXPECT_TRUE(device.requested[
+        static_cast<std::size_t>(StickShaker::RequestSource::FEP)]);
+    EXPECT_FALSE(device.requested[
+        static_cast<std::size_t>(StickShaker::RequestSource::SPS)]);
+    EXPECT_TRUE(device.active);
+    EXPECT_DOUBLE_EQ(device.intensity, 0.4);
+    const auto sps_state = sps.getStickShakerStatus();
+    EXPECT_TRUE(sps_state.active);
+    EXPECT_DOUBLE_EQ(sps_state.intensity, 0.4);
 }
 
 }

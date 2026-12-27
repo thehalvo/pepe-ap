@@ -31,3 +31,4 @@ target_link_libraries(fep_stall_protection_test PRIVATE
 
 # Add the test
 add_test(NAME fep_stall_protection_test COMMAND fep_stall_protection_test)
+set_tests_properties(fep_stall_protection_test PROPERTIES LABELS "IR-SP-06")

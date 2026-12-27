@@ -17,6 +17,7 @@ public:
         std::shared_ptr<StallProtectionSystem> sps);
 
     StatusCode initialize();
+    StatusCode prepareForUpdate(const AircraftState& state);
     StatusCode synchronize();
     bool isInitialized() const;
 

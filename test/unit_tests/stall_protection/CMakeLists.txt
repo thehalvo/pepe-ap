@@ -8,6 +8,7 @@ target_link_libraries(sps_test PRIVATE
 
 # Register the test
 add_test(NAME sps_test COMMAND sps_test)
+set_tests_properties(sps_test PROPERTIES LABELS "IR-SP-01;IR-SP-04")
 
 add_executable(sps_flight_data_recorder_integration_test
     sps_flight_data_recorder_test.cpp)

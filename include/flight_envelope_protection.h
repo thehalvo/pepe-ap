@@ -246,6 +246,9 @@ public:
      * @brief Check whether protection was evaluated from the requested state sample
      */
     virtual bool isProtectionStateCurrentFor(const AircraftState&) const { return false; }
+
+    virtual void setCoordinatedStallThresholds(
+        const StallProtectionThresholds&) {}
     
     /**
      * @brief Apply FEP to control commands
@@ -414,6 +417,8 @@ public:
 
     StatusCode updateFromValidatedPublication(
         const AircraftStatePublication& publication) override;
+    void setCoordinatedStallThresholds(
+        const StallProtectionThresholds& thresholds) override;
     StatusCode updateFromAirspeedBackup(const AircraftState& state) override;
     bool usesExternalPublicationUpdates() const override;
     bool isProtectionStateCurrentFor(const AircraftState& state) const override;
@@ -1010,6 +1015,7 @@ private:
     enum class RecoveryWarningAction { NONE, ACTIVATE, CLEAR };
     StatusCode updateState(const AircraftState& state);
     DynamicMargins calculateDynamicMarginsForState(const AircraftState& state);
+    void applyCoordinatedStallThresholds(DynamicEnvelopeLimits& limits) const;
     void refreshDynamicLimits(const DynamicEnvelopeLimits& dynamic_limits);
     RecoveryWarningAction updateRecoveryMonitoring(bool new_state_observed);
     void dispatchRecoveryWarning();
@@ -1042,6 +1048,7 @@ private:
     std::vector<ProtectionStatus> other_protection_systems_;
     std::unordered_map<LimitType, ProtectionStatus> protection_statuses_;
     std::unordered_map<LimitType, LimitRange> custom_limit_overrides_;
+    StallProtectionThresholds coordinated_stall_thresholds_{};
     
     // Timing measurements for certification
     std::chrono::steady_clock::time_point last_update_time_;

@@ -1509,6 +1509,9 @@ private:
 
     CycleProtection updateProtectionSystems(const AircraftState& state, uint32_t cycle_id);
     void updateAirspeedBackupProtection(uint32_t cycle_id);
+    void recordSPSUpdateResult(
+        const std::shared_ptr<StallProtectionSystem>& sps,
+        StatusCode status, uint32_t cycle_id);
 
     ControlCommands applyProtectionCommands(
         const ControlCommands& commands,
@@ -1521,7 +1524,7 @@ private:
 
     bool validateSensorReasonableness(const SensorData& sensor_data,
                                      SensorData& previous,
-                                     bool* supplied_fields_valid = nullptr);
+                                     bool* airspeed_accepted = nullptr);
     std::optional<AircraftState> directAirspeedBackupUnlocked(
         const SensorData& sample) const;
 
@@ -1771,6 +1774,7 @@ private:
     FaultDetector* fault_detector_ = nullptr;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
     std::shared_ptr<StallProtectionSystem> sps_;
+    std::atomic<bool> sps_update_failed_{false};
     std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator_;
     std::shared_ptr<AFDSPSCoordinationModule> afd_sps_coordinator_;
     std::shared_ptr<FEPStallProtectionCoordinator> fep_sps_coordinator_;

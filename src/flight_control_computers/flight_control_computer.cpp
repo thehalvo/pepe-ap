@@ -17,6 +17,7 @@
 #include "timing_validation.h"
 #include "fcc_certification_manager.h"
 #include "sensor_timing_validation.h"
+#include "sensor_sample_validation.h"
 #include "sensor_fusion_metadata.h"
 #include "control_surface_mixer.h"
 #include "control_surface_actuator_manager.h"
@@ -736,6 +737,46 @@ void copyControlLoopSensorData(const SensorData& source,
     target.gps_horizontal_accuracy_valid =
         source.gps_horizontal_accuracy_valid;
     target.fault_occurrence_time = source.fault_occurrence_time;
+}
+
+bool validSensorSignalQuality(double quality) noexcept {
+    return quality > 0.0 && quality <= 1.0;
+}
+
+void attachValidatedAoAProbes(SensorStatus& status, const SensorData& primary,
+                              const SensorData& secondary, TimePoint now) {
+    AP_REQUIREMENT_TRACE("IR-SP-01", "Deliver independent AoA readings to stall protection");
+    // Each validated bus supplies one probe in its first slot. Leave aggregate
+    // inputs without physical readings to the existing degraded estimate path.
+    if (!primary.state.sensor_status.aoa_primary_reading_available &&
+        !secondary.state.sensor_status.aoa_primary_reading_available) {
+        return;
+    }
+    const auto probes = status.physicalAoAChannels();
+    for (const auto& probe : probes) probe.clear();
+    const auto assign = [now](const SensorStatus::AoAChannel& probe, const SensorData& source) {
+        const auto& reading = source.state.sensor_status;
+        probe.sensor_id = reading.aoa_primary_sensor_id;
+        probe.timestamp = reading.aoa_primary_timestamp;
+        if (!reading.aoa_primary_reading_available ||
+            !isSensorSampleFresh(probe.timestamp, now, std::chrono::milliseconds(100)) ||
+            !std::isfinite(reading.aoa_primary_deg) ||
+            !std::isfinite(source.state.angle_of_attack) ||
+            std::abs(reading.aoa_primary_deg - source.state.angle_of_attack) > 1e-6) {
+            return;
+        }
+        probe.reading_available = true;
+        probe.value = reading.aoa_primary_deg;
+        probe.quality = std::min({clampSensorQuality(reading.aoa_primary_quality),
+                                  clampSensorQuality(source.signalQuality),
+                                  clampSensorQuality(source.fusion_metadata.quality_factor)});
+        probe.valid = source.fusion_metadata.valid && reading.aoa_primary_valid &&
+            reading.any_aoa_valid && !reading.all_aoa_invalid && probe.quality > 0.0;
+    };
+    assign(probes[0], primary);
+    assign(probes[1], secondary);
+    status.aoa_degraded = status.countValidPhysicalAoASensors() < 2;
+    status.updateAggregateStatus();
 }
 
 AircraftState makeAirspeedBackup(const SensorData& sensor_data, TimePoint airspeed_timestamp) {
@@ -1651,7 +1692,7 @@ StatusCode FlightControlComputer::updateSensorData(
         if (!evidence || data.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
             state.origin != data.origin || metadata.origin != data.origin ||
             data.timestamp != state.timestamp || !isSensorDataStructurallyValid(data) ||
-            !(data.signalQuality > 0.0 && data.signalQuality <= 1.0) ||
+            !validSensorSignalQuality(data.signalQuality) ||
             metadata.quality_factor > data.signalQuality ||
             data.airspeed_knots != state.airspeed || data.altitude_ft != state.altitude ||
             data.aoa_deg != state.angle_of_attack || data.attitude.pitch != state.attitude.pitch ||
@@ -1676,9 +1717,9 @@ StatusCode FlightControlComputer::updateSensorData(
     }
 
     const SensorData normalized_data = normalizeSensorData(data_copy);
-    bool supplied_fields_valid = false;
+    bool airspeed_accepted = false;
     const bool sensor_data_valid = validateSensorReasonableness(
-        normalized_data, previous_sensor_data_, &supplied_fields_valid);
+        normalized_data, previous_sensor_data_, &airspeed_accepted);
 
     if (!sensor_data_valid) {
         AP_FCC_ERROR(FCCErrors::INVALID_SENSOR_DATA,
@@ -1691,7 +1732,7 @@ StatusCode FlightControlComputer::updateSensorData(
         invalidateControlInputUnlocked();
         if (data.origin == SensorDataOrigin::DIRECT_SENSOR_CHANNEL) {
             // Reject the control sample and replace the warning input atomically.
-            stall_protection_backup_input_ = supplied_fields_valid && data.timestamp != TimePoint{}
+            stall_protection_backup_input_ = airspeed_accepted && data.timestamp != TimePoint{}
                 ? directAirspeedBackupUnlocked(normalized_data) : std::nullopt;
         }
         return StatusCode::ERROR_SENSOR_FAILURE;
@@ -1705,18 +1746,14 @@ StatusCode FlightControlComputer::updateSensorData(
 
 std::optional<AircraftState> FlightControlComputer::directAirspeedBackupUnlocked(
     const SensorData& sample) const {
-    AP_REQUIREMENT_TRACE("FR-SP-02", "Monitor direct airspeed during complete AoA loss");
+    AP_REQUIREMENT_TRACE("FR-SP-02", "Monitor validated speed when the direct control sample is incomplete");
     const auto& status = sample.state.sensor_status;
-    if (sample.aoa_valid || status.aoa_computed_valid ||
-        (status.aoa_primary_valid && status.aoa_primary_reading_available) ||
-        (status.aoa_secondary_valid && status.aoa_secondary_reading_available) ||
-        (status.aoa_tertiary_valid && status.aoa_tertiary_reading_available) ||
-        !sample.airspeed_valid || !status.any_airspeed_valid ||
-        !(status.airspeed_primary_valid || status.airspeed_secondary_valid ||
-          status.hasValidStandbyAirspeed()) ||
+    const bool source_available = status.airspeed_primary_valid ||
+        status.airspeed_secondary_valid || status.hasValidStandbyAirspeed();
+    if (!sample.airspeed_valid || !status.any_airspeed_valid || !source_available ||
         sample.state.origin != sample.origin || sample.fusion_metadata.origin != sample.origin ||
         sample.fusion_metadata.unresolved_disagreement ||
-        !(sample.signalQuality > 0.0 && sample.signalQuality <= 1.0) ||
+        !validSensorSignalQuality(sample.signalQuality) ||
         sample.airspeed_knots != sample.state.airspeed) {
         return std::nullopt;
     }
@@ -1746,7 +1783,12 @@ std::optional<AircraftState> FlightControlComputer::directAirspeedBackupUnlocked
             return std::nullopt;
         }
     }
-    return makeAirspeedBackup(sample, timestamp);
+    // The speed check does not qualify other fields in a rejected direct sample.
+    SensorData warning_input = sample;
+    warning_input.altitude_valid = false;
+    warning_input.rates_valid = false;
+    warning_input.attitude_valid = false;
+    return makeAirspeedBackup(warning_input, timestamp);
 }
 
 StatusCode FlightControlComputer::storeProtectedSensorChannels(
@@ -1917,7 +1959,8 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
         recordSensorRejection(StatusCode::ERROR_SENSOR_FAILURE,
                               rejected.fault_occurrence_time.value_or(rejected.timestamp));
     }
-    const auto& selected = ordered[primary_valid ? 0 : 1];
+    SensorData selected = ordered[primary_valid ? 0 : 1];
+    attachValidatedAoAProbes(selected.state.sensor_status, ordered[0], ordered[1], now);
     if (accepted_sample) *accepted_sample = selected;
     return acceptSensorInput(selected, std::move(ordered));
 }
@@ -2194,7 +2237,7 @@ StatusCode FlightControlComputer::updatePublishedAircraftState(
 
 StatusCode FlightControlComputer::updateStallProtectionBackupInput(
     const SensorData& sensor_data, TimePoint airspeed_timestamp) {
-    AP_REQUIREMENT_TRACE("DR-SP-04", "Use validated airspeed for stall warnings after AoA loss");
+    AP_REQUIREMENT_TRACE("DR-SP-04", "Provide validated airspeed for stall warnings during incomplete acquisition");
     std::unique_lock<std::mutex> update_lock(sensor_update_mutex_);
     const auto now = std::chrono::steady_clock::now();
     const auto& metadata = sensor_data.fusion_metadata;
@@ -2204,8 +2247,7 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
         !metadata.valid || metadata.contributing_sources.empty() ||
         !std::isfinite(metadata.quality_factor) || metadata.quality_factor <= 0.0 ||
         metadata.quality_factor > 1.0 ||
-        !std::isfinite(sensor_data.signalQuality) || sensor_data.signalQuality <= 0.0 ||
-        sensor_data.signalQuality > 1.0 ||
+        !validSensorSignalQuality(sensor_data.signalQuality) ||
         std::any_of(metadata.contributing_sources.begin(),
                     metadata.contributing_sources.end(),
                     [](const std::string& source_id) { return source_id.empty(); }) ||
@@ -2213,9 +2255,12 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
         return StatusCode::ERROR_INVALID_SOURCE;
     }
 
-    if (!sensor_data.airspeed_valid || sensor_data.aoa_valid ||
-        !sensor_data.state.sensor_status.all_aoa_invalid ||
-        sensor_data.state.sensor_status.any_aoa_valid ||
+    const auto& sensors = sensor_data.state.sensor_status;
+    const bool aoa_lost = !sensor_data.aoa_valid &&
+        sensors.all_aoa_invalid && !sensors.any_aoa_valid;
+    const bool incomplete = !sensor_data.altitude_valid ||
+        !sensor_data.attitude_valid || !sensor_data.rates_valid;
+    if ((!aoa_lost && !incomplete) || !sensor_data.airspeed_valid ||
         !std::isfinite(sensor_data.state.airspeed) ||
         sensor_data.state.airspeed < 40.0 || sensor_data.state.airspeed > 500.0) {
         return StatusCode::ERROR_SENSOR_FAILURE;
@@ -2247,9 +2292,11 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
             return StatusCode::ERROR_TIMING_VIOLATION;
         }
         // A previous complete sample cannot outlive a confirmed loss of both probes.
-        if (!sensor_input_rejected_) invalidateControlInputUnlocked();
+        if (aoa_lost && !sensor_input_rejected_) invalidateControlInputUnlocked();
         stall_protection_backup_input_ = backup;
-        fep = fep_;
+        if (sensor_input_rejected_ || !controlInputFresh(current_sensor_data_, now)) {
+            fep = fep_;
+        }
     }
 
     // Run FEP on validated fresh data even when the FCC loop is stopped.
@@ -2406,7 +2453,7 @@ StatusCode FlightControlComputer::updateFEPRedundantMonitoring(
 }
 
 bool FlightControlComputer::validateSensorReasonableness(
-    const SensorData& sensor_data, SensorData& previous, bool* supplied_fields_valid) {
+    const SensorData& sensor_data, SensorData& previous, bool* airspeed_accepted) {
     AP_REQUIREMENT_TRACE("SR-SIF-05", "Validate sensor data at FCC input");
 
     if (!reasonableness_bounds_) {
@@ -2443,9 +2490,9 @@ bool FlightControlComputer::validateSensorReasonableness(
     const auto state_reasonableness_decision = reasonableness_bounds_->evaluateSensorData(
         state_view, previous_state_view, dt, state_view);
     const auto& state_reasonableness_results = state_reasonableness_decision.checks;
-    if (supplied_fields_valid) {
-        *supplied_fields_valid = reasonableness_decision.accepted &&
-                                 state_reasonableness_decision.accepted;
+    if (airspeed_accepted) {
+        *airspeed_accepted = reasonableness_decision.fieldAccepted("airspeed") &&
+                             state_reasonableness_decision.fieldAccepted("airspeed");
     }
 
     total_reasonableness_checks_++;
@@ -3797,6 +3844,14 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
             code, cycle_id, static_cast<double>(static_cast<int>(status)), source});
     };
 
+    if (protection.fep && protection.sps && fep_sps_coordinator &&
+        !protection.fep->usesExternalPublicationUpdates()) {
+        const auto status = fep_sps_coordinator->prepareForUpdate(state);
+        if (status != StatusCode::OK) {
+            failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 3.0);
+        }
+    }
+
     // A failed update invalidates only that protection source for this cycle.
     if (protection.fep) {
         const auto status = protection.fep->usesExternalPublicationUpdates()
@@ -3812,8 +3867,8 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
     }
     if (protection.sps) {
         const auto status = protection.sps->update(sps_state);
+        recordSPSUpdateResult(protection.sps, status, cycle_id);
         if (status != StatusCode::OK) {
-            failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, status, 2.0);
             protection.sps.reset();
         }
     }
@@ -3824,13 +3879,48 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
             failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 1.0);
         }
     }
-    if (protection.complete && afd_sps_coordinator) {
+    if (protection.complete && protection.sps && afd_sps_coordinator) {
         const auto status = afd_sps_coordinator->coordinate(state);
         if (status != StatusCode::OK) {
             failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 2.0);
         }
     }
     return protection;
+}
+
+void FlightControlComputer::recordSPSUpdateResult(
+    const std::shared_ptr<StallProtectionSystem>& sps,
+    StatusCode status, uint32_t cycle_id) {
+    const bool failed = status != StatusCode::OK;
+    if (sps_update_failed_.load(std::memory_order_acquire) == failed) return;
+
+    std::shared_ptr<FlightEnvelopeProtection> fep;
+    std::shared_ptr<AFDSPSCoordinationModule> director;
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (sps_ != sps) return;
+        sps_update_failed_.store(failed, std::memory_order_release);
+        if (fep_sps_coordinator_) fep = fep_;
+        director = afd_sps_coordinator_;
+    }
+    sps->notifyUpdateStatus(status);
+    safety_event_recorder_.tryRecord({
+        failed ? FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE
+               : FCCSafetyEventCode::PROTECTION_UPDATE_RECOVERED,
+        cycle_id, static_cast<double>(static_cast<int>(status)), 2.0});
+    if (!failed) return;
+
+    if (director) director->invalidateSPSUpdate();
+    if (fep) {
+        ProtectionStatus inactive;
+        inactive.system = ProtectionSystem::STALL_PROTECTION;
+        const auto result = fep->notifyProtectionStatus(inactive);
+        if (result != StatusCode::OK) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
+                cycle_id, static_cast<double>(static_cast<int>(result)), 2.0});
+        }
+    }
 }
 
 void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id) {
@@ -3852,12 +3942,11 @@ void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id) {
 
     // A repeated FCC cycle cannot turn a single measurement into an airspeed trend.
     const StatusCode status = backup ? sps->update(*backup) : sps->invalidateAoAInput();
-    if (status == StatusCode::OK) {
-        if (backup) last_backup_airspeed_timestamp_ = backup->timestamp;
-    } else {
-        safety_event_recorder_.tryRecord({
-            FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, cycle_id,
-            static_cast<double>(static_cast<int>(status)), 2.0});
+    if (backup || status != StatusCode::OK) {
+        recordSPSUpdateResult(sps, status, cycle_id);
+    }
+    if (backup && status == StatusCode::OK) {
+        last_backup_airspeed_timestamp_ = backup->timestamp;
     }
 }
 
@@ -5431,7 +5520,7 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         control_state_healthy = hasHealthyControlStateUnlocked();
         fep = fep_;
         fep_status_builder = fep_display_status_builder_;
-        sps = sps_;
+        if (!sps_update_failed_.load(std::memory_order_acquire)) sps = sps_;
         display_aircraft_state = current_state_;
 
         autopilot_mode_engaged =
@@ -5658,6 +5747,7 @@ void FlightControlComputer::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep
 // Set stall protection system
 void FlightControlComputer::setSPS(std::shared_ptr<StallProtectionSystem> sps) {
     std::lock_guard<std::mutex> lock(data_mutex_);
+    if (sps_ != sps) sps_update_failed_.store(false, std::memory_order_release);
     sps_ = std::move(sps);
     if (control_law_) {
         control_law_->setSPS(sps_);

@@ -268,6 +268,18 @@ TEST(ARINC429AoASPSFlowTest, CurrentFusionSnapshotPreservesRegisteredProbeSlots)
 }
 
 TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
+    RecordProperty("requirements", "IR-SP-01 SR-SP-05");
+    ap::StandardSPS sps(ap::AircraftConfiguration{});
+    initializeSps(sps);
+    ap::FlightControlComputer fcc(50.0);
+    ap::StandardSPS direct_input_sps(ap::AircraftConfiguration{});
+    initializeSps(direct_input_sps);
+    ap::FlightControlComputer single_source_fcc(50.0);
+    ap::StandardSPS single_source_sps(ap::AircraftConfiguration{});
+    initializeSps(single_source_sps);
+    ap::DataFusionManager fusion_manager;
+    ASSERT_EQ(fusion_manager.initialize(), StatusCode::OK);
+
     auto sensor_interface = std::make_shared<SensorInterface>();
     ASSERT_EQ(ap::registerApplicationBusSensors(
                   *sensor_interface, "primary", "secondary",
@@ -312,8 +324,6 @@ TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
     ASSERT_TRUE(published);
 
     const auto published_data = sensor_interface->getSensorData();
-    ap::StandardSPS sps(ap::AircraftConfiguration{});
-    initializeSps(sps);
     ASSERT_EQ(sps.update(published_data.state), StatusCode::OK);
 
     const auto voting = sps.getAoASensorVotingResult();
@@ -346,19 +356,58 @@ TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
     const auto secondary_source = adapter.getValidatedSensorDataForSource("secondary");
     ASSERT_TRUE(primary_source.has_value());
     ASSERT_TRUE(secondary_source.has_value());
+    ASSERT_TRUE(primary_source->state.sensor_status.aoa_primary_reading_available);
+    ASSERT_TRUE(secondary_source->state.sensor_status.aoa_primary_reading_available);
+    EXPECT_EQ(primary_source->state.sensor_status.aoa_primary_sensor_id, "AOA_PROBE_A");
+    EXPECT_EQ(secondary_source->state.sensor_status.aoa_primary_sensor_id, "AOA_PROBE_B");
     EXPECT_NE(primary_source->state.sensor_status.aoa_primary_timestamp,
               ap::TimePoint{});
     EXPECT_NE(secondary_source->state.sensor_status.aoa_primary_timestamp,
               ap::TimePoint{});
-    ap::DataFusionManager fusion_manager;
-    ASSERT_EQ(fusion_manager.initialize(), StatusCode::OK);
+
+    SensorData accepted_sample;
+    ASSERT_EQ(fcc.updateRedundantSensorData(
+                  {*primary_source, *secondary_source}, &accepted_sample),
+              StatusCode::OK);
+    const auto& accepted_aoa_status = accepted_sample.state.sensor_status;
+    EXPECT_TRUE(accepted_aoa_status.aoa_primary_reading_available);
+    EXPECT_TRUE(accepted_aoa_status.aoa_secondary_reading_available);
+    EXPECT_TRUE(accepted_aoa_status.aoa_primary_valid);
+    EXPECT_TRUE(accepted_aoa_status.aoa_secondary_valid);
+    EXPECT_EQ(accepted_aoa_status.aoa_primary_sensor_id, "AOA_PROBE_A");
+    EXPECT_EQ(accepted_aoa_status.aoa_secondary_sensor_id, "AOA_PROBE_B");
+    EXPECT_DOUBLE_EQ(accepted_aoa_status.aoa_primary_deg, 0.0);
+    EXPECT_NEAR(accepted_aoa_status.aoa_secondary_deg, 1.0, 0.01);
+
+    ASSERT_EQ(direct_input_sps.update(accepted_sample.state), StatusCode::OK);
+    const auto direct_input_vote = direct_input_sps.getAoASensorVotingResult();
+    EXPECT_EQ(direct_input_vote.valid_sensor_count, 2);
+    EXPECT_TRUE(direct_input_vote.primary_contributed);
+    EXPECT_TRUE(direct_input_vote.secondary_contributed);
+
+    auto rejected_primary = *primary_source;
+    rejected_primary.fusion_metadata.valid = false;
+    rejected_primary.state.sensor_status.aoa_primary_valid = false;
+    SensorData single_source_accepted;
+    ASSERT_EQ(single_source_fcc.updateRedundantSensorData(
+                  {rejected_primary, *secondary_source}, &single_source_accepted),
+              StatusCode::OK);
+    EXPECT_FALSE(single_source_accepted.state.sensor_status.aoa_primary_valid);
+    EXPECT_TRUE(single_source_accepted.state.sensor_status.aoa_secondary_valid);
+
+    ASSERT_EQ(single_source_sps.update(single_source_accepted.state), StatusCode::OK);
+    const auto single_source_vote = single_source_sps.getAoASensorVotingResult();
+    EXPECT_EQ(single_source_vote.valid_sensor_count, 1);
+    EXPECT_FALSE(single_source_vote.primary_contributed);
+    EXPECT_TRUE(single_source_vote.secondary_contributed);
+
     std::vector<ap::DataFusionManager::SensorChannelInput> fusion_inputs(2);
     fusion_inputs[0].source_id = "primary";
-    fusion_inputs[0].physical_aoa_sensor_id = "AOA_PROBE_A";
+    fusion_inputs[0].physical_aoa_sensor_id = primary_source->state.sensor_status.aoa_primary_sensor_id;
     fusion_inputs[0].sensor_data = *primary_source;
     fusion_inputs[0].valid = true;
     fusion_inputs[1].source_id = "secondary";
-    fusion_inputs[1].physical_aoa_sensor_id = "AOA_PROBE_B";
+    fusion_inputs[1].physical_aoa_sensor_id = secondary_source->state.sensor_status.aoa_primary_sensor_id;
     fusion_inputs[1].sensor_data = *secondary_source;
     fusion_inputs[1].valid = true;
     ASSERT_EQ(fusion_manager.updateWithIndependentSources(fusion_inputs),
@@ -858,16 +907,21 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
         EXPECT_NEAR(remaining_protection.airspeed_kts,
                     sensor_interface->getSensorData().state.airspeed, 0.1);
 
-        feed(2s, 88.0, std::nullopt);
+        // Keep both ramps below the airspeed validation limit of 20 knots per second.
+        constexpr auto speed_change_time = 4s;
+        feed(speed_change_time, 88.0, std::nullopt);
         EXPECT_EQ(adapter.getComplianceStatus().total_fcc_updates, complete_updates);
         EXPECT_TRUE(sensor_interface->getSensorData().state.sensor_status.all_aoa_invalid);
         EXPECT_EQ(sps->getAoASensorVotingResult().valid_sensor_count, 0);
-        EXPECT_LT(sps->getAoAMargin(), 0.0);
+        EXPECT_LT(sps->getAoAMargin(), 0.0)
+            << "Bus airspeed " << adapter.getCurrentSensorData().sensor_data.state.airspeed
+            << ", validated airspeed " << sensor_interface->getSensorData().state.airspeed
+            << ", SPS updates " << sps->getPerformanceMetrics().at("total_updates");
         EXPECT_GE(sps->getState(), ap::StallProtectionState::STALL_WARNING);
         EXPECT_TRUE(sps->getStickShakerStatus().active);
         EXPECT_FALSE(sps->getStickPusherStatus().active);
 
-        feed(2s, initial_cruise_speed, std::nullopt);
+        feed(speed_change_time, initial_cruise_speed, std::nullopt);
         EXPECT_GT(sps->getAoAMargin(), 0.0);
         feed(350ms, initial_cruise_speed, 3.0);
         EXPECT_GT(adapter.getComplianceStatus().total_fcc_updates, complete_updates);
@@ -941,6 +995,18 @@ TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
     invalid_speed.airspeed_valid = false;
     reject_without_backup(invalid_speed);
 
+    auto invalid_attitude = sample(160.0, std::chrono::steady_clock::now(), true);
+    invalid_attitude.attitude.pitch = invalid_attitude.state.attitude.pitch = 95.0;
+    const double before_partial = updates();
+    ASSERT_EQ(fcc->updateSensorData(invalid_attitude), StatusCode::ERROR_SENSOR_FAILURE);
+    const auto deadline = std::chrono::steady_clock::now() + 200ms;
+    while (updates() == before_partial && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(2ms);
+    }
+    EXPECT_DOUBLE_EQ(updates(), before_partial + 1.0);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_NE(fcc->getActuatorDelivery().source, ap::FCCActuatorSource::CHANNEL_VOTE);
+
     const auto feed = [&](double from, double to, bool aoa_valid) {
         const auto start = std::chrono::steady_clock::now();
         const auto expected = aoa_valid ? StatusCode::OK : StatusCode::ERROR_SENSOR_FAILURE;
@@ -966,6 +1032,166 @@ TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
     EXPECT_FALSE(sps->getStickShakerStatus().active);
     EXPECT_FALSE(sps->getStickPusherStatus().active);
     EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+TEST(ARINC429AoASPSFlowTest, PartialAirspeedWarningsSurviveRejectedInertialData) {
+    RecordProperty("requirements", "IR-SP-02 DR-SP-04 SR-SP-07");
+
+    ARINC429SensorInputAdapter::Config adapter_config;
+    adapter_config.authoritative_source_priority = {"primary", "secondary"};
+    adapter_config.stale_data_timeout = 75ms;
+    ARINC429SensorInputAdapter adapter(adapter_config);
+    ASSERT_EQ(adapter.initialize(), StatusCode::OK);
+
+    auto fcc = std::make_shared<ap::FlightControlComputer>(50.0);
+    ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
+    auto sps = std::make_shared<ap::StandardSPS>(ap::AircraftConfiguration{});
+    ASSERT_NO_FATAL_FAILURE(initializeSps(*sps));
+    fcc->setSPS(sps);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->setMode(ap::AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(12000.0, 90.0);
+
+    auto sensor_interface = std::make_shared<SensorInterface>();
+    ASSERT_EQ(ap::registerApplicationBusSensors(
+                  *sensor_interface, "primary", "secondary",
+                  "AOA_PROBE_A", "AOA_PROBE_B"), StatusCode::OK);
+    ASSERT_EQ(sensor_interface->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectSensorInterface(sensor_interface), StatusCode::OK);
+    ASSERT_EQ(adapter.connectFCC(
+                  fcc, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
+              StatusCode::OK);
+
+    ARINC429Interface::Config bus_config;
+    bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+    auto primary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    auto secondary_bus = std::shared_ptr<ARINC429Interface>(
+        createARINC429Interface(bus_config));
+    ASSERT_NE(primary_bus, nullptr);
+    ASSERT_NE(secondary_bus, nullptr);
+    ASSERT_EQ(primary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(secondary_bus->initialize(), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("primary", primary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.connectARINC429Interface("secondary", secondary_bus), StatusCode::OK);
+    ASSERT_EQ(adapter.startReception(), StatusCode::OK);
+
+    const auto wait_until = [](auto&& ready) {
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ready()) return true;
+            std::this_thread::sleep_for(2ms);
+        }
+        return ready();
+    };
+    const auto transmit_airspeed = [&](double airspeed) {
+        ASSERT_EQ(primary_bus->transmitAirspeed(airspeed), StatusCode::OK);
+        ASSERT_EQ(secondary_bus->transmitAirspeed(airspeed), StatusCode::OK);
+    };
+    const auto transmit_position = [&](const std::shared_ptr<ARINC429Interface>& bus) {
+        ASSERT_EQ(bus->transmitLabel(
+                      ARINC429Label::PRESENT_POSITION_LATITUDE,
+                      ARINC429Interface::encodeFloatToARINC429(40.0F, 1000.0F)),
+                  StatusCode::OK);
+        ASSERT_EQ(bus->transmitLabel(
+                      ARINC429Label::PRESENT_POSITION_LONGITUDE,
+                      ARINC429Interface::encodeFloatToARINC429(-75.0F, 1000.0F)),
+                  StatusCode::OK);
+    };
+    const auto transmit_rejected_inertial_data = [&] {
+        ASSERT_EQ(primary_bus->transmitAttitude(200.0, 1.0, 90.0), StatusCode::OK);
+        ASSERT_EQ(secondary_bus->transmitAttitude(200.0, 1.0, 90.0), StatusCode::OK);
+    };
+
+    transmitCompleteFrame(primary_bus, 3.0, 155.0);
+    transmitCompleteFrame(secondary_bus, 3.5, 155.0);
+    ASSERT_NO_FATAL_FAILURE(transmit_position(primary_bus));
+    ASSERT_NO_FATAL_FAILURE(transmit_position(secondary_bus));
+    ASSERT_TRUE(wait_until([&] {
+        const auto acquisition = adapter.acquireForFusion();
+        return acquisition && acquisition->size() == 2;
+    }));
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    const auto expire_other_labels = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 120ms;
+        while (std::chrono::steady_clock::now() < deadline) {
+            ASSERT_NO_FATAL_FAILURE(transmit_airspeed(155.0));
+            adapter.acquireForFusion();
+            std::this_thread::sleep_for(10ms);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(expire_other_labels());
+    auto speed_only_data = sensor_interface->getSensorData();
+    EXPECT_TRUE(speed_only_data.airspeed_valid);
+    EXPECT_FALSE(speed_only_data.altitude_valid);
+    EXPECT_FALSE(speed_only_data.aoa_valid);
+    EXPECT_TRUE(speed_only_data.state.sensor_status.all_aoa_invalid);
+
+    const auto feed = [&](std::chrono::milliseconds duration,
+                          double initial_airspeed, double target_airspeed) {
+        const auto start = std::chrono::steady_clock::now();
+        do {
+            const auto now = std::chrono::steady_clock::now();
+            const double fraction = std::min(
+                1.0, std::chrono::duration<double>(now - start) / duration);
+            const double airspeed = initial_airspeed +
+                (target_airspeed - initial_airspeed) * fraction;
+            ASSERT_NO_FATAL_FAILURE(transmit_airspeed(airspeed));
+            ASSERT_NO_FATAL_FAILURE(transmit_rejected_inertial_data());
+            adapter.acquireForFusion();
+            std::this_thread::sleep_for(10ms);
+            if (fraction >= 1.0) break;
+        } while (true);
+    };
+    ASSERT_NO_FATAL_FAILURE(feed(4s, 155.0, 88.0));
+    const auto runtime_status = sensor_interface->getSensorSourceRuntimeStatus();
+    const auto find_source_status = [&](const std::string& source_id) {
+        const auto found = std::find_if(runtime_status.begin(), runtime_status.end(),
+            [&](const auto& status) { return status.source_id == source_id; });
+        return found == runtime_status.end()
+            ? SensorInterface::SensorSourceRuntimeStatus{}
+            : *found;
+    };
+    const auto air_data_status = find_source_status("ARINC429_PRIMARY_AIR_DATA");
+    const auto inertial_status = find_source_status("ARINC429_PRIMARY_INERTIAL");
+    EXPECT_FALSE(air_data_status.valid);
+    EXPECT_TRUE(air_data_status.airspeed_valid);
+    EXPECT_FALSE(inertial_status.valid);
+    EXPECT_GE(sps->getState(), ap::StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(fcc->getPublishedAircraftState());
+    EXPECT_NE(fcc->getActuatorDelivery().source,
+              ap::FCCActuatorSource::CHANNEL_VOTE);
+
+    auto invalid_speed = avionics::arinc429_utils::encodeAirspeed(88.0);
+    invalid_speed.setSSM(static_cast<uint8_t>(ARINC429SSM::FAILURE_WARNING));
+    invalid_speed.calculateParity();
+    invalid_speed.timestamp = std::chrono::steady_clock::now();
+    const auto failures_before = adapter.getLabelStatistics(
+        ARINC429Label::COMPUTED_AIRSPEED).ssm_failures.load();
+    ASSERT_EQ(primary_bus->transmitWord(invalid_speed), StatusCode::OK);
+    invalid_speed.setSSM(static_cast<uint8_t>(ARINC429SSM::NO_COMPUTED_DATA));
+    invalid_speed.calculateParity();
+    ASSERT_EQ(secondary_bus->transmitWord(invalid_speed), StatusCode::OK);
+    ASSERT_TRUE(wait_until([&] {
+        adapter.acquireForFusion();
+        return adapter.getLabelStatistics(ARINC429Label::COMPUTED_AIRSPEED)
+                   .ssm_failures.load() >= failures_before + 2 &&
+               !sensor_interface->getSensorData().airspeed_valid;
+    }));
+    const double updates_after_invalidation =
+        sps->getPerformanceMetrics().at("total_updates");
+    std::this_thread::sleep_for(120ms);
+    EXPECT_DOUBLE_EQ(sps->getPerformanceMetrics().at("total_updates"),
+                     updates_after_invalidation);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+    EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
+    EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
+    EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
 }
 
 TEST(ARINC429AoASPSFlowTest, CorrectivePusherUsesConfiguredReferenceAndMeasuredAoA) {

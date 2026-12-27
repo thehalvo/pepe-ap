@@ -1270,7 +1270,10 @@ int main(int argc, char** argv) {
             channel.sensor_data = (*acquisition)[index];
             const auto& sample = channel.sensor_data;
             if (sample.fusion_metadata.source_id != source_id) return decltype(source_inputs){};
+            const auto& probe = sample.state.sensor_status;
             channel.valid = sample.fusion_metadata.valid &&
+                probe.aoa_primary_reading_available && probe.aoa_primary_valid &&
+                probe.aoa_primary_sensor_id == channel.physical_aoa_sensor_id &&
                 AircraftStatePublisher::isFreshSensorSample(sample, now);
             source_inputs.push_back(std::move(channel));
         }
@@ -1308,6 +1311,11 @@ int main(int argc, char** argv) {
         if (!AircraftStatePublisher::isFreshForControl(
                 publication->state, publication->published_at)) {
             return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        const StatusCode threshold_status =
+            fep_sps_coordinator->prepareForUpdate(publication->state);
+        if (threshold_status != StatusCode::OK) {
+            return threshold_status;
         }
         const StatusCode fep_status =
             fep->updateFromValidatedPublication(*publication);
@@ -1709,6 +1717,11 @@ int main(int argc, char** argv) {
         const auto sensor_rate = arinc_sensor_adapter->getCurrentUpdateRateHz();
         std::cout << "FCC accepted " << sensor_rate
                   << " fresh sensor measurements in the final second." << std::endl;
+        const auto vote = standard_sps->getAoASensorVotingResult();
+        std::cout << "SPS " << (vote.voting_valid ? "accepted" : "rejected")
+                  << " the AoA vote with " << vote.valid_sensor_count << " valid probes and "
+                  << (vote.primary_contributed + vote.secondary_contributed)
+                  << " contributing buses." << std::endl;
         const auto metrics = cockpit_display_status_interface->getMetrics();
         const auto elapsed = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - display_started_at).count();
