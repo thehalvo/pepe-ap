@@ -2,6 +2,7 @@
 #include "fep_display_status_builder.h"
 #include "fep_warning_coordinator.h"
 #include "stall_protection.h"
+#include "sps_failure_annunciation.h"
 #include "warning_system.h"
 #include "external_warning_interface.h"
 #include <gtest/gtest.h>
@@ -229,6 +230,57 @@ TEST(SharedStickShakerControlTest, KeepsRequestsThroughHardwareFaultAndRecoversF
     EXPECT_EQ(hardware_view->activation_count, 2);
     EXPECT_TRUE(control->isActive());
     EXPECT_DOUBLE_EQ(control->getIntensity(), 0.8);
+}
+
+TEST(SharedStickShakerControlTest, ShakerFailurePreservesStallCalculationAndAnnunciatesRecovery) {
+    RecordProperty("requirements", "SR-SP-06 FR-SP-04");
+    auto shaker = std::make_shared<StickShaker>();
+    auto hardware = makeHealthyHardware();
+    auto* device = hardware.get();
+    ASSERT_EQ(shaker->installHardware(std::move(hardware)), StatusCode::OK);
+    StandardSPS sps(AircraftConfiguration{}, nullptr, shaker);
+    auto failures = std::make_shared<SPSFailureAnnunciationController>();
+    ASSERT_EQ(sps.setFailureAnnunciationController(failures), StatusCode::OK);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+    sps.setStallAoA(15.0);
+    sps.setWarningMargin(5.0);
+
+    AircraftState state;
+    state.airspeed = 180.0;
+    state.angle_of_attack = 12.0;
+    auto probes = state.sensor_status.physicalAoAChannels();
+    probes[0].sensor_id = "left_vane";
+    probes[1].sensor_id = "right_vane";
+    const auto update = [&]() {
+        state.timestamp = std::chrono::steady_clock::now();
+        for (const auto& probe : probes) {
+            if (probe.sensor_id.empty()) continue;
+            probe.reading_available = true;
+            probe.value = state.angle_of_attack;
+            probe.timestamp = state.timestamp;
+        }
+        return sps.update(state);
+    };
+    device->publishHealth(ActuatorHealth::FAILED, 0xF001U);
+    for (int sample = 0; sample < 3; ++sample) {
+        EXPECT_EQ(update(), StatusCode::ERROR_HARDWARE_FAILURE);
+        EXPECT_TRUE(sps.isLastUpdateFailureIsolated());
+    }
+    EXPECT_EQ(sps.getState(), StallProtectionState::STALL_WARNING);
+    EXPECT_TRUE(sps.getStickShakerStatus().activation_failed);
+    EXPECT_TRUE(failures->isFailureActive(SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE));
+    ControlCommands climb;
+    climb.valid = true;
+    climb.elevator = -0.5;
+    EXPECT_GT(sps.protectCommands(climb).elevator, climb.elevator);
+
+    device->publishHealth(ActuatorHealth::HEALTHY, 0U);
+    // The first healthy report releases the fault latch on the following cycle.
+    EXPECT_EQ(update(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_EQ(update(), StatusCode::OK);
+    EXPECT_FALSE(sps.isLastUpdateFailureIsolated());
+    EXPECT_TRUE(sps.getStickShakerStatus().active);
+    EXPECT_FALSE(failures->isFailureActive(SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE));
 }
 
 TEST(SharedStickShakerControlTest, FailedCommandRemainsVisibleUntilSuccessfulRetry) {

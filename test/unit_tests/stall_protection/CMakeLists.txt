@@ -1,5 +1,5 @@
 # Stall Protection System unit tests
-add_executable(sps_test sps_test.cpp)
+add_executable(sps_test sps_test.cpp aoa_sensor_voting_test.cpp)
 target_link_libraries(sps_test PRIVATE 
     gtest 
     gtest_main
@@ -8,7 +8,7 @@ target_link_libraries(sps_test PRIVATE
 
 # Register the test
 add_test(NAME sps_test COMMAND sps_test)
-set_tests_properties(sps_test PROPERTIES LABELS "IR-SP-01;IR-SP-04")
+set_tests_properties(sps_test PROPERTIES LABELS "IR-SP-01;IR-SP-04;SR-SP-05;SR-SP-06;SR-SP-07")
 
 add_executable(sps_flight_data_recorder_integration_test
     sps_flight_data_recorder_test.cpp)

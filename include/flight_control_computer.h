@@ -1516,7 +1516,8 @@ private:
     ControlCommands applyProtectionCommands(
         const ControlCommands& commands,
         const AircraftState& state,
-        CycleProtection& protection, uint32_t cycle_id);
+        CycleProtection& protection, uint32_t cycle_id,
+        const ControlCommands* safe_fallback = nullptr);
     ControlCommands safeActuatorCommands(
         const AircraftState& state, CycleProtection& protection, uint32_t cycle_id);
 

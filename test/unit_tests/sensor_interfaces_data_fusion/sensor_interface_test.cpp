@@ -851,6 +851,14 @@ TEST(DataFusionManagerDefaultConfigurationTest,
     auto secondary = makeIndependentInput("SECONDARY", 3.0, acquired);
     primary.physical_aoa_sensor_id = "LEFT";
     secondary.physical_aoa_sensor_id = "RIGHT";
+    for (auto* input : {&primary, &secondary}) {
+        auto& status = input->sensor_data.state.sensor_status;
+        status.aoa_primary_sensor_id = input->physical_aoa_sensor_id;
+        status.aoa_primary_reading_available = true;
+        status.aoa_primary_timestamp = acquired;
+        status.aoa_primary_deg = input->sensor_data.aoa_deg;
+        status.aoa_secondary_valid = false;
+    }
     primary.sensor_data.fusion_metadata.quality_factor = 0.75;
     secondary.sensor_data.signalQuality = 0.875;
     ASSERT_EQ(manager.updateWithIndependentSources({primary, secondary}), StatusCode::OK);

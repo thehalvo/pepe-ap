@@ -820,6 +820,13 @@ void SPSFailureAnnunciationController::initializeFailureConfigs() {
         {}
     };
 
+    auto warning_output = failure_configs_.at(SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE);
+    warning_output.mode = SPSFailureMode::SPS_WARNING_OUTPUT_FAILURE;
+    warning_output.pfd_message = "STALL WARN";
+    warning_output.eicas_message = "STALL WARNING OUTPUT";
+    warning_output.detail_message = "Stall warning delivery failed";
+    failure_configs_[warning_output.mode] = warning_output;
+
     failure_configs_[SPSFailureMode::SPS_INITIALIZATION_FAILURE] = {
         SPSFailureMode::SPS_INITIALIZATION_FAILURE,
         SPSFailureSeverity::ALERT,
@@ -1147,7 +1154,7 @@ StatusCode SPSFailureAnnunciationController::runSelfTest() {
 
     // Test 1: Verify all failure mode configurations exist
     results << "Test 1: Configuration completeness... ";
-    int total_modes = static_cast<int>(SPSFailureMode::SPS_INITIALIZATION_FAILURE) + 1;
+    int total_modes = static_cast<int>(SPSFailureMode::SPS_WARNING_OUTPUT_FAILURE) + 1;
     int configured_modes = static_cast<int>(failure_configs_.size());
     if (configured_modes >= total_modes - 1) { // -1 for NONE
         results << "PASS (" << configured_modes << " modes configured)\n";
@@ -1249,7 +1256,8 @@ std::string SPSFailureAnnunciationController::getFailureModeName(SPSFailureMode 
         {SPSFailureMode::SPS_POWER_MONITOR_FAILURE, "SPS_POWER_MONITOR_FAILURE"},
         {SPSFailureMode::SPS_COMPLETE_SYSTEM_FAILURE, "SPS_COMPLETE_SYSTEM_FAILURE"},
         {SPSFailureMode::SPS_DEGRADED_MODE_ACTIVE, "SPS_DEGRADED_MODE_ACTIVE"},
-        {SPSFailureMode::SPS_INITIALIZATION_FAILURE, "SPS_INITIALIZATION_FAILURE"}
+        {SPSFailureMode::SPS_INITIALIZATION_FAILURE, "SPS_INITIALIZATION_FAILURE"},
+        {SPSFailureMode::SPS_WARNING_OUTPUT_FAILURE, "SPS_WARNING_OUTPUT_FAILURE"}
     };
 
     auto it = names.find(mode);

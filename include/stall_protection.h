@@ -22,6 +22,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -144,6 +145,7 @@ struct AoASensorVotingResult {
     // Degraded mode indicators
     bool degraded_mode = false;          // Operating in degraded sensor mode
     int valid_sensor_count = 0;          // Number of valid sensors available
+    int agreeing_sensor_count = 0;       // Size of the unique agreeing sensor set
 
     // Timing information
     std::chrono::steady_clock::time_point voting_time;
@@ -366,6 +368,8 @@ public:
 
     // Report the latest FCC update result to the stall protection status layer.
     virtual void notifyUpdateStatus(StatusCode status) { (void)status; }
+
+    virtual bool isLastUpdateFailureIsolated() const noexcept { return false; }
     
     /**
      * @brief Apply stall protection to control commands
@@ -638,6 +642,9 @@ public:
     StatusCode update(const AircraftState& state) override;
     StatusCode invalidateAoAInput() override;
     void notifyUpdateStatus(StatusCode status) override;
+    bool isLastUpdateFailureIsolated() const noexcept override {
+        return last_update_failure_isolated_.load(std::memory_order_acquire);
+    }
 
     
     /**
@@ -1375,6 +1382,7 @@ protected:
      * @param previous_state Previous state for transition detection
      */
     void updateWarnings(StallProtectionState previous_state);
+    StatusCode deliverPendingWarnings(std::unique_lock<std::mutex>& lock);
     
     /**
      * @brief Initialize warning configurations
@@ -1414,6 +1422,10 @@ protected:
     // Warning system
     WarningSystem* warning_system_;
     bool warnings_initialized_;
+    using WarningContext = std::unordered_map<std::string, std::string>;
+    std::map<std::string, std::optional<WarningContext>> pending_warnings_;
+    bool delivering_warnings_ = false;
+    bool warning_delivery_failed_ = false;
     
     // Stall detector
     std::unique_ptr<PredictiveStallDetector> stall_detector_;
@@ -1508,6 +1520,7 @@ protected:
         TimePoint first_critical_sample{};
         TimePoint latest_sample{};
         double measured_aoa_deg = 0.0;
+        std::array<std::string, 3> contributor_sensor_ids{};
         bool timing_violation_reported = false;
     } pusher_evidence_;
 
@@ -1658,7 +1671,7 @@ private:
     friend class StandardSPSTestAccess;
 
     StatusCode releaseStickShaker();
-    StatusCode releaseDisabledDevices();
+    StatusCode releaseDisabledDevices(std::unique_lock<std::mutex>& lock);
     StatusCode activateStickShaker(const AircraftState& state,
                                    double intensity,
                                    double stall_speed);
@@ -1801,6 +1814,7 @@ private:
     std::atomic<bool> pusher_hardware_fault_latched_{false};
     std::atomic<int> shaker_monitor_failure_mode_{static_cast<int>(SPSFailureMode::NONE)};
     std::atomic<int> pusher_monitor_failure_mode_{static_cast<int>(SPSFailureMode::NONE)};
+    std::atomic<bool> last_update_failure_isolated_{false};
 
     bool aoa_degraded_mode_logged_{false};
     int aoa_degraded_sensor_count_{-1};

@@ -1281,7 +1281,8 @@ int main(int argc, char** argv) {
     };
     // The fusion task is the only writer. Pair its publication with the
     // exact bus samples used by that update before readers can consume it.
-    const auto publish_control_state = [&](const auto& inputs, const auto& acquisition) {
+    const auto publish_control_state = [&](const auto& inputs, const auto& acquisition,
+                                           bool require_startup_protection) {
         SensorData simulated_reference;
         const SensorData* accuracy_reference = nullptr;
         if (simulation_mode) {
@@ -1312,15 +1313,30 @@ int main(int argc, char** argv) {
                 publication->state, publication->published_at)) {
             return StatusCode::ERROR_TIMING_VIOLATION;
         }
-        const StatusCode threshold_status =
-            fep_sps_coordinator->prepareForUpdate(publication->state);
-        if (threshold_status != StatusCode::OK) {
-            return threshold_status;
+        StatusCode threshold_status = StatusCode::ERROR_GENERAL;
+        try {
+            threshold_status =
+                fep_sps_coordinator->prepareForUpdate(publication->state);
+        } catch (...) {
+            threshold_status = StatusCode::ERROR_GENERAL;
         }
-        const StatusCode fep_status =
-            fep->updateFromValidatedPublication(*publication);
-        if (fep_status != StatusCode::OK) {
-            return fep_status;
+        if (threshold_status != StatusCode::OK) {
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                           "FEP threshold preparation failed for a fresh publication");
+            if (require_startup_protection) return threshold_status;
+        } else {
+            StatusCode fep_status = StatusCode::ERROR_GENERAL;
+            try {
+                fep_status = fep->updateFromValidatedPublication(*publication);
+            } catch (...) {
+                fep_status = StatusCode::ERROR_GENERAL;
+            }
+            if (fep_status != StatusCode::OK) {
+                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                             "FEP update failed for a fresh publication with status " +
+                                 std::to_string(static_cast<int>(fep_status)));
+                if (require_startup_protection) return fep_status;
+            }
         }
         return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, acquisition);
     };
@@ -1336,7 +1352,7 @@ int main(int argc, char** argv) {
         }
     }
     const StatusCode initial_fusion_status = initial_fusion_inputs_fresh
-        ? publish_control_state(initial_fusion_inputs, initial_acquisition)
+        ? publish_control_state(initial_fusion_inputs, initial_acquisition, true)
         : StatusCode::ERROR_TIMING_VIOLATION;
     if (initial_fusion_status != StatusCode::OK ||
         !fcc->getPublishedAircraftState()) {
@@ -1380,7 +1396,7 @@ int main(int argc, char** argv) {
 
             last_fused_sensor_timestamp = newest_source_timestamp;
             const StatusCode fusion_status =
-                publish_control_state(source_inputs, acquisition);
+                publish_control_state(source_inputs, acquisition, false);
 
             if (fusion_status != previous_fusion_status) {
                 if (fusion_status != StatusCode::OK) {

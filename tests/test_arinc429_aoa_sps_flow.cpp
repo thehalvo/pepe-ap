@@ -410,17 +410,58 @@ TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
     fusion_inputs[1].physical_aoa_sensor_id = secondary_source->state.sensor_status.aoa_primary_sensor_id;
     fusion_inputs[1].sensor_data = *secondary_source;
     fusion_inputs[1].valid = true;
+    // Keep each probe independent of the aggregate angle carried on its bus.
+    fusion_inputs[0].sensor_data.state.sensor_status.aoa_primary_deg += 0.25;
     ASSERT_EQ(fusion_manager.updateWithIndependentSources(fusion_inputs),
               StatusCode::OK);
     const auto fused_state = fusion_manager.getFusedState();
     EXPECT_EQ(fused_state.sensor_status.aoa_primary_sensor_id, "AOA_PROBE_A");
     EXPECT_EQ(fused_state.sensor_status.aoa_secondary_sensor_id, "AOA_PROBE_B");
+    EXPECT_DOUBLE_EQ(fused_state.sensor_status.aoa_primary_deg,
+                     primary_source->state.sensor_status.aoa_primary_deg + 0.25);
+    EXPECT_DOUBLE_EQ(fused_state.sensor_status.aoa_secondary_deg,
+                     secondary_source->state.sensor_status.aoa_primary_deg);
     EXPECT_EQ(fused_state.sensor_status.aoa_primary_timestamp,
               primary_source->state.sensor_status.aoa_primary_timestamp);
     EXPECT_EQ(fused_state.sensor_status.aoa_secondary_timestamp,
               secondary_source->state.sensor_status.aoa_primary_timestamp);
     EXPECT_FALSE(fused_state.sensor_status.aoa_tertiary_valid);
     EXPECT_FALSE(fused_state.sensor_status.aoa_tertiary_reading_available);
+
+    auto aggregate_only_inputs = fusion_inputs;
+    for (auto& input : aggregate_only_inputs) {
+        input.sensor_data.state.sensor_status.aoa_primary_reading_available = false;
+    }
+    ap::DataFusionManager aggregate_only_fusion_manager;
+    ASSERT_EQ(aggregate_only_fusion_manager.initialize(), StatusCode::OK);
+    ASSERT_EQ(aggregate_only_fusion_manager.updateWithIndependentSources(
+                  aggregate_only_inputs), StatusCode::OK);
+    const auto aggregate_only_state = aggregate_only_fusion_manager.getFusedState();
+    EXPECT_FALSE(aggregate_only_state.sensor_status.aoa_primary_valid);
+    EXPECT_FALSE(aggregate_only_state.sensor_status.aoa_secondary_valid);
+    EXPECT_FALSE(aggregate_only_state.sensor_status.aoa_primary_reading_available);
+    EXPECT_FALSE(aggregate_only_state.sensor_status.aoa_secondary_reading_available);
+    EXPECT_EQ(aggregate_only_state.sensor_status.countValidPhysicalAoASensors(), 0);
+    EXPECT_TRUE(aggregate_only_state.sensor_status.aoa_computed_valid);
+    EXPECT_TRUE(aggregate_only_state.sensor_status.any_aoa_valid);
+
+    const auto verify_untraceable_angle = [&](auto inputs) {
+        ap::DataFusionManager manager;
+        ASSERT_EQ(manager.initialize(), StatusCode::OK);
+        ASSERT_EQ(manager.updateWithIndependentSources(inputs), StatusCode::OK);
+        const auto status = manager.getFusedState().sensor_status;
+        EXPECT_EQ(status.countValidPhysicalAoASensors(), 0);
+        EXPECT_FALSE(status.aoa_computed_valid);
+        EXPECT_FALSE(status.any_aoa_valid);
+    };
+    auto mismatched_identity = aggregate_only_inputs;
+    mismatched_identity[0].sensor_data.state.sensor_status.aoa_primary_sensor_id =
+        "UNREGISTERED_PROBE";
+    ASSERT_NO_FATAL_FAILURE(verify_untraceable_angle(mismatched_identity));
+    auto expired_reading = aggregate_only_inputs;
+    expired_reading[1].sensor_data.state.sensor_status.aoa_primary_timestamp =
+        std::chrono::steady_clock::now() - 1s;
+    ASSERT_NO_FATAL_FAILURE(verify_untraceable_angle(expired_reading));
 
     EXPECT_EQ(adapter.stopReception(), StatusCode::OK);
     EXPECT_EQ(primary_bus->shutdown(), StatusCode::OK);
@@ -1235,6 +1276,15 @@ TEST(ARINC429AoASPSFlowTest, CorrectivePusherAllowsConfiguredFiveDegreeBoundary)
         state.timestamp = std::chrono::steady_clock::now();
         setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", measured_aoa - 0.01);
         ASSERT_EQ(sps.update(state), StatusCode::OK);
+        EXPECT_FALSE(sps.getStickPusherStatus().active);
+
+        state.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+        setPhysicalAoAProbe(state, 0, "AOA_PROBE_A", measured_aoa);
+        ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+        ASSERT_TRUE(sps.getStickPusherStatus().active);
+        state.angle_of_attack = measured_aoa - 0.01;
+        ASSERT_NO_FATAL_FAILURE(submitTwoAoASamples(sps, state));
+        EXPECT_TRUE(sps.getStickShakerStatus().active);
         EXPECT_FALSE(sps.getStickPusherStatus().active);
     }
 }

@@ -48,6 +48,7 @@ protected:
                                              bool primary_valid = true, bool secondary_valid = true,
                                              bool tertiary_valid = true) {
         AircraftState state = createDefaultAircraftState();
+        state.timestamp = std::chrono::steady_clock::now();
         state.airspeed = 150.0;
         state.altitude = 5000.0;
         state.angle_of_attack = primary;  // Default to primary
@@ -64,6 +65,9 @@ protected:
         state.sensor_status.aoa_primary_reading_available = primary_valid;
         state.sensor_status.aoa_secondary_reading_available = secondary_valid;
         state.sensor_status.aoa_tertiary_reading_available = tertiary_valid;
+        state.sensor_status.aoa_primary_timestamp = state.timestamp;
+        state.sensor_status.aoa_secondary_timestamp = state.timestamp;
+        state.sensor_status.aoa_tertiary_timestamp = state.timestamp;
         state.sensor_status.aoa_primary_sensor_id = "AOA_PROBE_PRIMARY";
         state.sensor_status.aoa_secondary_sensor_id = "AOA_PROBE_SECONDARY";
         state.sensor_status.aoa_tertiary_sensor_id = "AOA_PROBE_TERTIARY";
@@ -119,6 +123,25 @@ TEST_F(AoASensorVotingTest, VotingWithTwoSensors) {
     EXPECT_TRUE(result.secondary_contributed);
     EXPECT_FALSE(result.tertiary_contributed);
     EXPECT_NEAR(result.voted_aoa_deg, 10.0, 0.1);
+}
+
+TEST_F(AoASensorVotingTest, NamedProbesWithoutReadingsDoNotEstablishAVote) {
+    AircraftState state = createStateWithTriplexAoA(8.0, 9.0, 10.0);
+    state.sensor_status.aoa_primary_reading_available = false;
+    state.sensor_status.aoa_secondary_reading_available = false;
+    state.sensor_status.aoa_tertiary_reading_available = false;
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const AoASensorVotingResult result = sps_->getAoASensorVotingResult();
+    EXPECT_FALSE(result.voting_valid);
+    EXPECT_EQ(result.valid_sensor_count, 0);
+    EXPECT_EQ(result.agreeing_sensor_count, 0);
+    EXPECT_FALSE(result.primary_contributed);
+    EXPECT_FALSE(result.secondary_contributed);
+    EXPECT_FALSE(result.tertiary_contributed);
+    EXPECT_TRUE(result.degraded_mode);
+    EXPECT_TRUE(std::isnan(sps_->getVotedAoA()));
 }
 
 // SR-SP-05: Test voting with single sensor (simplex fallback)
@@ -194,8 +217,7 @@ TEST_F(AoASensorVotingTest, VotedAoAUsedForStallMargin) {
     EXPECT_NEAR(voted_aoa, 10.0, 0.1);
 }
 
-// Test getVotedAoA returns fallback when voting invalid
-TEST_F(AoASensorVotingTest, GetVotedAoAFallbackWhenInvalid) {
+TEST_F(AoASensorVotingTest, GetVotedAoARemainsInvalidWithoutPhysicalVote) {
     // All sensors invalid
     AircraftState state = createStateWithTriplexAoA(0.0, 0.0, 0.0,
                                                      false, false, false);
@@ -203,9 +225,72 @@ TEST_F(AoASensorVotingTest, GetVotedAoAFallbackWhenInvalid) {
 
     sps_->update(state);
 
-    // Should fall back to single sensor value
-    double voted_aoa = sps_->getVotedAoA();
-    EXPECT_NEAR(voted_aoa, 8.0, 0.1);
+    EXPECT_TRUE(std::isnan(sps_->getVotedAoA()));
+}
+
+TEST_F(AoASensorVotingTest, ConfiguredThreeSensorQuorumRejectsATwoSensorAgreement) {
+    sps_->configureAoASensorVoting(2.0, 3, true);
+    AircraftState state = createStateWithTriplexAoA(9.0, 9.5, 15.0);
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const AoASensorVotingResult result = sps_->getAoASensorVotingResult();
+    EXPECT_FALSE(result.voting_valid);
+    EXPECT_FALSE(result.sensors_in_agreement);
+    EXPECT_EQ(result.valid_sensor_count, 3);
+    EXPECT_EQ(result.agreeing_sensor_count, 2);
+    EXPECT_DOUBLE_EQ(result.minimum_agreeing_aoa_deg, 9.0);
+    EXPECT_FALSE(sps_->hasSensorRedundancy());
+    EXPECT_TRUE(std::isnan(sps_->getVotedAoA()));
+}
+
+TEST_F(AoASensorVotingTest, FusionContractCannotBeBypassedByALowerVotingMinimum) {
+    RecordProperty("requirements", "SR-SP-05 SR-SP-07");
+    auto contract = sps_->getSensorFusionContract();
+    contract.min_aoa_sensors_required = 3;
+    ASSERT_EQ(sps_->updateSensorFusionContract(contract), StatusCode::OK);
+    sps_->configureAoASensorVoting(2.0, 2, true);
+    ASSERT_EQ(sps_->update(createStateWithTriplexAoA(16.0, 16.5, 9.0)), StatusCode::OK);
+    EXPECT_FALSE(sps_->getAoASensorVotingResult().voting_valid);
+    EXPECT_FALSE(sps_->hasSensorRedundancy());
+    EXPECT_FALSE(sps_->getStickPusherStatus().active);
+    ASSERT_EQ(sps_->update(createStateWithTriplexAoA(16.0, 16.5, 16.1)), StatusCode::OK);
+    EXPECT_TRUE(sps_->getAoASensorVotingResult().voting_valid);
+    EXPECT_TRUE(sps_->hasSensorRedundancy());
+}
+
+TEST_F(AoASensorVotingTest, NearStallVotingRejectsAnAmbiguousAgreementChain) {
+    sps_->configureAoASensorVoting(2.0, 2, true);
+    AircraftState state = createStateWithTriplexAoA(12.0, 14.0, 16.0);
+    state.angle_of_attack = 12.0;
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const AoASensorVotingResult result = sps_->getAoASensorVotingResult();
+    EXPECT_FALSE(result.voting_valid);
+    EXPECT_FALSE(result.sensors_in_agreement);
+    EXPECT_EQ(result.valid_sensor_count, 3);
+    EXPECT_EQ(result.agreeing_sensor_count, 0);
+    EXPECT_TRUE(std::isnan(result.minimum_agreeing_aoa_deg));
+    EXPECT_TRUE(std::isnan(sps_->getVotedAoA()));
+}
+
+TEST_F(AoASensorVotingTest, NearStallVotingUsesConfiguredAgreementTolerance) {
+    sps_->configureAoASensorVoting(1.0, 2, true);
+    AircraftState state = createStateWithTriplexAoA(12.0, 13.5, 14.5);
+    state.angle_of_attack = 12.0;
+
+    ASSERT_EQ(sps_->update(state), StatusCode::OK);
+
+    const AoASensorVotingResult result = sps_->getAoASensorVotingResult();
+    EXPECT_TRUE(result.voting_valid);
+    EXPECT_FALSE(result.sensors_in_agreement);
+    EXPECT_EQ(result.agreeing_sensor_count, 2);
+    EXPECT_FALSE(result.primary_contributed);
+    EXPECT_TRUE(result.secondary_contributed);
+    EXPECT_TRUE(result.tertiary_contributed);
+    EXPECT_DOUBLE_EQ(result.minimum_agreeing_aoa_deg, 13.5);
+    EXPECT_DOUBLE_EQ(result.voted_aoa_deg, 14.5);
 }
 
 // Test getAoASensorVotingConfidence
@@ -304,7 +389,7 @@ TEST_F(AoASensorVotingTest, IdentifiesRejectedSensor) {
 
     EXPECT_FALSE(result.rejected_sensor.empty());
     // The outlier (tertiary) should be identified
-    EXPECT_EQ(result.rejected_sensor, "AOA_TERTIARY");
+    EXPECT_EQ(result.rejected_sensor, state.sensor_status.aoa_tertiary_sensor_id);
 }
 
 // Test voting algorithm selection

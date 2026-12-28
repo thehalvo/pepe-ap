@@ -1,6 +1,7 @@
 #include "data_fusion.h"
 #include "sensor_disagreement_limits.h"
 #include "sensor_fusion_metadata.h"
+#include "sensor_sample_validation.h"
 #include "sensor_coordinate_transform.h"
 #include "sensor_voting_algorithms.h"
 #include "arinc429_aircraft_configuration_codec.h"
@@ -141,6 +142,9 @@ void applyBusSensorStatus(
     auto& status = state.sensor_status;
     const auto probes = status.physicalAoAChannels();
     for (const auto& probe : probes) probe.clear();
+    status.aoa_computed_valid = false;
+    bool aggregate_aoa_available = true;
+    const auto now = std::chrono::steady_clock::now();
     const auto assign = [&](size_t index, bool& airspeed_valid, double& speed,
                             double& airspeed_quality) {
         const auto& source = *sources[index];
@@ -156,17 +160,26 @@ void applyBusSensorStatus(
         }
         const auto& probe = probes[index];
         probe.sensor_id = source.physical_aoa_sensor_id;
-        if (quality > 0.0 && data.aoa_valid && health.any_aoa_valid &&
-            !health.all_aoa_invalid && data.state.angle_of_attack >= -20.0 &&
-            data.state.angle_of_attack <= 30.0) {
-            probe.valid = true;
-            probe.reading_available = true;
-            probe.value = data.state.angle_of_attack;
-            probe.quality = quality;
-            // Each validated bus supplies one probe before the physical slots are assigned.
-            probe.timestamp = health.aoa_primary_reading_available &&
-                              health.aoa_primary_timestamp != ap::TimePoint{}
-                ? health.aoa_primary_timestamp : data.timestamp;
+        probe.timestamp = health.aoa_primary_timestamp;
+        const bool current_probe = !probe.sensor_id.empty() &&
+            health.aoa_primary_sensor_id == probe.sensor_id &&
+            ap::isSensorSampleFresh(probe.timestamp, now,
+                                    ap::AircraftStatePublisher::maximum_control_state_age);
+        const bool aoa_accepted = current_probe && quality > 0.0 && data.aoa_valid &&
+            health.any_aoa_valid && !health.all_aoa_invalid;
+        probe.reading_available = accepted[index] && current_probe &&
+            health.aoa_primary_reading_available && std::isfinite(health.aoa_primary_deg);
+        if (probe.reading_available) {
+            probe.value = health.aoa_primary_deg;
+            probe.quality = std::min(quality, ap::clampSensorQuality(health.aoa_primary_quality));
+            probe.valid = aoa_accepted && health.aoa_primary_valid && probe.quality > 0.0 &&
+                probe.value >= -20.0 && probe.value <= 30.0;
+        }
+        // A computed angle includes every accepted bus. Each must be traceable.
+        if (accepted[index]) {
+            aggregate_aoa_available = aggregate_aoa_available && aoa_accepted &&
+                !health.aoa_primary_reading_available && std::isfinite(data.state.angle_of_attack) &&
+                data.state.angle_of_attack >= -20.0 && data.state.angle_of_attack <= 30.0;
         }
         airspeed_valid = quality > 0.0 && data.airspeed_valid && health.any_airspeed_valid &&
                          std::isfinite(data.state.airspeed);
@@ -181,6 +194,12 @@ void applyBusSensorStatus(
     status.airspeed_standby_installed = false;
     status.airspeed_standby_valid = false;
     status.airspeed_standby_kts = std::numeric_limits<double>::quiet_NaN();
+    if (status.countValidPhysicalAoASensors() == 0 && aggregate_aoa_available &&
+        std::isfinite(state.angle_of_attack) && state.angle_of_attack >= -20.0 &&
+        state.angle_of_attack <= 30.0) {
+        status.aoa_computed_valid = true;
+        status.aoa_computed_deg = state.angle_of_attack;
+    }
     status.aoa_degraded = status.countValidPhysicalAoASensors() < 2;
     status.airspeed_degraded = status.airspeed_degraded ||
                               !status.airspeed_primary_valid || !status.airspeed_secondary_valid;

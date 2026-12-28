@@ -43,6 +43,7 @@
 #include <chrono>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -641,6 +642,76 @@ TEST_F(StallProtectionTest, StallWarning) {
     EXPECT_DOUBLE_EQ(protected_cmds.throttle, original_cmds.throttle);
 }
 
+TEST_F(StallProtectionTest, WarningDeliveryFailureDoesNotCancelProtectionAndIsRetried) {
+    RecordProperty("requirements", "FR-SP-04 FR-SP-07 FR-SP-08 SR-SP-06");
+    class FailingWarningOutput final : public StandardWarningSystem {
+    public:
+        StatusCode activateWarning(const std::string& id,
+                                  const std::unordered_map<std::string, std::string>&) override {
+            if (id != "STALL_WARNING") return StatusCode::OK;
+            ++attempts;
+            if (attempts == 1) throw std::runtime_error("Warning output unavailable");
+            if (attempts == 2) return StatusCode::ERROR_HARDWARE_FAILURE;
+            return StatusCode::OK;
+        }
+        int attempts = 0;
+    } warnings;
+    ASSERT_EQ(warnings.initialize(), StatusCode::OK);
+    StandardSPS isolated_sps(config_, &warnings);
+    auto failures = std::make_shared<SPSFailureAnnunciationController>();
+    ASSERT_EQ(isolated_sps.setFailureAnnunciationController(failures), StatusCode::OK);
+    ASSERT_EQ(isolated_sps.initialize(), StatusCode::OK);
+    isolated_sps.setStallAoA(15.0);
+    isolated_sps.setWarningMargin(5.0);
+    for (const auto status : {StatusCode::ERROR_GENERAL, StatusCode::ERROR_HARDWARE_FAILURE}) {
+        EXPECT_EQ(isolated_sps.update(createHighAoAState(13.0)), status);
+        EXPECT_TRUE(isolated_sps.isLastUpdateFailureIsolated());
+        EXPECT_TRUE(isolated_sps.getStickShakerStatus().active);
+        EXPECT_TRUE(failures->isFailureActive(SPSFailureMode::SPS_WARNING_OUTPUT_FAILURE));
+        EXPECT_GT(isolated_sps.protectCommands(createClimbCommands()).elevator,
+                  createClimbCommands().elevator);
+    }
+    EXPECT_EQ(isolated_sps.update(createHighAoAState(13.0)), StatusCode::OK);
+    EXPECT_EQ(warnings.attempts, 3);
+    EXPECT_FALSE(isolated_sps.isLastUpdateFailureIsolated());
+    EXPECT_FALSE(failures->isFailureActive(SPSFailureMode::SPS_WARNING_OUTPUT_FAILURE));
+}
+
+TEST_F(StallProtectionTest, DisableDuringWarningDeliveryWithdrawsTheOutstandingRequest) {
+    RecordProperty("requirements", "FR-SP-07 FR-SP-08 SR-SP-06");
+    class WarningOutput final : public StandardWarningSystem {
+    public:
+        StatusCode activateWarning(const std::string& id,
+                                  const std::unordered_map<std::string, std::string>&) override {
+            if (id != "STALL_WARNING") return StatusCode::OK;
+            ++activations;
+            EXPECT_EQ(protection->getState(), StallProtectionState::STALL_WARNING);
+            protection->setEnabled(false);
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
+        StatusCode deactivateWarning(const std::string& id) override {
+            if (id == "STALL_WARNING") ++releases;
+            return StatusCode::OK;
+        }
+        StandardSPS* protection = nullptr;
+        int activations = 0;
+        int releases = 0;
+    } warnings;
+    ASSERT_EQ(warnings.initialize(), StatusCode::OK);
+    StandardSPS protection(config_, &warnings);
+    warnings.protection = &protection;
+    ASSERT_EQ(protection.initialize(), StatusCode::OK);
+    protection.setStallAoA(15.0);
+    protection.setWarningMargin(5.0);
+    EXPECT_EQ(protection.update(createHighAoAState(13.0)), StatusCode::OK);
+    EXPECT_FALSE(protection.isEnabled());
+    EXPECT_FALSE(protection.getStickShakerStatus().active);
+    EXPECT_EQ(warnings.releases, 1);
+    EXPECT_EQ(protection.update(createHighAoAState(13.0)), StatusCode::OK);
+    EXPECT_EQ(warnings.activations, 1);
+    EXPECT_EQ(warnings.releases, 1);
+}
+
 TEST_F(StallProtectionTest, ShakerSpeedMarginUsesCurrentStallSpeedEstimate) {
     ASSERT_NE(dynamic_cast<StandardSPS*>(sps.get()), nullptr);
 
@@ -890,6 +961,147 @@ TEST_F(StallProtectionTest, BothProbeStreamsMustSustainCriticalAoA) {
     EXPECT_TRUE(sps->getStickPusherStatus().active);
 }
 
+TEST_F(StallProtectionTest, PusherRequiresEveryAgreeingProbeAboveDynamicCriticalAoA) {
+    RecordProperty("requirements", "PR-SP-03 SR-SP-07");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+    standard_sps->setStallAoA(15.0);
+
+    auto state = createHighAoAState(14.0);
+    state.center_of_gravity_pct = 45.0;
+    auto& sensors = state.sensor_status;
+    const auto submit = [&](double primary, double secondary) {
+        const auto timestamp = std::chrono::steady_clock::now();
+        state.timestamp = timestamp;
+        sensors.aoa_primary_timestamp = timestamp;
+        sensors.aoa_secondary_timestamp = timestamp;
+        sensors.aoa_primary_deg = primary;
+        sensors.aoa_secondary_deg = secondary;
+        return sps->update(state);
+    };
+
+    ASSERT_EQ(submit(14.0, 12.5), StatusCode::OK);
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(submit(14.0, 12.5), StatusCode::OK);
+
+    const auto vote = standard_sps->getAoASensorVotingResult();
+    ASSERT_TRUE(vote.voting_valid);
+    ASSERT_TRUE(vote.primary_contributed);
+    ASSERT_TRUE(vote.secondary_contributed);
+    EXPECT_DOUBLE_EQ(vote.minimum_agreeing_aoa_deg, 12.5);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_DOUBLE_EQ(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
+}
+
+TEST_F(StallProtectionTest, LowAuthoritativeAoADoesNotPermitPusherFromHigherProbes) {
+    RecordProperty("requirements", "PR-SP-03 SR-SP-07");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+    standard_sps->setStallAoA(15.0);
+
+    auto state = createHighAoAState(13.5);
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    auto& sensors = state.sensor_status;
+    const auto submit = [&] {
+        const auto timestamp = std::chrono::steady_clock::now();
+        state.timestamp = timestamp;
+        sensors.aoa_primary_timestamp = timestamp;
+        sensors.aoa_secondary_timestamp = timestamp;
+        sensors.aoa_primary_deg = 16.0;
+        sensors.aoa_secondary_deg = 16.0;
+        return sps->update(state);
+    };
+
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALL_PROTECTION);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_DOUBLE_EQ(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
+}
+
+TEST_F(StallProtectionTest, ExchangedProbeContributorsDoNotShareSustainedEvidence) {
+    RecordProperty("requirements", "PR-SP-03 SR-SP-05 SR-SP-07");
+    auto state = createHighAoAState(18.0);
+    auto& sensors = state.sensor_status;
+    sensors.aoa_tertiary_valid = true;
+    sensors.aoa_tertiary_reading_available = true;
+    sensors.aoa_tertiary_sensor_id = "TEST_AOA_TERTIARY";
+    sensors.aoa_tertiary_quality = 1.0;
+
+    const auto submit = [&](double primary, double secondary, double tertiary) {
+        const auto timestamp = std::chrono::steady_clock::now();
+        state.timestamp = timestamp;
+        sensors.aoa_primary_timestamp = timestamp;
+        sensors.aoa_secondary_timestamp = timestamp;
+        sensors.aoa_tertiary_timestamp = timestamp;
+        sensors.aoa_primary_deg = primary;
+        sensors.aoa_secondary_deg = secondary;
+        sensors.aoa_tertiary_deg = tertiary;
+        return sps->update(state);
+    };
+
+    ASSERT_EQ(submit(18.0, 18.0, 8.0), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(submit(18.0, 8.0, 18.0), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(submit(8.0, 18.0, 18.0), StatusCode::OK);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ASSERT_EQ(submit(8.0, 18.0, 18.0), StatusCode::OK);
+    EXPECT_TRUE(sps->getStickPusherStatus().active);
+}
+
+TEST_F(StallProtectionTest, SyntheticAndAirspeedOnlyAoAKeepWarningsWithoutPusher) {
+    RecordProperty("requirements", "DR-SP-04 SR-SP-07");
+    auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
+    ASSERT_NE(standard_sps, nullptr);
+    standard_sps->setStallAoA(15.0);
+
+    auto synthetic_state = createHighAoAState(18.0);
+    synthetic_state.sensor_status.aoa_primary_valid = false;
+    synthetic_state.sensor_status.aoa_secondary_valid = false;
+    synthetic_state.sensor_status.aoa_primary_reading_available = false;
+    synthetic_state.sensor_status.aoa_secondary_reading_available = false;
+    synthetic_state.sensor_status.aoa_computed_valid = true;
+    synthetic_state.sensor_status.aoa_computed_deg = 18.0;
+    synthetic_state.sensor_status.any_aoa_valid = true;
+    synthetic_state.sensor_status.all_aoa_invalid = false;
+    ASSERT_EQ(sps->update(synthetic_state), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    synthetic_state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(sps->update(synthetic_state), StatusCode::OK);
+    EXPECT_EQ(sps->getState(), StallProtectionState::STALLED);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_LE(sps->protectCommands(createClimbCommands()).elevator, 0.0);
+
+    auto airspeed_state = createNormalAircraftState();
+    airspeed_state.sensor_status.aoa_primary_valid = false;
+    airspeed_state.sensor_status.aoa_secondary_valid = false;
+    airspeed_state.sensor_status.aoa_primary_reading_available = false;
+    airspeed_state.sensor_status.aoa_secondary_reading_available = false;
+    airspeed_state.sensor_status.aoa_computed_valid = false;
+    airspeed_state.sensor_status.any_aoa_valid = false;
+    airspeed_state.sensor_status.all_aoa_invalid = true;
+    airspeed_state.airspeed = 50.0;
+    ASSERT_EQ(sps->update(airspeed_state), StatusCode::OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    airspeed_state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(sps->update(airspeed_state), StatusCode::OK);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_LE(sps->protectCommands(createNeutralCommands()).elevator, 0.0);
+}
+
 TEST_F(StallProtectionTest, LostInputReleasesPusherAndRequiresNewCriticalMeasurements) {
     RecordProperty("requirements", "PR-SP-03 PR-SP-05 SR-SP-07");
     auto state = createHighAoAState(18.0);
@@ -1122,12 +1334,16 @@ TEST_F(StallProtectionTest, DisableRetriesFailedPusherReleaseAndKeepsFEPShakerDe
         SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
     EXPECT_EQ(standard_sps->update(createNormalAircraftState()),
               StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_TRUE(standard_sps->isLastUpdateFailureIsolated());
+    EXPECT_TRUE(standard_sps->isLastUpdateFailureIsolated());
     EXPECT_EQ(hardware_view->deactivation_count, 3);
     EXPECT_EQ(hardware_view->activation_count, 1);
     EXPECT_TRUE(failure_annunciation->isFailureActive(
         SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE));
 
     EXPECT_EQ(standard_sps->invalidateAoAInput(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_TRUE(standard_sps->isLastUpdateFailureIsolated());
+    EXPECT_TRUE(standard_sps->isLastUpdateFailureIsolated());
     EXPECT_EQ(hardware_view->deactivation_count, 4);
     EXPECT_EQ(hardware_view->activation_count, 1);
 

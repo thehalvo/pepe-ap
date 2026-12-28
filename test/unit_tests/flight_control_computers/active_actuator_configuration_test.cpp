@@ -892,15 +892,13 @@ protected:
             sample.state.sensor_status.any_aoa_valid = true;
             sample.state.sensor_status.any_airspeed_valid = true;
             sample.state.sensor_status.aoa_primary_valid = true;
-            sample.state.sensor_status.aoa_secondary_valid = true;
+            sample.state.sensor_status.aoa_secondary_valid = false;
             sample.state.sensor_status.airspeed_primary_valid = true;
             sample.state.sensor_status.airspeed_secondary_valid = true;
-            sample.state.sensor_status.aoa_primary_sensor_id = "left_vane";
-            sample.state.sensor_status.aoa_secondary_sensor_id = "right_vane";
+            sample.state.sensor_status.aoa_primary_sensor_id = i == 0 ? "left_vane" : "right_vane";
             sample.state.sensor_status.aoa_primary_reading_available = true;
-            sample.state.sensor_status.aoa_secondary_reading_available = true;
-            sample.state.sensor_status.aoa_primary_deg = 2.0;
-            sample.state.sensor_status.aoa_secondary_deg = 2.0;
+            sample.state.sensor_status.aoa_secondary_reading_available = false;
+            sample.state.sensor_status.aoa_primary_deg = sample.aoa_deg;
         }
 
         architecture = std::make_shared<MultiFCCHardwareArchitecture>(2);
@@ -931,6 +929,7 @@ protected:
             input.timestamp = input.state.timestamp = now -
                 (i == 0 ? std::chrono::milliseconds(1) : std::chrono::milliseconds(0));
             input.fusion_metadata.fusion_time = input.timestamp;
+            input.state.sensor_status.aoa_primary_timestamp = input.timestamp;
         }
         const auto fusion_status = fusion.updateWithIndependentSources({
             {"disagreement_sensor0", inputs[0], true, "left_vane"},

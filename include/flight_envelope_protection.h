@@ -173,6 +173,7 @@ struct FEPCommandDecision {
     FEPInterventionDeliveryToken delivery{};
     std::vector<EnvelopeLimit> limits;
     bool enabled = false;
+    ProtectionStatus highest_non_bank_priority{};
 };
 
 struct FEPInterventionTimingEvidence {

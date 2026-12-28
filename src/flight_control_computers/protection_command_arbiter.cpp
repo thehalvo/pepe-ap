@@ -60,8 +60,10 @@ bool commandsDiffer(const ControlCommands& left, const ControlCommands& right) {
 
 ProtectionAuthority getFEPAuthority(const FEPCommandDecision& decision) {
     ProtectionAuthority authority;
-    authority.status = decision.highest_priority;
-    authority.reported_active = decision.highest_priority.active;
+    // A bank limit has no authority over the elevator or throttle.
+    authority.status = decision.highest_priority.system == ProtectionSystem::BANK_ANGLE_PROTECTION
+        ? decision.highest_non_bank_priority : decision.highest_priority;
+    authority.reported_active = authority.status.active;
     const auto active = [&](LimitType type) {
         return (decision.active_limits & interventionLimitBit(type)) != 0U;
     };
@@ -174,13 +176,17 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     const double base_aileron = result.commands.aileron;
     ControlCommands fep_commands = result.commands;
     FEPCommandDecision decision;
-    const bool coordinator_matches_fep = fep_coordinator &&
-        (!fep || fep_coordinator->isConfiguredFor(fep));
-    if (coordinator_matches_fep) {
-        fep_commands = fep_coordinator->coordinate(fep_commands, state, &decision);
-    } else if (fep) {
-        decision = fep->evaluateCommand(fep_commands);
-        fep_commands = decision.commands;
+    try {
+        const bool coordinator_matches_fep = fep_coordinator &&
+            (!fep || fep_coordinator->isConfiguredFor(fep));
+        if (coordinator_matches_fep) {
+            fep_commands = fep_coordinator->coordinate(fep_commands, state, &decision);
+        } else if (fep) {
+            decision = fep->evaluateCommand(fep_commands);
+            fep_commands = decision.commands;
+        }
+    } catch (...) {
+        return failSafeResult(ProtectionCommandSource::FLIGHT_ENVELOPE);
     }
     auto fep_authority = getFEPAuthority(decision);
 
@@ -202,8 +208,12 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     ControlCommands sps_commands = sps_input;
     ProtectionAuthority sps_authority;
     if (sps) {
-        sps_commands = sps->protectCommands(sps_input);
-        sps_authority.status = sps->getProtectionStatus();
+        try {
+            sps_commands = sps->protectCommands(sps_input);
+            sps_authority.status = sps->getProtectionStatus();
+        } catch (...) {
+            return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
+        }
         sps_authority.reported_active = sps_authority.status.active;
     }
 
@@ -219,7 +229,10 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         const bool sps_reverses_fep =
             (fep_aileron > 0.0 && sps_aileron < 0.0) ||
             (fep_aileron < 0.0 && sps_aileron > 0.0);
-        sps_commands.aileron = sps_reverses_fep
+        const bool sps_neutralizes_active_bank_command =
+            fep_authority.bank_limit_active && fep_aileron != 0.0 &&
+            sps_aileron == 0.0;
+        sps_commands.aileron = (sps_reverses_fep || sps_neutralizes_active_bank_command)
             ? fep_aileron
             : std::clamp(sps_aileron,
                          std::min(0.0, fep_aileron),
@@ -249,8 +262,13 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
             const double sps_input_value = sps_input.*field;
             const bool fep_changed_field = fep_value != base_value;
             const bool sps_changed_field = sps_value != sps_input_value;
-            const bool sps_input_includes_fep =
-                field == &ControlCommands::aileron && fep_aileron_changed;
+            // The stall limiter has already acted on the bounded bank command.
+            if (field == &ControlCommands::aileron) {
+                result.commands.aileron = sps_value;
+                selected_fep = selected_fep || fep_aileron_changed;
+                selected_sps = selected_sps || sps_changed_field;
+                continue;
+            }
 
             if (field == &ControlCommands::elevator &&
                 fep_pitch_down_recovery_command &&
@@ -278,7 +296,6 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
                 } else if (prefer_sps) {
                     result.commands.*field = sps_value;
                     selected_sps = true;
-                    selected_fep = selected_fep || sps_input_includes_fep;
                 } else {
                     result.commands.*field = fep_value;
                     selected_fep = true;
@@ -300,7 +317,8 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     } else if (selected_fep) {
         result.source = ProtectionCommandSource::FLIGHT_ENVELOPE;
     }
-    result.protection_active = fep_authority.status.active ||
+    result.protection_active = fep_authority.bank_limit_active ||
+                               fep_authority.status.active ||
                                sps_authority.status.active;
     if (!commandsAreFinite(result.commands)) {
         return failSafeResult();

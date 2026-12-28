@@ -31,10 +31,6 @@ std::string aoaSensorIdentity(const std::string& sensor_id) {
     return sensor_id.empty() ? kUnknownAoASensorId : sensor_id;
 }
 
-bool hasDistinctValidPhysicalAoASensors(const SensorStatus& status) {
-    return status.countValidPhysicalAoASensors() > 1;
-}
-
 }
 
 StandardSPS::StandardSPS(const AircraftConfiguration& config, WarningSystem* warning_system,
@@ -311,6 +307,8 @@ StatusCode StandardSPS::initialize() {
     last_pusher_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     last_update_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     total_update_count_ = 0;
+    pending_warnings_.clear();
+    warning_delivery_failed_ = false;
     warning_activation_count_ = 0;
     pusher_activation_count_ = 0;
     if (!stick_shaker_controller_) {
@@ -456,13 +454,20 @@ StatusCode StandardSPS::initialize() {
 }
 
 StatusCode StandardSPS::update(const AircraftState& input_state) {
+    last_update_failure_isolated_.store(false, std::memory_order_release);
     // Start comprehensive timing validation per DO-178C Section 5.2
     VALIDATE_FCC_TIMING("StandardSPS", "update");
     auto timingValidator = TimingValidation::getInstance().createValidator("StandardSPS", "update");
 
     StatusCode annunciation_update_status = StatusCode::OK;
     if (failure_annunciation_controller_) {
-        annunciation_update_status = failure_annunciation_controller_->update(0.02);
+        try {
+            annunciation_update_status = failure_annunciation_controller_->update(0.02);
+        } catch (...) {
+            annunciation_update_status = StatusCode::ERROR_GENERAL;
+            AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                         "SPS failure annunciation update failed unexpectedly");
+        }
     }
 
     const bool published_state_is_authoritative =
@@ -470,54 +475,25 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     AircraftState validated_state = input_state;
     auto& validated_aoa_status = validated_state.sensor_status;
     const auto aoa_sample_time = std::chrono::steady_clock::now();
+    bool channel_supplied = false;
+    bool channel_declared = false;
     for (const auto& channel : validated_aoa_status.physicalAoAChannels()) {
-        if (!isFreshSPSSensorTimestamp(channel.timestamp, aoa_sample_time,
+        channel_supplied = channel_supplied || channel.reading_available;
+        channel_declared = channel_declared || channel.valid;
+        if (!channel.reading_available ||
+            !isFreshSPSSensorTimestamp(channel.timestamp, aoa_sample_time,
                                        sensor_fusion_contract_.max_data_age_ms)) {
             channel.valid = false;
             channel.reading_available = false;
         }
     }
-    const bool has_explicit_aoa_reading =
-        validated_aoa_status.aoa_primary_reading_available ||
-        validated_aoa_status.aoa_secondary_reading_available ||
-        validated_aoa_status.aoa_tertiary_reading_available;
-
-    if (has_explicit_aoa_reading) {
-        validated_aoa_status.aoa_primary_valid =
-            validated_aoa_status.aoa_primary_valid &&
-            validated_aoa_status.aoa_primary_reading_available;
-        validated_aoa_status.aoa_secondary_valid =
-            validated_aoa_status.aoa_secondary_valid &&
-            validated_aoa_status.aoa_secondary_reading_available;
-        validated_aoa_status.aoa_tertiary_valid =
-            validated_aoa_status.aoa_tertiary_valid &&
-            validated_aoa_status.aoa_tertiary_reading_available;
-    } else {
-        const int declared_physical_aoa_count =
-            static_cast<int>(validated_aoa_status.aoa_primary_valid) +
-            static_cast<int>(validated_aoa_status.aoa_secondary_valid) +
-            static_cast<int>(validated_aoa_status.aoa_tertiary_valid);
-
-        if (declared_physical_aoa_count > 1 &&
-            !hasDistinctValidPhysicalAoASensors(validated_aoa_status)) {
-            // Legacy state inputs without channel availability metadata cannot
-            // establish that their channel values came from independent probes.
-            // Keep their aggregate AoA as a degraded estimate instead of voting
-            // identical or stale values as separate physical sensors.
-            validated_aoa_status.aoa_primary_valid = false;
-            validated_aoa_status.aoa_secondary_valid = false;
-            validated_aoa_status.aoa_tertiary_valid = false;
-
-            if (!validated_aoa_status.aoa_computed_valid &&
-                validated_aoa_status.any_aoa_valid &&
-                std::isfinite(validated_state.angle_of_attack) &&
-                validated_state.angle_of_attack >= -20.0 &&
-                validated_state.angle_of_attack <= 40.0) {
-                validated_aoa_status.aoa_computed_valid = true;
-                validated_aoa_status.aoa_computed_deg =
-                    validated_state.angle_of_attack;
-            }
-        }
+    // An aggregate input can support warnings. Do not replace expired probe samples.
+    if (!channel_supplied && channel_declared && !validated_aoa_status.aoa_computed_valid &&
+        validated_aoa_status.any_aoa_valid && !validated_aoa_status.all_aoa_invalid &&
+        std::isfinite(validated_state.angle_of_attack) &&
+        validated_state.angle_of_attack >= -20.0 && validated_state.angle_of_attack <= 40.0) {
+        validated_aoa_status.aoa_computed_valid = true;
+        validated_aoa_status.aoa_computed_deg = validated_state.angle_of_attack;
     }
     validated_aoa_status.updateAggregateStatus();
     if (published_state_is_authoritative) {
@@ -653,7 +629,9 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     timingValidator.recordPhase("stall_protection_start");
     
     if (!enabled_) {
-        const StatusCode release_status = releaseDisabledDevices();
+        const StatusCode release_status = releaseDisabledDevices(lock);
+        last_update_failure_isolated_.store(
+            release_status != StatusCode::OK, std::memory_order_release);
         last_update_time_ms_ = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - update_start_time).count();
         return release_status;
@@ -682,6 +660,8 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         state.sensor_status.aoa_primary_valid ||
         state.sensor_status.aoa_secondary_valid ||
         state.sensor_status.aoa_tertiary_valid;
+    const bool disagreement_was_active = aoa_voting_result_.max_disagreement_deg >
+        aoa_voting_config_.disagreement_threshold_deg * 2.0;
     if (has_valid_physical_aoa_sensor) {
         aoa_voting_result_ = performAoASensorVoting(state);
 
@@ -709,6 +689,11 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         aoa_voting_result_.fault_description = "No valid physical AoA sensors";
         aoa_degraded_mode_logged_ = true;
         aoa_degraded_sensor_count_ = 0;
+    }
+
+    if (disagreement_was_active && warning_system_ && warnings_initialized_ &&
+        aoa_voting_result_.max_disagreement_deg <= aoa_voting_config_.disagreement_threshold_deg * 2.0) {
+        pending_warnings_["AOA_SENSOR_DISAGREE"] = std::nullopt;
     }
 
     const bool legacy_voted_aoa_usable =
@@ -995,14 +980,14 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
                 context["airspeed"] = std::to_string(state.airspeed);
                 context["angle_of_attack"] = std::to_string(state.angle_of_attack);
                 
-                warning_system_->activateWarning("STALL_PREDICTED", context);
+                pending_warnings_["STALL_PREDICTED"] = std::move(context);
             }
         } else {
             std::cout << "Stall Protection: PREDICTIVE STALL WARNING CLEARED" << std::endl;
             
             // Clear predictive stall warning
             if (warning_system_ && warnings_initialized_) {
-                warning_system_->deactivateWarning("STALL_PREDICTED");
+                pending_warnings_["STALL_PREDICTED"] = std::nullopt;
             }
         }
     }
@@ -1012,7 +997,19 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     // Update stick shaker and pusher with timing validation per Section 5.2
     const bool shaker_was_active = stick_shaker_.active;
     auto warning_start = std::chrono::steady_clock::now();
-    StatusCode actuator_command_status = updateStickShaker(state);
+    StatusCode actuator_command_status = StatusCode::OK;
+    try {
+        actuator_command_status = updateStickShaker(state);
+    } catch (...) {
+        actuator_command_status = StatusCode::ERROR_HARDWARE_FAILURE;
+        stick_shaker_.last_activation_status = actuator_command_status;
+        stick_shaker_.activation_failed = true;
+        reportSPSFailure(
+            SPSFailureMode::STICK_SHAKER_MOTOR_FAILURE,
+            "Stick shaker update raised an exception.");
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                     "Stick shaker update failed unexpectedly");
+    }
     auto warning_time = std::chrono::steady_clock::now() - warning_start;
     double warningTimeMs = std::chrono::duration<double, std::milli>(warning_time).count();
     last_warning_time_ms_ = warningTimeMs;
@@ -1023,7 +1020,20 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     const bool pusher_was_active = stick_pusher_.active;
     auto pusher_start = std::chrono::steady_clock::now();
 
-    const StatusCode pusher_command_status = updateStickPusher(state);
+    StatusCode pusher_command_status = StatusCode::OK;
+    try {
+        pusher_command_status = updateStickPusher(state);
+    } catch (...) {
+        pusher_command_status = StatusCode::ERROR_HARDWARE_FAILURE;
+        stick_pusher_.last_activation_status = pusher_command_status;
+        stick_pusher_.activation_failed = true;
+        pusher_deactivation_pending_.store(true, std::memory_order_release);
+        reportSPSFailure(
+            SPSFailureMode::STICK_PUSHER_ACTUATOR_FAILURE,
+            "Stick pusher update raised an exception.");
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                     "Stick pusher update failed unexpectedly");
+    }
     if (actuator_command_status == StatusCode::OK &&
         pusher_command_status != StatusCode::OK) {
         actuator_command_status = pusher_command_status;
@@ -1072,6 +1082,11 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     const StallProtectionState recorded_state = state_;
     const double recorded_aoa_margin = filtered_aoa_margin_;
     SPSFlightDataRecorderIntegration* recorder = fdr_integration_.get();
+    const auto shaker_status = stick_shaker_.activation_failed
+        ? stick_shaker_.last_activation_status : StatusCode::OK;
+    const auto pusher_status = stick_pusher_.activation_failed
+        ? stick_pusher_.last_activation_status : StatusCode::OK;
+    const auto warning_status = deliverPendingWarnings(lock);
     lock.unlock();
 
     // DR-SP-03: Record stall protection telemetry to FDR
@@ -1095,27 +1110,24 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         }
     }
 
-    if (actuator_command_status != StatusCode::OK) {
-        return actuator_command_status;
-    }
     const int shaker_health = shaker_hardware_health_.load();
     const int pusher_health = pusher_hardware_health_.load();
-    if (shaker_hardware_fault_latched_.load() ||
-        pusher_hardware_fault_latched_.load() ||
+    const bool shaker_faulted = shaker_hardware_fault_latched_.load() ||
         shaker_health == static_cast<int>(ActuatorHealth::DEGRADED) ||
-        shaker_health == static_cast<int>(ActuatorHealth::FAILED) ||
+        shaker_health == static_cast<int>(ActuatorHealth::FAILED);
+    const bool pusher_faulted = pusher_hardware_fault_latched_.load() ||
         pusher_health == static_cast<int>(ActuatorHealth::DEGRADED) ||
-        pusher_health == static_cast<int>(ActuatorHealth::FAILED)) {
-        return StatusCode::ERROR_HARDWARE_FAILURE;
+        pusher_health == static_cast<int>(ActuatorHealth::FAILED);
+    StatusCode status = actuator_command_status;
+    if (status == StatusCode::OK && (shaker_faulted || pusher_faulted)) {
+        status = StatusCode::ERROR_HARDWARE_FAILURE;
     }
-    if (annunciation_update_status != StatusCode::OK) {
-        return annunciation_update_status;
-    }
-    return stick_shaker_.activation_failed
-        ? stick_shaker_.last_activation_status
-        : stick_pusher_.activation_failed
-            ? stick_pusher_.last_activation_status
-            : StatusCode::OK;
+    if (status == StatusCode::OK) status = annunciation_update_status;
+    if (status == StatusCode::OK) status = warning_status;
+    if (status == StatusCode::OK) status = shaker_status;
+    if (status == StatusCode::OK) status = pusher_status;
+    last_update_failure_isolated_.store(status != StatusCode::OK, std::memory_order_release);
+    return status;
 }
 
 ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
@@ -1340,7 +1352,7 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
 }
 
 void StandardSPS::setEnabled(bool enabled) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     enabled_ = enabled;
     
     if (!enabled_) {
@@ -1349,21 +1361,24 @@ void StandardSPS::setEnabled(bool enabled) {
         state_ = StallProtectionState::NORMAL;
         predicted_stall_ = false;
         pusher_evidence_ = {};
-        releaseDisabledDevices();
         updateProtectionStatus();
         updateAutopilotCoordination();
         if (previous_state != StallProtectionState::NORMAL) updateWarnings(previous_state);
         if (predicted && warning_system_ && warnings_initialized_) {
-            warning_system_->deactivateWarning("STALL_PREDICTED");
+            pending_warnings_["STALL_PREDICTED"] = std::nullopt;
         }
+        releaseDisabledDevices(lock);
     }
 }
 
-StatusCode StandardSPS::releaseDisabledDevices() {
+StatusCode StandardSPS::releaseDisabledDevices(std::unique_lock<std::mutex>& lock) {
     AP_REQUIREMENT_TRACE("IR-SP-04", "Release both devices when stall protection is disabled");
     const auto shaker_status = releaseStickShaker();
     const auto pusher_status = updateStickPusher(current_state_);
-    return shaker_status != StatusCode::OK ? shaker_status : pusher_status;
+    for (auto& request : pending_warnings_) request.second.reset();
+    const auto warning_status = deliverPendingWarnings(lock);
+    if (shaker_status != StatusCode::OK) return shaker_status;
+    return pusher_status != StatusCode::OK ? pusher_status : warning_status;
 }
 
 bool StandardSPS::isEnabled() const {
@@ -1545,6 +1560,11 @@ double StandardSPS::calculateAoAMargin(const AircraftState& state) const {
 bool StandardSPS::hasCorrectiveAoAAuthority() const {
     const double measured = aoa_voting_result_.minimum_agreeing_aoa_deg;
     const double configured_stall_aoa = current_config_data_.stall_aoa_deg;
+    if (current_state_.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+        (!std::isfinite(current_state_.angle_of_attack) ||
+         configured_stall_aoa - current_state_.angle_of_attack > NUISANCE_AOA_MARGIN_DEG)) {
+        return false;
+    }
     return !airspeed_backup_state_.active &&
            hasValidMeasuredAircraftConfiguration(current_state_, aircraft_config_.stall_params) &&
            std::isfinite(measured) && std::isfinite(configured_stall_aoa) &&
@@ -1799,8 +1819,14 @@ bool StandardSPS::validateStickShakerMargin(double airspeed, double stall_speed)
 }
 
 StatusCode StandardSPS::invalidateAoAInput() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!enabled_) return releaseDisabledDevices();
+    last_update_failure_isolated_.store(false, std::memory_order_release);
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!enabled_) {
+        const StatusCode status = releaseDisabledDevices(lock);
+        last_update_failure_isolated_.store(
+            status != StatusCode::OK, std::memory_order_release);
+        return status;
+    }
     pusher_evidence_ = {};
     if (autopilot_coordination_state_.override_active) {
         updateAutopilotCoordination();
@@ -1809,7 +1835,10 @@ StatusCode StandardSPS::invalidateAoAInput() {
         return StatusCode::OK;
     }
     if (aoa_reduction_tracker_) aoa_reduction_tracker_->invalidateRate();
-    return updateStickPusher(current_state_);
+    const StatusCode status = updateStickPusher(current_state_);
+    last_update_failure_isolated_.store(
+        status != StatusCode::OK, std::memory_order_release);
+    return status;
 }
 
 StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
@@ -2208,47 +2237,70 @@ StatusCode StandardSPS::initializeWarnings() {
     airspeed_backup_config.coordinates_with = {"STALL_WARNING", "FEP_ENVELOPE_PROTECTION"};
     airspeed_backup_config.dal_b_required = true;
 
-    // Register the warnings with the warning system
-    StatusCode status;
-    
-    status = warning_system_->registerWarning(approaching_config);
-    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-        return status;
-    }
-    
-    status = warning_system_->registerWarning(warning_config);
-    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-        return status;
-    }
-    
-    status = warning_system_->registerWarning(protection_config);
-    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-        return status;
-    }
-    
-    status = warning_system_->registerWarning(stalled_config);
-    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-        return status;
-    }
-    
-    status = warning_system_->registerWarning(predicted_config);
-    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-        return status;
-    }
+    auto disagreement_config = aoa_failed_config;
+    disagreement_config.id = "AOA_SENSOR_DISAGREE";
+    disagreement_config.message = "AOA SENSOR DISAGREEMENT";
+    auto pitch_rate_config = predicted_config;
+    pitch_rate_config.id = "PITCH_RATE_TREND_WARNING";
+    pitch_rate_config.message = "PITCH RATE STALL WARNING";
 
-    // DR-SP-04: Register airspeed backup warnings
-    status = warning_system_->registerWarning(aoa_failed_config);
-    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-        return status;
-    }
-
-    status = warning_system_->registerWarning(airspeed_backup_config);
-    if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) {
-        return status;
+    for (const auto* config : {&approaching_config, &warning_config, &protection_config,
+                               &stalled_config, &predicted_config, &aoa_failed_config,
+                               &airspeed_backup_config, &disagreement_config, &pitch_rate_config}) {
+        const auto status = warning_system_->registerWarning(*config);
+        if (status != StatusCode::OK && status != StatusCode::ALREADY_EXISTS) return status;
     }
 
     warnings_initialized_ = true;
     return StatusCode::OK;
+}
+
+StatusCode StandardSPS::deliverPendingWarnings(std::unique_lock<std::mutex>& lock) {
+    if (pending_warnings_.empty() || delivering_warnings_) return StatusCode::OK;
+    delivering_warnings_ = true;
+    decltype(pending_warnings_) requests;
+    requests.swap(pending_warnings_);
+    StatusCode result = StatusCode::OK;
+    while (!requests.empty()) {
+        auto request = requests.extract(requests.begin());
+        const auto& id = request.key();
+        auto& context = request.mapped();
+        if (pending_warnings_.count(id)) continue;
+        if (!enabled_) context.reset();
+        const auto deliver = [&] {
+            // Warning callbacks can read SPS status or disable protection.
+            lock.unlock();
+            StatusCode status;
+            try {
+                status = context ? warning_system_->activateWarning(id, *context)
+                                 : warning_system_->deactivateWarning(id);
+            } catch (...) {
+                status = StatusCode::ERROR_GENERAL;
+            }
+            lock.lock();
+            return status;
+        };
+        auto status = deliver();
+        if (context && !enabled_) {
+            pending_warnings_.erase(id);
+            context.reset();
+            status = deliver();
+        }
+        // A newer transition supersedes a failed request for the same warning.
+        if (status != StatusCode::OK && pending_warnings_.insert(std::move(request)).inserted) {
+            result = status;
+        }
+    }
+    delivering_warnings_ = false;
+    const bool failed = result != StatusCode::OK;
+    if (failed && !warning_delivery_failed_) {
+        reportSPSFailure(SPSFailureMode::SPS_WARNING_OUTPUT_FAILURE,
+                         "Stall warning output failed for " + pending_warnings_.begin()->first);
+    } else if (!failed && warning_delivery_failed_) {
+        clearSPSFailure(SPSFailureMode::SPS_WARNING_OUTPUT_FAILURE);
+    }
+    warning_delivery_failed_ = failed;
+    return result;
 }
 
 void StandardSPS::updateWarnings(StallProtectionState previous_state) {
@@ -2259,19 +2311,19 @@ void StandardSPS::updateWarnings(StallProtectionState previous_state) {
     // Deactivate the previous state's warning
     switch (previous_state) {
         case StallProtectionState::APPROACHING_STALL:
-            warning_system_->deactivateWarning("STALL_APPROACHING");
+            pending_warnings_["STALL_APPROACHING"] = std::nullopt;
             break;
             
         case StallProtectionState::STALL_WARNING:
-            warning_system_->deactivateWarning("STALL_WARNING");
+            pending_warnings_["STALL_WARNING"] = std::nullopt;
             break;
             
         case StallProtectionState::STALL_PROTECTION:
-            warning_system_->deactivateWarning("STALL_PROTECTION");
+            pending_warnings_["STALL_PROTECTION"] = std::nullopt;
             break;
             
         case StallProtectionState::STALLED:
-            warning_system_->deactivateWarning("AIRCRAFT_STALLED");
+            pending_warnings_["AIRCRAFT_STALLED"] = std::nullopt;
             break;
             
         case StallProtectionState::NORMAL:
@@ -2288,19 +2340,19 @@ void StandardSPS::updateWarnings(StallProtectionState previous_state) {
     // Activate the current state's warning
     switch (state_) {
         case StallProtectionState::APPROACHING_STALL:
-            warning_system_->activateWarning("STALL_APPROACHING", context);
+            pending_warnings_["STALL_APPROACHING"] = std::move(context);
             break;
             
         case StallProtectionState::STALL_WARNING:
-            warning_system_->activateWarning("STALL_WARNING", context);
+            pending_warnings_["STALL_WARNING"] = std::move(context);
             break;
             
         case StallProtectionState::STALL_PROTECTION:
-            warning_system_->activateWarning("STALL_PROTECTION", context);
+            pending_warnings_["STALL_PROTECTION"] = std::move(context);
             break;
             
         case StallProtectionState::STALLED:
-            warning_system_->activateWarning("AIRCRAFT_STALLED", context);
+            pending_warnings_["AIRCRAFT_STALLED"] = std::move(context);
             break;
             
         case StallProtectionState::NORMAL:
@@ -2605,33 +2657,51 @@ void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
     const auto& state = current_state_;
     const double max_age_ms = sensor_fusion_contract_.max_data_age_ms;
     const auto& vote = aoa_voting_result_;
-    // Warning voting may select the highest probe. A rejected outlier
-    // cannot establish a critical exceedance or drive the rate controller.
-    const double measured = vote.sensors_in_agreement
-        ? vote.voted_aoa_deg : vote.minimum_agreeing_aoa_deg;
+
+    const auto channels = current_state_.sensor_status.physicalAoAChannels();
+    const std::array<bool, 3> contributors = {
+        vote.primary_contributed,
+        vote.secondary_contributed,
+        vote.tertiary_contributed};
+    const auto contributor_count = std::count(contributors.begin(), contributors.end(), true);
+    const double measured = vote.minimum_agreeing_aoa_deg;
     if (!std::isfinite(critical_aoa) ||
         !vote.voting_valid || !std::isfinite(vote.confidence) || vote.confidence < 0.7 ||
-        !std::isfinite(measured) || measured < critical_aoa ||
+        contributor_count < std::max(2, aoa_voting_config_.min_sensors_required) ||
+        measured < critical_aoa ||
+        (state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+         state.angle_of_attack < critical_aoa) ||
         !hasCorrectiveAoAAuthority()) {
         pilot_override_detected_ = false;
         pusher_evidence_ = {};
         return;
     }
 
-    // The common observation interval starts at the newest initial reading
-    // and ends at the oldest current reading. A single probe cannot advance it.
-    const auto& sensors = state.sensor_status;
+    // Only the common observation interval of the same probes counts as sustained.
     TimePoint sample = TimePoint::max();
     TimePoint newest{};
-    const auto include = [&](TimePoint time) {
-        sample = std::min(sample, time);
-        newest = std::max(newest, time);
-    };
-    if (vote.primary_contributed) include(sensors.aoa_primary_timestamp);
-    if (vote.secondary_contributed) include(sensors.aoa_secondary_timestamp);
-    if (vote.tertiary_contributed) include(sensors.aoa_tertiary_timestamp);
-    if (sample == TimePoint{} || !isFreshSPSSensorTimestamp(sample, now, max_age_ms) ||
-        sample < pusher_evidence_.latest_sample) {
+    bool contributors_changed = false;
+    for (size_t index = 0; index < contributors.size(); ++index) {
+        const auto& previous_id = pusher_evidence_.contributor_sensor_ids[index];
+        if (!contributors[index]) {
+            if (!previous_id.empty()) contributors_changed = true;
+            continue;
+        }
+        const auto& channel = channels[index];
+        if (!channel.valid || !channel.reading_available ||
+            channel.sensor_id.empty() || channel.timestamp == TimePoint{} ||
+            !isFreshSPSSensorTimestamp(channel.timestamp, now, max_age_ms)) {
+            pilot_override_detected_ = false;
+            pusher_evidence_ = {};
+            return;
+        }
+        if (previous_id != channel.sensor_id) contributors_changed = true;
+        sample = std::min(sample, channel.timestamp);
+        newest = std::max(newest, channel.timestamp);
+    }
+    if (contributors_changed) {
+        pusher_evidence_ = {};
+    } else if (sample < pusher_evidence_.latest_sample) {
         pilot_override_detected_ = false;
         pusher_evidence_ = {};
         return;
@@ -2662,6 +2732,12 @@ void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
         !isFreshSPSSensorTimestamp(pusher_evidence_.latest_sample, sample, max_age_ms)) {
         pusher_evidence_ = {};
         pusher_evidence_.first_critical_sample = newest;
+        for (size_t index = 0; index < contributors.size(); ++index) {
+            if (contributors[index]) {
+                pusher_evidence_.contributor_sensor_ids[index] =
+                    channels[index].sensor_id;
+            }
+        }
     }
     pusher_evidence_.latest_sample = sample;
     pusher_evidence_.measured_aoa_deg = measured;
@@ -3434,28 +3510,38 @@ void StandardSPS::reportSPSFailure(SPSFailureMode mode,
         return;
     }
 
-    if (failure_annunciation_controller_->isFailureActive(mode)) {
-        return;
-    }
+    try {
+        if (failure_annunciation_controller_->isFailureActive(mode)) {
+            return;
+        }
 
-    const StatusCode status =
-        failure_annunciation_controller_->reportFailure(mode, 1.0, detail);
-    if (status != StatusCode::OK) {
+        const StatusCode status =
+            failure_annunciation_controller_->reportFailure(mode, 1.0, detail);
+        if (status == StatusCode::OK) return;
         AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
                      "Failed to report SPS failure to the crew annunciation controller");
+    } catch (...) {
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                     "SPS crew annunciation failed unexpectedly");
     }
 }
 
 void StandardSPS::clearSPSFailure(SPSFailureMode mode) {
-    if (!failure_annunciation_controller_ || mode == SPSFailureMode::NONE ||
-        !failure_annunciation_controller_->isFailureActive(mode)) {
+    if (!failure_annunciation_controller_ || mode == SPSFailureMode::NONE) {
         return;
     }
 
-    const StatusCode status = failure_annunciation_controller_->clearFailure(mode);
-    if (status != StatusCode::OK && status != StatusCode::NOT_FOUND) {
+    try {
+        if (!failure_annunciation_controller_->isFailureActive(mode)) {
+            return;
+        }
+        const StatusCode status = failure_annunciation_controller_->clearFailure(mode);
+        if (status == StatusCode::OK || status == StatusCode::NOT_FOUND) return;
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
                       "Failed to clear recovered SPS failure annunciation");
+    } catch (...) {
+        AP_LOG_WARNING(Subsystem::STALL_PROTECTION,
+                       "SPS failure annunciation clear failed unexpectedly");
     }
 }
 
@@ -3650,7 +3736,7 @@ void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state,
             std::unordered_map<std::string, std::string> context;
             context["reason"] = "No usable AoA source";
             context["backup_mode"] = "airspeed_degradation";
-            warning_system_->activateWarning("AOA_SENSORS_FAILED", context);
+            pending_warnings_["AOA_SENSORS_FAILED"] = std::move(context);
         }
     } else if (!aoa_value_unavailable && airspeed_backup_state_.active) {
         // Exiting airspeed backup mode - AOA sensors recovered
@@ -3665,8 +3751,8 @@ void StandardSPS::updateAirspeedBackupWarning(const AircraftState& state,
 
         // Deactivate warning
         if (warning_system_ && warnings_initialized_) {
-            warning_system_->deactivateWarning("AOA_SENSORS_FAILED");
-            warning_system_->deactivateWarning("AIRSPEED_BACKUP_STALL_WARNING");
+            pending_warnings_["AOA_SENSORS_FAILED"] = std::nullopt;
+            pending_warnings_["AIRSPEED_BACKUP_STALL_WARNING"] = std::nullopt;
         }
     }
 
@@ -3865,7 +3951,7 @@ bool StandardSPS::evaluateAirspeedBackupWarning(const AircraftState& state) {
             context["margin_kts"] = std::to_string(result.estimated_margin_kts);
             context["time_to_stall"] = std::to_string(result.time_to_estimated_stall);
             context["confidence"] = std::to_string(result.confidence);
-            warning_system_->activateWarning("AIRSPEED_BACKUP_STALL_WARNING", context);
+            pending_warnings_["AIRSPEED_BACKUP_STALL_WARNING"] = std::move(context);
         }
 
         // Also activate stick shaker if margin is critical
@@ -3885,7 +3971,7 @@ bool StandardSPS::evaluateAirspeedBackupWarning(const AircraftState& state) {
         std::cout << "DR-SP-04: Airspeed backup stall warning cleared" << std::endl;
 
         if (warning_system_ && warnings_initialized_) {
-            warning_system_->deactivateWarning("AIRSPEED_BACKUP_STALL_WARNING");
+            pending_warnings_["AIRSPEED_BACKUP_STALL_WARNING"] = std::nullopt;
         }
     }
 
@@ -4023,7 +4109,7 @@ void StandardSPS::updatePitchRateTrendMonitor(const AircraftState& state) {
         pitch_rate_trend_monitor_.acceleration_warning = false;
         pitch_rate_trend_monitor_.warning_duration_sec = 0.0;
         if (warning_was_active && warning_system_ && warnings_initialized_) {
-            warning_system_->deactivateWarning("PITCH_RATE_TREND_WARNING");
+            pending_warnings_["PITCH_RATE_TREND_WARNING"] = std::nullopt;
         }
         return;
     }
@@ -4121,7 +4207,7 @@ void StandardSPS::updatePitchRateTrendMonitor(const AircraftState& state) {
                 std::to_string(pitch_rate_trend_monitor_.pitch_rate_trend);
             context["peak_pitch_rate"] =
                 std::to_string(pitch_rate_trend_monitor_.peak_pitch_rate);
-            warning_system_->activateWarning("PITCH_RATE_TREND_WARNING", context);
+            pending_warnings_["PITCH_RATE_TREND_WARNING"] = std::move(context);
         }
 
     } else if (!new_trend_warning && pitch_rate_trend_monitor_.trend_warning_active) {
@@ -4135,7 +4221,7 @@ void StandardSPS::updatePitchRateTrendMonitor(const AircraftState& state) {
                   << warning_duration << " seconds" << std::endl;
 
         if (warning_system_ && warnings_initialized_) {
-            warning_system_->deactivateWarning("PITCH_RATE_TREND_WARNING");
+            pending_warnings_["PITCH_RATE_TREND_WARNING"] = std::nullopt;
         }
     }
 
@@ -4358,10 +4444,7 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
     AoASensorVotingResult result;
     result.voting_time = voting_start;
 
-    const AircraftState& normalized_state = state;
-
-    // Build sensor measurements from aircraft state
-    std::vector<SensorMeasurement> measurements = buildAoASensorMeasurements(normalized_state);
+    auto measurements = buildAoASensorMeasurements(state);
 
     // Count valid sensors
     result.valid_sensor_count = 0;
@@ -4371,25 +4454,11 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
         }
     }
 
-    // Check minimum sensor requirement
-    if (result.valid_sensor_count < aoa_voting_config_.min_sensors_required) {
+    if (result.valid_sensor_count == 0) {
         result.voting_valid = false;
         result.degraded_mode = true;
         result.confidence = 0.0;
         result.fault_description = "Insufficient valid AoA sensors for voting";
-
-        // Report the physical channel used for the degraded estimate.
-        for (size_t index = 0; index < measurements.size(); ++index) {
-            const auto& m = measurements[index];
-            if (m.is_valid && m.health != SensorHealth::FAILED) {
-                result.voted_aoa_deg = m.value;
-                result.confidence = 0.5;  // Reduced confidence for single sensor
-                result.primary_contributed = index == 0;
-                result.secondary_contributed = index == 1;
-                result.tertiary_contributed = index == 2;
-                break;
-            }
-        }
 
         auto voting_end = std::chrono::steady_clock::now();
         result.voting_duration_us = std::chrono::duration<double, std::micro>(
@@ -4398,68 +4467,63 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
         return result;
     }
 
-    // Determine if near stall condition for conservative voting
-    bool near_stall = isNearStallCondition(normalized_state);
-
-    // Perform voting using SensorVotingAlgorithms
-    SensorVotingAlgorithms::VotingResult voting_result;
-
-    if (aoa_sensor_voter_ && !near_stall && result.valid_sensor_count == 2) {
-        // A pair has no third probe to resolve a disagreement. Compare angles in degrees.
-        voting_result = aoa_sensor_voter_->adaptiveVoting(
-            measurements, RedundancyLevel::DUPLEX, aoa_voting_config_.disagreement_threshold_deg);
-    } else if (aoa_sensor_voter_) {
-        // Use specialized AoA voting which selects most conservative value near stall
-        voting_result = SpecializedSensorVoting::aoaVoting(measurements, near_stall);
-    } else {
-        // Fallback: Simple median or average
-        double sum = 0.0;
-        int count = 0;
-        for (const auto& m : measurements) {
-            if (m.is_valid && m.health != SensorHealth::FAILED) {
-                sum += m.value;
-                count++;
-            }
-        }
-        voting_result.voted_value = (count > 0) ? sum / count : 0.0;
-        voting_result.confidence = (count >= 2) ? 0.8 : 0.5;
-    }
-
-    // Populate result
-    result.voted_aoa_deg = voting_result.voted_value;
-    result.confidence = voting_result.confidence;
-    result.voting_valid = (result.confidence >= 0.5);
-    result.algorithm_used = voting_result.algorithm_used;
-    result.degraded_mode = (result.valid_sensor_count < 3);
-
-    // Track sensor contributions
-    if (!voting_result.unresolved_disagreement) {
-        result.primary_contributed = !measurements.empty() && measurements[0].is_valid;
-        result.secondary_contributed = measurements.size() > 1 && measurements[1].is_valid;
-        result.tertiary_contributed = measurements.size() > 2 && measurements[2].is_valid;
-    }
-
-    // Check sensor agreement
-    if (!validateAoASensorCrossCheck(measurements, result)) {
-        result.sensors_in_agreement = false;
+    result.sensors_in_agreement = validateAoASensorCrossCheck(measurements, result);
+    if (!result.sensors_in_agreement) {
         result.fault_detected = true;
-
-        // Calculate max disagreement
-        double max_val = std::numeric_limits<double>::lowest();
-        double min_val = std::numeric_limits<double>::max();
-        for (const auto& m : measurements) {
-            if (m.is_valid && m.health != SensorHealth::FAILED) {
-                max_val = std::max(max_val, m.value);
-                min_val = std::min(min_val, m.value);
-            }
-        }
-        result.max_disagreement_deg = max_val - min_val;
-
         result.fault_description = "AoA sensor disagreement detected: " +
                                     std::to_string(result.max_disagreement_deg) + " deg";
-    } else {
-        result.sensors_in_agreement = true;
     }
+
+    // Keep the physical slot mapping in the result and vote only on the agreeing set.
+    const std::array<bool, 3> contributors = {
+        result.primary_contributed, result.secondary_contributed, result.tertiary_contributed};
+    for (size_t index = measurements.size(); index > 0; --index) {
+        if (!contributors[index - 1]) {
+            measurements.erase(measurements.begin() + (index - 1));
+        }
+    }
+
+    const int required = sensor_fusion_interface_active_
+        ? std::max(aoa_voting_config_.min_sensors_required,
+                   sensor_fusion_contract_.min_aoa_sensors_required)
+        : aoa_voting_config_.min_sensors_required;
+    if (result.agreeing_sensor_count >= required) {
+        const bool near_stall = isNearStallCondition(state);
+        SensorVotingAlgorithms::VotingResult voting_result;
+        if (near_stall && aoa_voting_config_.use_conservative_near_stall) {
+            voting_result = SpecializedSensorVoting::aoaVoting(measurements, true);
+        } else if (aoa_sensor_voter_ && measurements.size() >= 3) {
+            voting_result = aoa_sensor_voter_->medianSelectVoting(measurements);
+        } else if (aoa_sensor_voter_ && measurements.size() == 2) {
+            voting_result = aoa_sensor_voter_->adaptiveVoting(
+                measurements, RedundancyLevel::DUPLEX,
+                aoa_voting_config_.disagreement_threshold_deg);
+        } else if (aoa_sensor_voter_) {
+            voting_result = aoa_sensor_voter_->adaptiveVoting(
+                measurements, RedundancyLevel::SIMPLEX,
+                aoa_voting_config_.disagreement_threshold_deg);
+        } else {
+            voting_result = SpecializedSensorVoting::aoaVoting(measurements, false);
+        }
+        result.voted_aoa_deg = voting_result.voted_value;
+        result.confidence = voting_result.confidence;
+        result.algorithm_used = voting_result.algorithm_used;
+        result.voting_valid = std::isfinite(result.voted_aoa_deg) &&
+            result.voted_aoa_deg >= -20.0 && result.voted_aoa_deg <= 40.0 &&
+            result.confidence >= 0.5 && !voting_result.unresolved_disagreement;
+    } else {
+        if (measurements.size() == 1) {
+            result.voted_aoa_deg = measurements.front().value;
+            result.confidence = 0.5;
+        } else {
+            result.voted_aoa_deg = std::numeric_limits<double>::quiet_NaN();
+        }
+        result.voting_valid = false;
+        if (result.fault_description.empty()) {
+            result.fault_description = "No unique agreeing AoA sensor set meets the configured quorum";
+        }
+    }
+    result.degraded_mode = result.agreeing_sensor_count < 3 || !result.voting_valid;
 
     auto voting_end = std::chrono::steady_clock::now();
     result.voting_duration_us = std::chrono::duration<double, std::micro>(
@@ -4471,42 +4535,48 @@ AoASensorVotingResult StandardSPS::performAoASensorVoting(const AircraftState& s
 bool StandardSPS::validateAoASensorCrossCheck(
     const std::vector<SensorMeasurement>& measurements, AoASensorVotingResult& result) const {
     AP_REQUIREMENT_TRACE("SR-SIF-06", "Validate independent AoA measurements");
+    const auto usable = [&](size_t index) {
+        return measurements[index].is_valid && measurements[index].health != SensorHealth::FAILED;
+    };
     size_t agreeing_pairs = 0;
     size_t first = 0;
     size_t second = 0;
-    double lowest = std::numeric_limits<double>::infinity();
-    bool all_agree = true;
     for (size_t i = 0; i < measurements.size(); ++i) {
-        if (!measurements[i].is_valid) continue;
-        lowest = std::min(lowest, measurements[i].value);
+        if (!usable(i)) continue;
         for (size_t j = i + 1; j < measurements.size(); ++j) {
-            if (!measurements[j].is_valid) continue;
-            if (std::abs(measurements[i].value - measurements[j].value) >
-                aoa_voting_config_.disagreement_threshold_deg) {
-                all_agree = false;
-                continue;
+            if (!usable(j)) continue;
+            const double spread = std::abs(measurements[i].value - measurements[j].value);
+            result.max_disagreement_deg = std::max(result.max_disagreement_deg, spread);
+            if (spread <= aoa_voting_config_.disagreement_threshold_deg) {
+                ++agreeing_pairs;
+                first = i;
+                second = j;
             }
-            ++agreeing_pairs;
-            first = i;
-            second = j;
         }
     }
 
-    // Only an unambiguous set of independent probes can authorize correction.
-    if (all_agree && agreeing_pairs > 0) {
-        result.minimum_agreeing_aoa_deg = lowest;
-    } else if (agreeing_pairs == 1) {
-        result.minimum_agreeing_aoa_deg =
-            std::min(measurements[first].value, measurements[second].value);
-        result.primary_contributed = first == 0;
-        result.secondary_contributed = first == 1 || second == 1;
-        result.tertiary_contributed = second == 2;
-        for (size_t i = 0; i < measurements.size(); ++i) {
-            if (measurements[i].is_valid && i != first && i != second) {
-                result.rejected_sensor = measurements[i].sensor_id;
-            }
+    // With up to three probes, two overlapping pairs cannot identify an outlier.
+    const bool all_agree =
+        result.max_disagreement_deg <= aoa_voting_config_.disagreement_threshold_deg;
+    if (!all_agree && agreeing_pairs != 1) return false;
+
+    std::array<bool, 3> contributed{};
+    for (size_t i = 0; i < measurements.size(); ++i) {
+        if (!usable(i)) continue;
+        if (!all_agree && i != first && i != second) {
+            result.rejected_sensor = measurements[i].sensor_id;
+            continue;
         }
+        contributed[i] = true;
+        if (result.agreeing_sensor_count == 0 ||
+            measurements[i].value < result.minimum_agreeing_aoa_deg) {
+            result.minimum_agreeing_aoa_deg = measurements[i].value;
+        }
+        ++result.agreeing_sensor_count;
     }
+    result.primary_contributed = contributed[0];
+    result.secondary_contributed = contributed[1];
+    result.tertiary_contributed = contributed[2];
     return all_agree;
 }
 
@@ -4514,21 +4584,22 @@ std::vector<SensorMeasurement> StandardSPS::buildAoASensorMeasurements(
     const AircraftState& state) const {
 
     std::vector<SensorMeasurement> measurements;
+    measurements.reserve(3);
     const auto& ss = state.sensor_status;
     auto now = std::chrono::steady_clock::now();
-    const bool primary_valid = ss.aoa_primary_valid &&
+    const bool primary_valid = ss.aoa_primary_valid && ss.aoa_primary_reading_available &&
         std::isfinite(ss.aoa_primary_deg) && ss.aoa_primary_deg >= -20.0 &&
         ss.aoa_primary_deg <= 40.0 &&
         clampSensorQuality(ss.aoa_primary_quality) > 0.0 &&
         isFreshSPSSensorTimestamp(ss.aoa_primary_timestamp, now,
                                   sensor_fusion_contract_.max_data_age_ms);
-    const bool secondary_valid = ss.aoa_secondary_valid &&
+    const bool secondary_valid = ss.aoa_secondary_valid && ss.aoa_secondary_reading_available &&
         std::isfinite(ss.aoa_secondary_deg) && ss.aoa_secondary_deg >= -20.0 &&
         ss.aoa_secondary_deg <= 40.0 &&
         clampSensorQuality(ss.aoa_secondary_quality) > 0.0 &&
         isFreshSPSSensorTimestamp(ss.aoa_secondary_timestamp, now,
                                   sensor_fusion_contract_.max_data_age_ms);
-    const bool tertiary_valid = ss.aoa_tertiary_valid &&
+    const bool tertiary_valid = ss.aoa_tertiary_valid && ss.aoa_tertiary_reading_available &&
         std::isfinite(ss.aoa_tertiary_deg) && ss.aoa_tertiary_deg >= -20.0 &&
         ss.aoa_tertiary_deg <= 40.0 &&
         clampSensorQuality(ss.aoa_tertiary_quality) > 0.0 &&
@@ -4629,7 +4700,7 @@ void StandardSPS::handleAoASensorDisagreement(const AoASensorVotingResult& resul
             context["rejected_sensor"] = result.rejected_sensor;
             context["voted_aoa"] = std::to_string(result.voted_aoa_deg);
 
-            warning_system_->activateWarning("AOA_SENSOR_DISAGREE", context);
+            pending_warnings_["AOA_SENSOR_DISAGREE"] = std::move(context);
         }
     }
 
@@ -4658,7 +4729,7 @@ double StandardSPS::getVotedAoA() const {
     if (aoa_voting_result_.voting_valid) {
         return aoa_voting_result_.voted_aoa_deg;
     }
-    return current_state_.angle_of_attack;  // Fallback to single sensor
+    return std::numeric_limits<double>::quiet_NaN();
 }
 
 double StandardSPS::getAoASensorVotingConfidence() const {
@@ -4695,8 +4766,9 @@ void StandardSPS::configureAoASensorVoting(double disagreement_threshold_deg,
     // Reconfigure the voter if it exists
     if (aoa_sensor_voter_) {
         SensorVotingAlgorithms::VotingConfiguration config;
-        config.threshold_percent = (disagreement_threshold_deg / 15.0) * 100.0;  // Convert to percent
-        config.min_valid_sensors = min_sensors_required;
+        config.threshold_percent =
+            (aoa_voting_config_.disagreement_threshold_deg / 15.0) * 100.0;
+        config.min_valid_sensors = aoa_voting_config_.min_sensors_required;
         config.enable_adaptive_thresholds = true;
         config.enable_fault_accommodation = true;
         aoa_sensor_voter_->initialize(config);
@@ -5228,12 +5300,13 @@ SPSContractValidationResult StandardSPS::validateSensorFusionContract() const {
 bool StandardSPS::hasSensorRedundancy() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (!aoa_voting_result_.voting_valid || aoa_voting_result_.agreeing_sensor_count < 2) {
+        return false;
+    }
     if (sensor_fusion_interface_ && sensor_fusion_interface_active_) {
         return sensor_fusion_interface_->hasMinimumRedundancy();
     }
-
-    // Check legacy AoA voting result
-    return aoa_voting_result_.valid_sensor_count >= 2;
+    return true;
 }
 
 std::string StandardSPS::getSensorFusionMode() const {

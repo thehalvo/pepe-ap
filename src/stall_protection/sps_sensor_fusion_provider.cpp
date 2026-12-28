@@ -23,10 +23,6 @@ std::string aoaSensorIdentity(const std::string& sensor_id) {
     return sensor_id.empty() ? UNKNOWN_AOA_SENSOR_ID : sensor_id;
 }
 
-bool hasDistinctValidPhysicalAoASensors(const SensorStatus& status) {
-    return status.countValidPhysicalAoASensors() > 1;
-}
-
 bool isValidAoAValue(double value) {
     return std::isfinite(value) &&
            value >= MIN_VALID_AOA_DEG &&
@@ -331,24 +327,15 @@ StatusCode SPSSensorFusionProvider::update(const SensorData& sensor_data) {
             default_status.aoa_tertiary_valid &&
             default_status.aoa_tertiary_reading_available;
     } else {
-        const int declared_physical_aoa_count =
-            static_cast<int>(default_status.aoa_primary_valid) +
-            static_cast<int>(default_status.aoa_secondary_valid) +
-            static_cast<int>(default_status.aoa_tertiary_valid);
-
-        if ((declared_physical_aoa_count > 1 &&
-             !hasDistinctValidPhysicalAoASensors(default_status)) ||
-            declared_physical_aoa_count == 0) {
-            default_status.aoa_primary_valid = false;
-            default_status.aoa_secondary_valid = false;
-            default_status.aoa_tertiary_valid = false;
-            if (sensor_data.aoa_valid && isValidAoAValue(sensor_data.aoa_deg)) {
-                // A single aggregate AoA input is usable in degraded mode, but
-                // cannot satisfy a contract that requires independent probes.
-                default_status.aoa_primary_valid = true;
-                default_status.aoa_primary_deg = sensor_data.aoa_deg;
-                default_status.aoa_primary_reading_available = true;
-            }
+        default_status.aoa_primary_valid = false;
+        default_status.aoa_secondary_valid = false;
+        default_status.aoa_tertiary_valid = false;
+        if (!default_status.aoa_computed_valid && default_status.any_aoa_valid &&
+            !default_status.all_aoa_invalid && sensor_data.aoa_valid &&
+            isValidAoAValue(sensor_data.aoa_deg)) {
+            // Keep aggregate warnings separate from physical votes.
+            default_status.aoa_computed_valid = true;
+            default_status.aoa_computed_deg = sensor_data.aoa_deg;
         }
     }
     default_status.airspeed_primary_valid = true;
@@ -483,7 +470,8 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
     addPhysicalChannel(aoaSensorIdentity(sensor_status.aoa_primary_sensor_id),
                        SPSSensorSource::PRIMARY,
                        sensor_status.aoa_primary_deg,
-                       sensor_status.aoa_primary_valid,
+                       sensor_status.aoa_primary_valid &&
+                           sensor_status.aoa_primary_reading_available,
                        sensor_status.aoa_primary_quality,
                        sensor_status.aoa_primary_timestamp);
 
@@ -491,7 +479,8 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
     addPhysicalChannel(aoaSensorIdentity(sensor_status.aoa_secondary_sensor_id),
                        SPSSensorSource::SECONDARY,
                        sensor_status.aoa_secondary_deg,
-                       sensor_status.aoa_secondary_valid,
+                       sensor_status.aoa_secondary_valid &&
+                           sensor_status.aoa_secondary_reading_available,
                        sensor_status.aoa_secondary_quality,
                        sensor_status.aoa_secondary_timestamp);
 
@@ -500,7 +489,8 @@ void SPSSensorFusionProvider::updateAoAChannels(const SensorData& sensor_data,
         addPhysicalChannel(aoaSensorIdentity(sensor_status.aoa_tertiary_sensor_id),
                            SPSSensorSource::TERTIARY,
                            sensor_status.aoa_tertiary_deg,
-                           sensor_status.aoa_tertiary_valid,
+                           sensor_status.aoa_tertiary_valid &&
+                               sensor_status.aoa_tertiary_reading_available,
                            sensor_status.aoa_tertiary_quality,
                            sensor_status.aoa_tertiary_timestamp);
     }

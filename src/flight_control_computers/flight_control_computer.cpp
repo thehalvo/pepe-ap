@@ -98,6 +98,24 @@ namespace {
 using RuntimeMemoryRange =
     autopilot::hal::platform::RuntimeMemoryRange;
 
+template <typename Callable>
+StatusCode callStatusWithoutExceptions(Callable&& callable) noexcept {
+    try {
+        return callable();
+    } catch (...) {
+        return StatusCode::ERROR_GENERAL;
+    }
+}
+
+StatusCode updateSPSForControl(StallProtectionSystem& sps, const AircraftState* state) noexcept {
+    return callStatusWithoutExceptions([&] {
+        const auto status = state ? sps.update(*state) : sps.invalidateAoAInput();
+        // A device fault has its own annunciation and leaves the calculation usable.
+        return status != StatusCode::OK && sps.isLastUpdateFailureIsolated()
+            ? StatusCode::OK : status;
+    });
+}
+
 GoAroundReference selectFCCGoAroundReference(
     const AircraftConfiguration& config,
     Degrees pitch,
@@ -3838,51 +3856,62 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
     }
 
     protection.complete = true;
-    const auto failure = [&](FCCSafetyEventCode code, StatusCode status, double source) {
-        protection.complete = false;
+    const auto record_failure = [&](FCCSafetyEventCode code, StatusCode status,
+                                    double source) {
         safety_event_recorder_.tryRecord({
             code, cycle_id, static_cast<double>(static_cast<int>(status)), source});
     };
-
-    if (protection.fep && protection.sps && fep_sps_coordinator &&
-        !protection.fep->usesExternalPublicationUpdates()) {
-        const auto status = fep_sps_coordinator->prepareForUpdate(state);
-        if (status != StatusCode::OK) {
-            failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 3.0);
-        }
-    }
-
-    // A failed update invalidates only that protection source for this cycle.
     if (protection.fep) {
-        const auto status = protection.fep->usesExternalPublicationUpdates()
-            ? (protection.fep->isProtectionStateCurrentFor(state)
-                   ? StatusCode::OK
-                   : StatusCode::ERROR_TIMING_VIOLATION)
-            : protection.fep->update(state);
+        bool preparing_thresholds = false;
+        const auto status = callStatusWithoutExceptions([&] {
+            if (protection.fep->usesExternalPublicationUpdates()) {
+                return protection.fep->isProtectionStateCurrentFor(state)
+                    ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
+            }
+            if (protection.sps && fep_sps_coordinator) {
+                preparing_thresholds = true;
+                const auto preparation = fep_sps_coordinator->prepareForUpdate(state);
+                if (preparation != StatusCode::OK) return preparation;
+                preparing_thresholds = false;
+            }
+            return protection.fep->update(state);
+        });
         if (status != StatusCode::OK) {
-            failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, status, 1.0);
+            if (preparing_thresholds) {
+                record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 3.0);
+            } else {
+                record_failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, status, 1.0);
+            }
             protection.fep.reset();
             protection.coordinator.reset();
         }
     }
     if (protection.sps) {
-        const auto status = protection.sps->update(sps_state);
-        recordSPSUpdateResult(protection.sps, status, cycle_id);
+        const auto status = updateSPSForControl(*protection.sps, &sps_state);
         if (status != StatusCode::OK) {
+            recordSPSUpdateResult(protection.sps, status, cycle_id);
             protection.sps.reset();
         }
     }
 
-    if (protection.complete && protection.fep && protection.sps && fep_sps_coordinator) {
-        const auto status = fep_sps_coordinator->synchronize();
+    if (protection.fep && protection.sps && fep_sps_coordinator) {
+        const StatusCode status = callStatusWithoutExceptions(
+            [&] { return fep_sps_coordinator->synchronize(); });
         if (status != StatusCode::OK) {
-            failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 1.0);
+            record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
+                           status, 1.0);
+            protection.fep.reset();
+            protection.coordinator.reset();
         }
     }
-    if (protection.complete && protection.sps && afd_sps_coordinator) {
-        const auto status = afd_sps_coordinator->coordinate(state);
+    if (protection.sps && afd_sps_coordinator) {
+        const StatusCode status = callStatusWithoutExceptions(
+            [&] { return afd_sps_coordinator->coordinate(state); });
         if (status != StatusCode::OK) {
-            failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 2.0);
+            record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
+                           status, 2.0);
+            recordSPSUpdateResult(protection.sps, status, cycle_id);
+            protection.sps.reset();
         }
     }
     return protection;
@@ -3892,7 +3921,8 @@ void FlightControlComputer::recordSPSUpdateResult(
     const std::shared_ptr<StallProtectionSystem>& sps,
     StatusCode status, uint32_t cycle_id) {
     const bool failed = status != StatusCode::OK;
-    if (sps_update_failed_.load(std::memory_order_acquire) == failed) return;
+    const bool changed = sps_update_failed_.load(std::memory_order_acquire) != failed;
+    if (!changed && !failed) return;
 
     std::shared_ptr<FlightEnvelopeProtection> fep;
     std::shared_ptr<AFDSPSCoordinationModule> director;
@@ -3903,18 +3933,45 @@ void FlightControlComputer::recordSPSUpdateResult(
         if (fep_sps_coordinator_) fep = fep_;
         director = afd_sps_coordinator_;
     }
-    sps->notifyUpdateStatus(status);
-    safety_event_recorder_.tryRecord({
-        failed ? FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE
-               : FCCSafetyEventCode::PROTECTION_UPDATE_RECOVERED,
-        cycle_id, static_cast<double>(static_cast<int>(status)), 2.0});
+    if (changed) {
+        try {
+            sps->notifyUpdateStatus(status);
+        } catch (...) {
+            AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                         "SPS update status notification failed unexpectedly");
+        }
+        safety_event_recorder_.tryRecord({
+            failed ? FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE
+                   : FCCSafetyEventCode::PROTECTION_UPDATE_RECOVERED,
+            cycle_id, static_cast<double>(static_cast<int>(status)), 2.0});
+    }
     if (!failed) return;
 
-    if (director) director->invalidateSPSUpdate();
+    // A failed calculation must also withdraw any pusher demand from the last cycle.
+    const auto release_status = callStatusWithoutExceptions(
+        [&] { return sps->invalidateAoAInput(); });
+    if (release_status != StatusCode::OK) {
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, cycle_id,
+            static_cast<double>(static_cast<int>(release_status)), 2.0});
+    }
+
+    // Coordination may have published fresh status before command rejection.
+    if (director) {
+        try {
+            director->invalidateSPSUpdate();
+        } catch (...) {
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
+                cycle_id, static_cast<double>(static_cast<int>(StatusCode::ERROR_GENERAL)),
+                2.0});
+        }
+    }
     if (fep) {
         ProtectionStatus inactive;
         inactive.system = ProtectionSystem::STALL_PROTECTION;
-        const auto result = fep->notifyProtectionStatus(inactive);
+        const StatusCode result = callStatusWithoutExceptions(
+            [&] { return fep->notifyProtectionStatus(inactive); });
         if (result != StatusCode::OK) {
             safety_event_recorder_.tryRecord({
                 FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
@@ -3941,7 +3998,7 @@ void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id) {
     }
 
     // A repeated FCC cycle cannot turn a single measurement into an airspeed trend.
-    const StatusCode status = backup ? sps->update(*backup) : sps->invalidateAoAInput();
+    const auto status = updateSPSForControl(*sps, backup ? &*backup : nullptr);
     if (backup || status != StatusCode::OK) {
         recordSPSUpdateResult(sps, status, cycle_id);
     }
@@ -3952,25 +4009,37 @@ void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id) {
 
 ControlCommands FlightControlComputer::applyProtectionCommands(
     const ControlCommands& commands, const AircraftState& state,
-    CycleProtection& protection, uint32_t cycle_id) {
+    CycleProtection& protection, uint32_t cycle_id, const ControlCommands* safe_fallback) {
     protection.intervention_delivery_token = {};
-    const auto arbitration = protection_command_arbiter_.arbitrate(
-        commands, state, protection.fep.get(), protection.sps.get(),
-        protection.coordinator.get(), true);
-    if (arbitration.command_valid && arbitration.commands.valid) {
-        protection.intervention_delivery_token = arbitration.fep_delivery;
-        return arbitration.commands;
-    }
+    const ControlCommands* request = &commands;
+    // Each retry removes one failed source. The final pass validates the base command.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const auto arbitration = protection_command_arbiter_.arbitrate(
+            *request, state, protection.fep.get(), protection.sps.get(),
+            protection.coordinator.get(), true);
+        if (arbitration.command_valid && arbitration.commands.valid) {
+            if (protection.sps) {
+                recordSPSUpdateResult(protection.sps, StatusCode::OK, cycle_id);
+            }
+            protection.intervention_delivery_token = arbitration.fep_delivery;
+            return arbitration.commands;
+        }
 
-    safety_event_recorder_.tryRecord({
-        FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED, cycle_id,
-        static_cast<double>(arbitration.rejected_source), 0.0});
-    protection.complete = false;
-    if (arbitration.rejected_source == ProtectionCommandSource::FLIGHT_ENVELOPE) {
-        protection.fep.reset();
-        protection.coordinator.reset();
-    } else if (arbitration.rejected_source == ProtectionCommandSource::STALL_PROTECTION) {
-        protection.sps.reset();
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED, cycle_id,
+            static_cast<double>(arbitration.rejected_source), 0.0});
+        if (arbitration.rejected_source == ProtectionCommandSource::FLIGHT_ENVELOPE) {
+            protection.fep.reset();
+            protection.coordinator.reset();
+        } else if (arbitration.rejected_source == ProtectionCommandSource::STALL_PROTECTION &&
+                   protection.sps) {
+            recordSPSUpdateResult(protection.sps, StatusCode::ERROR_GENERAL, cycle_id);
+            protection.sps.reset();
+        } else {
+            protection.complete = false;
+            if (!safe_fallback || request == safe_fallback) return {};
+        }
+        if (safe_fallback) request = safe_fallback;
     }
     return {};
 }
@@ -4000,14 +4069,7 @@ ControlCommands FlightControlComputer::safeActuatorCommands(
             }
         }
     }
-    // Each failed protection is removed before the remaining protection is applied.
-    // There are two protection sources and one final bounded command check.
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        auto result = applyProtectionCommands(request, state, protection, cycle_id);
-        if (result.valid) return result;
-        request = configured;
-    }
-    return {};
+    return applyProtectionCommands(request, state, protection, cycle_id, &configured);
 }
 
 // Generate control commands based on current mode and state

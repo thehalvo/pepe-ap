@@ -110,7 +110,8 @@ enum class SPSFailureMode {
     // System-Level Failures
     SPS_COMPLETE_SYSTEM_FAILURE,          // Total SPS failure
     SPS_DEGRADED_MODE_ACTIVE,             // SPS operating in degraded mode
-    SPS_INITIALIZATION_FAILURE            // SPS failed to initialize
+    SPS_INITIALIZATION_FAILURE,           // SPS failed to initialize
+    SPS_WARNING_OUTPUT_FAILURE            // Stall warning delivery failed
 };
 
 /**

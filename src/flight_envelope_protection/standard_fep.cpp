@@ -1290,7 +1290,14 @@ StatusCode StandardFEP::updateState(const AircraftState& state) {
         record.active = exceeding;
 
         if (!fep_warning_coordinator_ && stick_shaker_ && limit.type == LimitType::MAX_AOA) {
-            if (updateStickShaker(current_state_, dynamic_limits) != StatusCode::OK) {
+            StatusCode shaker_status = StatusCode::ERROR_GENERAL;
+            try {
+                shaker_status = updateStickShaker(current_state_, dynamic_limits);
+            } catch (...) {
+                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                               "FEP stick shaker request failed unexpectedly");
+            }
+            if (shaker_status != StatusCode::OK) {
                 AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Stick shaker request failed");
             }
         }
@@ -1340,10 +1347,18 @@ StatusCode StandardFEP::updateState(const AircraftState& state) {
         (warning_changed || physical_stall_warning_changed ||
          warning_elapsed.count() >= 100 ||
          last_monitored_sample_.load(std::memory_order_relaxed) == TimePoint{})) {
-        const auto warning_status = fep_warning_coordinator_
-            ? fep_warning_coordinator_->updateWarnings(
-                  limits_, current_state_, enabled_, &dynamic_limits)
-            : updateVisualWarnings(limits_);
+        StatusCode warning_status = StatusCode::ERROR_GENERAL;
+        try {
+            warning_status = fep_warning_coordinator_
+                ? fep_warning_coordinator_->updateWarnings(
+                      limits_, current_state_, enabled_, &dynamic_limits)
+                : updateVisualWarnings(limits_);
+        } catch (...) {
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                           "FEP warning update failed unexpectedly");
+            last_monitored_sample_.store(TimePoint{}, std::memory_order_release);
+            return StatusCode::OK;
+        }
         if (warning_status != StatusCode::OK) {
             AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Failed to update FEP warnings");
             last_monitored_sample_.store(TimePoint{}, std::memory_order_release);
@@ -1373,10 +1388,15 @@ FEPCommandDecision FlightEnvelopeProtection::evaluateCommand(const ControlComman
         const auto status = getProtectionStatus(limit.type);
         if (!status.active) continue;
         decision.active_limits |= interventionLimitBit(limit.type);
-        auto& highest = decision.highest_priority;
-        if (!highest.active || status.priority > highest.priority ||
-            (status.priority == highest.priority && status.activation_time < highest.activation_time)) {
-            highest = status;
+        const auto retain_highest = [&status](ProtectionStatus& highest) {
+            if (!highest.active || status.priority > highest.priority ||
+                (status.priority == highest.priority && status.activation_time < highest.activation_time)) {
+                highest = status;
+            }
+        };
+        retain_highest(decision.highest_priority);
+        if (limit.type != LimitType::MAX_BANK_ANGLE) {
+            retain_highest(decision.highest_non_bank_priority);
         }
     }
     decision.applied_limits = getLastAppliedProtectionLimitMask();

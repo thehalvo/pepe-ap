@@ -21,6 +21,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -65,6 +67,29 @@ public:
     std::atomic<bool> protection_active{false};
     std::atomic<double> received_elevator{0.0};
     AircraftState last_state{};
+};
+
+class ToggleUpdateFEP final : public StandardFEP {
+public:
+    explicit ToggleUpdateFEP(const AircraftConfiguration& config)
+        : StandardFEP(config) {}
+
+    StatusCode update(const AircraftState& state) override {
+        update_count.fetch_add(1, std::memory_order_release);
+        if (fail_update.load(std::memory_order_acquire)) {
+            return StatusCode::ERROR_GENERAL;
+        }
+        return StandardFEP::update(state);
+    }
+
+    ControlCommands protectCommands(const ControlCommands& commands) override {
+        protect_count.fetch_add(1, std::memory_order_release);
+        return commands;
+    }
+
+    std::atomic<bool> fail_update{true};
+    std::atomic<int> update_count{0};
+    std::atomic<int> protect_count{0};
 };
 
 class RecordingSPS final : public StandardSPS {
@@ -127,6 +152,11 @@ public:
         return StatusCode::OK;
     }
 
+    StatusCode invalidateAoAInput() override {
+        invalidation_count.fetch_add(1, std::memory_order_release);
+        return StandardSPS::invalidateAoAInput();
+    }
+
     ControlCommands protectCommands(const ControlCommands& commands) override {
         protect_count.fetch_add(1, std::memory_order_release);
         ControlCommands protected_commands = commands;
@@ -147,6 +177,7 @@ public:
     }
 
     std::atomic<bool> fail_update{false};
+    std::atomic<uint32_t> invalidation_count{0};
     std::atomic<uint32_t> protect_count{0};
 };
 
@@ -310,6 +341,92 @@ TEST(FCCProtectionActuatorPathTest, SendsCommandsAfterFEPAndSPSProtection) {
                 actuator->lastCommand().position, 1e-9);
     const auto timing_evidence = fep->getInterventionTimingEvidence();
     EXPECT_EQ(timing_evidence.delivered_events, 0U);
+}
+
+TEST(FCCProtectionActuatorPathTest, FEPFailuresKeepFCCAndSPSActuatorDeliveryAvailable) {
+    RecordProperty("requirements", "SR-SP-06 SR-FCC-04");
+    AircraftConfiguration config;
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    auto fep = std::make_shared<ToggleUpdateFEP>(config);
+    auto sps = std::make_shared<RecordingSPS>(config);
+    auto actuator = std::make_shared<RecordingActuator>();
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    ASSERT_NE(fcc->getControlSurfaceActuatorManager(), nullptr);
+    ASSERT_EQ(
+        fcc->getControlSurfaceActuatorManager()->addActuator(
+            ControlSurfaceType::ELEVATOR_LEFT, actuator),
+        StatusCode::OK);
+    fcc->setFEP(fep);
+    fcc->setSPS(sps);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    SensorData sensor_data = createValidProtectionSensorData();
+    FCCActuatorDelivery first_delivery;
+    const auto first_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    do {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        sensor_data.state.timestamp = sensor_data.timestamp;
+        ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+        first_delivery = fcc->getActuatorDelivery();
+        if (first_delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+            first_delivery.cycle_id != 0U &&
+            sps->protect_count.load(std::memory_order_acquire) > 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < first_deadline);
+
+    ASSERT_EQ(first_delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    ASSERT_GT(fep->update_count.load(std::memory_order_acquire), 0);
+    EXPECT_EQ(fep->protect_count.load(std::memory_order_acquire), 0);
+    EXPECT_GT(actuator->sendCount(), 0);
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->isInSafeState());
+
+    fcc->setFEPStallProtectionCoordinator(
+        std::make_shared<FEPStallProtectionCoordinator>(fep, sps));
+    const auto coordination_baseline = fcc->getActuatorDelivery().cycle_id;
+    const int updates_before_threshold_failure =
+        fep->update_count.load(std::memory_order_acquire);
+    fep->fail_update.store(false, std::memory_order_release);
+    FCCActuatorDelivery second_delivery;
+    const auto second_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    do {
+        sensor_data.timestamp = std::chrono::steady_clock::now();
+        sensor_data.state.timestamp = sensor_data.timestamp;
+        ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+        second_delivery = fcc->getActuatorDelivery();
+        if (second_delivery.cycle_id > coordination_baseline &&
+            second_delivery.source == FCCActuatorSource::CHANNEL_VOTE) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    } while (std::chrono::steady_clock::now() < second_deadline);
+
+    ASSERT_GT(second_delivery.cycle_id, coordination_baseline);
+    EXPECT_EQ(fep->update_count.load(std::memory_order_acquire),
+              updates_before_threshold_failure);
+    EXPECT_EQ(fep->protect_count.load(std::memory_order_acquire), 0);
+    EXPECT_GT(sps->protect_count.load(std::memory_order_acquire), 1);
+    EXPECT_TRUE(fcc->isHealthy());
+    EXPECT_FALSE(fcc->isInSafeState());
+    ASSERT_EQ(fcc->stop(), StatusCode::OK);
+    FCCSafetyEvent event;
+    bool fep_failure_recorded = false;
+    bool threshold_failure_recorded = false;
+    while (fcc->tryReadSafetyEvent(event)) {
+        fep_failure_recorded = fep_failure_recorded ||
+            event.code == FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE;
+        threshold_failure_recorded = threshold_failure_recorded ||
+            event.code == FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE;
+    }
+    EXPECT_TRUE(fep_failure_recorded);
+    EXPECT_TRUE(threshold_failure_recorded);
 }
 
 static SensorData createAoAProtectionSample(double angle_of_attack) {
@@ -496,6 +613,7 @@ TEST(FCCProtectionActuatorPathTest, SPSUpdateFailureIsIsolatedAndReportsRecovery
     EXPECT_TRUE(failed_coordination.sps_update_failed);
     EXPECT_FALSE(failed_coordination.stall_protection_active);
     EXPECT_DOUBLE_EQ(failed_coordination.sps_command_authority, 0.0);
+    EXPECT_GT(sps->invalidation_count.load(std::memory_order_acquire), 0U);
     EXPECT_EQ(sps->protect_count.load(std::memory_order_acquire), 0U);
     const auto delivered_commands = fcc->getControlCommands();
     ASSERT_TRUE(delivered_commands.valid);
@@ -710,12 +828,15 @@ private:
 
 class FixedAileronSPS final : public StandardSPS {
 public:
-    FixedAileronSPS(const AircraftConfiguration& config, double aileron_command)
-        : StandardSPS(config), aileron_command_(aileron_command) {}
+    FixedAileronSPS(const AircraftConfiguration& config, double aileron_command,
+                    std::optional<double> elevator_command = std::nullopt)
+        : StandardSPS(config), aileron_command_(aileron_command),
+          elevator_command_(elevator_command) {}
 
     ControlCommands protectCommands(const ControlCommands& commands) override {
         ControlCommands protected_commands = commands;
         protected_commands.aileron = aileron_command_;
+        protected_commands.elevator = elevator_command_.value_or(commands.elevator);
         return protected_commands;
     }
 
@@ -729,6 +850,7 @@ public:
 
 private:
     double aileron_command_;
+    std::optional<double> elevator_command_;
 };
 
 static void expectPitchDownOnBothElevators(const ControlSurfaceActuatorManager& actuator_manager) {
@@ -1078,7 +1200,7 @@ TEST(FCCProtectionActuatorPathTest, ConflictingSPSAileronCannotReverseFEPBankCor
     };
     const std::array<CandidateCase, 9> cases = {{
         {0.4, -0.5, -0.25, 40.0, -0.25},
-        {0.4, -0.5, 0.0, 40.0, 0.0},
+        {0.4, -0.5, 0.0, 40.0, -0.5},
         {0.4, -0.5, 0.2, 40.0, -0.5},
         {0.4, -0.5, -0.8, 40.0, -0.5},
         {0.4, 0.0, 0.2, 40.0, 0.0},
@@ -1107,6 +1229,84 @@ TEST(FCCProtectionActuatorPathTest, ConflictingSPSAileronCannotReverseFEPBankCor
         EXPECT_TRUE(result.command_valid);
         EXPECT_TRUE(result.protection_active);
         EXPECT_DOUBLE_EQ(result.commands.aileron, test_case.expected_aileron);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, PreservesBankAndStallRecoveryAcrossAxes) {
+    RecordProperty("requirements", "SR-SP-03 SR-SP-04 FR-SP-06 FR-FEP-06");
+    AircraftConfiguration config;
+    for (const double direction : {1.0, -1.0}) {
+        SCOPED_TRACE(direction);
+        FixedAileronFEP fep(config, -0.5 * direction);
+        FixedAileronSPS sps(config, 0.0, 0.6);
+        ProtectionCommandArbiter arbiter;
+        ControlCommands requested;
+        requested.elevator = -0.4;
+        requested.valid = true;
+        AircraftState state;
+        state.attitude.roll = 40.0 * direction;
+        state.bank_angle = 40.0 * direction;
+
+        for (const double aileron : {0.4, -0.5, -0.8}) {
+            SCOPED_TRACE(aileron);
+            requested.aileron = aileron * direction;
+            const auto result = arbiter.arbitrate(
+                requested, state, &fep, &sps, nullptr, true);
+
+            EXPECT_TRUE(result.command_valid);
+            EXPECT_TRUE(result.protection_active);
+            EXPECT_EQ(result.source, ProtectionCommandSource::COMBINED);
+            EXPECT_DOUBLE_EQ(result.commands.elevator, 0.6);
+            EXPECT_DOUBLE_EQ(result.commands.aileron, -0.5 * direction);
+        }
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, BankPriorityCannotDecideAnOpposingPitchCommand) {
+    RecordProperty("requirements", "SR-SP-03 SR-SP-04");
+    class BankAndSpeedFEP final : public StandardFEP {
+    public:
+        using StandardFEP::StandardFEP;
+
+        ControlCommands protectCommands(const ControlCommands& input) override {
+            auto commands = input;
+            commands.aileron = -0.5;
+            commands.elevator = -0.2;
+            commands.throttle = 0.3;
+            return commands;
+        }
+
+        ProtectionStatus getProtectionStatus(LimitType type) const override {
+            ProtectionStatus status;
+            if (type == LimitType::MAX_BANK_ANGLE) {
+                status.system = ProtectionSystem::BANK_ANGLE_PROTECTION;
+                status.priority = ProtectionPriority::HIGH;
+            } else if (type == LimitType::MAX_SPEED) {
+                status.system = ProtectionSystem::OVERSPEED_PROTECTION;
+                status.priority = ProtectionPriority::MEDIUM;
+            } else {
+                return status;
+            }
+            status.active = true;
+            status.activation_time = TimePoint{};
+            return status;
+        }
+    };
+    AircraftConfiguration config;
+    BankAndSpeedFEP fep(config);
+    ControlCommands requested;
+    requested.aileron = 0.4;
+    requested.throttle = 0.8;
+    requested.valid = true;
+    for (const auto priority : {ProtectionPriority::LOW, ProtectionPriority::HIGH}) {
+        FixedElevatorSPS sps(config, 0.6, priority);
+        const auto result = ProtectionCommandArbiter{}.arbitrate(
+            requested, AircraftState{}, &fep, &sps, nullptr, true);
+        EXPECT_TRUE(result.command_valid);
+        EXPECT_DOUBLE_EQ(result.commands.aileron, -0.5);
+        EXPECT_DOUBLE_EQ(result.commands.throttle, 0.3);
+        EXPECT_DOUBLE_EQ(result.commands.elevator,
+                         priority == ProtectionPriority::HIGH ? 0.6 : -0.2);
     }
 }
 
@@ -1742,6 +1942,39 @@ TEST(FCCProtectionActuatorPathTest, RejectsNonfiniteProtectionCommands) {
     EXPECT_FALSE(result.command_valid);
     EXPECT_EQ(result.source, ProtectionCommandSource::FAIL_SAFE);
     EXPECT_DOUBLE_EQ(result.commands.elevator, 0.0);
+}
+
+TEST(FCCProtectionActuatorPathTest, CommandExceptionsIdentifyTheFailedProtectionSource) {
+    RecordProperty("requirements", "SR-SP-06 FR-FCC-07");
+    struct FailingFEP final : StandardFEP {
+        using StandardFEP::StandardFEP;
+        ControlCommands protectCommands(const ControlCommands&) override {
+            throw std::runtime_error("Envelope command failure");
+        }
+    };
+    struct FailingSPS final : StandardSPS {
+        using StandardSPS::StandardSPS;
+        ControlCommands protectCommands(const ControlCommands&) override {
+            throw std::runtime_error("Stall command failure");
+        }
+    };
+
+    AircraftConfiguration config;
+    FailingFEP failed_fep(config);
+    FailingSPS failed_sps(config);
+    RecordingFEP healthy_fep(config);
+    RecordingSPS healthy_sps(config);
+    ControlCommands request;
+    request.valid = true;
+    ProtectionCommandArbiter arbiter;
+    const auto envelope_failure = arbiter.arbitrate(
+        request, AircraftState{}, &failed_fep, &healthy_sps, nullptr, true);
+    EXPECT_FALSE(envelope_failure.command_valid);
+    EXPECT_EQ(envelope_failure.rejected_source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+    const auto stall_failure = arbiter.arbitrate(
+        request, AircraftState{}, &healthy_fep, &failed_sps, nullptr, true);
+    EXPECT_FALSE(stall_failure.command_valid);
+    EXPECT_EQ(stall_failure.rejected_source, ProtectionCommandSource::STALL_PROTECTION);
 }
 
 TEST(FCCProtectionActuatorPathTest, SafeStateOverridesTheLastHealthySampleImmediately) {
