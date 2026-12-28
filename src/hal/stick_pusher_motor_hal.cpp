@@ -529,12 +529,17 @@ StickPusherFeedback StickPusherMotorHALImpl::readFeedbackLocked() {
         feedback.position_valid = (status & StickPusherStatusBits::FEEDBACK_VALID) != 0U;
         feedback.force_valid = feedback.position_valid;
         feedback.pilot_force_valid = feedback.position_valid;
+        feedback.pilot_override_active =
+            (status & StickPusherStatusBits::PILOT_OVERRIDE) != 0U;
         feedback.interlock_closed =
             (interlock == 0U) &&
             ((status & StickPusherStatusBits::INTERLOCK_OPEN) == 0U);
         feedback.fault_code = fault_code;
     }
 
+    feedback.pilot_override_active = feedback.pilot_override_active ||
+        (feedback.pilot_force_valid && feedback.actuator_enabled &&
+         feedback.pilot_force_normalized < -0.5F);
     const double elapsed = std::chrono::duration<double>(
         feedback.timestamp - pImpl_->last_position_sample).count();
     if (elapsed > 0.0) {
@@ -585,9 +590,7 @@ HALResult StickPusherMotorHALImpl::readFeedback(StickPusherFeedback& feedback) {
             checkFaultsLocked(feedback.fault_code, fault_callback, fault_description);
         }
 
-        override_active = feedback.pilot_force_valid &&
-                          feedback.pilot_force_normalized < -0.5F &&
-                          feedback.actuator_enabled;
+        override_active = feedback.pilot_override_active;
         override_changed = (override_active != pImpl_->last_override);
         pImpl_->last_override = override_active;
         if (override_changed) {

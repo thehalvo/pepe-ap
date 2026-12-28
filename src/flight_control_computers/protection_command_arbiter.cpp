@@ -207,10 +207,12 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
 
     ControlCommands sps_commands = sps_input;
     ProtectionAuthority sps_authority;
+    bool physical_pilot_override = false;
     if (sps) {
         try {
             sps_commands = sps->protectCommands(sps_input);
             sps_authority.status = sps->getProtectionStatus();
+            physical_pilot_override = sps->isPilotOverrideDetected();
         } catch (...) {
             return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
         }
@@ -219,6 +221,10 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
 
     if ((control_law_commands.valid && !sps_commands.valid) || !commandsAreFinite(sps_commands)) {
         return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
+    }
+
+    if (physical_pilot_override) {
+        sps_commands.elevator = sps_input.elevator;
     }
 
     // The FCC can already be requesting the active recovery command.
@@ -282,7 +288,8 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
                 prefer_sps && sps_authority.reported_active &&
                 sps_authority.status.priority >= ProtectionPriority::HIGH &&
                 base_value > 0.0 && fep_value < base_value &&
-                fep_changed_field && !sps_changed_field) {
+                fep_changed_field && !sps_changed_field &&
+                !physical_pilot_override) {
                 result.commands.elevator = base_value;
                 selected_sps = true;
                 continue;

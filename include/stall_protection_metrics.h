@@ -262,6 +262,8 @@ public:
      */
     double updateTracking(double current_aoa, double elevator_command);
     double updateTracking(double current_aoa, double elevator_command, TimePoint sample_time);
+    bool observeAoA(double current_aoa, TimePoint sample_time);
+    bool recordElevatorCommand(double elevator_command, TimePoint sample_time);
     
     /**
      * @brief Complete tracking and generate event
@@ -277,6 +279,7 @@ public:
 
     bool hasValidRate() const;
     TimePoint lastSampleTime() const noexcept { return last_sample_time_; }
+    double achievedReductionRate() const noexcept { return achieved_rate_; }
 
     void invalidateRate(TimePoint sample_time = TimePoint{});
     
@@ -291,6 +294,7 @@ private:
     bool rate_valid_;
     std::chrono::steady_clock::time_point start_time_;
     TimePoint last_sample_time_;
+    TimePoint last_command_sample_time_;
     double initial_aoa_;
     double target_rate_;
     double current_aoa_;

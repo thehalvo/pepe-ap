@@ -172,7 +172,7 @@ bool AircraftStatePublisher::criticalMeasurementsAgree(
            aligned(first.heading, second.heading, Limits::heading_degrees);
 }
 
-StatusCode AircraftStatePublisher::validateControlSource(
+StatusCode AircraftStatePublisher::validateSelectionMetadata(
     const SensorData& sample, const std::string& source_id, TimePoint now) {
     const auto& source = sample.fusion_metadata;
     if (source_id.empty() || source.source_id != source_id ||
@@ -196,6 +196,13 @@ StatusCode AircraftStatePublisher::validateControlSource(
         !std::isfinite(source.uncertainty) || source.uncertainty < 0.0) {
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
+    return StatusCode::OK;
+}
+
+StatusCode AircraftStatePublisher::validateControlSource(
+    const SensorData& sample, const std::string& source_id, TimePoint now) {
+    const auto status = validateSelectionMetadata(sample, source_id, now);
+    if (status != StatusCode::OK) return status;
     const auto& state = sample.state;
     if (!sample.airspeed_valid || !sample.altitude_valid || !sample.attitude_valid ||
         !sample.aoa_valid || !sample.rates_valid || !hasValidCriticalSensors(state) ||

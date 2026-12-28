@@ -110,6 +110,34 @@ TEST_F(StickPusherMotorHALTest, MissingPilotForceIsDistinctFromNeutral) {
     EXPECT_FLOAT_EQ(motor_hal_->readPilotForce(), 0.0F);
 }
 
+TEST_F(StickPusherMotorHALTest, OverrideStatusBitIsIndependentOfMeasuredPilotForce) {
+    RecordProperty("requirements", "DR-SP-02 IR-SP-04");
+    StickPusherControllerRegisters registers{};
+    const auto ready = StickPusherStatusBits::READY | StickPusherStatusBits::FEEDBACK_VALID;
+    registers.STATUS = ready;
+    auto config = makeConfig();
+    config.controller_base_address = reinterpret_cast<uintptr_t>(&registers);
+    config.enable_redundant_channel = false;
+    config.redundant_controller_base_address = 0;
+    bool override_active = false;
+    StickPusherMotorHALImpl motor;
+    motor.setSimulationMode(false);
+    ASSERT_EQ(motor.initialize(config), HALResult::SUCCESS);
+    motor.setOverrideCallback([&](bool active) { override_active = active; });
+
+    StickPusherFeedback feedback;
+    registers.STATUS = ready | StickPusherStatusBits::PILOT_OVERRIDE;
+    ASSERT_EQ(motor.readFeedback(feedback), HALResult::SUCCESS);
+    EXPECT_FLOAT_EQ(feedback.pilot_force_normalized, 0.0F);
+    EXPECT_TRUE(feedback.pilot_override_active);
+    EXPECT_TRUE(override_active);
+
+    registers.STATUS = ready;
+    ASSERT_EQ(motor.readFeedback(feedback), HALResult::SUCCESS);
+    EXPECT_FALSE(feedback.pilot_override_active);
+    EXPECT_FALSE(override_active);
+}
+
 TEST_F(StickPusherMotorHALTest, ForceCommandAndFeedbackUseHardwareContract) {
     const StickPusherMotorConfig config = makeConfig();
     ASSERT_EQ(motor_hal_->initialize(config), HALResult::SUCCESS);
@@ -213,6 +241,7 @@ TEST_F(StickPusherMotorHALTest, ProductionPusherAppliesPilotOverrideToForceComma
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     EXPECT_LE(controlled_hal->getForceCommand(), 0.01F);
+    EXPECT_TRUE(pusher->isPilotOverriding(0.9));
 
     controlled_hal->requestPilotOverride(false);
     const auto recovery_deadline =
@@ -222,6 +251,7 @@ TEST_F(StickPusherMotorHALTest, ProductionPusherAppliesPilotOverrideToForceComma
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     EXPECT_GT(controlled_hal->getForceCommand(), 0.05F);
+    EXPECT_FALSE(pusher->isPilotOverriding(0.9));
 }
 
 } // namespace test

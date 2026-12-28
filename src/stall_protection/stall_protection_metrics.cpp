@@ -404,6 +404,7 @@ AoAReductionTracker::AoAReductionTracker()
       rate_valid_(false),
       start_time_{},
       last_sample_time_{},
+      last_command_sample_time_{},
       initial_aoa_(0.0),
       target_rate_(0.0),
       current_aoa_(0.0),
@@ -428,6 +429,7 @@ void AoAReductionTracker::startTracking(
     rate_valid_ = false;
     start_time_ = sample_time;
     last_sample_time_ = sample_time;
+    last_command_sample_time_ = TimePoint{};
     initial_aoa_ = initial_aoa;
     current_aoa_ = initial_aoa;
     target_rate_ = target_rate;
@@ -455,60 +457,56 @@ double AoAReductionTracker::updateTracking(double current_aoa, double elevator_c
 
 double AoAReductionTracker::updateTracking(
     double current_aoa, double elevator_command, TimePoint sample_time) {
-    if (!tracking_active_) {
-        return achieved_rate_;
-    }
-
-    if (!std::isfinite(current_aoa) || current_aoa < -20.0 || current_aoa > 40.0 ||
-        !std::isfinite(elevator_command) || sample_time == TimePoint{} ||
-        sample_time > std::chrono::steady_clock::now()) {
+    if (!std::isfinite(elevator_command)) {
         invalidateRate(sample_time);
         return achieved_rate_;
     }
+    if (observeAoA(current_aoa, sample_time)) {
+        recordElevatorCommand(elevator_command, sample_time);
+    }
+    return achieved_rate_;
+}
 
+bool AoAReductionTracker::observeAoA(double current_aoa, TimePoint sample_time) {
+    if (!tracking_active_) return false;
+    if (!std::isfinite(current_aoa) || current_aoa < -20.0 || current_aoa > 40.0 ||
+        sample_time == TimePoint{} || sample_time > std::chrono::steady_clock::now()) {
+        invalidateRate(sample_time);
+        return false;
+    }
     if (sample_time < last_sample_time_) {
         invalidateRate(sample_time);
-        return achieved_rate_;
+        return false;
     }
-    if (sample_time == last_sample_time_) {
-        return achieved_rate_;
-    }
-    
+    if (sample_time == last_sample_time_) return false;
+
     current_aoa_ = current_aoa;
-    elevator_command_sum_ += std::abs(std::clamp(elevator_command, -1.0, 1.0));
-    sample_count_++;
     last_sample_time_ = sample_time;
-    
-    // Add new sample
-    AoASample sample;
-    sample.timestamp = sample_time;
-    sample.aoa = current_aoa;
-    aoa_samples_.push_back(sample);
-    
-    // Keep only recent samples
+    aoa_samples_.push_back({sample_time, current_aoa});
     while (aoa_samples_.size() > MAX_SAMPLES) {
         aoa_samples_.pop_front();
     }
-    
-    // Calculate rate using least squares fit
+
     if (aoa_samples_.size() >= 3) {
-        double sum_t = 0.0, sum_aoa = 0.0, sum_t2 = 0.0, sum_t_aoa = 0.0;
-        auto first_time = aoa_samples_.front().timestamp;
-        
+        double sum_t = 0.0;
+        double sum_aoa = 0.0;
+        double sum_t2 = 0.0;
+        double sum_t_aoa = 0.0;
+        const TimePoint first_time = aoa_samples_.front().timestamp;
         for (const auto& sample : aoa_samples_) {
-            double t = std::chrono::duration<double>(sample.timestamp - first_time).count();
-            sum_t += t;
+            const double elapsed =
+                std::chrono::duration<double>(sample.timestamp - first_time).count();
+            sum_t += elapsed;
             sum_aoa += sample.aoa;
-            sum_t2 += t * t;
-            sum_t_aoa += t * sample.aoa;
+            sum_t2 += elapsed * elapsed;
+            sum_t_aoa += elapsed * sample.aoa;
         }
-        
-        double n = static_cast<double>(aoa_samples_.size());
-        double denominator = n * sum_t2 - sum_t * sum_t;
-        
-        if (std::abs(denominator) > 1e-6) {
+
+        const double count = static_cast<double>(aoa_samples_.size());
+        const double denominator = count * sum_t2 - sum_t * sum_t;
+        if (std::abs(denominator) > 1.0e-6) {
             const double measured_rate =
-                -(n * sum_t_aoa - sum_t * sum_aoa) / denominator;
+                -(count * sum_t_aoa - sum_t * sum_aoa) / denominator;
             if (std::isfinite(measured_rate)) {
                 achieved_rate_ = measured_rate;
                 max_achieved_rate_ = std::max(max_achieved_rate_, achieved_rate_);
@@ -516,10 +514,22 @@ double AoAReductionTracker::updateTracking(
             }
         }
     }
-    
+
     total_reduction_ = initial_aoa_ - current_aoa_;
-    
-    return achieved_rate_;
+    return true;
+}
+
+bool AoAReductionTracker::recordElevatorCommand(
+    double elevator_command, TimePoint sample_time) {
+    if (!tracking_active_ || !std::isfinite(elevator_command) ||
+        sample_time == TimePoint{} || sample_time != last_sample_time_ ||
+        sample_time == last_command_sample_time_) {
+        return false;
+    }
+    elevator_command_sum_ += std::abs(std::clamp(elevator_command, -1.0, 1.0));
+    ++sample_count_;
+    last_command_sample_time_ = sample_time;
+    return true;
 }
 
 AoAReductionEvent AoAReductionTracker::completeTracking() {
@@ -558,6 +568,7 @@ void AoAReductionTracker::invalidateRate(TimePoint sample_time) {
     }
     rate_valid_ = false;
     achieved_rate_ = 0.0;
+    last_command_sample_time_ = TimePoint{};
     aoa_samples_.clear();
 }
 

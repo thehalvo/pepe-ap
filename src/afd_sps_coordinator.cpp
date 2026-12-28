@@ -120,7 +120,9 @@ std::map<std::string, double> SPSCoordinator::getCoordinationState() const {
 bool SPSCoordinator::canYieldAuthority(const std::string& to_system, double percentage) const {
     auto sps_state = sps_->getState();
 
-    // Never yield during stick pusher
+    if (sps_->isPilotOverrideDetected()) {
+        return (to_system == "AFD" || to_system == "FEP") && percentage <= 1.0;
+    }
     if (sps_state == StallProtectionState::STALL_PROTECTION ||
         sps_state == StallProtectionState::STALLED) {
         return false;
@@ -219,7 +221,7 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
     current_state_.pilot_override_detected = detectPilotOverride(state);
 
     // A stall indication can precede a pusher command or come from airspeed alone.
-    if (config_.enable_pusher_disengagement &&
+    if (config_.enable_pusher_disengagement && !current_state_.pilot_override_detected &&
         sps_->getStickPusherStatus().active &&
         (current_mode != AutopilotMode::NONE || afd_->getCurrentState().engaged)) {
 
@@ -247,7 +249,12 @@ StatusCode AFDSPSCoordinationModule::coordinate(const AircraftState& state) {
     }
 
     // Update authority allocation
-    if (current_state_.stall_protection_active) {
+    if (current_state_.pilot_override_detected) {
+        current_state_.sps_command_authority = 0.0;
+        current_state_.afd_command_authority = 1.0;
+        current_state_.coordination_actions.push_back(
+            "Pilot override limits SPS command authority");
+    } else if (current_state_.stall_protection_active) {
         switch (sps_state) {
             case StallProtectionState::STALL_PROTECTION:
             case StallProtectionState::STALLED:
@@ -521,29 +528,16 @@ bool AFDSPSCoordinationModule::validateModeTransition(
 }
 
 bool AFDSPSCoordinationModule::detectPilotOverride(const AircraftState& state) {
-    // Simple pilot override detection
-    // In real implementation would check control forces
-
-    static bool was_engaged = false;
     const bool is_engaged = afd_->getCurrentState().engaged;
-
-    if (afd_->isPilotOverrideActive()) {
-        if (was_engaged) {
-            metrics_.pilot_overrides++;
-        }
-        was_engaged = is_engaged;
-        return true;
-    }
-
-    if (was_engaged && !is_engaged && current_state_.stall_protection_active) {
-        // Autopilot disengaged during stall protection
+    const bool disengaged_during_protection =
+        afd_was_engaged_ && !is_engaged && current_state_.stall_protection_active;
+    afd_was_engaged_ = is_engaged;
+    const bool detected = sps_->isPilotOverrideDetected() ||
+        afd_->isPilotOverrideActive() || disengaged_during_protection;
+    if (detected && !current_state_.pilot_override_detected) {
         metrics_.pilot_overrides++;
-        was_engaged = is_engaged;
-        return true;
     }
-
-    was_engaged = is_engaged;
-    return false;
+    return detected;
 }
 
 void AFDSPSCoordinationModule::updateMetrics(const AFDSPSCoordinationState& coord_state) {

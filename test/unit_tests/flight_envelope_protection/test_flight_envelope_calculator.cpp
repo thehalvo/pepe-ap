@@ -276,6 +276,9 @@ TEST_F(FlightEnvelopeCalculatorTest, ConfiguredFlapAndGearScheduleDrivesSharedAo
     EXPECT_DOUBLE_EQ(11.2, limits.critical_stall_aoa);
     EXPECT_DOUBLE_EQ(8.7, limits.stick_shaker_aoa);
     EXPECT_DOUBLE_EQ(9.7, limits.stick_pusher_aoa);
+    const auto untouched_flap_twenty = getStallConfigurationData(
+        20.0, true, scheduled_config.stall_params);
+    EXPECT_DOUBLE_EQ(12.0, untouched_flap_twenty.stall_aoa_deg);
     const double flap_lift_stall_speed = scheduled_calculator.calculateStallSpeed(
         state_.weight_kg,
         state_.flap_position_deg,
@@ -385,7 +388,7 @@ TEST_F(FlightEnvelopeCalculatorTest, InterpolatesConfiguredFlapThresholdsFromCle
         10.0, false, config_.stall_params);
 
     EXPECT_DOUBLE_EQ(config_.stall_params.base_stall_aoa_deg, clean.stall_aoa_deg);
-    EXPECT_DOUBLE_EQ(12.75, intermediate.stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(13.25, intermediate.stall_aoa_deg);
     EXPECT_DOUBLE_EQ(0.875, intermediate.stall_speed_factor);
 }
 
@@ -430,6 +433,8 @@ TEST_F(FlightEnvelopeCalculatorTest, LoadsConfiguredEnvelopeAndStallSchedules) {
         },
         "stall_protection": {
             "base_stall_aoa_deg": 14.2,
+            "warning_margin_deg": 3.8,
+            "protection_margin_deg": 2.5,
             "configuration_schedule": [
                 {"flap_position_deg": 15.0, "gear_extended": true,
                  "stall_aoa_deg": 11.8, "stall_speed_factor": 0.88,
@@ -461,6 +466,35 @@ TEST_F(FlightEnvelopeCalculatorTest, LoadsConfiguredEnvelopeAndStallSchedules) {
     ASSERT_EQ(1U, loaded_config.stall_params.configuration_schedule.size());
     EXPECT_DOUBLE_EQ(11.8,
                      loaded_config.stall_params.configuration_schedule[0].stall_aoa_deg);
+
+    const auto next_path = std::filesystem::temp_directory_path() /
+        ("ap_custom_aircraft_without_schedule_" + std::to_string(unique_stamp) + ".json");
+    {
+        std::ofstream output(next_path);
+        ASSERT_TRUE(output.is_open());
+        output << R"json({
+            "aircraft_type": "CUSTOM",
+            "name": "Second Envelope Test Aircraft",
+            "aircraft_id": "ENV_TEST_2",
+            "control_law_params": {
+                "pitch_attitude": {"p_gain": 1.0, "i_gain": 0.0, "d_gain": 0.0},
+                "roll_attitude": {"p_gain": 1.0, "i_gain": 0.0, "d_gain": 0.0},
+                "yaw_damper": {"p_gain": 1.0, "i_gain": 0.0, "d_gain": 0.0}
+            },
+            "stall_protection": {"base_stall_aoa_deg": 16.0}
+        })json";
+        ASSERT_TRUE(output.good());
+    }
+    const bool loaded_without_schedule = manager.loadConfigurationFromFile(next_path.string());
+    std::filesystem::remove(next_path);
+    ASSERT_TRUE(loaded_without_schedule) << manager.getLastError();
+    const auto& next_config = manager.getConfiguration();
+    ASSERT_EQ(defaultStallConfigurationSchedule().size(),
+              next_config.stall_params.configuration_schedule.size());
+    const auto next_row = getStallConfigurationData(15.0, true, next_config.stall_params);
+    EXPECT_DOUBLE_EQ(14.2, next_row.stall_aoa_deg);
+    EXPECT_DOUBLE_EQ(3.0, next_row.warning_margin_deg);
+    EXPECT_DOUBLE_EQ(2.5, next_row.protection_margin_deg);
     ASSERT_TRUE(manager.loadConfiguration(AircraftType::GENERIC_NARROW_BODY));
 }
 
@@ -590,10 +624,15 @@ TEST_F(FlightEnvelopeCalculatorTest, NarrowBodyLandingUsesLowerOfOperatingAndSta
     state_.flap_position_deg = 30.0;
     const auto landing = calculator.calculateLimits(state_);
     EXPECT_DOUBLE_EQ(10.0, landing.max_aoa);
-    EXPECT_DOUBLE_EQ(7.1, landing.stick_shaker_aoa);
-    EXPECT_DOUBLE_EQ(7.6, landing.stick_pusher_aoa);
+    EXPECT_DOUBLE_EQ(11.1, landing.critical_stall_aoa);
+    EXPECT_DOUBLE_EQ(7.6, landing.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(8.1, landing.stick_pusher_aoa);
 
     state_.flap_position_deg = 40.0;
+    const auto full_flaps = calculator.calculateLimits(state_);
+    EXPECT_DOUBLE_EQ(10.05, full_flaps.critical_stall_aoa);
+    EXPECT_DOUBLE_EQ(10.0, full_flaps.max_aoa);
+    state_.center_of_gravity_pct = 30.0;
     EXPECT_DOUBLE_EQ(9.55, calculator.calculateLimits(state_).max_aoa);
 }
 
@@ -621,19 +660,19 @@ TEST_F(FlightEnvelopeCalculatorTest, ConfigurationDependentStallAoAUsesSharedSch
     EXPECT_DOUBLE_EQ(13.5, clean.stick_pusher_aoa);
 
     const auto flaps_15_gear_up = calculate(15.0, false, false);
-    EXPECT_DOUBLE_EQ(12.5, flaps_15_gear_up.max_aoa);
-    EXPECT_DOUBLE_EQ(9.5, flaps_15_gear_up.stick_shaker_aoa);
-    EXPECT_DOUBLE_EQ(10.0, flaps_15_gear_up.stick_pusher_aoa);
+    EXPECT_DOUBLE_EQ(14.5, flaps_15_gear_up.max_aoa);
+    EXPECT_DOUBLE_EQ(10.5, flaps_15_gear_up.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(11.5, flaps_15_gear_up.stick_pusher_aoa);
 
     const auto flaps_15_gear_down = calculate(15.0, false, true);
-    EXPECT_DOUBLE_EQ(12.2, flaps_15_gear_down.max_aoa);
-    EXPECT_DOUBLE_EQ(9.2, flaps_15_gear_down.stick_shaker_aoa);
-    EXPECT_DOUBLE_EQ(9.7, flaps_15_gear_down.stick_pusher_aoa);
+    EXPECT_DOUBLE_EQ(14.2, flaps_15_gear_down.max_aoa);
+    EXPECT_DOUBLE_EQ(10.2, flaps_15_gear_down.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(11.2, flaps_15_gear_down.stick_pusher_aoa);
 
     const auto flaps_30_gear_extended = calculate(30.0, true, false);
-    EXPECT_DOUBLE_EQ(10.6, flaps_30_gear_extended.max_aoa);
-    EXPECT_DOUBLE_EQ(7.1, flaps_30_gear_extended.stick_shaker_aoa);
-    EXPECT_DOUBLE_EQ(7.6, flaps_30_gear_extended.stick_pusher_aoa);
+    EXPECT_DOUBLE_EQ(12.6, flaps_30_gear_extended.max_aoa);
+    EXPECT_DOUBLE_EQ(8.1, flaps_30_gear_extended.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(9.1, flaps_30_gear_extended.stick_pusher_aoa);
 
     const auto flaps_30_gear_down = calculate(30.0, false, true);
     EXPECT_DOUBLE_EQ(flaps_30_gear_extended.max_aoa, flaps_30_gear_down.max_aoa);
@@ -643,14 +682,14 @@ TEST_F(FlightEnvelopeCalculatorTest, ConfigurationDependentStallAoAUsesSharedSch
                      flaps_30_gear_down.stick_pusher_aoa);
 
     const auto flaps_27_5_gear_down = calculate(27.5, false, true);
-    EXPECT_DOUBLE_EQ(10.8, flaps_27_5_gear_down.max_aoa);
-    EXPECT_DOUBLE_EQ(7.05, flaps_27_5_gear_down.stick_shaker_aoa);
-    EXPECT_DOUBLE_EQ(7.8, flaps_27_5_gear_down.stick_pusher_aoa);
+    EXPECT_DOUBLE_EQ(12.8, flaps_27_5_gear_down.max_aoa);
+    EXPECT_DOUBLE_EQ(8.05, flaps_27_5_gear_down.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(9.3, flaps_27_5_gear_down.stick_pusher_aoa);
 
     const auto flaps_30_gear_up = calculate(30.0, false, false);
-    EXPECT_DOUBLE_EQ(10.6, flaps_30_gear_up.max_aoa);
-    EXPECT_DOUBLE_EQ(7.1, flaps_30_gear_up.stick_shaker_aoa);
-    EXPECT_DOUBLE_EQ(7.6, flaps_30_gear_up.stick_pusher_aoa);
+    EXPECT_DOUBLE_EQ(12.6, flaps_30_gear_up.max_aoa);
+    EXPECT_DOUBLE_EQ(8.1, flaps_30_gear_up.stick_shaker_aoa);
+    EXPECT_DOUBLE_EQ(9.1, flaps_30_gear_up.stick_pusher_aoa);
 }
 
 TEST_F(FlightEnvelopeCalculatorTest, CriticalStallAoAIsSharedAcrossOperatingAndPhysicalLimits) {
@@ -668,16 +707,16 @@ TEST_F(FlightEnvelopeCalculatorTest, CriticalStallAoAIsSharedAcrossOperatingAndP
     state.load_factor_g = 1.44;
 
     auto limits = calculator.calculateLimits(state);
-    EXPECT_NEAR(9.8, limits.critical_stall_aoa, 1.0e-12);
+    EXPECT_NEAR(10.3, limits.critical_stall_aoa, 1.0e-12);
     EXPECT_DOUBLE_EQ(limits.critical_stall_aoa, limits.max_aoa);
-    EXPECT_NEAR(6.8, limits.stick_shaker_aoa, 1.0e-12);
-    EXPECT_NEAR(7.3, limits.stick_pusher_aoa, 1.0e-12);
+    EXPECT_NEAR(7.3, limits.stick_shaker_aoa, 1.0e-12);
+    EXPECT_NEAR(7.8, limits.stick_pusher_aoa, 1.0e-12);
 
     configuration.envelope_limits.max_aoa_deg.hard_limit = 9.5;
     FlightEnvelopeCalculator restricted_calculator(configuration);
     ASSERT_EQ(StatusCode::SUCCESS, restricted_calculator.initialize());
     limits = restricted_calculator.calculateLimits(state);
-    EXPECT_NEAR(9.8, limits.critical_stall_aoa, 1.0e-12);
+    EXPECT_NEAR(10.3, limits.critical_stall_aoa, 1.0e-12);
     EXPECT_DOUBLE_EQ(9.5, limits.max_aoa);
 }
 

@@ -504,12 +504,11 @@ public:
     }
 
     bool isPilotOverriding(double threshold) const override {
-        if (!motor_hal_) {
-            return false;
-        }
-        const double pilot_force = getPilotForce();
         std::lock_guard<std::mutex> lock(mutex_);
-        return pusher_active_ && pilot_force < -std::max(0.0, threshold);
+        const double bounded_threshold = std::max(0.0, threshold);
+        return pilot_override_active_ ||
+            (pusher_active_ && std::isfinite(pilot_force_) &&
+             pilot_force_ < -bounded_threshold);
     }
 
 private:

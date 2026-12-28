@@ -272,6 +272,7 @@ private:
 
     // State
     AFDSPSCoordinationState current_state_;
+    bool afd_was_engaged_{false};
     std::chrono::steady_clock::time_point last_update_time_;
     AircraftState previous_state_;
 

@@ -111,6 +111,7 @@ struct StickPusherFeedback {
     bool interlock_closed{false};
     uint32_t fault_code{0};
     std::chrono::steady_clock::time_point timestamp{};
+    bool pilot_override_active{false};
 };
 
 struct StickPusherBITResult {

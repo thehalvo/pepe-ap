@@ -14,6 +14,11 @@ bool permitsPusherOverride(const ControlCommands& pilot) {
            pilot.elevator >= -1.0 && pilot.elevator <= 0.0;
 }
 
+bool hasValidPilotElevator(const ControlCommands& pilot) {
+    return pilot.valid && std::isfinite(pilot.elevator) &&
+           pilot.elevator >= -1.0 && pilot.elevator <= 1.0;
+}
+
 }
 
 SPSReversionaryCoordinator::SPSReversionaryCoordinator(
@@ -92,8 +97,10 @@ StatusCode SPSReversionaryCoordinator::coordinate(
 
     // Get current SPS state
     StallProtectionState new_sps_state = sps_->getState();
+    const bool physical_override = sps_->isPilotOverrideDetected();
     const bool pusher_active = new_sps_state >= StallProtectionState::STALL_PROTECTION &&
-        permitsPusherOverride(pilot_input) && sps_->getStickPusherStatus().active;
+        !physical_override && permitsPusherOverride(pilot_input) &&
+        sps_->getStickPusherStatus().active;
     const bool pusher_changed = pusher_active != current_state_.stick_pusher_override;
     if (pusher_changed && pusher_active) ++metrics_.autopilot_overrides;
     current_state_.stick_pusher_override = pusher_active;
@@ -107,7 +114,8 @@ StatusCode SPSReversionaryCoordinator::coordinate(
     current_state_.current_autopilot_mode = afd_->getActiveMode();
 
     // Detect pilot intervention
-    current_state_.pilot_intervention_detected = detectPilotIntervention(pilot_input);
+    const bool pilot_input_changed = detectPilotIntervention(pilot_input);
+    current_state_.pilot_intervention_detected = physical_override || pilot_input_changed;
 
     // Calculate blend factor for control commands
     double target_blend = calculateBlendFactor(new_sps_state, pilot_input);
@@ -180,6 +188,12 @@ ControlCommands SPSReversionaryCoordinator::applyReversionaryBehavior(
     // Store command values for state tracking
     current_state_.autopilot_elevator_command = autopilot_commands.elevator;
     current_state_.sps_elevator_command = sps_commands.elevator;
+    const bool physical_override = sps_->isPilotOverrideDetected();
+    if (physical_override) {
+        current_state_.stick_pusher_override = false;
+        current_state_.pilot_intervention_detected = true;
+        current_state_.sps_elevator_command = autopilot_commands.elevator;
+    }
 
     // Start with autopilot commands
     ControlCommands blended_commands = autopilot_commands;
@@ -187,7 +201,8 @@ ControlCommands SPSReversionaryCoordinator::applyReversionaryBehavior(
     // Apply blending based on current blend factor
     if (current_state_.sps_blend_factor > 0.0) {
         // Recheck the pilot and actuator in case either changed after coordination.
-        const bool pusher_active = current_state_.stick_pusher_override &&
+        const bool pusher_active = !physical_override &&
+            current_state_.stick_pusher_override &&
             permitsPusherOverride(pilot_input) && sps_->getStickPusherStatus().active;
         if (pusher_active) {
             blended_commands.elevator = std::max(autopilot_commands.elevator, sps_commands.elevator);
@@ -195,7 +210,7 @@ ControlCommands SPSReversionaryCoordinator::applyReversionaryBehavior(
                 autopilot_commands.throttle,
                 std::max(autopilot_commands.throttle, 0.8), // Ensure power
                 current_state_.sps_blend_factor);
-        } else if (autopilot_commands.elevator < 0.0) {
+        } else if (!physical_override && autopilot_commands.elevator < 0.0) {
             // A warning can limit pitch up without introducing a pitch down command.
             const double limited = std::clamp(sps_commands.elevator, autopilot_commands.elevator, 0.0);
             blended_commands.elevator = blendCommands(
@@ -211,8 +226,11 @@ ControlCommands SPSReversionaryCoordinator::applyReversionaryBehavior(
         }
     }
 
-    // Handle pilot override if detected and allowed
-    if (current_state_.pilot_intervention_detected && config_.allow_pilot_override) {
+    if (physical_override) {
+        if (hasValidPilotElevator(pilot_input)) {
+            blended_commands.elevator = pilot_input.elevator;
+        }
+    } else if (current_state_.pilot_intervention_detected && config_.allow_pilot_override) {
         // Pilot has control, reduce automation authority
         double pilot_authority = 0.8;
         blended_commands.elevator = blendCommands(

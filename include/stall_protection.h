@@ -34,6 +34,7 @@ namespace ap {
 // Forward declarations
 class AoAReductionTracker;
 class StallProtectionMetrics;
+struct SPSTelemetrySnapshot;
 
 // Type alias for sensor voting internal result type
 using SensorVotingResult = SensorVotingAlgorithms::VotingResult;
@@ -408,6 +409,12 @@ public:
      * @return Stick pusher status
      */
     virtual StickPusherStatus getStickPusherStatus() const = 0;
+
+    /**
+     * @brief Check whether the physical pilot override signal is active
+     * @return true while valid physical override evidence is active
+     */
+    virtual bool isPilotOverrideDetected() const { return false; }
     
     /**
      * @brief Get the current angle of attack margin to stall
@@ -640,6 +647,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode update(const AircraftState& state) override;
+    void captureFDRSnapshot(const AircraftState& state,
+                            SPSTelemetrySnapshot& snapshot) const;
     StatusCode invalidateAoAInput() override;
     void notifyUpdateStatus(StatusCode status) override;
     bool isLastUpdateFailureIsolated() const noexcept override {
@@ -683,6 +692,7 @@ public:
      * @return Stick pusher status
      */
     StickPusherStatus getStickPusherStatus() const override;
+    bool isPilotOverrideDetected() const override;
     
     /**
      * @brief Get the current angle of attack margin to stall
@@ -1450,6 +1460,7 @@ protected:
     static constexpr double AUTOPILOT_DISCONNECT_TIMEOUT_MS = 200.0;   // Max time to confirm disconnect
     static constexpr double OVERRIDE_BLEND_RATE = 0.1;                  // Authority transfer rate per update
     static constexpr double PILOT_OVERRIDE_FORCE_THRESHOLD = 0.7;       // Force threshold for pilot override
+    static constexpr double PUSHER_OVERRIDE_INHIBIT_FORCE_THRESHOLD = 0.5;
 
     /**
      * @brief Determine appropriate override authority based on SPS state
@@ -1478,6 +1489,7 @@ protected:
      * @param pilot_force Current pilot control force
      */
     void handlePilotOverride(double pilot_force);
+    bool refreshPusherPermission();
 
     /**
      * @brief Notify registered callbacks of autopilot status change
@@ -1876,6 +1888,11 @@ private:
      */
     bool isNearStallCondition(const AircraftState& state) const;
 
+    StickShakerStatus stickShakerStatusLocked() const;
+    StickPusherStatus stickPusherStatusLocked() const;
+    void fillFDRSnapshotLocked(const AircraftState& state,
+                               SPSTelemetrySnapshot& snapshot) const;
+
     // Force calibration system
     std::unique_ptr<class StickPusherForceCalibration> force_calibration_;
 
@@ -1887,6 +1904,7 @@ private:
     double last_warning_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     double last_pusher_response_time_ms_ = std::numeric_limits<double>::quiet_NaN();
     double last_update_time_ms_ = std::numeric_limits<double>::quiet_NaN();
+    std::optional<double> last_pusher_activation_latency_ms_;
     size_t total_update_count_ = 0;
     size_t warning_activation_count_ = 0;
     size_t pusher_activation_count_ = 0;

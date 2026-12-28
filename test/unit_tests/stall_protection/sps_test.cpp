@@ -148,13 +148,17 @@ public:
     }
 
     double getPilotForce() const override {
-        return 0.0;
+        return pilot_force;
     }
 
     bool isPilotOverriding(double) const override {
-        return false;
+        if (override_read_failed) throw std::runtime_error("Override input unavailable");
+        return override_signal;
     }
 
+    double pilot_force = 0.0;
+    bool override_signal = false;
+    bool override_read_failed = false;
     bool fail_deactivation = false;
     int activation_count = 0;
     int deactivation_count = 0;
@@ -1132,6 +1136,69 @@ TEST_F(StallProtectionTest, LostInputReleasesPusherAndRequiresNewCriticalMeasure
     EXPECT_TRUE(sps->getStickPusherStatus().active);
     sps->setEnabled(false);
     EXPECT_FALSE(sps->getStickPusherStatus().active);
+}
+
+TEST_F(StallProtectionTest, PhysicalOverrideWithdrawsPitchAuthorityUntilNewCriticalSamples) {
+    RecordProperty("requirements", "DR-SP-02 FR-SP-06 SR-SP-07");
+    struct Feedback {
+        double force;
+        bool override_signal;
+        bool read_failed;
+        bool pilot_override_expected;
+    };
+    for (const auto& feedback : {
+             Feedback{-0.6, false, false, true},
+             Feedback{-0.8, false, false, true},
+             Feedback{0.0, true, false, true},
+             Feedback{0.8, false, false, false},
+             Feedback{std::numeric_limits<double>::quiet_NaN(), false, false, false},
+             Feedback{0.0, false, true, false}}) {
+        SCOPED_TRACE(feedback.force);
+        StandardSPS protection(config_);
+        ASSERT_EQ(protection.initialize(), StatusCode::OK);
+        auto hardware = std::make_unique<RecordingStickPusher>();
+        auto* pusher = hardware.get();
+        StandardSPSTestAccess::installPusherHardware(protection, std::move(hardware));
+
+        auto state = createHighAoAState(18.0);
+        const auto now = std::chrono::steady_clock::now();
+        const auto sample = [&](int age_ms) {
+            state.timestamp = now - std::chrono::milliseconds(age_ms);
+            state.sensor_status.aoa_primary_timestamp = state.timestamp;
+            state.sensor_status.aoa_secondary_timestamp = state.timestamp;
+            return protection.update(state);
+        };
+        ASSERT_EQ(sample(65), StatusCode::OK);
+        ASSERT_EQ(sample(45), StatusCode::OK);
+        ASSERT_TRUE(protection.getStickPusherStatus().active);
+
+        pusher->pilot_force = feedback.force;
+        pusher->override_signal = feedback.override_signal;
+        pusher->override_read_failed = feedback.read_failed;
+        auto pilot = createNeutralCommands();
+        pilot.elevator = -0.4;
+        pilot.aileron = 0.2;
+        const auto result = protection.protectCommands(pilot);
+        EXPECT_DOUBLE_EQ(result.elevator, pilot.elevator);
+        EXPECT_DOUBLE_EQ(result.aileron, 0.1);
+        EXPECT_EQ(protection.isPilotOverrideDetected(), feedback.pilot_override_expected);
+        EXPECT_FALSE(protection.getAutopilotCoordinationState().override_active);
+        EXPECT_FALSE(protection.getStickPusherStatus().active);
+        EXPECT_TRUE(protection.getStickShakerStatus().active);
+        EXPECT_EQ(pusher->deactivation_count, 1);
+        ASSERT_EQ(sample(25), StatusCode::OK);
+        EXPECT_FALSE(protection.getStickPusherStatus().active);
+
+        pusher->pilot_force = 0.0;
+        pusher->override_signal = false;
+        pusher->override_read_failed = false;
+        ASSERT_EQ(sample(20), StatusCode::OK);
+        EXPECT_FALSE(protection.isPilotOverrideDetected());
+        EXPECT_FALSE(protection.getStickPusherStatus().active);
+        ASSERT_EQ(sample(0), StatusCode::OK);
+        EXPECT_TRUE(protection.getStickPusherStatus().active);
+        EXPECT_EQ(pusher->activation_count, 2);
+    }
 }
 
 TEST_F(StallProtectionTest, PusherForceLimitDoesNotSetElevatorCommand) {

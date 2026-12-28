@@ -972,7 +972,8 @@ bool validateStallProtectionParameters(
     }
 
     for (std::size_t index = 0; index < parameters.configuration_schedule.size(); ++index) {
-        const auto& configuration = parameters.configuration_schedule[index];
+        const auto configuration =
+            parameters.resolveConfiguration(parameters.configuration_schedule[index]);
         if (!std::isfinite(configuration.flap_position) ||
             configuration.flap_position < 0.0 ||
             (configuration.flap_position == 0.0 && !configuration.gear_extended) ||
@@ -1267,6 +1268,8 @@ bool AircraftConfigurationManager::loadConfigurationFromFile(const std::string& 
         loaded = predefined->second;
     } else {
         loaded.control_surfaces = {};
+        // Omitted stall settings belong to this aircraft, never the previous selection.
+        loaded.stall_params = {};
     }
     loaded.type = requested_type;
     loaded.approach_envelope_margins = {};

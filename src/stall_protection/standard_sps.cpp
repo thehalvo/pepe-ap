@@ -598,7 +598,6 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     const AircraftState& state = validated_state;
     
     std::unique_lock<std::mutex> lock(mutex_);
-
     if (shaker_hardware_fault_latched_.load() &&
         shaker_hardware_health_.load() == static_cast<int>(ActuatorHealth::HEALTHY)) {
         stick_shaker_.active = false;
@@ -1038,6 +1037,12 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
         pusher_command_status != StatusCode::OK) {
         actuator_command_status = pusher_command_status;
     }
+    if (stick_pusher_.active && aoa_reduction_tracker_ &&
+        pusher_evidence_.latest_sample != TimePoint{}) {
+        aoa_reduction_tracker_->observeAoA(
+            pusher_evidence_.measured_aoa_deg,
+            pusher_evidence_.latest_sample);
+    }
     auto pusher_time = std::chrono::steady_clock::now() - pusher_start;
     double pusherTimeMs = std::chrono::duration<double, std::milli>(pusher_time).count();
     last_pusher_response_time_ms_ = pusherTimeMs;
@@ -1079,9 +1084,11 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     updateBayesianModel(state);
 
     // Capture the values needed by the recorder before releasing the SPS lock.
-    const StallProtectionState recorded_state = state_;
-    const double recorded_aoa_margin = filtered_aoa_margin_;
-    SPSFlightDataRecorderIntegration* recorder = fdr_integration_.get();
+    auto* recorder = fdr_integration_.get();
+    std::optional<SPSTelemetrySnapshot> recorded_snapshot;
+    if (recorder && recorder->isEnabled()) {
+        fillFDRSnapshotLocked(state, recorded_snapshot.emplace());
+    }
     const auto shaker_status = stick_shaker_.activation_failed
         ? stick_shaker_.last_activation_status : StatusCode::OK;
     const auto pusher_status = stick_pusher_.activation_failed
@@ -1090,24 +1097,8 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
     lock.unlock();
 
     // DR-SP-03: Record stall protection telemetry to FDR
-    if (recorder && recorder->isEnabled()) {
-        recorder->recordTelemetry(this, state);
-
-        // Record state transitions
-        if (recorded_state != previous_state) {
-            recorder->recordStateTransition(previous_state, recorded_state,
-                                            recorded_aoa_margin);
-        }
-
-        // Record timing compliance for certification
-        if (recorded_state == StallProtectionState::STALL_PROTECTION ||
-            recorded_state == StallProtectionState::STALL_WARNING) {
-            recorder->recordTimingCompliance(
-                "PR-SP-03",
-                pusherTimeMs,
-                1000.0,
-                pusherTimeMs <= 1000.0);
-        }
+    if (recorded_snapshot) {
+        recorder->recordTelemetry(*recorded_snapshot, state);
     }
 
     const int shaker_health = shaker_hardware_health_.load();
@@ -1147,6 +1138,17 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
     
     // Create a copy of the commands
     ControlCommands protected_commands = commands;
+    // Force can change between the sensor update and command arbitration.
+    const bool pusher_permitted = refreshPusherPermission();
+    if (!pusher_permitted) {
+        pusher_evidence_ = {};
+        if (autopilot_coordination_state_.override_active) {
+            updateAutopilotCoordination();
+        }
+        if (stick_pusher_.active && !pusher_deactivation_pending_.load()) {
+            updateStickPusher(current_state_);
+        }
+    }
 
     // First, handle coordination with other protection systems
     protected_commands = coordinateWithOtherProtections(protected_commands, current_state_);
@@ -1307,13 +1309,7 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
                 }
                 protected_commands.elevator = selected_elevator.value;
                 
-                // Count a measured shortfall once even if several channels request commands.
-                const bool new_sample = aoa_reduction_tracker_ &&
-                    pusher_evidence_.latest_sample > aoa_reduction_tracker_->lastSampleTime();
-                const bool rate_met = enforceAoAReductionRate(current_state_, protected_commands);
-                if (new_sample && !rate_met && aoa_reduction_tracker_->hasValidRate()) {
-                    ++aoa_rate_violations_;
-                }
+                enforceAoAReductionRate(current_state_, protected_commands);
             } else {
                 // Severely limit pull-up commands
                 if (protected_commands.elevator < 0.0) {
@@ -1336,6 +1332,10 @@ ControlCommands StandardSPS::protectCommands(const ControlCommands& commands) {
         case StallProtectionState::NORMAL:
             // Normal protection handled by predictive case above
             break;
+    }
+
+    if (!pusher_permitted) {
+        protected_commands.elevator = commands.elevator;
     }
     
     // Record response time for certification
@@ -1361,6 +1361,7 @@ void StandardSPS::setEnabled(bool enabled) {
         state_ = StallProtectionState::NORMAL;
         predicted_stall_ = false;
         pusher_evidence_ = {};
+        pilot_override_detected_ = false;
         updateProtectionStatus();
         updateAutopilotCoordination();
         if (previous_state != StallProtectionState::NORMAL) updateWarnings(previous_state);
@@ -1393,6 +1394,10 @@ StallProtectionState StandardSPS::getState() const {
 
 StickShakerStatus StandardSPS::getStickShakerStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return stickShakerStatusLocked();
+}
+
+StickShakerStatus StandardSPS::stickShakerStatusLocked() const {
     StickShakerStatus status = stick_shaker_;
     if (stick_shaker_controller_) {
         const StickShaker::DeviceState device_state =
@@ -1408,6 +1413,10 @@ StickShakerStatus StandardSPS::getStickShakerStatus() const {
 
 StickPusherStatus StandardSPS::getStickPusherStatus() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return stickPusherStatusLocked();
+}
+
+StickPusherStatus StandardSPS::stickPusherStatusLocked() const {
     StickPusherStatus status = stick_pusher_;
     const int health = pusher_hardware_health_.load();
     status.hardware_fault_code = pusher_hardware_fault_code_.load();
@@ -1422,6 +1431,11 @@ StickPusherStatus StandardSPS::getStickPusherStatus() const {
         status.commanded_force_newtons = {};
     }
     return status;
+}
+
+bool StandardSPS::isPilotOverrideDetected() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pilot_override_detected_;
 }
 
 double StandardSPS::getAoAMargin() const {
@@ -1828,6 +1842,7 @@ StatusCode StandardSPS::invalidateAoAInput() {
         return status;
     }
     pusher_evidence_ = {};
+    refreshPusherPermission();
     if (autopilot_coordination_state_.override_active) {
         updateAutopilotCoordination();
     }
@@ -1855,6 +1870,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
         stick_pusher_.active = false;
         stick_pusher_.force_command_normalized = 0.0;
         stick_pusher_.commanded_force_newtons = {};
+        last_pusher_activation_latency_ms_.reset();
         stick_pusher_.last_activation_status = StatusCode::ERROR_HARDWARE_FAILURE;
         stick_pusher_.activation_failed = true;
         return StatusCode::ERROR_HARDWARE_FAILURE;
@@ -2026,6 +2042,13 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
             pusher_hardware_fault_latched_.store(false);
             pusher_hardware_fault_code_.store(0U);
             stick_pusher_.start_time = std::chrono::steady_clock::now();
+            if (pusher_evidence_.first_critical_sample != TimePoint{} &&
+                stick_pusher_.start_time >= pusher_evidence_.first_critical_sample) {
+                last_pusher_activation_latency_ms_ =
+                    std::chrono::duration<double, std::milli>(
+                        stick_pusher_.start_time -
+                        pusher_evidence_.first_critical_sample).count();
+            }
             if (aoa_reduction_tracker_) {
                 aoa_reduction_tracker_->startTracking(
                     pusher_evidence_.measured_aoa_deg,
@@ -2087,6 +2110,7 @@ StatusCode StandardSPS::updateStickPusher(const AircraftState& state) {
         stick_pusher_.active = false;
         stick_pusher_.force_command_normalized = 0.0;
         stick_pusher_.commanded_force_newtons = {};
+        last_pusher_activation_latency_ms_.reset();
         stick_pusher_.last_activation_status = StatusCode::OK;
         stick_pusher_.activation_failed = false;
         if (hardware_release_required &&
@@ -2654,6 +2678,10 @@ bool StandardSPS::enforceWarningMargin(double airspeed, double stall_speed) {
 }
 
 void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
+    if (!refreshPusherPermission()) {
+        pusher_evidence_ = {};
+        return;
+    }
     const auto& state = current_state_;
     const double max_age_ms = sensor_fusion_contract_.max_data_age_ms;
     const auto& vote = aoa_voting_result_;
@@ -2672,7 +2700,6 @@ void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
         (state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE &&
          state.angle_of_attack < critical_aoa) ||
         !hasCorrectiveAoAAuthority()) {
-        pilot_override_detected_ = false;
         pusher_evidence_ = {};
         return;
     }
@@ -2691,7 +2718,6 @@ void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
         if (!channel.valid || !channel.reading_available ||
             channel.sensor_id.empty() || channel.timestamp == TimePoint{} ||
             !isFreshSPSSensorTimestamp(channel.timestamp, now, max_age_ms)) {
-            pilot_override_detected_ = false;
             pusher_evidence_ = {};
             return;
         }
@@ -2702,25 +2728,13 @@ void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
     if (contributors_changed) {
         pusher_evidence_ = {};
     } else if (sample < pusher_evidence_.latest_sample) {
-        pilot_override_detected_ = false;
         pusher_evidence_ = {};
         return;
     }
 
-    // The hardware override flag only applies after engagement. Check the
-    // force measurement itself before granting any corrective authority.
-    const double pilot_force = stick_pusher_hw_ && pusher_hardware_initialized_
-        ? stick_pusher_hw_->getPilotForce() : 0.0;
-    const bool hardware_override = pilot_force < -PILOT_OVERRIDE_FORCE_THRESHOLD;
-    if (stick_pusher_.active && hardware_override && !pilot_override_detected_) {
-        handlePilotOverride(std::abs(pilot_force));
-    }
-    pilot_override_detected_ = hardware_override;
-
     const double column = state.control_column_position;
-    const bool pilot_not_correcting = std::isfinite(column) && column >= -1.0 &&
-        column <= 0.0 && std::isfinite(pilot_force) &&
-        std::abs(pilot_force) <= PILOT_OVERRIDE_FORCE_THRESHOLD &&
+    const bool pilot_not_correcting = std::isfinite(column) &&
+        column >= -1.0 && column <= 0.0 &&
         state.timestamp != TimePoint{} &&
         isFreshSPSSensorTimestamp(state.timestamp, now, max_age_ms);
     if (!pilot_not_correcting) {
@@ -2744,7 +2758,8 @@ void StandardSPS::updatePusherEvidence(double critical_aoa, TimePoint now) {
 }
 
 bool StandardSPS::isCriticalPusherCommandEligible() const {
-    if (pusher_evidence_.first_critical_sample == TimePoint{} ||
+    if (pilot_override_detected_ ||
+        pusher_evidence_.first_critical_sample == TimePoint{} ||
         pusher_evidence_.latest_sample - pusher_evidence_.first_critical_sample <
             std::chrono::duration<double>(WARNING_SAMPLE_PERIOD_SEC)) {
         return false;
@@ -2796,9 +2811,9 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
     bool measured_rate_valid = false;
     if (aoa_reduction_tracker_) {
         if (valid_aoa_sample) {
-            current_reduction_rate = aoa_reduction_tracker_->updateTracking(
-                measured_aoa, commands.elevator, sample_time);
-            measured_rate_valid = aoa_reduction_tracker_->hasValidRate();
+            current_reduction_rate = aoa_reduction_tracker_->achievedReductionRate();
+            measured_rate_valid = aoa_reduction_tracker_->hasValidRate() &&
+                aoa_reduction_tracker_->lastSampleTime() == sample_time;
         } else {
             aoa_reduction_tracker_->invalidateRate(sample_time);
         }
@@ -2826,8 +2841,15 @@ bool StandardSPS::enforceAoAReductionRate(const AircraftState& state, ControlCom
         NormalizedElevatorCommand::fromRaw(commands.elevator).value,
         required_elevator.value);
 
-    return measured_rate_valid &&
-           current_reduction_rate >= TARGET_AOA_REDUCTION_RATE;
+    const bool rate_met = measured_rate_valid &&
+        current_reduction_rate >= TARGET_AOA_REDUCTION_RATE;
+    // Several FCC channels can request commands for one measured sample.
+    if (valid_aoa_sample && aoa_reduction_tracker_ &&
+        aoa_reduction_tracker_->recordElevatorCommand(commands.elevator, sample_time) &&
+        measured_rate_valid && !rate_met) {
+        ++aoa_rate_violations_;
+    }
+    return rate_met;
 }
 
 NormalizedElevatorCommand StandardSPS::calculateElevatorForAoARate(
@@ -3388,6 +3410,16 @@ StatusCode StandardSPS::initializeHardwareInterfaces() {
                         });
                     pusher_initialized =
                         stick_pusher_hw_->setEnabled(true) == StatusCode::OK;
+                    if (pusher_initialized) {
+                        ActuatorStatus initial_status;
+                        pusher_initialized =
+                            stick_pusher_hw_->getStatus(initial_status) == StatusCode::OK &&
+                            initial_status.health == ActuatorHealth::HEALTHY &&
+                            initial_status.fault_code == 0U;
+                        if (pusher_initialized) {
+                            handlePusherHardwareStatus(initial_status);
+                        }
+                    }
                 }
             }
         }
@@ -4719,6 +4751,65 @@ bool StandardSPS::isNearStallCondition(const AircraftState& state) const {
     return (current_margin < aoa_voting_config_.near_stall_margin_deg);
 }
 
+void StandardSPS::captureFDRSnapshot(
+    const AircraftState& state,
+    SPSTelemetrySnapshot& snapshot) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fillFDRSnapshotLocked(state, snapshot);
+}
+
+void StandardSPS::fillFDRSnapshotLocked(
+    const AircraftState& state,
+    SPSTelemetrySnapshot& snapshot) const {
+    snapshot.state = state_;
+    snapshot.aoa_margin_deg = filtered_aoa_margin_;
+
+    const auto shaker = stickShakerStatusLocked();
+    snapshot.stick_shaker_active = shaker.active;
+    snapshot.stick_shaker_intensity = shaker.intensity;
+    const auto pusher = stickPusherStatusLocked();
+    snapshot.stick_pusher_active = pusher.active;
+    snapshot.stick_pusher_force = pusher.force_command_normalized;
+    snapshot.stick_pusher_force_newtons = pusher.commanded_force_newtons.value;
+    snapshot.predicted_stall = predicted_stall_;
+    snapshot.time_to_stall_sec = predicted_time_to_stall_sec_;
+    snapshot.prediction_confidence = prediction_confidence_;
+    snapshot.autopilot_override_active = autopilot_coordination_state_.override_active;
+    snapshot.override_authority = autopilot_coordination_state_.override_authority;
+    snapshot.aoa_voting_valid = aoa_voting_result_.voting_valid;
+    snapshot.valid_aoa_sensor_count = aoa_voting_result_.valid_sensor_count;
+    snapshot.aoa_sensor_disagreement_deg = aoa_voting_result_.max_disagreement_deg;
+    snapshot.degraded_sensor_mode = aoa_voting_result_.degraded_mode;
+    snapshot.protection_priority = protection_status_.priority;
+
+    snapshot.timestamp = state.timestamp != TimePoint{}
+        ? state.timestamp : std::chrono::steady_clock::now();
+    snapshot.current_aoa_deg = state.angle_of_attack;
+    snapshot.stall_aoa_deg = std::isfinite(state.angle_of_attack) &&
+        std::isfinite(filtered_aoa_margin_)
+        ? state.angle_of_attack + filtered_aoa_margin_
+        : std::numeric_limits<double>::quiet_NaN();
+    snapshot.aoa_rate_deg_per_sec = state.aoa_rate_deg_per_sec;
+    snapshot.pitch_rate_deg_per_sec = state.pitch_rate;
+    snapshot.airspeed_kts = state.airspeed;
+    snapshot.flap_position_deg = state.flap_position_deg;
+    snapshot.landing_gear_down = state.gear_down;
+    snapshot.stall_speed_kts = estimateStallSpeedFromConfiguration(state);
+    snapshot.speed_margin_kts = snapshot.airspeed_kts - snapshot.stall_speed_kts;
+    snapshot.ice_contamination_factor = ice_contamination_factor_;
+
+    const double unavailable = std::numeric_limits<double>::quiet_NaN();
+    snapshot.warning_duration_sec = warning_duration_tracker_.active
+        ? warning_duration_tracker_.accumulated_duration_sec : unavailable;
+    snapshot.pusher_activation_latency_ms = pusher.active
+        ? last_pusher_activation_latency_ms_.value_or(unavailable) : unavailable;
+    snapshot.aoa_reduction_rate_deg_per_sec = pusher.active && aoa_reduction_tracker_ &&
+        aoa_reduction_tracker_->hasValidRate() &&
+        pusher_evidence_.latest_sample == aoa_reduction_tracker_->lastSampleTime()
+        ? aoa_reduction_tracker_->achievedReductionRate() : unavailable;
+    snapshot.response_time_ms = last_update_time_ms_;
+}
+
 AoASensorVotingResult StandardSPS::getAoASensorVotingResult() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return aoa_voting_result_;
@@ -4919,6 +5010,7 @@ StatusCode StandardSPS::registerAutopilotStatusCallback(AutopilotStatusCallback 
 }
 
 SPSOverrideAuthority StandardSPS::determineOverrideAuthority() const {
+    if (pilot_override_detected_) return SPSOverrideAuthority::NONE;
     if (state_ >= StallProtectionState::STALL_WARNING &&
         !isCriticalPusherCommandEligible()) {
         return SPSOverrideAuthority::PITCH_LIMITING;
@@ -5178,6 +5270,44 @@ void StandardSPS::handlePilotOverride(double pilot_force) {
                 "Pilot override during stall protection");
         }
     }
+}
+
+bool StandardSPS::refreshPusherPermission() {
+    AP_REQUIREMENT_TRACE("DR-SP-02", "Honor pilot force and the physical pusher override signal");
+
+    if (!stick_pusher_hw_) {
+        pilot_override_detected_ = false;
+        return !hardware_required_at_startup_;
+    }
+    if (!pusher_hardware_initialized_ ||
+        pusher_hardware_health_.load() != static_cast<int>(ActuatorHealth::HEALTHY) ||
+        pusher_hardware_fault_latched_.load()) {
+        return false;
+    }
+
+    const bool was_overriding = pilot_override_detected_;
+    double force;
+    bool override_signal;
+    try {
+        force = stick_pusher_hw_->getPilotForce();
+        override_signal = stick_pusher_hw_->isPilotOverriding(
+            PUSHER_OVERRIDE_INHIBIT_FORCE_THRESHOLD);
+    } catch (...) {
+        // An unreadable override channel cannot authorize a corrective command.
+        return false;
+    }
+
+    if (!std::isfinite(force) || std::abs(force) > 1.0) {
+        pilot_override_detected_ = was_overriding || override_signal;
+        return false;
+    }
+    pilot_override_detected_ = override_signal ||
+        force < -PUSHER_OVERRIDE_INHIBIT_FORCE_THRESHOLD;
+    if (!was_overriding && stick_pusher_.active && force < -PILOT_OVERRIDE_FORCE_THRESHOLD) {
+        handlePilotOverride(-force);
+    }
+    return !pilot_override_detected_ && !pusher_deactivation_pending_.load() &&
+        std::abs(force) <= PILOT_OVERRIDE_FORCE_THRESHOLD;
 }
 
 void StandardSPS::notifyAutopilotStatusCallbacks(AutopilotEngagementStatus status, AutopilotMode mode) {
@@ -5471,28 +5601,7 @@ StatusCode StandardSPS::recordToFDR(const AircraftState& state) {
         return StatusCode::SUCCESS;
     }
 
-    StatusCode status = fdr_integration_->recordTelemetry(this, state);
-
-    if (stick_shaker_.active) {
-        double speed_margin = state.airspeed - estimateStallSpeedFromConfiguration(state);
-        fdr_integration_->recordStickShakerActivation(
-            stick_shaker_.intensity,
-            aoa_margin_,
-            state.airspeed);
-    }
-
-    if (stick_pusher_.active) {
-        auto now = std::chrono::steady_clock::now();
-        double activation_latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            now - stick_pusher_.start_time).count();
-
-        fdr_integration_->recordStickPusherActivation(
-            stick_pusher_.force_command_normalized,
-            aoa_margin_,
-            activation_latency_ms);
-    }
-
-    return status;
+    return fdr_integration_->recordTelemetry(this, state);
 }
 
 SPSFDRMetrics StandardSPS::getFDRMetrics() const {

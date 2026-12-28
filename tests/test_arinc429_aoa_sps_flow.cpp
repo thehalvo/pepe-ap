@@ -6,6 +6,7 @@
 #include "data_fusion.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
+#include "flight_envelope_calculator.h"
 #include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "sensor_interface.h"
@@ -51,6 +52,43 @@ SensorData makeAoAState(double aggregate_aoa, ap::TimePoint timestamp) {
     data.aoa_deg = aggregate_aoa;
     data.aoa_valid = true;
     data.signalQuality = 1.0;
+    return data;
+}
+
+SensorData makeValidatedSelectionSample(const std::string& source_id,
+                                        double airspeed,
+                                        ap::TimePoint timestamp,
+                                        bool aoa_valid) {
+    SensorData data = makeAoAState(
+        aoa_valid ? 3.0 : std::numeric_limits<double>::quiet_NaN(), timestamp);
+    data.state.airspeed = data.airspeed_knots = airspeed;
+    data.state.vstall_current = 130.0;
+    data.rates_valid = true;
+    data.aoa_valid = aoa_valid;
+    data.origin = ap::SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.state.origin = data.origin;
+    data.state.oldest_contributing_sample = timestamp;
+    data.signalQuality = 0.9;
+    auto& metadata = data.fusion_metadata;
+    metadata.source_id = source_id;
+    metadata.contributing_sources = {source_id};
+    metadata.quality_factor = 0.9;
+    metadata.confidence = 0.9;
+    metadata.valid = true;
+    metadata.origin = data.origin;
+    metadata.fusion_time = timestamp;
+
+    auto& status = data.state.sensor_status;
+    status.aoa_primary_valid = aoa_valid;
+    status.aoa_secondary_valid = false;
+    status.aoa_tertiary_valid = false;
+    status.aoa_computed_valid = false;
+    status.aoa_primary_reading_available = aoa_valid;
+    status.aoa_primary_sensor_id = aoa_valid ? source_id + "_AOA" : "";
+    status.aoa_primary_deg = 3.0;
+    status.aoa_primary_quality = aoa_valid ? 0.9 : 0.0;
+    status.aoa_primary_timestamp = aoa_valid ? timestamp : ap::TimePoint{};
+    status.updateAggregateStatus();
     return data;
 }
 
@@ -1075,6 +1113,174 @@ TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
     EXPECT_EQ(fcc->stop(), StatusCode::OK);
 }
 
+TEST(ARINC429AoASPSFlowTest, ValidatedSelectionAoALossFeedsOnlyAirspeedWarning) {
+    RecordProperty("requirements", "SR-FCC-04 FR-SIF-07 FR-SP-02 DR-SP-04 SR-SP-07");
+
+    auto fcc = std::make_shared<ap::FlightControlComputer>(50.0);
+    ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
+    auto sps = std::make_shared<ap::StandardSPS>(ap::AircraftConfiguration{});
+    ASSERT_NO_FATAL_FAILURE(initializeSps(*sps));
+    fcc->setSPS(sps);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->setMode(ap::AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(12000.0, 90.0);
+
+    const auto initial_time = std::chrono::steady_clock::now();
+    auto initial_primary = makeValidatedSelectionSample(
+        "primary", 155.0, initial_time, true);
+    auto initial_secondary = makeValidatedSelectionSample(
+        "secondary", 155.0, initial_time, true);
+    ASSERT_EQ(fcc->updateRedundantSensorData(
+                  {initial_primary, initial_secondary}), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+    std::this_thread::sleep_for(100ms);
+
+    const auto updates = [&] {
+        return sps->getPerformanceMetrics().at("total_updates");
+    };
+    const auto wait_for_update = [&](double previous_updates) {
+        const auto deadline = std::chrono::steady_clock::now() + 200ms;
+        while (std::chrono::steady_clock::now() < deadline &&
+               updates() == previous_updates) {
+            std::this_thread::sleep_for(2ms);
+        }
+    };
+
+    const auto missing_aoa = makeValidatedSelectionSample(
+        "primary", 155.0, std::chrono::steady_clock::now(), false);
+    const double before_single_source_backup = updates();
+    ASSERT_EQ(fcc->updateSensorData(missing_aoa), StatusCode::ERROR_SENSOR_FAILURE);
+    wait_for_update(before_single_source_backup);
+    EXPECT_DOUBLE_EQ(updates(), before_single_source_backup + 1.0);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(fcc->getPublishedAircraftState());
+    EXPECT_FALSE(fcc->getAutopilotCommands().valid);
+
+    auto invalid_quality = makeValidatedSelectionSample(
+        "primary", 155.0, std::chrono::steady_clock::now(), false);
+    invalid_quality.fusion_metadata.quality_factor = 0.0;
+    const double before_invalid_quality = updates();
+    EXPECT_EQ(fcc->updateSensorData(invalid_quality), StatusCode::ERROR_SENSOR_FAILURE);
+    std::this_thread::sleep_for(120ms);
+    EXPECT_DOUBLE_EQ(updates(), before_invalid_quality);
+
+    const auto expect_no_redundant_backup = [&](
+        const std::vector<SensorData>& samples) {
+        const double before = updates();
+        EXPECT_EQ(fcc->updateRedundantSensorData(samples), StatusCode::ERROR_SENSOR_FAILURE);
+        std::this_thread::sleep_for(120ms);
+        EXPECT_DOUBLE_EQ(updates(), before);
+        EXPECT_FALSE(sps->getStickPusherStatus().active);
+    };
+
+    const auto stale_time = std::chrono::steady_clock::now() - 1s;
+    expect_no_redundant_backup({
+        makeValidatedSelectionSample("primary", 155.0, stale_time, false),
+        makeValidatedSelectionSample("secondary", 155.0, stale_time, false)});
+
+    const auto bad_quality_time = std::chrono::steady_clock::now();
+    auto bad_quality_primary = makeValidatedSelectionSample(
+        "primary", 155.0, bad_quality_time, false);
+    auto bad_quality_secondary = makeValidatedSelectionSample(
+        "secondary", 155.0, bad_quality_time, false);
+    bad_quality_primary.fusion_metadata.confidence = 0.0;
+    bad_quality_secondary.fusion_metadata.source_quality = {{"secondary", 0.2, true}};
+    expect_no_redundant_backup({bad_quality_primary, bad_quality_secondary});
+
+    const auto one_source_time = std::chrono::steady_clock::now();
+    auto rejected_primary = makeValidatedSelectionSample(
+        "primary", 155.0, one_source_time, false);
+    auto valid_secondary = makeValidatedSelectionSample(
+        "secondary", 155.0, one_source_time, false);
+    rejected_primary.fusion_metadata.rejected_sources = {"primary"};
+    valid_secondary.fusion_metadata.source_quality = {{"secondary", 0.9, true}};
+    const double before_single_redundant_source = updates();
+    ASSERT_EQ(fcc->updateRedundantSensorData({rejected_primary, valid_secondary}),
+              StatusCode::ERROR_SENSOR_FAILURE);
+    wait_for_update(before_single_redundant_source);
+    EXPECT_DOUBLE_EQ(updates(), before_single_redundant_source + 1.0);
+
+    const auto disagreement_time = std::chrono::steady_clock::now();
+    expect_no_redundant_backup({
+        makeValidatedSelectionSample("primary", 160.0, disagreement_time, false),
+        makeValidatedSelectionSample("secondary", 154.0, disagreement_time, false)});
+
+    const auto rate_time = std::chrono::steady_clock::now();
+    expect_no_redundant_backup({
+        makeValidatedSelectionSample("primary", 80.0, rate_time, false),
+        makeValidatedSelectionSample("secondary", 80.0, rate_time, false)});
+
+    const auto feed = [&](double from, double to, bool aoa_valid) {
+        const auto start = std::chrono::steady_clock::now();
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            const double fraction = std::min(
+                1.0, std::chrono::duration<double>(now - start) / 2s);
+            const double airspeed = from + (to - from) * fraction;
+            const auto primary = makeValidatedSelectionSample(
+                "primary", airspeed, now, aoa_valid);
+            const auto secondary = makeValidatedSelectionSample(
+                "secondary", airspeed, now, aoa_valid);
+            const auto expected = aoa_valid
+                ? StatusCode::OK : StatusCode::ERROR_SENSOR_FAILURE;
+            ASSERT_EQ(fcc->updateRedundantSensorData({primary, secondary}), expected);
+            std::this_thread::sleep_for(20ms);
+            if (fraction >= 1.0) break;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(feed(155.0, 124.0, false));
+    EXPECT_EQ(sps->getState(), ap::StallProtectionState::STALL_PROTECTION);
+    EXPECT_TRUE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(fcc->getPublishedAircraftState());
+    EXPECT_NE(fcc->getActuatorDelivery().source, ap::FCCActuatorSource::CHANNEL_VOTE);
+
+    ASSERT_NO_FATAL_FAILURE(feed(124.0, 155.0, true));
+    EXPECT_EQ(sps->getState(), ap::StallProtectionState::NORMAL);
+    EXPECT_FALSE(sps->getStickShakerStatus().active);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+TEST(ARINC429AoASPSFlowTest, UnavailableAoAProbesPermitFusedAirspeedWarningInput) {
+    RecordProperty("requirements", "FR-SIF-07 FR-SP-02 DR-SP-04 SR-SP-07");
+
+    auto fcc = std::make_shared<ap::FlightControlComputer>(50.0);
+    ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
+    auto sps = std::make_shared<ap::StandardSPS>(ap::AircraftConfiguration{});
+    ASSERT_NO_FATAL_FAILURE(initializeSps(*sps));
+    fcc->setSPS(sps);
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    auto data = makeAoAState(
+        std::numeric_limits<double>::quiet_NaN(), std::chrono::steady_clock::now());
+    data.aoa_valid = false;
+    data.rates_valid = true;
+    data.origin = ap::SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    data.state.origin = data.origin;
+    data.fusion_metadata.source_id = "ARINC429_AIR_DATA";
+    data.fusion_metadata.contributing_sources = {"ARINC429_AIR_DATA"};
+    data.fusion_metadata.quality_factor = 0.9;
+    data.fusion_metadata.confidence = 0.9;
+    data.fusion_metadata.valid = true;
+    data.fusion_metadata.origin = data.origin;
+    data.fusion_metadata.fusion_time = data.timestamp;
+
+    const double before = sps->getPerformanceMetrics().at("total_updates");
+    ASSERT_EQ(fcc->updateStallProtectionBackupInput(data, data.timestamp), StatusCode::OK);
+    const auto deadline = std::chrono::steady_clock::now() + 200ms;
+    while (sps->getPerformanceMetrics().at("total_updates") == before &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(2ms);
+    }
+    EXPECT_DOUBLE_EQ(sps->getPerformanceMetrics().at("total_updates"), before + 1.0);
+    EXPECT_EQ(sps->getAoASensorVotingResult().valid_sensor_count, 0);
+    EXPECT_FALSE(sps->getStickPusherStatus().active);
+    EXPECT_FALSE(fcc->getPublishedAircraftState());
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
 TEST(ARINC429AoASPSFlowTest, PartialAirspeedWarningsSurviveRejectedInertialData) {
     RecordProperty("requirements", "IR-SP-02 DR-SP-04 SR-SP-07");
 
@@ -1252,6 +1458,70 @@ TEST(ARINC429AoASPSFlowTest, CorrectivePusherUsesConfiguredReferenceAndMeasuredA
     EXPECT_EQ(sps.getState(), ap::StallProtectionState::STALL_WARNING);
     EXPECT_TRUE(sps.getStickShakerStatus().active);
     EXPECT_FALSE(sps.getStickPusherStatus().active);
+}
+
+TEST(ARINC429AoASPSFlowTest, AircraftDefaultsKeepSpsAndFepConfigurationThresholdsAligned) {
+    RecordProperty("requirements", "DR-SP-01 PR-SP-06 SR-SP-03 VR-SP-03");
+    ap::AircraftConfiguration configuration;
+    configuration.stall_params.base_stall_aoa_deg = 17.0;
+    configuration.stall_params.warning_margin_deg = 4.0;
+    configuration.stall_params.protection_margin_deg = 2.5;
+
+    ap::AircraftState state = makeMeasuredAoAState(8.0);
+    state.flap_position = 15.0;
+    state.flap_position_deg = 15.0;
+    state.flaps_extended = true;
+    state.gear_extended = true;
+    state.gear_down = true;
+    state.center_of_gravity_pct = 25.0;
+    state.cg_mac = 25.0;
+    state.load_factor_g = 1.0;
+    state.nz = 1.0;
+
+    ap::FlightEnvelopeCalculator calculator(configuration);
+    ASSERT_EQ(calculator.initialize(), StatusCode::SUCCESS);
+    const auto fep_limits = calculator.calculateLimits(state);
+
+    ap::StandardSPS sps(configuration);
+    ASSERT_NO_FATAL_FAILURE(initializeSps(sps));
+    const auto sps_thresholds = sps.getThresholdsForState(state);
+
+    ASSERT_TRUE(sps_thresholds.valid);
+    EXPECT_NEAR(fep_limits.critical_stall_aoa, 15.2, 1e-9);
+    EXPECT_NEAR(fep_limits.stick_shaker_aoa, 11.2, 1e-9);
+    EXPECT_NEAR(fep_limits.stick_pusher_aoa, 12.2, 1e-9);
+    EXPECT_NEAR(sps_thresholds.critical_aoa_deg, fep_limits.critical_stall_aoa, 1e-9);
+    EXPECT_NEAR(sps_thresholds.warning_aoa_deg, fep_limits.stick_shaker_aoa, 1e-9);
+    EXPECT_NEAR(sps_thresholds.protection_aoa_deg, fep_limits.stick_pusher_aoa, 1e-9);
+    EXPECT_NEAR(sps_thresholds.stall_speed_knots, fep_limits.vstall_current, 1e-9);
+}
+
+TEST(ARINC429AoASPSFlowTest, ExplicitStallScheduleRemainsAbsoluteForAircraftProfile) {
+    RecordProperty("requirements", "DR-SP-01 PR-SP-06");
+    ap::StallProtectionParameters parameters;
+    parameters.base_stall_aoa_deg = 18.0;
+    parameters.warning_margin_deg = 4.0;
+    parameters.protection_margin_deg = 3.0;
+    parameters.configuration_schedule = {
+        {15.0, true, 12.2, 0.87, 3.0, 2.5, 1.25}
+    };
+
+    const auto configuration =
+        ap::getStallConfigurationData(15.0, true, parameters);
+    EXPECT_DOUBLE_EQ(configuration.stall_aoa_deg, 12.2);
+    EXPECT_DOUBLE_EQ(configuration.warning_margin_deg, 3.0);
+    EXPECT_DOUBLE_EQ(configuration.protection_margin_deg, 2.5);
+    EXPECT_TRUE(ap::validateStallProtectionParameters(parameters));
+}
+
+TEST(ARINC429AoASPSFlowTest, InvalidDerivedDefaultStallScheduleIsRejected) {
+    RecordProperty("requirements", "DR-SP-01 VR-SP-03");
+    ap::StallProtectionParameters parameters;
+    parameters.base_stall_aoa_deg = 5.0;
+    std::string error;
+
+    EXPECT_FALSE(ap::validateStallProtectionParameters(parameters, &error));
+    EXPECT_FALSE(error.empty());
 }
 
 TEST(ARINC429AoASPSFlowTest, CorrectivePusherAllowsConfiguredFiveDegreeBoundary) {

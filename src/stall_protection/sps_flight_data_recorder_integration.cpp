@@ -10,6 +10,42 @@
 #include <limits>
 
 namespace ap {
+namespace {
+
+std::string formatMeasuredValue(double value) {
+    return std::isfinite(value) ? std::to_string(value) : "unavailable";
+}
+
+void addEventAircraftState(
+    std::map<std::string, std::string>& metadata, const AircraftState* state) {
+    if (!state) return;
+    const auto timestamp = state->timestamp != TimePoint{}
+        ? state->timestamp : std::chrono::steady_clock::now();
+    metadata["timestamp_steady_ns"] = std::to_string(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            timestamp.time_since_epoch()).count());
+    metadata["angle_of_attack_deg"] = formatMeasuredValue(state->angle_of_attack);
+    metadata["airspeed_kts"] = formatMeasuredValue(state->airspeed);
+    metadata["altitude_ft"] = formatMeasuredValue(state->altitude);
+    metadata["pitch_deg"] = formatMeasuredValue(state->attitude.pitch);
+    metadata["roll_deg"] = formatMeasuredValue(state->attitude.roll);
+    metadata["yaw_deg"] = formatMeasuredValue(state->attitude.yaw);
+    metadata["pitch_rate_deg_per_sec"] = formatMeasuredValue(state->pitch_rate);
+    metadata["flap_position_deg"] = formatMeasuredValue(state->flap_position_deg);
+    metadata["gear_down"] = state->gear_down ? "true" : "false";
+    metadata["load_factor_g"] = formatMeasuredValue(state->load_factor_g);
+}
+
+void addFiniteParameter(
+    std::map<uint16_t, double>& values,
+    uint16_t parameter_id,
+    double value) {
+    if (std::isfinite(value)) {
+        values[parameter_id] = value;
+    }
+}
+
+} // namespace
 
 SPSFlightDataRecorderIntegration::SPSFlightDataRecorderIntegration()
     : fdr_interface_(nullptr),
@@ -29,7 +65,7 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
     FlightDataRecorderInterface* fdr_interface,
     const SPSFDRConfig& config) {
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(telemetry_mutex_, mutex_);
 
     if (initialized_) {
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION, "SPS FDR integration already initialized");
@@ -83,6 +119,9 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
     }
 
     metrics_ = SPSFDRMetrics();
+    last_recorded_state_ = StallProtectionState::NORMAL;
+    shaker_activation_logged_ = false;
+    pusher_activation_logged_ = false;
     initialized_ = true;
     enabled_ = config.enabled;
 
@@ -91,7 +130,7 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
 }
 
 StatusCode SPSFlightDataRecorderIntegration::shutdown() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::scoped_lock lock(telemetry_mutex_, mutex_);
 
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
@@ -196,7 +235,7 @@ StatusCode SPSFlightDataRecorderIntegration::registerSPSParameters() {
     status = registerParameter(
         SPSFDRParameters::TIME_TO_STALL, "Time to Stall", "seconds",
         FDRParameterType::SUPPLEMENTAL, config_.state_recording_rate,
-        0.0f, 60.0f, 0.1f, 10, false, "PR-SP-02", true);
+        0.0f, 600.0f, 0.001f, 20, false, "PR-SP-02", true);
     if (status != StatusCode::SUCCESS) return status;
 
     status = registerParameter(
@@ -301,25 +340,25 @@ StatusCode SPSFlightDataRecorderIntegration::registerSPSParameters() {
         status = registerParameter(
             SPSFDRParameters::WARNING_DURATION, "Warning Duration", "seconds",
             FDRParameterType::CERTIFICATION, config_.certification_recording_rate,
-            0.0f, 60.0f, 0.1f, 10, false, "PR-SP-02", true);
+            0.0f, 600.0f, 0.001f, 20, false, "PR-SP-02", true);
         if (status != StatusCode::SUCCESS) return status;
 
         status = registerParameter(
             SPSFDRParameters::PUSHER_ACTIVATION_LATENCY, "Pusher Activation Latency", "ms",
             FDRParameterType::CERTIFICATION, config_.certification_recording_rate,
-            0.0f, 2000.0f, 1.0f, 11, false, "PR-SP-03", true);
+            0.0f, 2000.0f, 0.01f, 18, false, "PR-SP-03", true);
         if (status != StatusCode::SUCCESS) return status;
 
         status = registerParameter(
             SPSFDRParameters::AOA_REDUCTION_RATE, "AoA Reduction Rate", "degrees/sec",
             FDRParameterType::CERTIFICATION, config_.certification_recording_rate,
-            0.0f, 10.0f, 0.1f, 8, false, "PR-SP-04", true);
+            -100.0f, 100.0f, 0.01f, 16, true, "PR-SP-04", true);
         if (status != StatusCode::SUCCESS) return status;
 
         status = registerParameter(
             SPSFDRParameters::RESPONSE_TIME_MS, "SPS Response Time", "ms",
             FDRParameterType::CERTIFICATION, config_.certification_recording_rate,
-            0.0f, 500.0f, 1.0f, 9, false, "PR-FEP-01", true);
+            0.0f, 500.0f, 0.001f, 20, false, "PR-FEP-01", true);
         if (status != StatusCode::SUCCESS) return status;
 
         status = registerParameter(
@@ -367,55 +406,75 @@ StatusCode SPSFlightDataRecorderIntegration::registerParameter(
 }
 
 StatusCode SPSFlightDataRecorderIntegration::recordTelemetry(
-    const StallProtectionSystem* sps,
-    const AircraftState& state) {
+    const StallProtectionSystem* sps, const AircraftState& state) {
+    if (!initialized_ || !enabled_) return StatusCode::NOT_INITIALIZED;
+    if (!sps) return StatusCode::INVALID_PARAMETER;
+    return recordTelemetry(buildSnapshot(sps, state), state);
+}
 
-    if (!initialized_ || !enabled_) {
-        return StatusCode::NOT_INITIALIZED;
-    }
-
-    if (!sps) {
-        return StatusCode::INVALID_PARAMETER;
-    }
-
-    auto start_time = std::chrono::steady_clock::now();
-
-    SPSTelemetrySnapshot snapshot = buildSnapshot(sps, state);
-
+StatusCode SPSFlightDataRecorderIntegration::recordTelemetry(
+    const SPSTelemetrySnapshot& snapshot, const AircraftState& state) {
+    std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+    if (!initialized_ || !enabled_) return StatusCode::NOT_INITIALIZED;
+    const auto start_time = std::chrono::steady_clock::now();
     StatusCode status = recordSnapshotParameters(snapshot);
 
-    if (snapshot.state != last_recorded_state_) {
-        recordStateTransition(last_recorded_state_, snapshot.state, snapshot.aoa_margin_deg);
+    // Retry unsuccessful event writes while the condition persists.
+    const auto recorded = [&](StatusCode result) {
+        if (status == StatusCode::SUCCESS) status = result;
+        return result == StatusCode::SUCCESS;
+    };
+    if (snapshot.state != last_recorded_state_ &&
+        recorded(recordStateTransition(last_recorded_state_, snapshot.state,
+                                       snapshot.aoa_margin_deg, &state))) {
         last_recorded_state_ = snapshot.state;
     }
+    if (!snapshot.stick_shaker_active) {
+        shaker_activation_logged_ = false;
+    } else if (!shaker_activation_logged_) {
+        shaker_activation_logged_ = recorded(recordStickShakerActivation(
+            snapshot.stick_shaker_intensity, snapshot.aoa_margin_deg,
+            snapshot.airspeed_kts, &state));
+    }
+    if (!snapshot.stick_pusher_active) {
+        pusher_activation_logged_ = false;
+    } else if (!pusher_activation_logged_) {
+        const double latency_ms = snapshot.pusher_activation_latency_ms;
+        pusher_activation_logged_ = recorded(recordStickPusherActivation(
+            snapshot.stick_pusher_force, snapshot.aoa_margin_deg, latency_ms, &state));
+        if (pusher_activation_logged_ && std::isfinite(latency_ms)) {
+            recorded(recordTimingCompliance("PR-SP-03", latency_ms, 1000.0, latency_ms <= 1000.0));
+        }
+    }
 
-    last_snapshot_ = snapshot;
-    last_recording_time_ = std::chrono::steady_clock::now();
-
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_snapshot_ = snapshot;
+        last_recording_time_ = std::chrono::steady_clock::now();
+    }
     updateMetrics(start_time, status == StatusCode::SUCCESS);
-
     return status;
 }
 
 SPSTelemetrySnapshot SPSFlightDataRecorderIntegration::buildSnapshot(
-    const StallProtectionSystem* sps,
-    const AircraftState& state) const {
-
+    const StallProtectionSystem* sps, const AircraftState& state) const {
+    const auto* standard_sps = dynamic_cast<const StandardSPS*>(sps);
     SPSTelemetrySnapshot snapshot;
-    snapshot.timestamp = std::chrono::steady_clock::now();
+    if (standard_sps) {
+        standard_sps->captureFDRSnapshot(state, snapshot);
+        return snapshot;
+    }
 
+    snapshot.timestamp = state.timestamp != TimePoint{}
+        ? state.timestamp : std::chrono::steady_clock::now();
     snapshot.state = sps->getState();
     snapshot.aoa_margin_deg = sps->getAoAMargin();
-    snapshot.current_aoa_deg = state.angle_of_attack;
-    snapshot.stall_aoa_deg = state.angle_of_attack + sps->getAoAMargin();
-    snapshot.aoa_rate_deg_per_sec = state.aoa_rate_deg_per_sec;
-    snapshot.pitch_rate_deg_per_sec = state.pitch_rate;
 
-    auto shaker_status = sps->getStickShakerStatus();
+    const auto shaker_status = sps->getStickShakerStatus();
     snapshot.stick_shaker_active = shaker_status.active;
     snapshot.stick_shaker_intensity = shaker_status.intensity;
 
-    auto pusher_status = sps->getStickPusherStatus();
+    const auto pusher_status = sps->getStickPusherStatus();
     snapshot.stick_pusher_active = pusher_status.active;
     snapshot.stick_pusher_force = pusher_status.force_command_normalized;
     snapshot.stick_pusher_force_newtons = pusher_status.commanded_force_newtons.value;
@@ -423,40 +482,26 @@ SPSTelemetrySnapshot SPSFlightDataRecorderIntegration::buildSnapshot(
     snapshot.predicted_stall = sps->isPredictedStall();
     snapshot.time_to_stall_sec = sps->getPredictedTimeToStall();
     snapshot.prediction_confidence = sps->getPredictionConfidence();
+    snapshot.autopilot_override_active = sps->isAutopilotOverrideActive();
+    snapshot.override_authority = sps->getOverrideAuthority();
+    snapshot.protection_priority = sps->getProtectionStatus().priority;
+
+    snapshot.current_aoa_deg = state.angle_of_attack;
+    snapshot.stall_aoa_deg = std::isfinite(snapshot.current_aoa_deg) &&
+        std::isfinite(snapshot.aoa_margin_deg)
+        ? snapshot.current_aoa_deg + snapshot.aoa_margin_deg
+        : std::numeric_limits<double>::quiet_NaN();
+    snapshot.aoa_rate_deg_per_sec = state.aoa_rate_deg_per_sec;
+    snapshot.pitch_rate_deg_per_sec = state.pitch_rate;
 
     snapshot.airspeed_kts = state.airspeed;
-    snapshot.stall_speed_kts = 0.0;
-    snapshot.speed_margin_kts = 0.0;
+    if (state.vstall_current > 0.0) {
+        snapshot.stall_speed_kts = state.vstall_current;
+        snapshot.speed_margin_kts = snapshot.airspeed_kts - state.vstall_current;
+    }
 
     snapshot.flap_position_deg = state.flap_position_deg;
     snapshot.landing_gear_down = state.gear_down;
-    snapshot.ice_contamination_factor = 0.0;
-
-    snapshot.autopilot_override_active = sps->isAutopilotOverrideActive();
-    snapshot.override_authority = sps->getOverrideAuthority();
-
-    const StandardSPS* standard_sps = dynamic_cast<const StandardSPS*>(sps);
-    if (standard_sps) {
-        auto voting_result = standard_sps->getAoASensorVotingResult();
-        snapshot.aoa_voting_valid = voting_result.voting_valid;
-        snapshot.valid_aoa_sensor_count = voting_result.valid_sensor_count;
-        snapshot.aoa_sensor_disagreement_deg = voting_result.max_disagreement_deg;
-        snapshot.degraded_sensor_mode = voting_result.degraded_mode;
-    } else {
-        snapshot.aoa_voting_valid = true;
-        snapshot.valid_aoa_sensor_count = 3;
-        snapshot.aoa_sensor_disagreement_deg = 0.0;
-        snapshot.degraded_sensor_mode = false;
-    }
-
-    snapshot.nuisance_prevention_active = false;
-    snapshot.protection_priority = sps->getProtectionStatus().priority;
-
-    snapshot.warning_duration_sec = 0.0;
-    snapshot.pusher_activation_latency_ms = 0.0;
-    snapshot.aoa_reduction_rate_deg_per_sec = 0.0;
-    snapshot.response_time_ms = 0.0;
-    snapshot.certification_compliant = true;
 
     return snapshot;
 }
@@ -471,50 +516,62 @@ StatusCode SPSFlightDataRecorderIntegration::recordSnapshotParameters(
     std::map<uint16_t, double> values;
 
     values[SPSFDRParameters::SPS_STATE] = static_cast<double>(snapshot.state);
-    values[SPSFDRParameters::AOA_MARGIN] = snapshot.aoa_margin_deg;
-    values[SPSFDRParameters::CURRENT_AOA] = snapshot.current_aoa_deg;
-    values[SPSFDRParameters::STALL_AOA] = snapshot.stall_aoa_deg;
+    addFiniteParameter(values, SPSFDRParameters::AOA_MARGIN, snapshot.aoa_margin_deg);
+    addFiniteParameter(values, SPSFDRParameters::CURRENT_AOA, snapshot.current_aoa_deg);
+    addFiniteParameter(values, SPSFDRParameters::STALL_AOA, snapshot.stall_aoa_deg);
     values[SPSFDRParameters::STICK_SHAKER_ACTIVE] = snapshot.stick_shaker_active ? 1.0 : 0.0;
-    values[SPSFDRParameters::STICK_SHAKER_INTENSITY] = snapshot.stick_shaker_intensity * 100.0;
+    addFiniteParameter(values, SPSFDRParameters::STICK_SHAKER_INTENSITY,
+                       snapshot.stick_shaker_intensity * 100.0);
     values[SPSFDRParameters::STICK_PUSHER_ACTIVE] = snapshot.stick_pusher_active ? 1.0 : 0.0;
-    values[SPSFDRParameters::STICK_PUSHER_FORCE] = snapshot.stick_pusher_force * 100.0;
-    values[SPSFDRParameters::STICK_PUSHER_FORCE_NEWTONS] =
-        snapshot.stick_pusher_force_newtons;
+    addFiniteParameter(values, SPSFDRParameters::STICK_PUSHER_FORCE,
+                       snapshot.stick_pusher_force * 100.0);
+    addFiniteParameter(values, SPSFDRParameters::STICK_PUSHER_FORCE_NEWTONS,
+                       snapshot.stick_pusher_force_newtons);
     values[SPSFDRParameters::PREDICTED_STALL] = snapshot.predicted_stall ? 1.0 : 0.0;
 
     double time_to_stall = snapshot.time_to_stall_sec;
     if (time_to_stall > 60.0 || std::isinf(time_to_stall)) {
         time_to_stall = 60.0;
     }
-    values[SPSFDRParameters::TIME_TO_STALL] = time_to_stall;
+    addFiniteParameter(values, SPSFDRParameters::TIME_TO_STALL, time_to_stall);
 
-    values[SPSFDRParameters::PREDICTION_CONFIDENCE] = snapshot.prediction_confidence * 100.0;
-    values[SPSFDRParameters::AOA_RATE] = snapshot.aoa_rate_deg_per_sec;
-    values[SPSFDRParameters::PITCH_RATE] = snapshot.pitch_rate_deg_per_sec;
-    values[SPSFDRParameters::AIRSPEED] = snapshot.airspeed_kts;
-    values[SPSFDRParameters::STALL_SPEED] = snapshot.stall_speed_kts;
-    values[SPSFDRParameters::SPEED_MARGIN] = snapshot.speed_margin_kts;
-    values[SPSFDRParameters::FLAP_POSITION] = snapshot.flap_position_deg;
+    addFiniteParameter(values, SPSFDRParameters::PREDICTION_CONFIDENCE,
+                       snapshot.prediction_confidence * 100.0);
+    addFiniteParameter(values, SPSFDRParameters::AOA_RATE,
+                       snapshot.aoa_rate_deg_per_sec);
+    addFiniteParameter(values, SPSFDRParameters::PITCH_RATE,
+                       snapshot.pitch_rate_deg_per_sec);
+    addFiniteParameter(values, SPSFDRParameters::AIRSPEED, snapshot.airspeed_kts);
+    addFiniteParameter(values, SPSFDRParameters::STALL_SPEED, snapshot.stall_speed_kts);
+    addFiniteParameter(values, SPSFDRParameters::SPEED_MARGIN, snapshot.speed_margin_kts);
+    addFiniteParameter(values, SPSFDRParameters::FLAP_POSITION,
+                       snapshot.flap_position_deg);
     values[SPSFDRParameters::LANDING_GEAR_DOWN] = snapshot.landing_gear_down ? 1.0 : 0.0;
-    values[SPSFDRParameters::ICE_CONTAMINATION] = snapshot.ice_contamination_factor * 100.0;
+    addFiniteParameter(values, SPSFDRParameters::ICE_CONTAMINATION,
+                       snapshot.ice_contamination_factor * 100.0);
     values[SPSFDRParameters::AUTOPILOT_OVERRIDE_ACTIVE] = snapshot.autopilot_override_active ? 1.0 : 0.0;
     values[SPSFDRParameters::SPS_OVERRIDE_AUTHORITY] = static_cast<double>(snapshot.override_authority);
 
     if (config_.record_sensor_voting_details) {
         values[SPSFDRParameters::AOA_SENSOR_VOTING_VALID] = snapshot.aoa_voting_valid ? 1.0 : 0.0;
         values[SPSFDRParameters::AOA_SENSOR_COUNT] = static_cast<double>(snapshot.valid_aoa_sensor_count);
-        values[SPSFDRParameters::AOA_SENSOR_DISAGREEMENT] = snapshot.aoa_sensor_disagreement_deg;
+        addFiniteParameter(values, SPSFDRParameters::AOA_SENSOR_DISAGREEMENT,
+                           snapshot.aoa_sensor_disagreement_deg);
     }
 
     values[SPSFDRParameters::NUISANCE_PREVENTION_ACTIVE] = snapshot.nuisance_prevention_active ? 1.0 : 0.0;
     values[SPSFDRParameters::PROTECTION_PRIORITY] = static_cast<double>(snapshot.protection_priority);
 
     if (config_.record_timing_metrics) {
-        values[SPSFDRParameters::WARNING_DURATION] = snapshot.warning_duration_sec;
-        values[SPSFDRParameters::PUSHER_ACTIVATION_LATENCY] = snapshot.pusher_activation_latency_ms;
-        values[SPSFDRParameters::AOA_REDUCTION_RATE] = snapshot.aoa_reduction_rate_deg_per_sec;
-        values[SPSFDRParameters::RESPONSE_TIME_MS] = snapshot.response_time_ms;
-        values[SPSFDRParameters::CERTIFICATION_COMPLIANT] = snapshot.certification_compliant ? 1.0 : 0.0;
+        addFiniteParameter(values, SPSFDRParameters::WARNING_DURATION,
+                           snapshot.warning_duration_sec);
+        addFiniteParameter(values, SPSFDRParameters::PUSHER_ACTIVATION_LATENCY,
+                           snapshot.pusher_activation_latency_ms);
+        addFiniteParameter(values, SPSFDRParameters::AOA_REDUCTION_RATE,
+                           snapshot.aoa_reduction_rate_deg_per_sec);
+        addFiniteParameter(values, SPSFDRParameters::RESPONSE_TIME_MS,
+                           snapshot.response_time_ms);
+        // These operating measurements alone do not establish certification status.
     }
 
     return fdr_interface_->recordParameters(values, snapshot.timestamp);
@@ -545,16 +602,18 @@ StatusCode SPSFlightDataRecorderIntegration::recordEvent(
 StatusCode SPSFlightDataRecorderIntegration::recordStateTransition(
     StallProtectionState previous_state,
     StallProtectionState new_state,
-    double aoa_margin) {
+    double aoa_margin,
+    const AircraftState* state) {
 
     std::map<std::string, std::string> metadata;
     metadata["previous_state"] = getStateString(previous_state);
     metadata["new_state"] = getStateString(new_state);
-    metadata["aoa_margin"] = std::to_string(aoa_margin);
+    metadata["aoa_margin"] = formatMeasuredValue(aoa_margin);
+    addEventAircraftState(metadata, state);
 
     std::string description = "State transition from " + getStateString(previous_state) +
                               " to " + getStateString(new_state) +
-                              " at AoA margin " + std::to_string(aoa_margin) + " deg";
+                              " at AoA margin " + formatMeasuredValue(aoa_margin) + " deg";
 
     StatusCode status = recordEvent(SPSFDREventType::STATE_TRANSITION, description, metadata);
 
@@ -569,17 +628,19 @@ StatusCode SPSFlightDataRecorderIntegration::recordStateTransition(
 StatusCode SPSFlightDataRecorderIntegration::recordStickShakerActivation(
     double intensity,
     double aoa_margin,
-    double airspeed) {
+    double airspeed,
+    const AircraftState* state) {
 
     std::map<std::string, std::string> metadata;
-    metadata["intensity"] = std::to_string(intensity);
-    metadata["aoa_margin"] = std::to_string(aoa_margin);
-    metadata["airspeed"] = std::to_string(airspeed);
+    metadata["intensity"] = formatMeasuredValue(intensity);
+    metadata["aoa_margin"] = formatMeasuredValue(aoa_margin);
+    metadata["airspeed"] = formatMeasuredValue(airspeed);
+    addEventAircraftState(metadata, state);
 
     std::string description = "Stick shaker activated at intensity " +
-                              std::to_string(intensity * 100.0) + "%, AoA margin " +
-                              std::to_string(aoa_margin) + " deg, airspeed " +
-                              std::to_string(airspeed) + " kts";
+                              formatMeasuredValue(intensity * 100.0) + "%, AoA margin " +
+                              formatMeasuredValue(aoa_margin) + " deg, airspeed " +
+                              formatMeasuredValue(airspeed) + " kts";
 
     StatusCode status = recordEvent(SPSFDREventType::STICK_SHAKER_ACTIVATION, description, metadata);
 
@@ -594,17 +655,24 @@ StatusCode SPSFlightDataRecorderIntegration::recordStickShakerActivation(
 StatusCode SPSFlightDataRecorderIntegration::recordStickPusherActivation(
     double force,
     double aoa_margin,
-    double response_time_ms) {
+    double response_time_ms,
+    const AircraftState* state) {
 
     std::map<std::string, std::string> metadata;
-    metadata["force"] = std::to_string(force);
-    metadata["aoa_margin"] = std::to_string(aoa_margin);
-    metadata["response_time_ms"] = std::to_string(response_time_ms);
+    metadata["force"] = formatMeasuredValue(force);
+    metadata["aoa_margin"] = formatMeasuredValue(aoa_margin);
+    metadata["response_time_ms"] = formatMeasuredValue(response_time_ms);
+    metadata["activation_latency_available"] = std::isfinite(response_time_ms) ? "true" : "false";
+    if (std::isfinite(response_time_ms)) {
+        metadata["activation_latency_ms"] = formatMeasuredValue(response_time_ms);
+    }
+    addEventAircraftState(metadata, state);
 
     std::string description = "Stick pusher activated at force " +
-                              std::to_string(force * 100.0) + "%, AoA margin " +
-                              std::to_string(aoa_margin) + " deg, response time " +
-                              std::to_string(response_time_ms) + " ms";
+        formatMeasuredValue(force * 100.0) + "%, AoA margin " +
+        formatMeasuredValue(aoa_margin) + " deg, activation latency " +
+        formatMeasuredValue(response_time_ms);
+    if (std::isfinite(response_time_ms)) description += " ms";
 
     StatusCode status = recordEvent(SPSFDREventType::STICK_PUSHER_ACTIVATION, description, metadata);
 

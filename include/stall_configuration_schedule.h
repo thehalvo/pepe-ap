@@ -67,20 +67,22 @@ inline StallConfigurationData getStallConfigurationData(
         StallConfigurationData interpolated;
         interpolated.flap_position = flap_position;
         interpolated.gear_extended = gear_extended;
+        const auto resolved_lower = stall_parameters.resolveConfiguration(*lower_configuration);
+        const auto resolved_upper = stall_parameters.resolveConfiguration(*upper_configuration);
         interpolated.stall_aoa_deg = interpolate(
-            lower_configuration->stall_aoa_deg, upper_configuration->stall_aoa_deg);
+            resolved_lower.stall_aoa_deg, resolved_upper.stall_aoa_deg);
         interpolated.stall_speed_factor = interpolate(
-            lower_configuration->stall_speed_factor, upper_configuration->stall_speed_factor);
+            resolved_lower.stall_speed_factor, resolved_upper.stall_speed_factor);
         interpolated.warning_margin_deg = interpolate(
-            lower_configuration->warning_margin_deg, upper_configuration->warning_margin_deg);
+            resolved_lower.warning_margin_deg, resolved_upper.warning_margin_deg);
         interpolated.protection_margin_deg = interpolate(
-            lower_configuration->protection_margin_deg, upper_configuration->protection_margin_deg);
+            resolved_lower.protection_margin_deg, resolved_upper.protection_margin_deg);
         interpolated.force_gradient_mult = interpolate(
-            lower_configuration->force_gradient_mult, upper_configuration->force_gradient_mult);
+            resolved_lower.force_gradient_mult, resolved_upper.force_gradient_mult);
         return interpolated;
     }
 
-    return *best_match;
+    return stall_parameters.resolveConfiguration(*best_match);
 }
 
 inline StallConfigurationData getConservativeStallWarningData(
@@ -98,17 +100,18 @@ inline StallConfigurationData getConservativeStallWarningData(
         conservative.stall_aoa_deg - conservative.warning_margin_deg;
     for (const StallConfigurationData& configuration :
          stall_parameters.configuration_schedule) {
-        if (!std::isfinite(configuration.stall_aoa_deg) ||
-            !std::isfinite(configuration.warning_margin_deg)) {
+        const auto resolved = stall_parameters.resolveConfiguration(configuration);
+        if (!std::isfinite(resolved.stall_aoa_deg) ||
+            !std::isfinite(resolved.warning_margin_deg)) {
             continue;
         }
 
         const double configuration_warning_aoa =
-            configuration.stall_aoa_deg - configuration.warning_margin_deg;
+            resolved.stall_aoa_deg - resolved.warning_margin_deg;
         if (configuration_warning_aoa < conservative_warning_aoa) {
             conservative_warning_aoa = configuration_warning_aoa;
-            conservative.stall_aoa_deg = configuration.stall_aoa_deg;
-            conservative.warning_margin_deg = configuration.warning_margin_deg;
+            conservative.stall_aoa_deg = resolved.stall_aoa_deg;
+            conservative.warning_margin_deg = resolved.warning_margin_deg;
         }
     }
     return conservative;

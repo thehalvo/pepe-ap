@@ -1,4 +1,6 @@
 #include "sps_warning_threshold_accuracy_validator.h"
+#include "flight_envelope_calculator.h"
+#include "stall_configuration_schedule.h"
 #include "logger.h"
 #include "certification.h"
 #include <sstream>
@@ -218,72 +220,21 @@ double SPSWarningThresholdAccuracyValidator::getExpectedStallAoA(
 double SPSWarningThresholdAccuracyValidator::calculateConfigurationStallAoA(
     const FlightConfiguration& flight_config,
     const FlightCondition& condition) const {
-
-    // Base stall AoA from aircraft configuration
-    double base_stall_aoa = aircraft_config_.stall_params.base_stall_aoa_deg;
-
-    // Apply flap position effect (flaps increase lift, reduce stall AoA)
-    double flap_effect = 0.0;
-    if (flight_config.flap_position_deg > 0.0) {
-        // Each 10 degrees of flaps reduces stall AoA by approximately 1 degree
-        flap_effect = -flight_config.flap_position_deg * 0.1;
-    }
-
-    // Apply gear effect (gear down increases drag, slight effect on stall)
-    double gear_effect = flight_config.gear_extended ? -0.3 : 0.0;
-
-    // Apply weight effect (heavier aircraft has higher stall speed, slight AoA effect)
-    double weight_effect = (flight_config.weight_fraction - 0.85) * 1.0;
-
-    // Apply CG effect (forward CG reduces stall AoA due to increased tail downforce)
-    double cg_effect = (0.25 - flight_config.cg_position_mac) * 2.0;
-
-    // Apply altitude/Mach effect (compressibility reduces effective CL_max)
-    double mach_effect = 0.0;
-    if (condition.mach_number > 0.4) {
-        mach_effect = -(condition.mach_number - 0.4) * 5.0;
-    }
-
-    // Apply load factor effect (increased load factor effectively increases stall AoA)
-    double load_factor_effect = 0.0;
-    if (condition.load_factor_g > 1.0) {
-        // Higher load factor means aircraft is pulling more g's,
-        // effectively flying at higher equivalent AoA
-        load_factor_effect = -2.0 * (std::sqrt(condition.load_factor_g) - 1.0);
-    }
-
-    // Apply bank angle effect (similar to load factor)
-    double bank_effect = 0.0;
-    if (std::abs(condition.bank_angle_deg) > 15.0) {
-        double bank_rad = condition.bank_angle_deg * M_PI / 180.0;
-        double effective_load = 1.0 / std::cos(bank_rad);
-        bank_effect = -2.0 * (std::sqrt(effective_load) - 1.0);
-    }
-
-    // Calculate total stall AoA
-    double stall_aoa = base_stall_aoa + flap_effect + gear_effect +
-                       weight_effect + cg_effect + mach_effect +
-                       load_factor_effect + bank_effect;
-
-    // Ensure reasonable bounds
-    stall_aoa = std::max(8.0, std::min(18.0, stall_aoa));
-
-    return stall_aoa;
+    const StallConfigurationData configuration = getStallConfigurationData(
+        flight_config.flap_position_deg,
+        flight_config.gear_extended,
+        aircraft_config_.stall_params);
+    const AircraftState state = createStateFromConfig(flight_config, condition, 0.0);
+    return FlightEnvelopeCalculator::calculateCriticalStallAoA(
+        state, configuration.stall_aoa_deg);
 }
 
 double SPSWarningThresholdAccuracyValidator::calculateDesignWarningMargin(
     const FlightConfiguration& flight_config) const {
-
-    // Base warning margin from configuration
-    double base_margin = aircraft_config_.stall_params.warning_margin_deg;
-
-    // Adjust margin for landing configuration (more margin for safety)
-    double config_adjustment = 0.0;
-    if (flight_config.flap_position_deg >= 25.0 && flight_config.gear_extended) {
-        config_adjustment = 0.5;  // Additional margin in landing config
-    }
-
-    return base_margin + config_adjustment;
+    return getStallConfigurationData(
+        flight_config.flap_position_deg,
+        flight_config.gear_extended,
+        aircraft_config_.stall_params).warning_margin_deg;
 }
 
 double SPSWarningThresholdAccuracyValidator::detectWarningActivationAoA(

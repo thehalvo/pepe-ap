@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <limits>
 #include <vector>
 #include <string>
 
@@ -108,49 +109,49 @@ struct SPSFDRConfig {
  * Contains all SPS parameters for a single FDR recording cycle.
  */
 struct SPSTelemetrySnapshot {
-    TimePoint timestamp;
+    TimePoint timestamp{};
 
-    StallProtectionState state;
-    double aoa_margin_deg;
-    double current_aoa_deg;
-    double stall_aoa_deg;
-    double aoa_rate_deg_per_sec;
-    double pitch_rate_deg_per_sec;
+    StallProtectionState state{};
+    double aoa_margin_deg = std::numeric_limits<double>::quiet_NaN();
+    double current_aoa_deg = std::numeric_limits<double>::quiet_NaN();
+    double stall_aoa_deg = std::numeric_limits<double>::quiet_NaN();
+    double aoa_rate_deg_per_sec = std::numeric_limits<double>::quiet_NaN();
+    double pitch_rate_deg_per_sec = std::numeric_limits<double>::quiet_NaN();
 
-    bool stick_shaker_active;
-    double stick_shaker_intensity;
-    bool stick_pusher_active;
-    double stick_pusher_force; // Normalized pusher force command from 0.0 to 1.0
-    double stick_pusher_force_newtons;
+    bool stick_shaker_active = false;
+    double stick_shaker_intensity = 0.0;
+    bool stick_pusher_active = false;
+    double stick_pusher_force = 0.0;
+    double stick_pusher_force_newtons = 0.0;
 
-    bool predicted_stall;
-    double time_to_stall_sec;
-    double prediction_confidence;
+    bool predicted_stall = false;
+    double time_to_stall_sec = std::numeric_limits<double>::quiet_NaN();
+    double prediction_confidence = std::numeric_limits<double>::quiet_NaN();
 
-    double airspeed_kts;
-    double stall_speed_kts;
-    double speed_margin_kts;
+    double airspeed_kts = std::numeric_limits<double>::quiet_NaN();
+    double stall_speed_kts = std::numeric_limits<double>::quiet_NaN();
+    double speed_margin_kts = std::numeric_limits<double>::quiet_NaN();
 
-    double flap_position_deg;
-    bool landing_gear_down;
-    double ice_contamination_factor;
+    double flap_position_deg = std::numeric_limits<double>::quiet_NaN();
+    bool landing_gear_down = false;
+    double ice_contamination_factor = std::numeric_limits<double>::quiet_NaN();
 
-    bool autopilot_override_active;
-    SPSOverrideAuthority override_authority;
+    bool autopilot_override_active = false;
+    SPSOverrideAuthority override_authority{};
 
-    bool aoa_voting_valid;
-    int valid_aoa_sensor_count;
-    double aoa_sensor_disagreement_deg;
-    bool degraded_sensor_mode;
+    bool aoa_voting_valid = false;
+    int valid_aoa_sensor_count = 0;
+    double aoa_sensor_disagreement_deg = std::numeric_limits<double>::quiet_NaN();
+    bool degraded_sensor_mode = false;
 
-    bool nuisance_prevention_active;
-    ProtectionPriority protection_priority;
+    bool nuisance_prevention_active = false;
+    ProtectionPriority protection_priority{};
 
-    double warning_duration_sec;
-    double pusher_activation_latency_ms;
-    double aoa_reduction_rate_deg_per_sec;
-    double response_time_ms;
-    bool certification_compliant;
+    double warning_duration_sec = std::numeric_limits<double>::quiet_NaN();
+    double pusher_activation_latency_ms = std::numeric_limits<double>::quiet_NaN();
+    double aoa_reduction_rate_deg_per_sec = std::numeric_limits<double>::quiet_NaN();
+    double response_time_ms = std::numeric_limits<double>::quiet_NaN();
+    bool certification_compliant = false;
 };
 
 /**
@@ -216,8 +217,8 @@ public:
      * @param state Current aircraft state
      * @return Status code indicating success or failure
      */
-    StatusCode recordTelemetry(const StallProtectionSystem* sps,
-                               const AircraftState& state);
+    StatusCode recordTelemetry(const StallProtectionSystem* sps, const AircraftState& state);
+    StatusCode recordTelemetry(const SPSTelemetrySnapshot& snapshot, const AircraftState& state);
 
     /**
      * @brief Record SPS event to FDR
@@ -239,7 +240,8 @@ public:
      */
     StatusCode recordStateTransition(StallProtectionState previous_state,
                                      StallProtectionState new_state,
-                                     double aoa_margin);
+                                     double aoa_margin,
+                                     const AircraftState* state = nullptr);
 
     /**
      * @brief Record stick shaker activation
@@ -250,7 +252,8 @@ public:
      */
     StatusCode recordStickShakerActivation(double intensity,
                                            double aoa_margin,
-                                           double airspeed);
+                                           double airspeed,
+                                           const AircraftState* state = nullptr);
 
     /**
      * @brief Record stick pusher activation
@@ -261,7 +264,8 @@ public:
      */
     StatusCode recordStickPusherActivation(double force,
                                            double aoa_margin,
-                                           double response_time_ms);
+                                           double response_time_ms,
+                                           const AircraftState* state = nullptr);
 
     /**
      * @brief Record certification test data
@@ -390,6 +394,7 @@ private:
     SPSFDRConfig config_;
 
     mutable std::mutex mutex_;
+    std::mutex telemetry_mutex_;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> enabled_{true};
 
@@ -397,6 +402,8 @@ private:
     SPSFDRMetrics metrics_;
 
     StallProtectionState last_recorded_state_;
+    bool shaker_activation_logged_ = false;
+    bool pusher_activation_logged_ = false;
     TimePoint last_recording_time_;
 
     std::vector<FDRParameter> registered_parameters_;

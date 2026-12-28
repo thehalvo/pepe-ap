@@ -32,6 +32,7 @@
 #include <gtest/gtest.h>
 #include "stall_protection.h"
 #include "stall_protection_metrics.h"
+#include "sps_flight_data_recorder_integration.h"
 #include "stall_protection/simplified_elevator_model.h"
 #include "test_helpers.h"
 #include <cmath>
@@ -77,6 +78,23 @@ TEST(AoAReductionTrackerTest, ReportsIncreasingAoAAsNegativeReductionRate) {
     ASSERT_TRUE(tracker.hasValidRate());
     EXPECT_LT(reduction_rate, 0.0);
     EXPECT_FALSE(tracker.isAchievingTargetRate());
+}
+
+TEST(AoAReductionTrackerTest, ObservesCurrentSampleBeforeRecordingElevatorCommand) {
+    AoAReductionTracker tracker;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(250);
+    tracker.startTracking(10.0, 2.0, start);
+
+    EXPECT_TRUE(tracker.observeAoA(9.9, start + std::chrono::milliseconds(50)));
+    EXPECT_TRUE(tracker.observeAoA(10.1, start + std::chrono::milliseconds(100)));
+    ASSERT_TRUE(tracker.hasValidRate());
+    EXPECT_LT(tracker.achievedReductionRate(), 0.0);
+    EXPECT_FALSE(tracker.observeAoA(10.1, start + std::chrono::milliseconds(100)));
+
+    tracker.recordElevatorCommand(0.25, start + std::chrono::milliseconds(100));
+    tracker.recordElevatorCommand(0.75, start + std::chrono::milliseconds(100));
+    const AoAReductionEvent event = tracker.completeTracking();
+    EXPECT_NEAR(event.elevator_command_applied, 0.25, 1.0e-9);
 }
 
 TEST(AoAReductionTrackerTest, CurrentShortfallDoesNotPassFromAnEarlierPeak) {
@@ -210,6 +228,48 @@ protected:
     AircraftConfiguration config_;
     std::unique_ptr<StallProtectionSystem> sps_;
 };
+
+TEST_F(AoAReductionRateTest, RecorderMeasuresCurrentActivationBeforeElevatorArbitration) {
+    RecordProperty("requirements", "DR-SP-03 PR-SP-02 PR-SP-03 PR-SP-04 VR-SP-04");
+    auto* standard = dynamic_cast<StandardSPS*>(sps_.get());
+    ASSERT_NE(standard, nullptr);
+    ASSERT_EQ(standard->initializeFDRIntegration(), StatusCode::OK);
+    auto* recorder = standard->getFDRIntegration();
+    ASSERT_NE(recorder, nullptr);
+
+    auto state = createDefaultAircraftState();
+    state.airspeed = 150.0;
+    const auto start = std::chrono::steady_clock::now() - std::chrono::milliseconds(60);
+    const auto sample = [&](int offset_ms, double aoa) {
+        state.angle_of_attack = aoa;
+        setMeasuredAoAAt(state, start + std::chrono::milliseconds(offset_ms));
+        return standard->update(state);
+    };
+    ASSERT_EQ(sample(0, 18.0), StatusCode::OK);
+    EXPECT_TRUE(std::isnan(recorder->getLastSnapshot().pusher_activation_latency_ms));
+    ASSERT_EQ(sample(20, 18.0), StatusCode::OK);
+    const auto activation = recorder->getLastSnapshot();
+    ASSERT_TRUE(activation.stick_pusher_active);
+    const auto latency = std::chrono::duration<double, std::milli>(
+        standard->getStickPusherStatus().start_time - start).count();
+    EXPECT_DOUBLE_EQ(activation.pusher_activation_latency_ms, latency);
+    EXPECT_GE(latency, 20.0);
+    EXPECT_TRUE(std::isnan(activation.aoa_reduction_rate_deg_per_sec));
+
+    ASSERT_EQ(sample(40, 17.94), StatusCode::OK);
+    ASSERT_EQ(sample(60, 17.88), StatusCode::OK);
+    const auto snapshot = recorder->getLastSnapshot();
+    EXPECT_NEAR(snapshot.warning_duration_sec, 0.060, 1.0e-9);
+    EXPECT_DOUBLE_EQ(snapshot.pusher_activation_latency_ms, latency);
+    EXPECT_NEAR(snapshot.aoa_reduction_rate_deg_per_sec, 3.0, 1.0e-8);
+    EXPECT_DOUBLE_EQ(snapshot.response_time_ms,
+                     standard->getPerformanceMetrics().at("last_update_time_ms"));
+    EXPECT_GT(snapshot.response_time_ms, 0.0);
+    EXPECT_EQ(snapshot.timestamp, state.timestamp);
+    ASSERT_EQ(standard->recordToFDR(state), StatusCode::OK);
+    EXPECT_EQ(recorder->getMetrics().stick_shaker_activations, 1u);
+    EXPECT_EQ(recorder->getMetrics().stick_pusher_activations, 1u);
+}
 
 TEST_F(AoAReductionRateTest, FlatMeasuredAoAAppliesBoundedCorrectiveFeedback) {
     RecordProperty("requirements", "PR-SP-04 VR-SP-04");

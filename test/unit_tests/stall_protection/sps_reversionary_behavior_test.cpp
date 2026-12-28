@@ -337,6 +337,47 @@ TEST_F(SPSReversionaryBehaviorTest, StickShakerCoordination) {
     EXPECT_LT(rev_state.sps_blend_factor, 0.5); // Not full authority
 }
 
+TEST_F(SPSReversionaryBehaviorTest, PhysicalOverrideCancelsPreviouslyCoordinatedPusher) {
+    RecordProperty("requirements", "DR-SP-02 FR-SP-06 SR-SP-04");
+    class PusherSPS final : public StandardSPS {
+    public:
+        using StandardSPS::StandardSPS;
+        StallProtectionState getState() const override {
+            return StallProtectionState::STALLED;
+        }
+        StickPusherStatus getStickPusherStatus() const override {
+            StickPusherStatus status{};
+            status.active = true;
+            return status;
+        }
+        bool isPilotOverrideDetected() const override { return overriding; }
+        bool overriding = false;
+    };
+    auto protection = std::make_shared<PusherSPS>(config_);
+    ASSERT_EQ(protection->initialize(), StatusCode::OK);
+    auto coordinator = createSPSReversionaryCoordinator(protection, afd_, fcc_);
+    ASSERT_EQ(coordinator->initialize(), StatusCode::OK);
+
+    const auto state = createTestState(50.0, 18.5, 3000.0);
+    const auto autopilot = createControlCommands(-0.1, 0.0, 0.5);
+    const auto recovery = createControlCommands(0.7, 0.0, 0.8);
+    auto pilot = createControlCommands(-0.4, 0.0, 0.5);
+    ASSERT_EQ(coordinator->coordinate(state, pilot), StatusCode::OK);
+    ASSERT_TRUE(coordinator->getCurrentState().stick_pusher_override);
+
+    protection->overriding = true;
+    const auto result = coordinator->applyReversionaryBehavior(autopilot, recovery, pilot);
+    EXPECT_DOUBLE_EQ(result.elevator, pilot.elevator);
+    EXPECT_DOUBLE_EQ(result.throttle, autopilot.throttle);
+    EXPECT_FALSE(coordinator->getCurrentState().stick_pusher_override);
+    ASSERT_EQ(coordinator->coordinate(state, pilot), StatusCode::OK);
+    EXPECT_TRUE(coordinator->getCurrentState().pilot_intervention_detected);
+    EXPECT_FALSE(coordinator->getCurrentState().stick_pusher_override);
+    pilot.valid = false;
+    EXPECT_DOUBLE_EQ(coordinator->applyReversionaryBehavior(autopilot, recovery, pilot).elevator,
+                     autopilot.elevator);
+}
+
 /**
  * @brief Test stick pusher override
  */

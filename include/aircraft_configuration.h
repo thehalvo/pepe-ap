@@ -7,6 +7,7 @@
 #include <string>
 #include <memory>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace ap {
@@ -190,26 +191,19 @@ struct StallConfigurationData {
     double warning_margin_deg = 0.0;
     double protection_margin_deg = 0.0;
     double force_gradient_mult = 1.0;
+
+    // Only unchanged fields in built in rows follow the aircraft baseline.
+    // Rows supplied by the aircraft are absolute, even when values coincide.
+    struct ThresholdReference {
+        double stall_aoa_deg;
+        double warning_margin_deg;
+        double protection_margin_deg;
+    };
+    std::optional<ThresholdReference> inherited_thresholds = std::nullopt;
 };
 
-/**
- * @brief Stall protection parameters structure
- * 
- * Contains parameters for stall protection
- */
-struct StallProtectionParameters {
-    double base_stall_aoa_deg = 14.0;       // Base stall angle of attack in degrees
-    double base_stall_speed_kts = 100.0;    // Base stall speed in knots (clean config, 1g)
-    double warning_margin_deg = 3.0;        // Warning margin before stall in degrees
-    double protection_margin_deg = 2.0;     // Protection margin before stall in degrees
-    double nominal_max_aoa_rate_deg_per_sec = 2.0; // Default nominal AoA increase limit
-    double nominal_max_deceleration_kts_per_sec = 4.0; // Default nominal deceleration limit
-    double warning_annunciation_latency_sec = 0.5; // Maximum warning display delay
-    double max_stick_shaker_intensity = 1.0; // Maximum stick shaker intensity
-    double max_stick_pusher_force = 1.0;     // Maximum normalized stick pusher force command (0.0 to 1.0)
-    double max_stick_pusher_force_newtons = 1.0; // Simulation default. Set the rated actuator force in newtons for aircraft use.
-    double max_stick_pusher_pitch_rate_deg_per_sec = 5.0; // Simulation default pitch rate contribution at rated actuator force.
-    std::vector<StallConfigurationData> configuration_schedule = {
+inline std::vector<StallConfigurationData> defaultStallConfigurationSchedule() {
+    std::vector<StallConfigurationData> schedule = {
         {1.0, false, 13.5, 0.95, 3.0, 2.0, 1.05},
         {5.0, false, 13.0, 0.90, 3.0, 2.0, 1.1},
         {15.0, false, 12.5, 0.85, 3.0, 2.5, 1.2},
@@ -219,6 +213,52 @@ struct StallProtectionParameters {
         {30.0, true, 10.6, 0.78, 3.5, 3.0, 1.5},
         {40.0, true, 9.55, 0.75, 3.5, 3.0, 1.6}
     };
+    for (auto& row : schedule) {
+        row.inherited_thresholds = StallConfigurationData::ThresholdReference{
+            row.stall_aoa_deg, row.warning_margin_deg, row.protection_margin_deg};
+    }
+    return schedule;
+}
+
+/**
+ * @brief Stall protection parameters structure
+ * 
+ * Contains parameters for stall protection
+ */
+struct StallProtectionParameters {
+    static constexpr double DEFAULT_STALL_AOA_DEG = 14.0;
+    static constexpr double DEFAULT_WARNING_MARGIN_DEG = 3.0;
+    static constexpr double DEFAULT_PROTECTION_MARGIN_DEG = 2.0;
+
+    double base_stall_aoa_deg = DEFAULT_STALL_AOA_DEG;
+    double base_stall_speed_kts = 100.0;    // Base stall speed in knots (clean config, 1g)
+    double warning_margin_deg = DEFAULT_WARNING_MARGIN_DEG;
+    double protection_margin_deg = DEFAULT_PROTECTION_MARGIN_DEG;
+    double nominal_max_aoa_rate_deg_per_sec = 2.0; // Default nominal AoA increase limit
+    double nominal_max_deceleration_kts_per_sec = 4.0; // Default nominal deceleration limit
+    double warning_annunciation_latency_sec = 0.5; // Maximum warning display delay
+    double max_stick_shaker_intensity = 1.0; // Maximum stick shaker intensity
+    double max_stick_pusher_force = 1.0;     // Maximum normalized stick pusher force command (0.0 to 1.0)
+    double max_stick_pusher_force_newtons = 1.0; // Simulation default. Set the rated actuator force in newtons for aircraft use.
+    double max_stick_pusher_pitch_rate_deg_per_sec = 5.0; // Simulation default pitch rate contribution at rated actuator force.
+    std::vector<StallConfigurationData> configuration_schedule =
+        defaultStallConfigurationSchedule();
+
+    StallConfigurationData resolveConfiguration(StallConfigurationData row) const {
+        if (const auto& reference = row.inherited_thresholds) {
+            if (row.stall_aoa_deg == reference->stall_aoa_deg) {
+                row.stall_aoa_deg += base_stall_aoa_deg - DEFAULT_STALL_AOA_DEG;
+            }
+            if (row.warning_margin_deg == reference->warning_margin_deg) {
+                row.warning_margin_deg += warning_margin_deg - DEFAULT_WARNING_MARGIN_DEG;
+            }
+            if (row.protection_margin_deg == reference->protection_margin_deg) {
+                row.protection_margin_deg += protection_margin_deg - DEFAULT_PROTECTION_MARGIN_DEG;
+            }
+            row.inherited_thresholds.reset();
+        }
+        return row;
+    }
 };
 
 /**

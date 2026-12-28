@@ -255,6 +255,10 @@ ControlCommands EnhancedStallProtection::protectCommands(const ControlCommands& 
             protected_commands.aileron *= coord_event.command_modification_factor;
         }
     }
+
+    if (isPilotOverrideDetected()) {
+        protected_commands.elevator = commands.elevator;
+    }
     
     return protected_commands;
 }

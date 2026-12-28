@@ -768,6 +768,12 @@ public:
         return status;
     }
 
+    bool isPilotOverrideDetected() const override {
+        return pilot_override;
+    }
+
+    bool pilot_override = false;
+
     double receivedElevator() const {
         return received_elevator_.load(std::memory_order_acquire);
     }
@@ -1711,6 +1717,30 @@ TEST(FCCProtectionActuatorPathTest, KeepsRecoveryTargetWithoutCreatingDeliveryTo
     EXPECT_DOUBLE_EQ(result.commands.elevator, 0.2);
     EXPECT_EQ(result.fep_intervention_limit_mask, 0U);
     EXPECT_EQ(fep.getLastAppliedProtectionLimitMask(), 0U);
+}
+
+TEST(FCCProtectionActuatorPathTest, PilotOverrideRejectsPendingSPSPitchAndKeepsEnvelopeLimit) {
+    RecordProperty("requirements", "DR-SP-02 FR-SP-06 SR-SP-04");
+    AircraftConfiguration config;
+    FixedElevatorSPS sps(config, 0.7, ProtectionPriority::HIGH);
+    sps.pilot_override = true;
+    ProtectionCommandArbiter arbiter;
+    ControlCommands requested;
+    requested.elevator = -0.4;
+    requested.valid = true;
+
+    const auto pilot = arbiter.arbitrate(
+        requested, AircraftState{}, nullptr, &sps, nullptr, true);
+    EXPECT_TRUE(pilot.command_valid);
+    EXPECT_DOUBLE_EQ(pilot.commands.elevator, requested.elevator);
+
+    FixedElevatorFEP fep(config, LimitType::MAX_AOA, 0.2, ProtectionPriority::MEDIUM,
+                         std::chrono::steady_clock::now() + std::chrono::seconds(1));
+    requested.elevator = 0.5;
+    const auto limited = arbiter.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true);
+    EXPECT_TRUE(limited.command_valid);
+    EXPECT_DOUBLE_EQ(limited.commands.elevator, 0.2);
 }
 
 TEST(FCCProtectionActuatorPathTest, PreservesStrongerPositiveSPSRecoveryAndCreditsFEP) {
