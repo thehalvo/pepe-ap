@@ -4,12 +4,14 @@
 #include "ap_types.h"
 #include "flight_data_recorder_interface.h"
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <atomic>
 #include <limits>
 #include <vector>
 #include <string>
+#include <thread>
 
 namespace ap {
 
@@ -101,6 +103,7 @@ struct SPSFDRConfig {
     bool record_timing_metrics = true;
     double max_stick_pusher_force_newtons = 1.0; // Physical scale used for the force telemetry parameter.
     std::chrono::microseconds max_recording_latency{5000};
+    bool background_recording = false;
 };
 
 /**
@@ -219,6 +222,7 @@ public:
      */
     StatusCode recordTelemetry(const StallProtectionSystem* sps, const AircraftState& state);
     StatusCode recordTelemetry(const SPSTelemetrySnapshot& snapshot, const AircraftState& state);
+    StatusCode submitTelemetry(const SPSTelemetrySnapshot& snapshot, const AircraftState& state);
 
     /**
      * @brief Record SPS event to FDR
@@ -397,6 +401,28 @@ private:
     std::mutex telemetry_mutex_;
     std::atomic<bool> initialized_{false};
     std::atomic<bool> enabled_{true};
+
+    struct PendingTelemetry {
+        SPSTelemetrySnapshot snapshot;
+        AircraftState state;
+        TimePoint submitted;
+    };
+    static constexpr size_t queue_capacity = 64;
+    std::unique_ptr<PendingTelemetry[]> pending_;
+    std::mutex lifecycle_mutex_;
+    std::mutex queue_mutex_;
+    std::condition_variable queue_changed_;
+    std::thread writer_;
+    uint64_t submitted_ = 0;
+    uint64_t completed_ = 0;
+    bool closing_ = false;
+    bool accepting_ = false;
+    std::atomic<bool> background_recording_{false};
+    std::atomic<uint64_t> dropped_{0};
+    std::atomic<StatusCode> writer_status_{StatusCode::OK};
+    void writePendingTelemetry();
+    StatusCode writeTelemetry(const SPSTelemetrySnapshot& snapshot,
+                              const AircraftState& state, TimePoint submitted);
 
     SPSTelemetrySnapshot last_snapshot_;
     SPSFDRMetrics metrics_;

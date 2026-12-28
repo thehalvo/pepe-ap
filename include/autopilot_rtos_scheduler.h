@@ -325,6 +325,12 @@ public:
      */
     std::vector<RTOSTaskConfig> getAllTaskConfigs() const;
 
+    struct TaskTimingCounts {
+        uint64_t budget_overruns;
+        uint64_t deadline_misses;
+    };
+    std::optional<TaskTimingCounts> getTaskTimingCounts(const std::string& name) const;
+
     /**
      * @brief Generate DO-178C compliance report for scheduling
      * @return Formatted compliance report string
@@ -338,6 +344,18 @@ public:
     std::string generateDelegationEvidence() const;
 
 private:
+    struct TaskBinding {
+        TaskBinding(AutopilotTaskFunction task_callback, const void* task_owner)
+            : callback(std::move(task_callback)), owner(task_owner) {}
+
+        const AutopilotTaskFunction callback;
+        const void* owner;
+        std::atomic<bool> enabled{true};
+        std::atomic<uint32_t> active_calls{0};
+        std::atomic<uint64_t> budget_overruns{0};
+        std::atomic<uint64_t> deadline_misses{0};
+    };
+
     AutopilotRTOSScheduler();
     ~AutopilotRTOSScheduler() = default;
     AutopilotRTOSScheduler(const AutopilotRTOSScheduler&) = delete;
@@ -353,22 +371,23 @@ private:
     bool createRegisteredTasks(bool paired,
         std::optional<std::chrono::steady_clock::time_point> first_acquisition);
     void deleteCreatedTasks();
-    void executeTask(const std::string& task_name);
+    void executeTask(const std::string& task_name,
+                     const std::shared_ptr<TaskBinding>& binding,
+                     RTOSTimeInterface* time_interface,
+                     uint32_t release_tick,
+                     uint32_t period_ms,
+                     uint32_t execution_budget_ms);
     std::function<void()> createTaskWrapper(const RTOSTaskConfig& config,
                                             uint32_t epoch, bool coordinate_control);
 
     RTOSSystemInterface* rtos_;
     std::vector<RTOSTaskConfig> task_configs_;
-    struct TaskBinding {
-        AutopilotTaskFunction callback;
-        const void* owner;
-    };
-    std::map<std::string, TaskBinding, std::less<>> task_functions_;
+    std::map<std::string, std::shared_ptr<TaskBinding>, std::less<>> task_functions_;
     std::optional<std::chrono::steady_clock::time_point> fusion_acquisition_;
     std::map<std::string, uint32_t> task_wcets_ms_;
     mutable std::mutex task_function_mutex_;
     std::condition_variable task_function_cv_;
-    std::map<std::string, uint64_t> active_task_calls_;
+    std::atomic<uint64_t> active_task_call_count_{0};
     std::vector<std::string> created_task_names_;
     std::atomic<bool> tasks_running_{false};
     enum class TaskSetState { OPEN, CREATING, CANCELLING, ACTIVE, STOPPING, DELETE_FAILED };

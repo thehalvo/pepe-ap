@@ -567,8 +567,10 @@ int main(int argc, char** argv) {
                         "Failed to initialize SPS failure annunciation");
         return 1;
     }
-    const StatusCode sps_recorder_status =
-        standard_sps->initializeFDRIntegration(flight_data_recorder.get());
+    SPSFDRConfig sps_recorder_config;
+    sps_recorder_config.background_recording = true;
+    const StatusCode sps_recorder_status = standard_sps->initializeFDRIntegration(
+        flight_data_recorder.get(), sps_recorder_config);
     if (sps_recorder_status != StatusCode::SUCCESS ||
         !standard_sps->isFDRRecordingActive()) {
         std::cerr << "Failed to connect SPS event logging to the Flight Data Recorder"
@@ -1118,10 +1120,7 @@ int main(int argc, char** argv) {
     fcc->setFlightPhase(afdm->getCurrentFlightPhase());
     std::cout << "Flight phase synchronization established between AFD and FCC" << std::endl;
 
-    autopilot::arinc653::HealthMonitoringConfig arinc653_health_config;
-    arinc653_health_config.enable_automatic_recovery =
-        runtime_config.automatic_partition_recovery;
-    if (!arinc653_health_monitor.initialize(arinc653_health_config)) {
+    if (!arinc653_health_monitor.initialize(runtime_config.healthMonitorConfig())) {
         std::cerr << "Failed to initialize ARINC 653 health monitor" << std::endl;
         AP_LOG_ERROR(Subsystem::GENERAL, "Failed to initialize ARINC 653 health monitor");
         return 1;
@@ -1746,6 +1745,10 @@ int main(int argc, char** argv) {
                   << metrics.failed_transmissions.load() << " failures." << std::endl;
     }
     if (!stop_control_runtime()) {
+        exit_status = 1;
+    }
+    if (standard_sps->getFDRIntegration()->shutdown() != StatusCode::OK) {
+        AP_LOG_ERROR(Subsystem::STALL_PROTECTION, "Failed to finish recording stall protection telemetry");
         exit_status = 1;
     }
     if (fcc_fms_navigation->shutdown() != StatusCode::OK) {

@@ -1,4 +1,5 @@
 #include "fms_interface.h"
+#include "control_path_lock.h"
 #include <algorithm>
 #include <cmath>
 #include <sstream>
@@ -285,6 +286,26 @@ FlightPlan FMSInterface::getActiveFlightPlan() const {
     return active_flight_plan_;
 }
 
+StatusCode FMSInterface::sampleNavigation(
+    const AircraftState& state, TimePoint deadline, LateralGuidanceCommand& lateral,
+    VerticalGuidanceCommand& vertical, FlightPlan& plan) {
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (!lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
+    const auto position_status = updateCurrentPositionUnlocked(
+        Position(state.position.latitude, state.position.longitude, state.position.altitude));
+    if (position_status != StatusCode::OK) return position_status;
+    const auto update_status = processUpdatesUnlocked(state);
+    if (update_status != StatusCode::OK) return update_status;
+    if (std::chrono::steady_clock::now() >= deadline) return StatusCode::ERROR_TIMEOUT;
+    lateral = computeLateralGuidanceUnlocked(state);
+    if (std::chrono::steady_clock::now() >= deadline) return StatusCode::ERROR_TIMEOUT;
+    vertical = computeVerticalGuidanceUnlocked(state);
+    if (std::chrono::steady_clock::now() >= deadline) return StatusCode::ERROR_TIMEOUT;
+    plan = active_flight_plan_;
+    return std::chrono::steady_clock::now() < deadline
+        ? StatusCode::OK : StatusCode::ERROR_TIMEOUT;
+}
+
 std::optional<FMSPlanVersion> FMSInterface::getActivePlanVersion() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!hasActivePlanUnlocked()) {
@@ -332,7 +353,10 @@ bool FMSInterface::externalGuidanceCurrentUnlocked(
 
 StatusCode FMSInterface::updateCurrentPosition(const Position& current_position) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    return updateCurrentPositionUnlocked(current_position);
+}
+
+StatusCode FMSInterface::updateCurrentPositionUnlocked(const Position& current_position) {
     auto start_time = std::chrono::steady_clock::now();
     
     // Validate position data
@@ -367,7 +391,10 @@ StatusCode FMSInterface::updateCurrentPosition(const Position& current_position)
 
 LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState& current_state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    return computeLateralGuidanceUnlocked(current_state);
+}
+
+LateralGuidanceCommand FMSInterface::computeLateralGuidanceUnlocked(const AircraftState& current_state) {
     auto start_time = std::chrono::steady_clock::now();
     
     LateralGuidanceCommand guidance;
@@ -505,7 +532,10 @@ LateralGuidanceCommand FMSInterface::computeLateralGuidance(const AircraftState&
 
 VerticalGuidanceCommand FMSInterface::computeVerticalGuidance(const AircraftState& current_state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    return computeVerticalGuidanceUnlocked(current_state);
+}
+
+VerticalGuidanceCommand FMSInterface::computeVerticalGuidanceUnlocked(const AircraftState& current_state) {
     auto start_time = std::chrono::steady_clock::now();
     
     VerticalGuidanceCommand guidance;
@@ -729,7 +759,10 @@ PerformanceData FMSInterface::getPerformanceData() const {
 
 StatusCode FMSInterface::processUpdates(const AircraftState& current_state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    return processUpdatesUnlocked(current_state);
+}
+
+StatusCode FMSInterface::processUpdatesUnlocked(const AircraftState& current_state) {
     // Update waypoint estimates
     updateWaypointEstimates(current_state);
     

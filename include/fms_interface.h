@@ -289,6 +289,11 @@ public:
      */
     virtual FlightPlan getActiveFlightPlan() const;
 
+    // Publish both axes and the corresponding plan from a single FMS revision.
+    virtual StatusCode sampleNavigation(const AircraftState& state, TimePoint deadline,
+                                        LateralGuidanceCommand& lateral,
+                                        VerticalGuidanceCommand& vertical, FlightPlan& plan);
+
     virtual std::optional<FMSPlanVersion> getActivePlanVersion() const;
 
     virtual bool hasRequiredExternalGuidance(bool lateral, bool vertical) const;
@@ -540,6 +545,9 @@ private:
      */
     void computeVerticalProfile(FlightPlan& flight_plan);
 
+    StatusCode processUpdatesUnlocked(const AircraftState& state);
+    LateralGuidanceCommand computeLateralGuidanceUnlocked(const AircraftState& state);
+    VerticalGuidanceCommand computeVerticalGuidanceUnlocked(const AircraftState& state);
     StatusCode updateCurrentPositionUnlocked(const Position& current_position);
     StatusCode proceedToNextWaypointUnlocked();
     

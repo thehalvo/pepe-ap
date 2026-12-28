@@ -135,6 +135,19 @@ TEST_F(FCCFMSNavigationInterfaceTest, FMSInterfaceConnection) {
     EXPECT_TRUE(fcc_fms_interface_->isOperational());
 }
 
+TEST_F(FCCFMSNavigationInterfaceTest, ExpiredNavigationDeadlineStopsProcessing) {
+    ASSERT_EQ(fcc_fms_interface_->initialize(), StatusCode::OK);
+
+    AircraftConfiguration config;
+    auto fms_interface = std::make_shared<FMSInterface>(config);
+    ASSERT_EQ(fcc_fms_interface_->connectFMSInterface(fms_interface), StatusCode::OK);
+
+    const auto expired_deadline = std::chrono::steady_clock::now();
+    EXPECT_EQ(fcc_fms_interface_->processNavigationData(
+                  aircraft_state_, expired_deadline),
+              StatusCode::ERROR_TIMEOUT);
+}
+
 /**
  * @brief Test null FMS interface connection fails
  *

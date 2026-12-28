@@ -456,21 +456,32 @@ TEST(ActiveActuatorConfigurationTest, ExpiredAuthorityStopsRemainingDriverCalls)
     auto frame = createDeflections();
     bool current = false;
     const auto permitted = [&] { return current; };
-    EXPECT_EQ(manager.trySendCommands(frame, false, nullptr, permitted),
+    TimePoint receipt = std::chrono::steady_clock::now();
+    EXPECT_EQ(manager.trySendCommands(frame, false, nullptr, permitted, &receipt),
               StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(receipt, TimePoint{});
     EXPECT_EQ(first->calls, 0U);
     EXPECT_EQ(second->calls, 0U);
     EXPECT_FALSE(manager.getLastAcceptedDeflections());
 
     current = true;
-    ASSERT_EQ(manager.trySendCommands(frame, false, nullptr, permitted), StatusCode::OK);
+    ASSERT_EQ(manager.trySendCommands(frame, false, nullptr, permitted, &receipt), StatusCode::OK);
     const auto accepted = manager.getLastAcceptedDeflections();
     ASSERT_TRUE(accepted);
+    EXPECT_EQ(receipt, accepted->timestamp);
+    std::optional<ControlSurfaceDeflections> peer;
+    EXPECT_FALSE(manager.tryGetLastAcceptedDeflections(peer, std::chrono::steady_clock::now()));
+    EXPECT_FALSE(peer);
+    ASSERT_TRUE(manager.tryGetLastAcceptedDeflections(
+        peer, std::chrono::steady_clock::now() + std::chrono::seconds(1)));
+    ASSERT_TRUE(peer);
+    EXPECT_EQ(peer->timestamp, receipt);
     first->on_send = [&] { current = false; };
     frame.elevator_left = 6.8;
     frame.elevator_right = 6.8;
-    ASSERT_EQ(manager.trySendCommands(frame, false, nullptr, permitted),
+    ASSERT_EQ(manager.trySendCommands(frame, false, nullptr, permitted, &receipt),
               StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(receipt, TimePoint{});
     EXPECT_EQ(first->calls, 2U);
     EXPECT_EQ(second->calls, 1U);
     const auto reference = manager.getFailoverReference();

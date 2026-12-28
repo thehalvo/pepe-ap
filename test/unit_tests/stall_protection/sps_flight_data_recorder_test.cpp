@@ -6,11 +6,61 @@
 #include "test_utils.h"
 #include <gtest/gtest.h>
 #include <cmath>
+#include <future>
 #include <limits>
 #include <memory>
 
 namespace ap {
 namespace test {
+
+TEST(SPSFlightDataRecorderTest, SlowRecorderCannotBlockProtectionOrOverwritePendingSamples) {
+    RecordProperty("requirements", "CR-PT-01 CR-PT-05 DR-SP-03");
+    using namespace std::chrono_literals;
+    class SlowRecorder final : public StandardFlightDataRecorderInterface {
+    public:
+        StatusCode recordParameters(const std::map<uint16_t, double>&, const TimePoint& stamp) override {
+            if (samples.empty()) {
+                entered.set_value();
+                if (resume.get_future().wait_for(1s) != std::future_status::ready) {
+                    return StatusCode::ERROR_TIMEOUT;
+                }
+            }
+            samples.push_back(stamp);
+            return StatusCode::OK;
+        }
+        std::promise<void> entered;
+        std::promise<void> resume;
+        std::vector<TimePoint> samples;
+    } recorder;
+
+    ASSERT_EQ(recorder.initialize({}), StatusCode::OK);
+    SPSFDRConfig config;
+    config.background_recording = true;
+    SPSFlightDataRecorderIntegration integration;
+    ASSERT_EQ(integration.initialize(&recorder, config), StatusCode::OK);
+    auto state = TestUtils::createTestAircraftState();
+    SPSTelemetrySnapshot snapshot;
+    snapshot.state = StallProtectionState::NORMAL;
+    const auto first = std::chrono::steady_clock::now() - 2s;
+    snapshot.timestamp = state.timestamp = first;
+    ASSERT_EQ(integration.submitTelemetry(snapshot, state), StatusCode::OK);
+    ASSERT_EQ(recorder.entered.get_future().wait_for(500ms), std::future_status::ready);
+    for (int index = 1; index < 64; ++index) {
+        snapshot.timestamp = state.timestamp = first + index * 20ms;
+        EXPECT_EQ(integration.submitTelemetry(snapshot, state), StatusCode::OK);
+    }
+    EXPECT_EQ(integration.submitTelemetry(snapshot, state), StatusCode::ERROR_QUEUE_FULL);
+    EXPECT_FALSE(integration.isOperational());
+    recorder.resume.set_value();
+    EXPECT_EQ(integration.shutdown(), StatusCode::ERROR_QUEUE_FULL);
+    ASSERT_EQ(recorder.samples.size(), 64U);
+    for (int index = 0; index < 64; ++index) {
+        EXPECT_EQ(recorder.samples[index], first + index * 20ms);
+    }
+    EXPECT_EQ(integration.getMetrics().snapshots_recorded, 64U);
+    EXPECT_EQ(integration.getMetrics().recording_errors, 1U);
+    EXPECT_EQ(integration.submitTelemetry(snapshot, state), StatusCode::NOT_INITIALIZED);
+}
 
 TEST(SPSFlightDataRecorderStartupTest, SharesRecorderWithFEPAndRecordsTelemetry) {
     auto recorder = std::make_shared<StandardFlightDataRecorderInterface>();

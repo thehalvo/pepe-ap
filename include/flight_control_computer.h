@@ -29,6 +29,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -1017,7 +1018,7 @@ public:
 
     AFDMCommunicationLossStatus getAFDMCommunicationLossStatus() const;
 
-    StatusCode processAFDMCommandInterface();
+    StatusCode processAFDMCommandInterface(TimePoint deadline = TimePoint::max());
 
     /**
      * @brief Set pilot override state from Autopilot Flight Director
@@ -1483,7 +1484,8 @@ private:
         MultiFCCHardwareArchitecture* architecture,
         AutopilotMode mode,
         const FMSGuidanceTargets& guidance,
-        uint32_t allowed_channels = UINT32_MAX);
+        uint32_t allowed_channels = UINT32_MAX,
+        TimePoint deadline = TimePoint::max());
     bool deliveryCurrentUnlocked() const;
     TimePoint controlInputDeadline(const SensorData& input) const;
     bool controlInputFresh(const SensorData& input, TimePoint now) const;
@@ -1493,7 +1495,7 @@ private:
      * @param sensor_data Sensor data to process
      * @return Status code indicating success or failure
      */
-    StatusCode processSensorData(const SensorData& sensor_data);
+    StatusCode processSensorData(const SensorData& sensor_data, TimePoint deadline);
     StatusCode acceptPublicationLocked(
         const AircraftStatePublication& publication,
         const std::vector<SensorData>& channel_data,
@@ -1504,14 +1506,16 @@ private:
         std::shared_ptr<StallProtectionSystem> sps;
         std::shared_ptr<FCCFEPCoordinationModule> coordinator;
         FEPInterventionDeliveryToken intervention_delivery_token{};
+        TimePoint deadline{};
         bool complete = false;
     };
 
-    CycleProtection updateProtectionSystems(const AircraftState& state, uint32_t cycle_id);
-    void updateAirspeedBackupProtection(uint32_t cycle_id);
+    CycleProtection updateProtectionSystems(const AircraftState& state, uint32_t cycle_id,
+                                            TimePoint deadline);
+    void updateAirspeedBackupProtection(uint32_t cycle_id, TimePoint deadline);
     void recordSPSUpdateResult(
         const std::shared_ptr<StallProtectionSystem>& sps,
-        StatusCode status, uint32_t cycle_id);
+        StatusCode status, uint32_t cycle_id, TimePoint deadline);
 
     ControlCommands applyProtectionCommands(
         const ControlCommands& commands,
@@ -1540,8 +1544,8 @@ private:
     /**
      * @brief Check for failures and update health status
      */
-    void performHealthCheck(uint32_t cycle_id, uint32_t available_channels);
-    bool hasHealthyControlStateUnlocked(bool allow_stopped = false) const;
+    void performHealthCheck(uint32_t cycle_id, uint32_t available_channels, bool sensor_valid);
+    bool hasHealthyControlStateUnlocked(uint32_t eligible_channels, bool allow_stopped = false) const;
     bool isHealthyForStartupBIT() const;
     bool isHealthyInternal(bool allow_stopped) const;
     uint32_t getEligibleControlChannelMask() const;
@@ -1552,7 +1556,8 @@ private:
      * @param sensor_data Current sensor data
      * @param cycle_time_ms Current cycle execution time in milliseconds
      */
-    void performComprehensiveFaultDetection(const SensorData& sensor_data, Milliseconds cycle_time_ms);
+    void performComprehensiveFaultDetection(const SensorData& sensor_data,
+        const ControlCommands& commands_snapshot, Milliseconds cycle_time_ms);
     
     // Hardware monitoring and BIT methods
     
@@ -1561,6 +1566,7 @@ private:
      * @return true if sensor data is valid
      */
     bool validateCurrentSensorData();
+    bool validateCurrentSensorDataUnlocked() const;
 
     StatusCode initializeHardwareInterfaces();
     StatusCode acceptSensorInput(
@@ -1745,6 +1751,7 @@ private:
     std::atomic<uint64_t> execution_budget_overrun_count_{0};
     std::atomic<Milliseconds> maximum_execution_budget_overrun_ms_{0.0};
     std::atomic<bool> timing_violation_latched_{false};
+    std::atomic<const char*> timing_violation_stage_{nullptr};
     std::atomic<bool> cycle_time_event_latched_{false};
     std::atomic<bool> cpu_utilization_event_latched_{false};
     std::atomic<bool> input_output_latency_event_latched_{false};
@@ -1761,6 +1768,11 @@ private:
     
     // Thread and synchronization
     std::unique_ptr<std::thread> control_thread_;
+    std::thread status_thread_;
+    std::condition_variable status_wakeup_;
+    std::atomic<bool> status_pending_{false};
+    std::atomic<uint32_t> periodic_health_failures_{0U};
+    std::atomic<TimePoint> periodic_health_sample_{TimePoint{}};
     struct FaultDetectorStorage;
     struct ActuatorDispatcher;
     std::unique_ptr<ActuatorDispatcher> actuator_dispatcher_;
@@ -1851,6 +1863,9 @@ private:
      * handles the 10 Hz transmission rate independently.
      */
     void updateCockpitDisplayStatus();
+    void updatePeriodicStatus();
+    void samplePeriodicHealth();
+    void statusLoop();
 
     StatusCode initializeMemoryProtectionIfAvailable();
 
@@ -1900,7 +1915,9 @@ private:
      * @requirement [SR-FCC-09] Enter safe state upon multiple channel failures
      */
     void checkAndEnterSafeState(
-        SafeStateEntryCondition requested = SafeStateEntryCondition::NONE);
+        SafeStateEntryCondition requested = SafeStateEntryCondition::NONE,
+        TimePoint deadline = TimePoint::max());
+    void latchTimingViolation(TimePoint now, const char* stage);
 
     /**
      * @brief Update safe state monitor with current channel status [SR-FCC-05]
@@ -1911,7 +1928,7 @@ private:
      * @requirement [SR-FCC-05] Safe state monitoring
      */
     uint32_t updateSafeStateMonitorFromChannels(
-        std::optional<uint32_t> voter_exclusions = std::nullopt);
+        TimePoint deadline, std::optional<uint32_t> voter_exclusions = std::nullopt);
 
     /**
      * @brief Attempt automatic recovery when conditions allow [SR-FCC-05]
@@ -2027,6 +2044,7 @@ private:
     std::shared_ptr<ARINC653HealthIntegrationState> arinc653_health_integration_state_;
     mutable std::mutex arinc653_integration_mutex_;
     mutable std::mutex safe_state_transition_mutex_;
+    bool safe_state_reset_pending_ = false;
     static constexpr Milliseconds SAFE_STATE_CHECK_INTERVAL_MS = 20.0;  // Check every cycle
 
 public:

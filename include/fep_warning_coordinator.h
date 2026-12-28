@@ -10,7 +10,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <unordered_map>
+#include <array>
 #include <mutex>
 
 namespace ap {
@@ -220,6 +220,9 @@ public:
     std::string generateWarningActivationReport() const;
 
 private:
+    StatusCode activateAuralWarningUnlocked(FEPWarningType type, const EnvelopeLimit& limit);
+    StatusCode deactivateAuralWarningUnlocked(FEPWarningType type);
+
     /**
      * @brief Determine FEP warning type from envelope limit
      * @param limit Envelope limit
@@ -324,7 +327,9 @@ private:
     StickShaker* stick_shaker_;
 
     // State tracking
-    std::unordered_map<FEPWarningType, FEPWarningState> warning_states_;
+    static constexpr size_t warning_count =
+        static_cast<size_t>(FEPWarningType::UNDERSPEED_CRITICAL) + 1U;
+    std::array<FEPWarningState, warning_count> warning_states_{};
     StickShakerCoordinationState stick_shaker_state_;
     FEPCautionLightState caution_light_state_;
 

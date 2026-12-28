@@ -864,13 +864,13 @@ TEST_F(FlightEnvelopeProtectionTest, AoAAccuracyValidation) {
         if (aoa >= limit->hard_limit) {
             EXPECT_GE(commands.elevator, 0.0);
         }
-        if (exceeding) {
+        if (aoa > limit->hard_limit) {
             EXPECT_GT(commands.elevator, 0.1);
         }
     };
 
     check_pitch_limit(9.7, false);
-    check_pitch_limit(10.0, false);
+    check_pitch_limit(10.0, true);
     check_pitch_limit(10.8, true);
 }
 
@@ -971,6 +971,63 @@ TEST_F(FlightEnvelopeProtectionTest, FEPShakerUsesSharedMeasuredConfigurationWar
     ASSERT_EQ(StatusCode::OK, measured_fep.update(state));
     EXPECT_TRUE(stick_shaker->hasRequest(StickShaker::RequestSource::FEP));
     EXPECT_GE(stick_shaker->getRequestedIntensity(StickShaker::RequestSource::FEP), 0.5);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, AoAAtHardLimitIsClassifiedAsCritical) {
+    RecordProperty("requirements", "FR-FEP-02 FR-FEP-05 FR-FEP-08");
+    AircraftConfiguration config;
+    StandardWarningSystem warning_system;
+    ASSERT_EQ(StatusCode::OK, warning_system.initialize());
+    auto stick_shaker = std::make_shared<StickShaker>();
+    StandardFEP boundary_fep(config, &warning_system, {}, stick_shaker);
+    ASSERT_EQ(StatusCode::OK, boundary_fep.initialize());
+    boundary_fep.setDynamicMarginsEnabled(false);
+    boundary_fep.setLimit(LimitType::MAX_AOA, 7.0, 8.0);
+
+    AircraftState state = createNormalAircraftState();
+    state.angle_of_attack = 8.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(StatusCode::OK, boundary_fep.update(state));
+
+    const auto limits = boundary_fep.getLimits();
+    const auto max_aoa = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+        return limit.type == LimitType::MAX_AOA;
+    });
+    ASSERT_NE(max_aoa, limits.end());
+    EXPECT_DOUBLE_EQ(max_aoa->current_value, max_aoa->hard_limit);
+    EXPECT_TRUE(max_aoa->exceeding);
+    EXPECT_TRUE(boundary_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+
+    const auto active_warnings = boundary_fep.getWarningCoordinator()->getActiveWarnings();
+    EXPECT_TRUE(std::any_of(active_warnings.begin(), active_warnings.end(), [](const auto& warning) {
+        return warning.type == FEPWarningType::STALL_CRITICAL;
+    }));
+
+    const auto protected_commands = boundary_fep.protectCommands(createClimbCommands());
+    EXPECT_GE(protected_commands.elevator, 0.0);
+}
+
+TEST_F(FlightEnvelopeProtectionTest, ShakerOutputFaultKeepsEnvelopeCommandProtectionAvailable) {
+    RecordProperty("requirements", "FR-FEP-05 FR-FEP-08 SR-FEP-05");
+    AircraftConfiguration config;
+    StandardWarningSystem warning_system;
+    ASSERT_EQ(StatusCode::OK, warning_system.initialize());
+    auto stick_shaker = std::make_shared<StickShaker>();
+    StandardFEP faulted_shaker_fep(config, &warning_system, {}, stick_shaker);
+    ASSERT_EQ(StatusCode::OK, faulted_shaker_fep.initialize());
+    faulted_shaker_fep.setDynamicMarginsEnabled(false);
+    stick_shaker->setHardwareRequired(true);
+
+    AircraftState state = createNormalAircraftState();
+    state.angle_of_attack = config.envelope_limits.max_aoa_deg.hard_limit + 1.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(StatusCode::OK, faulted_shaker_fep.update(state));
+
+    const auto shaker_state = faulted_shaker_fep.getWarningCoordinator()->getStickShakerState();
+    EXPECT_EQ(shaker_state.hardware_health, ActuatorHealth::FAILED);
+    EXPECT_NE(shaker_state.fault_code, 0U);
+    EXPECT_TRUE(faulted_shaker_fep.getProtectionStatus(LimitType::MAX_AOA).active);
+    EXPECT_GE(faulted_shaker_fep.protectCommands(createClimbCommands()).elevator, 0.0);
 }
 
 TEST_F(FlightEnvelopeProtectionTest, FEPShakerUsesConservativeWarningWhenRequiredConfigurationIsUnavailable) {

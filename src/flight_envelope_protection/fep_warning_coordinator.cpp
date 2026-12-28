@@ -5,7 +5,6 @@
 #include <sstream>
 #include <iomanip>
 #include <cmath>
-#include <unordered_set>
 #include <limits>
 #include <utility>
 
@@ -148,7 +147,14 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
         return StatusCode::NOT_INITIALIZED;
     }
 
-    std::unordered_set<FEPWarningType> desired_warnings;
+    StatusCode output_status = StatusCode::OK;
+    const auto record_output_status = [&output_status](StatusCode status) {
+        if (status != StatusCode::OK && output_status == StatusCode::OK) {
+            output_status = status;
+        }
+    };
+
+    std::array<bool, warning_count> desired_warnings{};
     for (const auto& limit : limits) {
         if (limit.type == LimitType::MAX_AOA &&
             (!hasValidAoA(state) || !isUsableAoALimit(limit))) {
@@ -161,32 +167,31 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
             continue;
         }
 
-        desired_warnings.insert(warning_type);
-        auto it = warning_states_.find(warning_type);
-        bool currently_active = (it != warning_states_.end() && it->second.active);
-
-        if (!currently_active) {
-            StatusCode status = activateAuralWarning(warning_type, limit);
+        const auto index = static_cast<size_t>(warning_type);
+        desired_warnings[index] = true;
+        if (!warning_states_[index].active) {
+            StatusCode status = activateAuralWarningUnlocked(warning_type, limit);
             if (status != StatusCode::OK) {
-                AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                             "Failed to activate FEP warning: " + getWarningId(warning_type));
+                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                             "Failed to activate FEP warning: " + getWarningId(warning_type) +
+                                 " status=" + std::to_string(static_cast<int>(status)));
+                record_output_status(status);
             }
         }
     }
 
-    std::vector<FEPWarningType> warnings_to_deactivate;
-    for (const auto& warning_state : warning_states_) {
-        if (warning_state.second.active &&
-            warning_state.first != FEPWarningType::STICK_SHAKER_ACTIVE &&
-            desired_warnings.find(warning_state.first) == desired_warnings.end()) {
-            warnings_to_deactivate.push_back(warning_state.first);
+    for (size_t index = 0; index < warning_states_.size(); ++index) {
+        const auto warning_type = static_cast<FEPWarningType>(index);
+        if (!warning_states_[index].active || desired_warnings[index] ||
+            warning_type == FEPWarningType::STICK_SHAKER_ACTIVE) {
+            continue;
         }
-    }
-    for (FEPWarningType warning_type : warnings_to_deactivate) {
-        StatusCode status = deactivateAuralWarning(warning_type);
+        StatusCode status = deactivateAuralWarningUnlocked(warning_type);
         if (status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                         "Failed to deactivate FEP warning: " + getWarningId(warning_type));
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Failed to deactivate FEP warning: " + getWarningId(warning_type) +
+                             " status=" + std::to_string(static_cast<int>(status)));
+            record_output_status(status);
         }
     }
 
@@ -195,18 +200,22 @@ StatusCode FEPWarningCoordinator::updateWarnings(const std::vector<EnvelopeLimit
         ? coordinateStickShakerUnlocked(limits, state, dynamic_limits)
         : coordinateStickShakerUnlocked({}, state, dynamic_limits);
     if (shaker_status != StatusCode::OK) {
-        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                     "Stick shaker coordination issue");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Stick shaker coordination issue: status=" +
+                         std::to_string(static_cast<int>(shaker_status)));
+        record_output_status(shaker_status);
     }
 
     // Update caution lights
     StatusCode lights_status = updateCautionLightsUnlocked(limits, &state);
     if (lights_status != StatusCode::OK) {
-        AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                     "Caution light update issue");
+        AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                     "Caution light update issue: status=" +
+                         std::to_string(static_cast<int>(lights_status)));
+        record_output_status(lights_status);
     }
 
-    return shaker_status;
+    return output_status;
 }
 
 StatusCode FEPWarningCoordinator::coordinateStickShaker(
@@ -326,13 +335,22 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
     const bool show_stall_warning = should_activate ||
         device.requested[static_cast<size_t>(StickShaker::RequestSource::SPS)];
     // Keep the stall warning available even if the motor rejects the request.
+    StatusCode output_status = StatusCode::OK;
     if (external_warning_ && show_stall_warning != caution_light_state_.stall_warning_light_active) {
-        if (show_stall_warning) {
-            external_warning_->activateWarning("FEP_STALL_WARNING");
-        } else {
-            external_warning_->deactivateWarning("FEP_STALL_WARNING");
+        try {
+            output_status = show_stall_warning
+                ? external_warning_->activateWarning("FEP_STALL_WARNING")
+                : external_warning_->deactivateWarning("FEP_STALL_WARNING");
+        } catch (...) {
+            output_status = StatusCode::ERROR_GENERAL;
         }
-        caution_light_state_.stall_warning_light_active = show_stall_warning;
+        if (output_status == StatusCode::OK) {
+            caution_light_state_.stall_warning_light_active = show_stall_warning;
+        } else {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Failed to update stall warning light: status=" +
+                             std::to_string(static_cast<int>(output_status)));
+        }
     }
 
     stick_shaker_state_.primary_reason = primary_reason;
@@ -399,9 +417,8 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
         AP_LOG_INFO(Subsystem::ENVELOPE_PROTECTION, "Stick shaker no longer active");
     }
 
-    const auto shaker_warning = warning_states_.find(FEPWarningType::STICK_SHAKER_ACTIVE);
     const bool shaker_warning_active =
-        shaker_warning != warning_states_.end() && shaker_warning->second.active;
+        warning_states_[static_cast<size_t>(FEPWarningType::STICK_SHAKER_ACTIVE)].active;
     if (stick_shaker_state_.active && !shaker_warning_active) {
         EnvelopeLimit fallback_limit{
             LimitType::MAX_AOA,
@@ -415,7 +432,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
         const EnvelopeLimit& warning_limit = shaker_trigger_limit != nullptr
             ? *shaker_trigger_limit
             : fallback_limit;
-        StatusCode warning_status = activateAuralWarning(
+        StatusCode warning_status = activateAuralWarningUnlocked(
             FEPWarningType::STICK_SHAKER_ACTIVE, warning_limit);
         if (warning_status != StatusCode::OK) {
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
@@ -423,7 +440,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
             return warning_status;
         }
     } else if (!stick_shaker_state_.active && shaker_warning_active) {
-        StatusCode warning_status = deactivateAuralWarning(
+        StatusCode warning_status = deactivateAuralWarningUnlocked(
             FEPWarningType::STICK_SHAKER_ACTIVE);
         if (warning_status != StatusCode::OK) {
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
@@ -432,7 +449,7 @@ StatusCode FEPWarningCoordinator::coordinateStickShakerUnlocked(
         }
     }
 
-    return request_status;
+    return request_status != StatusCode::OK ? request_status : output_status;
 }
 
 StatusCode FEPWarningCoordinator::updateCautionLights(const std::vector<EnvelopeLimit>& limits) {
@@ -515,76 +532,51 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
         }
     }
 
-    // Update master warning light
-    if (should_activate_master_warning != caution_light_state_.master_warning_active) {
-        if (should_activate_master_warning) {
-            external_warning_->activateWarning("FEP_MASTER_WARNING");
-            caution_light_activations_++;
-        } else {
-            external_warning_->deactivateWarning("FEP_MASTER_WARNING");
+    StatusCode output_status = StatusCode::OK;
+    const auto update_light = [&](const char* warning_id, bool desired, bool& active,
+                                  bool count_activation) {
+        if (desired == active) {
+            return;
         }
-        caution_light_state_.master_warning_active = should_activate_master_warning;
-    }
 
-    // Update master caution light
-    if (should_activate_master_caution != caution_light_state_.master_caution_active) {
-        if (should_activate_master_caution) {
-            external_warning_->activateWarning("FEP_MASTER_CAUTION");
-            caution_light_activations_++;
-        } else {
-            external_warning_->deactivateWarning("FEP_MASTER_CAUTION");
+        StatusCode status = StatusCode::ERROR_GENERAL;
+        try {
+            status = desired
+                ? external_warning_->activateWarning(warning_id)
+                : external_warning_->deactivateWarning(warning_id);
+        } catch (...) {
+            status = StatusCode::ERROR_GENERAL;
         }
-        caution_light_state_.master_caution_active = should_activate_master_caution;
-    }
 
-    // Update overspeed light
-    if (should_activate_overspeed != caution_light_state_.overspeed_light_active) {
-        if (should_activate_overspeed) {
-            external_warning_->activateWarning("FEP_OVERSPEED");
+        if (status == StatusCode::OK) {
+            active = desired;
+            if (count_activation && desired) {
+                caution_light_activations_++;
+            }
         } else {
-            external_warning_->deactivateWarning("FEP_OVERSPEED");
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Failed to update caution light: " + std::string(warning_id) +
+                             " status=" + std::to_string(static_cast<int>(status)));
+            if (output_status == StatusCode::OK) {
+                output_status = status;
+            }
         }
-        caution_light_state_.overspeed_light_active = should_activate_overspeed;
-    }
+    };
 
-    if (should_activate_underspeed != caution_light_state_.underspeed_light_active) {
-        if (should_activate_underspeed) {
-            external_warning_->activateWarning("FEP_UNDERSPEED");
-        } else {
-            external_warning_->deactivateWarning("FEP_UNDERSPEED");
-        }
-        caution_light_state_.underspeed_light_active = should_activate_underspeed;
-    }
-
-    // Update bank angle light
-    if (should_activate_bank_angle != caution_light_state_.bank_angle_light_active) {
-        if (should_activate_bank_angle) {
-            external_warning_->activateWarning("FEP_BANK_ANGLE");
-        } else {
-            external_warning_->deactivateWarning("FEP_BANK_ANGLE");
-        }
-        caution_light_state_.bank_angle_light_active = should_activate_bank_angle;
-    }
-
-    // Update load factor light
-    if (should_activate_load_factor != caution_light_state_.load_factor_light_active) {
-        if (should_activate_load_factor) {
-            external_warning_->activateWarning("FEP_LOAD_FACTOR");
-        } else {
-            external_warning_->deactivateWarning("FEP_LOAD_FACTOR");
-        }
-        caution_light_state_.load_factor_light_active = should_activate_load_factor;
-    }
-
-    // Update envelope protection light
-    if (should_activate_envelope != caution_light_state_.envelope_protection_light_active) {
-        if (should_activate_envelope) {
-            external_warning_->activateWarning("FEP_ENVELOPE_PROTECTION_ACTIVE");
-        } else {
-            external_warning_->deactivateWarning("FEP_ENVELOPE_PROTECTION_ACTIVE");
-        }
-        caution_light_state_.envelope_protection_light_active = should_activate_envelope;
-    }
+    update_light("FEP_MASTER_WARNING", should_activate_master_warning,
+                 caution_light_state_.master_warning_active, true);
+    update_light("FEP_MASTER_CAUTION", should_activate_master_caution,
+                 caution_light_state_.master_caution_active, true);
+    update_light("FEP_OVERSPEED", should_activate_overspeed,
+                 caution_light_state_.overspeed_light_active, false);
+    update_light("FEP_UNDERSPEED", should_activate_underspeed,
+                 caution_light_state_.underspeed_light_active, false);
+    update_light("FEP_BANK_ANGLE", should_activate_bank_angle,
+                 caution_light_state_.bank_angle_light_active, false);
+    update_light("FEP_LOAD_FACTOR", should_activate_load_factor,
+                 caution_light_state_.load_factor_light_active, false);
+    update_light("FEP_ENVELOPE_PROTECTION_ACTIVE", should_activate_envelope,
+                 caution_light_state_.envelope_protection_light_active, false);
 
     // Calculate and validate update timing
     auto end_time = std::chrono::steady_clock::now();
@@ -603,11 +595,19 @@ StatusCode FEPWarningCoordinator::updateCautionLightsUnlocked(
                     std::to_string(caution_light_state_.update_latency.count()) + "ms");
     }
 
-    return StatusCode::OK;
+    return output_status;
 }
 
-StatusCode FEPWarningCoordinator::activateAuralWarning(FEPWarningType type,
-                                                       const EnvelopeLimit& limit) {
+StatusCode FEPWarningCoordinator::activateAuralWarning(
+    FEPWarningType type, const EnvelopeLimit& limit) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return activateAuralWarningUnlocked(type, limit);
+}
+
+StatusCode FEPWarningCoordinator::activateAuralWarningUnlocked(
+    FEPWarningType type, const EnvelopeLimit& limit) {
+    const auto index = static_cast<size_t>(type);
+    if (type == FEPWarningType::NONE || index >= warning_count) return StatusCode::INVALID_PARAMETER;
     if (!warning_system_) {
         return StatusCode::NOT_INITIALIZED;
     }
@@ -628,7 +628,12 @@ StatusCode FEPWarningCoordinator::activateAuralWarning(FEPWarningType type,
 
     // Activate warning in warning system
     std::string warning_id = getWarningId(type);
-    StatusCode status = warning_system_->activateWarning(warning_id);
+    StatusCode status = StatusCode::ERROR_GENERAL;
+    try {
+        status = warning_system_->activateWarning(warning_id);
+    } catch (...) {
+        status = StatusCode::ERROR_GENERAL;
+    }
 
     if (status != StatusCode::OK) {
         return status;
@@ -646,7 +651,7 @@ StatusCode FEPWarningCoordinator::activateAuralWarning(FEPWarningType type,
     validateWarningTiming(warning_state);
 
     // Store warning state
-    warning_states_[type] = warning_state;
+    warning_states_[index] = std::move(warning_state);
 
     // Update master lights
     updateMasterLights(type, true);
@@ -655,23 +660,31 @@ StatusCode FEPWarningCoordinator::activateAuralWarning(FEPWarningType type,
 }
 
 StatusCode FEPWarningCoordinator::deactivateAuralWarning(FEPWarningType type) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return deactivateAuralWarningUnlocked(type);
+}
+
+StatusCode FEPWarningCoordinator::deactivateAuralWarningUnlocked(FEPWarningType type) {
+    const auto index = static_cast<size_t>(type);
+    if (type == FEPWarningType::NONE || index >= warning_count) return StatusCode::INVALID_PARAMETER;
     if (!warning_system_) {
         return StatusCode::NOT_INITIALIZED;
     }
 
     // Deactivate warning in warning system
     std::string warning_id = getWarningId(type);
-    StatusCode status = warning_system_->deactivateWarning(warning_id);
+    StatusCode status = StatusCode::ERROR_GENERAL;
+    try {
+        status = warning_system_->deactivateWarning(warning_id);
+    } catch (...) {
+        status = StatusCode::ERROR_GENERAL;
+    }
 
     if (status != StatusCode::OK && status != StatusCode::NOT_FOUND) {
         return status;
     }
 
-    // Remove from warning states
-    auto it = warning_states_.find(type);
-    if (it != warning_states_.end()) {
-        warning_states_.erase(it);
-    }
+    warning_states_[index].active = false;
 
     // Update master lights
     updateMasterLights(type, false);
@@ -683,9 +696,9 @@ std::vector<FEPWarningState> FEPWarningCoordinator::getActiveWarnings() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     std::vector<FEPWarningState> active_warnings;
-    for (const auto& pair : warning_states_) {
-        if (pair.second.active) {
-            active_warnings.push_back(pair.second);
+    for (const auto& state : warning_states_) {
+        if (state.active) {
+            active_warnings.push_back(state);
         }
     }
 
@@ -710,8 +723,8 @@ bool FEPWarningCoordinator::isTimingCompliant() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Check all active warnings for timing compliance
-    for (const auto& pair : warning_states_) {
-        if (!pair.second.timing_compliant) {
+    for (const auto& state : warning_states_) {
+        if (state.active && !state.timing_compliant) {
             return false;
         }
     }
@@ -796,10 +809,11 @@ std::string FEPWarningCoordinator::generateWarningActivationReport() const {
     std::stringstream report;
     report << "=== FEP Warning Activation Report ===\n\n";
 
-    report << "Active Warnings: " << warning_states_.size() << "\n\n";
+    const auto count = std::count_if(warning_states_.begin(), warning_states_.end(),
+                                     [](const auto& state) { return state.active; });
+    report << "Active Warnings: " << count << "\n\n";
 
-    for (const auto& pair : warning_states_) {
-        const auto& state = pair.second;
+    for (const auto& state : warning_states_) {
         if (state.active) {
             report << "Warning: " << getWarningId(state.type) << "\n";
             report << "  Limit: " << state.limit_name << "\n";

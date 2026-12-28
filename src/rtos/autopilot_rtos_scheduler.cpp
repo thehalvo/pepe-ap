@@ -8,9 +8,37 @@
 #include <cmath>
 #include <chrono>
 #include <exception>
+#include <limits>
 #include <utility>
 
 namespace ap {
+
+namespace {
+
+// Include all peers at the same priority, since the RTOS can dispatch them first.
+// Task budgets must include the time spent in bounded resource acquisition.
+uint64_t responseTimeMs(const RTOSTaskConfig& task,
+                        const std::vector<RTOSTaskConfig>& tasks) {
+    constexpr auto invalid = std::numeric_limits<uint64_t>::max();
+    if (task.period_ms == 0U || task.max_execution_time_ms == 0U) return invalid;
+    uint64_t response = task.max_execution_time_ms;
+    while (response <= task.period_ms) {
+        uint64_t next = task.max_execution_time_ms;
+        for (const auto& peer : tasks) {
+            if (&peer == &task || peer.priority < task.priority) continue;
+            if (peer.period_ms == 0U) return invalid;
+            const uint64_t jobs = (response + peer.period_ms - 1U) / peer.period_ms;
+            // Both factors fit in 32 bits. Stop as soon as the period is exceeded.
+            next += jobs * peer.max_execution_time_ms;
+            if (next > task.period_ms) return next;
+        }
+        if (next == response) return response;
+        response = next;
+    }
+    return response;
+}
+
+}
 
 AutopilotRTOSScheduler::AutopilotRTOSScheduler()
     : rtos_(nullptr)
@@ -26,9 +54,14 @@ AutopilotRTOSScheduler& AutopilotRTOSScheduler::getInstance() {
 
 bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
     std::lock_guard<std::mutex> lock(task_function_mutex_);
-    if (task_set_state_ != TaskSetState::OPEN ||
-        std::any_of(active_task_calls_.begin(), active_task_calls_.end(),
-                    [](const auto& call) { return call.second != 0U; })) {
+    if (task_set_state_ != TaskSetState::OPEN) return false;
+    for (const auto& task : task_functions_) {
+        task.second->enabled.store(false, std::memory_order_seq_cst);
+    }
+    if (active_task_call_count_.load(std::memory_order_seq_cst) != 0U) {
+        for (const auto& task : task_functions_) {
+            task.second->enabled.store(true, std::memory_order_seq_cst);
+        }
         return false;
     }
     tasks_running_.store(false);
@@ -40,7 +73,6 @@ bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
     task_wcets_ms_.clear();
     task_functions_.clear();
     fusion_acquisition_.reset();
-    active_task_calls_.clear();
 
     if (!rtos_interface) {
         AP_LOG_CRITICAL(Subsystem::RTOS,
@@ -537,6 +569,11 @@ bool AutopilotRTOSScheduler::createRegisteredTasks(
         AP_LOG_ERROR(Subsystem::RTOS, "RTOS task and clock services are required");
         return false;
     }
+    const uint32_t tick_frequency = clock->getTickFrequency();
+    if (tick_frequency == 0U) {
+        AP_LOG_ERROR(Subsystem::RTOS, "RTOS clock has no usable tick frequency");
+        return false;
+    }
     uint32_t epoch = 0;
     if (paired) {
         epoch = clock->getTickCount();
@@ -563,8 +600,21 @@ bool AutopilotRTOSScheduler::createRegisteredTasks(
     for (const auto& config : task_configs_) {
         if (!tasks_running_.load()) return false;
         if (!hasTaskFunction(config.name)) continue;
-        if (clock->millisecondsToTicks(config.period_ms) == 0) {
-            AP_LOG_ERROR(Subsystem::RTOS, "RTOS clock cannot represent period of " + config.name);
+        if (config.period_ms == 0U || config.max_execution_time_ms == 0U ||
+            config.max_execution_time_ms > config.period_ms) {
+            AP_LOG_ERROR(Subsystem::RTOS,
+                "Invalid period or execution budget for task: " + config.name);
+            return false;
+        }
+        if (clock->millisecondsToTicks(config.period_ms) == 0U) {
+            AP_LOG_ERROR(Subsystem::RTOS,
+                "RTOS clock cannot represent period of " + config.name);
+            return false;
+        }
+        if (clock->millisecondsToTicks(config.max_execution_time_ms) == 0U ||
+            static_cast<uint64_t>(config.max_execution_time_ms) * tick_frequency < 1000U) {
+            AP_LOG_ERROR(Subsystem::RTOS,
+                "RTOS clock cannot resolve execution budget for task: " + config.name);
             return false;
         }
 
@@ -620,9 +670,25 @@ bool AutopilotRTOSScheduler::areTasksRunning() const noexcept {
     return tasks_running_.load();
 }
 
+std::optional<AutopilotRTOSScheduler::TaskTimingCounts>
+AutopilotRTOSScheduler::getTaskTimingCounts(const std::string& name) const {
+    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    const auto it = task_functions_.find(name);
+    if (it == task_functions_.end()) return std::nullopt;
+    return TaskTimingCounts{it->second->budget_overruns.load(std::memory_order_relaxed),
+                            it->second->deadline_misses.load(std::memory_order_relaxed)};
+}
+
 std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
     const RTOSTaskConfig& config, uint32_t epoch, bool coordinate_control) {
-    return [this, config, epoch, coordinate_control]() {
+    std::shared_ptr<TaskBinding> binding;
+    {
+        std::lock_guard<std::mutex> lock(task_function_mutex_);
+        const auto it = task_functions_.find(config.name);
+        if (it != task_functions_.end()) binding = it->second;
+    }
+
+    return [this, config, epoch, coordinate_control, binding = std::move(binding)]() {
         RTOSTimeInterface* time_interface = rtos_->getTimeInterface();
         if (!time_interface) {
             AP_LOG_ERROR(Subsystem::RTOS,
@@ -632,7 +698,8 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
         }
 
         uint32_t period_ticks = time_interface->millisecondsToTicks(config.period_ms);
-        if (period_ticks == 0) {
+        if (period_ticks == 0 ||
+            period_ticks > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
             AP_LOG_ERROR(Subsystem::RTOS,
                          "RTOS tick rate cannot represent task period: " + config.name);
             tasks_running_.store(false);
@@ -656,79 +723,119 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
         }
 
         if (control) {
-            if (tasks_running_.load()) executeTask(config.name);
+            if (tasks_running_.load()) {
+                executeTask(config.name, binding, time_interface, release, config.period_ms,
+                            config.max_execution_time_ms);
+            }
             return;
         }
-        uint32_t next_release_tick = release + period_ticks;
+        uint32_t job_release_tick = release;
         while (tasks_running_.load()) {
-            uint32_t start_tick = time_interface->getTickCount();
-
-            executeTask(config.name);
+            executeTask(config.name, binding, time_interface, job_release_tick,
+                        config.period_ms,
+                        config.max_execution_time_ms);
             if (!tasks_running_.load()) {
                 break;
             }
 
-            uint32_t end_tick = time_interface->getTickCount();
-            uint32_t execution_ticks = end_tick - start_tick;
-            uint32_t execution_time_ms = time_interface->ticksToMilliseconds(execution_ticks);
-
-            if (execution_time_ms > config.max_execution_time_ms) {
-                AP_LOG_WARNING(Subsystem::RTOS,
-                    "Deadline miss in task: " + config.name +
-                    ", Execution: " + std::to_string(execution_time_ms) + "ms, " +
-                    "Maximum: " + std::to_string(config.max_execution_time_ms) + "ms");
-            }
-
+            const uint32_t next_release_tick = job_release_tick + period_ticks;
             time_interface->delayUntilTick(next_release_tick);
-            next_release_tick += period_ticks;
             const uint32_t after_wait_tick = time_interface->getTickCount();
-            if (static_cast<int32_t>(after_wait_tick - next_release_tick) >= 0) {
-                const uint32_t late_ticks = after_wait_tick - next_release_tick;
-                next_release_tick += (1U + late_ticks / period_ticks) * period_ticks;
+            job_release_tick = next_release_tick;
+            const int32_t late_ticks = static_cast<int32_t>(after_wait_tick - next_release_tick);
+            if (late_ticks >= static_cast<int32_t>(period_ticks)) {
+                const auto skipped = static_cast<uint32_t>(late_ticks) / period_ticks;
+                if (binding) binding->deadline_misses.fetch_add(skipped, std::memory_order_relaxed);
+                job_release_tick += skipped * period_ticks;
             }
         }
     };
 }
 
-void AutopilotRTOSScheduler::executeTask(const std::string& task_name) {
-    AutopilotTaskFunction task_function;
-    {
-        std::lock_guard<std::mutex> lock(task_function_mutex_);
-        const auto it = task_functions_.find(task_name);
-        if (it != task_functions_.end()) {
-            task_function = it->second.callback;
-            if (task_function) {
-                ++active_task_calls_[task_name];
-            }
-        }
+void AutopilotRTOSScheduler::executeTask(
+    const std::string& task_name,
+    const std::shared_ptr<TaskBinding>& binding,
+    RTOSTimeInterface* time_interface,
+    uint32_t release_tick,
+    uint32_t period_ms,
+    uint32_t execution_budget_ms) {
+    const auto invocation_start = std::chrono::steady_clock::now();
+    const uint32_t dispatch_tick = time_interface
+        ? time_interface->getTickCount() : release_tick;
+    const uint32_t tick_frequency = time_interface ? time_interface->getTickFrequency() : 0U;
+    const uint32_t dispatch_ticks = dispatch_tick - release_tick;
+    const uint64_t dispatch_time_ns = tick_frequency == 0U ? 0U :
+        static_cast<uint64_t>(dispatch_ticks) * 1000000000ULL / tick_frequency;
+    if (!binding || !binding->callback ||
+        !binding->enabled.load(std::memory_order_seq_cst)) {
+        return;
     }
 
-    if (task_function) {
-        bool failed = false;
-        try {
-            task_function();
-        } catch (const std::exception& exception) {
-            failed = true;
-            AP_LOG_CRITICAL(Subsystem::RTOS,
-                "RTOS task failed: " + task_name + ": " + exception.what());
-        } catch (...) {
-            failed = true;
-            AP_LOG_CRITICAL(Subsystem::RTOS,
-                "RTOS task failed with an unknown exception: " + task_name);
-        }
-        {
-            std::lock_guard<std::mutex> lock(task_function_mutex_);
-            auto active_it = active_task_calls_.find(task_name);
-            if (active_it != active_task_calls_.end() && active_it->second > 0) {
-                --active_it->second;
-            }
-        }
-        task_function_cv_.notify_all();
-        if (failed) {
-            tasks_running_.store(false);
-        }
-    } else {
-        AP_LOG_TRACE(Subsystem::RTOS, "Executing task: " + task_name);
+    uint32_t expected_active_calls = 0U;
+    if (!binding->active_calls.compare_exchange_strong(
+            expected_active_calls, 1U, std::memory_order_seq_cst)) {
+        tasks_running_.store(false, std::memory_order_release);
+        AP_LOG_CRITICAL(Subsystem::RTOS,
+            "Overlapping RTOS task invocation rejected: " + task_name);
+        return;
+    }
+    active_task_call_count_.fetch_add(1U, std::memory_order_seq_cst);
+
+    const auto finish_invocation = [this, &binding]() {
+        binding->active_calls.store(0U, std::memory_order_seq_cst);
+        active_task_call_count_.fetch_sub(1U, std::memory_order_seq_cst);
+        if (!binding->enabled.load(std::memory_order_seq_cst)) task_function_cv_.notify_all();
+    };
+    if (!binding->enabled.load(std::memory_order_seq_cst)) {
+        finish_invocation();
+        return;
+    }
+
+    bool failed = false;
+    try {
+        binding->callback();
+    } catch (const std::exception& exception) {
+        failed = true;
+        AP_LOG_CRITICAL(Subsystem::RTOS,
+            "RTOS task failed: " + task_name + ": " + exception.what());
+    } catch (...) {
+        failed = true;
+        AP_LOG_CRITICAL(Subsystem::RTOS,
+            "RTOS task failed with an unknown exception: " + task_name);
+    }
+
+    finish_invocation();
+    const auto invocation_end = std::chrono::steady_clock::now();
+    const auto invocation_time_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            invocation_end - invocation_start).count());
+
+    const uint64_t execution_budget_ns =
+        static_cast<uint64_t>(execution_budget_ms) * 1000000ULL;
+    // An elapsed budget includes preemption. Count every excess without
+    // stopping independent tasks that can still meet their release deadlines.
+    // The FCC monitors its own releases inside its persistent callback.
+    if (execution_budget_ms != 0U && task_name != "flight_control_computer" &&
+        invocation_time_ns > execution_budget_ns &&
+        binding->budget_overruns.fetch_add(1U, std::memory_order_relaxed) == 0U) {
+        const uint64_t execution_time_us = invocation_time_ns / 1000ULL;
+        AP_LOG_WARNING(Subsystem::RTOS,
+            "RTOS task exceeded its execution budget: " + task_name +
+            ", execution: " + std::to_string(execution_time_us) + "us, maximum: " +
+            std::to_string(execution_budget_ms) + "ms");
+    }
+    const uint64_t response_time_ns = dispatch_time_ns + invocation_time_ns;
+    const uint64_t release_deadline_ns = static_cast<uint64_t>(period_ms) * 1000000ULL;
+    if (task_name != "flight_control_computer" && release_deadline_ns != 0U &&
+        response_time_ns > release_deadline_ns &&
+        binding->deadline_misses.fetch_add(1U, std::memory_order_relaxed) == 0U) {
+        AP_LOG_WARNING(Subsystem::RTOS,
+            "RTOS task missed its response deadline: " + task_name +
+            ", response: " + std::to_string(response_time_ns / 1000ULL) +
+            "us, deadline: " + std::to_string(period_ms) + "ms");
+    }
+    if (failed) {
+        tasks_running_.store(false);
     }
 }
 
@@ -780,9 +887,19 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTask(
         return TaskRegistrationStatus::SCHEDULABILITY_VIOLATION;
     }
 
+    auto candidates = task_configs_;
+    candidates.push_back(config);
+    for (const auto& task : candidates) {
+        if (responseTimeMs(task, candidates) > task.period_ms) {
+            lock.unlock();
+            AP_LOG_WARNING(Subsystem::RTOS,
+                "Task registration would miss the deadline for " + task.name);
+            return TaskRegistrationStatus::SCHEDULABILITY_VIOLATION;
+        }
+    }
     task_configs_.push_back(config);
     task_wcets_ms_[name] = wcet_ms;
-    task_functions_[name] = {std::move(task_function), nullptr};
+    task_functions_[name] = std::make_shared<TaskBinding>(std::move(task_function), nullptr);
     lock.unlock();
 
     AP_LOG_INFO(Subsystem::RTOS,
@@ -806,7 +923,14 @@ bool AutopilotRTOSScheduler::unregisterTask(const std::string& name) {
     }
 
     const auto binding = task_functions_.find(name);
-    if (binding != task_functions_.end() && binding->second.owner) return false;
+    if (binding != task_functions_.end() && binding->second->owner) return false;
+    if (binding != task_functions_.end()) {
+        const auto task_binding = binding->second;
+        task_binding->enabled.store(false, std::memory_order_seq_cst);
+        while (task_binding->active_calls.load(std::memory_order_seq_cst) != 0U) {
+            task_function_cv_.wait_for(lock, std::chrono::milliseconds(1));
+        }
+    }
     task_configs_.erase(it);
     task_wcets_ms_.erase(name);
     task_functions_.erase(name);
@@ -831,7 +955,7 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunctions(
     std::optional<std::chrono::steady_clock::time_point> first_acquisition,
     const void* owner) {
     std::unique_lock<std::mutex> lock(task_function_mutex_);
-    if (!initialized_) {
+    if (!initialized_ || !tasks_configured_) {
         return TaskRegistrationStatus::RTOS_NOT_INITIALIZED;
     }
     if (task_functions.empty() ||
@@ -873,7 +997,7 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunctions(
     // Construct the whole batch before publishing any of its callbacks.
     decltype(task_functions_) pending;
     for (const auto& [name, function] : task_functions) {
-        pending.emplace(name, TaskBinding{function, owner});
+        pending.emplace(name, std::make_shared<TaskBinding>(function, owner));
     }
     if (pending.count("data_fusion")) fusion_acquisition_ = first_acquisition;
     task_functions_.merge(pending);
@@ -901,12 +1025,17 @@ bool AutopilotRTOSScheduler::unregisterTaskFunctions(
     std::unique_lock<std::mutex> lock(task_function_mutex_);
     bool all_registered = true;
     std::vector<std::string> removed_names;
+    std::vector<std::shared_ptr<TaskBinding>> removed_bindings;
+    removed_names.reserve(names.size());
+    removed_bindings.reserve(names.size());
     for (const std::string& name : names) {
         const auto function_it = task_functions_.find(name);
-        if (function_it == task_functions_.end() || function_it->second.owner != owner) {
+        if (function_it == task_functions_.end() || function_it->second->owner != owner) {
             all_registered = false;
             continue;
         }
+        function_it->second->enabled.store(false, std::memory_order_seq_cst);
+        removed_bindings.push_back(function_it->second);
         task_functions_.erase(function_it);
         removed_names.push_back(name);
         if (name == "data_fusion") {
@@ -918,17 +1047,14 @@ bool AutopilotRTOSScheduler::unregisterTaskFunctions(
         tasks_running_.store(false);
     }
 
-    task_function_cv_.wait(lock, [this, &removed_names]() {
-        for (const std::string& name : removed_names) {
-            const auto active_it = active_task_calls_.find(name);
-            if (active_it != active_task_calls_.end() && active_it->second != 0) {
-                return false;
-            }
-        }
-        return true;
-    });
-    for (const std::string& name : removed_names) {
-        active_task_calls_.erase(name);
+    const auto all_calls_finished = [&removed_bindings]() {
+        return std::all_of(removed_bindings.begin(), removed_bindings.end(),
+            [](const auto& binding) {
+                return binding->active_calls.load(std::memory_order_seq_cst) == 0U;
+            });
+    };
+    while (!all_calls_finished()) {
+        task_function_cv_.wait_for(lock, std::chrono::milliseconds(1));
     }
     lock.unlock();
 
@@ -955,7 +1081,7 @@ bool AutopilotRTOSScheduler::ownsTaskFunctions(
     for (const auto* name : names) {
         if (!name) return false;
         const auto it = task_functions_.find(name);
-        if (it == task_functions_.end() || it->second.owner != owner) return false;
+        if (it == task_functions_.end() || it->second->owner != owner) return false;
         if (require_running &&
             std::find(created_task_names_.begin(), created_task_names_.end(), name) ==
                 created_task_names_.end()) return false;
@@ -964,41 +1090,28 @@ bool AutopilotRTOSScheduler::ownsTaskFunctions(
 }
 
 ScheduleAnalysisResult AutopilotRTOSScheduler::analyzeSchedulability() const {
-    ScheduleAnalysisResult result;
+    std::lock_guard<std::mutex> lock(task_function_mutex_);
+    ScheduleAnalysisResult result{};
     result.is_schedulable = true;
-    result.cpu_utilization = getUtilization();
-    result.analysis_method = "Rate Monotonic Analysis with WCRT";
-
-    double n = static_cast<double>(task_configs_.size());
-    if (n > 0) {
-        double bound = n * (std::pow(2.0, 1.0 / n) - 1.0);
-
-        if (result.cpu_utilization > bound) {
-            result.limitation_factor = "Utilization exceeds Liu/Layland bound";
-            AP_LOG_WARNING(Subsystem::RTOS,
-                "Schedulability uncertain: utilization " +
-                std::to_string(result.cpu_utilization) + " > bound " +
-                std::to_string(bound));
-        }
-    }
+    result.analysis_method = "Fixed priority response time analysis";
 
     for (const auto& config : task_configs_) {
-        double task_util = static_cast<double>(config.max_execution_time_ms) /
-                          static_cast<double>(config.period_ms);
-        result.task_utilization[config.name] = task_util;
+        const double utilization = config.period_ms == 0U
+            ? std::numeric_limits<double>::infinity()
+            : static_cast<double>(config.max_execution_time_ms) / config.period_ms;
+        result.task_utilization[config.name] = utilization;
+        result.cpu_utilization += utilization;
 
-        uint32_t wcrt = config.max_execution_time_ms;
-        result.worst_case_response_times[config.name] = wcrt;
-
-        bool task_schedulable = (wcrt <= config.period_ms);
-        result.task_schedulability[config.name] = task_schedulable;
-
-        if (!task_schedulable) {
+        const auto response = responseTimeMs(config, task_configs_);
+        result.worst_case_response_times[config.name] = static_cast<uint32_t>(
+            std::min<uint64_t>(response, std::numeric_limits<uint32_t>::max()));
+        result.task_schedulability[config.name] = response <= config.period_ms;
+        if (response > config.period_ms) {
             result.is_schedulable = false;
             result.unschedulable_tasks.push_back(config.name);
+            result.limitation_factor = "A task response time exceeds its period";
         }
     }
-
     return result;
 }
 

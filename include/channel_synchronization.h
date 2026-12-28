@@ -134,7 +134,8 @@ public:
      * @param sync_data Synchronization data from a channel
      * @return Status code
      */
-    StatusCode updateChannelSync(const ChannelSyncData& sync_data);
+    StatusCode updateChannelSync(const ChannelSyncData& sync_data,
+                                 TimePoint deadline = TimePoint::max());
     
     /**
      * @brief Get synchronized global time
@@ -289,7 +290,7 @@ private:
      * @brief Calculate global synchronized time
      * @return Global synchronized time
      */
-    std::chrono::steady_clock::time_point calculateGlobalTime() const;
+    TimePoint calculateGlobalTime();
 
     // Number of channels
     int num_channels_;
@@ -299,6 +300,7 @@ private:
     
     // Channel synchronization data
     std::map<int, ChannelSyncData> channel_sync_data_;
+    std::vector<TimePoint> synchronized_times_;
     
     // Synchronization state
     std::atomic<bool> initialized_;

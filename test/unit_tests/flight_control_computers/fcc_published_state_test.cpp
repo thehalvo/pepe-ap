@@ -457,11 +457,13 @@ TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
     RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 IR-FCC-05 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-07 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
     const auto first_sample = last.sample_time;
+    const auto first_latency = fcc.getInputToOutputLatency();
     std::this_thread::sleep_for(1ms);
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false));
     EXPECT_EQ(last.sample_time, first_sample);
     EXPECT_TRUE(std::isfinite(fcc.getInputToOutputLatency()));
     EXPECT_TRUE(fcc.validateLatencyRequirement());
+    EXPECT_EQ(fcc.getInputToOutputLatency(), first_latency);
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     const auto first_aileron = fcc.getAutopilotCommands().aileron;
     ASSERT_NO_FATAL_FAILURE(failChannel(0));
@@ -487,6 +489,24 @@ TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
     EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
     EXPECT_EQ(fcc.getSafeStatePhase(), SafeStatePhase::CREW_ALERTED);
     EXPECT_FALSE(fcc.isHealthy());
+}
+
+TEST_P(FCCDeliveryTest, FusedDeliveryLatencyUsesOldestContributingSample) {
+    RecordProperty("requirements", "PR-FCC-02 VR-FCC-03");
+    ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
+    const auto oldest_sample = publication.state.oldest_contributing_sample;
+    ASSERT_NE(oldest_sample, TimePoint{});
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false,
+                                       oldest_sample));
+
+    ASSERT_EQ(last.sample_time, oldest_sample);
+    EXPECT_NE(last.actuator_path_mask, 0U);
+    const double expected_latency = std::chrono::duration<double, std::milli>(
+        last.accepted_at - oldest_sample).count();
+    EXPECT_NEAR(fcc.getInputToOutputLatency(), expected_latency, 0.001);
+    EXPECT_LE(fcc.getInputToOutputLatency(), 40.0);
 }
 
 TEST(HardwareVoterHealthTest, HardwareCandidatesDoNotPublishRecoveryBeforeTheVote) {

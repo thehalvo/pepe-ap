@@ -19,11 +19,13 @@
  */
 
 #include "channel_synchronization.h"
+#include "control_path_lock.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <thread>
@@ -91,6 +93,7 @@ StatusCode ChannelSynchronization::initialize() {
         last_drift_update_[i] = sync_epoch_;
     }
 
+    synchronized_times_.reserve(channel_sync_data_.size());
     sync_quality_.sync_confidence = 0.5;
     initialized_ = true;
     lock.unlock();
@@ -171,8 +174,10 @@ StatusCode ChannelSynchronization::stopSync() {
     return StatusCode::OK;
 }
 
-StatusCode ChannelSynchronization::updateChannelSync(const ChannelSyncData& sync_data) {
-    std::lock_guard<std::mutex> lock(mutex_);
+StatusCode ChannelSynchronization::updateChannelSync(const ChannelSyncData& sync_data,
+                                                      TimePoint deadline) {
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (!lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
 
     if (!initialized_) return StatusCode::ERROR_NOT_INITIALIZED;
     if (sync_thread_ && !sync_active_) return StatusCode::NOT_ACTIVE;
@@ -790,14 +795,9 @@ void ChannelSynchronization::updateSyncQualityMetrics() {
     double total_skew = 0.0;
     int skew_count = 0;
 
-    std::vector<int> channel_ids;
-    for (const auto& [id, data] : channel_sync_data_) {
-        channel_ids.push_back(id);
-    }
-
-    for (size_t i = 0; i < channel_ids.size(); i++) {
-        for (size_t j = i + 1; j < channel_ids.size(); j++) {
-            double skew = std::abs(calculateTimeSkew(channel_ids[i], channel_ids[j]));
+    for (auto first = channel_sync_data_.begin(); first != channel_sync_data_.end(); ++first) {
+        for (auto second = std::next(first); second != channel_sync_data_.end(); ++second) {
+            double skew = std::abs(calculateTimeSkew(first->first, second->first));
             max_skew = std::max(max_skew, skew);
             total_skew += skew;
             skew_count++;
@@ -897,12 +897,13 @@ void ChannelSynchronization::recoverFromSyncLoss(int channel_id) {
     }
 }
 
-std::chrono::steady_clock::time_point ChannelSynchronization::calculateGlobalTime() const {
+TimePoint ChannelSynchronization::calculateGlobalTime() {
     if (channel_sync_data_.empty()) {
         return std::chrono::steady_clock::now();
     }
 
-    std::vector<std::chrono::steady_clock::time_point> times;
+    auto& times = synchronized_times_;
+    times.clear();
     for (const auto& [id, data] : channel_sync_data_) {
         if (data.sync_state == SyncState::SYNCHRONIZED) {
             times.push_back(data.local_time);

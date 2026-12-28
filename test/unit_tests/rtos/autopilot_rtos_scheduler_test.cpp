@@ -10,12 +10,14 @@
 #include "autopilot_flight_director_test_support.h"
 #include <gtest/gtest.h>
 #include <chrono>
+#include <atomic>
 #include <future>
 #include <memory>
 #include <map>
 #include <string>
 #include <functional>
 #include <stdexcept>
+#include <thread>
 
 namespace ap {
 namespace test {
@@ -609,8 +611,8 @@ TEST_F(AutopilotRTOSSchedulerTest, SchedulabilityAnalysis) {
         << "Default task set should be schedulable";
     EXPECT_LE(result.cpu_utilization, 1.0)
         << "CPU utilization should be <= 100%";
-    EXPECT_EQ(result.analysis_method, "Rate Monotonic Analysis with WCRT")
-        << "Should use RMA for analysis";
+    EXPECT_EQ(result.analysis_method, "Fixed priority response time analysis");
+    EXPECT_TRUE(result.unschedulable_tasks.empty());
 }
 
 /**
@@ -690,6 +692,57 @@ TEST_F(AutopilotRTOSSchedulerTest, AFDMTasksAreRegisteredWithActiveScheduler) {
             EXPECT_TRUE(tasks->hasTask(name));
         }
         scheduler.stopTasks();
+    }
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, DirectorStartupRegistersAndExecutesAfterRTOSSetup) {
+    RecordProperty("requirements", "DR-AFDM-03 DR-AFDM-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_FALSE(scheduler.initialize(nullptr));
+
+    AircraftConfiguration aircraft_config;
+    aircraft_config.name = "Director startup order test";
+    AutopilotFlightDirector director(aircraft_config);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    EXPECT_FALSE(director.areSchedulerTasksRegistered());
+
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    EXPECT_EQ(director.registerWithScheduler(), StatusCode::ERROR_NOT_INITIALIZED);
+    EXPECT_FALSE(director.areSchedulerTasksRegistered());
+    ASSERT_TRUE(scheduler.configureTasks());
+    ASSERT_EQ(director.registerWithScheduler(), StatusCode::OK);
+    ASSERT_TRUE(director.areSchedulerTasksRegistered());
+
+    const std::vector<std::pair<std::string, std::string>> director_tasks = {
+        {"autopilot_mode_manager", "mode_manager"},
+        {"flight_director", "flight_director"},
+        {"pilot_input_processing", "pilot_input_processing"},
+        {"mode_transition_manager", "mode_transition"}
+    };
+    auto* tasks = mock_rtos_->getMockTaskInterface();
+    auto* time = mock_rtos_->getMockTimeInterface();
+    const auto metricValue = [&director](const std::string& key) {
+        const auto metrics = director.getTimingMetrics();
+        const auto metric = metrics.find(key);
+        return metric == metrics.end() ? 0.0 : metric->second;
+    };
+
+    for (const auto& [task_name, partition_name] : director_tasks) {
+        const std::string attempts_key =
+            "scheduled_partition_" + partition_name + "_attempts";
+        const double attempts_before = metricValue(attempts_key);
+
+        ASSERT_TRUE(scheduler.createRTOSTasks());
+        ASSERT_TRUE(director.areSchedulerTasksRunning());
+        for (const auto& task : director_tasks) {
+            EXPECT_TRUE(tasks->hasTask(task.first));
+        }
+
+        time->setNextDelayAction([&scheduler] { scheduler.stopTasks(); });
+        tasks->runTask(task_name);
+
+        EXPECT_DOUBLE_EQ(metricValue(attempts_key), attempts_before + 1.0);
+        EXPECT_FALSE(director.areSchedulerTasksRunning());
     }
 }
 
@@ -1331,6 +1384,93 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_FCC_04_WCETAnalysis) {
         EXPECT_TRUE(analysis.task_utilization.find(config.name) != analysis.task_utilization.end())
             << "Each task should have utilization calculation";
     }
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, ResponseTimeIncludesHigherPriorityInterference) {
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+
+    const auto analysis = scheduler.analyzeSchedulability();
+
+    ASSERT_TRUE(analysis.task_schedulability.at("flight_control_computer"));
+    EXPECT_EQ(analysis.worst_case_response_times.at("flight_control_computer"), 8U);
+    EXPECT_GT(analysis.worst_case_response_times.at("flight_control_computer"),
+              scheduler.getTaskConfig("flight_control_computer")->max_execution_time_ms);
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, RejectsInterferenceEvenBelowTheUtilizationLimit) {
+    RecordProperty("requirements", "PR-FCC-01 DR-FCC-04 CR-PT-05");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    const auto before = scheduler.getUtilization();
+    ASSERT_LT(before + 0.025, 0.70);
+    EXPECT_EQ(scheduler.registerTask("blocking_monitor", RTOSPriority::SYSTEM_MONITOR,
+                                     RTOSTimingCategory::MONITORING, 1000, 25, 4096, [] {}),
+              TaskRegistrationStatus::SCHEDULABILITY_VIOLATION);
+    EXPECT_EQ(scheduler.getTaskConfig("blocking_monitor"), nullptr);
+    EXPECT_FALSE(scheduler.hasTaskFunction("blocking_monitor"));
+    EXPECT_DOUBLE_EQ(before, scheduler.getUtilization());
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, CountsBudgetAndMissedReleasesWithoutStoppingHealthyTasks) {
+    RecordProperty("requirements", "CR-PT-03 CR-PT-05 SR-FCC-05");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    int calls = 0;
+    ASSERT_EQ(scheduler.registerTaskFunction("watchdog_monitor", [&] {
+        if (++calls == 1) std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }), TaskRegistrationStatus::SUCCESS);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+
+    auto* time = mock_rtos_->getMockTimeInterface();
+    time->setNextDelayAction([&] {
+        EXPECT_TRUE(scheduler.areTasksRunning());
+        time->delayMilliseconds(100);
+        time->setNextDelayAction([&] { scheduler.stopTasks(); });
+    });
+    mock_rtos_->getMockTaskInterface()->runTask("watchdog_monitor");
+
+    EXPECT_EQ(calls, 2);
+    const auto counts = scheduler.getTaskTimingCounts("watchdog_monitor");
+    ASSERT_TRUE(counts.has_value());
+    EXPECT_EQ(counts->budget_overruns, 1U);
+    EXPECT_EQ(counts->deadline_misses, 2U);
+    EXPECT_FALSE(scheduler.getTaskTimingCounts("unregistered").has_value());
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, RejectsConcurrentInvocationOfOneTask) {
+    using namespace std::chrono_literals;
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+
+    std::atomic<uint32_t> callback_count{0};
+    std::promise<void> callback_entered;
+    std::promise<void> callback_release;
+    const auto release = callback_release.get_future().share();
+    ASSERT_EQ(scheduler.registerTaskFunction("flight_control_computer", [&] {
+        if (callback_count.fetch_add(1U) == 0U) {
+            callback_entered.set_value();
+            release.wait();
+        }
+    }), TaskRegistrationStatus::SUCCESS);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+
+    auto first_invocation = std::async(std::launch::async, [&] {
+        mock_rtos_->getMockTaskInterface()->runTask("flight_control_computer");
+    });
+    ASSERT_EQ(callback_entered.get_future().wait_for(1s), std::future_status::ready);
+    mock_rtos_->getMockTaskInterface()->runTask("flight_control_computer");
+    callback_release.set_value();
+    ASSERT_EQ(first_invocation.wait_for(1s), std::future_status::ready);
+    first_invocation.get();
+
+    EXPECT_EQ(callback_count.load(), 1U);
+    EXPECT_FALSE(scheduler.areTasksRunning());
+    scheduler.stopTasks();
 }
 
 class LifecycleRTOS : public MockRTOSSystemInterface {

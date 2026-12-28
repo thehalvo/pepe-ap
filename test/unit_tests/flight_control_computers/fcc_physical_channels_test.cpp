@@ -1,4 +1,6 @@
 #include "dual_redundant_fcc_architecture.h"
+#include "control_path_lock.h"
+#include "fcc_actuator_timing.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "test_utils.h"
@@ -483,6 +485,94 @@ TEST(FCCPhysicalChannelsTest, MissingCrossChannelFrameReturnsWithinCycleDeadline
     EXPECT_LT(receive_duration, std::chrono::milliseconds(20));
 
     architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, ContendedResourceCannotHoldTheVoteUntilItsOwnerReleasesIt) {
+    RecordProperty("requirements", "CR-PT-01 CR-PT-05 PR-FCC-01");
+    using Clock = std::chrono::steady_clock;
+    std::mutex resource;
+    EXPECT_FALSE(lockForControl(resource, Clock::now()).owns_lock());
+    std::unique_lock<std::mutex> owner(resource);
+    bool acquired = false;
+    std::thread voter([&] {
+        auto lock = lockForControl(resource, Clock::now() + std::chrono::seconds(1));
+        acquired = lock.owns_lock();
+    });
+    voter.join();
+    EXPECT_FALSE(acquired);
+    owner.unlock();
+    EXPECT_TRUE(lockForControl(resource, Clock::now() + std::chrono::seconds(1)).owns_lock());
+
+    MultiFCCHardwareArchitecture architecture(2, FCCHardwareExecutionMode::SIMULATION);
+    const auto sync = architecture.getChannelSync();
+    ASSERT_EQ(sync->initialize(), StatusCode::SUCCESS);
+    ChannelSyncData frame{};
+    EXPECT_EQ(sync->updateChannelSync(frame, Clock::now()), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(sync->updateChannelSync(frame), StatusCode::SUCCESS);
+}
+
+TEST(FCCPhysicalChannelsTest, ExchangeNeverRenewsTheControlDeadline) {
+    RecordProperty("requirements", "CR-PT-01 CR-PT-05 PR-FCC-01 IR-FCC-05");
+    using namespace std::chrono_literals;
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(fcc_actuator_timing::exchangeDeadline(start + 8ms, start), start + 2ms);
+    EXPECT_EQ(fcc_actuator_timing::exchangeDeadline(start + 500us, start), start + 500us);
+    EXPECT_EQ(fcc_actuator_timing::exchangeDeadline(start, start + 1ms), start);
+
+    CrossChannelDataLink sender(0, {}), receiver(1, {});
+    ASSERT_EQ(sender.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.connectSimulationPeer(receiver), StatusCode::SUCCESS);
+    CrossChannelData sent;
+    sent.commands.valid = true;
+    sent.input_sequence = 7;
+    EXPECT_EQ(sender.sendCrossChannelData(sent, 1, MessagePriority::HIGH, start),
+              StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(sender.getLinkQuality(1).messages_sent, 0U);
+    CrossChannelData received;
+    EXPECT_EQ(receiver.receiveCrossChannelData(0, received, 0), StatusCode::ERROR_TIMEOUT);
+    ASSERT_EQ(sender.sendCrossChannelData(sent, 1), StatusCode::SUCCESS);
+    EXPECT_EQ(receiver.receiveForVote(0, 7, start, received), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(received.input_sequence, 0U);
+    ASSERT_EQ(receiver.receiveForVote(0, 7, std::chrono::steady_clock::now() + 20ms, received),
+              StatusCode::SUCCESS);
+    EXPECT_EQ(received.input_sequence, 7U);
+}
+
+TEST(FCCPhysicalChannelsTest, ReusesFullQueueWithoutLosingRetainedFrames) {
+    RecordProperty("requirements", "CR-PT-01 CR-PT-05 IR-FCC-05");
+    CrossChannelLinkConfig config;
+    config.incoming_queue_capacity = 3;
+    CrossChannelDataLink sender(0, config), receiver(1, config);
+    ASSERT_EQ(sender.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(receiver.initialize(), StatusCode::SUCCESS);
+    ASSERT_EQ(sender.connectSimulationPeer(receiver), StatusCode::SUCCESS);
+    CrossChannelMessage frame;
+    frame.header.destination_channel = 1;
+    CrossChannelData sent;
+    sent.commands.valid = true;
+    for (uint64_t sequence = 1; sequence <= 8; ++sequence) {
+        for (uint8_t value : {1, 2}) {
+            frame.payload = {value};
+            ASSERT_EQ(sender.sendMessage(frame), StatusCode::SUCCESS);
+        }
+        sent.input_sequence = sequence;
+        ASSERT_EQ(sender.sendCrossChannelData(sent, 1), StatusCode::SUCCESS);
+        frame.payload = {3};
+        ASSERT_EQ(sender.sendMessage(frame), StatusCode::SUCCESS);
+        CrossChannelData received;
+        ASSERT_EQ(receiver.receiveCrossChannelData(0, received, 0), StatusCode::SUCCESS);
+        EXPECT_EQ(received.input_sequence, sequence);
+        EXPECT_EQ(receiver.getMessageQueueSize(), 2U);
+        for (uint8_t expected : {2, 3}) {
+            CrossChannelMessage retained;
+            ASSERT_EQ(receiver.receiveMessage(retained, 0), StatusCode::SUCCESS);
+            ASSERT_EQ(retained.payload.size(), 1U);
+            EXPECT_EQ(retained.payload.front(), expected);
+        }
+    }
+    EXPECT_EQ(receiver.getMessageQueueSize(), 0U);
+    EXPECT_EQ(receiver.getLinkQuality(0).errors_detected, 8U);
 }
 
 TEST(FCCPhysicalChannelsTest, WrongSourceFrameRemainsAvailableForExpectedPeer) {

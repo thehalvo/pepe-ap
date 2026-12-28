@@ -1,4 +1,5 @@
 #include "redundancy_manager.h"
+#include "control_path_lock.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include <algorithm>
@@ -351,6 +352,9 @@ StatusCode RedundancyManager::initialize(
             }
         });
 
+    vote_commands_.reserve(channels_.size());
+    vote_channels_.reserve(channels_.size());
+    vote_data_.reserve(channels_.size());
     num_channels_ = num_channels;
     normal_operation_ = true;
     AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
@@ -367,17 +371,17 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data, Autopi
 ControlCommands RedundancyManager::process(const SensorData& sensor_data,
                                             AutopilotMode mode,
                                             const FMSGuidanceTargets& guidance) {
-    return processControlVote(sensor_data, mode, guidance, UINT32_MAX).commands;
+    return processControlVote(sensor_data, mode, guidance, UINT32_MAX,
+                              TimePoint::max(), false).commands;
 }
 
 FCCChannelVote RedundancyManager::processControlVote(
     const SensorData& sensor_data, AutopilotMode mode,
-    const FMSGuidanceTargets& guidance, uint32_t allowed_channels) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    
-    AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL, 
-                "Redundancy Manager processing sensor data across all channels");
-    
+    const FMSGuidanceTargets& guidance, uint32_t allowed_channels,
+    TimePoint deadline, bool apply_targets) {
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (!lock.owns_lock()) return {};
+
     // Check if we have channels
     if (num_channels_ < 2 || channels_.size() != static_cast<size_t>(num_channels_)) {
         AP_FCC_ERROR(FCCErrors::REDUNDANCY_MANAGER_NOT_INITIALIZED,
@@ -386,8 +390,10 @@ FCCChannelVote RedundancyManager::processControlVote(
     }
     
     // Process in all channels and collect results
-    std::vector<ControlCommands> channel_commands;
-    std::vector<int> active_channels;
+    auto& channel_commands = vote_commands_;
+    auto& active_channels = vote_channels_;
+    channel_commands.clear();
+    active_channels.clear();
     const uint64_t input_sequence = ++input_sequence_;
     const bool sensor_input_invalid = !sensor_data.airspeed_valid ||
                                       !sensor_data.altitude_valid ||
@@ -396,7 +402,12 @@ FCCChannelVote RedundancyManager::processControlVote(
                                       !sensor_data.aoa_valid;
     
     for (size_t i = 0; i < channels_.size(); i++) {
+        if (std::chrono::steady_clock::now() >= deadline) return {};
         auto& channel = channels_[i];
+        if (apply_targets) {
+            channel->setTargets(guidance.target_altitude_ft, guidance.target_heading_deg,
+                                guidance.target_vertical_speed_fpm);
+        }
         if ((allowed_channels & FCCChannelVote::channelBit(channel->getChannelId())) == 0U) {
             continue;
         }
@@ -419,16 +430,9 @@ FCCChannelVote RedundancyManager::processControlVote(
             }
             channel_commands.push_back(commands);
             active_channels.push_back(channel_id);
-            
-            AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
-                        "Channel " + std::to_string(channel_id) + " processed data");
-        } else {
-            AP_LOG_TRACE(Subsystem::FLIGHT_CONTROL,
-                        "Channel " + std::to_string(channel->getChannelId()) + " skipped (status: " +
-                        channelStatusToString(channel->getStatus()) + ")");
         }
     }
-    
+
     // Check if we have any commands from active channels
     if (channel_commands.empty()) {
         AP_FCC_CRITICAL(FCCErrors::NO_ACTIVE_CHANNELS_REMAINING,
@@ -441,8 +445,8 @@ FCCChannelVote RedundancyManager::processControlVote(
     auto fault_detection_start = std::chrono::steady_clock::now();
     uint64_t timing_handle = timing_monitor_.startTiming();
     
-    // Collect cross-channel data for enhanced comparison
-    std::vector<CrossChannelData> cross_channel_data;
+    auto& cross_channel_data = vote_data_;
+    cross_channel_data.clear();
     for (int channel_id : active_channels) {
         cross_channel_data.push_back(channels_[channel_id]->getCrossChannelData());
     }
@@ -517,8 +521,7 @@ ChannelStatus RedundancyManager::getChannelStatus(int channel_id) const {
 }
 
 bool RedundancyManager::isNormal() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return normal_operation_;
+    return normal_operation_.load(std::memory_order_acquire);
 }
 
 bool RedundancyManager::isHealthy() const {
@@ -1896,7 +1899,19 @@ int RedundancyManager::getActiveChannel() const {
 
 ChannelHealth RedundancyManager::getChannelHealth(int channel_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return channelHealthUnlocked(channel_id);
+}
 
+int RedundancyManager::sampleChannelHealth(
+    std::array<ChannelHealth, 4>& health, TimePoint deadline) const {
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (!lock.owns_lock() || channels_.size() > health.size() ||
+        channels_.size() != static_cast<size_t>(num_channels_)) return 0;
+    for (int id = 0; id < num_channels_; ++id) health[id] = channelHealthUnlocked(id);
+    return num_channels_;
+}
+
+ChannelHealth RedundancyManager::channelHealthUnlocked(int channel_id) const {
     if (channel_id < 0 || channel_id >= num_channels_ ||
         static_cast<size_t>(channel_id) >= channels_.size()) {
         return ChannelHealth::FAILED;

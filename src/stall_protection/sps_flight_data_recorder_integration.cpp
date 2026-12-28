@@ -1,4 +1,5 @@
 #include "sps_flight_data_recorder_integration.h"
+#include "control_path_lock.h"
 #include "stall_protection.h"
 #include "logger.h"
 #include "error_management.h"
@@ -65,7 +66,8 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
     FlightDataRecorderInterface* fdr_interface,
     const SPSFDRConfig& config) {
 
-    std::scoped_lock lock(telemetry_mutex_, mutex_);
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    std::scoped_lock lock(telemetry_mutex_, mutex_, queue_mutex_);
 
     if (initialized_) {
         AP_LOG_WARNING(Subsystem::STALL_PROTECTION, "SPS FDR integration already initialized");
@@ -112,42 +114,78 @@ StatusCode SPSFlightDataRecorderIntegration::initialize(
         }
     }
 
+    const auto release_recorder = [this] {
+        if (owns_fdr_interface_) delete fdr_interface_;
+        fdr_interface_ = nullptr;
+        owns_fdr_interface_ = false;
+    };
     StatusCode status = registerSPSParameters();
     if (status != StatusCode::SUCCESS) {
         AP_LOG_ERROR(Subsystem::STALL_PROTECTION, "Failed to register SPS parameters with FDR");
+        release_recorder();
         return status;
     }
 
+    submitted_ = completed_ = 0;
+    closing_ = false;
+    accepting_ = config.enabled;
+    dropped_.store(0);
+    writer_status_.store(StatusCode::OK);
+    if (config.background_recording) {
+        try {
+            pending_ = std::make_unique<PendingTelemetry[]>(queue_capacity);
+            writer_ = std::thread(&SPSFlightDataRecorderIntegration::writePendingTelemetry, this);
+        } catch (const std::exception& error) {
+            AP_LOG_ERROR(Subsystem::STALL_PROTECTION,
+                         std::string("Cannot start SPS telemetry recording. ") + error.what());
+            pending_.reset();
+            release_recorder();
+            return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+        }
+    }
+    background_recording_.store(config.background_recording);
     metrics_ = SPSFDRMetrics();
     last_recorded_state_ = StallProtectionState::NORMAL;
     shaker_activation_logged_ = false;
     pusher_activation_logged_ = false;
-    initialized_ = true;
     enabled_ = config.enabled;
+    initialized_ = true;
 
     AP_LOG_INFO(Subsystem::STALL_PROTECTION, "SPS FDR integration initialized successfully");
     return StatusCode::SUCCESS;
 }
 
 StatusCode SPSFlightDataRecorderIntegration::shutdown() {
-    std::scoped_lock lock(telemetry_mutex_, mutex_);
-
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
     }
 
-    flushToFDR();
+    {
+        std::lock_guard<std::mutex> queue(queue_mutex_);
+        closing_ = true;
+    }
+    queue_changed_.notify_all();
+    if (writer_.joinable()) writer_.join();
+
+    std::scoped_lock lock(telemetry_mutex_, mutex_, queue_mutex_);
+    initialized_ = false;
+    enabled_ = false;
+    pending_.reset();
+    auto status = fdr_interface_->transmitFrame();
+    if (status == StatusCode::OK) status = writer_status_.load();
+    if (status == StatusCode::OK && dropped_.load() != 0U) status = StatusCode::ERROR_QUEUE_FULL;
 
     if (owns_fdr_interface_ && fdr_interface_) {
-        fdr_interface_->shutdown();
+        const auto result = fdr_interface_->shutdown();
+        if (status == StatusCode::OK) status = result;
         delete fdr_interface_;
-        fdr_interface_ = nullptr;
     }
-
-    initialized_ = false;
+    fdr_interface_ = nullptr;
+    owns_fdr_interface_ = false;
 
     AP_LOG_INFO(Subsystem::STALL_PROTECTION, "SPS FDR integration shut down");
-    return StatusCode::SUCCESS;
+    return status;
 }
 
 StatusCode SPSFlightDataRecorderIntegration::registerSPSParameters() {
@@ -414,9 +452,76 @@ StatusCode SPSFlightDataRecorderIntegration::recordTelemetry(
 
 StatusCode SPSFlightDataRecorderIntegration::recordTelemetry(
     const SPSTelemetrySnapshot& snapshot, const AircraftState& state) {
+    return writeTelemetry(snapshot, state, std::chrono::steady_clock::now());
+}
+
+StatusCode SPSFlightDataRecorderIntegration::submitTelemetry(
+    const SPSTelemetrySnapshot& snapshot, const AircraftState& state) {
+    if (!initialized_ || !enabled_) return StatusCode::NOT_INITIALIZED;
+    if (!background_recording_) return recordTelemetry(snapshot, state);
+
+    const auto submitted = std::chrono::steady_clock::now();
+    auto lock = lockForControl(queue_mutex_, TimePoint::max());
+    if (!lock.owns_lock()) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return StatusCode::ERROR_TIMEOUT;
+    }
+    if (closing_ || !accepting_ || !pending_) return StatusCode::NOT_INITIALIZED;
+    if (submitted_ - completed_ >= queue_capacity) {
+        dropped_.fetch_add(1, std::memory_order_relaxed);
+        return StatusCode::ERROR_QUEUE_FULL;
+    }
+
+    // Copy only the scalar fields consumed by addEventAircraftState. Sensor
+    // metadata can own variable size buffers and is never sent to this recorder.
+    auto& entry = pending_[submitted_ % queue_capacity];
+    entry.submitted = submitted;
+    entry.snapshot = snapshot;
+    entry.state.timestamp = state.timestamp == TimePoint{} ? submitted : state.timestamp;
+    entry.state.angle_of_attack = state.angle_of_attack;
+    entry.state.airspeed = state.airspeed;
+    entry.state.altitude = state.altitude;
+    entry.state.attitude = state.attitude;
+    entry.state.pitch_rate = state.pitch_rate;
+    entry.state.flap_position_deg = state.flap_position_deg;
+    entry.state.gear_down = state.gear_down;
+    entry.state.load_factor_g = state.load_factor_g;
+    ++submitted_;
+    lock.unlock();
+    queue_changed_.notify_all();
+    return StatusCode::OK;
+}
+
+void SPSFlightDataRecorderIntegration::writePendingTelemetry() {
+    std::unique_lock<std::mutex> lock(queue_mutex_);
+    for (;;) {
+        queue_changed_.wait(lock, [this] { return closing_ || submitted_ != completed_; });
+        if (completed_ == submitted_) return;
+        // Keep the slot reserved until the write finishes. No queue lock
+        // is held while calling the recorder or querying the bus.
+        const auto& entry = pending_[completed_ % queue_capacity];
+        lock.unlock();
+        StatusCode status = StatusCode::ERROR_GENERAL;
+        try {
+            status = writeTelemetry(entry.snapshot, entry.state, entry.submitted);
+        } catch (...) {
+            std::lock_guard<std::mutex> metrics_lock(mutex_);
+            ++metrics_.recording_errors;
+        }
+        if (status != StatusCode::OK) {
+            StatusCode expected = StatusCode::OK;
+            writer_status_.compare_exchange_strong(expected, status);
+        }
+        lock.lock();
+        ++completed_;
+        queue_changed_.notify_all();
+    }
+}
+
+StatusCode SPSFlightDataRecorderIntegration::writeTelemetry(
+    const SPSTelemetrySnapshot& snapshot, const AircraftState& state, TimePoint start_time) {
     std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
     if (!initialized_ || !enabled_) return StatusCode::NOT_INITIALIZED;
-    const auto start_time = std::chrono::steady_clock::now();
     StatusCode status = recordSnapshotParameters(snapshot);
 
     // Retry unsuccessful event writes while the condition persists.
@@ -780,7 +885,8 @@ StatusCode SPSFlightDataRecorderIntegration::recordSensorVotingData(
 }
 
 bool SPSFlightDataRecorderIntegration::isOperational() const {
-    if (!initialized_ || !enabled_) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_ || !enabled_ || writer_status_ != StatusCode::OK || dropped_.load() != 0U) {
         return false;
     }
 
@@ -793,7 +899,9 @@ bool SPSFlightDataRecorderIntegration::isOperational() const {
 
 SPSFDRMetrics SPSFlightDataRecorderIntegration::getMetrics() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return metrics_;
+    auto metrics = metrics_;
+    metrics.recording_errors += dropped_.load();
+    return metrics;
 }
 
 SPSTelemetrySnapshot SPSFlightDataRecorderIntegration::getLastSnapshot() const {
@@ -802,14 +910,28 @@ SPSTelemetrySnapshot SPSFlightDataRecorderIntegration::getLastSnapshot() const {
 }
 
 StatusCode SPSFlightDataRecorderIntegration::flushToFDR() {
-    if (!fdr_interface_) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (!initialized_ || !fdr_interface_) {
         return StatusCode::NOT_INITIALIZED;
     }
-
-    return fdr_interface_->transmitFrame();
+    std::unique_lock<std::mutex> lock(queue_mutex_);
+    const auto target = submitted_;
+    queue_changed_.wait(lock, [this, target] { return completed_ >= target; });
+    lock.unlock();
+    const auto status = fdr_interface_->transmitFrame();
+    if (status != StatusCode::OK) return status;
+    if (dropped_.load() != 0U) return StatusCode::ERROR_QUEUE_FULL;
+    return writer_status_.load();
 }
 
 void SPSFlightDataRecorderIntegration::setEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    std::unique_lock<std::mutex> lock(queue_mutex_);
+    if (!initialized_) return;
+    accepting_ = enabled;
+    if (!enabled) {
+        queue_changed_.wait(lock, [this] { return completed_ == submitted_; });
+    }
     enabled_ = enabled;
 }
 
@@ -848,7 +970,7 @@ StatusCode SPSFlightDataRecorderIntegration::generateComplianceReport(
         report << "  Stick Shaker Activations: " << metrics_.stick_shaker_activations << "\n";
         report << "  Stick Pusher Activations: " << metrics_.stick_pusher_activations << "\n";
         report << "  Certification Events: " << metrics_.certification_events << "\n";
-        report << "  Recording Errors: " << metrics_.recording_errors << "\n";
+        report << "  Recording Errors: " << (metrics_.recording_errors + dropped_.load()) << "\n";
         report << "  Average Recording Latency: " << metrics_.average_recording_latency_us << " us\n";
         report << "  Maximum Recording Latency: " << metrics_.max_recording_latency_us << " us\n";
         report << "  Timing Compliant: " << (metrics_.timing_compliant ? "YES" : "NO") << "\n";

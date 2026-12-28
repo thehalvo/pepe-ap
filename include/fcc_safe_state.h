@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "certification.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -183,11 +184,14 @@ public:
      * @param status Channel failure status
      */
     void updateChannelStatus(int channel_id, const ChannelFailureStatus& status);
+    uint32_t assessSoftwareChannels(const std::array<ChannelFailureStatus, 4>& statuses,
+                                    int count, TimePoint deadline);
 
     // Before voting, return eligible boards without clearing the last result.
     // After voting, publish all channel failures together.
     uint32_t assessHardwareChannels(uint32_t healthy_boards,
-                                    std::optional<uint32_t> voter_exclusions);
+                                    std::optional<uint32_t> voter_exclusions,
+                                    TimePoint deadline = TimePoint::max());
 
     void updateExternalPartitionHealth(uint32_t source_id,
                                        int channel_id,
@@ -205,6 +209,8 @@ public:
      * @return SafeStateEntryCondition indicating the triggering condition
      */
     SafeStateEntryCondition checkEntryConditions();
+    bool assessEntry(TimePoint deadline, SafeStateEntryCondition& condition,
+                     std::vector<ChannelFailureStatus>& statuses) const;
 
     /**
      * @brief Get the current number of failed channels
@@ -258,6 +264,7 @@ public:
      * @return Vector of channel failure statuses
      */
     std::vector<ChannelFailureStatus> getChannelStatuses() const;
+    uint32_t getHealthyChannelMask() const;
 
     /**
      * @brief Reset monitoring state (for recovery)
@@ -270,6 +277,14 @@ private:
         ChannelFailureStatus status;
     };
 
+    struct ChannelHealthSummary {
+        uint32_t healthy_mask = 0U;
+        int failed = 0;
+        int degraded = 0;
+    };
+    ChannelHealthSummary channelHealthUnlocked() const;
+    void updateChannelStatusUnlocked(int channel_id, const ChannelFailureStatus& status);
+    SafeStateEntryCondition checkEntryConditionsUnlocked() const;
     std::vector<ChannelFailureStatus> getChannelStatusesUnlocked() const;
     bool hasPersistentDisagreementUnlocked() const;
 
@@ -294,10 +309,10 @@ private:
 
     // Sensor failure tracking
     bool all_sensors_failed_ = false;
-    bool timing_violation_ = false;
+    std::atomic<bool> timing_violation_{false};
 
     // Watchdog tracking
-    std::vector<bool> watchdog_timeouts_;
+    std::atomic<uint32_t> watchdog_timeouts_{0U};
 
     // Health thresholds
     static constexpr double CHANNEL_DEGRADED_THRESHOLD = 50.0;

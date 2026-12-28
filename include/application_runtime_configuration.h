@@ -2,6 +2,7 @@
 #define APPLICATION_RUNTIME_CONFIGURATION_H
 
 #include "aircraft_configuration.h"
+#include "advanced_fault_handling/arinc653_health_monitor.h"
 
 #include <chrono>
 #include <string>
@@ -43,6 +44,7 @@ struct ApplicationRuntimeConfiguration {
     static ApplicationRuntimeConfiguration fromEnvironment(
         const AircraftConfiguration& aircraft_config);
 
+    autopilot::arinc653::HealthMonitoringConfig healthMonitorConfig() const;
     bool validate(std::string& error) const;
 };
 

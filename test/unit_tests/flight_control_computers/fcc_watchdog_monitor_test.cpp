@@ -627,6 +627,7 @@ TEST(ActiveFCCRTOSWatchdogTest, RegistersRunsAndUnregistersProgressTask) {
               TaskRegistrationStatus::SUCCESS);
     EXPECT_EQ(fcc.startWithRTOS(), StatusCode::ERROR_GENERAL);
     EXPECT_FALSE(scheduler.hasTaskFunction("flight_control_computer"));
+    EXPECT_FALSE(scheduler.hasTaskFunction("cockpit_display_status"));
     EXPECT_TRUE(scheduler.hasTaskFunction("watchdog_monitor"));
     ASSERT_TRUE(scheduler.unregisterTaskFunction("watchdog_monitor"));
 
@@ -637,6 +638,8 @@ TEST(ActiveFCCRTOSWatchdogTest, RegistersRunsAndUnregistersProgressTask) {
     auto* task_interface = rtos->getTaskInterface();
     ASSERT_NE(task_interface, nullptr);
     EXPECT_EQ(task_interface->getTaskStatus("watchdog_monitor"),
+              RTOSTaskStatus::RUNNING);
+    EXPECT_EQ(task_interface->getTaskStatus("cockpit_display_status"),
               RTOSTaskStatus::RUNNING);
 
     FCCSafetyEvent event;
@@ -658,6 +661,7 @@ TEST(ActiveFCCRTOSWatchdogTest, RegistersRunsAndUnregistersProgressTask) {
 
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
     EXPECT_FALSE(scheduler.hasTaskFunction("watchdog_monitor"));
+    EXPECT_FALSE(scheduler.hasTaskFunction("cockpit_display_status"));
     EXPECT_TRUE(stopRTOS());
     EXPECT_EQ(task_interface->getTaskStatus("watchdog_monitor"),
               RTOSTaskStatus::DELETED);

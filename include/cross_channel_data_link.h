@@ -6,7 +6,6 @@
 #include "certification.h"
 #include <memory>
 #include <vector>
-#include <queue>
 #include <chrono>
 #include <atomic>
 #include <map>
@@ -171,7 +170,8 @@ public:
      */
     StatusCode sendCrossChannelData(const CrossChannelData& data, 
                                   int destination_channel,
-                                  MessagePriority priority = MessagePriority::HIGH);
+                                  MessagePriority priority = MessagePriority::HIGH,
+                                  TimePoint deadline = TimePoint::max());
     
     /**
      * @brief Receive cross-channel data
@@ -268,24 +268,12 @@ private:
     template<class ServicePeer>
     bool probePeer(int remote_channel_id, const ServicePeer& service_peer);
 
-    bool enqueueIncomingMessage(const CrossChannelMessage& message,
-                                int transport_source_channel);
-    size_t receiveTransportMessages(size_t maximum_messages);
+    StatusCode sendUnlocked(CrossChannelMessage& message, TimePoint deadline);
+    bool enqueueIncomingMessageUnlocked(const CrossChannelMessage& message,
+                                        int transport_source_channel);
+    void receiveTransportMessagesUnlocked(TimePoint deadline);
+    StatusCode takeControlDataUnlocked(int source_channel, CrossChannelData& data);
     bool peerIsConfigured(int remote_channel_id) const;
-
-    /**
-     * @brief Validate message integrity
-     * @param message Message to validate
-     * @return true if message is valid
-     */
-    bool validateMessageIntegrity(const CrossChannelMessage& message);
-    
-    /**
-     * @brief Calculate CRC32 for message
-     * @param message Message to calculate CRC for
-     * @return CRC32 value
-     */
-    uint32_t calculateCRC32(const CrossChannelMessage& message);
     
     /**
      * @brief Encrypt message payload
@@ -324,7 +312,7 @@ private:
      * @param data Cross-channel data
      * @return Serialized payload
      */
-    std::vector<uint8_t> serializeCrossChannelData(const CrossChannelData& data);
+    void serializeCrossChannelData(const CrossChannelData& data, std::vector<uint8_t>& payload);
     
     /**
      * @brief Deserialize cross-channel data
@@ -342,9 +330,6 @@ private:
     CrossChannelLinkConfig config_;
     std::unique_ptr<TransportState> transport_state_;
     
-    // Message queues
-    std::queue<CrossChannelMessage> incoming_queue_;
-    
     // Connected channels
     std::vector<int> connected_channels_;
     std::map<int, LinkQualityMetrics> link_metrics_;
@@ -358,12 +343,8 @@ private:
     std::vector<uint8_t> encryption_key_;
     
     // Synchronization
-    mutable std::mutex topology_mutex_;
-    mutable std::mutex queue_mutex_;
-    mutable std::mutex metrics_mutex_;
-    mutable std::mutex transport_receive_mutex_;
-    mutable std::mutex transport_send_mutex_;
-    mutable std::mutex encryption_mutex_;
+    // A vote takes this lock without waiting. Diagnostics release it between polls.
+    mutable std::mutex transport_mutex_;
 
     friend class CrossChannelDataLinkManager;
 };

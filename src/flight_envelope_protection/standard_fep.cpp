@@ -1354,13 +1354,15 @@ StatusCode StandardFEP::updateState(const AircraftState& state) {
                       limits_, current_state_, enabled_, &dynamic_limits)
                 : updateVisualWarnings(limits_);
         } catch (...) {
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
                            "FEP warning update failed unexpectedly");
             last_monitored_sample_.store(TimePoint{}, std::memory_order_release);
             return StatusCode::OK;
         }
         if (warning_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION, "Failed to update FEP warnings");
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Failed to update FEP warnings: status=" +
+                             std::to_string(static_cast<int>(warning_status)));
             last_monitored_sample_.store(TimePoint{}, std::memory_order_release);
             return StatusCode::OK;
         }
@@ -2032,9 +2034,17 @@ void StandardFEP::updateLimit(EnvelopeLimit& limit, const AircraftState& state) 
         return;
     }
 
-    // Recompute both flags directly each cycle. Protection hysteresis is
-    // handled separately, so prior flag values never affect these thresholds.
-    if (is_lower_limit) {
+    // The hard AoA threshold is critical at equality as well as beyond it.
+    if (limit.type == LimitType::MAX_AOA || limit.type == LimitType::MIN_AOA) {
+        limit.approaching = is_lower_limit
+            ? current_value < limit.soft_limit
+            : current_value > limit.soft_limit;
+        limit.exceeding = is_lower_limit
+            ? current_value <= limit.hard_limit
+            : current_value >= limit.hard_limit;
+    } else if (is_lower_limit) {
+        // Recompute both flags directly each cycle. Protection hysteresis is
+        // handled separately, so prior flag values never affect these thresholds.
         limit.approaching = current_value < limit.soft_limit;
         limit.exceeding = current_value < limit.hard_limit;
     } else {

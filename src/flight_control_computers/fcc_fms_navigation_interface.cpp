@@ -1,4 +1,5 @@
 #include "fcc_fms_navigation_interface.h"
+#include "control_path_lock.h"
 #include "fcc_fms_arinc429_protocol.h"
 #include "logger.h"
 #include "subsystem_errors.h"
@@ -72,6 +73,10 @@ StatusCode FCCFMSNavigationInterface::initialize() {
         flight_plan_data_ = FCCFlightPlanData{};
         waypoint_cache_.clear();
         waypoint_cache_.reserve(config_.max_waypoints_cached);
+        plan_snapshot_ = FlightPlan{};
+        plan_snapshot_.waypoints.reserve(FMSValidationCriteria::MAX_WAYPOINTS_PER_PLAN);
+        timing_metrics_.try_emplace("initialization_time_ms", 0.0);
+        timing_metrics_.try_emplace("last_process_time_ms", 0.0);
     }
     {
         std::lock_guard<std::mutex> lock(external_guidance_mutex_);
@@ -87,7 +92,6 @@ StatusCode FCCFMSNavigationInterface::initialize() {
     resetReceptionStats();
 
     // Record initialization timing
-    timing_metrics_["initialization_time_ms"] = 0.0;
     auto init_start = std::chrono::steady_clock::now();
 
     // Initialize ARINC 429 handlers if interface available
@@ -102,8 +106,11 @@ StatusCode FCCFMSNavigationInterface::initialize() {
     }
 
     auto init_end = std::chrono::steady_clock::now();
-    timing_metrics_["initialization_time_ms"] =
-        std::chrono::duration<double, std::milli>(init_end - init_start).count();
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        timing_metrics_["initialization_time_ms"] =
+            std::chrono::duration<double, std::milli>(init_end - init_start).count();
+    }
 
     initialized_ = true;
     data_status_ = FCCFMSDataStatus::INITIALIZING;
@@ -271,7 +278,8 @@ void FCCFMSNavigationInterface::notifyExternalReceptionGap() {
 
 // Process incoming FMS navigation data
 StatusCode FCCFMSNavigationInterface::processNavigationData(
-    const AircraftState& current_state) {
+    const AircraftState& current_state,
+    TimePoint deadline) {
 
     AP_REQUIREMENT_TRACE("IR-FCC-06",
         "Interface with FMS to receive flight plan and navigation data");
@@ -279,86 +287,60 @@ StatusCode FCCFMSNavigationInterface::processNavigationData(
     if (!initialized_) {
         return StatusCode::ERROR_INVALID_STATE;
     }
+    if (std::chrono::steady_clock::now() >= deadline) {
+        return StatusCode::ERROR_TIMEOUT;
+    }
+    std::unique_lock<std::mutex> processing_lock =
+        lockForControl(navigation_processing_mutex_, deadline);
+    if (!processing_lock.owns_lock()) {
+        return StatusCode::ERROR_TIMEOUT;
+    }
 
     auto process_start = std::chrono::steady_clock::now();
 
-    StatusCode overall_status = StatusCode::OK;
-
-    // A plan or guidance commit owns both caches until the revision is consistent.
-    // A busy receiver leaves the last complete snapshot subject to its normal age limit.
+    // Retain the last complete snapshot with its original age while a receiver
+    // is committing a new revision. Never publish a mix of different revisions.
     std::unique_lock<std::mutex> reception(external_guidance_mutex_, std::defer_lock);
-    if (fms_interface_ && (!config_.external_guidance_required || reception.try_lock())) {
-        Position current_position(
-            current_state.position.latitude,
-            current_state.position.longitude,
-            current_state.position.altitude);
-        const StatusCode position_status =
-            fms_interface_->updateCurrentPosition(current_position);
-        if (position_status != StatusCode::OK) {
-            overall_status = position_status;
-        }
-
-        const StatusCode update_status = fms_interface_->processUpdates(current_state);
-        if (update_status != StatusCode::OK && overall_status == StatusCode::OK) {
-            overall_status = update_status;
-        }
-
-        // Update lateral guidance
-        StatusCode lat_status = updateLateralGuidanceFromFMS(current_state);
-        if (lat_status != StatusCode::OK) {
-            overall_status = lat_status;
-        }
-
-        // Update vertical guidance
-        StatusCode vert_status = updateVerticalGuidanceFromFMS(current_state);
-        if (vert_status != StatusCode::OK && overall_status == StatusCode::OK) {
-            overall_status = vert_status;
-        }
-
-        // Publish the summary and waypoint list from one revision.
-        const auto plan = fms_interface_->getActiveFlightPlan();
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        updateFlightPlanCacheUnlocked(plan);
+    const bool sample = fms_interface_ &&
+        (!config_.external_guidance_required || reception.try_lock());
+    LateralGuidanceCommand lateral{};
+    VerticalGuidanceCommand vertical{};
+    if (sample) {
+        const auto result = fms_interface_->sampleNavigation(
+            current_state, deadline, lateral, vertical, plan_snapshot_);
+        if (result != StatusCode::OK) return result;
     }
 
+    auto data_lock = lockWithDeadline(data_mutex_, deadline);
+    if (!data_lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
+    if (sample) {
+        updateLateralGuidanceUnlocked(lateral);
+        updateVerticalGuidanceUnlocked(current_state, vertical);
+        updateFlightPlanCacheUnlocked(plan_snapshot_);
+    }
+    const bool valid = !config_.enable_validation ||
+        validateNavigationData(lateral_guidance_, vertical_guidance_);
+    updateDataStatusUnlocked();
+    const double xte = lateral_guidance_.cross_track_error_nm;
+    const double vdev = vertical_guidance_.vertical_deviation_ft;
+    const auto process_time_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - process_start).count();
+    timing_metrics_.at("last_process_time_ms") = process_time_ms;
+    data_lock.unlock();
     if (reception.owns_lock()) reception.unlock();
 
-    // Validate navigation data if enabled
-    if (config_.enable_validation) {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        if (!validateNavigationData(lateral_guidance_, vertical_guidance_)) {
-            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
-                          "FMS navigation data validation failed");
-            overall_status = StatusCode::ERROR_SENSOR_FAILURE;
-        }
-    }
-
-    // Update data status
-    updateDataStatus();
-
-    // Record timing
-    auto process_end = std::chrono::steady_clock::now();
-    double process_time_ms =
-        std::chrono::duration<double, std::milli>(process_end - process_start).count();
-    timing_metrics_["last_process_time_ms"] = process_time_ms;
-
-    // Update statistics
-    updateReceptionStats(overall_status == StatusCode::OK, process_time_ms);
-
-    // Check for alerts
-    double xte = getCrossTrackError();
+    updateReceptionStats(valid, process_time_ms, deadline);
     if (std::abs(xte) > config_.max_cross_track_error_nm) {
-        std::lock_guard<std::mutex> lock(callback_mutex_);
-        if (alert_callback_) {
+        std::unique_lock<std::mutex> lock = lockForControl(callback_mutex_, deadline);
+        if (lock.owns_lock() && alert_callback_) {
             alert_callback_("Cross-track error exceeds limit: " +
                            std::to_string(xte) + " NM");
         }
     }
 
-    double vdev = getVerticalDeviation();
     if (std::abs(vdev) > config_.max_vertical_deviation_ft) {
-        std::lock_guard<std::mutex> lock(callback_mutex_);
-        if (alert_callback_) {
+        std::unique_lock<std::mutex> lock = lockForControl(callback_mutex_, deadline);
+        if (lock.owns_lock() && alert_callback_) {
             alert_callback_("Vertical deviation exceeds limit: " +
                            std::to_string(vdev) + " ft");
         }
@@ -366,13 +348,15 @@ StatusCode FCCFMSNavigationInterface::processNavigationData(
 
     // Notify data update callback
     {
-        std::lock_guard<std::mutex> lock(callback_mutex_);
-        if (data_update_callback_) {
+        std::unique_lock<std::mutex> lock = lockForControl(callback_mutex_, deadline);
+        if (lock.owns_lock() && data_update_callback_) {
             data_update_callback_(data_status_.load());
         }
     }
 
-    return overall_status;
+    if (!valid) return StatusCode::ERROR_SENSOR_FAILURE;
+    return std::chrono::steady_clock::now() >= deadline
+        ? StatusCode::ERROR_TIMEOUT : StatusCode::OK;
 }
 
 FCCFMSGuidanceSnapshot FCCFMSNavigationInterface::getGuidanceSnapshot() const {
@@ -391,6 +375,27 @@ FCCFMSGuidanceSnapshot FCCFMSNavigationInterface::getGuidanceSnapshot() const {
         snapshot.vertical = vertical_guidance_;
     }
     return snapshot;
+}
+
+bool FCCFMSNavigationInterface::tryGetGuidanceSnapshot(
+    FCCFMSGuidanceSnapshot& snapshot) const {
+    std::unique_lock<std::mutex> lock(data_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+
+    snapshot = {};
+    if (config_.external_guidance_required &&
+        (!external_guidance_seen_ || external_guidance_fault_)) {
+        return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (lateral_guidance_.guidance_valid && isDataFresh(lateral_guidance_.timestamp, now)) {
+        snapshot.lateral = lateral_guidance_;
+    }
+    if (vertical_guidance_.guidance_valid && isDataFresh(vertical_guidance_.timestamp, now)) {
+        snapshot.vertical = vertical_guidance_;
+    }
+    return true;
 }
 
 std::optional<FCCLateralGuidance> FCCFMSNavigationInterface::getLateralGuidance() const {
@@ -1349,19 +1354,8 @@ void FCCFMSNavigationInterface::handleSelectedHeading(const avionics::ARINC429Wo
     lateral_guidance_.timestamp = word.timestamp;
 }
 
-// Update lateral guidance from FMS interface
-StatusCode FCCFMSNavigationInterface::updateLateralGuidanceFromFMS(
-    const AircraftState& state) {
-
-    if (!fms_interface_) {
-        return StatusCode::ERROR_INVALID_STATE;
-    }
-
-    // Get lateral guidance from FMS
-    LateralGuidanceCommand fms_lateral = fms_interface_->computeLateralGuidance(state);
-
-    std::lock_guard<std::mutex> lock(data_mutex_);
-
+void FCCFMSNavigationInterface::updateLateralGuidanceUnlocked(
+    const LateralGuidanceCommand& fms_lateral) {
     // Convert FMS lateral guidance to FCC format
     lateral_guidance_.desired_track = fms_lateral.target_track;
     lateral_guidance_.target_heading = fms_lateral.target_heading;
@@ -1393,23 +1387,10 @@ StatusCode FCCFMSNavigationInterface::updateLateralGuidanceFromFMS(
         lateral_guidance_.capture_mode =
             std::abs(lateral_guidance_.track_angle_error_deg) > 5.0;
     }
-
-    return StatusCode::OK;
 }
 
-// Update vertical guidance from FMS interface
-StatusCode FCCFMSNavigationInterface::updateVerticalGuidanceFromFMS(
-    const AircraftState& state) {
-
-    if (!fms_interface_) {
-        return StatusCode::ERROR_INVALID_STATE;
-    }
-
-    // Get vertical guidance from FMS
-    VerticalGuidanceCommand fms_vertical = fms_interface_->computeVerticalGuidance(state);
-
-    std::lock_guard<std::mutex> lock(data_mutex_);
-
+void FCCFMSNavigationInterface::updateVerticalGuidanceUnlocked(
+    const AircraftState& state, const VerticalGuidanceCommand& fms_vertical) {
     // Convert FMS vertical guidance to FCC format
     vertical_guidance_.target_altitude = fms_vertical.target_altitude;
     vertical_guidance_.target_vertical_speed_fpm = fms_vertical.target_vertical_speed;
@@ -1452,8 +1433,6 @@ StatusCode FCCFMSNavigationInterface::updateVerticalGuidanceFromFMS(
         vertical_guidance_.vnav_path_mode =
             !vertical_guidance_.vnav_altitude_mode;
     }
-
-    return StatusCode::OK;
 }
 
 void FCCFMSNavigationInterface::updateFlightPlanCacheUnlocked(const FlightPlan& fms_plan) {
@@ -1475,19 +1454,17 @@ void FCCFMSNavigationInterface::updateFlightPlanCacheUnlocked(const FlightPlan& 
         remaining += fms_plan.waypoints[i].distance_nm;
     }
     flight_plan_data_.remaining_distance_nm = remaining;
-    waypoint_cache_.clear();
+    const size_t start_idx = fms_plan.active_waypoint_index;
+    const size_t count = start_idx < fms_plan.waypoints.size()
+        ? std::min<size_t>(config_.max_waypoints_cached,
+                   fms_plan.waypoints.size() - start_idx)
+        : 0U;
+    waypoint_cache_.resize(count);
 
-    // Cache waypoints starting from active waypoint
-    uint32_t start_idx = fms_plan.active_waypoint_index;
-    uint32_t count = 0;
-
-    for (size_t i = start_idx;
-         i < fms_plan.waypoints.size() && count < config_.max_waypoints_cached;
-         ++i, ++count) {
-
-        const Waypoint& fms_wp = fms_plan.waypoints[i];
-
-        FCCNavigationWaypoint fcc_wp;
+    for (size_t index = 0; index < count; ++index) {
+        const size_t fms_index = start_idx + index;
+        const Waypoint& fms_wp = fms_plan.waypoints[fms_index];
+        auto& fcc_wp = waypoint_cache_[index];
         fcc_wp.identifier = fms_wp.identifier;
         fcc_wp.latitude_deg = fms_wp.position.latitude_degrees;
         fcc_wp.longitude_deg = fms_wp.position.longitude_degrees;
@@ -1497,10 +1474,8 @@ void FCCFMSNavigationInterface::updateFlightPlanCacheUnlocked(const FlightPlan& 
         fcc_wp.distance_nm = fms_wp.distance_nm;
         fcc_wp.altitude_constraint = fms_wp.altitude_constraint;
         fcc_wp.speed_constraint = fms_wp.speed_constraint;
-        fcc_wp.is_active = (i == start_idx);
+        fcc_wp.is_active = fms_index == start_idx;
         fcc_wp.timestamp = now;
-
-        waypoint_cache_.push_back(std::move(fcc_wp));
     }
 }
 
@@ -1569,9 +1544,7 @@ bool FCCFMSNavigationInterface::isDataFresh(
 }
 
 // Update data status based on current state
-void FCCFMSNavigationInterface::updateDataStatus() {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-
+void FCCFMSNavigationInterface::updateDataStatusUnlocked() {
     bool lateral_valid = lateral_guidance_.guidance_valid &&
                         isDataFresh(lateral_guidance_.timestamp);
     bool vertical_valid = vertical_guidance_.guidance_valid &&
@@ -1650,8 +1623,9 @@ void FCCFMSNavigationInterface::logOperation(
 }
 
 // Update reception statistics
-void FCCFMSNavigationInterface::updateReceptionStats(bool valid, double latency_ms) {
-    std::lock_guard<std::mutex> lock(stats_mutex_);
+void FCCFMSNavigationInterface::updateReceptionStats(bool valid, double latency_ms, TimePoint deadline) {
+    auto lock = lockWithDeadline(stats_mutex_, deadline);
+    if (!lock.owns_lock()) return;
 
     reception_stats_.total_messages_received++;
 

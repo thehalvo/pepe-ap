@@ -78,6 +78,13 @@ ApplicationRuntimeConfiguration::ApplicationRuntimeConfiguration(
     const AircraftConfiguration& aircraft_config)
     : aircraft(aircraft_config) {}
 
+autopilot::arinc653::HealthMonitoringConfig
+ApplicationRuntimeConfiguration::healthMonitorConfig() const {
+    autopilot::arinc653::HealthMonitoringConfig config;
+    config.enable_automatic_recovery = automatic_partition_recovery;
+    return config;
+}
+
 ApplicationRuntimeConfiguration ApplicationRuntimeConfiguration::fromEnvironment(
     const AircraftConfiguration& aircraft_config) {
     ApplicationRuntimeConfiguration config(aircraft_config);

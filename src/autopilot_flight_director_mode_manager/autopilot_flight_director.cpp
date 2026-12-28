@@ -1025,6 +1025,10 @@ StatusCode AutopilotFlightDirector::registerSchedulerTasksUnlocked() {
     };
     const TaskRegistrationStatus registration_status =
         scheduler.registerTaskFunctions(task_functions, std::nullopt, this);
+    if (registration_status == TaskRegistrationStatus::RTOS_NOT_INITIALIZED) {
+        // The application binds the callbacks again after configuring the task set.
+        return StatusCode::ERROR_NOT_INITIALIZED;
+    }
     if (registration_status != TaskRegistrationStatus::SUCCESS) {
         AP_LOG_ERROR(
             Subsystem::AUTOPILOT_DIRECTOR,

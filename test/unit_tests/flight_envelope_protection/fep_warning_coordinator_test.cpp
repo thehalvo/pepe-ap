@@ -16,6 +16,44 @@ using namespace ap;
 
 namespace ap {
 
+class FailingWarningSystem final : public WarningSystem {
+public:
+    StatusCode initialize() override { return StatusCode::OK; }
+    StatusCode registerWarning(const WarningConfig&) override { return StatusCode::OK; }
+    StatusCode activateWarning(
+        const std::string& warning_id,
+        const std::unordered_map<std::string, std::string>& = {}) override {
+        activation_attempts.push_back(warning_id);
+        return warning_id == failing_activation_id
+            ? StatusCode::ERROR_GENERAL : StatusCode::OK;
+    }
+    StatusCode deactivateWarning(const std::string& warning_id) override {
+        deactivation_attempts.push_back(warning_id);
+        return warning_id == failing_deactivation_id
+            ? StatusCode::ERROR_GENERAL : StatusCode::OK;
+    }
+    StatusCode silenceWarning(const std::string&) override { return StatusCode::OK; }
+    bool isWarningActive(const std::string&) const override { return false; }
+    std::vector<ActiveWarning> getActiveWarnings() const override { return {}; }
+    StatusCode update(double) override { return StatusCode::OK; }
+    int registerWarningCallback(WarningCallback, WarningPriority) override { return 1; }
+    bool unregisterWarningCallback(int) override { return true; }
+    StatusCode selfTest() override { return StatusCode::OK; }
+    bool isTimingCompliant() const override { return true; }
+    std::vector<WarningTimingMetrics> getTimingMetrics() const override { return {}; }
+    StatusCode updateCoordination() override { return StatusCode::OK; }
+    StatusCode registerCoordinationSystem(
+        const std::string&,
+        std::function<void(const std::string&, bool)>) override {
+        return StatusCode::OK;
+    }
+
+    std::string failing_activation_id;
+    std::string failing_deactivation_id;
+    std::vector<std::string> activation_attempts;
+    std::vector<std::string> deactivation_attempts;
+};
+
 class ExternalWarningAcknowledgmentTest : public ::testing::Test {
 protected:
     StandardExternalWarningInterface warnings;
@@ -558,6 +596,38 @@ TEST_F(FEPWarningCoordinatorTest, MissingMotorLeavesStallWarningAvailable) {
     EXPECT_TRUE(coordinator_->getCautionLightState().stall_warning_light_active);
     EXPECT_TRUE(warning_system_->isWarningActive("FEP_STALL_CRITICAL"));
     EXPECT_FALSE(warning_system_->isWarningActive("FEP_STICK_SHAKER_ACTIVE"));
+}
+
+TEST_F(FEPWarningCoordinatorTest, AlertOutputFailuresAreReportedAndOtherOutputsContinue) {
+    FailingWarningSystem failing_warning_system;
+    failing_warning_system.failing_activation_id = "FEP_STALL_CRITICAL";
+    FEPWarningCoordinator coordinator(
+        &failing_warning_system, external_warning_.get(), stick_shaker_.get());
+    ASSERT_EQ(coordinator.initialize(), StatusCode::OK);
+
+    const auto critical_stall = createLimit(
+        LimitType::MAX_AOA, 12.0, 15.0, 15.0, true, true, "Maximum AoA");
+    EXPECT_EQ(coordinator.updateWarnings({critical_stall}, state_), StatusCode::ERROR_GENERAL);
+    EXPECT_TRUE(std::find(failing_warning_system.activation_attempts.begin(),
+                          failing_warning_system.activation_attempts.end(),
+                          "FEP_STICK_SHAKER_ACTIVE") !=
+                failing_warning_system.activation_attempts.end());
+    EXPECT_TRUE(coordinator.getStickShakerState().active);
+    EXPECT_TRUE(coordinator.getCautionLightState().stall_warning_light_active);
+    EXPECT_TRUE(coordinator.getCautionLightState().master_warning_active);
+
+    failing_warning_system.failing_activation_id.clear();
+    ASSERT_EQ(coordinator.updateWarnings({critical_stall}, state_), StatusCode::OK);
+    failing_warning_system.failing_deactivation_id = "FEP_STALL_CRITICAL";
+    const auto recovered_stall = createLimit(
+        LimitType::MAX_AOA, 12.0, 15.0, 5.0, false, false, "Maximum AoA");
+    EXPECT_EQ(coordinator.updateWarnings({recovered_stall}, state_), StatusCode::ERROR_GENERAL);
+    EXPECT_TRUE(std::find(failing_warning_system.deactivation_attempts.begin(),
+                          failing_warning_system.deactivation_attempts.end(),
+                          "FEP_STALL_CRITICAL") !=
+                failing_warning_system.deactivation_attempts.end());
+    EXPECT_FALSE(coordinator.getStickShakerState().active);
+    EXPECT_FALSE(coordinator.getCautionLightState().stall_warning_light_active);
 }
 
 TEST_F(FEPWarningCoordinatorTest, MultipleLimitsRequestNonzeroIntensityAndReleaseOnlyFEP) {

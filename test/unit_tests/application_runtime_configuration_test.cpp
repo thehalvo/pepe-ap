@@ -2,6 +2,7 @@
 
 #include "application_runtime_configuration.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <limits>
 #include <string>
@@ -139,6 +140,36 @@ TEST(ApplicationRuntimeConfigurationTest, ParsesARINC653ModeAtStartup) {
         EXPECT_FALSE(config.validate(error));
         EXPECT_EQ(error, "AP_ARINC653_MODE must be enabled or disabled");
     }
+}
+
+TEST(ApplicationRuntimeConfigurationTest, ARINC653ModeDoesNotEnablePartitionRecovery) {
+    RecordProperty("requirements", "CR-PT-03 DR-AFDM-03");
+    const AircraftConfiguration aircraft;
+    ScopedEnvironmentValue hardware_mode("AP_HARDWARE_MODE", "simulation");
+    ScopedEnvironmentValue arinc653_mode("AP_ARINC653_MODE", "enabled");
+
+    const auto config = ApplicationRuntimeConfiguration::fromEnvironment(aircraft);
+
+    EXPECT_EQ(config.hardware_mode, RuntimeHardwareMode::SIMULATION);
+    EXPECT_TRUE(config.enable_arinc653_partitioning);
+    const auto health_config = config.healthMonitorConfig();
+    EXPECT_FALSE(health_config.enable_automatic_recovery);
+
+    std::atomic<uint32_t> recovery_requests{0U};
+    autopilot::arinc653::ActiveHealthMonitor monitor(nullptr);
+    ASSERT_TRUE(monitor.initialize(health_config));
+    monitor.registerRecoveryCallback(0, [&](auto, auto) {
+        ++recovery_requests;
+        return true;
+    });
+    ASSERT_TRUE(monitor.start());
+    EXPECT_TRUE(monitor.isRunning());
+    monitor.reportError(autopilot::arinc653::HealthErrorLevel::PARTITION,
+                        autopilot::arinc653::HealthErrorCode::DEADLINE_MISS,
+                        0, 0, "Runtime health monitor startup check");
+    EXPECT_TRUE(monitor.stop());
+    EXPECT_FALSE(monitor.getPartitionHealth(0).is_healthy);
+    EXPECT_EQ(recovery_requests.load(), 0U);
 }
 
 }

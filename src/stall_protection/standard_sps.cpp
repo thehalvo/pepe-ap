@@ -1098,7 +1098,7 @@ StatusCode StandardSPS::update(const AircraftState& input_state) {
 
     // DR-SP-03: Record stall protection telemetry to FDR
     if (recorded_snapshot) {
-        recorder->recordTelemetry(*recorded_snapshot, state);
+        recorder->submitTelemetry(*recorded_snapshot, state);
     }
 
     const int shaker_health = shaker_hardware_health_.load();

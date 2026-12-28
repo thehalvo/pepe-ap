@@ -1,4 +1,5 @@
 #include "control_surface_actuator_manager.h"
+#include "control_path_lock.h"
 #include "logger.h"
 #include "certification.h"
 #include <algorithm>
@@ -770,9 +771,11 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
         reference.timestamp = std::max(reference.timestamp, history.timestamp);
     }
 
-    const bool expired = permit && !permit->check();
+    bool expired = permit && !permit->check();
     {
-        std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex_);
+        auto snapshot_lock = lockWithDeadline(
+            snapshot_mutex_, permit ? permit->deadline : TimePoint::max());
+        if (!snapshot_lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
         current_commands_.swap(pending_commands_);
         current_feedback_.swap(pending_feedback_);
         feedback_time_ = availableForEachSurface(current_feedback_) ? oldest_feedback : TimePoint{};
@@ -787,8 +790,14 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
         if (reference.timestamp != TimePoint{}) {
             failover_reference_ = reference;
         }
+        // The caller's predicate can read actuator state. Never invoke it
+        // under the snapshot lock.
+        expired = expired || (permit && std::chrono::steady_clock::now() >= permit->deadline);
         if (!any_command_failed && !expired) {
             last_accepted_ = reference;
+            if (permit && permit->accepted_command_time) {
+                *permit->accepted_command_time = reference.timestamp;
+            }
         }
     }
 
@@ -1135,6 +1144,14 @@ std::optional<ControlSurfaceDeflections>
 ControlSurfaceActuatorManager::getLastAcceptedDeflections() const {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     return last_accepted_;
+}
+
+bool ControlSurfaceActuatorManager::tryGetLastAcceptedDeflections(
+    std::optional<ControlSurfaceDeflections>& result, TimePoint deadline) const {
+    auto lock = lockForControl(snapshot_mutex_, deadline);
+    if (!lock.owns_lock()) return false;
+    result = last_accepted_;
+    return true;
 }
 
 std::optional<ControlSurfaceDeflections>

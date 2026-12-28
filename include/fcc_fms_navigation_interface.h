@@ -252,10 +252,13 @@ public:
      * @param current_state Current aircraft state for validation
      * @return Status code indicating success or failure
      */
-    StatusCode processNavigationData(const AircraftState& current_state);
+    StatusCode processNavigationData(
+        const AircraftState& current_state,
+        TimePoint deadline = TimePoint::max());
 
     // Read both axes at the same instant and on the same side of a route commit.
     FCCFMSGuidanceSnapshot getGuidanceSnapshot() const;
+    bool tryGetGuidanceSnapshot(FCCFMSGuidanceSnapshot& snapshot) const;
 
     /**
      * @brief Get current lateral guidance from FMS
@@ -457,20 +460,9 @@ private:
      */
     void handleSelectedHeading(const avionics::ARINC429Word& word);
 
-    /**
-     * @brief Update lateral guidance from FMS interface
-     * @param state Current aircraft state
-     * @return Status code indicating success or failure
-     */
-    StatusCode updateLateralGuidanceFromFMS(const AircraftState& state);
-
-    /**
-     * @brief Update vertical guidance from FMS interface
-     * @param state Current aircraft state
-     * @return Status code indicating success or failure
-     */
-    StatusCode updateVerticalGuidanceFromFMS(const AircraftState& state);
-
+    void updateLateralGuidanceUnlocked(const LateralGuidanceCommand& lateral);
+    void updateVerticalGuidanceUnlocked(const AircraftState& state,
+                                        const VerticalGuidanceCommand& vertical);
     void updateFlightPlanCacheUnlocked(const FlightPlan& plan);
 
     /**
@@ -495,7 +487,7 @@ private:
     /**
      * @brief Update data status based on current state
      */
-    void updateDataStatus();
+    void updateDataStatusUnlocked();
 
     /**
      * @brief Log operation for certification evidence
@@ -513,7 +505,7 @@ private:
      * @param valid True if message was valid
      * @param latency_ms Message latency in milliseconds
      */
-    void updateReceptionStats(bool valid, double latency_ms);
+    void updateReceptionStats(bool valid, double latency_ms, TimePoint deadline = TimePoint::max());
 
     // Configuration
     Config config_;
@@ -557,6 +549,7 @@ private:
     FCCVerticalGuidance vertical_guidance_;
     FCCFlightPlanData flight_plan_data_;
     std::vector<FCCNavigationWaypoint> waypoint_cache_;
+    FlightPlan plan_snapshot_;
 
     // Reception statistics
     FCCFMSReceptionStats reception_stats_;
@@ -569,6 +562,7 @@ private:
     std::function<void(const std::string&)> alert_callback_;
 
     // Thread safety
+    mutable std::mutex navigation_processing_mutex_;
     mutable std::mutex data_mutex_;
     mutable std::mutex stats_mutex_;
     mutable std::mutex callback_mutex_;

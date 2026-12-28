@@ -189,7 +189,7 @@ public:
      * @brief Check if hardware is healthy
      * @return true if hardware is operating normally
      */
-    bool isHardwareHealthy() const;
+    bool isHardwareHealthy(TimePoint deadline = TimePoint::max()) const;
 
     bool hasIndependentPhysicalActuators() const;
     
@@ -263,7 +263,7 @@ public:
     bool getLastSensorData(SensorData& sensor_data,
                            uint64_t& input_sequence) const;
 
-    CrossChannelData getCrossChannelData() const;
+    CrossChannelData getCrossChannelData(TimePoint deadline = TimePoint::max()) const;
 
     void reportHardwareFault();
     
@@ -275,11 +275,13 @@ public:
 
 private:
     friend class MultiFCCHardwareArchitecture;
+    bool applyTargets(Feet altitude, Degrees heading, double vertical_speed, TimePoint deadline);
     ControlCommands processChannelInput(const SensorData& channel_data,
                                         AutopilotMode mode,
                                         const FMSGuidanceTargets& guidance,
                                         uint64_t input_sequence,
-                                        const SensorData* publication);
+                                        const SensorData* publication,
+                                        TimePoint deadline = TimePoint::max());
 
     /**
      * @brief Monitor hardware health
@@ -413,7 +415,8 @@ public:
      * @param instance_id Instance ID
      * @return Pointer to FCC hardware instance
      */
-    std::shared_ptr<FCCHardwareInstance> getInstance(int instance_id);
+    std::shared_ptr<FCCHardwareInstance> getInstance(
+        int instance_id, TimePoint deadline = TimePoint::max());
     
     /**
      * @brief Get all healthy FCC instances
@@ -429,7 +432,7 @@ public:
 
     uint32_t getHealthyChannelMask() const;
 
-    std::array<TimePoint, 2> getDuplexFailureTimes();
+    std::array<TimePoint, 2> getDuplexFailureTimes(TimePoint deadline = TimePoint::max());
     
     /**
      * @brief Check if the system meets minimum redundancy requirements
@@ -487,7 +490,10 @@ private:
                                        AutopilotMode mode,
                                        const FMSGuidanceTargets& guidance,
                                        const SensorData* publication,
-                                       uint32_t allowed_channels);
+                                       uint32_t allowed_channels,
+                                       TimePoint deadline = TimePoint::max());
+    bool setTargetsUnlocked(Feet altitude, Degrees heading, double vertical_speed,
+                            TimePoint deadline = TimePoint::max());
 
     /**
      * @brief Perform voting on control commands from all instances
@@ -521,10 +527,12 @@ private:
     StatusCode performCrossChannelDataExchangeUnlocked(
         const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances,
         std::vector<int>* verified_channel_ids = nullptr,
-        std::vector<CrossChannelData>* verified_channel_data = nullptr);
+        std::vector<CrossChannelData>* verified_channel_data = nullptr,
+        TimePoint deadline = TimePoint::max());
 
     StatusCode synchronizeAllInstancesUnlocked(
-        const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances);
+        const std::vector<std::shared_ptr<FCCHardwareInstance>>& healthy_instances,
+        TimePoint deadline = TimePoint::max());
     StatusCode shutDownChannels();
 
     enum class RunState { UNINITIALIZED, READY, STARTING, ACTIVE, STOPPING, STOPPED };
@@ -550,6 +558,18 @@ private:
     
     // Voting and fault detection
     std::unique_ptr<class ByzantineFaultTolerantVoter> voter_;
+
+    // The architecture lock protects these buffers for the duration of a vote.
+    struct VoteWorkspace {
+        std::vector<ControlCommands> commands;
+        std::vector<int> healthy_ids;
+        std::vector<std::shared_ptr<FCCHardwareInstance>> healthy_instances;
+        std::vector<int> exchanged_ids;
+        std::vector<CrossChannelData> exchanged_data;
+        std::vector<CrossChannelData> sent_data;
+        std::vector<ControlCommands> vote_commands;
+        std::vector<int> vote_ids;
+    } workspace_;
 
     // The local control law can corroborate one response but cannot issue a vote.
     std::unique_ptr<FCCChannel> command_reference_channel_;

@@ -209,6 +209,40 @@ TEST_F(FCCSafeStateMonitorTest, CheckEntryConditions_PersistentDisagreement) {
     EXPECT_EQ(condition, SafeStateEntryCondition::CROSS_CHANNEL_PERSISTENT_DISAGREEMENT);
 }
 
+TEST_F(FCCSafeStateMonitorTest, ControlHealthCountsOnlyDistinctChannels) {
+    RecordProperty("requirements", "CR-PT-01 SR-FCC-09");
+    monitor_->updateChannelStatus(0, createChannelStatus(0, 50.0, false));
+    monitor_->updateExternalPartitionHealth(20, 0, false, "Partition unavailable");
+    monitor_->updateExternalPartitionHealth(21, 0, false, "Repeated report");
+    EXPECT_EQ(monitor_->getFailedChannelCount(), 1);
+    EXPECT_EQ(monitor_->getHealthyChannelMask(), 6U);
+    EXPECT_EQ(monitor_->checkEntryConditions(), SafeStateEntryCondition::NONE);
+    monitor_->updateExternalPartitionHealth(22, 1, false, "Second channel unavailable");
+    EXPECT_EQ(monitor_->getHealthyChannelMask(), 4U);
+    EXPECT_EQ(monitor_->checkEntryConditions(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+    monitor_->clearExternalHealthState();
+    EXPECT_EQ(monitor_->getFailedChannelCount(), 0);
+    EXPECT_EQ(monitor_->getHealthyChannelMask(), 6U);
+}
+
+TEST_F(FCCSafeStateMonitorTest, FailedAssessmentDoesNotPublishAnAllClear) {
+    RecordProperty("requirements", "CR-PT-01 CR-PT-04 SR-FCC-09");
+    monitor_->updateExternalPartitionHealth(20, 0, false, "First channel unavailable");
+    monitor_->updateExternalPartitionHealth(21, 1, false, "Second channel unavailable");
+    std::vector<ChannelFailureStatus> statuses;
+    auto condition = SafeStateEntryCondition::CONTROL_PATH_FAILURE;
+    EXPECT_FALSE(monitor_->assessEntry(std::chrono::steady_clock::now(), condition, statuses));
+    EXPECT_EQ(condition, SafeStateEntryCondition::CONTROL_PATH_FAILURE);
+    EXPECT_TRUE(statuses.empty());
+    ASSERT_TRUE(monitor_->assessEntry(std::chrono::steady_clock::now() + std::chrono::seconds(1),
+                                     condition, statuses));
+    EXPECT_EQ(condition, SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
+    ASSERT_EQ(statuses.size(), 3U);
+    EXPECT_TRUE(statuses[0].is_failed);
+    EXPECT_TRUE(statuses[1].is_failed);
+    EXPECT_FALSE(statuses[2].is_failed);
+}
+
 TEST_F(FCCSafeStateMonitorTest, GetChannelStatuses) {
     auto status0 = createChannelStatus(0, 100.0, false);
     auto status1 = createChannelStatus(1, 50.0, false);

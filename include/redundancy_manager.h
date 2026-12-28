@@ -370,7 +370,7 @@ private:
 
     // Channel identification
     int channel_id_;
-    ChannelStatus status_;
+    std::atomic<ChannelStatus> status_;
     std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     FCCPhysicalChannelConfiguration physical_config_;
     
@@ -669,10 +669,14 @@ public:
 
 private:
     friend class FlightControlComputer;
+    int sampleChannelHealth(std::array<ChannelHealth, 4>& health, TimePoint deadline) const;
+    ChannelHealth channelHealthUnlocked(int channel_id) const;
     FCCChannelVote processControlVote(const SensorData& sensor_data,
                                       AutopilotMode mode,
                                       const FMSGuidanceTargets& guidance,
-                                      uint32_t allowed_channels);
+                                      uint32_t allowed_channels,
+                                      TimePoint deadline,
+                                      bool apply_targets);
 
     /**
      * @brief Cross-check control commands from different channels
@@ -853,11 +857,14 @@ private:
     // Managed redundant channels
     std::shared_ptr<const AircraftConfiguration> aircraft_config_;
     std::vector<std::unique_ptr<FCCChannel>> channels_;
+    std::vector<ControlCommands> vote_commands_;
+    std::vector<int> vote_channels_;
+    std::vector<CrossChannelData> vote_data_;
     std::atomic<uint32_t> isolated_hardware_channels_{0U};
     int num_channels_;
     
     // System status
-    bool normal_operation_;
+    std::atomic<bool> normal_operation_;
     int last_reported_active_count_ = -1;
     int active_channel_id_;
     

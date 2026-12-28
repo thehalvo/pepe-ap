@@ -1,4 +1,5 @@
 #include "fcc_safe_state.h"
+#include "control_path_lock.h"
 #include "subsystem_errors.h"
 #include <algorithm>
 #include <cmath>
@@ -31,7 +32,7 @@ StatusCode FCCSafeStateMonitor::initialize(int num_channels) {
 
     num_channels_ = num_channels;
     channel_statuses_.resize(num_channels);
-    watchdog_timeouts_.resize(num_channels, false);
+    watchdog_timeouts_.store(0U, std::memory_order_release);
 
     // Initialize channel statuses to healthy
     for (int i = 0; i < num_channels; ++i) {
@@ -41,6 +42,7 @@ StatusCode FCCSafeStateMonitor::initialize(int num_channels) {
         channel_statuses_[i].health_percentage = 100.0;
     }
 
+    disagreement_history_.reserve(MAX_DISAGREEMENT_HISTORY + 1);
     disagreement_history_.clear();
     all_sensors_failed_ = false;
     timing_violation_ = false;
@@ -54,7 +56,19 @@ StatusCode FCCSafeStateMonitor::initialize(int num_channels) {
 
 void FCCSafeStateMonitor::updateChannelStatus(int channel_id, const ChannelFailureStatus& status) {
     std::lock_guard<std::mutex> lock(mutex_);
+    updateChannelStatusUnlocked(channel_id, status);
+}
 
+uint32_t FCCSafeStateMonitor::assessSoftwareChannels(
+    const std::array<ChannelFailureStatus, 4>& statuses, int count, TimePoint deadline) {
+    auto lock = lockForControl(mutex_, deadline);
+    if (!lock.owns_lock() || count != num_channels_) return 0U;
+    for (int id = 0; id < count; ++id) updateChannelStatusUnlocked(id, statuses[id]);
+    return channelHealthUnlocked().healthy_mask;
+}
+
+void FCCSafeStateMonitor::updateChannelStatusUnlocked(
+    int channel_id, const ChannelFailureStatus& status) {
     if (channel_id < 0 || channel_id >= num_channels_) {
         return;
     }
@@ -77,8 +91,9 @@ void FCCSafeStateMonitor::updateChannelStatus(int channel_id, const ChannelFailu
 }
 
 uint32_t FCCSafeStateMonitor::assessHardwareChannels(
-    uint32_t healthy_boards, std::optional<uint32_t> voter_exclusions) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    uint32_t healthy_boards, std::optional<uint32_t> voter_exclusions, TimePoint deadline) {
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (!lock.owns_lock()) return 0U;
     const uint32_t configured = (uint32_t{1} << num_channels_) - 1U;
     const uint32_t usable = configured & healthy_boards & ~voter_exclusions.value_or(0U);
     uint32_t eligible = external_module_failed_ ? 0U : usable;
@@ -197,29 +212,57 @@ std::vector<ChannelFailureStatus> FCCSafeStateMonitor::getChannelStatusesUnlocke
     return merged_statuses;
 }
 
+FCCSafeStateMonitor::ChannelHealthSummary FCCSafeStateMonitor::channelHealthUnlocked() const {
+    // Count each channel once, without copying diagnostic strings on a control release.
+    uint32_t failed = external_module_failed_ ? (uint32_t{1} << num_channels_) - 1U : 0U;
+    uint32_t degraded = 0U;
+    const auto include = [&](const ChannelFailureStatus& status) {
+        const uint32_t bit = uint32_t{1} << status.channel_id;
+        if (status.is_failed) failed |= bit;
+        if (status.is_degraded) degraded |= bit;
+    };
+    for (const auto& status : channel_statuses_) include(status);
+    for (const auto& entry : external_partition_health_) include(entry.second.status);
+
+    ChannelHealthSummary summary;
+    for (int id = 0; id < num_channels_; ++id) {
+        const uint32_t bit = uint32_t{1} << id;
+        if (failed & bit) ++summary.failed;
+        else if (degraded & bit) ++summary.degraded;
+        else summary.healthy_mask |= bit;
+    }
+    return summary;
+}
+
+uint32_t FCCSafeStateMonitor::getHealthyChannelMask() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return channelHealthUnlocked().healthy_mask;
+}
+
 SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditions() {
     std::lock_guard<std::mutex> lock(mutex_);
+    return checkEntryConditionsUnlocked();
+}
 
+bool FCCSafeStateMonitor::assessEntry(
+    TimePoint deadline, SafeStateEntryCondition& condition,
+    std::vector<ChannelFailureStatus>& statuses) const {
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (!lock.owns_lock()) return false;
+    const auto observed = checkEntryConditionsUnlocked();
+    if (observed != SafeStateEntryCondition::NONE) condition = observed;
+    if (condition != SafeStateEntryCondition::NONE) statuses = getChannelStatusesUnlocked();
+    return true;
+}
+
+SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditionsUnlocked() const {
     if (external_module_power_failure_) {
         return SafeStateEntryCondition::POWER_CRITICAL_FAILURE;
     }
 
-    const auto merged_statuses = getChannelStatusesUnlocked();
-
-    // Check for multiple channel failures - highest priority
-    int failed_count = 0;
-    int degraded_count = 0;
-
-    for (const auto& status : merged_statuses) {
-        if (status.is_failed) {
-            failed_count++;
-        } else if (status.is_degraded) {
-            degraded_count++;
-        }
-    }
-
+    const auto health = channelHealthUnlocked();
     // Multiple channel failure: 2+ channels failed
-    if (failed_count >= 2) {
+    if (health.failed >= 2) {
         return SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE;
     }
 
@@ -228,7 +271,7 @@ SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditions() {
     }
 
     // All channels degraded (but not failed)
-    if (failed_count == 0 && degraded_count == num_channels_) {
+    if (health.failed == 0 && health.degraded == num_channels_) {
         return SafeStateEntryCondition::ALL_CHANNELS_DEGRADED;
     }
 
@@ -238,14 +281,8 @@ SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditions() {
     }
 
     // Check for watchdog timeouts on all channels
-    bool all_watchdog_timeout = true;
-    for (bool timeout : watchdog_timeouts_) {
-        if (!timeout) {
-            all_watchdog_timeout = false;
-            break;
-        }
-    }
-    if (all_watchdog_timeout && !watchdog_timeouts_.empty()) {
+    const auto configured = (uint32_t{1} << num_channels_) - 1U;
+    if (configured && (watchdog_timeouts_.load(std::memory_order_acquire) & configured) == configured) {
         return SafeStateEntryCondition::WATCHDOG_TIMEOUT;
     }
 
@@ -260,25 +297,13 @@ SafeStateEntryCondition FCCSafeStateMonitor::checkEntryConditions() {
 int FCCSafeStateMonitor::getFailedChannelCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    int count = 0;
-    for (const auto& status : getChannelStatusesUnlocked()) {
-        if (status.is_failed) {
-            count++;
-        }
-    }
-    return count;
+    return channelHealthUnlocked().failed;
 }
 
 int FCCSafeStateMonitor::getHealthyChannelCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
-
-    int count = 0;
-    for (const auto& status : getChannelStatusesUnlocked()) {
-        if (!status.is_failed && !status.is_degraded) {
-            count++;
-        }
-    }
-    return count;
+    const auto health = channelHealthUnlocked();
+    return num_channels_ - health.failed - health.degraded;
 }
 
 bool FCCSafeStateMonitor::areAllChannelsDegraded() const {
@@ -342,19 +367,15 @@ void FCCSafeStateMonitor::notifySensorFailure(const std::string& sensor_type, bo
 }
 
 void FCCSafeStateMonitor::notifyWatchdogTimeout(int channel_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
     if (channel_id == -1) {
-        // All channels timed out
-        std::fill(watchdog_timeouts_.begin(), watchdog_timeouts_.end(), true);
-    } else if (channel_id >= 0 && channel_id < static_cast<int>(watchdog_timeouts_.size())) {
-        watchdog_timeouts_[channel_id] = true;
+        watchdog_timeouts_.store(UINT32_MAX, std::memory_order_release);
+    } else if (channel_id >= 0 && channel_id < 4) {
+        watchdog_timeouts_.fetch_or(uint32_t{1} << channel_id, std::memory_order_release);
     }
 }
 
 void FCCSafeStateMonitor::notifyTimingViolation() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    timing_violation_ = true;
+    timing_violation_.store(true, std::memory_order_release);
 }
 
 std::vector<ChannelFailureStatus> FCCSafeStateMonitor::getChannelStatuses() const {
@@ -372,7 +393,7 @@ void FCCSafeStateMonitor::reset() {
         status.failure_reason.clear();
     }
 
-    std::fill(watchdog_timeouts_.begin(), watchdog_timeouts_.end(), false);
+    watchdog_timeouts_.store(0U, std::memory_order_release);
     disagreement_history_.clear();
     all_sensors_failed_ = false;
     timing_violation_ = false;

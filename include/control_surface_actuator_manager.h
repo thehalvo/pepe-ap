@@ -219,6 +219,8 @@ public:
 
     // The last complete frame accepted on at least one path per configured surface.
     std::optional<ControlSurfaceDeflections> getLastAcceptedDeflections() const;
+    bool tryGetLastAcceptedDeflections(std::optional<ControlSurfaceDeflections>& result,
+                                       TimePoint deadline) const;
 
     // Includes partial deliveries for limiting the next transfer of authority only.
     std::optional<ControlSurfaceDeflections> getFailoverReference() const;
@@ -228,10 +230,13 @@ public:
     StatusCode trySendCommands(const ControlSurfaceDeflections& deflections,
                                bool failover,
                                const ControlSurfaceDeflections* last_accepted,
-                               const Permit& permit) {
+                               const Permit& permit,
+                               TimePoint* accepted_command_time = nullptr,
+                               TimePoint deadline = TimePoint::max()) {
+        if (accepted_command_time) *accepted_command_time = TimePoint{};
         SendPermit guard{&permit, [](const void* context) {
             return static_cast<bool>((*static_cast<const Permit*>(context))());
-        }};
+        }, accepted_command_time, deadline};
         return sendCommandsInternal(deflections, failover, last_accepted, &guard);
     }
 
@@ -350,10 +355,14 @@ private:
     struct SendPermit {
         const void* context;
         bool (*predicate)(const void*);
+        TimePoint* accepted_command_time;
+        TimePoint deadline;
         bool revoked = false;
 
         bool check() {
-            if (!revoked) revoked = !predicate(context);
+            if (!revoked) {
+                revoked = std::chrono::steady_clock::now() >= deadline || !predicate(context);
+            }
             return !revoked;
         }
     };

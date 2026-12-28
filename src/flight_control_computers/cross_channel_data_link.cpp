@@ -1,4 +1,5 @@
 #include "cross_channel_data_link.h"
+#include "control_path_lock.h"
 #include "protection_command_arbiter.h"
 #include <algorithm>
 #include <array>
@@ -149,9 +150,8 @@ uint32_t nextMessageId() {
     return value;
 }
 
-uint32_t calculateMessageCrc(const CrossChannelMessage& message) {
-    std::vector<uint8_t> bytes;
-    bytes.reserve(24U + message.payload.size());
+uint32_t calculateMessageCrc(const CrossChannelMessage& message, std::vector<uint8_t>& bytes) {
+    bytes.clear();
     appendU32(bytes, message.header.message_id);
     appendU32(bytes, message.header.source_channel);
     appendU32(bytes, message.header.destination_channel);
@@ -196,7 +196,7 @@ bool encodeMessage(const CrossChannelMessage& message,
 }
 
 bool decodeMessage(const uint8_t* frame, size_t frame_size,
-                   CrossChannelMessage& message) {
+                   CrossChannelMessage& message, std::vector<uint8_t>& crc_bytes) {
     if (frame == nullptr || frame_size < FRAME_HEADER_SIZE ||
         frame_size > MAX_FRAME_SIZE) return false;
 
@@ -226,7 +226,6 @@ bool decodeMessage(const uint8_t* frame, size_t frame_size,
         type > static_cast<uint8_t>(CrossChannelMessageType::TEST_MESSAGE) ||
         priority > static_cast<uint8_t>(MessagePriority::LOW)) return false;
 
-    message = CrossChannelMessage{};
     message.header.message_id = message_id;
     message.header.source_channel = source;
     message.header.destination_channel = destination;
@@ -237,7 +236,7 @@ bool decodeMessage(const uint8_t* frame, size_t frame_size,
     message.header.crc32 = crc;
     message.header.timestamp = std::chrono::steady_clock::now();
     message.payload.assign(frame + FRAME_HEADER_SIZE, frame + frame_size);
-    return validMessageHeader(message) && calculateMessageCrc(message) == crc;
+    return validMessageHeader(message) && calculateMessageCrc(message, crc_bytes) == crc;
 }
 
 bool parseIPv4(const std::string& address, uint16_t port, sockaddr_in& endpoint) {
@@ -297,8 +296,40 @@ struct CrossChannelDataLink::TransportState {
         bool faulted = false;
     };
 
+    void prepare(size_t capacity) {
+        queue.resize(capacity);
+        for (auto& slot : queue) slot.payload.reserve(MAX_FRAME_PAYLOAD);
+        inbound.payload.reserve(MAX_FRAME_PAYLOAD);
+        outbound.payload.reserve(MAX_FRAME_PAYLOAD);
+        frame.reserve(MAX_FRAME_SIZE);
+        crc_bytes.reserve(MAX_FRAME_SIZE);
+    }
+
+    // Keep the order and capacity of all retained slots, including other peers.
+    template<class Predicate>
+    void discardIf(Predicate discard) {
+        size_t kept = 0;
+        for (size_t i = 0; i < queue_size; ++i) {
+            if (discard(queue[i])) continue;
+            if (kept != i) std::swap(queue[kept], queue[i]);
+            ++kept;
+        }
+        queue_size = kept;
+    }
+
+    void popFront() {
+        std::rotate(queue.begin(), queue.begin() + 1, queue.begin() + queue_size);
+        --queue_size;
+    }
+
     int udp_descriptor = -1;
     std::map<int, Peer> peers;
+    std::vector<CrossChannelMessage> queue;
+    size_t queue_size = 0;
+    CrossChannelMessage inbound;
+    CrossChannelMessage outbound;
+    std::vector<uint8_t> frame;
+    std::vector<uint8_t> crc_bytes;
 };
 
 CrossChannelDataLink::CrossChannelDataLink(
@@ -313,9 +344,7 @@ CrossChannelDataLink::CrossChannelDataLink(
 
 CrossChannelDataLink::~CrossChannelDataLink() {
     running_.store(false, std::memory_order_release);
-    std::lock_guard<std::mutex> receive_lock(transport_receive_mutex_);
-    std::lock_guard<std::mutex> send_lock(transport_send_mutex_);
-    std::lock_guard<std::mutex> topology_lock(topology_mutex_);
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     if (transport_state_) {
         for (auto& item : transport_state_->peers) {
             if (item.second.owns_descriptor && item.second.descriptor >= 0) {
@@ -329,6 +358,7 @@ CrossChannelDataLink::~CrossChannelDataLink() {
 }
 
 StatusCode CrossChannelDataLink::initialize() {
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     if (channel_id_ < 0 || config_.incoming_queue_capacity == 0 ||
         config_.incoming_queue_capacity > 1024 ||
         !std::isfinite(config_.timeout_ms) || config_.timeout_ms < 0.0 ||
@@ -369,6 +399,7 @@ StatusCode CrossChannelDataLink::initialize() {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
+    transport_state_->prepare(config_.incoming_queue_capacity);
     if (config_.transport == CrossChannelTransport::UDP_DATAGRAM) {
         sockaddr_in local_endpoint{};
         if (!parseIPv4(config_.bind_address, config_.bind_port, local_endpoint)) {
@@ -397,8 +428,7 @@ StatusCode CrossChannelDataLink::connect(int remote_channel_id) {
         return StatusCode::ERROR_NOT_SUPPORTED;
     }
 
-    std::lock_guard<std::mutex> send_lock(transport_send_mutex_);
-    std::lock_guard<std::mutex> topology_lock(topology_mutex_);
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     if (transport_state_->peers.find(remote_channel_id) != transport_state_->peers.end()) {
         return std::find(connected_channels_.begin(), connected_channels_.end(),
                          remote_channel_id) != connected_channels_.end()
@@ -444,10 +474,7 @@ StatusCode CrossChannelDataLink::connect(int remote_channel_id) {
 
     transport_state_->peers.emplace(remote_channel_id, std::move(peer));
     connected_channels_.push_back(remote_channel_id);
-    {
-        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
-        link_metrics_.try_emplace(remote_channel_id, LinkQualityMetrics{});
-    }
+    link_metrics_.try_emplace(remote_channel_id, LinkQualityMetrics{});
     return StatusCode::SUCCESS;
 }
 
@@ -462,8 +489,7 @@ StatusCode CrossChannelDataLink::connectSimulationPeer(
         return StatusCode::ERROR_NOT_SUPPORTED;
     }
 
-    std::scoped_lock send_lock(transport_send_mutex_, remote_link.transport_send_mutex_);
-    std::scoped_lock topology_lock(topology_mutex_, remote_link.topology_mutex_);
+    std::scoped_lock lock(transport_mutex_, remote_link.transport_mutex_);
     if (transport_state_->peers.count(remote_link.channel_id_) != 0U ||
         remote_link.transport_state_->peers.count(channel_id_) != 0U) {
         return StatusCode::ERROR_ALREADY_EXISTS;
@@ -495,70 +521,72 @@ StatusCode CrossChannelDataLink::connectSimulationPeer(
     remote_link.transport_state_->peers.emplace(channel_id_, std::move(remote_peer));
     connected_channels_.push_back(remote_link.channel_id_);
     remote_link.connected_channels_.push_back(channel_id_);
-    {
-        std::scoped_lock metrics_lock(metrics_mutex_, remote_link.metrics_mutex_);
-        link_metrics_.try_emplace(remote_link.channel_id_, LinkQualityMetrics{});
-        remote_link.link_metrics_.try_emplace(channel_id_, LinkQualityMetrics{});
-    }
+    link_metrics_.try_emplace(remote_link.channel_id_, LinkQualityMetrics{});
+    remote_link.link_metrics_.try_emplace(channel_id_, LinkQualityMetrics{});
     return StatusCode::SUCCESS;
 }
 
 StatusCode CrossChannelDataLink::disconnect(int remote_channel_id) {
-    std::lock_guard<std::mutex> receive_lock(transport_receive_mutex_);
-    std::lock_guard<std::mutex> send_lock(transport_send_mutex_);
-    {
-        std::lock_guard<std::mutex> topology_lock(topology_mutex_);
-        auto peer = transport_state_->peers.find(remote_channel_id);
-        if (peer == transport_state_->peers.end()) return StatusCode::ERROR_NOT_FOUND;
-        if (peer->second.owns_descriptor && peer->second.descriptor >= 0) {
-            close(peer->second.descriptor);
-        }
-        transport_state_->peers.erase(peer);
-        connected_channels_.erase(
-            std::remove(connected_channels_.begin(), connected_channels_.end(), remote_channel_id),
-            connected_channels_.end());
+    std::lock_guard<std::mutex> lock(transport_mutex_);
+    auto peer = transport_state_->peers.find(remote_channel_id);
+    if (peer == transport_state_->peers.end()) return StatusCode::ERROR_NOT_FOUND;
+    if (peer->second.owns_descriptor && peer->second.descriptor >= 0) {
+        close(peer->second.descriptor);
     }
-    {
-        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
-        link_metrics_.erase(remote_channel_id);
-    }
-    {
-        std::lock_guard<std::mutex> queue_lock(queue_mutex_);
-        std::queue<CrossChannelMessage> retained;
-        while (!incoming_queue_.empty()) {
-            CrossChannelMessage queued = std::move(incoming_queue_.front());
-            incoming_queue_.pop();
-            if (static_cast<int>(queued.header.source_channel) != remote_channel_id) {
-                retained.push(std::move(queued));
-            }
-        }
-        incoming_queue_ = std::move(retained);
-    }
+    transport_state_->peers.erase(peer);
+    connected_channels_.erase(
+        std::remove(connected_channels_.begin(), connected_channels_.end(), remote_channel_id),
+        connected_channels_.end());
+    link_metrics_.erase(remote_channel_id);
+    transport_state_->discardIf([&](const auto& queued) {
+        return static_cast<int>(queued.header.source_channel) == remote_channel_id;
+    });
     return StatusCode::SUCCESS;
 }
 
 StatusCode CrossChannelDataLink::sendCrossChannelData(
-    const CrossChannelData& data, int destination_channel, MessagePriority priority) {
+    const CrossChannelData& data, int destination_channel, MessagePriority priority,
+    TimePoint deadline) {
     if (destination_channel < 0 || destination_channel == channel_id_) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    if (!peerIsConfigured(destination_channel)) return StatusCode::ERROR_NOT_FOUND;
-
-    CrossChannelMessage message;
-    message.header.message_id = nextMessageId();
-    message.header.source_channel = static_cast<uint32_t>(channel_id_);
+    auto lock = lockWithDeadline(transport_mutex_, deadline);
+    if (!lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
+    if (!running_) return StatusCode::ERROR_NOT_INITIALIZED;
+    auto& message = transport_state_->outbound;
+    message.header = {};
     message.header.destination_channel = static_cast<uint32_t>(destination_channel);
     message.header.message_type = CrossChannelMessageType::CONTROL_COMMANDS;
     message.header.priority = priority;
-    message.header.sequence_number = sequence_number_.fetch_add(1, std::memory_order_relaxed);
-    message.header.timestamp = std::chrono::steady_clock::now();
-    message.payload = serializeCrossChannelData(data);
-    if (encryption_enabled_) {
-        message.payload = encryptPayload(message.payload);
+    serializeCrossChannelData(data, message.payload);
+    if (encryption_enabled_) message.payload = encryptPayload(message.payload);
+    return sendUnlocked(message, deadline);
+}
+
+StatusCode CrossChannelDataLink::takeControlDataUnlocked(
+    int source_channel, CrossChannelData& data) {
+    auto& state = *transport_state_;
+    const auto matches = [source_channel](const CrossChannelMessage& message) {
+        return message.header.message_type == CrossChannelMessageType::CONTROL_COMMANDS &&
+            (source_channel < 0 || static_cast<int>(message.header.source_channel) == source_channel);
+    };
+    const CrossChannelMessage* selected = nullptr;
+    for (size_t i = 0; i < state.queue_size; ++i) {
+        const auto& candidate = state.queue[i];
+        if (!matches(candidate)) continue;
+        if (!selected || (source_channel >= 0
+                ? sequenceIsNewer(candidate.header.sequence_number, selected->header.sequence_number)
+                : candidate.header.timestamp > selected->header.timestamp)) {
+            selected = &candidate;
+        }
     }
-    message.header.payload_size = static_cast<uint32_t>(message.payload.size());
-    message.header.crc32 = calculateCRC32(message);
-    return sendMessage(message);
+    if (!selected) return StatusCode::ERROR_TIMEOUT;
+    const bool valid = encryption_enabled_
+        ? deserializeCrossChannelData(decryptPayload(selected->payload), data)
+        : deserializeCrossChannelData(selected->payload, data);
+    if (!valid) recordPeerError(link_metrics_, static_cast<int>(selected->header.source_channel));
+    state.discardIf(matches);
+    return valid ? StatusCode::SUCCESS : StatusCode::ERROR_INVALID_STATE;
 }
 
 StatusCode CrossChannelDataLink::receiveCrossChannelData(
@@ -573,43 +601,11 @@ StatusCode CrossChannelDataLink::receiveCrossChannelData(
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double, std::milli>(bounded_timeout));
     do {
-        receiveTransportMessages(MAX_MESSAGES_PER_POLL);
-        CrossChannelMessage selected;
-        bool found = false;
         {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            std::queue<CrossChannelMessage> remaining;
-            while (!incoming_queue_.empty()) {
-                CrossChannelMessage message = std::move(incoming_queue_.front());
-                incoming_queue_.pop();
-                const bool source_matches = source_channel < 0 ||
-                    static_cast<int>(message.header.source_channel) == source_channel;
-                if (!found && source_matches &&
-                    message.header.message_type == CrossChannelMessageType::CONTROL_COMMANDS) {
-                    selected = std::move(message);
-                    found = true;
-                } else if (found && source_matches &&
-                           message.header.message_type ==
-                               CrossChannelMessageType::CONTROL_COMMANDS) {
-                    const bool newer = source_channel >= 0
-                        ? sequenceIsNewer(message.header.sequence_number,
-                                          selected.header.sequence_number)
-                        : message.header.timestamp > selected.header.timestamp;
-                    if (newer) selected = std::move(message);
-                } else {
-                    remaining.push(std::move(message));
-                }
-            }
-            incoming_queue_ = std::move(remaining);
-        }
-        if (found) {
-            if (encryption_enabled_) selected.payload = decryptPayload(selected.payload);
-            if (!deserializeCrossChannelData(selected.payload, data)) {
-                std::lock_guard<std::mutex> lock(metrics_mutex_);
-                recordPeerError(link_metrics_, static_cast<int>(selected.header.source_channel));
-                return StatusCode::ERROR_INVALID_STATE;
-            }
-            return StatusCode::SUCCESS;
+            std::lock_guard<std::mutex> lock(transport_mutex_);
+            receiveTransportMessagesUnlocked(TimePoint::max());
+            const auto status = takeControlDataUnlocked(source_channel, data);
+            if (status != StatusCode::ERROR_TIMEOUT) return status;
         }
         if (bounded_timeout == 0.0 || std::chrono::steady_clock::now() >= deadline) {
             return StatusCode::ERROR_TIMEOUT;
@@ -622,14 +618,19 @@ StatusCode CrossChannelDataLink::receiveCrossChannelData(
 
 StatusCode CrossChannelDataLink::receiveForVote(
     int source_channel, uint64_t input_sequence, TimePoint deadline, CrossChannelData& data) {
-    if (source_channel < 0 || input_sequence == 0) {
+    if (source_channel < 0 || source_channel == channel_id_ || input_sequence == 0) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     deadline = std::min(deadline, std::chrono::steady_clock::now() +
         std::chrono::milliseconds(static_cast<int>(MAX_RECEIVE_TIMEOUT_MS)));
     while (std::chrono::steady_clock::now() < deadline) {
+        auto lock = lockForControl(transport_mutex_, deadline);
+        if (!lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
+        if (!running_) return StatusCode::ERROR_NOT_INITIALIZED;
+        receiveTransportMessagesUnlocked(deadline);
+        if (std::chrono::steady_clock::now() >= deadline) return StatusCode::ERROR_TIMEOUT;
         CrossChannelData candidate;
-        const auto result = receiveCrossChannelData(source_channel, candidate, 0.0);
+        const auto result = takeControlDataUnlocked(source_channel, candidate);
         if (result == StatusCode::SUCCESS) {
             if (candidate.input_sequence == input_sequence) {
                 if (std::chrono::steady_clock::now() >= deadline) {
@@ -647,17 +648,16 @@ StatusCode CrossChannelDataLink::receiveForVote(
 
         // A late frame from the previous cycle cannot satisfy this vote.
         // Keep the descriptor alive while waiting for the current frame.
-        std::lock_guard<std::mutex> receive_lock(transport_receive_mutex_);
-        pollfd descriptor{-1, POLLIN, 0};
-        {
-            std::lock_guard<std::mutex> topology_lock(topology_mutex_);
-            const auto peer = transport_state_->peers.find(source_channel);
-            if (peer == transport_state_->peers.end() || peer->second.faulted) {
-                return StatusCode::ERROR_NOT_FOUND;
-            }
-            descriptor.fd = config_.transport == CrossChannelTransport::UDP_DATAGRAM
-                ? transport_state_->udp_descriptor : peer->second.descriptor;
+        const auto peer = transport_state_->peers.find(source_channel);
+        if (peer == transport_state_->peers.end() || peer->second.faulted) {
+            return StatusCode::ERROR_NOT_FOUND;
         }
+        if (config_.transport == CrossChannelTransport::SIMULATION_SOCKETPAIR) {
+            return StatusCode::ERROR_TIMEOUT;
+        }
+        pollfd descriptor{-1, POLLIN, 0};
+        descriptor.fd = config_.transport == CrossChannelTransport::UDP_DATAGRAM
+            ? transport_state_->udp_descriptor : peer->second.descriptor;
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now());
         if (remaining.count() <= 0) return StatusCode::ERROR_TIMEOUT;
@@ -672,12 +672,17 @@ StatusCode CrossChannelDataLink::receiveForVote(
 
 StatusCode CrossChannelDataLink::sendMessage(const CrossChannelMessage& message) {
     if (!running_) return StatusCode::ERROR_NOT_INITIALIZED;
-    const int destination = static_cast<int>(message.header.destination_channel);
-    if (destination < 0 || destination == channel_id_ || !peerIsConfigured(destination)) {
-        return StatusCode::ERROR_NOT_FOUND;
-    }
+    if (message.payload.size() > MAX_FRAME_PAYLOAD) return StatusCode::ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lock(transport_mutex_);
+    transport_state_->outbound = message;
+    return sendUnlocked(transport_state_->outbound, TimePoint::max());
+}
 
-    CrossChannelMessage outbound = message;
+StatusCode CrossChannelDataLink::sendUnlocked(CrossChannelMessage& outbound, TimePoint deadline) {
+    const int destination = static_cast<int>(outbound.header.destination_channel);
+    const auto peer = transport_state_->peers.find(destination);
+    if (peer == transport_state_->peers.end()) return StatusCode::ERROR_NOT_FOUND;
+    if (peer->second.faulted) return StatusCode::ERROR_HARDWARE_FAILURE;
     outbound.header.source_channel = static_cast<uint32_t>(channel_id_);
     outbound.header.payload_size = static_cast<uint32_t>(outbound.payload.size());
     if (outbound.header.message_id == 0) {
@@ -696,39 +701,21 @@ StatusCode CrossChannelDataLink::sendMessage(const CrossChannelMessage& message)
             static_cast<uint32_t>(MessagePriority::LOW)) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
-    outbound.header.crc32 = calculateCRC32(outbound);
-    std::vector<uint8_t> frame;
+    outbound.header.crc32 = calculateMessageCrc(outbound, transport_state_->crc_bytes);
+    auto& frame = transport_state_->frame;
     if (!encodeMessage(outbound, frame)) return StatusCode::ERROR_INVALID_PARAMETER;
-
-    std::lock_guard<std::mutex> send_lock(transport_send_mutex_);
-    ssize_t sent = -1;
-    int saved_errno = 0;
-    {
-        std::lock_guard<std::mutex> topology_lock(topology_mutex_);
-        auto peer = transport_state_->peers.find(destination);
-        if (peer == transport_state_->peers.end()) return StatusCode::ERROR_NOT_FOUND;
-        if (peer->second.faulted) return StatusCode::ERROR_HARDWARE_FAILURE;
-        if (config_.transport == CrossChannelTransport::UDP_DATAGRAM) {
-            sent = sendto(transport_state_->udp_descriptor, frame.data(), frame.size(),
-                          MSG_DONTWAIT,
-                          reinterpret_cast<const sockaddr*>(&peer->second.udp_endpoint),
-                          sizeof(peer->second.udp_endpoint));
-        } else {
-            sent = sendWithoutSignal(peer->second.descriptor, frame.data(), frame.size());
-        }
-        saved_errno = errno;
-        if (sent < 0 || static_cast<size_t>(sent) != frame.size()) {
-            peer->second.faulted = saved_errno != EAGAIN && saved_errno != EWOULDBLOCK &&
-                saved_errno != EINTR;
-        }
-    }
+    if (std::chrono::steady_clock::now() >= deadline) return StatusCode::ERROR_TIMEOUT;
+    const auto sent = config_.transport == CrossChannelTransport::UDP_DATAGRAM
+        ? sendto(transport_state_->udp_descriptor, frame.data(), frame.size(), MSG_DONTWAIT,
+                 reinterpret_cast<const sockaddr*>(&peer->second.udp_endpoint),
+                 sizeof(peer->second.udp_endpoint))
+        : sendWithoutSignal(peer->second.descriptor, frame.data(), frame.size());
     if (sent < 0 || static_cast<size_t>(sent) != frame.size()) {
-        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        peer->second.faulted = sent >= 0 ||
+            (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
         recordPeerError(link_metrics_, destination);
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
-
-    std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
     ++link_metrics_[destination].messages_sent;
     return StatusCode::SUCCESS;
 }
@@ -743,12 +730,13 @@ StatusCode CrossChannelDataLink::receiveMessage(
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double, std::milli>(bounded_timeout));
     do {
-        receiveTransportMessages(MAX_MESSAGES_PER_POLL);
         {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
-            if (!incoming_queue_.empty()) {
-                message = std::move(incoming_queue_.front());
-                incoming_queue_.pop();
+            std::lock_guard<std::mutex> lock(transport_mutex_);
+            receiveTransportMessagesUnlocked(TimePoint::max());
+            auto& state = *transport_state_;
+            if (state.queue_size != 0) {
+                message = state.queue.front();
+                state.popFront();
                 return StatusCode::SUCCESS;
             }
         }
@@ -774,14 +762,14 @@ StatusCode CrossChannelDataLink::broadcast(const CrossChannelMessage& message) {
 }
 
 LinkQualityMetrics CrossChannelDataLink::getLinkQuality(int remote_channel_id) const {
-    std::lock_guard<std::mutex> lock(metrics_mutex_);
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     auto it = link_metrics_.find(remote_channel_id);
     return it == link_metrics_.end() ? LinkQualityMetrics{} : it->second;
 }
 
 bool CrossChannelDataLink::isLinkHealthy(int remote_channel_id) const {
     if (!running_) return false;
-    std::lock_guard<std::mutex> lock(topology_mutex_);
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     auto peer = transport_state_->peers.find(remote_channel_id);
     if (peer == transport_state_->peers.end() || peer->second.faulted ||
         peer->second.last_valid_receive == std::chrono::steady_clock::time_point{}) {
@@ -792,16 +780,17 @@ bool CrossChannelDataLink::isLinkHealthy(int remote_channel_id) const {
 }
 
 std::vector<int> CrossChannelDataLink::getConnectedChannels() const {
-    std::lock_guard<std::mutex> lock(topology_mutex_);
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     return connected_channels_;
 }
 
 void CrossChannelDataLink::enableRedundancy(bool enable) {
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     config_.enable_redundant_paths = enable;
 }
 
 StatusCode CrossChannelDataLink::setEncryptionKey(const std::vector<uint8_t>& key) {
-    std::lock_guard<std::mutex> lock(encryption_mutex_);
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     if (key.empty()) {
         encryption_key_.clear();
         return StatusCode::SUCCESS;
@@ -817,7 +806,8 @@ bool CrossChannelDataLink::runIntegrityTest(int remote_channel_id) {
 bool CrossChannelDataLink::runIntegrityTest(CrossChannelDataLink& peer) {
     // Before the scheduler starts, the test must service both socket endpoints.
     return probePeer(peer.channel_id_, [&peer] {
-        peer.receiveTransportMessages(MAX_MESSAGES_PER_POLL);
+        std::lock_guard<std::mutex> lock(peer.transport_mutex_);
+        peer.receiveTransportMessagesUnlocked(TimePoint::max());
     });
 }
 
@@ -831,7 +821,6 @@ bool CrossChannelDataLink::probePeer(int remote_channel_id, const ServicePeer& s
     message.header.destination_channel = static_cast<uint32_t>(remote_channel_id);
     message.header.message_type = CrossChannelMessageType::TEST_MESSAGE;
     message.header.priority = MessagePriority::CRITICAL;
-    message.header.sequence_number = sequence_number_.fetch_add(1, std::memory_order_relaxed);
     message.header.timestamp = std::chrono::steady_clock::now();
     message.payload = {0x46, 0x43, 0x43, 0x54, 0x01};
     if (sendMessage(message) != StatusCode::SUCCESS) return false;
@@ -844,25 +833,18 @@ bool CrossChannelDataLink::probePeer(int remote_channel_id, const ServicePeer& s
             std::chrono::duration<double, std::milli>(timeout));
     do {
         service_peer();
-        receiveTransportMessages(MAX_MESSAGES_PER_POLL);
         bool acknowledged = false;
         {
-            std::lock_guard<std::mutex> queue_lock(queue_mutex_);
-            std::queue<CrossChannelMessage> retained;
-            while (!incoming_queue_.empty()) {
-                CrossChannelMessage queued = std::move(incoming_queue_.front());
-                incoming_queue_.pop();
+            std::lock_guard<std::mutex> lock(transport_mutex_);
+            receiveTransportMessagesUnlocked(deadline);
+            transport_state_->discardIf([&](const auto& queued) {
                 const bool match =
                     isIntegrityProbe(queued, 0x02) &&
                     queued.header.source_channel == static_cast<uint32_t>(remote_channel_id) &&
                     queued.header.message_id == challenge_id;
-                if (match) {
-                    acknowledged = true;
-                } else {
-                    retained.push(std::move(queued));
-                }
-            }
-            incoming_queue_ = std::move(retained);
+                acknowledged = acknowledged || match;
+                return match;
+            });
         }
         if (acknowledged) return true;
         if (std::chrono::steady_clock::now() < deadline) {
@@ -873,64 +855,50 @@ bool CrossChannelDataLink::probePeer(int remote_channel_id, const ServicePeer& s
 }
 
 size_t CrossChannelDataLink::getMessageQueueSize() const {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    return incoming_queue_.size();
+    std::lock_guard<std::mutex> lock(transport_mutex_);
+    return transport_state_->queue_size;
 }
 
 void CrossChannelDataLink::clearMessageQueue() {
-    std::lock_guard<std::mutex> lock(queue_mutex_);
-    incoming_queue_ = std::queue<CrossChannelMessage>{};
+    std::lock_guard<std::mutex> lock(transport_mutex_);
+    transport_state_->queue_size = 0;
 }
 
-bool CrossChannelDataLink::enqueueIncomingMessage(
+bool CrossChannelDataLink::enqueueIncomingMessageUnlocked(
     const CrossChannelMessage& message, int transport_source_channel) {
-    if (!running_ || transport_source_channel < 0 ||
-        message.header.source_channel != static_cast<uint32_t>(transport_source_channel) ||
-        message.header.destination_channel != static_cast<uint32_t>(channel_id_) ||
-        !validMessageHeader(message) ||
-        calculateCRC32(message) != message.header.crc32) {
-        std::lock_guard<std::mutex> lock(metrics_mutex_);
-        recordPeerError(link_metrics_, transport_source_channel);
-        return false;
-    }
-
+    // decodeMessage has already checked the header and checksum.
     bool payload_valid = true;
     bool carries_control_data = false;
     uint64_t input_sequence = 0;
     if (message.header.message_type == CrossChannelMessageType::CONTROL_COMMANDS) {
-        std::vector<uint8_t> payload = message.payload;
-        if (encryption_enabled_) payload = decryptPayload(payload);
         CrossChannelData decoded;
-        payload_valid = deserializeCrossChannelData(payload, decoded);
+        payload_valid = encryption_enabled_
+            ? deserializeCrossChannelData(decryptPayload(message.payload), decoded)
+            : deserializeCrossChannelData(message.payload, decoded);
         if (payload_valid) {
             carries_control_data = true;
             input_sequence = decoded.input_sequence;
         }
     }
     if (!payload_valid) {
-        std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
         recordPeerError(link_metrics_, transport_source_channel);
         return false;
     }
 
     {
-        std::lock_guard<std::mutex> topology_lock(topology_mutex_);
         auto peer = transport_state_->peers.find(transport_source_channel);
         if (peer == transport_state_->peers.end() || peer->second.faulted) {
-            std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             recordPeerError(link_metrics_, transport_source_channel);
             return false;
         }
         if (peer->second.has_received_sequence &&
             !sequenceIsNewer(message.header.sequence_number,
                              peer->second.last_received_sequence)) {
-            std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             recordPeerError(link_metrics_, transport_source_channel);
             return false;
         }
         if (carries_control_data && peer->second.has_received_input_sequence &&
             input_sequence <= peer->second.last_received_input_sequence) {
-            std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             recordPeerError(link_metrics_, transport_source_channel);
             return false;
         }
@@ -944,41 +912,36 @@ bool CrossChannelDataLink::enqueueIncomingMessage(
     }
 
     if (!isIntegrityProbe(message, 0x01)) {
-        std::lock_guard<std::mutex> lock(queue_mutex_);
-        if (incoming_queue_.size() >= config_.incoming_queue_capacity) {
-            incoming_queue_.pop();
-            std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
+        auto& state = *transport_state_;
+        if (state.queue_size == state.queue.size()) {
+            state.popFront();
             recordPeerError(link_metrics_, transport_source_channel);
         }
-        incoming_queue_.push(message);
+        state.queue[state.queue_size++] = message;
     }
-    {
-        std::lock_guard<std::mutex> lock(metrics_mutex_);
-        ++link_metrics_[transport_source_channel].messages_received;
-    }
+    ++link_metrics_[transport_source_channel].messages_received;
     return true;
 }
 
-size_t CrossChannelDataLink::receiveTransportMessages(size_t maximum_messages) {
-    if (!running_ || maximum_messages == 0) return 0;
-    maximum_messages = std::min(maximum_messages, MAX_MESSAGES_PER_POLL);
-    std::lock_guard<std::mutex> receive_lock(transport_receive_mutex_);
+void CrossChannelDataLink::receiveTransportMessagesUnlocked(TimePoint deadline) {
+    if (!running_) return;
     std::array<uint8_t, MAX_FRAME_SIZE + 1U> frame{};
     size_t received_count = 0;
 
-    const auto process_packet = [this, &received_count](const uint8_t* bytes,
+    const auto process_packet = [this, &received_count, deadline](const uint8_t* bytes,
             size_t byte_count, int source_channel) {
         ++received_count;
-        CrossChannelMessage message;
-        if (!decodeMessage(bytes, byte_count, message) ||
+        auto& message = transport_state_->inbound;
+        if (source_channel < 0 ||
+            !decodeMessage(bytes, byte_count, message, transport_state_->crc_bytes) ||
             message.header.source_channel != static_cast<uint32_t>(source_channel) ||
             message.header.destination_channel != static_cast<uint32_t>(channel_id_)) {
-            std::lock_guard<std::mutex> metrics_lock(metrics_mutex_);
             recordPeerError(link_metrics_, source_channel);
             return;
         }
-        if (enqueueIncomingMessage(message, source_channel) && isIntegrityProbe(message, 0x01)) {
-            CrossChannelMessage response;
+        if (enqueueIncomingMessageUnlocked(message, source_channel) && isIntegrityProbe(message, 0x01)) {
+            auto& response = transport_state_->outbound;
+            response.header = {};
             response.header.message_id = message.header.message_id;
             response.header.source_channel = static_cast<uint32_t>(channel_id_);
             response.header.destination_channel = message.header.source_channel;
@@ -989,12 +952,13 @@ size_t CrossChannelDataLink::receiveTransportMessages(size_t maximum_messages) {
             response.header.timestamp = std::chrono::steady_clock::now();
             response.payload = message.payload;
             response.payload[4] = 0x02;
-            sendMessage(response);
+            sendUnlocked(response, deadline);
         }
     };
 
     if (transport_state_->udp_descriptor >= 0) {
-        for (size_t index = 0; index < maximum_messages; ++index) {
+        for (size_t index = 0; index < MAX_MESSAGES_PER_POLL; ++index) {
+            if (std::chrono::steady_clock::now() >= deadline) return;
             sockaddr_in source{};
             socklen_t source_size = sizeof(source);
             const ssize_t byte_count = recvfrom(
@@ -1009,7 +973,6 @@ size_t CrossChannelDataLink::receiveTransportMessages(size_t maximum_messages) {
             }
             int source_id = -1;
             {
-                std::lock_guard<std::mutex> topology_lock(topology_mutex_);
                 for (const auto& item : transport_state_->peers) {
                     if (sameEndpoint(source, item.second.udp_endpoint)) {
                         source_id = item.first;
@@ -1022,20 +985,13 @@ size_t CrossChannelDataLink::receiveTransportMessages(size_t maximum_messages) {
     }
 
     if (config_.transport != CrossChannelTransport::UDP_DATAGRAM) {
-        std::vector<std::pair<int, int>> descriptors;
-        {
-            std::lock_guard<std::mutex> topology_lock(topology_mutex_);
-            descriptors.reserve(transport_state_->peers.size());
-            for (const auto& item : transport_state_->peers) {
-                descriptors.emplace_back(item.first, item.second.descriptor);
-            }
-        }
         bool made_progress = true;
-        while (received_count < maximum_messages && made_progress) {
+        while (received_count < MAX_MESSAGES_PER_POLL && made_progress) {
             made_progress = false;
-            for (const auto& item : descriptors) {
-                if (received_count >= maximum_messages) break;
-                const ssize_t byte_count = recv(item.second, frame.data(), frame.size(),
+            for (const auto& item : transport_state_->peers) {
+                if (received_count >= MAX_MESSAGES_PER_POLL ||
+                    std::chrono::steady_clock::now() >= deadline) return;
+                const ssize_t byte_count = recv(item.second.descriptor, frame.data(), frame.size(),
                                                 MSG_DONTWAIT | MSG_TRUNC);
                 if (byte_count < 0) {
                     continue;
@@ -1045,29 +1001,17 @@ size_t CrossChannelDataLink::receiveTransportMessages(size_t maximum_messages) {
             }
         }
     }
-
-    return received_count;
 }
 
 bool CrossChannelDataLink::peerIsConfigured(int remote_channel_id) const {
     if (!running_) return false;
-    std::lock_guard<std::mutex> lock(topology_mutex_);
+    std::lock_guard<std::mutex> lock(transport_mutex_);
     return transport_state_->peers.find(remote_channel_id) !=
         transport_state_->peers.end();
 }
 
-bool CrossChannelDataLink::validateMessageIntegrity(const CrossChannelMessage& message) {
-    return validMessageHeader(message) &&
-           calculateCRC32(message) == message.header.crc32;
-}
-
-uint32_t CrossChannelDataLink::calculateCRC32(const CrossChannelMessage& message) {
-    return calculateMessageCrc(message);
-}
-
 std::vector<uint8_t> CrossChannelDataLink::encryptPayload(
     const std::vector<uint8_t>& payload) {
-    std::lock_guard<std::mutex> lock(encryption_mutex_);
     if (encryption_key_.empty()) return payload;
     std::vector<uint8_t> encrypted = payload;
     for (size_t index = 0; index < encrypted.size(); ++index) {
@@ -1101,10 +1045,9 @@ void CrossChannelDataLink::sendHeartbeat(int remote_channel_id) {
     sendMessage(message);
 }
 
-std::vector<uint8_t> CrossChannelDataLink::serializeCrossChannelData(
-    const CrossChannelData& data) {
-    std::vector<uint8_t> payload;
-    payload.reserve(384U);
+void CrossChannelDataLink::serializeCrossChannelData(
+    const CrossChannelData& data, std::vector<uint8_t>& payload) {
+    payload.clear();
     const auto add = [&payload](double value) { appendDouble(payload, value); };
     const auto add_flag = [&payload](bool value) {
         appendU8(payload, static_cast<uint8_t>(value ? 1 : 0));
@@ -1164,7 +1107,6 @@ std::vector<uint8_t> CrossChannelDataLink::serializeCrossChannelData(
     add(data.computation_time);
     add(data.cpu_load);
     add_flag(data.valid);
-    return payload;
 }
 
 bool CrossChannelDataLink::deserializeCrossChannelData(

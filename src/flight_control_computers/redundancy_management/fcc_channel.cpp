@@ -155,8 +155,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
         return ControlCommands{};
     }
 
-    SensorData channel_sensor_data = sensor_data;
-    last_sensor_data_ = channel_sensor_data;
+    last_sensor_data_ = sensor_data;
     last_input_sequence_ = input_sequence;
     has_sensor_snapshot_ = true;
 
@@ -164,7 +163,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
     auto start_time = std::chrono::steady_clock::now();
 
     // Validate sensor data
-    if (!validateSensorData(channel_sensor_data)) {
+    if (!validateSensorData(sensor_data)) {
         AP_FCC_WARNING(FCCErrors::CHANNEL_SENSOR_VALIDATION_FAILED,
                       "Sensor validation failed on channel " + 
                       std::to_string(channel_id_));
@@ -196,10 +195,10 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
             has_target_airspeed_ = true;
         }
 
-        ControlLawFlightPhase phase = control_law_manager_->determineFlightPhase(channel_sensor_data.state, mode);
+        ControlLawFlightPhase phase = control_law_manager_->determineFlightPhase(sensor_data.state, mode);
         double dt = 0.02;
         ControlCommands commands = control_law_manager_->executeAll(
-            channel_sensor_data.state, mode, phase, dt, guidance);
+            sensor_data.state, mode, phase, dt, guidance);
         
         // Validate commands
         if (!validateCommands(commands)) {
@@ -216,7 +215,7 @@ ControlCommands FCCChannel::process(const SensorData& sensor_data,
             end_time - start_time).count();
         
         // Update cross-channel data for comparison
-        updateCrossChannelData(channel_sensor_data, commands, start_time, end_time);
+        updateCrossChannelData(sensor_data, commands, start_time, end_time);
         
         // Improve health if processing was successful
         improveHealthUnlocked(1.0);
@@ -250,8 +249,7 @@ void FCCChannel::setTargets(Feet altitude, Degrees heading, double vertical_spee
 }
 
 ChannelStatus FCCChannel::getStatus() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return status_;
+    return status_.load(std::memory_order_acquire);
 }
 
 void FCCChannel::setStatus(ChannelStatus status) {
