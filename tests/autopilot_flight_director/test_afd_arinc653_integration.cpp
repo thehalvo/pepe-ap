@@ -11,6 +11,8 @@
 #include "autopilot_flight_director.h"
 #include "afd_arinc653_partition_adapter.h"
 #include <chrono>
+#include <condition_variable>
+#include <future>
 #include <thread>
 #include <memory>
 
@@ -166,6 +168,7 @@ TEST_F(AFD_ARINC653_IntegrationTest, ComplianceReportGeneration) {
     EXPECT_FALSE(report.empty());
     EXPECT_TRUE(report.find("DR-AFDM-03") != std::string::npos);
     EXPECT_TRUE(report.find("COMPLIANCE REPORT") != std::string::npos);
+    EXPECT_NE(report.find("Host MPU Enforcement: NOT CONFIGURED"), std::string::npos);
 }
 
 // Test 8: ARINC 653 certification tests
@@ -456,6 +459,9 @@ TEST_F(AFD_ARINC653_AdapterTest, ModeEngagementUpdatesCertificationMetrics) {
 
     // Partition switches should have increased
     EXPECT_GT(updated_cert.total_partition_switches, initial_switches);
+    const auto mode_health = adapter_->getPartitionHealth(AFDPartitionType::MODE_MANAGEMENT);
+    EXPECT_GT(mode_health.metrics.context_switches, 0U);
+    EXPECT_GT(mode_health.metrics.execution_time_allocated, 0U);
 }
 
 // Test 20: Compliance report contains required sections
@@ -485,6 +491,61 @@ TEST_F(AFD_ARINC653_AdapterTest, ComplianceReportContainsRequiredSections) {
     EXPECT_TRUE(report.find("PARTITION HEALTH STATUS") != std::string::npos);
     EXPECT_TRUE(report.find("DO-178C DAL B COMPLIANCE") != std::string::npos);
     EXPECT_TRUE(report.find("DR-AFDM-03") != std::string::npos);
+    EXPECT_NE(report.find("Host MPU Enforcement: NOT CONFIGURED"), std::string::npos);
+}
+
+TEST_F(AFD_ARINC653_AdapterTest, ShutdownDrainsStandalonePartitionCallbacks) {
+    AFD_ARINC653_PartitionAdapter::Configuration config;
+    config.enable_arinc653_mode = false;
+    ASSERT_EQ(adapter_->initialize(config), StatusCode::OK);
+
+    std::mutex callback_mutex;
+    std::condition_variable callback_entered;
+    std::condition_variable callback_release;
+    bool entered = false;
+    bool release = false;
+    StatusCode callback_result = StatusCode::ERROR_GENERAL;
+    StatusCode shutdown_result = StatusCode::ERROR_GENERAL;
+
+    std::thread callback_thread([&] {
+        callback_result = adapter_->executePartitioned(
+            AFDPartitionType::MODE_MANAGEMENT,
+            [&] {
+                std::unique_lock<std::mutex> lock(callback_mutex);
+                entered = true;
+                callback_entered.notify_one();
+                callback_release.wait(lock, [&] { return release; });
+                return StatusCode::OK;
+            });
+    });
+
+    {
+        std::unique_lock<std::mutex> lock(callback_mutex);
+        callback_entered.wait(lock, [&] { return entered; });
+    }
+
+    std::promise<void> shutdown_started;
+    std::promise<void> shutdown_finished;
+    auto finished = shutdown_finished.get_future();
+    std::thread shutdown_thread([&] {
+        shutdown_started.set_value();
+        shutdown_result = adapter_->shutdown();
+        shutdown_finished.set_value();
+    });
+    shutdown_started.get_future().wait();
+    EXPECT_EQ(finished.wait_for(std::chrono::milliseconds(5)),
+              std::future_status::timeout);
+
+    {
+        std::lock_guard<std::mutex> lock(callback_mutex);
+        release = true;
+    }
+    callback_release.notify_one();
+    callback_thread.join();
+    shutdown_thread.join();
+
+    EXPECT_EQ(callback_result, StatusCode::OK);
+    EXPECT_EQ(shutdown_result, StatusCode::OK);
 }
 
 } // namespace testing

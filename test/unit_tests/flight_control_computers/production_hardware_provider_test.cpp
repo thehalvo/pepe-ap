@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -27,8 +28,11 @@ public:
     }
 
     uint32_t get_unique_device_id() const override {
+        if (identity_fault) throw std::runtime_error("Device identity unavailable");
         return device_id_;
     }
+
+    bool identity_fault = false;
 
 private:
     uint32_t device_id_;
@@ -159,6 +163,9 @@ ap::FCCHardwareConfig makeChannel(int channel_id) {
     channel.sensor_source_id = channel_id == 0
         ? "SENSOR_PRIMARY"
         : "SENSOR_SECONDARY";
+    channel.physical_aoa_sensor_id = channel_id == 0 ? "LEFT_VANE" : "RIGHT_VANE";
+    channel.configuration_status_format =
+        avionics::AircraftConfigurationStatusFormat::PROJECT_V1;
     channel.externally_scheduled_control = true;
     channel.physical_resources.channel_id = channel_id;
     channel.physical_resources.processor.processor_id = "TEST_CPU_" + suffix;
@@ -244,7 +251,7 @@ ap::ProductionFCCBoardPackageFactory packageFactory(
 }
 
 TEST(ProductionHardwareProviderTest, RegistersOnlyReadyResourcesAndPreservesSensorIdentity) {
-    RecordProperty("requirements", "SR-FCC-01");
+    RecordProperty("requirements", "SR-FCC-01 CR-HW-01 CR-HW-03");
     using namespace ap;
     using autopilot::hal::platform::PlatformHALProviderRegistry;
 
@@ -270,6 +277,14 @@ TEST(ProductionHardwareProviderTest, RegistersOnlyReadyResourcesAndPreservesSens
         EXPECT_FALSE(FCCHardwareConfigurationProviderRegistry::get());
     };
     check_rejected([](auto& channels) { channels.pop_back(); });
+    check_rejected([](auto& channels) { channels[0].physical_aoa_sensor_id.clear(); });
+    check_rejected([](auto& channels) {
+        channels[1].physical_aoa_sensor_id = channels[0].physical_aoa_sensor_id;
+    });
+    check_rejected([](auto& channels) {
+        channels[1].configuration_status_format =
+            avionics::AircraftConfigurationStatusFormat::UNSPECIFIED;
+    });
     check_rejected([](auto& channels) { channels[1].cross_channel_peer_endpoints.clear(); });
     check_rejected([](auto& channels) {
         channels[0].cross_channel_peer_endpoints.front().channel_id = 0;
@@ -308,6 +323,17 @@ TEST(ProductionHardwareProviderTest, RegistersOnlyReadyResourcesAndPreservesSens
     ASSERT_EQ(channels.size(), 1U);
     EXPECT_EQ(channels[0].instance_id, 77);
 
+    const auto secondary = std::static_pointer_cast<TestPhysicalPlatformHAL>(
+        valid_state->channels[1].platform_hal);
+    secondary->identity_fault = true;
+    EXPECT_EQ(provider->createChannels(
+                  aircraft, 80.0,
+                  {"SENSOR_PRIMARY", "SENSOR_SECONDARY"}, channels),
+              StatusCode::ERROR_HARDWARE_FAILURE);
+    ASSERT_EQ(channels.size(), 1U);
+    EXPECT_EQ(channels[0].instance_id, 77);
+    secondary->identity_fault = false;
+
     EXPECT_EQ(provider->createChannels(
                   aircraft, 80.0,
                   {"SENSOR_PRIMARY", "SENSOR_SECONDARY"}, channels),
@@ -315,6 +341,10 @@ TEST(ProductionHardwareProviderTest, RegistersOnlyReadyResourcesAndPreservesSens
     ASSERT_EQ(channels.size(), 2U);
     EXPECT_EQ(channels[0].sensor_source_id, "SENSOR_PRIMARY");
     EXPECT_EQ(channels[1].sensor_source_id, "SENSOR_SECONDARY");
+    EXPECT_EQ(channels[0].physical_aoa_sensor_id, "LEFT_VANE");
+    EXPECT_EQ(channels[1].physical_aoa_sensor_id, "RIGHT_VANE");
+    EXPECT_EQ(channels[1].configuration_status_format,
+              avionics::AircraftConfigurationStatusFormat::PROJECT_V1);
     EXPECT_EQ(channels[0].update_rate_hz, 80.0);
     EXPECT_EQ(channels[0].aircraft_configuration.aircraft_id,
               "TEST_AIRCRAFT");

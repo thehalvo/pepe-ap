@@ -48,7 +48,16 @@ std::optional<ApplicationFCC> createApplicationFCC(
         result.channels.size() != result.sensor_sources.size()) {
         return fail("FCC hardware provider could not create two independent channels");
     }
-    for (auto& channel : result.channels) {
+    for (size_t index = 0; index < result.channels.size(); ++index) {
+        auto& channel = result.channels[index];
+        const auto& vane = index == 0 ? runtime_config.primary_aoa_sensor_id
+                                      : runtime_config.secondary_aoa_sensor_id;
+        if (!simulation && (vane.empty() || channel.physical_aoa_sensor_id != vane ||
+            channel.sensor_source_id != result.sensor_sources[index] ||
+            channel.configuration_status_format !=
+                avionics::AircraftConfigurationStatusFormat::PROJECT_V1)) {
+            return fail("Configured sensors do not match the board acquisition resources");
+        }
         channel.externally_scheduled_control = true;
     }
 

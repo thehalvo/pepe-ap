@@ -1,5 +1,6 @@
 #include "afdm_fcc_command_interface.h"
 #include "afdm_wire.h"
+#include "control_path_lock.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -588,7 +589,7 @@ bool AFDMFCCCommandInterface::permitsEmergencyBank(
     uint64_t authority, uint64_t sequence, Degrees bank) const {
     auto* self = const_cast<AFDMFCCCommandInterface*>(this);
     if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
-        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        auto lock = lockForControl(mutex_, TimePoint::max());
         if (!lock.owns_lock()) return false;
         self->pollTransportLocked();
         const TimePoint now = std::chrono::steady_clock::now();
@@ -789,9 +790,11 @@ StatusCode AFDMFCCCommandInterface::receiveLatestForFCC(
     return receiveOne(message, std::chrono::milliseconds(0), true, &authority, &before_receive);
 }
 
-uint64_t AFDMFCCCommandInterface::currentAuthority() const {
+uint64_t AFDMFCCCommandInterface::currentAuthority(TimePoint deadline) const {
     if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
-        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        // Both actuator workers and the status reader poll this endpoint.
+        // Allow a short read to finish, then check the wire for revocations.
+        auto lock = lockForControl(mutex_, deadline);
         if (!lock.owns_lock()) return 0U;
         if (!initialized_) return 0U;
         auto* self = const_cast<AFDMFCCCommandInterface*>(this);
@@ -1085,7 +1088,8 @@ StatusCode AFDMFCCCommandInterface::receiveOne(
 
     std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
     if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
-        if (!lock.try_lock()) {
+        lock = lockForControl(mutex_, TimePoint::max());
+        if (!lock.owns_lock()) {
             if (authority) *authority = 0U;
             return StatusCode::ERROR_TIMEOUT;
         }

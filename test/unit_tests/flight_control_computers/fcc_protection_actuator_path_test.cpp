@@ -387,6 +387,7 @@ TEST(FCCProtectionActuatorPathTest, FEPFailuresKeepFCCAndSPSActuatorDeliveryAvai
     EXPECT_TRUE(fcc->isHealthy());
     EXPECT_FALSE(fcc->isInSafeState());
 
+    // An unavailable coordinator must leave both independent computations in service.
     fcc->setFEPStallProtectionCoordinator(
         std::make_shared<FEPStallProtectionCoordinator>(fep, sps));
     const auto coordination_baseline = fcc->getActuatorDelivery().cycle_id;
@@ -402,16 +403,18 @@ TEST(FCCProtectionActuatorPathTest, FEPFailuresKeepFCCAndSPSActuatorDeliveryAvai
         ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
         second_delivery = fcc->getActuatorDelivery();
         if (second_delivery.cycle_id > coordination_baseline &&
-            second_delivery.source == FCCActuatorSource::CHANNEL_VOTE) {
+            second_delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+            fep->protect_count.load(std::memory_order_acquire) > 0) {
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     } while (std::chrono::steady_clock::now() < second_deadline);
 
     ASSERT_GT(second_delivery.cycle_id, coordination_baseline);
-    EXPECT_EQ(fep->update_count.load(std::memory_order_acquire),
+    EXPECT_EQ(second_delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_GT(fep->update_count.load(std::memory_order_acquire),
               updates_before_threshold_failure);
-    EXPECT_EQ(fep->protect_count.load(std::memory_order_acquire), 0);
+    EXPECT_GT(fep->protect_count.load(std::memory_order_acquire), 0);
     EXPECT_GT(sps->protect_count.load(std::memory_order_acquire), 1);
     EXPECT_TRUE(fcc->isHealthy());
     EXPECT_FALSE(fcc->isInSafeState());
@@ -503,6 +506,46 @@ static AircraftState createBankAndStallProtectionState(double bank_angle) {
     sensor_status.any_airspeed_valid = true;
     sensor_status.updateAggregateStatus();
     return state;
+}
+
+TEST(FCCProtectionActuatorPathTest, DualProtectionLossIncludesUpdateAndCommandFaults) {
+    RecordProperty("requirements", "CR-SYS-05 SR-FCC-09 SR-SP-06");
+    for (bool fail_at_command : {false, true}) {
+        SCOPED_TRACE(fail_at_command);
+        AircraftConfiguration config;
+        FlightControlComputer fcc(50.0);
+        ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+        auto fep = std::make_shared<ToggleUpdateFEP>(config);
+        ASSERT_EQ(fep->initialize(), StatusCode::OK);
+        fcc.setFEP(fep);
+        auto invalid_command = std::make_shared<RecordingSPS>(config);
+        auto invalid_update = std::make_shared<ToggleUpdateSPS>(config);
+        if (fail_at_command) {
+            invalid_command->emit_nonfinite = true;
+            fcc.setSPS(invalid_command);
+        } else {
+            invalid_update->fail_update = true;
+            fcc.setSPS(invalid_update);
+        }
+        ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+        auto sample = createValidProtectionSensorData();
+        sample.state.timestamp = sample.timestamp;
+        ASSERT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+        ASSERT_EQ(fcc.start(), StatusCode::OK);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        while (!fcc.isInSafeState() && std::chrono::steady_clock::now() < deadline) {
+            sample.timestamp = sample.state.timestamp = std::chrono::steady_clock::now();
+            EXPECT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_TRUE(fcc.isInSafeState());
+        EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::PROTECTION_FAILURE);
+        EXPECT_NE(fcc.getActuatorDelivery().source, FCCActuatorSource::CHANNEL_VOTE);
+        EXPECT_GT(fep->update_count.load(), 0);
+        EXPECT_EQ(invalid_update->protect_count.load(), 0U);
+        if (fail_at_command) EXPECT_GT(invalid_command->protect_count.load(), 0);
+        ASSERT_EQ(fcc.stop(), StatusCode::OK);
+    }
 }
 
 TEST(FCCProtectionActuatorPathTest, SPSUpdateFailureIsIsolatedAndReportsRecovery) {

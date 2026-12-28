@@ -466,6 +466,12 @@ public:
         const AircraftState&) const {
         return {};
     }
+
+    virtual bool tryGetThresholdsForState(
+        const AircraftState& state, StallProtectionThresholds& thresholds) const {
+        thresholds = isEnabled() ? getThresholdsForState(state) : StallProtectionThresholds{};
+        return true;
+    }
     
     /**
      * @brief Register a callback for protection coordination
@@ -739,6 +745,8 @@ public:
     ProtectionStatus getProtectionStatus() const override;
     StallProtectionThresholds getThresholdsForState(
         const AircraftState& state) const override;
+    bool tryGetThresholdsForState(
+        const AircraftState& state, StallProtectionThresholds& thresholds) const override;
     
     /**
      * @brief Register a callback for protection coordination
@@ -1681,6 +1689,8 @@ protected:
     
 private:
     friend class StandardSPSTestAccess;
+
+    StallProtectionThresholds thresholdsForStateLocked(const AircraftState& state) const;
 
     StatusCode releaseStickShaker();
     StatusCode releaseDisabledDevices(std::unique_lock<std::mutex>& lock);

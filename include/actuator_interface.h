@@ -54,6 +54,8 @@ struct ActuatorCommand {
     double force;                     // Normalized force command for actuators using normalized force control
     bool engage;                      // Engage/disengage command
     std::chrono::steady_clock::time_point timestamp;
+    // Physical drivers must discard an expired command before bus transmission.
+    TimePoint valid_until = TimePoint::max();
     
     ActuatorCommand() 
         : position(0.0), rate(0.0), force(0.0), engage(false),
@@ -146,6 +148,7 @@ struct ActuatorHardwareIdentity {
     std::string power_source_serial_number;
     std::string io_board_serial_number;
     std::string isolation_domain;
+    bool enforces_command_deadline = false;
 };
 
 /**

@@ -5,12 +5,16 @@
 #include "autopilot_flight_director.h"
 #include "arinc653_partition_manager.h"
 #include "certification.h"
+#include <array>
+#include <condition_variable>
 #include <memory>
 #include <map>
 #include <mutex>
 #include <functional>
 #include <chrono>
 #include <atomic>
+#include <thread>
+#include <vector>
 
 namespace ap {
 
@@ -461,7 +465,7 @@ private:
 
     // Current execution context
     mutable std::mutex context_mutex_;
-    ARINC653ExecutionContext current_context_;
+    std::map<std::thread::id, std::vector<ARINC653ExecutionContext>> active_contexts_;
 
     // Health monitoring
     std::map<AFDPartitionType, AFDPartitionHealthStatus> partition_health_;
@@ -476,6 +480,10 @@ private:
 
     // Thread safety
     mutable std::mutex adapter_mutex_;
+    std::condition_variable executions_finished_;
+    std::array<std::mutex, 5> partition_execution_mutexes_;
+    std::size_t active_executions_{0U};
+    bool shutting_down_{false};
 
     // Internal methods
     StatusCode createPartitions();
@@ -488,7 +496,10 @@ private:
     uint32_t calculateMessageChecksum(const void* data, size_t size) const;
     bool verifyMessageChecksum(const void* data, size_t size, uint32_t expected_checksum) const;
 
-    void updatePartitionHealth(AFDPartitionType partition_type);
+    void updatePartitionHealth(AFDPartitionType partition_type,
+                               autopilot::arinc653::SystemTime execution_time,
+                               autopilot::arinc653::SystemTime execution_budget,
+                               bool callback_failed);
     void handlePartitionFault(AFDPartitionType partition_type, uint32_t error_code);
 
     void logCertificationEvent(const std::string& event);

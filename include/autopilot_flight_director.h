@@ -200,8 +200,10 @@ struct PartitionHealthStatus {
     uint32_t partition_id;
     bool is_responsive;
     bool memory_in_bounds;
+    bool memory_usage_measured{false};
     bool cpu_time_compliant;
     bool io_rate_compliant;
+    bool io_rate_measured{false};
     std::chrono::milliseconds last_response_time;
     double cpu_utilization_percent;
     size_t current_memory_usage;
@@ -644,6 +646,11 @@ public:
                                  PartitionPrivilege required_privilege,
                                  Func&& function);
 
+    template<typename Func>
+    StatusCode executeWithinCurrentPartition(uint32_t partition_id,
+                                             PartitionPrivilege required_privilege,
+                                             Func&& function);
+
     /**
      * @brief Validate access to memory region
      * @param partition_id Requesting partition
@@ -811,6 +818,7 @@ private:
     
     // Thread-local storage for current partition context
     thread_local static PartitionContext* current_partition_context_;
+    thread_local static LogicalPartitionManager* current_partition_manager_;
     
     // Resource monitoring
     std::atomic<bool> monitoring_active_;
@@ -877,7 +885,9 @@ StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
     // Keep an isolated view for the callback so the monitor can inspect live work.
     PartitionContext invocation = context;
     PartitionContext* previous_context = current_partition_context_;
+    LogicalPartitionManager* previous_manager = current_partition_manager_;
     current_partition_context_ = &invocation;
+    current_partition_manager_ = this;
     lock.unlock();
     monitoring_cv_.notify_one();
     StatusCode result;
@@ -890,6 +900,7 @@ StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
     }
     const auto end_time = std::chrono::steady_clock::now();
     current_partition_context_ = previous_context;
+    current_partition_manager_ = previous_manager;
     lock.lock();
     context.last_execution_duration = end_time - start_time;
     context.total_cpu_time_us += std::chrono::duration_cast<std::chrono::microseconds>(
@@ -902,6 +913,7 @@ StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
     }
     if (exception) {
         context.resource_violation = true;
+        context.is_healthy = false;
         try {
             std::rethrow_exception(exception);
         } catch (const std::exception& error) {
@@ -910,12 +922,39 @@ StatusCode LogicalPartitionManager::executeInPartition(uint32_t partition_id,
             context.violation_reason = "Unknown exception during execution";
         }
         handleResourceViolation(partition_id, "EXCEPTION_VIOLATION");
-    } else if (context.total_cpu_time_us > context.resource_limits.max_cpu_time_us) {
+    } else if (std::chrono::duration_cast<std::chrono::microseconds>(
+                   context.last_execution_duration).count() >
+               context.resource_limits.max_cpu_time_us) {
         context.resource_violation = true;
+        context.is_healthy = false;
         context.violation_reason = "CPU time budget exceeded";
         handleResourceViolation(partition_id, "CPU_TIME_VIOLATION");
+        return StatusCode::ERROR_TIMING_VIOLATION;
     }
     return result;
+}
+
+template<typename Func>
+StatusCode LogicalPartitionManager::executeWithinCurrentPartition(
+    uint32_t partition_id,
+    PartitionPrivilege required_privilege,
+    Func&& function) {
+    if (current_partition_manager_ != this || !current_partition_context_ ||
+        current_partition_context_->partition_id != partition_id) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(partition_mutex_);
+        const auto it = partitions_.find(partition_id);
+        if (it == partitions_.end() || !it->second.is_healthy) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        if (it->second.current_privilege > required_privilege) {
+            return StatusCode::ERROR_ACCESS_DENIED;
+        }
+    }
+    return function();
 }
 
 /**
@@ -2551,6 +2590,10 @@ private:
     StatusCode runScheduledFlightDirectorBody();
     StatusCode runScheduledPilotInputProcessingBody();
     StatusCode runScheduledModeTransitionBody();
+    StatusCode processInputsBody(const AircraftState& state,
+                                 const ControlCommands& pilot_input);
+    StatusCode requestFlightPhaseTransitionBody(FlightPhase target_phase);
+    StatusCode updateFMSGuidanceBody(const AircraftState& state);
     StatusCode executeScheduledPartitioned(
         PartitionPrivilege required_privilege,
         AFDPartitionType arinc_partition_type,
@@ -2627,6 +2670,7 @@ private:
     static constexpr std::size_t MAX_PENDING_PILOT_INPUTS = 64U;
     std::array<PilotInputSample, MAX_PENDING_PILOT_INPUTS> scheduler_pending_pilot_inputs_{};
     std::size_t scheduler_pending_pilot_input_count_{0U};
+    std::array<bool, 7> partition_fault_handled_{};
     mutable std::mutex scheduler_registration_mutex_;
     std::mutex scheduled_state_refresh_mutex_;
     std::mutex scheduled_mode_mutex_;

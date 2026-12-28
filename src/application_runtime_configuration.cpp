@@ -98,7 +98,9 @@ ApplicationRuntimeConfiguration ApplicationRuntimeConfiguration::fromEnvironment
     }
 
     const auto* partition_setting = std::getenv("AP_ARINC653_MODE");
-    std::string arinc653_mode = partition_setting ? partition_setting : "disabled";
+    const std::string default_arinc653_mode =
+        config.hardware_mode == RuntimeHardwareMode::PRODUCTION ? "enabled" : "disabled";
+    std::string arinc653_mode = partition_setting ? partition_setting : default_arinc653_mode;
     std::transform(arinc653_mode.begin(), arinc653_mode.end(), arinc653_mode.begin(),
                    [](unsigned char character) {
                        return static_cast<char>(std::tolower(character));
@@ -201,6 +203,12 @@ bool ApplicationRuntimeConfiguration::validate(std::string& error) const {
             error = "Simulation mode cannot configure physical avionics devices";
             return false;
         }
+    }
+
+    if (hardware_mode == RuntimeHardwareMode::PRODUCTION &&
+        !enable_arinc653_partitioning) {
+        error = "Production mode requires ARINC 653 partitioning";
+        return false;
     }
 
     if (primary_aoa_sensor_id.empty() != secondary_aoa_sensor_id.empty() ||

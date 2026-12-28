@@ -10,6 +10,7 @@ namespace ap {
 
 // Thread-local storage for current partition context
 thread_local PartitionContext* LogicalPartitionManager::current_partition_context_ = nullptr;
+thread_local LogicalPartitionManager* LogicalPartitionManager::current_partition_manager_ = nullptr;
 
 LogicalPartitionManager::LogicalPartitionManager()
     : monitoring_active_(false), message_sequence_counter_(1) {
@@ -126,7 +127,8 @@ StatusCode LogicalPartitionManager::initialize() {
     certification_evidence_["partition_count"] = std::to_string(partitions_.size());
     certification_evidence_["dal_a_partitions"] = "2";  // FLIGHT_CRITICAL_CONTROL, ENVELOPE_PROTECTION
     certification_evidence_["dal_b_partitions"] = "1";  // MODE_MANAGEMENT
-    certification_evidence_["memory_protection_enabled"] = "true";
+    certification_evidence_["memory_protection_enabled"] = "false";
+    certification_evidence_["memory_protection_status"] = "host MPU backend not configured";
     certification_evidence_["resource_monitoring_enabled"] = "true";
     
     std::cout << "Logical Partition Manager initialized with " << partitions_.size() 
@@ -211,6 +213,9 @@ bool LogicalPartitionManager::validateMemoryAccess(uint32_t partition_id,
                                                    void* memory_address, 
                                                    size_t access_size, 
                                                    bool write_access) {
+    if (memory_address == nullptr || access_size == 0U) {
+        return false;
+    }
     std::lock_guard<std::mutex> mem_lock(memory_mutex_);
     std::lock_guard<std::mutex> part_lock(partition_mutex_);
     
@@ -231,8 +236,12 @@ bool LogicalPartitionManager::validateMemoryAccess(uint32_t partition_id,
     // Check access against each memory region
     for (const auto& region : mem_it->second) {
         uintptr_t region_start = reinterpret_cast<uintptr_t>(region.base_address);
-        uintptr_t region_end = region_start + region.size;
         uintptr_t access_start = reinterpret_cast<uintptr_t>(memory_address);
+        if (region.size > std::numeric_limits<uintptr_t>::max() - region_start ||
+            access_size > std::numeric_limits<uintptr_t>::max() - access_start) {
+            continue;
+        }
+        uintptr_t region_end = region_start + region.size;
         uintptr_t access_end = access_start + access_size;
         
         // Check if access is within this region
@@ -364,9 +373,11 @@ PartitionHealthStatus LogicalPartitionManager::monitorPartitionHealth(uint32_t p
     const PartitionContext& context = it->second;
     
     health.is_responsive = context.is_healthy;
-    health.memory_in_bounds = !context.resource_violation;
+    health.memory_in_bounds = false;
+    health.memory_usage_measured = false;
     health.cpu_time_compliant = (context.total_cpu_time_us <= context.resource_limits.max_cpu_time_us);
-    health.io_rate_compliant = true;  // Simplified for this implementation
+    health.io_rate_compliant = false;
+    health.io_rate_measured = false;
     
     const auto response_time = context.execution_thread_id == std::thread::id{}
         ? context.last_execution_duration
@@ -382,8 +393,7 @@ PartitionHealthStatus LogicalPartitionManager::monitorPartitionHealth(uint32_t p
         health.cpu_utilization_percent = 0.0;
     }
     
-    // Simplified memory usage calculation
-    health.current_memory_usage = context.resource_limits.max_memory_bytes / 2;  // Assume 50% usage
+    health.current_memory_usage = 0;
     
     // Error count and violations
     health.error_count = context.resource_violation ? 1 : 0;
@@ -413,6 +423,7 @@ bool LogicalPartitionManager::enforceResourceLimitsUnlocked(PartitionContext& co
             return false;
         }
         context.resource_violation = true;
+        context.is_healthy = false;
         context.violation_reason = "CPU time budget exceeded";
         handleResourceViolation(context.partition_id, "CPU_TIME_VIOLATION");
         return false;
@@ -527,11 +538,9 @@ bool LogicalPartitionManager::validatePrivilegeEscalation(uint32_t partition_id,
 }
 
 void LogicalPartitionManager::initializeMemoryProtection() {
-    // Initialize memory protection regions for each partition type
-    // This is a simplified implementation - in a real system, this would
-    // involve hardware memory management unit configuration
-    
-    std::cout << "Initializing memory protection regions for logical partitioning" << std::endl;
+    std::cout << "AFDM host memory protection backend is not configured" << std::endl;
+    certification_evidence_["memory_protection_enabled"] = "false";
+    certification_evidence_["memory_protection_status"] = "host MPU backend not configured";
 }
 
 void LogicalPartitionManager::startResourceMonitoring() {
@@ -618,11 +627,9 @@ void LogicalPartitionManager::handleResourceViolation(uint32_t partition_id, con
     
     std::cerr << "RESOURCE VIOLATION: Partition " << partition_id 
               << " - " << violation_type << std::endl;
-    
-    // For critical violations, consider isolating the partition
+
     if (violation_type == "CPU_TIME_VIOLATION" || violation_type == "RESPONSIVENESS_VIOLATION") {
-        // In a real system, this might trigger partition isolation
-        std::cerr << "Critical violation detected - partition isolation may be required" << std::endl;
+        std::cerr << "Partition marked unhealthy and future execution denied" << std::endl;
     }
 }
 

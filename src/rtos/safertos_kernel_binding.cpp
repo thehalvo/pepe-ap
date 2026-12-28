@@ -146,7 +146,7 @@ public:
                 thread_it->second = std::thread(
                     [this, task_function = info.task_function, priority = info.priority]() mutable {
 #if defined(__APPLE__)
-                        if (priority >= RTOSPriority::AUTOPILOT_MODES) {
+                        if (priority >= RTOSPriority::ENVELOPE_PROTECTION) {
                             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
                         }
 #else

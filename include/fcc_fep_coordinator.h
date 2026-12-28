@@ -148,6 +148,11 @@ public:
         const AircraftState& state,
         FEPCommandDecision* decision = nullptr);
 
+    ControlCommands coordinateEvaluated(
+        const ControlCommands& fcc_commands,
+        const AircraftState& state,
+        const FEPCommandDecision& decision);
+
     /**
      * @brief Get current coordination state
      * @return Current FCC-FEP coordination state
@@ -200,6 +205,12 @@ private:
 
     void updateAuthorityAllocation(const ProtectionStatus& fep_status,
                                    const std::vector<EnvelopeLimit>& limits);
+
+    ControlCommands coordinateEvaluatedUnlocked(
+        const ControlCommands& fcc_commands,
+        const AircraftState& state,
+        const FEPCommandDecision& decision,
+        std::chrono::steady_clock::time_point start_time);
 
     /**
      * @brief Apply smooth transitions

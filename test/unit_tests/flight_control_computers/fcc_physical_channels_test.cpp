@@ -3,11 +3,18 @@
 #include "fcc_actuator_timing.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "multi_fcc_hardware_architecture.h"
+#include "protection_command_arbiter.h"
+#include "flight_envelope_protection.h"
+#include "stall_protection.h"
+#include "fcc_fep_coordinator.h"
+#include "cross_system_coordination_framework.h"
 #include "test_utils.h"
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -51,8 +58,85 @@ SensorData makeValidSensorData() {
     data.aoa_valid = true;
     data.rates_valid = true;
     data.timestamp = std::chrono::steady_clock::now();
+    data.state.timestamp = data.timestamp;
+    data.airspeed_knots = data.state.airspeed;
+    data.altitude_ft = data.state.altitude;
+    data.attitude = data.state.attitude;
+    data.aoa_deg = data.state.angle_of_attack;
     return data;
 }
+
+SensorData makeValidatedSensorData(const std::string& source_id,
+                                   double altitude = 10000.0,
+                                   double airspeed = 250.0,
+                                   double pitch = 2.0) {
+    SensorData data = makeValidSensorData();
+    data.state.altitude = data.altitude_ft = altitude;
+    data.state.airspeed = data.airspeed_knots = airspeed;
+    data.state.attitude.pitch = data.attitude.pitch = pitch;
+    data.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    data.state.origin = data.origin;
+    data.fusion_metadata.origin = data.origin;
+    data.fusion_metadata.source_id = source_id;
+    data.fusion_metadata.contributing_sources = {source_id};
+    data.fusion_metadata.quality_factor = 1.0;
+    data.fusion_metadata.confidence = 1.0;
+    data.fusion_metadata.valid = true;
+    data.fusion_metadata.fusion_time = data.timestamp;
+    return data;
+}
+
+class ThrowingCommandFEP final : public StandardFEP {
+public:
+    using StandardFEP::StandardFEP;
+
+    ControlCommands protectCommands(const ControlCommands&) override {
+        ++calls;
+        throw std::runtime_error("FEP command calculation failed");
+    }
+
+    std::atomic<unsigned> calls{0};
+};
+
+class OffsetCommandFEP final : public StandardFEP {
+public:
+    using StandardFEP::StandardFEP;
+
+    ControlCommands protectCommands(const ControlCommands& input) override {
+        ++calls;
+        ControlCommands result = input;
+        result.elevator = 0.3;
+        return result;
+    }
+
+    std::atomic<unsigned> calls{0};
+};
+
+class ThrowingCommandSPS final : public StandardSPS {
+public:
+    using StandardSPS::StandardSPS;
+
+    ControlCommands protectCommands(const ControlCommands&) override {
+        ++calls;
+        throw std::runtime_error("SPS command calculation failed");
+    }
+
+    std::atomic<unsigned> calls{0};
+};
+
+class OffsetCommandSPS final : public StandardSPS {
+public:
+    using StandardSPS::StandardSPS;
+
+    ControlCommands protectCommands(const ControlCommands& input) override {
+        ++calls;
+        ControlCommands result = input;
+        result.elevator = 0.6;
+        return result;
+    }
+
+    std::atomic<unsigned> calls{0};
+};
 
 TEST(FCCPhysicalChannelsTest, ProcessorMustAcknowledgeThisChannelSequenceAndSample) {
     RecordProperty("requirements", "FR-FCC-03 FR-FCC-02 IR-FCC-05 SR-FCC-05 VR-FCC-04");
@@ -199,7 +283,11 @@ TEST(FCCPhysicalChannelsTest, AnInactiveClockCannotQualifyAnActivePair) {
     ASSERT_EQ(architecture.startAll(), StatusCode::OK);
     EXPECT_EQ(architecture.startAll(), StatusCode::ALREADY_ACTIVE);
     const auto vote = [&] {
-        return architecture.process(makeValidSensorData(), AutopilotMode::ALTITUDE_HOLD);
+        return architecture.process(
+            std::vector<SensorData>{
+                makeValidatedSensorData(configs[0].sensor_source_id),
+                makeValidatedSensorData(configs[1].sensor_source_id)},
+            AutopilotMode::ALTITUDE_HOLD);
     };
     ASSERT_TRUE(vote().valid);
     ASSERT_TRUE(architecture.meetsRedundancyRequirements());
@@ -261,8 +349,13 @@ TEST(FCCPhysicalChannelsTest, MultiArchitectureProcessesOnSeparateInstances) {
     EXPECT_FALSE(architecture.isPhysicalRedundancyEstablished());
     ASSERT_EQ(architecture.startAll(), StatusCode::SUCCESS);
 
+    std::vector<SensorData> inputs;
+    for (int instance_id = 0; instance_id < 3; ++instance_id) {
+        inputs.push_back(makeValidatedSensorData(
+            configs[static_cast<size_t>(instance_id)].sensor_source_id));
+    }
     const ControlCommands commands = architecture.process(
-        makeValidSensorData(), AutopilotMode::ALTITUDE_HOLD);
+        inputs, AutopilotMode::ALTITUDE_HOLD);
     EXPECT_TRUE(architecture.meetsRedundancyRequirements());
     EXPECT_EQ(architecture.getHealthyInstanceCount(), 3);
     EXPECT_NE(architecture.getInstance(0)->getFCC(),
@@ -292,22 +385,14 @@ TEST(FCCPhysicalChannelsTest, MultiArchitectureRoutesIndependentSensorInputs) {
 
     ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
 
-    SensorData primary = makeValidSensorData();
-    primary.state.altitude = 9000.0;
-    primary.fusion_metadata.source_id = configs[0].sensor_source_id;
-    primary.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    primary.fusion_metadata.valid = true;
-    primary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+    SensorData primary = makeValidatedSensorData(
+        configs[0].sensor_source_id, 9000.0, 250.0, 2.0);
+    SensorData secondary = makeValidatedSensorData(
+        configs[1].sensor_source_id, 9050.0, 251.0, 2.1);
 
-    SensorData secondary = makeValidSensorData();
-    secondary.state.altitude = 11000.0;
-    secondary.state.airspeed = 240.0;
-    secondary.fusion_metadata.source_id = configs[1].sensor_source_id;
-    secondary.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    secondary.fusion_metadata.valid = true;
-    secondary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-
-    architecture.process({primary, secondary}, AutopilotMode::ALTITUDE_HOLD);
+    const ControlCommands commands = architecture.process(
+        {primary, secondary}, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_TRUE(commands.valid);
 
     SensorData primary_snapshot;
     SensorData secondary_snapshot;
@@ -326,6 +411,147 @@ TEST(FCCPhysicalChannelsTest, MultiArchitectureRoutesIndependentSensorInputs) {
     architecture.stopAll();
 }
 
+TEST(FCCPhysicalChannelsTest, MultiArchitectureRejectsOneSamplePresentedAsMultipleChannels) {
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    const std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+
+    EXPECT_FALSE(architecture.process(
+        makeValidSensorData(), AutopilotMode::ALTITUDE_HOLD).valid);
+    EXPECT_EQ(architecture.getHealthyChannelMask(), 0U);
+
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, MultiArchitectureRejectsUnresolvedChannelMeasurementDisagreement) {
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    const std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+    const auto primary = makeValidatedSensorData(
+        configs[0].sensor_source_id, 9000.0, 250.0, 2.0);
+    const auto secondary = makeValidatedSensorData(
+        configs[1].sensor_source_id, 11000.0, 250.0, 2.0);
+
+    EXPECT_FALSE(architecture.process(
+        {primary, secondary}, AutopilotMode::ALTITUDE_HOLD).valid);
+    EXPECT_EQ(architecture.getHealthyChannelMask(), 0U);
+
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, FailedFEPCommandKeepsHealthyStallProtectionAvailable) {
+    AircraftConfiguration config;
+    ThrowingCommandFEP fep(config);
+    OffsetCommandSPS sps(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+    ControlCommands requested;
+    requested.elevator = -0.2;
+    requested.valid = true;
+
+    const auto result = ProtectionCommandArbiter{}.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_TRUE(result.fep_failed);
+    EXPECT_FALSE(result.sps_failed);
+    EXPECT_EQ(result.source, ProtectionCommandSource::STALL_PROTECTION);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.6);
+    EXPECT_EQ(fep.calls.load(), 1U);
+    EXPECT_EQ(sps.calls.load(), 1U);
+}
+
+TEST(FCCPhysicalChannelsTest, FailedStallCommandKeepsHealthyFEPAvailable) {
+    AircraftConfiguration config;
+    OffsetCommandFEP fep(config);
+    ThrowingCommandSPS sps(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+    ControlCommands requested;
+    requested.elevator = -0.2;
+    requested.valid = true;
+
+    const auto result = ProtectionCommandArbiter{}.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true, true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_FALSE(result.fep_failed);
+    EXPECT_TRUE(result.sps_failed);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.3);
+    EXPECT_EQ(fep.calls.load(), 1U);
+    EXPECT_EQ(sps.calls.load(), 1U);
+}
+
+TEST(FCCPhysicalChannelsTest, ProtectionSourceFailuresDoNotRepeatTheOtherSource) {
+    AircraftConfiguration config;
+    ThrowingCommandFEP fep(config);
+    ThrowingCommandSPS sps(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+    ControlCommands requested;
+    requested.elevator = -0.2;
+    requested.valid = true;
+
+    const auto result = ProtectionCommandArbiter{}.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true);
+
+    EXPECT_FALSE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FAIL_SAFE);
+    EXPECT_TRUE(result.fep_failed);
+    EXPECT_TRUE(result.sps_failed);
+    EXPECT_EQ(fep.calls.load(), 1U);
+    EXPECT_EQ(sps.calls.load(), 1U);
+}
+
+TEST(FCCPhysicalChannelsTest, FCCContainmentFailsClosedWhenBothProtectionSourcesFail) {
+    AircraftConfiguration config;
+    ThrowingCommandFEP fep(config);
+    ThrowingCommandSPS sps(config);
+    ASSERT_EQ(fep.initialize(), StatusCode::OK);
+    ASSERT_EQ(sps.initialize(), StatusCode::OK);
+    ControlCommands requested;
+    requested.elevator = -0.2;
+    requested.valid = true;
+
+    const auto result = ProtectionCommandArbiter{}.arbitrate(
+        requested, AircraftState{}, &fep, &sps, nullptr, true, true);
+
+    EXPECT_FALSE(result.command_valid);
+    EXPECT_EQ(result.source, ProtectionCommandSource::FAIL_SAFE);
+    EXPECT_EQ(result.rejected_source, ProtectionCommandSource::FLIGHT_ENVELOPE);
+    EXPECT_TRUE(result.fep_failed);
+    EXPECT_TRUE(result.sps_failed);
+    EXPECT_EQ(fep.calls.load(), 1U);
+    EXPECT_EQ(sps.calls.load(), 1U);
+}
+
+TEST(FCCPhysicalChannelsTest, CoordinatedFEPUsesOneProtectionEvaluation) {
+    AircraftConfiguration config;
+    auto fep = std::make_shared<OffsetCommandFEP>(config);
+    auto fcc = std::make_shared<FlightControlComputer>(50.0);
+    auto framework = std::make_shared<CrossSystemCoordinationFramework>();
+    auto coordinator = std::make_shared<FCCFEPCoordinationModule>(
+        fcc, fep, framework);
+    ASSERT_EQ(fep->initialize(), StatusCode::OK);
+    ASSERT_EQ(coordinator->initialize(), StatusCode::SUCCESS);
+    coordinator->setEnabled(false);
+    ControlCommands requested;
+    requested.elevator = -0.2;
+    requested.valid = true;
+
+    const auto result = ProtectionCommandArbiter{}.arbitrate(
+        requested, AircraftState{}, fep.get(), nullptr, coordinator.get(), true);
+
+    EXPECT_TRUE(result.command_valid);
+    EXPECT_DOUBLE_EQ(result.commands.elevator, 0.3);
+    EXPECT_EQ(fep->calls.load(), 1U);
+}
+
 TEST(FCCPhysicalChannelsTest, MultiArchitectureRejectsRepeatedSensorSource) {
     MultiFCCHardwareArchitecture architecture(
         2, FCCHardwareExecutionMode::SIMULATION);
@@ -333,11 +559,7 @@ TEST(FCCPhysicalChannelsTest, MultiArchitectureRejectsRepeatedSensorSource) {
         makeHardwareConfig(0), makeHardwareConfig(1)};
     ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
 
-    SensorData input = makeValidSensorData();
-    input.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    input.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    input.fusion_metadata.valid = true;
-    input.fusion_metadata.source_id = configs[0].sensor_source_id;
+    SensorData input = makeValidatedSensorData(configs[0].sensor_source_id);
 
     const ControlCommands commands = architecture.process(
         std::vector<SensorData>{input, input}, AutopilotMode::ALTITUDE_HOLD);
@@ -359,21 +581,13 @@ TEST(FCCPhysicalChannelsTest, HealthyChannelContinuesWhenPeerInputIsStale) {
         makeHardwareConfig(0), makeHardwareConfig(1)};
     ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
 
-    SensorData stale_primary = makeValidSensorData();
+    SensorData stale_primary = makeValidatedSensorData(configs[0].sensor_source_id);
     stale_primary.timestamp = std::chrono::steady_clock::now() -
         std::chrono::milliseconds(200);
-    stale_primary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    stale_primary.fusion_metadata.origin =
-        SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    stale_primary.fusion_metadata.source_id = configs[0].sensor_source_id;
-    stale_primary.fusion_metadata.valid = true;
+    stale_primary.state.timestamp = stale_primary.timestamp;
+    stale_primary.fusion_metadata.fusion_time = stale_primary.timestamp;
 
-    SensorData healthy_secondary = makeValidSensorData();
-    healthy_secondary.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    healthy_secondary.fusion_metadata.origin =
-        SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
-    healthy_secondary.fusion_metadata.source_id = configs[1].sensor_source_id;
-    healthy_secondary.fusion_metadata.valid = true;
+    SensorData healthy_secondary = makeValidatedSensorData(configs[1].sensor_source_id);
 
     const ControlCommands commands = architecture.process(
         std::vector<SensorData>{stale_primary, healthy_secondary},
@@ -391,6 +605,27 @@ TEST(FCCPhysicalChannelsTest, HealthyChannelContinuesWhenPeerInputIsStale) {
     EXPECT_TRUE(architecture.getInstance(1)->getLastSensorData(
         snapshot, input_sequence));
 
+    architecture.stopAll();
+}
+
+TEST(FCCPhysicalChannelsTest, ParentHealthUsesEligibleInputsAndHealthyBoards) {
+    MultiFCCHardwareArchitecture architecture(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    const std::vector<FCCHardwareConfig> configs = {
+        makeHardwareConfig(0), makeHardwareConfig(1)};
+    ASSERT_EQ(architecture.initialize(configs), StatusCode::SUCCESS);
+    ASSERT_NE(architecture.getInstance(1), nullptr);
+    architecture.getInstance(1)->reportHardwareFault();
+
+    const auto command = architecture.process(
+        {makeValidatedSensorData(configs[0].sensor_source_id),
+         makeValidatedSensorData(configs[1].sensor_source_id)},
+        AutopilotMode::ALTITUDE_HOLD);
+
+    EXPECT_TRUE(command.valid);
+    EXPECT_EQ(architecture.getHealthyChannelMask(), FCCChannelVote::channelBit(0));
+    EXPECT_EQ(architecture.getHealthyInstanceCount(), 1);
+    EXPECT_FALSE(architecture.meetsRedundancyRequirements());
     architecture.stopAll();
 }
 

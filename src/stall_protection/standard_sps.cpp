@@ -2394,6 +2394,19 @@ ProtectionStatus StandardSPS::getProtectionStatus() const {
 StallProtectionThresholds StandardSPS::getThresholdsForState(
     const AircraftState& state) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return thresholdsForStateLocked(state);
+}
+
+bool StandardSPS::tryGetThresholdsForState(
+    const AircraftState& state, StallProtectionThresholds& thresholds) const {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
+    thresholds = thresholdsForStateLocked(state);
+    return true;
+}
+
+StallProtectionThresholds StandardSPS::thresholdsForStateLocked(
+    const AircraftState& state) const {
     StallProtectionThresholds thresholds;
     if (!enabled_ || !envelope_calculator_) {
         return thresholds;

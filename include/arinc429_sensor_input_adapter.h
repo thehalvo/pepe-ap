@@ -12,6 +12,7 @@
 #include <vector>
 #include <string>
 #include "arinc_429_interface.h"
+#include "arinc429_aircraft_configuration_codec.h"
 #include "ap_types.h"
 
 namespace ap {
@@ -23,11 +24,6 @@ class FEPRedundantMonitoringChannels;
 }
 
 namespace avionics {
-
-enum class AircraftConfigurationStatusFormat : uint8_t {
-    UNSPECIFIED,
-    PROJECT_V1
-};
 
 using ap::StatusCode;
 using ap::SensorData;

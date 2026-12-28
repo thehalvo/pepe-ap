@@ -378,7 +378,7 @@ ControlCommands RedundancyManager::process(const SensorData& sensor_data,
 FCCChannelVote RedundancyManager::processControlVote(
     const SensorData& sensor_data, AutopilotMode mode,
     const FMSGuidanceTargets& guidance, uint32_t allowed_channels,
-    TimePoint deadline, bool apply_targets) {
+    TimePoint deadline, bool apply_targets, const std::vector<SensorData>& channel_inputs) {
     auto lock = lockWithDeadline(mutex_, deadline);
     if (!lock.owns_lock()) return {};
 
@@ -389,7 +389,12 @@ FCCChannelVote RedundancyManager::processControlVote(
         return {};
     }
     
-    // Process in all channels and collect results
+    const bool published = sensor_data.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    if ((!channel_inputs.empty() || (published && apply_targets)) &&
+        channel_inputs.size() != channels_.size()) return {};
+    // The FCC has already bound each slot to its source and validated the
+    // publication. Keep that assignment through the individual control laws.
+    uint32_t unavailable = 0U;
     auto& channel_commands = vote_commands_;
     auto& active_channels = vote_channels_;
     channel_commands.clear();
@@ -418,9 +423,29 @@ FCCChannelVote RedundancyManager::processControlVote(
 
             const int channel_id = channel->getChannelId();
             
-            // Process the sensor data
-            ControlCommands commands = channel->process(
-                sensor_data, mode, guidance, input_sequence);
+            const auto& input = channel_inputs.empty() ? sensor_data : channel_inputs[i];
+            if (!channel_inputs.empty()) {
+                const auto& metadata = input.fusion_metadata;
+                const auto& sources = sensor_data.fusion_metadata.contributing_sources;
+                const auto now = std::chrono::steady_clock::now();
+                if (!metadata.valid || metadata.source_id.empty() ||
+                    input.origin != SensorDataOrigin::VALIDATED_SENSOR_SELECTION ||
+                    input.timestamp == TimePoint{} || input.timestamp > now ||
+                    now - input.timestamp > std::chrono::milliseconds(100) ||
+                    (published && std::find(sources.begin(), sources.end(),
+                                            metadata.source_id) == sources.end())) {
+                    unavailable |= FCCChannelVote::channelBit(channel_id);
+                    continue;
+                }
+            }
+            ControlCommands commands;
+            try {
+                commands = channel->process(input, mode, guidance, input_sequence);
+            } catch (...) {
+                channel->setStatus(ChannelStatus::FAILED);
+                unavailable |= FCCChannelVote::channelBit(channel_id);
+                continue;
+            }
 
             if (sensor_input_invalid && channel_id == 0) {
                 channel->degradeHealth(10.0);
@@ -482,6 +507,7 @@ FCCChannelVote RedundancyManager::processControlVote(
     // Apply the command produced by failover before normal voting
     FCCChannelVote vote;
     vote.input_sequence = input_sequence;
+    vote.unavailable_channels = unavailable;
     vote.failover_count = failover_state_.failover_count;
     if (failover_commands_available) {
         vote.commands = failover_commands;

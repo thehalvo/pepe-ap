@@ -39,7 +39,7 @@ enum class RTOSPriority : uint8_t {
 enum class RTOSTimingCategory {
     CRITICAL_CONTROL,   // 50Hz (20ms) - Flight control computers, control laws
     SENSOR_PROCESSING,  // 40Hz (25ms) - Sensor interfaces, data fusion
-    PROTECTION_SYSTEMS, // 20Hz (50ms) - Flight envelope protection, stall protection
+    PROTECTION_SYSTEMS, // Flight envelope and stall protection at 50 Hz
     MODE_MANAGEMENT,    // 10Hz (100ms) - Autopilot mode logic, flight director
     MONITORING,         // 5Hz (200ms) - System monitoring, health checks
     BACKGROUND          // Low priority background tasks
@@ -73,6 +73,21 @@ struct RTOSTaskStats {
     uint32_t stack_high_water_mark;  // Stack high water mark in bytes
 };
 
+enum class RTOSPartition : uint8_t {
+    UNASSIGNED, FLIGHT_CONTROL, SENSOR_PROCESSING, MODE_MANAGEMENT,
+    ENVELOPE_PROTECTION, STALL_PROTECTION, MONITORING, DISPLAY, BACKGROUND
+};
+
+struct RTOSTaskConfig;
+
+struct RTOSTaskPartitionStatus {
+    RTOSPartition partition = RTOSPartition::UNASSIGNED;
+    uint32_t memory_domain = 0;
+    uint32_t fault_domain = 0;
+    uint32_t period_ms = 0;
+    uint32_t execution_budget_ms = 0;
+};
+
 /**
  * @brief RTOS Task Interface
  * 
@@ -99,6 +114,16 @@ public:
                           RTOSPriority priority,
                           uint32_t stack_size,
                           std::function<void()> task_function) = 0;
+
+    // Create a dormant task with an enforced budget and protected memory.
+    // Read the applied settings from the kernel before starting any tasks.
+    // A zero domain denotes unavailable or unprotected resources.
+    virtual bool createPartitionedTask(const RTOSTaskConfig&, std::function<void()>) {
+        return false;
+    }
+    virtual bool getTaskPartition(const std::string&, RTOSTaskPartitionStatus&) const {
+        return false;
+    }
 
     /**
      * @brief Delete a task
@@ -724,6 +749,7 @@ struct RTOSTaskConfig {
     uint32_t period_ms;                 // Period in milliseconds
     uint32_t max_execution_time_ms;     // Maximum execution time in milliseconds
     bool is_periodic;                   // True if task is periodic
+    RTOSPartition partition = RTOSPartition::UNASSIGNED;
 };
 
 /**
@@ -748,6 +774,7 @@ struct AutopilotRTOSConfig {
     bool use_stats_formatting_functions;// True if using stats formatting functions
     bool use_trace_facility;            // True if using trace facility
     bool use_runtime_stats;             // True if using runtime stats
+    bool require_partitioning = false;
 };
 
 /**

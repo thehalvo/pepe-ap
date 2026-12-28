@@ -52,7 +52,7 @@ bool RTOSIntegrationManager::initialize(const AutopilotRTOSConfig& config,
         return false;
     }
     if (rtos_) {
-        return true;
+        return require_partitioning_ == config.require_partitioning;
     }
     if (config.tick_rate_hz == 0 || config.total_heap_size == 0) {
         AP_LOG_ERROR(Subsystem::RTOS, "RTOS configuration has invalid timing or memory limits");
@@ -71,7 +71,8 @@ bool RTOSIntegrationManager::initialize(const AutopilotRTOSConfig& config,
 
     rtos_ = std::move(candidate);
     AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
-    if (!scheduler.initialize(rtos_.get()) || !scheduler.configureTasks() ||
+    if (!scheduler.initialize(rtos_.get(), config.require_partitioning) ||
+        !scheduler.configureTasks() ||
         !initializeInterTaskCommunication() || !initializeTimePartitioning() ||
         !initializePerformanceMonitoring()) {
         AP_LOG_CRITICAL(Subsystem::RTOS, "RTOS runtime initialization failed");
@@ -80,6 +81,7 @@ bool RTOSIntegrationManager::initialize(const AutopilotRTOSConfig& config,
         return false;
     }
 
+    require_partitioning_ = config.require_partitioning;
     AP_LOG_INFO(Subsystem::RTOS,
                 "RTOS runtime initialized with deterministic task configuration");
     return true;

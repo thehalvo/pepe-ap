@@ -26,6 +26,7 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -638,8 +639,8 @@ TEST_P(FCCDeliveryTest, FailoverIdentityFollowsTheConfiguredVoter) {
     }
 }
 
-TEST_P(FCCDeliveryTest, HardwareVoteTransientSourceLossUsesAcceptedMask) {
-    RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-05 SR-FCC-07 VR-FCC-04");
+TEST_P(FCCDeliveryTest, TransientSourceLossUsesAcceptedMask) {
+    RecordProperty("requirements", "CR-SYS-05 FR-FCC-03 IR-FCC-02 SR-FCC-05 SR-FCC-07 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(start());
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     auto* manager = fcc.getRedundancyManager();
@@ -650,43 +651,32 @@ TEST_P(FCCDeliveryTest, HardwareVoteTransientSourceLossUsesAcceptedMask) {
 
     ASSERT_NO_FATAL_FAILURE(publish(1ms, false, true));
     ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
-    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE,
-                                       GetParam() ? 2U : 3U, false));
+    ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 2U, false));
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     EXPECT_EQ(manager->getFailoverCount(), manager_failover_count);
+    auto* monitor = fcc.getSafeStateMonitor();
+    ASSERT_NE(monitor, nullptr);
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_EQ(monitor->getFailedChannelCount(), 1);
     if (GetParam()) {
-        auto* monitor = fcc.getSafeStateMonitor();
-        ASSERT_NE(monitor, nullptr);
-        EXPECT_FALSE(fcc.isInSafeState());
-        EXPECT_EQ(monitor->getFailedChannelCount(), 1);
         EXPECT_TRUE(architecture->getInstance(0)->isHardwareHealthy());
         EXPECT_TRUE(architecture->getInstance(1)->isHardwareHealthy());
     }
     const auto single_channel_events =
         actuators->getFailoverTransientMetrics().failover_events;
-    if (GetParam()) {
-        EXPECT_GT(single_channel_events, initial_events);
-    } else {
-        EXPECT_EQ(single_channel_events, initial_events);
-    }
+    EXPECT_GT(single_channel_events, initial_events);
 
     ASSERT_NO_FATAL_FAILURE(publish(1ms, true, true));
     ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false));
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     EXPECT_EQ(manager->getFailoverCount(), manager_failover_count);
-    if (GetParam()) {
-        EXPECT_FALSE(fcc.isInSafeState());
-        EXPECT_EQ(fcc.getSafeStateMonitor()->getFailedChannelCount(), 0);
-    }
+    EXPECT_FALSE(fcc.isInSafeState());
+    EXPECT_EQ(monitor->getFailedChannelCount(), 0);
     const auto recovered_events =
         actuators->getFailoverTransientMetrics().failover_events;
     EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 0U);
-    if (GetParam()) {
-        EXPECT_GT(recovered_events, single_channel_events);
-    } else {
-        EXPECT_EQ(recovered_events, single_channel_events);
-    }
+    EXPECT_GT(recovered_events, single_channel_events);
 }
 
 TEST_P(FCCDeliveryTest, FailedFEPUpdateKeepsTheChannelVoteAndRecoversProtection) {
@@ -1014,7 +1004,7 @@ TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePubli
         fcc.setAFDMCommandInterface(link);
         for (auto& channel : channels) channel.state.flight_phase = FlightPhase::APPROACH;
 
-        std::map<TimePoint, AircraftState> delivered;
+        std::map<TimePoint, std::array<SensorData, 2>> delivered;
         auto deliver = [&]() {
             ASSERT_NO_FATAL_FAILURE(publish());
             ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
@@ -1029,7 +1019,8 @@ TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePubli
             if (delivered.empty()) {
                 ASSERT_EQ(director.engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
             }
-            delivered.emplace(snapshot->timestamp, *snapshot);
+            delivered.emplace(snapshot->oldest_contributing_sample,
+                              std::array<SensorData, 2>{channels[0], channels[1]});
             if (link->getStatistics().queue_depth == 0U) {
                 const auto cue = director.generateControlCommands(*snapshot, {});
                 ASSERT_TRUE(cue.valid);
@@ -1082,21 +1073,23 @@ TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePubli
         ASSERT_EQ(fcc.stop(), StatusCode::OK);
         EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
         ASSERT_GE(link->getStatistics().received_messages, 5U);
+        ASSERT_EQ(delivered.count(receipt.sample_time), 1U);
+        const auto& measured = delivered.at(receipt.sample_time);
         for (int i = 0; i < 2; ++i) {
             const auto& computed = calculations[i];
             const auto& input = inputs[i];
-            EXPECT_EQ(receipt.sample_time, input.timestamp);
-            ASSERT_EQ(delivered.count(input.state.timestamp), 1U);
-            const auto& expected = delivered.at(input.state.timestamp);
-            EXPECT_EQ(input.timestamp, expected.timestamp - 1ms);
-            EXPECT_EQ(input.state.origin, SensorDataOrigin::FUSED_STATE_ESTIMATE);
+            EXPECT_EQ(input.timestamp, measured[i].timestamp);
+            EXPECT_EQ(input.state.timestamp, measured[i].timestamp);
+            EXPECT_EQ(input.state.origin, SensorDataOrigin::VALIDATED_SENSOR_SELECTION);
             EXPECT_EQ(input.origin, input.state.origin);
             EXPECT_EQ(input.fusion_metadata.origin, input.origin);
+            EXPECT_EQ(input.fusion_metadata.source_id, sources[i]);
+            EXPECT_EQ(input.fusion_metadata.contributing_sources,
+                      std::vector<std::string>{sources[i]});
             EXPECT_TRUE(input.fusion_metadata.valid);
-            EXPECT_EQ(input.fusion_metadata.contributing_sources, sources);
-            EXPECT_DOUBLE_EQ(input.airspeed_knots, expected.airspeed);
-            EXPECT_DOUBLE_EQ(input.altitude_ft, expected.altitude);
-            EXPECT_DOUBLE_EQ(input.attitude.pitch, expected.attitude.pitch);
+            EXPECT_DOUBLE_EQ(input.airspeed_knots, measured[i].airspeed_knots);
+            EXPECT_DOUBLE_EQ(input.altitude_ft, measured[i].altitude_ft);
+            EXPECT_DOUBLE_EQ(input.attitude.pitch, measured[i].attitude.pitch);
             EXPECT_DOUBLE_EQ(input.state.vertical_speed, -420.0);
             EXPECT_DOUBLE_EQ(input.state.ground_speed, 150.0);
             EXPECT_DOUBLE_EQ(input.state.mach_number, 0.24);
@@ -1111,11 +1104,14 @@ TEST_F(FCCPublishedStateTest, DirectorAndBothControlArchitecturesUseTheSamePubli
             EXPECT_FALSE(input.inertial_velocity_valid);
             ASSERT_TRUE(computed.valid);
             EXPECT_EQ(computed.input_sequence, sequences[i]);
-            EXPECT_DOUBLE_EQ(computed.pitch_error, voted.pitch_angle_command - expected.attitude.pitch);
-            EXPECT_DOUBLE_EQ(computed.commands.elevator, voted.elevator);
+            EXPECT_DOUBLE_EQ(computed.pitch_error,
+                             voted.pitch_angle_command - measured[i].attitude.pitch);
         }
         EXPECT_EQ(sequences[0], sequences[1]);
-        EXPECT_EQ(inputs[0].state.timestamp, inputs[1].state.timestamp);
+        EXPECT_EQ(inputs[1].state.timestamp - inputs[0].state.timestamp, 1ms);
+        EXPECT_NE(calculations[0].pitch_error, calculations[1].pitch_error);
+        EXPECT_DOUBLE_EQ(voted.elevator,
+                         (calculations[0].commands.elevator + calculations[1].commands.elevator) / 2.0);
         if (architecture) {
             EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
         }
@@ -1524,6 +1520,69 @@ struct SchedulerLifetime {
         if (getRTOSIntegrationManager().isRunning()) EXPECT_TRUE(stopRTOS());
     }
 };
+
+TEST_F(FCCPublishedStateTest, BusyStallTaskCannotDelayOrReuseAnObservationForControl) {
+    RecordProperty("requirements", "CR-SYS-03 CR-SYS-05 SR-FCC-05 SR-SP-07");
+    struct SlowSPS final : StandardSPS {
+        using StandardSPS::StandardSPS;
+        std::atomic<bool> active{false};
+        std::atomic<bool> release{false};
+        std::atomic<unsigned> commands{0};
+
+        StatusCode update(const AircraftState& state) override {
+            active.store(true);
+            const auto limit = std::chrono::steady_clock::now() + 1s;
+            while (!release.load() && std::chrono::steady_clock::now() < limit) {
+                std::this_thread::sleep_for(1ms);
+            }
+            return StandardSPS::update(state);
+        }
+
+        ControlCommands protectCommands(const ControlCommands& request) override {
+            ++commands;
+            return request;
+        }
+    };
+    ASSERT_TRUE(initializeRTOS());
+    SchedulerLifetime lifetime;
+    auto stall = std::make_shared<SlowSPS>(config);
+    ASSERT_EQ(stall->initialize(), StatusCode::OK);
+    FlightControlComputer fcc(config);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    fcc.setSPS(stall);
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    ASSERT_EQ(fcc.setMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_NO_FATAL_FAILURE(publish(0ms, true, true));
+    ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+    ASSERT_EQ(fcc.startWithRTOS(), StatusCode::OK);
+    uint64_t last_cycle = 0;
+    unsigned delivered = 0;
+    const auto limit = std::chrono::steady_clock::now() + 300ms;
+    while (delivered < 4 && std::chrono::steady_clock::now() < limit) {
+        std::this_thread::sleep_for(10ms);
+        ASSERT_NO_FATAL_FAILURE(publish(0ms, true, true));
+        ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+        const auto delivery = fcc.getActuatorDelivery();
+        if (stall->active.load() && delivery.cycle_id > last_cycle &&
+            delivery.source == FCCActuatorSource::CHANNEL_VOTE) {
+            last_cycle = delivery.cycle_id;
+            ++delivered;
+        }
+    }
+    EXPECT_TRUE(stall->active.load());
+    EXPECT_EQ(delivered, 4U);
+    EXPECT_TRUE(fcc.stallTaskOverdue());
+    EXPECT_EQ(stall->commands.load(), 0U);
+    EXPECT_FALSE(fcc.isInSafeState());
+    stall->release.store(true);
+    EXPECT_EQ(fcc.stop(), StatusCode::OK);
+    bool reported = false;
+    FCCSafetyEvent event;
+    while (fcc.tryReadSafetyEvent(event)) {
+        if (event.code == FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE) reported = true;
+    }
+    EXPECT_TRUE(reported);
+}
 
 TEST_F(FCCPublishedStateTest, ScheduledTasksReadTheCurrentFCCStateIndependentlyOfPilotUpdates) {
     RecordProperty("requirements", "FR-FCC-02 FR-FCC-05 FR-FCC-06 FR-AFDM-07 FR-AFDM-08 IR-AFDM-06 DR-AFDM-03");
@@ -1965,7 +2024,8 @@ TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleCha
     uint64_t sequence{};
     EXPECT_FALSE(architecture->getInstance(0)->getLastSensorData(input, sequence));
     ASSERT_TRUE(architecture->getInstance(1)->getLastSensorData(input, sequence));
-    EXPECT_EQ(input.origin, SensorDataOrigin::FUSED_STATE_ESTIMATE);
+    EXPECT_EQ(input.origin, SensorDataOrigin::VALIDATED_SENSOR_SELECTION);
+    EXPECT_EQ(input.fusion_metadata.origin, input.origin);
     EXPECT_EQ(input.fusion_metadata.source_id, sources[1]);
     EXPECT_DOUBLE_EQ(input.state.airspeed, channels[1].state.airspeed);
     EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
@@ -2081,14 +2141,25 @@ TEST_F(FCCPublishedStateTest, IsolatesFailedSourceBeforeFilteringAndResumesDualV
             if (architecture->getHealthyInstanceCount() == count &&
                 architecture->getInstance(survivor)->getLastSensorData(input, sequence) &&
                 input.state.timestamp >= start && fcc.getAutopilotCommands().valid) {
-                EXPECT_EQ(input.fusion_metadata.contributing_sources.size(), static_cast<size_t>(count));
-                EXPECT_EQ(input.state.sensor_status.countValidPhysicalAoASensors(), count);
-                if (count == 1) {
-                    EXPECT_TRUE(input.fusion_metadata.degraded);
-                    EXPECT_EQ(input.fusion_metadata.source_id, sources[survivor]);
-                    EXPECT_EQ(input.fusion_metadata.rejected_sources,
-                              std::vector<std::string>{sources[1 - survivor]});
+                if (architecture) {
+                    EXPECT_EQ(input.fusion_metadata.contributing_sources,
+                              std::vector<std::string>{sources[survivor]});
+                    EXPECT_EQ(input.state.sensor_status.countValidPhysicalAoASensors(), 1);
+                    EXPECT_FALSE(input.fusion_metadata.degraded);
+                    EXPECT_TRUE(input.fusion_metadata.rejected_sources.empty());
                     EXPECT_DOUBLE_EQ(input.state.airspeed, original[survivor].state.airspeed);
+                } else {
+                    EXPECT_EQ(input.fusion_metadata.contributing_sources.size(),
+                              static_cast<size_t>(count));
+                    EXPECT_EQ(input.state.sensor_status.countValidPhysicalAoASensors(), count);
+                    if (count == 1) {
+                        EXPECT_TRUE(input.fusion_metadata.degraded);
+                        EXPECT_EQ(input.fusion_metadata.source_id, sources[survivor]);
+                        EXPECT_EQ(input.fusion_metadata.rejected_sources,
+                                  std::vector<std::string>{sources[1 - survivor]});
+                        EXPECT_DOUBLE_EQ(input.state.airspeed,
+                                         original[survivor].state.airspeed);
+                    }
                 }
                 return;
             }

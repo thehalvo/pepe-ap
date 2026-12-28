@@ -8,6 +8,12 @@
 #include <optional>
 
 namespace ap {
+namespace {
+
+thread_local const AFD_ARINC653_PartitionAdapter* active_partition_adapter = nullptr;
+thread_local AFDPartitionType active_partition_type = AFDPartitionType::MODE_MANAGEMENT;
+
+}
 
 AFD_ARINC653_PartitionAdapter::AFD_ARINC653_PartitionAdapter(AutopilotFlightDirector& afd)
     : afd_(afd)
@@ -41,8 +47,12 @@ StatusCode AFD_ARINC653_PartitionAdapter::initialize(const Configuration& config
     if (initialized_) {
         return StatusCode::ERROR_ALREADY_EXISTS;
     }
+    if (active_executions_ != 0U) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
 
     config_ = config;
+    shutting_down_ = false;
 
     if (!config_.enable_arinc653_mode) {
         // ARINC 653 mode disabled, operate in standalone mode
@@ -115,13 +125,18 @@ StatusCode AFD_ARINC653_PartitionAdapter::initialize(const Configuration& config
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::shutdown() {
-    std::lock_guard<std::mutex> lock(adapter_mutex_);
+    if (active_partition_adapter == this) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    std::unique_lock<std::mutex> lock(adapter_mutex_);
 
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
+    shutting_down_ = true;
     arinc653_mode_enabled_.store(false, std::memory_order_release);
+    executions_finished_.wait(lock, [this] { return active_executions_ == 0U; });
     std::cout << "Shutting down AFD ARINC 653 Partition Adapter..." << std::endl;
 
     if (partition_manager_) {
@@ -134,6 +149,7 @@ StatusCode AFD_ARINC653_PartitionAdapter::shutdown() {
     partition_map_.clear();
     port_handles_.clear();
     partition_health_.clear();
+    active_contexts_.clear();
 
     logCertificationEvent("ARINC 653 partition adapter shutdown");
 
@@ -156,11 +172,35 @@ StatusCode AFD_ARINC653_PartitionAdapter::executePartitioned(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
-    std::unique_lock<std::mutex> lock(adapter_mutex_);
-    if (!initialized_) return StatusCode::ERROR_NOT_INITIALIZED;
-    if (!config_.enable_arinc653_mode) {
-        lock.unlock();
+    if (active_partition_adapter == this && active_partition_type == partition_type) {
         return callback();
+    }
+
+    std::unique_lock<std::mutex> lock(adapter_mutex_);
+    if (!initialized_ || shutting_down_) return StatusCode::ERROR_NOT_INITIALIZED;
+    if (!config_.enable_arinc653_mode) {
+        ++active_executions_;
+        lock.unlock();
+        const auto finish_execution = [this](void*) {
+            std::lock_guard<std::mutex> finish_lock(adapter_mutex_);
+            if (active_executions_ > 0U) --active_executions_;
+            if (active_executions_ == 0U) executions_finished_.notify_all();
+        };
+        std::unique_ptr<void, decltype(finish_execution)>
+            execution_guard(this, finish_execution);
+        const auto* previous_adapter = active_partition_adapter;
+        const auto previous_type = active_partition_type;
+        active_partition_adapter = this;
+        active_partition_type = partition_type;
+        StatusCode result = StatusCode::ERROR_GENERAL;
+        try {
+            result = callback();
+        } catch (...) {
+            result = StatusCode::ERROR_GENERAL;
+        }
+        active_partition_adapter = previous_adapter;
+        active_partition_type = previous_type;
+        return result;
     }
     if (!partition_manager_) return StatusCode::ERROR_NOT_INITIALIZED;
 
@@ -170,12 +210,10 @@ StatusCode AFD_ARINC653_PartitionAdapter::executePartitioned(
         return StatusCode::ERROR_NOT_FOUND;
     }
 
-    autopilot::arinc653::PartitionAttributes partition_status;
-    if (apex->GET_PARTITION_STATUS(partition_status) !=
-            autopilot::arinc653::ErrorCode::NO_ERROR ||
-        partition_status.operating_mode !=
-            autopilot::arinc653::PartitionOperatingMode::NORMAL) {
-        return StatusCode::ERROR_INVALID_STATE;
+    const auto index = static_cast<std::size_t>(
+        static_cast<uint32_t>(partition_type) - 1U);
+    if (index >= partition_execution_mutexes_.size()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
     const auto health = partition_health_.find(partition_type);
@@ -183,53 +221,122 @@ StatusCode AFD_ARINC653_PartitionAdapter::executePartitioned(
         return StatusCode::ERROR_INVALID_STATE;
     }
 
-    {
-        std::lock_guard<std::mutex> context_lock(context_mutex_);
-        current_context_.partition_type = partition_type;
-        current_context_.arinc_partition_id = partition_id;
-        current_context_.process_id = 0U;
-        current_context_.budget_remaining = partition_status.duration;
-        current_context_.operating_mode = partition_status.operating_mode;
-        current_context_.is_active = true;
-        current_context_.activation_time = std::chrono::steady_clock::now();
+    auto* execution_mutex = &partition_execution_mutexes_[index];
+    ++active_executions_;
+    lock.unlock();
+
+    const auto finish_execution = [this](void*) {
+        std::lock_guard<std::mutex> finish_lock(adapter_mutex_);
+        if (active_executions_ > 0U) --active_executions_;
+        if (active_executions_ == 0U) executions_finished_.notify_all();
+    };
+    std::unique_ptr<void, decltype(finish_execution)>
+        execution_guard(this, finish_execution);
+
+    std::unique_lock<std::mutex> partition_lock(*execution_mutex);
+    const auto partition_available = [this, partition_type, apex](
+        autopilot::arinc653::PartitionAttributes& status) {
+        std::lock_guard<std::mutex> state_lock(adapter_mutex_);
+        if (!initialized_ || shutting_down_ || !partition_manager_) return false;
+        const auto it = partition_health_.find(partition_type);
+        return it != partition_health_.end() && it->second.is_healthy &&
+            apex->GET_PARTITION_STATUS(status) ==
+                autopilot::arinc653::ErrorCode::NO_ERROR &&
+            status.operating_mode ==
+                autopilot::arinc653::PartitionOperatingMode::NORMAL;
+    };
+
+    autopilot::arinc653::PartitionAttributes partition_status;
+    if (!partition_available(partition_status)) {
+        return StatusCode::ERROR_INVALID_STATE;
     }
 
+    const auto execution_started = std::chrono::steady_clock::now();
+    const auto thread_id = std::this_thread::get_id();
+    {
+        std::lock_guard<std::mutex> context_lock(context_mutex_);
+        ARINC653ExecutionContext context;
+        context.partition_type = partition_type;
+        context.arinc_partition_id = partition_id;
+        context.process_id = 0U;
+        context.budget_remaining = partition_status.duration;
+        context.operating_mode = partition_status.operating_mode;
+        context.is_active = true;
+        context.activation_time = execution_started;
+        active_contexts_[thread_id].push_back(context);
+    }
+
+    const auto* previous_adapter = active_partition_adapter;
+    const auto previous_type = active_partition_type;
+    active_partition_adapter = this;
+    active_partition_type = partition_type;
+
     StatusCode result = StatusCode::ERROR_GENERAL;
+    bool callback_failed = false;
     try {
         result = callback();
     } catch (...) {
-        std::lock_guard<std::mutex> context_lock(context_mutex_);
-        current_context_.is_active = false;
-        throw;
+        callback_failed = true;
+        result = StatusCode::ERROR_GENERAL;
     }
+    active_partition_adapter = previous_adapter;
+    active_partition_type = previous_type;
+
+    const auto execution_finished = std::chrono::steady_clock::now();
+    const auto execution_time = std::chrono::duration_cast<autopilot::arinc653::SystemTime>(
+        execution_finished - execution_started);
 
     if (apex->GET_PARTITION_STATUS(partition_status) !=
             autopilot::arinc653::ErrorCode::NO_ERROR ||
         partition_status.operating_mode !=
             autopilot::arinc653::PartitionOperatingMode::NORMAL) {
+        callback_failed = true;
         result = StatusCode::ERROR_INVALID_STATE;
     }
 
     {
+        std::lock_guard<std::mutex> context_lock(context_mutex_);
+        const auto context = active_contexts_.find(thread_id);
+        if (context != active_contexts_.end()) {
+            if (!context->second.empty()) context->second.pop_back();
+            if (context->second.empty()) active_contexts_.erase(context);
+        }
+    }
+
+    std::optional<AFDPartitionHealthStatus> snapshot;
+    std::function<void(AFDPartitionType, const AFDPartitionHealthStatus&)> observer;
+    bool healthy = false;
+    {
+        std::lock_guard<std::mutex> state_lock(adapter_mutex_);
+        updatePartitionHealth(partition_type, execution_time,
+                              partition_status.duration, callback_failed);
+        const auto status = partition_health_.find(partition_type);
+        healthy = status != partition_health_.end() && status->second.is_healthy;
+        observer = health_callback_;
+        if (observer && status != partition_health_.end()) snapshot = status->second;
+    }
+    {
         std::lock_guard<std::mutex> certification_lock(certification_mutex_);
         certification_data_.total_partition_switches++;
     }
-    {
-        std::lock_guard<std::mutex> context_lock(context_mutex_);
-        current_context_.is_active = false;
+
+    if (execution_time > partition_status.duration && result == StatusCode::OK) {
+        result = StatusCode::ERROR_TIMING_VIOLATION;
     }
-    updatePartitionHealth(partition_type);
-    auto observer = health_callback_;
-    const bool healthy = health->second.is_healthy;
-    std::optional<AFDPartitionHealthStatus> snapshot;
-    if (observer) snapshot = health->second;
-    lock.unlock();
+
+    partition_lock.unlock();
     if (!healthy) {
         handlePartitionFault(partition_type, 0x100);
         result = StatusCode::ERROR_INVALID_STATE;
     }
     // Observers may query the adapter while handling the notification.
-    if (observer) observer(partition_type, *snapshot);
+    if (observer) {
+        try {
+            observer(partition_type, *snapshot);
+        } catch (...) {
+            if (result == StatusCode::OK) result = StatusCode::ERROR_GENERAL;
+        }
+    }
     return result;
 }
 
@@ -711,12 +818,18 @@ StatusCode AFD_ARINC653_PartitionAdapter::periodicWait() {
         return StatusCode::OK;
     }
 
-    std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-    if (!current_context_.is_active) {
-        return StatusCode::ERROR_INVALID_STATE;
+    AFDPartitionType partition_type;
+    {
+        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
+        const auto it = active_contexts_.find(std::this_thread::get_id());
+        if (it == active_contexts_.end() || it->second.empty() ||
+            !it->second.back().is_active) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        partition_type = it->second.back().partition_type;
     }
 
-    auto apex = getAPEXInterface(current_context_.partition_type);
+    auto apex = getAPEXInterface(partition_type);
     if (!apex) {
         return StatusCode::ERROR_NOT_FOUND;
     }
@@ -732,12 +845,18 @@ StatusCode AFD_ARINC653_PartitionAdapter::timedWait(autopilot::arinc653::SystemT
         return StatusCode::OK;
     }
 
-    std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-    if (!current_context_.is_active) {
-        return StatusCode::ERROR_INVALID_STATE;
+    AFDPartitionType partition_type;
+    {
+        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
+        const auto it = active_contexts_.find(std::this_thread::get_id());
+        if (it == active_contexts_.end() || it->second.empty() ||
+            !it->second.back().is_active) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        partition_type = it->second.back().partition_type;
     }
 
-    auto apex = getAPEXInterface(current_context_.partition_type);
+    auto apex = getAPEXInterface(partition_type);
     if (!apex) {
         return StatusCode::ERROR_NOT_FOUND;
     }
@@ -753,7 +872,15 @@ autopilot::arinc653::SystemTime AFD_ARINC653_PartitionAdapter::getRemainingBudge
     }
 
     std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-    return current_context_.budget_remaining;
+    const auto it = active_contexts_.find(std::this_thread::get_id());
+    return it == active_contexts_.end() || it->second.empty()
+        ? autopilot::arinc653::SystemTime::zero()
+        : std::max(
+              autopilot::arinc653::SystemTime::zero(),
+              it->second.back().budget_remaining -
+                  std::chrono::duration_cast<autopilot::arinc653::SystemTime>(
+                      std::chrono::steady_clock::now() -
+                      it->second.back().activation_time));
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::replenishBudget(autopilot::arinc653::SystemTime budget_time) {
@@ -761,12 +888,18 @@ StatusCode AFD_ARINC653_PartitionAdapter::replenishBudget(autopilot::arinc653::S
         return StatusCode::OK;
     }
 
-    std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-    if (!current_context_.is_active) {
-        return StatusCode::ERROR_INVALID_STATE;
+    AFDPartitionType partition_type;
+    {
+        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
+        const auto it = active_contexts_.find(std::this_thread::get_id());
+        if (it == active_contexts_.end() || it->second.empty() ||
+            !it->second.back().is_active) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        partition_type = it->second.back().partition_type;
     }
 
-    auto apex = getAPEXInterface(current_context_.partition_type);
+    auto apex = getAPEXInterface(partition_type);
     if (!apex) {
         return StatusCode::ERROR_NOT_FOUND;
     }
@@ -815,12 +948,18 @@ StatusCode AFD_ARINC653_PartitionAdapter::reportApplicationError(
         return StatusCode::OK;
     }
 
-    std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-    if (!current_context_.is_active) {
-        return StatusCode::ERROR_INVALID_STATE;
+    AFDPartitionType partition_type;
+    {
+        std::lock_guard<std::mutex> ctx_lock(context_mutex_);
+        const auto it = active_contexts_.find(std::this_thread::get_id());
+        if (it == active_contexts_.end() || it->second.empty() ||
+            !it->second.back().is_active) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        partition_type = it->second.back().partition_type;
     }
 
-    auto apex = getAPEXInterface(current_context_.partition_type);
+    auto apex = getAPEXInterface(partition_type);
     if (!apex) {
         return StatusCode::ERROR_NOT_FOUND;
     }
@@ -856,7 +995,10 @@ StatusCode AFD_ARINC653_PartitionAdapter::setPartitionMode(
 
     if (result == autopilot::arinc653::ErrorCode::NO_ERROR) {
         std::lock_guard<std::mutex> ctx_lock(context_mutex_);
-        current_context_.operating_mode = mode;
+        const auto it = active_contexts_.find(std::this_thread::get_id());
+        if (it != active_contexts_.end() && !it->second.empty()) {
+            it->second.back().operating_mode = mode;
+        }
     }
 
     return (result == autopilot::arinc653::ErrorCode::NO_ERROR) ?
@@ -865,7 +1007,9 @@ StatusCode AFD_ARINC653_PartitionAdapter::setPartitionMode(
 
 ARINC653ExecutionContext AFD_ARINC653_PartitionAdapter::getCurrentContext() const {
     std::lock_guard<std::mutex> lock(context_mutex_);
-    return current_context_;
+    const auto it = active_contexts_.find(std::this_thread::get_id());
+    return it == active_contexts_.end() || it->second.empty()
+        ? ARINC653ExecutionContext{} : it->second.back();
 }
 
 // Certification Support
@@ -876,7 +1020,7 @@ AFDPartitionCertificationData AFD_ARINC653_PartitionAdapter::getCertificationDat
 }
 
 std::string AFD_ARINC653_PartitionAdapter::generateComplianceReport() const {
-    std::lock_guard<std::mutex> lock(certification_mutex_);
+    std::scoped_lock lock(adapter_mutex_, certification_mutex_);
 
     std::stringstream report;
     report << "================================================================\n";
@@ -888,7 +1032,9 @@ std::string AFD_ARINC653_PartitionAdapter::generateComplianceReport() const {
     report << "------------------------\n";
     report << "ARINC 653 Mode Enabled: " << (certification_data_.arinc653_mode_enabled ? "YES" : "NO") << "\n";
     report << "Temporal Partitioning: " << (config_.enable_temporal_partitioning ? "ENABLED" : "DISABLED") << "\n";
-    report << "Spatial Partitioning: " << (config_.enable_spatial_partitioning ? "ENABLED" : "DISABLED") << "\n";
+    report << "Spatial Partitioning Requested: "
+           << (config_.enable_spatial_partitioning ? "YES" : "NO") << "\n";
+    report << "Host MPU Enforcement: NOT CONFIGURED\n";
     report << "Health Monitoring: " << (config_.enable_health_monitoring ? "ENABLED" : "DISABLED") << "\n";
     report << "Major Frame Duration: " << config_.major_frame_duration.count() << " us\n\n";
 
@@ -928,8 +1074,9 @@ std::string AFD_ARINC653_PartitionAdapter::generateComplianceReport() const {
            (certification_data_.arinc653_mode_enabled ? "ACTIVE" : "STANDALONE") << "\n";
     report << "APEX partition status checks: " <<
            (certification_data_.arinc653_mode_enabled ? "AVAILABLE" : "NOT RUN") << "\n";
-    report << "Temporal partition schedule: " <<
-           (config_.enable_temporal_partitioning ? "CONFIGURED" : "DISABLED") << "\n\n";
+    report << "Temporal partition schedule configuration: " <<
+           (config_.enable_temporal_partitioning ? "CONFIGURED" : "DISABLED") << "\n";
+    report << "Callback execution budget monitoring: ENABLED\n\n";
 
     report << "================================================================\n";
     report << "                    END OF COMPLIANCE REPORT                    \n";
@@ -1041,51 +1188,46 @@ bool AFD_ARINC653_PartitionAdapter::verifyMessageChecksum(
     return calculateMessageChecksum(data, size) == expected_checksum;
 }
 
-void AFD_ARINC653_PartitionAdapter::updatePartitionHealth(AFDPartitionType partition_type) {
+void AFD_ARINC653_PartitionAdapter::updatePartitionHealth(
+    AFDPartitionType partition_type,
+    autopilot::arinc653::SystemTime execution_time,
+    autopilot::arinc653::SystemTime execution_budget,
+    bool callback_failed) {
     auto it = partition_health_.find(partition_type);
     if (it == partition_health_.end()) {
         return;
     }
 
     AFDPartitionHealthStatus& health = it->second;
-
-    // Get metrics from ARINC 653 partition
-    const auto arinc_id = mapAFDToARINCPartition(partition_type);
-    if (!partition_manager_ || arinc_id == UINT32_MAX ||
-        partition_manager_->get_partition_metrics(arinc_id, health.metrics) !=
-            autopilot::arinc653::ErrorCode::NO_ERROR) {
-        health.is_healthy = false;
-        health.status_message = "APEX metrics unavailable";
-        health.last_execution = std::chrono::steady_clock::now();
-        return;
-    }
-
-    // Update health status based on metrics
-    if (health.metrics.deadline_misses > 0) {
+    health.metrics.execution_time_used = static_cast<uint64_t>(execution_time.count());
+    health.metrics.execution_time_allocated = static_cast<uint64_t>(execution_budget.count());
+    ++health.metrics.context_switches;
+    const bool budget_exceeded = execution_time > execution_budget;
+    if (budget_exceeded) {
+        ++health.metrics.deadline_misses;
+        ++health.metrics.budget_overruns;
         health.consecutive_deadline_misses++;
-        std::lock_guard<std::mutex> cert_lock(certification_mutex_);
-        certification_data_.total_deadline_misses++;
-    } else {
-        health.consecutive_deadline_misses = 0;
-    }
-
-    if (health.metrics.budget_overruns > 0) {
         health.consecutive_budget_overruns++;
         std::lock_guard<std::mutex> cert_lock(certification_mutex_);
+        certification_data_.total_deadline_misses++;
         certification_data_.total_budget_overruns++;
-    } else {
+    } else if (!callback_failed) {
+        health.consecutive_deadline_misses = 0;
         health.consecutive_budget_overruns = 0;
     }
 
-    // Determine if partition is still healthy
-    health.is_healthy =
+    health.is_healthy = !callback_failed &&
         health.consecutive_deadline_misses < config_.max_consecutive_deadline_misses &&
         health.consecutive_budget_overruns < config_.max_consecutive_deadline_misses;
 
     health.last_execution = std::chrono::steady_clock::now();
 
     if (!health.is_healthy) {
-        health.status_message = "Degraded - excessive timing violations";
+        health.status_message = callback_failed
+            ? "Isolated after execution fault"
+            : "Isolated after repeated execution budget overruns";
+    } else if (budget_exceeded) {
+        health.status_message = "Execution budget exceeded";
     } else {
         health.status_message = "Healthy";
     }

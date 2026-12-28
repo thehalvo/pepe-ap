@@ -122,6 +122,11 @@ StatusCode registerApplicationBusSensors(
         primary_bus_name == secondary_bus_name) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
+    if (primary_aoa_sensor_id.empty() != secondary_aoa_sensor_id.empty() ||
+        (!primary_aoa_sensor_id.empty() &&
+         primary_aoa_sensor_id == secondary_aoa_sensor_id)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
 
     struct BusSourceDefinition {
         const char* suffix;

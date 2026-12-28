@@ -141,9 +141,14 @@ protected:
         data.aoa_valid = true;
         data.rates_valid = true;
         data.timestamp = std::chrono::steady_clock::now();
+        data.state.timestamp = data.timestamp;
+        data.signalQuality = 1.0;
         data.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
         data.fusion_metadata.source_id = source_id;
+        data.fusion_metadata.contributing_sources = {source_id};
         data.fusion_metadata.valid = true;
+        data.fusion_metadata.quality_factor = 1.0;
+        data.fusion_metadata.confidence = 1.0;
         data.fusion_metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
         data.fusion_metadata.fusion_time = data.timestamp;
         return data;

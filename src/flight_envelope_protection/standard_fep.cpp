@@ -1110,8 +1110,9 @@ bool StandardFEP::usesExternalPublicationUpdates() const {
 }
 
 bool StandardFEP::isProtectionStateCurrentFor(const AircraftState& state) const {
-    std::lock_guard<std::mutex> writer_lock(writer_guard_mutex_);
-    if (!external_publication_updates_.load(std::memory_order_acquire)) {
+    // The FCC must not wait behind a late envelope update or warning driver.
+    std::unique_lock<std::mutex> writer_lock(writer_guard_mutex_, std::try_to_lock);
+    if (!writer_lock || !external_publication_updates_.load(std::memory_order_acquire)) {
         return false;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -1410,8 +1411,8 @@ FEPCommandDecision FlightEnvelopeProtection::evaluateCommand(const ControlComman
 
 FEPCommandDecision StandardFEP::evaluateCommand(const ControlCommands& commands) {
     // Release the observation before calling the FCC coordinator or SPS.
-    std::lock_guard<std::mutex> guard(writer_guard_mutex_);
-    if (last_airspeed_backup_timestamp_ != TimePoint{} ||
+    std::unique_lock<std::mutex> guard(writer_guard_mutex_, std::try_to_lock);
+    if (!guard || last_airspeed_backup_timestamp_ != TimePoint{} ||
         (usesExternalPublicationUpdates() &&
          !AircraftStatePublisher::isFreshForControl(last_external_publication_state_))) {
         FEPCommandDecision unavailable;
@@ -1690,8 +1691,7 @@ void StandardFEP::setEnabled(bool enabled) {
 }
 
 bool StandardFEP::isEnabled() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return enabled_;
+    return enabled_.load(std::memory_order_acquire);
 }
 
 void StandardFEP::setCoordinatedStallThresholds(

@@ -26,6 +26,9 @@ struct ProtectionCommandArbitrationResult {
     bool command_valid = true;
     bool protection_active = false;
     bool command_limited = false;
+    bool fep_failed = false;
+    bool sps_failed = false;
+    bool coordination_failed = false;
     ProtectionCommandSource rejected_source = ProtectionCommandSource::CONTROL_LAW;
 };
 
@@ -38,7 +41,8 @@ public:
         FlightEnvelopeProtection* fep,
         StallProtectionSystem* sps,
         FCCFEPCoordinationModule* fep_coordinator,
-        bool protection_state_valid) const;
+        bool protection_state_valid,
+        bool allow_single_protection_failure = false) const;
 };
 
 } // namespace ap

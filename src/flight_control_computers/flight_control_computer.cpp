@@ -1,6 +1,7 @@
 #include "flight_control_computer.h"
 #include "control_path_lock.h"
 #include "fcc_actuator_timing.h"
+#include "fcc_actuator_paths.h"
 #include "aircraft_state_publisher.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "afdm_fcc_command_interface.h"
@@ -286,6 +287,41 @@ void applyFCCDisplayChannelStatus(
 struct FlightControlComputer::ActuatorDispatcher {
     explicit ActuatorDispatcher(FlightControlComputer& owner) : fcc(owner) {}
 
+    // Drivers can outlive the submitting release. Capture authority by value
+    // and recheck live revocation signals before every hardware write.
+    struct Authority {
+        const ActuatorDispatcher& dispatcher;
+        TimePoint deadline;
+        bool deadline_transfer = false;
+        bool safe_state = false;
+        bool safe_request = false;
+        bool vote_valid = false;
+        bool trusted_state = false;
+        TimePoint input_deadline{};
+        uint64_t rejection_count = 0;
+        uint64_t director_binding = 0;
+        uint64_t director_authority = 0;
+        std::shared_ptr<AFDMFCCCommandInterface> director{};
+
+        bool operator()() const {
+            if (!dispatcher.permitted(deadline)) return false;
+            if (deadline_transfer) return true;
+            const auto& owner = dispatcher.fcc;
+            const bool timing_fault = owner.timing_violation_latched_.load(std::memory_order_acquire);
+            if (safe_state != (timing_fault || owner.safe_state_manager_->isInSafeState())) {
+                return false;
+            }
+            if (!safe_request && (!vote_valid || !owner.healthy_ || timing_fault ||
+                director_binding != owner.afdm_binding_generation_.load(std::memory_order_acquire) ||
+                director_authority != (director ? director->currentAuthority(deadline) : 0U))) {
+                return false;
+            }
+            return dispatcher.permitted(deadline) && (!trusted_state ||
+                (rejection_count == owner.rejected_sensor_samples_.load(std::memory_order_acquire) &&
+                 std::chrono::steady_clock::now() < input_deadline));
+        }
+    };
+
     struct Result {
         TimePoint command_time{};
         TimePoint accepted_at{};
@@ -303,6 +339,7 @@ struct FlightControlComputer::ActuatorDispatcher {
             path_requires_transfer_.fill(true);
         }
         // A restart does not reset accepted surface positions or their owner.
+        physical_paths_.start(fcc.physical_actuators_);
         timer = std::thread(&ActuatorDispatcher::monitor, this);
     }
 
@@ -314,6 +351,7 @@ struct FlightControlComputer::ActuatorDispatcher {
         }
         wakeup.notify_all();
         if (timer.joinable()) timer.join();
+        physical_paths_.stop();
     }
 
     bool arm(uint64_t release, TimePoint start, TimePoint deadline,
@@ -364,11 +402,10 @@ struct FlightControlComputer::ActuatorDispatcher {
 
     // The caller owns this release. The timer holds mutex through expiry.
     // The control thread disarms the timer before accessing the same state.
-    template<class Permit>
     Result send(const ControlCommands& commands, const AircraftState& state,
                 bool trusted_state, FCCActuatorSource source, uint32_t channels,
                 std::optional<int> software_failover_count, uint32_t event_cycle,
-                TimePoint deadline, const Permit& permit) {
+                TimePoint deadline, const Authority& permit) {
         Result result;
         if (!commands.valid || !permit()) return result;
         const auto frame = fcc.control_surface_mixer_->mix(
@@ -381,60 +418,52 @@ struct FlightControlComputer::ActuatorDispatcher {
                  software_failover_count != last_software_failover_count));
         const bool physical = fcc.physical_actuators_[0] != nullptr ||
                               fcc.physical_actuators_[1] != nullptr;
-        const int preferred = fcc.active_actuator_channel_.load() == 1 ? 1 : 0;
-        const int attempt_count = physical ? 2 : 1;
-        for (int attempt = 0; attempt < attempt_count; ++attempt) {
-            const int channel = attempt == 0 ? preferred : 1 - preferred;
-            const uint32_t path_bit = physical ? FCCChannelVote::channelBit(channel) : 1U;
-            auto* manager = physical
-                ? fcc.physical_actuators_[channel].get()
-                : fcc.control_surface_actuator_manager_.get();
-            if (!manager || !permit()) {
-                result.actuator_fault_mask |= path_bit;
-                if (physical) path_requires_transfer_[channel] = true;
-                continue;
-            }
-
-            std::optional<ControlSurfaceDeflections> accepted_reference;
-            if (physical && path_requires_transfer_[channel]) {
-                const auto& peer = fcc.physical_actuators_[1 - channel];
-                if (peer && !peer->tryGetLastAcceptedDeflections(accepted_reference, deadline)) {
-                    result.actuator_fault_mask |= path_bit;
-                    continue;
-                }
-                const auto now = std::chrono::steady_clock::now();
-                if (accepted_reference &&
-                    (accepted_reference->timestamp == TimePoint{} ||
-                     accepted_reference->timestamp > now ||
-                     now - accepted_reference->timestamp >=
-                         std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS))) {
-                    accepted_reference.reset();
-                }
-            }
-
+        if (!physical) {
             const auto started = std::chrono::steady_clock::now();
             TimePoint receipt{};
-            const auto status = manager->trySendCommands(
-                frame, transfer || (physical && path_requires_transfer_[channel]),
-                accepted_reference ? &*accepted_reference : nullptr, permit, &receipt, deadline);
+            const auto status = fcc.control_surface_actuator_manager_->trySendCommands(
+                frame, transfer, nullptr, permit, &receipt, deadline);
             const auto accepted = std::chrono::steady_clock::now();
-            if (status != StatusCode::OK || receipt < started || receipt > accepted ||
-                accepted >= deadline) {
-                result.actuator_fault_mask |= path_bit;
-                if (physical) path_requires_transfer_[channel] = true;
+            if (status == StatusCode::OK && receipt >= started && receipt <= accepted &&
+                accepted < deadline) {
+                result.actuator_path_mask = 1U;
+                result.command_time = receipt;
+                result.accepted_at = accepted;
+            } else {
+                result.actuator_fault_mask = 1U;
                 fcc.safety_event_recorder_.tryRecord({
                     FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE, event_cycle,
-                    static_cast<double>(static_cast<int>(status)),
-                    physical ? static_cast<double>(channel) : -1.0});
-                continue;
+                    static_cast<double>(static_cast<int>(status)), -1.0});
             }
-
-            result.actuator_path_mask |= path_bit;
-            if (physical) path_requires_transfer_[channel] = false;
-            result.accepted_at = std::max(result.accepted_at, accepted);
-            if (result.command_time == TimePoint{}) {
-                result.command_time = receipt;
-                if (physical) result.channel = channel;
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return result;
+            physical_paths_.expireReferences(
+                now - std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS), now);
+            // Leave time to publish the receipt even when one driver stalls.
+            const auto reserve = std::min<TimePoint::duration>(
+                fcc_actuator_timing::timing_validation, (deadline - now) / 2);
+            const auto receipts = physical_paths_.send(
+                frame, transfer, path_requires_transfer_, permit, deadline - reserve);
+            const int preferred = fcc.active_actuator_channel_.load() == 1 ? 1 : 0;
+            for (int channel : {preferred, 1 - preferred}) {
+                const auto& receipt = receipts[channel];
+                const uint32_t bit = FCCChannelVote::channelBit(channel);
+                path_requires_transfer_[channel] = receipt.status != StatusCode::OK;
+                if (path_requires_transfer_[channel]) {
+                    result.actuator_fault_mask |= bit;
+                    fcc.safety_event_recorder_.tryRecord({
+                        FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE, event_cycle,
+                        static_cast<double>(static_cast<int>(receipt.status)),
+                        static_cast<double>(channel)});
+                    continue;
+                }
+                result.actuator_path_mask |= bit;
+                result.accepted_at = std::max(result.accepted_at, receipt.accepted_at);
+                if (result.channel < 0) {
+                    result.command_time = receipt.command_time;
+                    result.channel = channel;
+                }
             }
         }
         result.failed = result.actuator_path_mask == 0U && permit();
@@ -489,7 +518,7 @@ private:
         fcc.latchTimingViolation(now, "actuator deadline");
         // Do not invoke a protection callback again, consume an old vote or
         // renew an elapsed budget. The control thread handles crew callbacks.
-        const auto permit = [this] { return permitted(expires); };
+        const Authority permit{*this, expires, true};
         const auto configured_target = fcc.control_surface_mixer_->convertSafeStateCommands(
             fcc.safe_state_behavior_.commands);
         const auto result = send(configured_target, AircraftState{}, false,
@@ -533,6 +562,7 @@ private:
     uint32_t last_channels = 0;
     FCCActuatorSource last_source = FCCActuatorSource::NONE;
     std::optional<int> last_software_failover_count;
+    FCCActuatorPaths<Authority> physical_paths_;
     std::array<bool, 2> path_requires_transfer_{};
 };
 
@@ -1342,12 +1372,25 @@ StatusCode FlightControlComputer::startWithRTOS() {
     }
 
     AutopilotRTOSScheduler& scheduler = getAutopilotRTOSScheduler();
-    const TaskRegistrationStatus registration = scheduler.registerTaskFunctions({
+    std::vector<std::pair<std::string, AutopilotTaskFunction>> tasks{
         {"flight_control_computer", [this]() { controlLoop(); }},
         {"watchdog_monitor", [this]() { checkWatchdogProgress(); }},
         {"cockpit_display_status", [this]() { updatePeriodicStatus(); }}
-    }, std::nullopt, this);
+    };
+    {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        scheduled_stall_updates_ = sps_ && publication_required_;
+    }
+    if (scheduled_stall_updates_) {
+        stall_observation_time_ = {};
+        stall_observer_.reset();
+        stall_release_ = 0;
+        tasks.emplace_back("stall_protection", [this]() { runScheduledStallProtection(); });
+    }
+    const TaskRegistrationStatus registration = scheduler.registerTaskFunctions(
+        tasks, std::nullopt, this);
     if (registration != TaskRegistrationStatus::SUCCESS) {
+        scheduled_stall_updates_ = false;
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
                      "FCC tasks could not be registered with the RTOS scheduler");
         return StatusCode::ERROR_GENERAL;
@@ -1521,6 +1564,10 @@ StatusCode FlightControlComputer::startImpl(bool use_rtos_task) {
         return scheduler_status;
     }
 
+    if (scheduled_stall_updates_) {
+        stall_task_deadline_.store(std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS), std::memory_order_release);
+    }
     if (use_rtos_task && !startRTOS()) {
         AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
                         "RTOS scheduler failed to start the FCC control task");
@@ -1642,11 +1689,15 @@ void FlightControlComputer::checkWatchdogProgress() noexcept {
 
 void FlightControlComputer::unregisterRTOSCallbacks() noexcept {
     auto& scheduler = getAutopilotRTOSScheduler();
-    if (!scheduler.unregisterTaskFunctions(
-            {"flight_control_computer", "watchdog_monitor", "cockpit_display_status"}, this)) {
+    std::vector<std::string> tasks{
+        "flight_control_computer", "watchdog_monitor", "cockpit_display_status"};
+    if (scheduled_stall_updates_) tasks.emplace_back("stall_protection");
+    if (!scheduler.unregisterTaskFunctions(tasks, this)) {
         AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                        "An FCC task was missing during RTOS shutdown");
     }
+    scheduled_stall_updates_ = false;
+    stall_task_deadline_.store(TimePoint::max(), std::memory_order_release);
     rtos_task_managed_ = false;
 }
 
@@ -2394,7 +2445,8 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
         // A previous complete sample cannot outlive a confirmed loss of both probes.
         if (aoa_lost && !sensor_input_rejected_) invalidateControlInputUnlocked();
         stall_protection_backup_input_ = backup;
-        if (sensor_input_rejected_ || !controlInputFresh(current_sensor_data_, now)) {
+        if (envelope_updates_ == EnvelopeUpdates::INLINE &&
+            (sensor_input_rejected_ || !controlInputFresh(current_sensor_data_, now))) {
             fep = fep_;
         }
     }
@@ -2416,6 +2468,16 @@ StatusCode FlightControlComputer::updateStallProtectionBackupInput(
 void FlightControlComputer::invalidateStallProtectionBackupInput() {
     std::lock_guard<std::mutex> lock(data_mutex_);
     stall_protection_backup_input_.reset();
+}
+
+std::optional<AircraftState> FlightControlComputer::getAirspeedWarningInput() const {
+    std::unique_lock<std::mutex> lock(data_mutex_, std::try_to_lock);
+    if (!lock || !stall_protection_backup_input_) return std::nullopt;
+    const auto now = std::chrono::steady_clock::now();
+    const auto& sample = *stall_protection_backup_input_;
+    if ((!sensor_input_rejected_ && controlInputFresh(current_sensor_data_, now)) ||
+        !AircraftStatePublisher::isFreshForControl(sample, now)) return std::nullopt;
+    return sample;
 }
 
 std::optional<AircraftState> FlightControlComputer::getPublishedAircraftState() const {
@@ -2799,7 +2861,7 @@ FCCChannelVote FlightControlComputer::computeVotedCommands(
             channel_sensor_data, mode, guidance, publication, allowed_channels, deadline);
     } else {
         vote = redundancy_manager_->processControlVote(
-            sensor_data, mode, guidance, allowed_channels, deadline, true);
+            sensor_data, mode, guidance, allowed_channels, deadline, true, channel_sensor_data);
     }
     const bool invalid_vote =
         std::chrono::steady_clock::now() >= deadline ||
@@ -3404,7 +3466,7 @@ void FlightControlComputer::controlLoop() {
         if (runtime_checkpoint() && !actuator_dispatcher_->timedOut() &&
             !memory_protection_failure_handled_) {
             if (input_current(control_start)) {
-                last_backup_airspeed_timestamp_ = {};
+                if (!scheduled_stall_updates_) last_backup_airspeed_timestamp_ = {};
                 if (sensor_data.state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE) {
                     sensor_data.state.oldest_contributing_sample = sensor_data.timestamp;
                 }
@@ -3413,7 +3475,7 @@ void FlightControlComputer::controlLoop() {
                     healthy_ = false;
                     check_release_state(SafeStateEntryCondition::PROTECTION_FAILURE);
                 }
-            } else {
+            } else if (!scheduled_stall_updates_) {
                 updateAirspeedBackupProtection(event_cycle, cycle_budget.deadline());
             }
         }
@@ -3515,6 +3577,7 @@ void FlightControlComputer::controlLoop() {
             }
         }
 
+        if (protection.stall_observation.owns_lock()) protection.stall_observation.unlock();
         const auto control_end = steady_clock::now();
         timing_breakdown.controlLawComputationTime =
             duration<double, std::milli>(control_end - control_start).count();
@@ -3528,15 +3591,11 @@ void FlightControlComputer::controlLoop() {
         const auto deadline = std::min(cycle_budget.deadline(), watchdog_limit);
         bool actuator_send_attempted = false;
         TimePoint fep_intervention_attempt_time{};
-        const auto commit_permitted = [&]() {
-            if (!actuator_dispatcher_->permitted(deadline)) return false;
-            const bool safe_state_now = timing_violation_latched_.load(std::memory_order_acquire) ||
-                                        safe_state_manager_->isInSafeState();
-            if (safe_state_active != safe_state_now) return false;
-            if (!safe_request && (!director_current() || !healthy_ || !vote.commands.valid || !channel_mask ||
-                                  timing_violation_latched_)) return false;
-            return !trusted_state || input_current(steady_clock::now());
-        };
+        const ActuatorDispatcher::Authority commit_permitted{
+            *actuator_dispatcher_, deadline, false, safe_state_active, safe_request,
+            vote.commands.valid && channel_mask != 0U, trusted_state,
+            trusted_state ? controlInputDeadline(sensor_data) : TimePoint{},
+            rejection_count_at_read, director_binding, director_authority, director_interface};
         const bool owns_release = (!delivery_started || control_deadline != TimePoint{}) &&
             actuator_dispatcher_->takeControl(deadline);
         if (!owns_release) {
@@ -3999,6 +4058,63 @@ SensorData FlightControlComputer::normalizeSensorData(const SensorData& sensor_d
     return normalized_sensor_data;
 }
 
+double FlightControlComputer::pilotColumnPositionUnlocked(TimePoint now) const {
+    const auto elevator = pilot_input_state_.raw_inputs.elevator;
+    const auto received = pilot_input_state_.received_at[PilotInputSample::ELEVATOR];
+    return pilot_input_state_.inputs_valid && pilot_input_state_.timing_compliant &&
+           PilotInputSample::fresh(received, now, pilotInputAgeLimit()) && std::isfinite(elevator)
+        ? elevator : std::numeric_limits<double>::quiet_NaN();
+}
+
+bool FlightControlComputer::stallTaskOverdue() const noexcept {
+    return std::chrono::steady_clock::now() >= stall_task_deadline_.load(std::memory_order_acquire);
+}
+
+void FlightControlComputer::runScheduledStallProtection() {
+    if (!running_ || memory_protection_failure_handled_) return;
+    std::unique_lock<std::mutex> observation(stall_observation_mutex_, std::try_to_lock);
+    if (!observation) return;
+    const auto release = ++stall_release_;
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(
+        AutopilotRTOSScheduler::STALL_EXECUTION_BUDGET_MS);
+    const auto progress_limit = start + std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS);
+    std::shared_ptr<StallProtectionSystem> sps;
+    std::optional<AircraftState> sample;
+    {
+        auto lock = lockForControl(data_mutex_, deadline);
+        if (!lock.owns_lock()) {
+            stall_observation_time_ = {};
+            safety_event_recorder_.tryRecord({
+                FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, release,
+                static_cast<double>(StatusCode::ERROR_TIMEOUT), 2.0});
+            return;
+        }
+        sps = sps_;
+        if (!sps) return;
+        if (validateCurrentSensorDataUnlocked()) {
+            sample = current_sensor_data_.state;
+            sample->control_column_position = pilotColumnPositionUnlocked(
+                std::chrono::steady_clock::now());
+        }
+    }
+    // Only a completed update for this exact observation can issue a command.
+    stall_observation_time_ = {};
+    if (!sample) {
+        updateAirspeedBackupProtection(release, deadline);
+        stall_task_deadline_.store(progress_limit, std::memory_order_release);
+        return;
+    }
+    last_backup_airspeed_timestamp_ = {};
+    const auto status = updateSPSForControl(*sps, &*sample);
+    recordSPSUpdateResult(sps, status, release, deadline);
+    stall_task_deadline_.store(progress_limit, std::memory_order_release);
+    if (status == StatusCode::OK && AircraftStatePublisher::isFreshForControl(*sample)) {
+        stall_observer_ = sps;
+        stall_observation_time_ = sample->timestamp;
+    }
+}
+
 FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSystems(
     const AircraftState& state, uint32_t cycle_id, TimePoint deadline) {
     CycleProtection protection;
@@ -4014,66 +4130,102 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
         protection.coordinator = fcc_fep_coordinator_;
         fep_sps_coordinator = fep_sps_coordinator_;
         afd_sps_coordinator = afd_sps_coordinator_;
-        const TimePoint pilot_elevator_timestamp =
-            pilot_input_state_.received_at[PilotInputSample::ELEVATOR];
-        const bool pilot_elevator_input_fresh = pilot_input_state_.inputs_valid &&
-            pilot_input_state_.timing_compliant &&
-            PilotInputSample::fresh(pilot_elevator_timestamp,
-                                    std::chrono::steady_clock::now(),
-                                    pilotInputAgeLimit());
-        sps_state.control_column_position = pilot_elevator_input_fresh &&
-            std::isfinite(pilot_input_state_.raw_inputs.elevator)
-                ? pilot_input_state_.raw_inputs.elevator
-                : std::numeric_limits<double>::quiet_NaN();
+        sps_state.control_column_position = pilotColumnPositionUnlocked(
+            std::chrono::steady_clock::now());
     }
 
-    protection.complete = true;
+    const bool envelope_configured = static_cast<bool>(protection.fep);
+    const bool stall_configured = static_cast<bool>(protection.sps);
     const auto record_failure = [&](FCCSafetyEventCode code, StatusCode status,
                                     double source) {
         safety_event_recorder_.tryRecord({
             code, cycle_id, static_cast<double>(static_cast<int>(status)), source});
     };
+    const auto read_stall_observation = [&]() {
+        protection.stall_observation = std::unique_lock<std::mutex>(
+            stall_observation_mutex_, std::try_to_lock);
+        if (!protection.stall_observation) return StatusCode::ERROR_TIMEOUT;
+        if (sps_update_failed_.load(std::memory_order_acquire)) {
+            return StatusCode::ERROR_SENSOR_FAILURE;
+        }
+        if (stall_observer_.lock() != protection.sps) return StatusCode::ERROR_INVALID_STATE;
+        if (stall_observation_time_ == TimePoint{} || stall_observation_time_ != state.timestamp) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        return StatusCode::OK;
+    };
+    const auto read_envelope_observation = [&]() {
+        return protection.fep->isProtectionStateCurrentFor(state)
+            ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
+    };
+    StatusCode envelope_status = StatusCode::OK;
+    StatusCode stall_status = StatusCode::OK;
+    bool external_envelope = false;
     if (protection.fep) {
-        bool preparing_thresholds = false;
-        const auto status = callStatusWithoutExceptions([&] {
-            if (protection.fep->usesExternalPublicationUpdates()) {
-                return protection.fep->isProtectionStateCurrentFor(state)
-                    ? StatusCode::OK : StatusCode::ERROR_TIMING_VIOLATION;
-            }
+        envelope_status = callStatusWithoutExceptions([&] {
+            external_envelope = protection.fep->usesExternalPublicationUpdates();
+            if (external_envelope) return read_envelope_observation();
             if (protection.sps && fep_sps_coordinator) {
-                preparing_thresholds = true;
-                const auto preparation = fep_sps_coordinator->prepareForUpdate(state);
-                if (preparation != StatusCode::OK) return preparation;
-                preparing_thresholds = false;
+                const auto preparation = callStatusWithoutExceptions(
+                    [&] { return fep_sps_coordinator->prepareForUpdate(state); });
+                if (preparation != StatusCode::OK) {
+                    record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
+                                   preparation, 3.0);
+                    // Discard thresholds from the prior aircraft configuration.
+                    protection.fep->setCoordinatedStallThresholds({});
+                }
             }
             return protection.fep->update(state);
         });
-        if (status != StatusCode::OK) {
-            if (preparing_thresholds) {
-                record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, status, 3.0);
-            } else {
-                record_failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, status, 1.0);
-            }
-            protection.fep.reset();
-            protection.coordinator.reset();
-        }
     }
-    if (protection.sps) {
-        const auto status = updateSPSForControl(*protection.sps, &sps_state);
-        if (status != StatusCode::OK) {
-            recordSPSUpdateResult(protection.sps, status, cycle_id, deadline);
-            protection.sps.reset();
+    if (protection.sps && scheduled_stall_updates_) {
+        stall_status = read_stall_observation();
+        // When both producers are still publishing, allow up to one millisecond
+        // of this release for the first result. Never hold a producer lock
+        // while waiting, call either update again, or extend the control budget.
+        const auto cutoff = std::min(deadline - fcc_actuator_timing::channel_exchange,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+        while (external_envelope && envelope_status == StatusCode::ERROR_TIMING_VIOLATION &&
+               (stall_status == StatusCode::ERROR_TIMEOUT ||
+                stall_status == StatusCode::ERROR_TIMING_VIOLATION) &&
+               std::chrono::steady_clock::now() < cutoff) {
+            if (protection.stall_observation) protection.stall_observation.unlock();
+            std::this_thread::sleep_until(std::min(cutoff,
+                std::chrono::steady_clock::now() + std::chrono::microseconds(100)));
+            if (std::chrono::steady_clock::now() >= deadline) break;
+            envelope_status = callStatusWithoutExceptions(read_envelope_observation);
+            stall_status = read_stall_observation();
         }
+    } else if (protection.sps) {
+        stall_status = updateSPSForControl(*protection.sps, &sps_state);
+    }
+    if (envelope_status != StatusCode::OK) {
+        record_failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, envelope_status, 1.0);
+        protection.fep.reset();
+        protection.coordinator.reset();
+    }
+    if (stall_status != StatusCode::OK) {
+        if (protection.stall_observation) protection.stall_observation.unlock();
+        if (scheduled_stall_updates_) {
+            record_failure(FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE, stall_status, 2.0);
+        } else {
+            recordSPSUpdateResult(protection.sps, stall_status, cycle_id, deadline);
+        }
+        protection.sps.reset();
     }
 
+    // Account for losses at both stages. An update failure on one source
+    // leaves no further fault allowance when evaluating the other command.
+    const bool envelope_failed = envelope_configured && !protection.fep;
+    const bool stall_failed = stall_configured && !protection.sps;
+    protection.update_failed = envelope_failed || stall_failed;
+    protection.complete = !(envelope_failed && stall_failed);
     if (protection.fep && protection.sps && fep_sps_coordinator) {
         const StatusCode status = callStatusWithoutExceptions(
             [&] { return fep_sps_coordinator->synchronize(); });
         if (status != StatusCode::OK) {
             record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
                            status, 1.0);
-            protection.fep.reset();
-            protection.coordinator.reset();
         }
     }
     if (protection.sps && afd_sps_coordinator) {
@@ -4082,8 +4234,16 @@ FlightControlComputer::CycleProtection FlightControlComputer::updateProtectionSy
         if (status != StatusCode::OK) {
             record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
                            status, 2.0);
-            recordSPSUpdateResult(protection.sps, status, cycle_id, deadline);
-            protection.sps.reset();
+            // Withdraw only the director's stale status. The independent stall
+            // calculation still has to pass command validation in this cycle.
+            const auto invalidation = callStatusWithoutExceptions([&] {
+                afd_sps_coordinator->invalidateSPSUpdate();
+                return StatusCode::OK;
+            });
+            if (invalidation != StatusCode::OK) {
+                record_failure(FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE,
+                               invalidation, 2.0);
+            }
         }
     }
     return protection;
@@ -4105,7 +4265,9 @@ void FlightControlComputer::recordSPSUpdateResult(
             if (fep_sps_coordinator_) fep = fep_;
             director = afd_sps_coordinator_;
         } else {
-            latchTimingViolation(std::chrono::steady_clock::now(), "stall protection status");
+            if (!scheduled_stall_updates_) {
+                latchTimingViolation(std::chrono::steady_clock::now(), "stall protection status");
+            }
             if (!failed) return;
         }
         sps_update_failed_.store(failed, std::memory_order_release);
@@ -4163,7 +4325,9 @@ void FlightControlComputer::updateAirspeedBackupProtection(uint32_t cycle_id, Ti
     {
         auto lock = lockForControl(data_mutex_, deadline);
         if (!lock.owns_lock()) {
-            latchTimingViolation(std::chrono::steady_clock::now(), "airspeed backup");
+            if (!scheduled_stall_updates_) {
+                latchTimingViolation(std::chrono::steady_clock::now(), "airspeed backup");
+            }
             return;
         }
         sps = sps_;
@@ -4193,34 +4357,57 @@ ControlCommands FlightControlComputer::applyProtectionCommands(
     CycleProtection& protection, uint32_t cycle_id, const ControlCommands* safe_fallback) {
     protection.intervention_delivery_token = {};
     const ControlCommands* request = &commands;
-    // Each retry removes one failed source. The final pass validates the base command.
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        const auto arbitration = protection_command_arbiter_.arbitrate(
-            *request, state, protection.fep.get(), protection.sps.get(),
-            protection.coordinator.get(), true);
-        if (arbitration.command_valid && arbitration.commands.valid) {
-            if (protection.sps) {
-                recordSPSUpdateResult(protection.sps, StatusCode::OK, cycle_id, protection.deadline);
-            }
-            protection.intervention_delivery_token = arbitration.fep_delivery;
-            return arbitration.commands;
-        }
-
-        safety_event_recorder_.tryRecord({
-            FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED, cycle_id,
-            static_cast<double>(arbitration.rejected_source), 0.0});
-        if (arbitration.rejected_source == ProtectionCommandSource::FLIGHT_ENVELOPE) {
-            protection.fep.reset();
-            protection.coordinator.reset();
-        } else if (arbitration.rejected_source == ProtectionCommandSource::STALL_PROTECTION &&
-                   protection.sps) {
-            recordSPSUpdateResult(protection.sps, StatusCode::ERROR_GENERAL, cycle_id, protection.deadline);
-            protection.sps.reset();
+    if (!ProtectionCommandArbiter::validChannelCommand(*request)) {
+        if (safe_fallback &&
+            ProtectionCommandArbiter::validChannelCommand(*safe_fallback)) {
+            request = safe_fallback;
         } else {
             protection.complete = false;
-            if (!safe_fallback || request == safe_fallback) return {};
+            return {};
         }
-        if (safe_fallback) request = safe_fallback;
+    }
+    const auto arbitration = protection_command_arbiter_.arbitrate(
+        *request, state, protection.fep.get(), protection.sps.get(),
+        protection.coordinator.get(), true, !protection.update_failed);
+
+    if (arbitration.coordination_failed) {
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::PROTECTION_COORDINATION_FAILURE, cycle_id,
+            static_cast<double>(static_cast<int>(StatusCode::ERROR_GENERAL)), 1.0});
+        protection.coordinator.reset();
+    }
+    if (arbitration.fep_failed) {
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED, cycle_id,
+            static_cast<double>(ProtectionCommandSource::FLIGHT_ENVELOPE), 0.0});
+        protection.fep.reset();
+        protection.coordinator.reset();
+    }
+    if (arbitration.sps_failed && protection.sps) {
+        safety_event_recorder_.tryRecord({
+            FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED, cycle_id,
+            static_cast<double>(ProtectionCommandSource::STALL_PROTECTION), 0.0});
+        recordSPSUpdateResult(
+            protection.sps, StatusCode::ERROR_GENERAL, cycle_id, protection.deadline);
+        protection.sps.reset();
+    }
+
+    if (arbitration.command_valid && arbitration.commands.valid) {
+        if (protection.sps) {
+            recordSPSUpdateResult(
+                protection.sps, StatusCode::OK, cycle_id, protection.deadline);
+        }
+        protection.intervention_delivery_token = arbitration.fep_delivery;
+        return arbitration.commands;
+    }
+
+    safety_event_recorder_.tryRecord({
+        FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED, cycle_id,
+        static_cast<double>(arbitration.rejected_source), 0.0});
+    protection.complete = false;
+    if (safe_fallback &&
+        ProtectionCommandArbiter::validChannelCommand(*safe_fallback)) {
+        return *safe_fallback;
     }
     return {};
 }
@@ -4249,6 +4436,9 @@ ControlCommands FlightControlComputer::safeActuatorCommands(
                     FCCSafetyEventCode::PILOT_OVERRIDE_DURING_SAFE_STATE, cycle_id, 1.0, 0.0});
             }
         }
+    }
+    if (!ProtectionCommandArbiter::validChannelCommand(request)) {
+        request = configured;
     }
     return applyProtectionCommands(request, state, protection, cycle_id, &configured);
 }
@@ -4991,14 +5181,14 @@ BITResult FlightControlComputer::executeBuiltInTests(bool startup) {
     }
     
     // 2. Processor test
-    processor_test_passed = executeProcessorTest();
+    processor_test_passed = executeProcessorTest(startup);
     if (!processor_test_passed) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "Processor BIT failed");
         all_tests_passed = false;
     }
     
     // 3. I/O interface test
-    io_test_passed = executeIOTest();
+    io_test_passed = executeIOTest(startup);
     if (!io_test_passed) {
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "I/O interface BIT failed");
         all_tests_passed = false;
@@ -5239,14 +5429,27 @@ bool FlightControlComputer::executeMemoryTest() {
     return memory_usage <= 90.0;
 }
 
-bool FlightControlComputer::executeProcessorTest() {
+bool FlightControlComputer::executeProcessorTest(bool startup) {
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
+    bool hardware_required = false;
     {
         std::lock_guard<std::mutex> lock(hardware_mutex_);
         platform_hal = platform_hal_;
+        hardware_required = hardware_required_at_startup_;
     }
 
+    if (hardware_required &&
+        (!platform_hal ||
+         platform_hal->get_platform() ==
+             autopilot::hal::HardwarePlatform::SIMULATION ||
+         platform_hal->get_unique_device_id() == 0)) {
+        return false;
+    }
     if (platform_hal &&
+        (!platform_hal->is_initialized() || platform_hal->is_error())) {
+        return false;
+    }
+    if (startup && platform_hal &&
         platform_hal->perform_self_test() != autopilot::hal::HALResult::SUCCESS) {
         return false;
     }
@@ -5264,7 +5467,7 @@ bool FlightControlComputer::executeProcessorTest() {
            utilization <= CPU_UTILIZATION_THRESHOLD;
 }
 
-bool FlightControlComputer::executeIOTest() {
+bool FlightControlComputer::executeIOTest(bool startup) {
     std::shared_ptr<autopilot::hal::BoardSupportPackage> bsp;
     std::vector<std::shared_ptr<autopilot::hal::SensorConnector>> connectors;
     {
@@ -5273,7 +5476,7 @@ bool FlightControlComputer::executeIOTest() {
         connectors = hardware_sensor_connectors_;
     }
 
-    if (bsp) {
+    if (startup && bsp) {
         if (connectors.empty()) {
             return false;
         }
@@ -5283,6 +5486,10 @@ bool FlightControlComputer::executeIOTest() {
                 return false;
             }
         }
+    } else if (bsp && !checkCommunicationInterfaces()) {
+        // Runtime BIT observes active links. Loopback changes transceiver state and
+        // is reserved for startup while the aircraft is not under active control.
+        return false;
     }
 
     const auto* active_actuators = getControlSurfaceActuatorManager();
@@ -5805,7 +6012,9 @@ void FlightControlComputer::updateCockpitDisplayStatus() {
         control_state_healthy = hasHealthyControlStateUnlocked(eligible_channel_mask);
         fep = fep_;
         fep_status_builder = fep_display_status_builder_;
-        if (!sps_update_failed_.load(std::memory_order_acquire)) sps = sps_;
+        if (!stallTaskOverdue() && !sps_update_failed_.load(std::memory_order_acquire)) {
+            sps = sps_;
+        }
         display_aircraft_state = current_state_;
 
         autopilot_mode_engaged =
@@ -6016,9 +6225,11 @@ AircraftConfiguration FlightControlComputer::getAircraftConfiguration() const {
 }
 
 // Set flight envelope protection system
-void FlightControlComputer::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep) {
+void FlightControlComputer::setFEP(std::shared_ptr<FlightEnvelopeProtection> fep,
+                                   EnvelopeUpdates updates) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     fep_ = std::move(fep);
+    envelope_updates_ = updates;
     fep_display_status_builder_ = fep_
         ? std::make_shared<FEPDisplayStatusBuilder>(fep_.get())
         : nullptr;
@@ -9120,7 +9331,10 @@ uint32_t FlightControlComputer::updateSafeStateMonitorFromChannels(
         auto& status = statuses[i];
         status.channel_id = i;
 
-        const auto health = channels[i];
+        // A transient input loss excludes the channel from this delivery.
+        // Do not latch a processor fault or block the next independent sample.
+        const bool excluded = (voter_exclusions.value_or(0U) & FCCChannelVote::channelBit(i)) != 0U;
+        const auto health = excluded ? ChannelHealth::FAILED : channels[i];
         status.is_failed = health == ChannelHealth::FAILED;
         status.is_degraded = health == ChannelHealth::DEGRADED;
         switch (health) {

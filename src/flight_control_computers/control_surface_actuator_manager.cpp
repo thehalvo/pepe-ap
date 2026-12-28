@@ -542,7 +542,7 @@ bool ControlSurfaceActuatorManager::independentPathsLocked(
         }
 
         const ActuatorHardwareIdentity identity = actuator->getHardwareIdentity();
-        if (!identity.verified ||
+        if (!identity.verified || !identity.enforces_command_deadline ||
             identity.actuator_serial_number.empty() ||
             identity.controller_serial_number.empty() ||
             identity.power_source_serial_number.empty() ||
@@ -681,6 +681,7 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
             ? limitFailoverDeflection(requested, history.position, constrained)
             : requested;
         auto command = createActuatorCommand(history, target, command_start);
+        if (permit) command.valid_until = permit->deadline;
         // Position rounding can increase the apparent rate between accepted commands.
         auto max_rate = std::numeric_limits<DegreesPerSecond>::max();
         for (const auto& actuator : actuators) {
@@ -714,7 +715,17 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
             observation.surface = surface_type;
             observation.operational = false;
             observation.health = ActuatorHealth::UNKNOWN;
-            const auto status = sendCommandToActuator(*actuator, command, observation, permit);
+            StatusCode status = StatusCode::ERROR_GENERAL;
+            bool actuator_enabled = false;
+            bool driver_threw = false;
+            try {
+                status = sendCommandToActuator(*actuator, command, observation, permit);
+                actuator_enabled = actuator->isEnabled();
+            } catch (...) {
+                driver_threw = true;
+                observation.operational = false;
+                observation.health = ActuatorHealth::FAILED;
+            }
             if (observation.operational) {
                 oldest_feedback = std::min(oldest_feedback, observation.feedback.timestamp);
             }
@@ -724,15 +735,26 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
                 path.fault_description = "Delivery authority expired";
                 continue;
             }
-            auto& health = actuator_health_.at(path.actuator_id);
+            auto health_entry = actuator_health_.find(path.actuator_id);
+            if (health_entry == actuator_health_.end()) {
+                path.actuator_healthy = false;
+                path.command_valid = false;
+                path.fault_description = "Actuator health registration is missing";
+                any_command_failed = true;
+                continue;
+            }
+            auto& health = health_entry->second;
+            if (driver_threw) health = ActuatorHealth::FAILED;
             path.actuator_healthy = status == StatusCode::OK &&
-                actuator->isEnabled() && health == ActuatorHealth::HEALTHY;
+                actuator_enabled && health == ActuatorHealth::HEALTHY;
             path.command_valid = path.actuator_healthy;
             if (path.command_valid) {
                 ++accepted_paths;
                 path.fault_description.clear();
             } else {
-                path.fault_description = "Command send failed";
+                path.fault_description = driver_threw
+                    ? "Actuator path raised an exception"
+                    : "Command send failed";
                 ++failed_commands_;
                 if (health == ActuatorHealth::HEALTHY) {
                     health = ActuatorHealth::DEGRADED;

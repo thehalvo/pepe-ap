@@ -27,6 +27,27 @@ namespace test {
  */
 class MockRTOSTaskInterface : public RTOSTaskInterface {
 public:
+    std::map<std::string, RTOSTaskPartitionStatus> partitions;
+    std::function<void(RTOSTaskPartitionStatus&)> alter_readback;
+    bool support_partitions = false;
+
+    bool createPartitionedTask(const RTOSTaskConfig& config,
+                               std::function<void()> task) override {
+        if (!support_partitions) return false;
+        const auto id = static_cast<uint32_t>(config.partition);
+        partitions[config.name] = {config.partition, id, id + 100U,
+                                   config.period_ms, config.max_execution_time_ms};
+        return createTask(config.name, config.priority, config.stack_size, std::move(task));
+    }
+
+    bool getTaskPartition(const std::string& name, RTOSTaskPartitionStatus& out) const override {
+        const auto it = partitions.find(name);
+        if (it == partitions.end()) return false;
+        out = it->second;
+        if (alter_readback) alter_readback(out);
+        return true;
+    }
+
     bool createTask(const std::string& name,
                    RTOSPriority priority,
                    uint32_t stack_size,
@@ -46,6 +67,7 @@ public:
             return false;
         }
         created_tasks_.erase(name);
+        partitions.erase(name);
         wrappers_.erase(name);
         return true;
     }
@@ -458,6 +480,59 @@ TEST_F(AutopilotRTOSSchedulerTest, TaskConfigurationCreatesTaskSet) {
     EXPECT_TRUE(has_monitoring) << "Should have monitoring tasks";
 }
 
+TEST_F(AutopilotRTOSSchedulerTest, RequiresIndependentBoardPartitionsBeforeDispatch) {
+    RecordProperty("requirements", "CR-SYS-01 CR-SYS-02 DR-FCC-05 SR-AFDM-02 DR-AFDM-03");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get(), true));
+    ASSERT_TRUE(scheduler.configureTasks());
+    auto* tasks = mock_rtos_->getMockTaskInterface();
+    const std::map<std::string, RTOSPartition> expected{
+        {"flight_control_computer", RTOSPartition::FLIGHT_CONTROL},
+        {"autopilot_mode_manager", RTOSPartition::MODE_MANAGEMENT},
+        {"flight_director", RTOSPartition::MODE_MANAGEMENT},
+        {"mode_transition_manager", RTOSPartition::MODE_MANAGEMENT},
+        {"pilot_input_processing", RTOSPartition::MODE_MANAGEMENT},
+        {"data_fusion", RTOSPartition::SENSOR_PROCESSING},
+        {"flight_envelope_protection", RTOSPartition::ENVELOPE_PROTECTION},
+        {"stall_protection", RTOSPartition::STALL_PROTECTION},
+        {"watchdog_monitor", RTOSPartition::MONITORING},
+        {"cockpit_display_status", RTOSPartition::DISPLAY}
+    };
+    int calls = 0;
+    for (const auto& entry : expected) {
+        ASSERT_EQ(scheduler.registerTaskFunction(entry.first, [&] { ++calls; }),
+                  TaskRegistrationStatus::SUCCESS);
+    }
+    const auto reject = [&] {
+        EXPECT_FALSE(scheduler.createRTOSTasks());
+        EXPECT_FALSE(scheduler.areTasksRunning());
+        EXPECT_EQ(tasks->getCreatedTaskCount(), 0U);
+        EXPECT_TRUE(tasks->partitions.empty());
+        EXPECT_EQ(calls, 0);
+    };
+    reject();
+    tasks->support_partitions = true;
+    tasks->alter_readback = [](auto& status) { status.memory_domain = 1; };
+    reject();
+    tasks->alter_readback = [](auto& status) { status.fault_domain = 1; };
+    reject();
+    tasks->alter_readback = [](auto& status) { ++status.execution_budget_ms; };
+    reject();
+    tasks->alter_readback = [](auto& status) { ++status.period_ms; };
+    reject();
+    tasks->alter_readback = [](auto& status) { status.partition = RTOSPartition::UNASSIGNED; };
+    reject();
+    tasks->alter_readback = {};
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    EXPECT_EQ(tasks->partitions.size(), expected.size());
+    for (const auto& entry : expected) {
+        EXPECT_EQ(tasks->partitions.at(entry.first).partition, entry.second);
+    }
+    tasks->runTask("flight_control_computer");
+    EXPECT_EQ(calls, 1);
+    scheduler.stopTasks();
+}
+
 TEST_F(AutopilotRTOSSchedulerTest, AnchorsControlToAcquisitionAndClearsItOnRemoval) {
     RecordProperty("requirements", "FR-FCC-02 PR-FCC-02 PR-SIF-04 DR-FCC-04");
     using Clock = std::chrono::steady_clock;
@@ -499,7 +574,7 @@ TEST_F(AutopilotRTOSSchedulerTest, AnchorsControlToAcquisitionAndClearsItOnRemov
     // The first release is at 27 ms, less any time spent registering.
     const auto registration_ms = (25U - fusion) % 20U;
     EXPECT_LE(22U + registration_ms, static_cast<uint64_t>(elapsed));
-    EXPECT_EQ(control, (fusion + 6U) % 20U);
+    EXPECT_EQ(control, (fusion + 10U) % 20U);
     ASSERT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
     ASSERT_EQ(scheduler.registerTaskFunction("data_fusion", sample),
               TaskRegistrationStatus::SUCCESS);
@@ -507,7 +582,7 @@ TEST_F(AutopilotRTOSSchedulerTest, AnchorsControlToAcquisitionAndClearsItOnRemov
     ASSERT_TRUE(scheduler.createRTOSTasks());
     execute();
     EXPECT_EQ(fusion, 0U);
-    EXPECT_EQ(control, 6U);
+    EXPECT_EQ(control, 10U);
     EXPECT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
     EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
 }
@@ -539,11 +614,70 @@ TEST_F(AutopilotRTOSSchedulerTest, AlignsFusionAndControlAcrossTickRollover) {
     // Dispatch both tasks against the same epoch with different startup costs.
     clock->delayUntilTick(epoch + 2U);
     tasks->runTask("flight_control_computer");
-    EXPECT_EQ(control - epoch, 6U);
+    EXPECT_EQ(control - epoch, 10U);
     clock->delayUntilTick(epoch);
     tasks->runTask("data_fusion");
     EXPECT_EQ(fusion, (std::vector<uint32_t>{epoch, epoch + 20U, epoch + 40U}));
     EXPECT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
+}
+
+TEST_F(AutopilotRTOSSchedulerTest, ContainsEnvelopeTaskFaultAcrossTickRollover) {
+    RecordProperty("requirements", "CR-SYS-01 CR-SYS-02 CR-SYS-03 CR-SYS-05 DR-FEP-04");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
+    ASSERT_TRUE(scheduler.configureTasks());
+    auto* clock = mock_rtos_->getMockTimeInterface();
+    auto* tasks = mock_rtos_->getMockTaskInterface();
+    constexpr uint32_t epoch = UINT32_MAX - 2U;
+    clock->setTickCount(epoch);
+    uint32_t envelope_calls = 0;
+    uint32_t stall_calls = 0;
+    uint32_t control_calls = 0;
+    uint32_t fusion_calls = 0;
+    const auto envelope = [&] {
+        ++envelope_calls;
+        EXPECT_EQ(clock->getTickCount() - epoch, 8U);
+        throw std::runtime_error("Injected envelope fault");
+    };
+    const auto fusion = [&] {
+        EXPECT_EQ(clock->getTickCount() - epoch, 20U * fusion_calls);
+        if (++fusion_calls == 2) scheduler.stopTasks();
+    };
+    ASSERT_EQ(scheduler.registerTaskFunctions(
+                  {{"flight_envelope_protection", envelope}, {"data_fusion", fusion}},
+                  std::nullopt, this), TaskRegistrationStatus::SUCCESS);
+    ASSERT_EQ(scheduler.registerTaskFunction("stall_protection", [&] {
+        EXPECT_EQ(clock->getTickCount() - epoch, 4U);
+        ++stall_calls;
+        throw std::runtime_error("Injected stall fault");
+    }), TaskRegistrationStatus::SUCCESS);
+    ASSERT_EQ(scheduler.registerTaskFunction("flight_control_computer", [&] {
+        EXPECT_EQ(clock->getTickCount() - epoch, 10U);
+        ++control_calls;
+    }), TaskRegistrationStatus::SUCCESS);
+    ASSERT_TRUE(scheduler.createRTOSTasks());
+    ASSERT_TRUE(scheduler.ownsTaskFunctions({"flight_envelope_protection"}, this, true));
+    EXPECT_EQ(scheduler.getTaskConfig("flight_envelope_protection")->period_ms, 20U);
+    tasks->runTask("flight_envelope_protection");
+    EXPECT_FALSE(scheduler.ownsTaskFunctions({"flight_envelope_protection"}, this, true));
+    EXPECT_TRUE(scheduler.ownsTaskFunctions({"data_fusion"}, this, true));
+    tasks->runTask("flight_envelope_protection");
+    EXPECT_EQ(envelope_calls, 1U);
+    EXPECT_EQ(scheduler.getTaskConfig("stall_protection")->period_ms, 20U);
+    clock->setTickCount(epoch);
+    tasks->runTask("stall_protection");
+    EXPECT_EQ(stall_calls, 1U);
+    EXPECT_TRUE(scheduler.ownsTaskFunctions({"data_fusion"}, this, true));
+    clock->setTickCount(epoch);
+    tasks->runTask("flight_control_computer");
+    EXPECT_EQ(control_calls, 1U);
+    clock->setTickCount(epoch);
+    tasks->runTask("data_fusion");
+    EXPECT_EQ(fusion_calls, 2U);
+    EXPECT_TRUE(scheduler.unregisterTaskFunctions(
+        {"data_fusion", "flight_envelope_protection"}, this));
+    EXPECT_TRUE(scheduler.unregisterTaskFunction("stall_protection"));
     EXPECT_TRUE(scheduler.unregisterTaskFunction("flight_control_computer"));
 }
 
@@ -934,8 +1068,10 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredParti
         ControlCommands pilot;
         pilot.valid = true;
         ASSERT_EQ(director.updateScheduledInputSnapshot(state, pilot), StatusCode::OK);
+        EXPECT_EQ(notifications[AFDPartitionType::PILOT_INPUT], 1U);
         ASSERT_EQ(director.requestModeEngagement(AutopilotMode::ALTITUDE_HOLD),
                   StatusCode::OK);
+        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 1U);
 
         const auto run_periodic_task = [&](const std::string& name) {
             ASSERT_TRUE(scheduler.createRTOSTasks());
@@ -956,9 +1092,9 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredParti
         EXPECT_EQ(metrics["scheduled_partition_pilot_input_processing_successes"], 1.0);
         EXPECT_EQ(metrics["scheduled_partition_mode_transition_successes"], 1.0);
 
-        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 2U);
+        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 3U);
         EXPECT_EQ(notifications[AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE], 1U);
-        EXPECT_EQ(notifications[AFDPartitionType::PILOT_INPUT], 1U);
+        EXPECT_EQ(notifications[AFDPartitionType::PILOT_INPUT], 2U);
         ASSERT_EQ(adapter->setPartitionMode(
                       AFDPartitionType::MODE_MANAGEMENT,
                       autopilot::arinc653::PartitionOperatingMode::IDLE),
@@ -967,7 +1103,7 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredParti
         EXPECT_EQ(director.engageModeARINC653(AutopilotMode::HEADING_HOLD),
                   StatusCode::ERROR_INVALID_STATE);
         EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
-        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 2U);
+        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 3U);
         metrics = director.getTimingMetrics();
         EXPECT_EQ(metrics["scheduled_partition_mode_manager_failures"], 1.0);
         ASSERT_EQ(adapter->setPartitionMode(
@@ -981,6 +1117,7 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredParti
         run_periodic_task("autopilot_mode_manager");
         run_periodic_task("mode_transition_manager");
         EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+        EXPECT_EQ(notifications[AFDPartitionType::MODE_MANAGEMENT], 5U);
 
         ASSERT_EQ(director.handlePartitionFault(
                       LogicalPartitionManager::MODE_MANAGEMENT,
@@ -991,7 +1128,9 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredParti
 
         pilot.elevator = 0.9;
         ASSERT_EQ(director.updateScheduledPilotInput(pilot), StatusCode::OK);
+        EXPECT_EQ(notifications[AFDPartitionType::PILOT_INPUT], 3U);
         run_periodic_task("pilot_input_processing");
+        EXPECT_EQ(notifications[AFDPartitionType::PILOT_INPUT], 4U);
         EXPECT_TRUE(director.isPilotOverrideActive());
         EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
 
@@ -1204,6 +1343,12 @@ TEST_F(AutopilotRTOSSchedulerTest, RejectsTaskRegistrationAfterTaskSetCreation) 
 
     ASSERT_EQ(scheduler.registerTaskFunction("autopilot_mode_manager", [] {}),
               TaskRegistrationStatus::SUCCESS);
+    // Replace the logging reservation after the task set has stopped.
+    EXPECT_EQ(scheduler.registerTask(
+                  "late_registration_task", RTOSPriority::MODE_MANAGER,
+                  RTOSTimingCategory::MODE_MANAGEMENT, 100, 1, 2048, [] {}),
+              TaskRegistrationStatus::SCHEDULABILITY_VIOLATION);
+    ASSERT_TRUE(scheduler.unregisterTask("logging"));
     ASSERT_EQ(scheduler.registerTask(
                   "late_registration_task",
                   RTOSPriority::MODE_MANAGER,
@@ -1394,7 +1539,7 @@ TEST_F(AutopilotRTOSSchedulerTest, ResponseTimeIncludesHigherPriorityInterferenc
     const auto analysis = scheduler.analyzeSchedulability();
 
     ASSERT_TRUE(analysis.task_schedulability.at("flight_control_computer"));
-    EXPECT_EQ(analysis.worst_case_response_times.at("flight_control_computer"), 8U);
+    EXPECT_EQ(analysis.worst_case_response_times.at("flight_control_computer"), 5U);
     EXPECT_GT(analysis.worst_case_response_times.at("flight_control_computer"),
               scheduler.getTaskConfig("flight_control_computer")->max_execution_time_ms);
 }
@@ -1404,6 +1549,8 @@ TEST_F(AutopilotRTOSSchedulerTest, RejectsInterferenceEvenBelowTheUtilizationLim
     auto& scheduler = getAutopilotRTOSScheduler();
     ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
     ASSERT_TRUE(scheduler.configureTasks());
+    // Free enough utilization to isolate the response time check.
+    ASSERT_TRUE(scheduler.unregisterTask("pilot_input_processing"));
     const auto before = scheduler.getUtilization();
     ASSERT_LT(before + 0.025, 0.70);
     EXPECT_EQ(scheduler.registerTask("blocking_monitor", RTOSPriority::SYSTEM_MONITOR,
@@ -1469,7 +1616,7 @@ TEST_F(AutopilotRTOSSchedulerTest, RejectsConcurrentInvocationOfOneTask) {
     first_invocation.get();
 
     EXPECT_EQ(callback_count.load(), 1U);
-    EXPECT_FALSE(scheduler.areTasksRunning());
+    EXPECT_TRUE(scheduler.areTasksRunning());
     scheduler.stopTasks();
 }
 

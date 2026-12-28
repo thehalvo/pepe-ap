@@ -271,14 +271,33 @@ ControlCommands FCCFEPCoordinationModule::coordinate(
     auto start_time = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
-    FEPCommandDecision local;
-    auto& evaluation = decision ? *decision : local;
+    FEPCommandDecision evaluation;
     if (fep_) {
         evaluation = fep_->evaluateCommand(fcc_commands);
     } else {
         evaluation = {};
         evaluation.commands = fcc_commands;
     }
+    if (decision) *decision = evaluation;
+    return coordinateEvaluatedUnlocked(fcc_commands, state, evaluation, start_time);
+}
+
+ControlCommands FCCFEPCoordinationModule::coordinateEvaluated(
+    const ControlCommands& fcc_commands,
+    const AircraftState& state,
+    const FEPCommandDecision& decision) {
+    AP_REQUIREMENT_TRACE("FR-FEP-06",
+        "Blend FEP protected commands and reduce FCC authority for envelope hazards");
+    const auto start_time = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mutex_);
+    return coordinateEvaluatedUnlocked(fcc_commands, state, decision, start_time);
+}
+
+ControlCommands FCCFEPCoordinationModule::coordinateEvaluatedUnlocked(
+    const ControlCommands& fcc_commands,
+    const AircraftState& state,
+    const FEPCommandDecision& evaluation,
+    std::chrono::steady_clock::time_point start_time) {
     const bool fep_enabled = evaluation.enabled;
     const auto& fep_commands = evaluation.commands;
     ProtectionStatus fep_status = evaluation.highest_priority;

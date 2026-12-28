@@ -400,6 +400,7 @@ public:
         const SensorData& sensor_data,
         TimePoint airspeed_timestamp);
     void invalidateStallProtectionBackupInput();
+    std::optional<AircraftState> getAirspeedWarningInput() const;
     std::optional<AircraftState> getPublishedAircraftState() const;
     std::optional<std::array<std::string, 2>> getConfiguredSensorSourceIds() const;
     StatusCode setMultiFCCHardwareArchitecture(
@@ -697,17 +698,16 @@ public:
      */
     bool generateSensorTimingReport(const std::string& filename) const;
     
-    /**
-     * @brief Set flight envelope protection system
-     * @param fep Flight envelope protection system
-     */
-    void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep);
+    enum class EnvelopeUpdates { INLINE, SCHEDULED };
+    void setFEP(std::shared_ptr<FlightEnvelopeProtection> fep,
+                EnvelopeUpdates updates = EnvelopeUpdates::INLINE);
     
     /**
      * @brief Set stall protection system
      * @param sps Stall protection system
      */
     void setSPS(std::shared_ptr<StallProtectionSystem> sps);
+    bool stallTaskOverdue() const noexcept;
 
     bool isStallProtectionSystemConnected(
         const StallProtectionSystem* sps) const;
@@ -1504,14 +1504,18 @@ private:
     struct CycleProtection {
         std::shared_ptr<FlightEnvelopeProtection> fep;
         std::shared_ptr<StallProtectionSystem> sps;
+        std::unique_lock<std::mutex> stall_observation;
         std::shared_ptr<FCCFEPCoordinationModule> coordinator;
         FEPInterventionDeliveryToken intervention_delivery_token{};
         TimePoint deadline{};
+        bool update_failed = false;
         bool complete = false;
     };
 
     CycleProtection updateProtectionSystems(const AircraftState& state, uint32_t cycle_id,
                                             TimePoint deadline);
+    void runScheduledStallProtection();
+    double pilotColumnPositionUnlocked(TimePoint now) const;
     void updateAirspeedBackupProtection(uint32_t cycle_id, TimePoint deadline);
     void recordSPSUpdateResult(
         const std::shared_ptr<StallProtectionSystem>& sps,
@@ -1612,8 +1616,8 @@ private:
     
     // Individual BIT test methods
     bool executeMemoryTest();
-    bool executeProcessorTest();
-    bool executeIOTest();
+    bool executeProcessorTest(bool startup);
+    bool executeIOTest(bool startup);
     bool executeControlLawIntegrityTest();
     
     // Status string conversion helpers
@@ -1786,7 +1790,14 @@ private:
     std::unique_ptr<FaultDetectorStorage> fault_detector_storage_;
     FaultDetector* fault_detector_ = nullptr;
     std::shared_ptr<FlightEnvelopeProtection> fep_;
+    EnvelopeUpdates envelope_updates_ = EnvelopeUpdates::INLINE;
     std::shared_ptr<StallProtectionSystem> sps_;
+    bool scheduled_stall_updates_{false};
+    std::atomic<TimePoint> stall_task_deadline_{TimePoint::max()};
+    std::mutex stall_observation_mutex_;
+    std::weak_ptr<StallProtectionSystem> stall_observer_;
+    TimePoint stall_observation_time_{};
+    uint32_t stall_release_{0};
     std::atomic<bool> sps_update_failed_{false};
     std::shared_ptr<FCCFEPCoordinationModule> fcc_fep_coordinator_;
     std::shared_ptr<AFDSPSCoordinationModule> afd_sps_coordinator_;

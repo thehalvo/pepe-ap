@@ -224,7 +224,7 @@ private:
     StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message, uint64_t& authority,
                                    Statistics& before_receive);
     Statistics statisticsLocked() const;
-    uint64_t currentAuthority() const;
+    uint64_t currentAuthority(TimePoint deadline = TimePoint::max()) const;
     StatusCode selectEmergencyBank(const AutopilotFlightDirector* owner, Degrees bank);
     bool permitsEmergencyBank(uint64_t authority, uint64_t sequence, Degrees bank) const;
     StatusCode publishInternal(

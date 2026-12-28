@@ -867,15 +867,21 @@ StatusCode AutopilotFlightDirector::updateScheduledPilotInput(
 
 StatusCode AutopilotFlightDirector::updateScheduledPilotInputSample(
     const PilotInputSample& sample) {
-    if (!sample.commands.valid || !validPilotControls(sample.commands)) {
-        return StatusCode::ERROR_INVALID_PARAMETER;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!scheduler_pilot_input_.merge(sample, std::chrono::steady_clock::now())) {
-        return StatusCode::ERROR_TIMING_VIOLATION;
-    }
-    queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
-    return StatusCode::OK;
+    return executeScheduledPartitioned(
+        PartitionPrivilege::CRITICAL_CONTROL,
+        AFDPartitionType::PILOT_INPUT,
+        "pilot_input_ingress",
+        [this, &sample] {
+            if (!sample.commands.valid || !validPilotControls(sample.commands)) {
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!scheduler_pilot_input_.merge(sample, std::chrono::steady_clock::now())) {
+                return StatusCode::ERROR_TIMING_VIOLATION;
+            }
+            queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
+            return StatusCode::OK;
+        });
 }
 
 void AutopilotFlightDirector::queueScheduledPilotSampleUnlocked(
@@ -937,28 +943,35 @@ StatusCode AutopilotFlightDirector::processScheduledPilotOverrideSampleUnlocked(
 StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
     const AircraftState& state,
     const ControlCommands& pilot_input) {
-    if (!validPilotControls(pilot_input)) return StatusCode::ERROR_INVALID_PARAMETER;
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
-    // Keep pilot takeover available even if the measurement just expired.
-    scheduler_pilot_input_ = PilotInputSample::simultaneous(
-        pilot_input, std::chrono::steady_clock::now());
-    scheduler_pilot_input_.commands.valid = true;
-    queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
-    const auto result = acceptScheduledAircraftStateUnlocked(state);
-    if (result == StatusCode::OK) {
-        // The return value acknowledges the snapshot. Cache even a failed
-        // validation so every task sees the same result for this measurement.
-        validateScheduledStateUnlocked();
-    }
-    return result;
+    return executeScheduledPartitioned(
+        PartitionPrivilege::CRITICAL_CONTROL,
+        AFDPartitionType::PILOT_INPUT,
+        "legacy_input_snapshot_ingress",
+        [this, &state, &pilot_input] {
+            if (!validPilotControls(pilot_input)) return StatusCode::ERROR_INVALID_PARAMETER;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
+            scheduler_pilot_input_ = PilotInputSample::simultaneous(
+                pilot_input, std::chrono::steady_clock::now());
+            scheduler_pilot_input_.commands.valid = true;
+            queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
+            const auto result = acceptScheduledAircraftStateUnlocked(state);
+            if (result == StatusCode::OK) validateScheduledStateUnlocked();
+            return result;
+        });
 }
 
 StatusCode AutopilotFlightDirector::updateScheduledAircraftState(const AircraftState& state) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
-    const auto result = acceptScheduledAircraftStateUnlocked(state);
-    return result == StatusCode::OK ? validateScheduledStateUnlocked() : result;
+    return executeScheduledPartitioned(
+        PartitionPrivilege::CRITICAL_CONTROL,
+        AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE,
+        "legacy_aircraft_state_ingress",
+        [this, &state] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
+            const auto result = acceptScheduledAircraftStateUnlocked(state);
+            return result == StatusCode::OK ? validateScheduledStateUnlocked() : result;
+        });
 }
 
 StatusCode AutopilotFlightDirector::acceptScheduledAircraftStateUnlocked(
@@ -1354,26 +1367,34 @@ StatusCode AutopilotFlightDirector::executeScheduledPartitioned(
     }
 
     StatusCode result = StatusCode::ERROR_NOT_INITIALIZED;
+    bool nested_in_partition = false;
     if (partition_manager_) {
         const auto partition = AFD_ARINC653_PartitionAdapter::logicalPartitionFor(
             arinc_partition_type);
-        // A logical partition permits one invocation at a time. Serialize coincident
-        // releases before entry so one periodic task cannot displace its sibling.
-        std::lock_guard<std::mutex> dispatch(
-            partition == LogicalPartitionManager::MODE_MANAGEMENT
-                ? scheduled_mode_mutex_ : scheduled_control_mutex_);
-        result = partition_manager_->executeInPartition(
-            partition,
-            required_privilege,
-            [&]() {
-                if (!arinc653_required) {
-                    return callback();
-                }
-                if (!adapter || !adapter->isARINC653ModeEnabled()) {
-                    return StatusCode::ERROR_NOT_INITIALIZED;
-                }
-                return adapter->executePartitioned(arinc_partition_type, callback);
-            });
+        const PartitionContext* current_context =
+            partition_manager_->getCurrentPartitionContext();
+        nested_in_partition = current_context != nullptr &&
+            current_context->partition_id == partition;
+        if (nested_in_partition) {
+            result = partition_manager_->executeWithinCurrentPartition(
+                partition, required_privilege, callback);
+        } else {
+            std::lock_guard<std::mutex> dispatch(
+                partition == LogicalPartitionManager::MODE_MANAGEMENT
+                    ? scheduled_mode_mutex_ : scheduled_control_mutex_);
+            result = partition_manager_->executeInPartition(
+                partition,
+                required_privilege,
+                [&]() {
+                    if (!arinc653_required) {
+                        return callback();
+                    }
+                    if (!adapter || !adapter->isARINC653ModeEnabled()) {
+                        return StatusCode::ERROR_NOT_INITIALIZED;
+                    }
+                    return adapter->executePartitioned(arinc_partition_type, callback);
+                });
+        }
     }
 
     const std::string metric_prefix =
@@ -1383,6 +1404,25 @@ StatusCode AutopilotFlightDirector::executeScheduledPartitioned(
         timing_metrics_[metric_prefix + "_attempts"] += 1.0;
         timing_metrics_[metric_prefix + (result == StatusCode::OK
                              ? "_successes" : "_failures")] += 1.0;
+    }
+    if (!nested_in_partition && partition_manager_) {
+        const auto partition = AFD_ARINC653_PartitionAdapter::logicalPartitionFor(
+            arinc_partition_type);
+        if (!partition_manager_->monitorPartitionHealth(partition).is_responsive &&
+            partition < partition_fault_handled_.size()) {
+            bool first_fault = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!partition_fault_handled_[partition]) {
+                    partition_fault_handled_[partition] = true;
+                    first_fault = true;
+                }
+            }
+            if (first_fault) {
+                handlePartitionFault(partition,
+                    "Scheduled partition execution or resource limit failed");
+            }
+        }
     }
     if (result != StatusCode::OK && result != StatusCode::NOT_CONFIGURED) {
         AP_LOG_WARNING(
@@ -1394,6 +1434,17 @@ StatusCode AutopilotFlightDirector::executeScheduledPartitioned(
 }
 
 StatusCode AutopilotFlightDirector::processInputs(
+    const AircraftState& submitted_state, const ControlCommands& pilot_input) {
+    return executeScheduledPartitioned(
+        PartitionPrivilege::CRITICAL_CONTROL,
+        AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE,
+        "legacy_process_inputs",
+        [this, &submitted_state, &pilot_input] {
+            return processInputsBody(submitted_state, pilot_input);
+        });
+}
+
+StatusCode AutopilotFlightDirector::processInputsBody(
     const AircraftState& submitted_state, const ControlCommands& pilot_input) {
     const StatusCode scheduler_result = registerWithScheduler();
     if (scheduler_result != StatusCode::OK &&
@@ -1855,46 +1906,44 @@ std::optional<FlightPhase> AutopilotFlightDirector::validatedEngagementPhaseUnlo
 }
 
 StatusCode AutopilotFlightDirector::requestModeEngagement(AutopilotMode mode) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (static_cast<uint32_t>(mode) >= static_cast<uint32_t>(AutopilotMode::NUM_MODES)) {
-        return StatusCode::ERROR_INVALID_PARAMETER;
-    }
-    if (mode != AutopilotMode::NONE &&
-        (pilot_override_active_ ||
-         (override_manager_ && override_manager_->isOverrideActive()))) {
-        return StatusCode::ERROR_INVALID_STATE;
-    }
-    if (!beginModeSelectionUnlocked(mode, lock)) {
-        return StatusCode::ERROR_INVALID_STATE;
-    }
-
-    // A request can precede the first observation. Engagement always requires one.
-    if (mode != AutopilotMode::NONE && scheduler_input_valid_) {
-        if (validateScheduledStateUnlocked() != StatusCode::OK) {
-            return StatusCode::ERROR_INVALID_STATE;
-        }
-        const FlightPhase validation_phase =
-            engagementPhaseForStateUnlocked(scheduler_aircraft_state_);
-        if (!isTransitionValid(active_mode_, mode, validation_phase)) {
-            return StatusCode::ERROR_INVALID_PARAMETER;
-        }
-    }
-    
-    // Check if we can initiate a new mode request (minimum delay enforcement)
-    auto current_time = std::chrono::steady_clock::now();
-    auto time_since_last_change = current_time - last_mode_change_time_;
-    if (mode_transition_has_occurred_ &&
-        time_since_last_change < TimingConstraints::MODE_TRANSITION_DELAY) {
-        return StatusCode::ERROR_TOO_FREQUENT;
-    }
-    
-    // Set up pending mode request with timing
-    pending_mode_request_.requested_mode = mode;
-    pending_mode_request_.request_time = current_time;
-    pending_mode_request_.is_pending = true;
-    pending_mode_request_.has_timed_out = false;
-    
-    return StatusCode::OK;
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "mode_request_ingress",
+        [this, mode] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (static_cast<uint32_t>(mode) >= static_cast<uint32_t>(AutopilotMode::NUM_MODES)) {
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+            if (mode != AutopilotMode::NONE &&
+                (pilot_override_active_ ||
+                 (override_manager_ && override_manager_->isOverrideActive()))) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+            if (!beginModeSelectionUnlocked(mode, lock)) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+            if (mode != AutopilotMode::NONE && scheduler_input_valid_) {
+                if (validateScheduledStateUnlocked() != StatusCode::OK) {
+                    return StatusCode::ERROR_INVALID_STATE;
+                }
+                const FlightPhase validation_phase =
+                    engagementPhaseForStateUnlocked(scheduler_aircraft_state_);
+                if (!isTransitionValid(active_mode_, mode, validation_phase)) {
+                    return StatusCode::ERROR_INVALID_PARAMETER;
+                }
+            }
+            const auto current_time = std::chrono::steady_clock::now();
+            if (mode_transition_has_occurred_ &&
+                current_time - last_mode_change_time_ < TimingConstraints::MODE_TRANSITION_DELAY) {
+                return StatusCode::ERROR_TOO_FREQUENT;
+            }
+            pending_mode_request_.requested_mode = mode;
+            pending_mode_request_.request_time = current_time;
+            pending_mode_request_.is_pending = true;
+            pending_mode_request_.has_timed_out = false;
+            return StatusCode::OK;
+        });
 }
 
 bool AutopilotFlightDirector::beginModeSelectionUnlocked(
@@ -1912,19 +1961,39 @@ bool AutopilotFlightDirector::beginModeSelectionUnlocked(
 }
 
 StatusCode AutopilotFlightDirector::engageMode(AutopilotMode mode) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (!beginModeSelectionUnlocked(mode, lock)) {
-        return StatusCode::ERROR_INVALID_STATE;
+    if (mode == AutopilotMode::GO_AROUND) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!go_around_reference_.valid()) return StatusCode::ERROR_DATA_INVALID;
     }
-    return engageModeUnlocked(mode);
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "mode_engagement_ingress",
+        [this, mode] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (!beginModeSelectionUnlocked(mode, lock)) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+            return engageModeUnlocked(mode);
+        });
 }
 
 StatusCode AutopilotFlightDirector::selectMode(AutopilotMode mode) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (!beginModeSelectionUnlocked(mode, lock)) {
-        return StatusCode::ERROR_INVALID_STATE;
+    if (mode == AutopilotMode::GO_AROUND) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!go_around_reference_.valid()) return StatusCode::ERROR_DATA_INVALID;
     }
-    return engageModeUnlocked(mode, EngagementSource::PILOT);
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "pilot_mode_selection",
+        [this, mode] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (!beginModeSelectionUnlocked(mode, lock)) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+            return engageModeUnlocked(mode, EngagementSource::PILOT);
+        });
 }
 
 StatusCode AutopilotFlightDirector::engageModeUnlocked(
@@ -2335,51 +2404,65 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
 }
 
 StatusCode AutopilotFlightDirector::requestModeChange(AutopilotMode mode) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    if (!beginModeSelectionUnlocked(mode, lock)) {
-        return StatusCode::ERROR_INVALID_STATE;
+    if (mode == AutopilotMode::GO_AROUND) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!go_around_reference_.valid()) return StatusCode::ERROR_DATA_INVALID;
     }
-    // A pending automatic request cannot clear a pilot disconnect or replace an escape.
-    if (mode == AutopilotMode::GO_AROUND && coupled_go_around_source_ &&
-        active_mode_ != mode && !isCoupledApproachMode(active_mode_)) {
-        return StatusCode::ERROR_INVALID_MODE;
-    }
-    return engageModeUnlocked(mode);
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "automatic_mode_change",
+        [this, mode] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (!beginModeSelectionUnlocked(mode, lock)) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+            if (mode == AutopilotMode::GO_AROUND && coupled_go_around_source_ &&
+                active_mode_ != mode && !isCoupledApproachMode(active_mode_)) {
+                return StatusCode::ERROR_INVALID_MODE;
+            }
+            return engageModeUnlocked(mode);
+        });
 }
 
 StatusCode AutopilotFlightDirector::armMode(AutopilotMode mode) {
-    synchronizeFCCCommunicationLoss();
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    if (fcc_communication_loss_recovery_pending_) {
-        return StatusCode::ERROR_INVALID_STATE;
-    }
-    
-    // Cannot arm NONE mode
-    if (mode == AutopilotMode::NONE) {
-        return StatusCode::ERROR_INVALID_PARAMETER;
-    }
-    
-    // Update the armed state for this mode
-    armed_modes_[mode] = true;
-    
-    // Update the mode annunciation
-    updateModeAnnunciation(mode, false, true);
-    
-    return StatusCode::OK;
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "pilot_mode_arm",
+        [this, mode] {
+            synchronizeFCCCommunicationLoss();
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (fcc_communication_loss_recovery_pending_) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+            if (mode == AutopilotMode::NONE ||
+                static_cast<uint32_t>(mode) >= static_cast<uint32_t>(AutopilotMode::NUM_MODES)) {
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
+            armed_modes_[mode] = true;
+            updateModeAnnunciation(mode, false, true);
+            return StatusCode::OK;
+        });
 }
 
 StatusCode AutopilotFlightDirector::disarmMode(AutopilotMode mode) {
-    const int mode_value = static_cast<int>(mode);
-    if (mode_value <= static_cast<int>(AutopilotMode::NONE) ||
-        mode_value >= static_cast<int>(AutopilotMode::NUM_MODES)) {
-        return StatusCode::ERROR_INVALID_PARAMETER;
-    }
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "pilot_mode_disarm",
+        [this, mode] {
+            const int mode_value = static_cast<int>(mode);
+            if (mode_value <= static_cast<int>(AutopilotMode::NONE) ||
+                mode_value >= static_cast<int>(AutopilotMode::NUM_MODES)) {
+                return StatusCode::ERROR_INVALID_PARAMETER;
+            }
 
-    std::lock_guard<std::mutex> lock(mutex_);
-    armed_modes_[mode] = false;
-    updateModeAnnunciation(mode, active_mode_ == mode, false);
-    return StatusCode::OK;
+            std::lock_guard<std::mutex> lock(mutex_);
+            armed_modes_[mode] = false;
+            updateModeAnnunciation(mode, active_mode_ == mode, false);
+            return StatusCode::OK;
+        });
 }
 
 StatusCode AutopilotFlightDirector::disengageAll() {
@@ -2794,68 +2877,83 @@ StatusCode AutopilotFlightDirector::completeCoupledGoAround(
 }
 
 StatusCode AutopilotFlightDirector::setEmergencyDescentBankTarget(Degrees bank) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!fcc_command_interface_) {
-        return StatusCode::NOT_CONFIGURED;
-    }
-    if (bank == 0.0) {
-        return fcc_command_interface_->selectEmergencyBank(this, 0.0);
-    }
-    if (active_mode_ != AutopilotMode::DESCENT) {
-        return StatusCode::ERROR_INVALID_MODE;
-    }
-    const double maximum_bank = emergencyDescentBankLimit(aircraft_config_);
-    if (!std::isfinite(bank) || maximum_bank <= 0.0) {
-        fcc_command_interface_->selectEmergencyBank(this, 0.0);
-        return StatusCode::ERROR_DATA_INVALID;
-    }
-    return fcc_command_interface_->selectEmergencyBank(
-        this, std::clamp(bank, -maximum_bank, maximum_bank));
+    return executeScheduledPartitioned(
+        PartitionPrivilege::CRITICAL_CONTROL,
+        AFDPartitionType::FLIGHT_DIRECTOR_GUIDANCE,
+        "emergency_descent_bank_command",
+        [this, bank] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!fcc_command_interface_) return StatusCode::NOT_CONFIGURED;
+            if (bank == 0.0) {
+                return fcc_command_interface_->selectEmergencyBank(this, 0.0);
+            }
+            if (active_mode_ != AutopilotMode::DESCENT) {
+                return StatusCode::ERROR_INVALID_MODE;
+            }
+            const double maximum_bank = emergencyDescentBankLimit(aircraft_config_);
+            if (!std::isfinite(bank) || maximum_bank <= 0.0) {
+                fcc_command_interface_->selectEmergencyBank(this, 0.0);
+                return StatusCode::ERROR_DATA_INVALID;
+            }
+            return fcc_command_interface_->selectEmergencyBank(
+                this, std::clamp(bank, -maximum_bank, maximum_bank));
+        });
 }
 
 StatusCode AutopilotFlightDirector::setVNAVGuidance(
     const VerticalGuidanceCommand& guidance, TimePoint timestamp) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!isFMSVerticalMode(active_mode_)) {
-        return StatusCode::ERROR_INVALID_MODE;
-    }
-    auto version = guidance.plan_version;
-    if (guidance.external_source) {
-        if (!version || version->revision == 0U) {
-            return StatusCode::ERROR_DATA_INVALID;
-        }
-        timestamp = guidance.timestamp;
-    } else {
-        // A local VNAV calculation belongs to the current local plan only.
-        if (!version && fms_integration_) {
-            version = fms_integration_->getActivePlanVersion();
-        }
-        if (version && version->revision != 0U) {
-            return StatusCode::ERROR_DATA_INVALID;
-        }
-    }
-    if (!guidance.guidance_valid ||
-        !isModeTargetRecordUsableUnlocked(
-            AutopilotMode::VERTICAL_SPEED, guidance.target_vertical_speed,
-            ModeTargetSource::FMS, timestamp)) {
-        return StatusCode::ERROR_DATA_INVALID;
-    }
-    const StatusCode result = setModeTargetUnlocked(
-        active_mode_, guidance.target_altitude, ModeTargetSource::FMS, timestamp,
-        ModeTargetKind::UNSPECIFIED, version);
-    if (result == StatusCode::OK) {
-        fms_vertical_guidance_ = guidance;
-        fms_vertical_guidance_->plan_version = version;
-        fms_vertical_guidance_timestamp_ = timestamp;
-    }
-    return result;
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::FMS_INTERFACE,
+        "vnav_guidance_ingress",
+        [this, &guidance, timestamp] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto accepted_timestamp = timestamp;
+            if (!isFMSVerticalMode(active_mode_)) {
+                return StatusCode::ERROR_INVALID_MODE;
+            }
+            auto version = guidance.plan_version;
+            if (guidance.external_source) {
+                if (!version || version->revision == 0U) {
+                    return StatusCode::ERROR_DATA_INVALID;
+                }
+                accepted_timestamp = guidance.timestamp;
+            } else {
+                if (!version && fms_integration_) {
+                    version = fms_integration_->getActivePlanVersion();
+                }
+                if (version && version->revision != 0U) {
+                    return StatusCode::ERROR_DATA_INVALID;
+                }
+            }
+            if (!guidance.guidance_valid ||
+                !isModeTargetRecordUsableUnlocked(
+                    AutopilotMode::VERTICAL_SPEED, guidance.target_vertical_speed,
+                    ModeTargetSource::FMS, accepted_timestamp)) {
+                return StatusCode::ERROR_DATA_INVALID;
+            }
+            const StatusCode result = setModeTargetUnlocked(
+                active_mode_, guidance.target_altitude, ModeTargetSource::FMS,
+                accepted_timestamp, ModeTargetKind::UNSPECIFIED, version);
+            if (result == StatusCode::OK) {
+                fms_vertical_guidance_ = guidance;
+                fms_vertical_guidance_->plan_version = version;
+                fms_vertical_guidance_timestamp_ = accepted_timestamp;
+            }
+            return result;
+        });
 }
 
 StatusCode AutopilotFlightDirector::setModeTarget(AutopilotMode mode, double target_value) {
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    return setModeTargetUnlocked(
-        mode, target_value, ModeTargetSource::PILOT_MCP, TimePoint{});
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "mode_target_ingress",
+        [this, mode, target_value] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return setModeTargetUnlocked(
+                mode, target_value, ModeTargetSource::PILOT_MCP, TimePoint{});
+        });
 }
 
 StatusCode AutopilotFlightDirector::setModeTarget(
@@ -2863,17 +2961,29 @@ StatusCode AutopilotFlightDirector::setModeTarget(
     double target_value,
     ModeTargetSource source,
     TimePoint timestamp) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return setModeTargetUnlocked(mode, target_value, source, timestamp);
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "mode_target_ingress",
+        [this, mode, target_value, source, timestamp] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return setModeTargetUnlocked(mode, target_value, source, timestamp);
+        });
 }
 
 StatusCode AutopilotFlightDirector::setModeTarget(
     AutopilotMode mode,
     const ModeTarget& target) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return setModeTargetUnlocked(
-        mode, target.value, target.source, target.timestamp, target.kind,
-        target.fms_plan_version);
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "mode_target_ingress",
+        [this, mode, target] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return setModeTargetUnlocked(
+                mode, target.value, target.source, target.timestamp, target.kind,
+                target.fms_plan_version);
+        });
 }
 
 ModeTargetValidation AutopilotFlightDirector::validateModeTarget(
@@ -3970,6 +4080,17 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
 }
 
 StatusCode AutopilotFlightDirector::requestFlightPhaseTransition(FlightPhase target_phase) {
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::MODE_MANAGEMENT,
+        "flight_phase_transition_request",
+        [this, target_phase] {
+            return requestFlightPhaseTransitionBody(target_phase);
+        });
+}
+
+StatusCode AutopilotFlightDirector::requestFlightPhaseTransitionBody(
+    FlightPhase target_phase) {
     std::unique_lock<std::mutex> lock(mutex_);
 
     if (scheduler_state_source_ && !refreshScheduledState(lock)) {
@@ -6310,6 +6431,11 @@ std::map<uint32_t, PartitionHealthStatus> AutopilotFlightDirector::getPartitionH
 StatusCode AutopilotFlightDirector::handlePartitionFault(uint32_t partition_id, const std::string& reason) {
     if (!partition_manager_) {
         return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    if (partition_id < partition_fault_handled_.size()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        partition_fault_handled_[partition_id] = true;
     }
     
     std::cerr << "Handling partition fault for partition " << partition_id 

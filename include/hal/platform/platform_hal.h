@@ -9,6 +9,8 @@
 #include <functional>
 #include <memory>
 
+namespace ap { class RTOSFactoryInterface; }
+
 namespace autopilot {
 namespace hal {
 namespace platform {
@@ -62,6 +64,11 @@ public:
     virtual std::shared_ptr<MemoryProtectionUnit> get_mpu() = 0;
     virtual std::shared_ptr<StackProtection> get_stack_protection() = 0;
     virtual std::shared_ptr<HeapProtection> get_heap_protection() = 0;
+
+    // The integrated aircraft runtime must use the board's protected task services.
+    virtual std::shared_ptr<ap::RTOSFactoryInterface> get_rtos_factory() {
+        return nullptr;
+    }
 
     // The board supplies the motor, vibration input and matching register map.
     virtual std::unique_ptr<StickShakerMotorHAL> create_stick_shaker_motor(

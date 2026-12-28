@@ -159,8 +159,9 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     FlightEnvelopeProtection* fep,
     StallProtectionSystem* sps,
     FCCFEPCoordinationModule* fep_coordinator,
-    bool protection_state_valid) const {
-    if (!commandsAreFinite(control_law_commands)) {
+    bool protection_state_valid,
+    bool allow_single_protection_failure) const {
+    if (!control_law_commands.valid || !commandsAreFinite(control_law_commands)) {
         return failSafeResult();
     }
 
@@ -176,24 +177,44 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     const double base_aileron = result.commands.aileron;
     ControlCommands fep_commands = result.commands;
     FEPCommandDecision decision;
-    try {
-        const bool coordinator_matches_fep = fep_coordinator &&
-            (!fep || fep_coordinator->isConfiguredFor(fep));
-        if (coordinator_matches_fep) {
-            fep_commands = fep_coordinator->coordinate(fep_commands, state, &decision);
-        } else if (fep) {
-            decision = fep->evaluateCommand(fep_commands);
-            fep_commands = decision.commands;
+    decision.commands = result.commands;
+    bool fep_available = fep == nullptr;
+    ProtectionAuthority fep_authority;
+    if (fep) {
+        try {
+            decision = fep->evaluateCommand(result.commands);
+            if (decision.commands.valid && commandsAreFinite(decision.commands)) {
+                fep_available = true;
+                fep_commands = decision.commands;
+                const bool coordinator_matches_fep = fep_coordinator &&
+                    fep_coordinator->isConfiguredFor(fep);
+                if (coordinator_matches_fep) {
+                    try {
+                        const auto coordinated = fep_coordinator->coordinateEvaluated(
+                            result.commands, state, decision);
+                        if (coordinated.valid && commandsAreFinite(coordinated)) {
+                            fep_commands = coordinated;
+                        } else {
+                            result.coordination_failed = true;
+                        }
+                    } catch (...) {
+                        result.coordination_failed = true;
+                    }
+                }
+                fep_authority = getFEPAuthority(decision);
+            } else {
+                result.fep_failed = true;
+            }
+        } catch (...) {
+            result.fep_failed = true;
         }
-    } catch (...) {
-        return failSafeResult(ProtectionCommandSource::FLIGHT_ENVELOPE);
     }
-    auto fep_authority = getFEPAuthority(decision);
-
-    if ((control_law_commands.valid && !fep_commands.valid) || !commandsAreFinite(fep_commands)) {
-        return failSafeResult(ProtectionCommandSource::FLIGHT_ENVELOPE);
+    if (!fep_available && fep) {
+        result.rejected_source = ProtectionCommandSource::FLIGHT_ENVELOPE;
     }
     const bool fep_changed = commandsDiffer(result.commands, fep_commands);
+    const bool fep_aileron_changed =
+        fep_available && fep_commands.aileron != result.commands.aileron;
     if (fep_changed && !fep_authority.status.active) {
         fep_authority.status.active = true;
         fep_authority.status.priority = ProtectionPriority::MEDIUM;
@@ -201,9 +222,7 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
     }
 
     ControlCommands sps_input = result.commands;
-    const bool fep_aileron_changed =
-        fep_commands.aileron != result.commands.aileron;
-    sps_input.aileron = fep_commands.aileron;
+    if (fep_available) sps_input.aileron = fep_commands.aileron;
 
     ControlCommands sps_commands = sps_input;
     ProtectionAuthority sps_authority;
@@ -214,13 +233,40 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
             sps_authority.status = sps->getProtectionStatus();
             physical_pilot_override = sps->isPilotOverrideDetected();
         } catch (...) {
-            return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
+            result.sps_failed = true;
         }
-        sps_authority.reported_active = sps_authority.status.active;
+        if (!result.sps_failed &&
+            (!sps_commands.valid || !commandsAreFinite(sps_commands))) {
+            result.sps_failed = true;
+        }
+        if (!result.sps_failed) {
+            sps_authority.reported_active = sps_authority.status.active;
+        } else if (!fep_available) {
+            result.rejected_source = ProtectionCommandSource::STALL_PROTECTION;
+        }
+        if (result.sps_failed) sps_commands = sps_input;
     }
 
-    if ((control_law_commands.valid && !sps_commands.valid) || !commandsAreFinite(sps_commands)) {
-        return failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
+    const bool both_protections_failed = result.fep_failed && result.sps_failed;
+    const bool any_protection_failed = result.fep_failed || result.sps_failed;
+    if (any_protection_failed &&
+        (!allow_single_protection_failure || both_protections_failed)) {
+        const auto rejected = result.fep_failed
+            ? ProtectionCommandSource::FLIGHT_ENVELOPE
+            : ProtectionCommandSource::STALL_PROTECTION;
+        auto failed = failSafeResult(rejected);
+        failed.fep_failed = result.fep_failed;
+        failed.sps_failed = result.sps_failed;
+        failed.coordination_failed = result.coordination_failed;
+        return failed;
+    }
+    if ((control_law_commands.valid && !sps_commands.valid) ||
+        !commandsAreFinite(sps_commands)) {
+        auto failed = failSafeResult(ProtectionCommandSource::STALL_PROTECTION);
+        failed.fep_failed = result.fep_failed;
+        failed.sps_failed = true;
+        failed.coordination_failed = result.coordination_failed;
+        return failed;
     }
 
     if (physical_pilot_override) {
@@ -253,7 +299,8 @@ ProtectionCommandArbitrationResult ProtectionCommandArbiter::arbitrate(
         sps_authority.status.system = ProtectionSystem::STALL_PROTECTION;
     }
 
-    const bool prefer_sps = selectStallProtection(fep_authority, sps_authority);
+    const bool prefer_sps = !result.sps_failed &&
+        selectStallProtection(fep_authority, sps_authority);
     const bool fep_pitch_down_recovery_command =
         fep_authority.pitch_down_recovery_active &&
         (fep_commands.elevator > base_elevator ||

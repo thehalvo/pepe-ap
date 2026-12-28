@@ -676,7 +676,8 @@ private:
                                       const FMSGuidanceTargets& guidance,
                                       uint32_t allowed_channels,
                                       TimePoint deadline,
-                                      bool apply_targets);
+                                      bool apply_targets,
+                                      const std::vector<SensorData>& channel_inputs = {});
 
     /**
      * @brief Cross-check control commands from different channels

@@ -2,6 +2,7 @@
 #define MULTI_FCC_HARDWARE_ARCHITECTURE_H
 
 #include "ap_types.h"
+#include "arinc429_aircraft_configuration_codec.h"
 #include "flight_control_computer.h"
 #include "redundancy_manager.h"
 #include "cross_channel_data_link.h"
@@ -132,6 +133,11 @@ struct FCCHardwareConfig {
     std::shared_ptr<ControlSurfaceActuatorManager> actuator_manager;
     std::shared_ptr<autopilot::hal::BoardSupportPackage> board_support_package;
     std::shared_ptr<autopilot::hal::platform::PlatformHAL> platform_hal;
+    // The board package binds the acquisition bus to its installed vane and
+    // configuration word format. Environment settings must match this wiring.
+    std::string physical_aoa_sensor_id;
+    avionics::AircraftConfigurationStatusFormat configuration_status_format =
+        avionics::AircraftConfigurationStatusFormat::UNSPECIFIED;
 };
 
 /**
@@ -327,6 +333,9 @@ private:
     std::atomic<double> temperature_c_;
     std::atomic<bool> hardware_healthy_;
     std::atomic<TimePoint> hardware_fault_time_{TimePoint{}};
+    std::atomic<TimePoint> last_hardware_observation_{TimePoint{}};
+    static constexpr auto health_interval = std::chrono::milliseconds(100);
+    bool hardwareObservationExpired() const;
     
     // Hardware monitoring thread
     std::mutex lifecycle_mutex_;

@@ -305,6 +305,21 @@ TEST(ARINC429AoASPSFlowTest, CurrentFusionSnapshotPreservesRegisteredProbeSlots)
     EXPECT_EQ(secondary_bus->shutdown(), StatusCode::OK);
 }
 
+TEST(ARINC429AoASPSFlowTest,
+     ApplicationBusRegistrationRejectsAliasedPhysicalAoAProbes) {
+    auto sensor_interface = std::make_shared<SensorInterface>();
+
+    EXPECT_EQ(ap::registerApplicationBusSensors(
+                  *sensor_interface, "primary", "secondary",
+                  "AOA_PROBE_SHARED", "AOA_PROBE_SHARED"),
+              StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(ap::registerApplicationBusSensors(
+                  *sensor_interface, "primary", "secondary",
+                  "AOA_PROBE_PRIMARY", ""),
+              StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(sensor_interface->getRegisteredBusSensorSourceCount(), 0U);
+}
+
 TEST(ARINC429AoASPSFlowTest, TwoActiveBusesReachSpsAsIndependentAoASources) {
     RecordProperty("requirements", "IR-SP-01 SR-SP-05");
     ap::StandardSPS sps(ap::AircraftConfiguration{});

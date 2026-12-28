@@ -1,6 +1,9 @@
+#include "afdm_fcc_command_interface.h"
+#include "autopilot_flight_director.h"
 #include "cockpit_display_status_interface.h"
 #include "control_surface_actuator_manager.h"
 #include "data_fusion.h"
+#include "fcc_actuator_paths.h"
 #include "fcc_memory_protection_controller.h"
 #include "flight_control_computer.h"
 #include "multi_fcc_hardware_architecture.h"
@@ -15,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -60,13 +64,16 @@ public:
         return StatusCode::OK;
     }
 
-    StatusCode sendCommand(const ActuatorCommand&) override {
+    StatusCode sendCommand(const ActuatorCommand& command) override {
         if (!enabled_) {
             return StatusCode::ERROR_NOT_INITIALIZED;
         }
         ++calls;
         if (on_send) {
             on_send();
+        }
+        if (std::chrono::steady_clock::now() >= command.valid_until) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
         }
         return result.load();
     }
@@ -120,6 +127,7 @@ private:
 ActuatorHardwareIdentity createHardwareIdentity(const std::string& suffix) {
     ActuatorHardwareIdentity identity;
     identity.verified = true;
+    identity.enforces_command_deadline = true;
     identity.actuator_serial_number = "ACTUATOR_" + suffix;
     identity.controller_serial_number = "CONTROLLER_" + suffix;
     identity.power_source_serial_number = "POWER_" + suffix;
@@ -137,6 +145,61 @@ std::shared_ptr<HardwareIdentityActuator> makeTestActuator(const std::string& id
     return std::make_shared<HardwareIdentityActuator>(config, createHardwareIdentity(id));
 }
 
+}
+
+TEST(ActiveActuatorConfigurationTest, PhysicalPathsDoNotWaitForAStalledPeer) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "IR-FCC-02 SR-FCC-05 SR-FCC-07 CR-HW-03");
+    const auto permitted = [] { return true; };
+    using Paths = FCCActuatorPaths<decltype(permitted)>;
+    Paths::Managers managers;
+    auto slow = makeTestActuator("PRIMARY");
+    auto peer = makeTestActuator("SECONDARY");
+    for (size_t i = 0; i < managers.size(); ++i) {
+        managers[i] = std::make_shared<ControlSurfaceActuatorManager>();
+        ASSERT_EQ(managers[i]->addActuator(ControlSurfaceType::ELEVATOR_LEFT, i ? peer : slow),
+                  StatusCode::OK);
+        ASSERT_EQ(managers[i]->initialize(), StatusCode::OK);
+    }
+    std::promise<void> release;
+    const auto gate = release.get_future().share();
+    std::atomic<bool> blocked{false};
+    slow->on_send = [&] {
+        blocked.store(true);
+        gate.wait_for(2s);
+    };
+    Paths paths;
+    paths.start(managers);
+    auto frame = createDeflections();
+    frame.elevator_left = 5.0;
+    const auto first = paths.send(frame, false, {}, permitted,
+                                  std::chrono::steady_clock::now() + 100ms);
+    EXPECT_TRUE(blocked.load());
+    EXPECT_EQ(first[0].status, StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(first[1].status, StatusCode::OK);
+    EXPECT_EQ(peer->calls, 1U);
+    frame.elevator_left = 6.0;
+    const auto next = paths.send(frame, false, {true, false}, permitted,
+                                 std::chrono::steady_clock::now() + 100ms);
+    EXPECT_EQ(next[0].status, StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(next[1].status, StatusCode::OK);
+    EXPECT_EQ(peer->calls, 2U);
+    release.set_value();
+    paths.stop();
+    EXPECT_EQ(slow->calls, 1U);
+    EXPECT_FALSE(managers[0]->getLastAcceptedDeflections());
+
+    slow->on_send = {};
+    paths.start(managers);
+    frame.elevator_left = 16.0;
+    const auto recovered = paths.send(frame, false, {true, false}, permitted,
+                                      std::chrono::steady_clock::now() + 100ms);
+    paths.stop();
+    ASSERT_EQ(recovered[0].status, StatusCode::OK);
+    ASSERT_TRUE(recovered[0].reference);
+    ASSERT_TRUE(next[1].reference);
+    EXPECT_NEAR(recovered[0].reference->elevator_left, next[1].reference->elevator_left, 2.0);
+    EXPECT_GT(recovered[0].reference->elevator_left, next[1].reference->elevator_left);
 }
 
 TEST(ActiveActuatorConfigurationTest, FactoryConfiguresIndependentPaths) {
@@ -773,6 +836,7 @@ public:
     StatusCode start() override { return StatusCode::OK; }
     StatusCode shutdown() override { return StatusCode::OK; }
     StatusCode setTargets(Feet altitude, Degrees heading, double vertical_speed) override {
+        if (fail_targets.load()) throw std::runtime_error("Processor target transfer failure");
         reference_.setTargets(altitude, heading, vertical_speed);
         return StatusCode::OK;
     }
@@ -780,7 +844,12 @@ public:
     bool isPhysicalProcessor() const override { return true; }
     bool supportsVerifiedResponses() const override { return true; }
     std::string getProcessorIdentity() const override { return processor_id_; }
-    double getUtilizationPercent() const override { return 10.0; }
+    double getUtilizationPercent() const override {
+        if (fail_monitor.load()) throw std::runtime_error("Processor telemetry failure");
+        return 10.0;
+    }
+    std::atomic<bool> fail_targets{false};
+    std::atomic<bool> fail_monitor{false};
     size_t callCount() const { return calls_.load(); }
     void injectOffset(double offset, uint64_t first_sequence) {
         elevator_offset_.store(offset);
@@ -1103,6 +1172,9 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
         sample.origin = sample.state.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
         sample.fusion_metadata.origin = sample.origin;
         sample.fusion_metadata.source_id = config.sensor_source_id;
+        sample.fusion_metadata.contributing_sources = {config.sensor_source_id};
+        sample.fusion_metadata.quality_factor = 1.0;
+        sample.fusion_metadata.confidence = 1.0;
         sample.fusion_metadata.valid = true;
         sample.airspeed_knots = sample.state.airspeed;
         sample.altitude_ft = sample.state.altitude;
@@ -1125,7 +1197,10 @@ TEST(ActiveActuatorConfigurationTest, PhysicalVoterChecksBothBoardsAndDrivesBoth
     ASSERT_EQ(voter.initialize(), StatusCode::OK);
     ASSERT_EQ(architecture->startAll(), StatusCode::OK);
     const auto submit = [&] {
-        for (auto& input : inputs) input.timestamp = input.state.timestamp = std::chrono::steady_clock::now();
+        for (auto& input : inputs) {
+            input.timestamp = input.state.timestamp = std::chrono::steady_clock::now();
+            input.fusion_metadata.fusion_time = input.timestamp;
+        }
         return voter.updateRedundantSensorData(inputs);
     };
     ASSERT_EQ(submit(), StatusCode::OK);
@@ -1273,6 +1348,57 @@ TEST_F(PhysicalDuplexDisagreementTest, ReferenceIsolatesFirstPhysicalChannelAndK
 TEST_F(PhysicalDuplexDisagreementTest, ReferenceIsolatesSecondPhysicalChannelAndKeepsItExcluded) {
     RecordProperty("requirements", "IR-FCC-05 PR-FCC-01 SR-FCC-02 SR-FCC-03 SR-FCC-05 SR-FCC-06 SR-FCC-07 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(assertIsolatesChannel(1));
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, BothPathsCheckLiveDirectorAuthority) {
+    RecordProperty("requirements", "CR-SYS-02 CR-SYS-05 IR-FCC-02 IR-FCC-03");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    std::shared_ptr<AFDMFCCCommandInterface> publisher, receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(publisher, receiver),
+              StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+    voter.setAFDMCommandInterface(receiver);
+    ASSERT_TRUE(receiver->isModeAuthorityClaimed());
+    ASSERT_NO_FATAL_FAILURE(start());
+    uint64_t cycle = 0;
+    for (int sample = 0; sample < 5; ++sample) {
+        const auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, cycle);
+        ASSERT_GT(frame.cycle_id, cycle);
+        EXPECT_EQ(frame.actuator_path_mask, 3U);
+        EXPECT_EQ(frame.actuator_fault_mask, 0U);
+        cycle = frame.cycle_id;
+    }
+    ASSERT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
+    EXPECT_FALSE(receiver->isModeAuthorityClaimed());
+    EXPECT_NE(voter.getActuatorDelivery().cycle_id, cycle);
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, BoardMonitorExceptionIsolatedToItsChannel) {
+    RecordProperty("requirements", "CR-SYS-05 CR-HW-03 SR-FCC-05");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0);
+    processors[0]->fail_monitor = true;
+    const auto surviving = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 2U, frame.cycle_id);
+    EXPECT_GT(surviving.cycle_id, frame.cycle_id);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 2U);
+    EXPECT_FALSE(voter.isInSafeState());
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, TargetTransferExceptionLeavesPeerInService) {
+    RecordProperty("requirements", "CR-SYS-05 SR-FCC-05 SR-FCC-06");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0);
+    processors[1]->fail_targets = true;
+    const auto surviving = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 1U, frame.cycle_id);
+    EXPECT_GT(surviving.cycle_id, frame.cycle_id);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 1U);
+    EXPECT_FALSE(voter.isInSafeState());
 }
 
 TEST_F(PhysicalDuplexDisagreementTest, InvalidProcessorResponsePropagatesToParentOnce) {

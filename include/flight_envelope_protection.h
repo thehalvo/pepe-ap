@@ -1003,7 +1003,7 @@ private:
         const AircraftConfigurationChangeData& current);
 
 protected:
-    bool enabled_;
+    std::atomic<bool> enabled_;
     AircraftState current_state_;
     std::vector<EnvelopeLimit> limits_;
     std::vector<EnvelopeLimit> intervention_limits_;

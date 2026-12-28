@@ -167,6 +167,8 @@ struct RTOSDelegationVerification {
  */
 class AutopilotRTOSScheduler {
 public:
+    static constexpr uint32_t STALL_EXECUTION_BUDGET_MS = 4;
+
     /**
      * @brief Get singleton instance
      * @return AutopilotRTOSScheduler instance
@@ -182,7 +184,7 @@ public:
      * @param rtos_interface External RTOS system interface (must not be null)
      * @return true if initialization succeeded
      */
-    bool initialize(RTOSSystemInterface* rtos_interface);
+    bool initialize(RTOSSystemInterface* rtos_interface, bool require_partitioning = false);
 
     /**
      * @brief Configure autopilot task set
@@ -394,6 +396,7 @@ private:
     TaskSetState task_set_state_{TaskSetState::OPEN};
     bool initialized_;
     bool tasks_configured_;
+    bool require_partitioning_{false};
 
     static constexpr double MAX_CPU_UTILIZATION = 0.70;
     static constexpr uint32_t FCC_CYCLE_TIME_MS = 20;

@@ -52,7 +52,8 @@ AutopilotRTOSScheduler& AutopilotRTOSScheduler::getInstance() {
     return instance;
 }
 
-bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
+bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface,
+                                        bool require_partitioning) {
     std::lock_guard<std::mutex> lock(task_function_mutex_);
     if (task_set_state_ != TaskSetState::OPEN) return false;
     for (const auto& task : task_functions_) {
@@ -83,6 +84,7 @@ bool AutopilotRTOSScheduler::initialize(RTOSSystemInterface* rtos_interface) {
     }
 
     rtos_ = rtos_interface;
+    require_partitioning_ = require_partitioning;
 
     RTOSDelegationVerification verification = verifyRTOSDelegation();
     if (!verification.all_required_interfaces_present) {
@@ -288,6 +290,7 @@ bool AutopilotRTOSScheduler::configureTasks() {
 void AutopilotRTOSScheduler::createFCCTasks() {
     RTOSTaskConfig flight_control_task;
     flight_control_task.name = "flight_control_computer";
+    flight_control_task.partition = RTOSPartition::FLIGHT_CONTROL;
     flight_control_task.priority = RTOSPriority::CONTROL_LAWS;
     flight_control_task.stack_size = 16384;
     flight_control_task.timing_category = RTOSTimingCategory::CRITICAL_CONTROL;
@@ -302,41 +305,11 @@ void AutopilotRTOSScheduler::createFCCTasks() {
 }
 
 void AutopilotRTOSScheduler::createSensorTasks() {
-    RTOSTaskConfig air_data_task;
-    air_data_task.name = "air_data_sensor_read";
-    air_data_task.priority = RTOSPriority::SENSOR_PROCESSING;
-    air_data_task.stack_size = 4096;
-    air_data_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
-    air_data_task.period_ms = 25;
-    air_data_task.max_execution_time_ms = 1;
-    air_data_task.is_periodic = true;
-    task_configs_.push_back(air_data_task);
-    task_wcets_ms_[air_data_task.name] = air_data_task.max_execution_time_ms;
-
-    RTOSTaskConfig inertial_task;
-    inertial_task.name = "inertial_sensor_read";
-    inertial_task.priority = RTOSPriority::SENSOR_PROCESSING;
-    inertial_task.stack_size = 4096;
-    inertial_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
-    inertial_task.period_ms = 25;
-    inertial_task.max_execution_time_ms = 1;
-    inertial_task.is_periodic = true;
-    task_configs_.push_back(inertial_task);
-    task_wcets_ms_[inertial_task.name] = inertial_task.max_execution_time_ms;
-
-    RTOSTaskConfig aoa_task;
-    aoa_task.name = "aoa_sensor_read";
-    aoa_task.priority = RTOSPriority::SENSOR_PROCESSING;
-    aoa_task.stack_size = 2048;
-    aoa_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
-    aoa_task.period_ms = 25;
-    aoa_task.max_execution_time_ms = 1;
-    aoa_task.is_periodic = true;
-    task_configs_.push_back(aoa_task);
-    task_wcets_ms_[aoa_task.name] = aoa_task.max_execution_time_ms;
-
+    // One acquisition reads each bus once and preserves its probe identities.
+    // Air data, inertial and AoA reads are part of that same fusion release.
     RTOSTaskConfig data_fusion_task;
     data_fusion_task.name = "data_fusion";
+    data_fusion_task.partition = RTOSPartition::SENSOR_PROCESSING;
     data_fusion_task.priority = RTOSPriority::DATA_FUSION;
     data_fusion_task.stack_size = 8192;
     data_fusion_task.timing_category = RTOSTimingCategory::SENSOR_PROCESSING;
@@ -351,12 +324,15 @@ void AutopilotRTOSScheduler::createSensorTasks() {
 }
 
 void AutopilotRTOSScheduler::createProtectionTasks() {
+    // StandardFEP checks overspeed in the same pass as the other limits.
+    // A separate overspeed task would budget that calculation twice.
     RTOSTaskConfig fep_task;
     fep_task.name = "flight_envelope_protection";
+    fep_task.partition = RTOSPartition::ENVELOPE_PROTECTION;
     fep_task.priority = RTOSPriority::ENVELOPE_PROTECTION;
-    fep_task.stack_size = 4096;
+    fep_task.stack_size = 16384;
     fep_task.timing_category = RTOSTimingCategory::PROTECTION_SYSTEMS;
-    fep_task.period_ms = 50;
+    fep_task.period_ms = FCC_CYCLE_TIME_MS;
     fep_task.max_execution_time_ms = 1;
     fep_task.is_periodic = true;
     task_configs_.push_back(fep_task);
@@ -364,25 +340,15 @@ void AutopilotRTOSScheduler::createProtectionTasks() {
 
     RTOSTaskConfig stall_task;
     stall_task.name = "stall_protection";
+    stall_task.partition = RTOSPartition::STALL_PROTECTION;
     stall_task.priority = RTOSPriority::STALL_PROTECTION;
-    stall_task.stack_size = 4096;
+    stall_task.stack_size = 16384;
     stall_task.timing_category = RTOSTimingCategory::PROTECTION_SYSTEMS;
-    stall_task.period_ms = 50;
-    stall_task.max_execution_time_ms = 1;
+    stall_task.period_ms = FCC_CYCLE_TIME_MS;
+    stall_task.max_execution_time_ms = STALL_EXECUTION_BUDGET_MS;
     stall_task.is_periodic = true;
     task_configs_.push_back(stall_task);
     task_wcets_ms_[stall_task.name] = stall_task.max_execution_time_ms;
-
-    RTOSTaskConfig overspeed_task;
-    overspeed_task.name = "overspeed_protection";
-    overspeed_task.priority = RTOSPriority::ENVELOPE_PROTECTION;
-    overspeed_task.stack_size = 2048;
-    overspeed_task.timing_category = RTOSTimingCategory::PROTECTION_SYSTEMS;
-    overspeed_task.period_ms = 50;
-    overspeed_task.max_execution_time_ms = 1;
-    overspeed_task.is_periodic = true;
-    task_configs_.push_back(overspeed_task);
-    task_wcets_ms_[overspeed_task.name] = overspeed_task.max_execution_time_ms;
 
     AP_LOG_INFO(Subsystem::RTOS,
         "Created protection task configurations (PR-FEP-01: 200ms response)");
@@ -391,6 +357,7 @@ void AutopilotRTOSScheduler::createProtectionTasks() {
 void AutopilotRTOSScheduler::createModeManagementTasks() {
     RTOSTaskConfig mode_manager_task;
     mode_manager_task.name = "autopilot_mode_manager";
+    mode_manager_task.partition = RTOSPartition::MODE_MANAGEMENT;
     mode_manager_task.priority = RTOSPriority::MODE_MANAGER;
     mode_manager_task.stack_size = 4096;
     mode_manager_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
@@ -402,6 +369,7 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
 
     RTOSTaskConfig flight_director_task;
     flight_director_task.name = "flight_director";
+    flight_director_task.partition = RTOSPartition::MODE_MANAGEMENT;
     flight_director_task.priority = RTOSPriority::AUTOPILOT_MODES;
     flight_director_task.stack_size = 4096;
     flight_director_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
@@ -413,6 +381,7 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
 
     RTOSTaskConfig pilot_input_task;
     pilot_input_task.name = "pilot_input_processing";
+    pilot_input_task.partition = RTOSPartition::MODE_MANAGEMENT;
     pilot_input_task.priority = RTOSPriority::AUTOPILOT_MODES;
     pilot_input_task.stack_size = 2048;
     pilot_input_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
@@ -424,6 +393,7 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
 
     RTOSTaskConfig mode_transition_task;
     mode_transition_task.name = "mode_transition_manager";
+    mode_transition_task.partition = RTOSPartition::MODE_MANAGEMENT;
     mode_transition_task.priority = RTOSPriority::MODE_MANAGER;
     mode_transition_task.stack_size = 4096;
     mode_transition_task.timing_category = RTOSTimingCategory::MODE_MANAGEMENT;
@@ -438,19 +408,10 @@ void AutopilotRTOSScheduler::createModeManagementTasks() {
 }
 
 void AutopilotRTOSScheduler::createMonitoringTasks() {
-    RTOSTaskConfig health_monitor_task;
-    health_monitor_task.name = "system_health_monitor";
-    health_monitor_task.priority = RTOSPriority::MONITORING;
-    health_monitor_task.stack_size = 4096;
-    health_monitor_task.timing_category = RTOSTimingCategory::MONITORING;
-    health_monitor_task.period_ms = 200;
-    health_monitor_task.max_execution_time_ms = 2;
-    health_monitor_task.is_periodic = true;
-    task_configs_.push_back(health_monitor_task);
-    task_wcets_ms_[health_monitor_task.name] = health_monitor_task.max_execution_time_ms;
-
+    // The FCC and its channel monitors already sample their own health.
     RTOSTaskConfig watchdog_task;
     watchdog_task.name = "watchdog_monitor";
+    watchdog_task.partition = RTOSPartition::MONITORING;
     watchdog_task.priority = RTOSPriority::SYSTEM_MONITOR;
     watchdog_task.stack_size = 2048;
     watchdog_task.timing_category = RTOSTimingCategory::MONITORING;
@@ -462,6 +423,7 @@ void AutopilotRTOSScheduler::createMonitoringTasks() {
 
     RTOSTaskConfig display_status_task;
     display_status_task.name = "cockpit_display_status";
+    display_status_task.partition = RTOSPartition::DISPLAY;
     display_status_task.priority = RTOSPriority::DISPLAY_UPDATES;
     display_status_task.stack_size = 4096;
     display_status_task.timing_category = RTOSTimingCategory::MONITORING;
@@ -476,19 +438,11 @@ void AutopilotRTOSScheduler::createMonitoringTasks() {
 }
 
 void AutopilotRTOSScheduler::createBackgroundTasks() {
-    RTOSTaskConfig data_recording_task;
-    data_recording_task.name = "data_recording";
-    data_recording_task.priority = RTOSPriority::DATA_RECORDING;
-    data_recording_task.stack_size = 8192;
-    data_recording_task.timing_category = RTOSTimingCategory::BACKGROUND;
-    data_recording_task.period_ms = 1000;
-    data_recording_task.max_execution_time_ms = 10;
-    data_recording_task.is_periodic = true;
-    task_configs_.push_back(data_recording_task);
-    task_wcets_ms_[data_recording_task.name] = data_recording_task.max_execution_time_ms;
-
+    // Recording and built in tests have dedicated workers. They do not
+    // register callbacks with this scheduler.
     RTOSTaskConfig logging_task;
     logging_task.name = "logging";
+    logging_task.partition = RTOSPartition::BACKGROUND;
     logging_task.priority = RTOSPriority::LOGGING;
     logging_task.stack_size = 8192;
     logging_task.timing_category = RTOSTimingCategory::BACKGROUND;
@@ -498,19 +452,7 @@ void AutopilotRTOSScheduler::createBackgroundTasks() {
     task_configs_.push_back(logging_task);
     task_wcets_ms_[logging_task.name] = logging_task.max_execution_time_ms;
 
-    RTOSTaskConfig bit_task;
-    bit_task.name = "built_in_test";
-    bit_task.priority = RTOSPriority::MONITORING;
-    bit_task.stack_size = 4096;
-    bit_task.timing_category = RTOSTimingCategory::BACKGROUND;
-    bit_task.period_ms = 1000;
-    bit_task.max_execution_time_ms = 10;
-    bit_task.is_periodic = true;
-    task_configs_.push_back(bit_task);
-    task_wcets_ms_[bit_task.name] = bit_task.max_execution_time_ms;
-
-    AP_LOG_INFO(Subsystem::RTOS,
-        "Created background task configurations (DR-FCC-06: BIT)");
+    AP_LOG_INFO(Subsystem::RTOS, "Created background logging task configuration");
 }
 
 bool AutopilotRTOSScheduler::createRTOSTasks() {
@@ -621,12 +563,40 @@ bool AutopilotRTOSScheduler::createRegisteredTasks(
         // Allocate the name before creation so that bookkeeping cannot fail
         // after the RTOS has accepted a task.
         auto name = config.name;
-        if (!task_interface->createTask(name, config.priority, config.stack_size,
-                                         createTaskWrapper(config, epoch, paired))) {
+        auto wrapper = createTaskWrapper(config, epoch, paired);
+        const bool created = require_partitioning_
+            ? config.partition != RTOSPartition::UNASSIGNED &&
+              task_interface->createPartitionedTask(config, std::move(wrapper))
+            : task_interface->createTask(name, config.priority, config.stack_size,
+                                         std::move(wrapper));
+        if (!created) {
             AP_LOG_ERROR(Subsystem::RTOS, "External RTOS failed to create task: " + name);
             return false;
         }
         created_task_names_.push_back(std::move(name));
+    }
+    if (require_partitioning_) {
+        // Read back the final mapping after the last allocation. A kernel that
+        // reuses a domain can invalidate an earlier successful assignment.
+        std::vector<RTOSTaskPartitionStatus> applied;
+        applied.reserve(created_task_names_.size());
+        for (const auto& name : created_task_names_) {
+            const auto* config = getTaskConfig(name);
+            RTOSTaskPartitionStatus status{};
+            if (!config || !task_interface->getTaskPartition(name, status) ||
+                status.partition != config->partition || !status.memory_domain ||
+                !status.fault_domain || status.period_ms != config->period_ms ||
+                status.execution_budget_ms != config->max_execution_time_ms ||
+                std::any_of(applied.begin(), applied.end(), [&](const auto& prior) {
+                    return prior.partition != status.partition &&
+                           (prior.memory_domain == status.memory_domain ||
+                            prior.fault_domain == status.fault_domain);
+                })) {
+                AP_LOG_CRITICAL(Subsystem::RTOS, "Invalid RTOS partition for task: " + name);
+                return false;
+            }
+            applied.push_back(status);
+        }
     }
     return true;
 }
@@ -689,6 +659,15 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
     }
 
     return [this, config, epoch, coordinate_control, binding = std::move(binding)]() {
+        if (require_partitioning_) {
+            std::lock_guard<std::mutex> lock(task_function_mutex_);
+            if (task_set_state_ != TaskSetState::ACTIVE) {
+                tasks_running_.store(false);
+                AP_LOG_CRITICAL(Subsystem::RTOS,
+                                "Rejected dispatch outside the verified task set: " + config.name);
+                return;
+            }
+        }
         RTOSTimeInterface* time_interface = rtos_->getTimeInterface();
         if (!time_interface) {
             AP_LOG_ERROR(Subsystem::RTOS,
@@ -707,12 +686,19 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
         }
         const bool control = config.name == "flight_control_computer";
         uint32_t release = time_interface->getTickCount();
-        if (coordinate_control && (control || config.name == "data_fusion")) {
-            // Both tasks use the same frame clock. Allow the fusion budget of
-            // 2 ms plus 4 ms for input transfer and dispatch before control.
-            const auto phase = control ? time_interface->millisecondsToTicks(6) : 0U;
-            if (control && (phase == 0 || phase >= period_ticks)) {
-                AP_LOG_ERROR(Subsystem::RTOS, "Clock cannot represent the control release offset");
+        const bool envelope = config.name == "flight_envelope_protection";
+        const bool stall = config.name == "stall_protection";
+        if (coordinate_control && (control || envelope || stall || config.name == "data_fusion")) {
+            // Reserve dispatch time on either side of the protection tasks.
+            // The FCC still runs at its own release if either task is late.
+            constexpr uint32_t stall_phase = 4U;
+            constexpr uint32_t envelope_phase = stall_phase + STALL_EXECUTION_BUDGET_MS;
+            constexpr uint32_t control_phase = envelope_phase + 2U;
+            const auto phase_ms = control ? control_phase : stall ? stall_phase :
+                                  envelope ? envelope_phase : 0U;
+            const auto phase = time_interface->millisecondsToTicks(phase_ms);
+            if ((phase_ms != 0U && phase == 0U) || phase >= period_ticks) {
+                AP_LOG_ERROR(Subsystem::RTOS, "Clock cannot represent the task release offset");
                 tasks_running_.store(false);
                 return;
             }
@@ -730,11 +716,11 @@ std::function<void()> AutopilotRTOSScheduler::createTaskWrapper(
             return;
         }
         uint32_t job_release_tick = release;
-        while (tasks_running_.load()) {
+        while (tasks_running_.load() && binding && binding->enabled.load()) {
             executeTask(config.name, binding, time_interface, job_release_tick,
                         config.period_ms,
                         config.max_execution_time_ms);
-            if (!tasks_running_.load()) {
+            if (!tasks_running_.load() || !binding->enabled.load()) {
                 break;
             }
 
@@ -774,7 +760,6 @@ void AutopilotRTOSScheduler::executeTask(
     uint32_t expected_active_calls = 0U;
     if (!binding->active_calls.compare_exchange_strong(
             expected_active_calls, 1U, std::memory_order_seq_cst)) {
-        tasks_running_.store(false, std::memory_order_release);
         AP_LOG_CRITICAL(Subsystem::RTOS,
             "Overlapping RTOS task invocation rejected: " + task_name);
         return;
@@ -804,6 +789,10 @@ void AutopilotRTOSScheduler::executeTask(
             "RTOS task failed with an unknown exception: " + task_name);
     }
 
+    // A throwing callback may have modified its private state. Quarantine
+    // that binding before releasing it. Other tasks retain their watchdogs,
+    // release times and input expiry checks.
+    if (failed) binding->enabled.store(false, std::memory_order_seq_cst);
     finish_invocation();
     const auto invocation_end = std::chrono::steady_clock::now();
     const auto invocation_time_ns = static_cast<uint64_t>(
@@ -833,9 +822,6 @@ void AutopilotRTOSScheduler::executeTask(
             "RTOS task missed its response deadline: " + task_name +
             ", response: " + std::to_string(response_time_ns / 1000ULL) +
             "us, deadline: " + std::to_string(period_ms) + "ms");
-    }
-    if (failed) {
-        tasks_running_.store(false);
     }
 }
 
@@ -960,16 +946,16 @@ TaskRegistrationStatus AutopilotRTOSScheduler::registerTaskFunctions(
     }
     if (task_functions.empty() ||
         (first_acquisition &&
-         (task_functions.size() != 1U ||
-          *first_acquisition <= std::chrono::steady_clock::time_point{} ||
+         (*first_acquisition <= std::chrono::steady_clock::time_point{} ||
+          std::none_of(task_functions.begin(), task_functions.end(),
+                       [](const auto& task) { return task.first == "data_fusion"; }) ||
           *first_acquisition > std::chrono::steady_clock::now()))) {
         return TaskRegistrationStatus::INVALID_PARAMETERS;
     }
 
     for (std::size_t index = 0; index < task_functions.size(); ++index) {
         const auto& name = task_functions[index].first;
-        if (name.empty() || !task_functions[index].second ||
-            (first_acquisition && name != "data_fusion")) {
+        if (name.empty() || !task_functions[index].second) {
             return TaskRegistrationStatus::INVALID_PARAMETERS;
         }
         for (std::size_t earlier = 0; earlier < index; ++earlier) {
@@ -1083,8 +1069,9 @@ bool AutopilotRTOSScheduler::ownsTaskFunctions(
         const auto it = task_functions_.find(name);
         if (it == task_functions_.end() || it->second->owner != owner) return false;
         if (require_running &&
-            std::find(created_task_names_.begin(), created_task_names_.end(), name) ==
-                created_task_names_.end()) return false;
+            (!it->second->enabled.load() ||
+             std::find(created_task_names_.begin(), created_task_names_.end(), name) ==
+                created_task_names_.end())) return false;
     }
     return true;
 }
@@ -1100,7 +1087,6 @@ ScheduleAnalysisResult AutopilotRTOSScheduler::analyzeSchedulability() const {
             ? std::numeric_limits<double>::infinity()
             : static_cast<double>(config.max_execution_time_ms) / config.period_ms;
         result.task_utilization[config.name] = utilization;
-        result.cpu_utilization += utilization;
 
         const auto response = responseTimeMs(config, task_configs_);
         result.worst_case_response_times[config.name] = static_cast<uint32_t>(
@@ -1112,18 +1098,19 @@ ScheduleAnalysisResult AutopilotRTOSScheduler::analyzeSchedulability() const {
             result.limitation_factor = "A task response time exceeds its period";
         }
     }
+    result.cpu_utilization = getUtilization();
     return result;
 }
 
 double AutopilotRTOSScheduler::getUtilization() const {
-    double utilization = 0.0;
-
+    // The nominal task budgets are whole percentages. Sum in those units
+    // before converting to a fraction at the utilization boundary.
+    double percent = 0.0;
     for (const auto& config : task_configs_) {
-        utilization += static_cast<double>(config.max_execution_time_ms) /
-                      static_cast<double>(config.period_ms);
+        if (config.period_ms == 0U) return std::numeric_limits<double>::infinity();
+        percent += 100.0 * config.max_execution_time_ms / config.period_ms;
     }
-
-    return utilization;
+    return percent / 100.0;
 }
 
 bool AutopilotRTOSScheduler::isUtilizationWithinLimit() const {

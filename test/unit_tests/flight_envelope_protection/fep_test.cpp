@@ -39,6 +39,7 @@
 #include <memory>
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <limits>
 
 namespace ap {
@@ -1615,6 +1616,43 @@ TEST_F(FlightEnvelopeProtectionTest, IndependentCrewAlertsRequireFreshUnconteste
     EXPECT_TRUE(warnings->isWarningActive("FEP_MONITOR_HIGH_AOA"));
     ASSERT_EQ(alerts.update(monitors, true), StatusCode::OK);
     EXPECT_TRUE(warnings->getActiveWarnings().empty());
+}
+
+TEST_F(FlightEnvelopeProtectionTest, BusyEnvelopeWriterDoesNotBlockControl) {
+    RecordProperty("requirements", "CR-SYS-02 CR-SYS-05 DR-FEP-04 PR-FCC-01");
+    using namespace std::chrono_literals;
+    std::promise<void> entered;
+    std::promise<void> resume;
+    auto released = resume.get_future().share();
+    std::atomic<bool> block{false};
+    StandardFEP protection(AircraftConfiguration{}, nullptr, [&] {
+        if (block.exchange(false)) {
+            entered.set_value();
+            released.wait_for(2s);
+        }
+        return std::chrono::steady_clock::now();
+    });
+    ASSERT_EQ(protection.initialize(), StatusCode::OK);
+    auto state = createNormalAircraftState();
+    state.timestamp = std::chrono::steady_clock::now();
+    block.store(true);
+    auto writer = std::async(std::launch::async, [&] { return protection.update(state); });
+    ASSERT_EQ(entered.get_future().wait_for(1s), std::future_status::ready);
+    auto reader = std::async(std::launch::async, [&] {
+        EXPECT_TRUE(protection.isEnabled());
+        EXPECT_FALSE(protection.isProtectionStateCurrentFor(state));
+        const auto command = createClimbCommands();
+        const auto decision = protection.evaluateCommand(command);
+        EXPECT_FALSE(decision.enabled);
+        EXPECT_DOUBLE_EQ(decision.commands.elevator, command.elevator);
+        EXPECT_EQ(decision.applied_limits, 0U);
+    });
+    const auto result = reader.wait_for(500ms);
+    resume.set_value();
+    EXPECT_EQ(result, std::future_status::ready);
+    reader.get();
+    EXPECT_EQ(writer.get(), StatusCode::OK);
+    EXPECT_TRUE(protection.evaluateCommand(createNeutralCommands()).enabled);
 }
 
 TEST_F(FlightEnvelopeProtectionTest, ValidatedPublicationUpdatesStayOrderedAndIdempotent) {

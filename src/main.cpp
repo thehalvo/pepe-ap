@@ -77,6 +77,24 @@ using namespace ap;
 
 namespace {
 
+bool initializeApplicationRTOS(bool simulation_mode) {
+    if (simulation_mode) return initializeRTOS();
+    try {
+        auto platform = autopilot::hal::platform::PlatformHALProviderRegistry::get();
+        auto factory = platform ? platform->get_rtos_factory() : nullptr;
+        if (!factory) {
+            AP_LOG_CRITICAL(Subsystem::RTOS, "Board did not provide a partitioned RTOS");
+            return false;
+        }
+        auto config = RTOSIntegrationManager::getDefaultConfig();
+        config.require_partitioning = true;
+        return getRTOSIntegrationManager().initialize(config, *factory);
+    } catch (...) {
+        AP_LOG_CRITICAL(Subsystem::RTOS, "Board RTOS initialization raised an exception");
+        return false;
+    }
+}
+
 volatile std::sig_atomic_t shutdown_requested = 0;
 
 void requestShutdown(int) {
@@ -746,7 +764,7 @@ int main(int argc, char** argv) {
     auto cockpit_display_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(cockpit_display_bus_config));
 
-    fcc->setFEP(fep);
+    fcc->setFEP(fep, FlightControlComputer::EnvelopeUpdates::SCHEDULED);
     fcc->setFMSNavigationInterface(fcc_fms_navigation);
 
     auto system_integration = createSystemIntegrationCoordinator();
@@ -1278,10 +1296,42 @@ int main(int argc, char** argv) {
         }
         return source_inputs;
     };
-    // The fusion task is the only writer. Pair its publication with the
-    // exact bus samples used by that update before readers can consume it.
-    const auto publish_control_state = [&](const auto& inputs, const auto& acquisition,
-                                           bool require_startup_protection) {
+    // Only the envelope task writes this cursor after startup. Each release
+    // reads its own copy of a validated publication, never the live bus buffers.
+    uint64_t last_envelope_sequence = 0;
+    uint64_t envelope_updates = 0;
+    const auto update_envelope = [fep, fep_sps_coordinator, &last_envelope_sequence,
+                                  &envelope_updates](
+            const AircraftStatePublication& publication, bool startup) {
+        if (publication.sequence_number <= last_envelope_sequence) return StatusCode::OK;
+        if (!AircraftStatePublisher::isFreshForControl(publication.state)) {
+            return StatusCode::ERROR_TIMING_VIOLATION;
+        }
+        StatusCode thresholds = StatusCode::ERROR_GENERAL;
+        try {
+            thresholds = fep_sps_coordinator->prepareForUpdate(publication.state);
+        } catch (...) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Stall threshold preparation raised an exception");
+        }
+        if (thresholds != StatusCode::OK) {
+            if (startup) return thresholds;
+            // Retain independent envelope limits when SPS cannot provide
+            // thresholds for this configuration.
+            fep->setCoordinatedStallThresholds({});
+            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
+                           "Using aircraft envelope limits without coordinated stall thresholds");
+        }
+        const auto status = fep->updateFromValidatedPublication(publication);
+        if (status == StatusCode::OK) {
+            last_envelope_sequence = publication.sequence_number;
+            ++envelope_updates;
+        }
+        return status;
+    };
+
+    // Bind the FCC publication to the exact bus samples used for fusion.
+    const auto publish_control_state = [&](const auto& inputs, const auto& acquisition) {
         SensorData simulated_reference;
         const SensorData* accuracy_reference = nullptr;
         if (simulation_mode) {
@@ -1312,31 +1362,6 @@ int main(int argc, char** argv) {
                 publication->state, publication->published_at)) {
             return StatusCode::ERROR_TIMING_VIOLATION;
         }
-        StatusCode threshold_status = StatusCode::ERROR_GENERAL;
-        try {
-            threshold_status =
-                fep_sps_coordinator->prepareForUpdate(publication->state);
-        } catch (...) {
-            threshold_status = StatusCode::ERROR_GENERAL;
-        }
-        if (threshold_status != StatusCode::OK) {
-            AP_LOG_WARNING(Subsystem::ENVELOPE_PROTECTION,
-                           "FEP threshold preparation failed for a fresh publication");
-            if (require_startup_protection) return threshold_status;
-        } else {
-            StatusCode fep_status = StatusCode::ERROR_GENERAL;
-            try {
-                fep_status = fep->updateFromValidatedPublication(*publication);
-            } catch (...) {
-                fep_status = StatusCode::ERROR_GENERAL;
-            }
-            if (fep_status != StatusCode::OK) {
-                AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
-                             "FEP update failed for a fresh publication with status " +
-                                 std::to_string(static_cast<int>(fep_status)));
-                if (require_startup_protection) return fep_status;
-            }
-        }
         return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, acquisition);
     };
     const auto initial_acquisition = arinc_sensor_adapter->getValidatedAcquisition();
@@ -1351,10 +1376,19 @@ int main(int argc, char** argv) {
         }
     }
     const StatusCode initial_fusion_status = initial_fusion_inputs_fresh
-        ? publish_control_state(initial_fusion_inputs, initial_acquisition, true)
+        ? publish_control_state(initial_fusion_inputs, initial_acquisition)
         : StatusCode::ERROR_TIMING_VIOLATION;
-    if (initial_fusion_status != StatusCode::OK ||
-        !fcc->getPublishedAircraftState()) {
+    const auto initial_publication = data_fusion->getLatestPublishedState();
+    StatusCode initial_protection_status = StatusCode::ERROR_GENERAL;
+    if (initial_fusion_status == StatusCode::OK && initial_publication) {
+        try {
+            initial_protection_status = update_envelope(*initial_publication, true);
+        } catch (...) {
+            AP_LOG_CRITICAL(Subsystem::ENVELOPE_PROTECTION,
+                            "Envelope protection failed during startup");
+        }
+    }
+    if (initial_protection_status != StatusCode::OK || !fcc->getPublishedAircraftState()) {
         std::cerr << "Failed to publish an initial fresh fused aircraft state"
                   << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
@@ -1365,7 +1399,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (!initializeRTOS()) {
+    if (!initializeApplicationRTOS(simulation_mode)) {
         std::cerr << "Failed to initialize deterministic RTOS runtime" << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL,
                         "Failed to initialize deterministic RTOS runtime");
@@ -1378,39 +1412,54 @@ int main(int argc, char** argv) {
     auto& rtos_scheduler = getAutopilotRTOSScheduler();
     TimePoint last_fused_sensor_timestamp = initial_fusion_timestamp;
     StatusCode previous_fusion_status = StatusCode::OK;
-    const TaskRegistrationStatus fusion_task_registration =
-        rtos_scheduler.registerTaskFunction("data_fusion", [&]() {
-            const auto acquisition = arinc_sensor_adapter->acquireForFusion();
-            const auto source_inputs = collect_independent_fusion_inputs(acquisition);
-            TimePoint newest_source_timestamp{};
-            for (const auto& channel : source_inputs) {
-                if (channel.valid) {
-                    newest_source_timestamp = std::max(
-                        newest_source_timestamp, channel.sensor_data.timestamp);
-                }
+    const auto run_fusion = [&]() {
+        const auto acquisition = arinc_sensor_adapter->acquireForFusion();
+        const auto source_inputs = collect_independent_fusion_inputs(acquisition);
+        TimePoint newest_source_timestamp{};
+        for (const auto& channel : source_inputs) {
+            if (channel.valid) {
+                newest_source_timestamp = std::max(
+                    newest_source_timestamp, channel.sensor_data.timestamp);
             }
-            if (newest_source_timestamp <= last_fused_sensor_timestamp) {
-                return;
-            }
+        }
+        if (newest_source_timestamp <= last_fused_sensor_timestamp) {
+            return;
+        }
 
-            last_fused_sensor_timestamp = newest_source_timestamp;
-            const StatusCode fusion_status =
-                publish_control_state(source_inputs, acquisition, false);
+        last_fused_sensor_timestamp = newest_source_timestamp;
+        const StatusCode fusion_status =
+            publish_control_state(source_inputs, acquisition);
 
-            if (fusion_status != previous_fusion_status) {
-                if (fusion_status != StatusCode::OK) {
-                    AP_LOG_ERROR(Subsystem::GENERAL,
-                                 "Scheduled aircraft state fusion failed with status " +
-                                     std::to_string(static_cast<int>(fusion_status)));
-                }
-                previous_fusion_status = fusion_status;
+        if (fusion_status != previous_fusion_status) {
+            if (fusion_status != StatusCode::OK) {
+                AP_LOG_ERROR(Subsystem::GENERAL,
+                             "Scheduled aircraft state fusion failed with status " +
+                                 std::to_string(static_cast<int>(fusion_status)));
             }
-        }, initial_fusion_timestamp);
-    if (fusion_task_registration != TaskRegistrationStatus::SUCCESS) {
-        std::cerr << "Failed to register the data fusion task with the RTOS scheduler"
-                  << std::endl;
+            previous_fusion_status = fusion_status;
+        }
+    };
+    const auto run_envelope = [data_fusion, fcc, fep, update_envelope]() {
+        StatusCode status;
+        if (const auto backup = fcc->getAirspeedWarningInput()) {
+            status = fep->updateFromAirspeedBackup(*backup);
+        } else {
+            const auto publication = data_fusion->getLatestPublishedState();
+            if (!publication) return;
+            status = update_envelope(*publication, false);
+        }
+        if (status != StatusCode::OK) {
+            AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION,
+                         "Scheduled envelope update failed with status " +
+                             std::to_string(static_cast<int>(status)));
+        }
+    };
+    const auto registration = rtos_scheduler.registerTaskFunctions(
+        {{"data_fusion", run_fusion}, {"flight_envelope_protection", run_envelope}},
+        initial_fusion_timestamp, data_fusion.get());
+    if (registration != TaskRegistrationStatus::SUCCESS) {
         AP_LOG_CRITICAL(Subsystem::RTOS,
-                        "Failed to register the data fusion task with the RTOS scheduler");
+                        "Failed to register the fusion and envelope tasks");
         arinc_sensor_adapter->stopReception();
         stopRTOS();
         fcc->disconnectARINC653HealthMonitor();
@@ -1433,8 +1482,9 @@ int main(int argc, char** argv) {
             AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL, "FCC channels did not stop cleanly");
             stopped = false;
         }
-        if (!rtos_scheduler.unregisterTaskFunction("data_fusion")) {
-            AP_LOG_ERROR(Subsystem::RTOS, "Unable to release the data fusion task");
+        if (!rtos_scheduler.unregisterTaskFunctions(
+                {"flight_envelope_protection", "data_fusion"}, data_fusion.get())) {
+            AP_LOG_ERROR(Subsystem::RTOS, "Unable to release the fusion and envelope tasks");
             stopped = false;
         }
         simulation_source.stop();
@@ -1472,8 +1522,11 @@ int main(int argc, char** argv) {
     const auto application_integration_period = application_update_period;
     const double loop_period_seconds =
         std::chrono::duration<double>(application_integration_period).count();
-    auto next_integration_time = std::chrono::steady_clock::now();
-    const auto display_started_at = next_integration_time;
+    const auto display_started_at = std::chrono::steady_clock::now();
+    // Sample the completed control release at the next acquisition boundary.
+    // Keep the status reader clear of both fusion and command dispatch.
+    auto next_integration_time = initial_fusion_timestamp + application_integration_period *
+        (1 + (display_started_at - initial_fusion_timestamp) / application_integration_period);
     auto next_display_update_time = next_integration_time;
     auto next_status_report_time = next_integration_time;
     const auto sensor_health_update_interval =
@@ -1482,12 +1535,16 @@ int main(int argc, char** argv) {
         next_integration_time + sensor_health_update_interval;
     auto last_display_update_time = next_integration_time;
     std::uint64_t integration_cycle = 0U;
+    std::uint64_t missed_envelope_updates = 0U;
+    std::uint64_t missed_stall_updates = 0U;
     PilotControlInputAdapter pilot_control_input_adapter;
 
     int exit_status = 0;
     bool fcc_alert_active = false;
+    bool stall_timing_alert = false;
     bool fusion_degraded_alert_active = false;
     FCCControlWarning fcc_warning(next_integration_time);
+    ap::waitForPeriodicRelease(next_integration_time);
     while (shutdown_requested == 0) {
         if (simulation_mode && !simulation_source.running.load() && exit_status == 0) {
             exit_status = 1;
@@ -1496,6 +1553,18 @@ int main(int argc, char** argv) {
         }
 
         const auto cycle_start_time = std::chrono::steady_clock::now();
+        const bool stall_overdue = fcc->stallTaskOverdue();
+        if (stall_overdue != stall_timing_alert) {
+            constexpr auto mode = SPSFailureMode::SPS_TIMING_VIOLATION;
+            const auto status = stall_overdue
+                ? sps_failure_annunciation->reportFailure(mode, 1.0, "Stall protection task overdue")
+                : sps_failure_annunciation->clearFailure(mode);
+            if (status == StatusCode::OK || (!stall_overdue && status == StatusCode::NOT_FOUND)) {
+                stall_timing_alert = stall_overdue;
+            } else {
+                AP_LOG_ERROR(Subsystem::STALL_PROTECTION, "Stall timing alert update failed");
+            }
+        }
         if (monitor_warnings.update(*independent_monitors, fep->hasCurrentMonitoringUpdate()) !=
             StatusCode::OK) {
             AP_LOG_ERROR(Subsystem::ENVELOPE_PROTECTION, "Independent envelope alert update failed");
@@ -1534,6 +1603,37 @@ int main(int argc, char** argv) {
         const auto state_snapshot = fcc->getPublishedAircraftState();
         const auto delivery = fcc->getActuatorDelivery();
         const bool safe_state_active = fcc->isInSafeState();
+        if (simulation_mode) {
+            // Read diagnostics outside the dispatcher so a console write cannot
+            // consume a command deadline.
+            FCCSafetyEvent event;
+            for (uint32_t i = 0; i < FCCSafetyEventRecorder::CAPACITY &&
+                 fcc->tryReadSafetyEvent(event); ++i) {
+                if (event.code == FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE) {
+                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                        "Actuator delivery failed on cycle " + std::to_string(event.cycle_id) +
+                        ", status=" + std::to_string(static_cast<int>(event.value)) +
+                        ", channel=" + std::to_string(static_cast<int>(event.auxiliary_value)));
+                } else if (event.code == FCCSafetyEventCode::ACTUATOR_DEADLINE_TRANSFER) {
+                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                        "Actuator deadline failed on cycle " + std::to_string(event.cycle_id) +
+                        ", elapsed_ms=" + std::to_string(event.value) +
+                        ", transfer_ms=" + std::to_string(event.auxiliary_value));
+                } else if (event.code == FCCSafetyEventCode::PROTECTION_UPDATE_FAILURE) {
+                    auto& missed = event.auxiliary_value == 2.0 ? missed_stall_updates
+                                                               : missed_envelope_updates;
+                    if (++missed > 3U) continue;
+                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                        "Protection update failed on cycle " + std::to_string(event.cycle_id) +
+                        ", status=" + std::to_string(static_cast<int>(event.value)) +
+                        ", source=" + std::to_string(static_cast<int>(event.auxiliary_value)));
+                } else if (event.code == FCCSafetyEventCode::PROTECTION_COMMAND_REJECTED) {
+                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                        "Protection command failed on cycle " + std::to_string(event.cycle_id) +
+                        ", source=" + std::to_string(static_cast<int>(event.value)));
+                }
+            }
+        }
         const auto warning_update_time = std::chrono::steady_clock::now();
         const bool current_delivery =
             FCCControlWarning::hasCurrentDelivery(delivery, warning_update_time);
@@ -1667,37 +1767,41 @@ int main(int argc, char** argv) {
             std::cout << "Airspeed: " << fused_state.airspeed << " knots" << std::endl;
             std::cout << "Altitude: " << fused_state.altitude << " feet" << std::endl;
             std::cout << "AoA: " << fused_state.angle_of_attack << " degrees" << std::endl;
-            std::cout << "AoA Margin: " << sps->getAoAMargin() << " degrees" << std::endl;
-        
-            std::cout << "Stall Protection State: ";
-            switch (sps->getState()) {
-                case StallProtectionState::NORMAL:
-                    std::cout << "NORMAL" << std::endl;
-                    break;
-                case StallProtectionState::APPROACHING_STALL:
-                    std::cout << "APPROACHING STALL" << std::endl;
-                    break;
-                case StallProtectionState::STALL_WARNING:
-                    std::cout << "STALL WARNING" << std::endl;
-                    break;
-                case StallProtectionState::STALL_PROTECTION:
-                    std::cout << "STALL PROTECTION" << std::endl;
-                    break;
-                case StallProtectionState::STALLED:
-                    std::cout << "STALLED" << std::endl;
-                    break;
+            if (stall_overdue) {
+                std::cout << "Stall protection update unavailable" << std::endl;
+            } else {
+                std::cout << "AoA Margin: " << sps->getAoAMargin() << " degrees" << std::endl;
+
+                std::cout << "Stall Protection State: ";
+                switch (sps->getState()) {
+                    case StallProtectionState::NORMAL:
+                        std::cout << "NORMAL" << std::endl;
+                        break;
+                    case StallProtectionState::APPROACHING_STALL:
+                        std::cout << "APPROACHING STALL" << std::endl;
+                        break;
+                    case StallProtectionState::STALL_WARNING:
+                        std::cout << "STALL WARNING" << std::endl;
+                        break;
+                    case StallProtectionState::STALL_PROTECTION:
+                        std::cout << "STALL PROTECTION" << std::endl;
+                        break;
+                    case StallProtectionState::STALLED:
+                        std::cout << "STALLED" << std::endl;
+                        break;
+                }
+
+                StickShakerStatus shaker_status = sps->getStickShakerStatus();
+                StickPusherStatus pusher_status = sps->getStickPusherStatus();
+
+                std::cout << "Stick Shaker: " << (shaker_status.active ? "ACTIVE" : "Inactive")
+                         << " (Intensity: " << shaker_status.intensity << ")" << std::endl;
+                std::cout << "Stick Pusher: " << (pusher_status.active ? "ACTIVE" : "Inactive")
+                         << " (Normalized command: " << pusher_status.force_command_normalized
+                         << ", commanded force: " << pusher_status.commanded_force_newtons.value
+                         << " N)" << std::endl;
             }
-        
-            StickShakerStatus shaker_status = sps->getStickShakerStatus();
-            StickPusherStatus pusher_status = sps->getStickPusherStatus();
-        
-            std::cout << "Stick Shaker: " << (shaker_status.active ? "ACTIVE" : "Inactive")
-                     << " (Intensity: " << shaker_status.intensity << ")" << std::endl;
-            std::cout << "Stick Pusher: " << (pusher_status.active ? "ACTIVE" : "Inactive")
-                     << " (Normalized command: " << pusher_status.force_command_normalized
-                     << ", commanded force: " << pusher_status.commanded_force_newtons.value
-                     << " N)" << std::endl;
-        
+
             std::vector<ActiveWarning> active_warnings = warning_system->getActiveWarnings();
             if (!active_warnings.empty()) {
                 std::cout << "Active Warnings:" << std::endl;
@@ -1723,13 +1827,22 @@ int main(int argc, char** argv) {
         next_integration_time += application_integration_period;
         const auto now = std::chrono::steady_clock::now();
         if (next_integration_time <= now) {
-            next_integration_time = now + application_integration_period;
+            next_integration_time += application_integration_period *
+                (1 + (now - next_integration_time) / application_integration_period);
         }
         ap::waitForPeriodicRelease(next_integration_time);
     }
 
     if (simulation_mode) {
         const auto sensor_rate = arinc_sensor_adapter->getCurrentUpdateRateHz();
+        std::cout << "FCC recorded " << missed_envelope_updates << " envelope and "
+                  << missed_stall_updates << " stall update failures." << std::endl;
+        for (const auto* task : {"data_fusion", "flight_envelope_protection", "stall_protection"}) {
+            if (const auto counts = rtos_scheduler.getTaskTimingCounts(task)) {
+                std::cout << task << " recorded " << counts->budget_overruns << " budget overruns and "
+                          << counts->deadline_misses << " missed releases." << std::endl;
+            }
+        }
         std::cout << "FCC accepted " << sensor_rate
                   << " fresh sensor measurements in the final second." << std::endl;
         const auto vote = standard_sps->getAoASensorVotingResult();
@@ -1773,6 +1886,8 @@ int main(int argc, char** argv) {
         const auto delays = monitors->getLoopDelayValidator()->getStatistics();
         std::cout << "FCC accepted " << arinc_sensor_adapter->getComplianceStatus().total_fcc_updates
                   << " fresh sensor measurements." << std::endl;
+        std::cout << "FEP processed " << envelope_updates
+                  << " distinct state publications." << std::endl;
         std::ostringstream report;
         report << "Simulation recorded " << integration_cycle << " application cycles, "
                << (latest ? latest->sequence_number : 0) << " state publications, "

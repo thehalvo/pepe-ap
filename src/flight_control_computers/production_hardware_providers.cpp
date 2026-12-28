@@ -26,14 +26,31 @@ bool isReadyPhysicalPlatform(const std::shared_ptr<PlatformHAL>& platform) {
 }
 
 bool hasPhysicalResources(const FCCHardwareConfig& channel, int id) {
-    if (channel.instance_id != id || !isReadyPhysicalPlatform(channel.platform_hal)) {
+    if (channel.instance_id != id ||
+        channel.physical_aoa_sensor_id.empty() ||
+        channel.configuration_status_format !=
+            avionics::AircraftConfigurationStatusFormat::PROJECT_V1 ||
+        !isReadyPhysicalPlatform(channel.platform_hal) ||
+        !channel.board_support_package || !channel.control_processor ||
+        !channel.control_processor->isPhysicalProcessor() ||
+        !channel.control_processor->supportsVerifiedResponses() ||
+        channel.physical_resources.processor.processor_id.empty() ||
+        channel.control_processor->getProcessorIdentity() !=
+            channel.physical_resources.processor.processor_id) {
         return false;
     }
 
     const auto board = channel.board_support_package->get_configuration();
     return board.board_type != BoardType::SIMULATION_BOARD &&
+           !channel.expected_board_serial_number.empty() &&
            board.serial_number == channel.expected_board_serial_number &&
-           channel.platform_hal->get_unique_device_id() == channel.expected_processor_device_id;
+           channel.expected_processor_device_id != 0 &&
+           channel.platform_hal->get_unique_device_id() ==
+               channel.expected_processor_device_id &&
+           channel.physical_resources.channel_id == id &&
+           channel.physical_resources.processor.processor_type ==
+               channel.processor_type &&
+           channel.physical_resources.io_board.board_id == channel.io_board_id;
 }
 
 bool hasIndependentResources(const std::vector<FCCHardwareConfig>& channels) {
@@ -46,7 +63,8 @@ bool hasIndependentResources(const std::vector<FCCHardwareConfig>& channels) {
 
     const auto& primary = channels[0];
     const auto& secondary = channels[1];
-    return primary.expected_processor_device_id != secondary.expected_processor_device_id &&
+    return primary.physical_aoa_sensor_id != secondary.physical_aoa_sensor_id &&
+           primary.expected_processor_device_id != secondary.expected_processor_device_id &&
            primary.expected_board_serial_number != secondary.expected_board_serial_number &&
            primary.platform_hal != secondary.platform_hal &&
            primary.board_support_package != secondary.board_support_package;
@@ -96,6 +114,12 @@ public:
             }
         }
 
+        // Recheck the live board identities before publishing either channel.
+        try {
+            if (!hasIndependentResources(resources_)) return StatusCode::ERROR_HARDWARE_FAILURE;
+        } catch (...) {
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }
         auto configured = resources_;
         for (auto& channel : configured) {
             channel.update_rate_hz = update_rate_hz;

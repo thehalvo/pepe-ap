@@ -4,7 +4,90 @@
 #include "arinc_429_interface.h"
 #include "flight_control_computer.h"
 
+#include <cstdlib>
+#include <optional>
+#include <stdexcept>
+
 using namespace ap;
+
+namespace {
+
+class ScopedEnvironmentValue {
+public:
+    explicit ScopedEnvironmentValue(const char* name)
+        : name_(name) {
+        if (const char* value = std::getenv(name)) previous_ = value;
+        unsetenv(name);
+    }
+
+    ~ScopedEnvironmentValue() {
+        if (previous_) {
+            setenv(name_.c_str(), previous_->c_str(), 1);
+        } else {
+            unsetenv(name_.c_str());
+        }
+    }
+
+private:
+    std::string name_;
+    std::optional<std::string> previous_;
+};
+
+}
+
+TEST(ApplicationRuntimeConfigurationTest, ProductionEnablesPartitioningByDefault) {
+    ScopedEnvironmentValue hardware_mode("AP_HARDWARE_MODE");
+    ScopedEnvironmentValue partition_mode("AP_ARINC653_MODE");
+    setenv("AP_HARDWARE_MODE", "production", 1);
+
+    const auto config = ApplicationRuntimeConfiguration::fromEnvironment(
+        AircraftConfiguration{});
+
+    EXPECT_TRUE(config.enable_arinc653_partitioning);
+    EXPECT_TRUE(config.arinc653_mode_setting_valid);
+}
+
+TEST(ApplicationRuntimeConfigurationTest, ExplicitSimulationPartitionSettingIsPreserved) {
+    ScopedEnvironmentValue hardware_mode("AP_HARDWARE_MODE");
+    ScopedEnvironmentValue partition_mode("AP_ARINC653_MODE");
+    setenv("AP_HARDWARE_MODE", "simulation", 1);
+    setenv("AP_ARINC653_MODE", "disabled", 1);
+
+    const auto config = ApplicationRuntimeConfiguration::fromEnvironment(
+        AircraftConfiguration{});
+
+    EXPECT_FALSE(config.enable_arinc653_partitioning);
+    EXPECT_TRUE(config.arinc653_mode_setting_valid);
+    std::string error;
+    EXPECT_TRUE(config.validate(error)) << error;
+}
+
+TEST(LogicalPartitionManagerTest, ExecutionFaultIsolatesPartitionFromLaterWork) {
+    LogicalPartitionManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    const auto partition = LogicalPartitionManager::FLIGHT_CRITICAL_CONTROL;
+    const auto evidence = manager.generateCertificationEvidence();
+    EXPECT_EQ(evidence.at("memory_protection_enabled"), "false");
+
+    const auto result = manager.executeInPartition(
+        partition, PartitionPrivilege::CRITICAL_CONTROL,
+        []() -> StatusCode { throw std::runtime_error("injected execution fault"); });
+
+    EXPECT_EQ(result, StatusCode::ERROR_GENERAL);
+    EXPECT_FALSE(manager.monitorPartitionHealth(partition).is_responsive);
+    EXPECT_FALSE(manager.monitorPartitionHealth(partition).memory_usage_measured);
+
+    bool later_work_ran = false;
+    EXPECT_EQ(manager.executeInPartition(
+                  partition, PartitionPrivilege::CRITICAL_CONTROL,
+                  [&later_work_ran] {
+                      later_work_ran = true;
+                      return StatusCode::OK;
+                  }),
+              StatusCode::ERROR_INVALID_STATE);
+    EXPECT_FALSE(later_work_ran);
+}
 
 TEST(ApplicationRuntimeConfigurationTest, ProductionRejectsMissingPhysicalHardware) {
     AircraftConfiguration aircraft;
@@ -22,6 +105,7 @@ TEST(ApplicationRuntimeConfigurationTest, ProductionRejectsMissingPhysicalHardwa
 TEST(ApplicationRuntimeConfigurationTest, ProductionAcceptsDistinctConfiguredDevices) {
     AircraftConfiguration aircraft;
     ApplicationRuntimeConfiguration config(aircraft);
+    config.enable_arinc653_partitioning = true;
     config.primary_sensor_bus = "hi3593:0x40000000";
     config.secondary_sensor_bus = "hi3598:0x40001000";
     config.fms_bus = "bu65170:0x40003000";
@@ -32,6 +116,22 @@ TEST(ApplicationRuntimeConfigurationTest, ProductionAcceptsDistinctConfiguredDev
 
     std::string error;
     EXPECT_TRUE(config.validate(error)) << error;
+}
+
+TEST(ApplicationRuntimeConfigurationTest, ProductionRejectsExplicitPartitioningOptOut) {
+    AircraftConfiguration aircraft;
+    ApplicationRuntimeConfiguration config(aircraft);
+    config.primary_sensor_bus = "hi3593:0x40000000";
+    config.secondary_sensor_bus = "hi3598:0x40001000";
+    config.fms_bus = "bu65170:0x40003000";
+    config.display_status_bus = "bu65170:0x40002000";
+    config.primary_aoa_sensor_id = "AOA_LEFT";
+    config.secondary_aoa_sensor_id = "AOA_RIGHT";
+    config.afdx_device = "/dev/alta0";
+
+    std::string error;
+    EXPECT_FALSE(config.validate(error));
+    EXPECT_NE(error.find("requires ARINC 653 partitioning"), std::string::npos);
 }
 
 TEST(ApplicationRuntimeConfigurationTest, SimulationRequiresExplicitMode) {

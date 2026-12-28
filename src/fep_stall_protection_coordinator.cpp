@@ -74,7 +74,8 @@ StatusCode FEPStallProtectionCoordinator::initialize() {
 
 StatusCode FEPStallProtectionCoordinator::prepareForUpdate(
     const AircraftState& state) {
-    std::lock_guard<std::mutex> lock(synchronization_mutex_);
+    std::unique_lock<std::mutex> lock(synchronization_mutex_, std::try_to_lock);
+    if (!lock) return StatusCode::ERROR_TIMEOUT;
     if (!initialized_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
@@ -82,15 +83,15 @@ StatusCode FEPStallProtectionCoordinator::prepareForUpdate(
         return StatusCode::INVALID_ARGUMENT;
     }
 
-    const StallProtectionThresholds thresholds = sps_->isEnabled()
-        ? sps_->getThresholdsForState(state)
-        : StallProtectionThresholds{};
+    StallProtectionThresholds thresholds{};
+    if (!sps_->tryGetThresholdsForState(state, thresholds)) return StatusCode::ERROR_TIMEOUT;
     fep_->setCoordinatedStallThresholds(thresholds);
     return StatusCode::OK;
 }
 
 StatusCode FEPStallProtectionCoordinator::synchronize() {
-    std::lock_guard<std::mutex> lock(synchronization_mutex_);
+    std::unique_lock<std::mutex> lock(synchronization_mutex_, std::try_to_lock);
+    if (!lock) return StatusCode::ERROR_TIMEOUT;
     if (!initialized_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }

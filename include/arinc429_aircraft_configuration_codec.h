@@ -5,6 +5,15 @@
 
 #include "ap_types.h"
 
+namespace avionics {
+
+enum class AircraftConfigurationStatusFormat : uint8_t {
+    UNSPECIFIED,
+    PROJECT_V1
+};
+
+}
+
 namespace ap {
 namespace arinc429_aircraft_configuration {
 

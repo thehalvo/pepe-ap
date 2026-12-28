@@ -38,6 +38,7 @@ private:
 
     mutable std::mutex lifecycle_mutex_;
     std::unique_ptr<RTOSSystemInterface> rtos_;
+    bool require_partitioning_{false};
     enum class State { STOPPED, PREPARING, RUNNING, STOPPING, STOP_FAILED };
     State state_{State::STOPPED};
     // A native start call can outlive a concurrent stop and must retire before restart.

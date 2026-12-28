@@ -117,6 +117,7 @@ add_executable(test_arinc429_sensor_input_adapter
   tests/test_arinc429_sensor_input_adapter.cpp
   tests/test_arinc429_aoa_sps_flow.cpp
   tests/test_arinc_transport_timing.cpp
+  tests/test_control_surface_actuator_manager.cpp
 )
 target_link_libraries(test_arinc429_sensor_input_adapter
   PRIVATE

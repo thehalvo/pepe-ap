@@ -1,4 +1,5 @@
 #include "autopilot_flight_director.h"
+#include "afd_arinc653_partition_adapter.h"
 #include "aircraft_state_publisher.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
@@ -230,6 +231,38 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
 }
 
 StatusCode AutopilotFlightDirector::updateFMSGuidance(const AircraftState& state) {
+    return executeScheduledPartitioned(
+        PartitionPrivilege::SAFETY_MONITOR,
+        AFDPartitionType::FMS_INTERFACE,
+        "fms_guidance_ingress",
+        [this, &state] {
+            AircraftState accepted_state = state;
+            if (!AircraftStatePublisher::isFreshForControl(state)) {
+                return StatusCode::ERROR_TIMING_VIOLATION;
+            }
+
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (scheduler_state_source_) {
+                if (!refreshScheduledState(lock) ||
+                    validateScheduledStateUnlocked() != StatusCode::OK) {
+                    return StatusCode::ERROR_INVALID_STATE;
+                }
+                const auto& published = scheduler_aircraft_state_;
+                if (state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE ||
+                    state.origin != published.origin ||
+                    state.timestamp != published.timestamp ||
+                    state.oldest_contributing_sample !=
+                        published.oldest_contributing_sample) {
+                    return StatusCode::ERROR_INVALID_STATE;
+                }
+                accepted_state = published;
+            }
+            lock.unlock();
+            return updateFMSGuidanceBody(accepted_state);
+        });
+}
+
+StatusCode AutopilotFlightDirector::updateFMSGuidanceBody(const AircraftState& state) {
     if (!AircraftStatePublisher::isFreshForControl(state)) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }

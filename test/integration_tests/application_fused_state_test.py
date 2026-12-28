@@ -60,10 +60,24 @@ def verify(text):
         raise RuntimeError("Application did not finish reporting control measurements")
     print(report.group())
     cycles, states, accepted, rejected, outputs, violations, delay, lost = map(float, report.groups())
+    protection = re.search(
+        r"FCC recorded (\d+) envelope and (\d+) stall update failures\.", text
+    )
+    if not protection:
+        raise RuntimeError("Missing protection update diagnostics")
+    print(protection.group())
+    for task in re.findall(r"\w+ recorded \d+ budget overruns and \d+ missed releases\.", text):
+        print(task)
+    if states - max(map(int, protection.groups())) < MINIMUM_CYCLES:
+        raise RuntimeError("Too few fresh protection updates reached the FCC")
     measurements = re.search(r"FCC accepted (\d+) fresh sensor measurements\.", text)
     if not measurements or int(measurements[1]) != states:
         raise RuntimeError("FCC acceptance did not match the stream of published sensor measurements")
     print(measurements.group())
+    envelope = re.search(r"FEP processed (\d+) distinct state publications\.", text)
+    if not envelope or not MINIMUM_CYCLES <= int(envelope[1]) <= states:
+        raise RuntimeError("Envelope protection did not track fresh publications independently")
+    print(envelope.group())
     rate = re.search(r"FCC accepted (\d+) fresh sensor measurements in the final second\.", text)
     if not rate or int(rate[1]) < 50:
         raise RuntimeError("Fresh sensor delivery to the FCC fell below 50 Hz in the final second")
@@ -108,7 +122,8 @@ if __name__ == "__main__":
                     r"Validation rejected|Frozen value detected|Primary sensor failure detected|"
                     r"\bcycle\b.{0,40}\blate\b|\bcontrol\b.{0,40}\bunavailable\b|"
                     r"\bunavailable\b.{0,40}\bcontrol\b|Simulation recorded|"
-                    r"FCC (?:accepted|received|transmitted)|SPS .*?the AoA vote|failed|violation",
+                    r"FCC (?:accepted|received|transmitted|recorded)|budget overruns|"
+                    r"SPS .*?the AoA vote|failed|violation",
                     re.IGNORECASE,
                 )
                 faults = [line for line in lines[:-15] if diagnostic.search(line)]
