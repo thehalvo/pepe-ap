@@ -2,6 +2,7 @@
 #define AP_APPLICATION_FCC_H
 
 #include "application_runtime_configuration.h"
+#include "data_fusion.h"
 #include "multi_fcc_hardware_architecture.h"
 
 #include <memory>
@@ -24,6 +25,10 @@ struct ApplicationFCC {
 // process layout. The caller retains responsibility for starting control.
 std::optional<ApplicationFCC> createApplicationFCC(
     const ApplicationRuntimeConfiguration& runtime_config);
+
+std::vector<DataFusionManager::SensorChannelInput> collectIndependentFusionInputs(
+    const ApplicationRuntimeConfiguration& config,
+    const std::shared_ptr<const std::vector<SensorData>>& acquisition);
 
 }
 

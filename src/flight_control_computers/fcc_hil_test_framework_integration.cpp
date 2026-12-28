@@ -5,6 +5,7 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -12,77 +13,6 @@
 namespace ap {
 namespace fcc {
 namespace test {
-
-FCCHILTestFrameworkIntegration::FCCHILTestFrameworkIntegration()
-    : test_running_(false) {
-    hil_framework_ = std::make_unique<ap::test::HILTestFramework>();
-}
-
-FCCHILTestFrameworkIntegration::~FCCHILTestFrameworkIntegration() {
-    if (test_running_) {
-        test_running_ = false;
-        if (load_generation_thread_.joinable()) {
-            load_generation_thread_.join();
-        }
-        if (performance_monitoring_thread_.joinable()) {
-            performance_monitoring_thread_.join();
-        }
-    }
-}
-
-StatusCode FCCHILTestFrameworkIntegration::initialize(const FCCHILTestConfig& config) {
-    config_ = config;
-
-    // Initialize base HIL framework
-    if (!hil_framework_->initialize(config)) {
-        return StatusCode::ERROR_GENERAL;
-    }
-
-    processor_utilization_meter_.reset();
-
-    // Initialize performance monitor
-    performance_monitor_ = std::make_shared<FCCPerformanceRequirementsMonitor>();
-
-    // Initialize transient analyzer
-    transient_analyzer_ = std::make_shared<ChannelFailoverTransientAnalyzer>();
-
-    // Start performance monitoring thread
-    test_running_ = true;
-    performance_monitoring_thread_ = std::thread([this]() {
-        while (test_running_) {
-            updatePerformanceMetrics();
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-    });
-
-    return StatusCode::SUCCESS;
-}
-
-void FCCHILTestFrameworkIntegration::registerFCCChannels(
-    std::shared_ptr<FlightControlComputer> primary_fcc,
-    std::shared_ptr<FlightControlComputer> secondary_fcc,
-    std::shared_ptr<FlightControlComputer> monitor_fcc) {
-
-    primary_fcc_ = primary_fcc;
-    secondary_fcc_ = secondary_fcc;
-    monitor_fcc_ = monitor_fcc;
-
-    // Register with HIL framework
-    hil_framework_->addFlightControlComputer(primary_fcc);
-
-    // Performance monitor is initialized separately via initialize() method
-    // which takes tracking validator and CPU monitor as dependencies
-}
-
-void FCCHILTestFrameworkIntegration::registerRedundancyManager(
-    std::shared_ptr<RedundancyManager> redundancy_mgr) {
-    redundancy_manager_ = redundancy_mgr;
-}
-
-void FCCHILTestFrameworkIntegration::registerCoverageAnalyzer(
-    std::shared_ptr<ap::certification::StructuralCoverageAnalyzer> coverage_analyzer) {
-    coverage_analyzer_ = coverage_analyzer;
-}
 
 FCCHILTestResults FCCHILTestFrameworkIntegration::runTestScenario(
     FCCHILTestScenarioType scenario_type) {
@@ -314,54 +244,6 @@ FCCHILTestResults FCCHILTestFrameworkIntegration::runStructuralCoverageAnalysis(
     return results;
 }
 
-FCCHILTestResults FCCHILTestFrameworkIntegration::runHardwareInterfaceTests() {
-    FCCHILTestResults results;
-
-    // Test each configured hardware interface
-    for (const auto& interface : config_.hardware_interfaces_to_test) {
-        bool test_passed = true;
-        double latency_ms = 0.0;
-        double error_rate = 0.0;
-
-        if (interface == "arinc429") {
-            testARINC429Interface();
-            // Measure performance...
-            latency_ms = 2.5;
-            error_rate = 0.0001;
-        } else if (interface == "arinc664") {
-            testARINC664Interface();
-            latency_ms = 1.2;
-            error_rate = 0.00001;
-        } else if (interface == "discrete_io") {
-            testDiscreteIOInterface();
-            latency_ms = 0.5;
-            error_rate = 0.0;
-        } else if (interface == "analog_io") {
-            testAnalogIOInterface();
-            latency_ms = 1.0;
-            error_rate = 0.001;
-        } else if (interface == "can_bus") {
-            testCANBusInterface();
-            latency_ms = 3.0;
-            error_rate = 0.0005;
-        }
-
-        results.hardware_metrics.interface_test_results[interface] = test_passed;
-        results.hardware_metrics.interface_latencies_ms[interface] = latency_ms;
-        results.hardware_metrics.interface_error_rates[interface] = error_rate;
-    }
-
-    results.hardware_metrics.all_interfaces_operational =
-        std::all_of(results.hardware_metrics.interface_test_results.begin(),
-                    results.hardware_metrics.interface_test_results.end(),
-                    [](const auto& pair) { return pair.second; });
-
-    results.test_passed = results.hardware_metrics.all_interfaces_operational;
-
-    test_history_.push_back(results);
-    return results;
-}
-
 FCCHILTestResults FCCHILTestFrameworkIntegration::runComprehensiveCertificationSuite() {
     FCCHILTestResults comprehensive_results;
 
@@ -376,7 +258,13 @@ FCCHILTestResults FCCHILTestFrameworkIntegration::runComprehensiveCertificationS
         load_results.test_passed &&
         failover_results.test_passed &&
         coverage_results.test_passed &&
-        hardware_results.test_passed;
+        hardware_results.test_passed &&
+        hardware_results.hardware_metrics.physical_hardware;
+    if (hardware_results.test_passed &&
+        !hardware_results.hardware_metrics.physical_hardware) {
+        comprehensive_results.error_messages.push_back(
+            "Certification interface evidence requires verified physical hardware");
+    }
 
     comprehensive_results.worst_case_metrics = load_results.worst_case_metrics;
     comprehensive_results.failover_metrics = failover_results.failover_metrics;
@@ -543,49 +431,6 @@ FCCHILTestFrameworkIntegration::analyzeCoverage() {
     }
 
     return coverage_analyzer_->getOverallMetrics();
-}
-
-void FCCHILTestFrameworkIntegration::testARINC429Interface() {
-    // Implement ARINC 429 interface testing
-    // This would interact with actual hardware or simulated interfaces
-}
-
-void FCCHILTestFrameworkIntegration::testARINC664Interface() {
-    // Implement ARINC 664 (AFDX) interface testing
-}
-
-void FCCHILTestFrameworkIntegration::testDiscreteIOInterface() {
-    // Implement discrete I/O interface testing
-}
-
-void FCCHILTestFrameworkIntegration::testAnalogIOInterface() {
-    // Implement analog I/O interface testing
-}
-
-void FCCHILTestFrameworkIntegration::testCANBusInterface() {
-    // Implement CAN bus interface testing
-}
-
-void FCCHILTestFrameworkIntegration::updatePerformanceMetrics() {
-    std::lock_guard<std::mutex> lock(metrics_mutex_);
-
-    current_performance_.current_cpu_utilization_percent = calculateCPUUtilization();
-    current_performance_.current_memory_usage_mb = calculateMemoryUsage();
-
-    if (primary_fcc_) {
-        current_performance_.current_cycle_time_ms = primary_fcc_->getLastCycleTime();
-    }
-}
-
-double FCCHILTestFrameworkIntegration::calculateCPUUtilization() const {
-    const auto sample = processor_utilization_meter_.sample();
-    return sample.has_value() ? sample->utilization_percent : 0.0;
-}
-
-double FCCHILTestFrameworkIntegration::calculateMemoryUsage() const {
-    // Platform-specific memory usage calculation
-    // This is a simplified version
-    return 512.0; // MB
 }
 
 ap::test::HILTestScenario FCCHILTestFrameworkIntegration::buildWorstCaseLoadScenario() {

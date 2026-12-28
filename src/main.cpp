@@ -1273,29 +1273,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    const auto collect_independent_fusion_inputs = [&](const auto& acquisition) {
-        std::vector<DataFusionManager::SensorChannelInput> source_inputs;
-        if (!acquisition || acquisition->size() != fusion_source_ids.size()) return source_inputs;
-        const auto now = std::chrono::steady_clock::now();
-        source_inputs.reserve(fusion_source_ids.size());
-        for (std::size_t index = 0; index < fusion_source_ids.size(); ++index) {
-            const auto& source_id = fusion_source_ids[index];
-            DataFusionManager::SensorChannelInput channel;
-            channel.source_id = source_id;
-            channel.physical_aoa_sensor_id = index == 0
-                ? runtime_config.primary_aoa_sensor_id : runtime_config.secondary_aoa_sensor_id;
-            channel.sensor_data = (*acquisition)[index];
-            const auto& sample = channel.sensor_data;
-            if (sample.fusion_metadata.source_id != source_id) return decltype(source_inputs){};
-            const auto& probe = sample.state.sensor_status;
-            channel.valid = sample.fusion_metadata.valid &&
-                probe.aoa_primary_reading_available && probe.aoa_primary_valid &&
-                probe.aoa_primary_sensor_id == channel.physical_aoa_sensor_id &&
-                AircraftStatePublisher::isFreshSensorSample(sample, now);
-            source_inputs.push_back(std::move(channel));
-        }
-        return source_inputs;
-    };
     // Only the envelope task writes this cursor after startup. Each release
     // reads its own copy of a validated publication, never the live bus buffers.
     uint64_t last_envelope_sequence = 0;
@@ -1365,7 +1342,8 @@ int main(int argc, char** argv) {
         return arinc_sensor_adapter->updateFCCWithPublishedState(*publication, acquisition);
     };
     const auto initial_acquisition = arinc_sensor_adapter->getValidatedAcquisition();
-    const auto initial_fusion_inputs = collect_independent_fusion_inputs(initial_acquisition);
+    const auto initial_fusion_inputs = collectIndependentFusionInputs(
+        runtime_config, initial_acquisition);
     bool initial_fusion_inputs_fresh = initial_fusion_inputs.size() == 2;
     TimePoint initial_fusion_timestamp{};
     for (const auto& channel : initial_fusion_inputs) {
@@ -1414,7 +1392,7 @@ int main(int argc, char** argv) {
     StatusCode previous_fusion_status = StatusCode::OK;
     const auto run_fusion = [&]() {
         const auto acquisition = arinc_sensor_adapter->acquireForFusion();
-        const auto source_inputs = collect_independent_fusion_inputs(acquisition);
+        const auto source_inputs = collectIndependentFusionInputs(runtime_config, acquisition);
         TimePoint newest_source_timestamp{};
         for (const auto& channel : source_inputs) {
             if (channel.valid) {

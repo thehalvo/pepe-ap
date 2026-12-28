@@ -364,6 +364,10 @@ add_test(NAME cross_channel_comparison_test COMMAND cross_channel_comparison_tes
 add_test(NAME fcc_enhanced_test COMMAND fcc_enhanced_test)
 # add_test(NAME enhanced_control_laws_test COMMAND enhanced_control_laws_test)  # Disabled temporarily
 add_test(NAME fcc_performance_validation_test COMMAND fcc_performance_validation_test)
+set_tests_properties(fcc_performance_validation_test PROPERTIES
+    RUN_SERIAL TRUE
+    LABELS "VR-FCC-01;PR-FCC-01;PR-FCC-02;PR-FCC-03;PR-FCC-04;PR-FCC-05"
+)
 add_test(NAME fcc_safety_redundancy_test COMMAND fcc_safety_redundancy_test)
 add_test(NAME fcc_watchdog_monitor_test COMMAND fcc_watchdog_monitor_test)
 add_test(NAME fcc_memory_protection_test COMMAND fcc_memory_protection_test)
@@ -457,3 +461,22 @@ target_link_libraries(failover_deadline_enforcer_test PRIVATE
     autopilot_system
 )
 add_test(NAME failover_deadline_enforcer_test COMMAND failover_deadline_enforcer_test)
+
+# FCC hardware interface probe tests
+add_executable(fcc_hil_hardware_interface_test
+    fcc_hil_hardware_interface_test.cpp
+    fcc_hil_hardware_device_test.cpp
+    ${PROJECT_SOURCE_DIR}/test/aircraft_dynamics_model.cpp
+)
+target_link_libraries(fcc_hil_hardware_interface_test PRIVATE
+    gtest
+    gtest_main
+    gmock
+    fcc
+    autopilot_system
+)
+add_test(NAME fcc_hil_hardware_interface_test
+         COMMAND fcc_hil_hardware_interface_test)
+set_tests_properties(fcc_hil_hardware_interface_test PROPERTIES
+    LABELS "VR-FCC-01;VR-FCC-03;VR-FCC-04"
+)

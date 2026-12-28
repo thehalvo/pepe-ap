@@ -7,8 +7,45 @@
 #include "watchdog_monitor.h"
 
 #include <iostream>
+#include <utility>
 
 namespace ap {
+
+std::vector<DataFusionManager::SensorChannelInput> collectIndependentFusionInputs(
+    const ApplicationRuntimeConfiguration& config,
+    const std::shared_ptr<const std::vector<SensorData>>& acquisition) {
+    if (!acquisition || acquisition->size() != 2 ||
+        config.primary_sensor_bus.empty() || config.secondary_sensor_bus.empty() ||
+        config.primary_sensor_bus == config.secondary_sensor_bus) {
+        return {};
+    }
+
+    // Keep each physical probe with its bus even when the survivor arrives first.
+    const auto* primary = &acquisition->front();
+    const auto* secondary = &acquisition->back();
+    if (primary->fusion_metadata.source_id == config.secondary_sensor_bus) {
+        std::swap(primary, secondary);
+    }
+    if (primary->fusion_metadata.source_id != config.primary_sensor_bus ||
+        secondary->fusion_metadata.source_id != config.secondary_sensor_bus) {
+        return {};
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<DataFusionManager::SensorChannelInput> inputs;
+    inputs.reserve(2);
+    const auto append = [&](const SensorData& sample, const std::string& probe_id) {
+        const auto& probe = sample.state.sensor_status;
+        const bool valid = sample.fusion_metadata.valid &&
+            probe.aoa_primary_reading_available && probe.aoa_primary_valid &&
+            probe.aoa_primary_sensor_id == probe_id &&
+            AircraftStatePublisher::isFreshSensorSample(sample, now);
+        inputs.push_back({sample.fusion_metadata.source_id, sample, valid, probe_id});
+    };
+    append(*primary, config.primary_aoa_sensor_id);
+    append(*secondary, config.secondary_aoa_sensor_id);
+    return inputs;
+}
 
 std::optional<ApplicationFCC> createApplicationFCC(
     const ApplicationRuntimeConfiguration& runtime_config) {

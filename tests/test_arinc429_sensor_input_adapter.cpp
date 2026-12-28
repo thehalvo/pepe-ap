@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include "application_fcc.h"
 #include "application_sensor_registration.h"
 #include "arinc429_sensor_input_adapter.h"
 #include "arinc429_aircraft_configuration_codec.h"
@@ -10,6 +11,7 @@
 #include "data_fusion.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
+#include "control_surface_mixer.h"
 #include "flight_envelope_calculator.h"
 #include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
@@ -1583,6 +1585,46 @@ TEST_F(ARINC429SensorInputAdapterTest, SelectsFreshFCCChannelsBeyondStalePreferr
     fcc->stop();
 }
 
+TEST(ApplicationFusionInputsTest, MapsSurvivorByBusAndRejectsAmbiguousIdentities) {
+    RecordProperty("requirements", "VR-FCC-04 SR-FCC-05 DR-SIF-02");
+    ap::ApplicationRuntimeConfiguration config(ap::AircraftConfiguration{});
+    config.primary_sensor_bus = "left_bus";
+    config.secondary_sensor_bus = "right_bus";
+    config.primary_aoa_sensor_id = "left_probe";
+    config.secondary_aoa_sensor_id = "right_probe";
+
+    auto acquisition = std::make_shared<std::vector<SensorData>>(2);
+    auto& survivor = acquisition->front();
+    auto& missing = acquisition->back();
+    missing.fusion_metadata.source_id = config.primary_sensor_bus;
+    missing.timestamp = {};
+    survivor.fusion_metadata.source_id = config.secondary_sensor_bus;
+    survivor.fusion_metadata.valid = true;
+    auto& probe = survivor.state.sensor_status;
+    probe.aoa_primary_sensor_id = config.secondary_aoa_sensor_id;
+    probe.aoa_primary_reading_available = true;
+    probe.aoa_primary_valid = true;
+    survivor.timestamp = std::chrono::steady_clock::now();
+
+    const auto inputs = ap::collectIndependentFusionInputs(config, acquisition);
+    ASSERT_EQ(inputs.size(), 2U);
+    EXPECT_FALSE(inputs[0].valid);
+    EXPECT_EQ(inputs[0].source_id, config.primary_sensor_bus);
+    EXPECT_TRUE(inputs[1].valid);
+    EXPECT_EQ(inputs[1].source_id, config.secondary_sensor_bus);
+    EXPECT_EQ(inputs[1].physical_aoa_sensor_id, config.secondary_aoa_sensor_id);
+    EXPECT_EQ(inputs[1].sensor_data.timestamp, survivor.timestamp);
+
+    probe.aoa_primary_sensor_id = config.primary_aoa_sensor_id;
+    const auto mismatched = ap::collectIndependentFusionInputs(config, acquisition);
+    ASSERT_EQ(mismatched.size(), 2U);
+    EXPECT_FALSE(mismatched[1].valid);
+    missing.fusion_metadata.source_id = config.secondary_sensor_bus;
+    EXPECT_TRUE(ap::collectIndependentFusionInputs(config, acquisition).empty());
+    missing.fusion_metadata.source_id = "unknown";
+    EXPECT_TRUE(ap::collectIndependentFusionInputs(config, acquisition).empty());
+}
+
 TEST_F(ARINC429SensorInputAdapterTest, KeepsConfiguredSecondaryInputAfterPrimaryDisconnects) {
     RecordProperty("requirements", "SR-FCC-04 SR-FCC-05 FR-FCC-02");
     ARINC429SensorInputAdapter::Config adapter_config;
@@ -1683,6 +1725,281 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsConfiguredSecondaryInputAfterPrimary
     ASSERT_NE(selected_airspeed, reasonableness_results.end());
     EXPECT_TRUE(selected_airspeed->second.overall_reasonable);
     EXPECT_NEAR(selected_airspeed->second.actual_value, 217.0, 0.5);
+}
+
+TEST_F(ARINC429SensorInputAdapterTest,
+       ScheduledFusionPreservesSecondaryIdentityAcrossBothChannelOrders) {
+    RecordProperty("requirements", "VR-FCC-04 SR-FCC-05 DR-SIF-02");
+    using namespace std::chrono_literals;
+
+    const auto run_order = [&](bool secondary_first) {
+        auto sensor_interface = std::make_shared<ap::SensorInterface>();
+        auto fcc = std::make_shared<FlightControlComputer>(50.0);
+        ap::ApplicationRuntimeConfiguration runtime_config(ap::AircraftConfiguration{});
+        runtime_config.primary_sensor_bus = "left_bus";
+        runtime_config.secondary_sensor_bus = "right_bus";
+        runtime_config.primary_aoa_sensor_id = "left_probe";
+        runtime_config.secondary_aoa_sensor_id = "right_probe";
+        ASSERT_EQ(ap::registerApplicationBusSensors(
+                      *sensor_interface, runtime_config.primary_sensor_bus,
+                      runtime_config.secondary_sensor_bus,
+                      runtime_config.primary_aoa_sensor_id,
+                      runtime_config.secondary_aoa_sensor_id),
+                  StatusCode::OK);
+        ASSERT_EQ(sensor_interface->initialize(), StatusCode::OK);
+
+        ARINC429SensorInputAdapter::Config adapter_config;
+        const std::vector<std::string> channel_sources = secondary_first
+            ? std::vector<std::string>{runtime_config.secondary_sensor_bus,
+                                       runtime_config.primary_sensor_bus}
+            : std::vector<std::string>{runtime_config.primary_sensor_bus,
+                                       runtime_config.secondary_sensor_bus};
+        adapter_config.authoritative_source_priority = channel_sources;
+        auto adapter = std::make_unique<ARINC429SensorInputAdapter>(adapter_config);
+        ASSERT_EQ(adapter->initialize(), StatusCode::OK);
+        ASSERT_EQ(adapter->connectSensorInterface(sensor_interface), StatusCode::OK);
+        ASSERT_EQ(adapter->connectFCC(
+                      fcc, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
+                  StatusCode::OK);
+
+        auto provider = ap::createSimulationFCCHardwareConfigurationProvider();
+        ASSERT_NE(provider, nullptr);
+        std::vector<ap::FCCHardwareConfig> channel_configs;
+        ASSERT_EQ(provider->createChannels(
+                      runtime_config.aircraft, runtime_config.fcc_update_rate_hz,
+                      channel_sources, channel_configs),
+                  StatusCode::OK);
+        ASSERT_EQ(channel_configs.size(), 2U);
+        auto architecture = std::make_shared<ap::MultiFCCHardwareArchitecture>(
+            2, ap::FCCHardwareExecutionMode::SIMULATION);
+        ASSERT_EQ(architecture->initialize(channel_configs), StatusCode::OK);
+        ASSERT_EQ(fcc->setMultiFCCHardwareArchitecture(architecture), StatusCode::OK);
+        ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
+        auto protection = std::make_shared<ap::StandardFEP>(runtime_config.aircraft);
+        ASSERT_EQ(protection->initialize(), StatusCode::OK);
+        protection->setRedundantMonitoringEnabled(true);
+        ASSERT_TRUE(protection->isRedundantMonitoringAvailable());
+        fcc->setFEP(protection);
+        ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+        ASSERT_EQ(fcc->setMode(ap::AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+        fcc->setTargets(12000.0, 90.0);
+
+        ARINC429Interface::Config bus_config;
+        bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+        bus_config.port_name = runtime_config.primary_sensor_bus;
+        auto primary = std::make_shared<ARINC429Interface>(bus_config);
+        ASSERT_EQ(primary->initialize(), StatusCode::OK);
+        bus_config.port_name = runtime_config.secondary_sensor_bus;
+        auto secondary = std::make_shared<ARINC429Interface>(bus_config);
+        ASSERT_EQ(secondary->initialize(), StatusCode::OK);
+        ASSERT_EQ(adapter->connectARINC429Interface(
+                      runtime_config.primary_sensor_bus, primary), StatusCode::OK);
+        ASSERT_EQ(adapter->connectARINC429Interface(
+                      runtime_config.secondary_sensor_bus, secondary), StatusCode::OK);
+        ASSERT_EQ(adapter->startReception(), StatusCode::OK);
+        ap::DataFusionManager fusion;
+        ASSERT_EQ(fusion.initialize(), StatusCode::OK);
+
+        const auto publish_cycle = [&](bool primary_available,
+                                       ap::TimePoint newer_than,
+                                       std::chrono::steady_clock::time_point deadline)
+            -> std::optional<ap::AircraftStatePublication> {
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (primary_available) transmit(primary, 215.0);
+                transmit(secondary, 217.0);
+                std::this_thread::sleep_for(3ms);
+                const auto acquisition = adapter->acquireForFusion();
+                if (!acquisition || acquisition->size() != 2U) continue;
+                if ((*acquisition)[0].fusion_metadata.source_id != channel_sources[0] ||
+                    (*acquisition)[1].fusion_metadata.source_id != channel_sources[1]) {
+                    ADD_FAILURE() << "The adapter did not retain its configured FCC channel order";
+                    return std::nullopt;
+                }
+
+                const auto inputs = ap::collectIndependentFusionInputs(
+                    runtime_config, acquisition);
+                if (inputs.size() != 2U ||
+                    inputs[0].source_id != runtime_config.primary_sensor_bus ||
+                    inputs[1].source_id != runtime_config.secondary_sensor_bus ||
+                    inputs[0].valid != primary_available || !inputs[1].valid ||
+                    inputs[1].physical_aoa_sensor_id != runtime_config.secondary_aoa_sensor_id ||
+                    inputs[1].sensor_data.timestamp <= newer_than ||
+                    (primary_available && inputs[0].sensor_data.timestamp <= newer_than)) {
+                    continue;
+                }
+
+                const auto fusion_status = fusion.updateWithIndependentSources(inputs);
+                if (fusion_status != StatusCode::OK) {
+                    ADD_FAILURE() << "Data fusion rejected a current adapter acquisition with status "
+                                  << static_cast<int>(fusion_status);
+                    return std::nullopt;
+                }
+                const auto publication = fusion.getLatestPublishedState();
+                if (!publication) {
+                    ADD_FAILURE() << "Data fusion did not publish the current adapter acquisition";
+                    return std::nullopt;
+                }
+                const auto fcc_status = adapter->updateFCCWithPublishedState(
+                    *publication, acquisition);
+                if (fcc_status != StatusCode::OK) {
+                    ADD_FAILURE() << "The adapter rejected its acquisition publication with status "
+                                  << static_cast<int>(fcc_status);
+                    return std::nullopt;
+                }
+                return publication;
+            }
+            ADD_FAILURE() << "No fresh sensor acquisition arrived before the cycle deadline";
+            return std::nullopt;
+        };
+
+        const auto wait_for_delivery = [&](uint32_t channel_mask,
+                                           ap::TimePoint sample_time,
+                                           uint64_t after_cycle,
+                                           std::chrono::steady_clock::time_point deadline)
+            -> std::optional<ap::FCCActuatorDelivery> {
+            while (std::chrono::steady_clock::now() < deadline) {
+                const auto delivery = fcc->getActuatorDelivery();
+                if (delivery.source == ap::FCCActuatorSource::CHANNEL_VOTE &&
+                    delivery.channel_mask == channel_mask &&
+                    delivery.cycle_id > after_cycle &&
+                    delivery.sample_time == sample_time) {
+                    return delivery;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            ADD_FAILURE() << "No current actuator delivery arrived for the expected channels";
+            return std::nullopt;
+        };
+
+        const auto assert_secondary_publication = [&](
+                const ap::AircraftStatePublication& publication) {
+            EXPECT_EQ(publication.metadata.contributing_sources,
+                      std::vector<std::string>{runtime_config.secondary_sensor_bus});
+            const auto& status = publication.state.sensor_status;
+            EXPECT_EQ(status.countValidPhysicalAoASensors(), 1);
+            EXPECT_EQ(status.aoa_secondary_sensor_id,
+                      runtime_config.secondary_aoa_sensor_id);
+            EXPECT_TRUE(status.aoa_secondary_reading_available);
+            EXPECT_TRUE(status.aoa_secondary_valid);
+            EXPECT_FALSE(status.aoa_primary_valid);
+        };
+
+        const auto assert_surface_continuity = [&](
+                const ap::ControlSurfaceDeflections& reference,
+                const ap::ControlSurfaceDeflections& current) {
+            const std::array<double, 13> reference_values = {
+                reference.elevator_left, reference.elevator_right,
+                reference.horizontal_stabilizer, reference.aileron_left,
+                reference.aileron_right, reference.rudder_upper,
+                reference.rudder_lower, reference.spoiler_left,
+                reference.spoiler_right, reference.elevon_left,
+                reference.elevon_right, reference.flaperon_left,
+                reference.flaperon_right};
+            const std::array<double, 13> current_values = {
+                current.elevator_left, current.elevator_right,
+                current.horizontal_stabilizer, current.aileron_left,
+                current.aileron_right, current.rudder_upper,
+                current.rudder_lower, current.spoiler_left,
+                current.spoiler_right, current.elevon_left,
+                current.elevon_right, current.flaperon_left,
+                current.flaperon_right};
+            for (std::size_t index = 0; index < reference_values.size(); ++index) {
+                EXPECT_LE(std::abs(current_values[index] - reference_values[index]), 2.0)
+                    << "surface index " << index;
+            }
+        };
+
+        auto initial_publication = publish_cycle(
+            true, ap::TimePoint{}, std::chrono::steady_clock::now() + 1s);
+        ASSERT_TRUE(initial_publication);
+        ASSERT_EQ((*initial_publication).state.sensor_status.countValidPhysicalAoASensors(), 2);
+        ASSERT_EQ(architecture->startAll(), StatusCode::SUCCESS);
+        ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+        const uint64_t initial_cycle = fcc->getActuatorDelivery().cycle_id;
+        auto dual_publication = publish_cycle(
+            true, initial_publication->state.timestamp,
+            std::chrono::steady_clock::now() + 1s);
+        ASSERT_TRUE(dual_publication);
+        auto dual_delivery = wait_for_delivery(
+            0x03U, dual_publication->state.oldest_contributing_sample, initial_cycle,
+            std::chrono::steady_clock::now() + 500ms);
+        ASSERT_TRUE(dual_delivery);
+        auto baseline_surfaces = fcc->getCurrentSurfaceDeflections();
+        ASSERT_NE(baseline_surfaces.timestamp, ap::TimePoint{});
+
+        const std::size_t secondary_channel_index = secondary_first ? 0U : 1U;
+        const uint32_t secondary_channel_mask = uint32_t{1} << secondary_channel_index;
+        const auto primary_loss_at = std::chrono::steady_clock::now();
+        ASSERT_EQ(adapter->disconnectARINC429Interface(
+                      runtime_config.primary_sensor_bus), StatusCode::OK);
+        auto secondary_publication = publish_cycle(
+            false, dual_publication->state.timestamp, primary_loss_at + 200ms);
+        ASSERT_TRUE(secondary_publication);
+        ASSERT_NO_FATAL_FAILURE(assert_secondary_publication(*secondary_publication));
+        auto secondary_delivery = wait_for_delivery(
+            secondary_channel_mask, secondary_publication->state.timestamp, dual_delivery->cycle_id,
+            primary_loss_at + 200ms);
+        ASSERT_TRUE(secondary_delivery);
+        ASSERT_GE(secondary_delivery->accepted_at, primary_loss_at);
+        ASSERT_LE(secondary_delivery->accepted_at - primary_loss_at, 200ms);
+        ASSERT_NO_FATAL_FAILURE(assert_surface_continuity(
+            baseline_surfaces, fcc->getCurrentSurfaceDeflections()));
+
+        uint64_t previous_cycle = secondary_delivery->cycle_id;
+        ap::TimePoint previous_timestamp = secondary_publication->state.timestamp;
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            auto current_publication = publish_cycle(
+                false, previous_timestamp, std::chrono::steady_clock::now() + 500ms);
+            ASSERT_TRUE(current_publication);
+            ASSERT_NO_FATAL_FAILURE(assert_secondary_publication(*current_publication));
+            auto current_delivery = wait_for_delivery(
+                secondary_channel_mask, current_publication->state.timestamp, previous_cycle,
+                std::chrono::steady_clock::now() + 500ms);
+            ASSERT_TRUE(current_delivery);
+            SensorData secondary_channel_input;
+            uint64_t secondary_input_sequence = 0;
+            ASSERT_TRUE(architecture->getInstance(static_cast<int>(secondary_channel_index))->getLastSensorData(
+                secondary_channel_input, secondary_input_sequence));
+            EXPECT_EQ(secondary_channel_input.fusion_metadata.source_id,
+                      runtime_config.secondary_sensor_bus);
+            EXPECT_EQ(secondary_channel_input.timestamp, current_publication->state.timestamp);
+            EXPECT_EQ(secondary_channel_input.state.sensor_status.countValidPhysicalAoASensors(), 1);
+            EXPECT_EQ(current_delivery->input_sequence, secondary_input_sequence);
+            ASSERT_NO_FATAL_FAILURE(assert_surface_continuity(
+                baseline_surfaces, fcc->getCurrentSurfaceDeflections()));
+            previous_cycle = current_delivery->cycle_id;
+            previous_timestamp = current_publication->state.timestamp;
+        }
+
+        bus_config.port_name = runtime_config.primary_sensor_bus;
+        primary = std::make_shared<ARINC429Interface>(bus_config);
+        ASSERT_EQ(primary->initialize(), StatusCode::OK);
+        ASSERT_EQ(adapter->connectARINC429Interface(
+                      runtime_config.primary_sensor_bus, primary), StatusCode::OK);
+        auto recovered_publication = publish_cycle(
+            true, previous_timestamp, std::chrono::steady_clock::now() + 1s);
+        ASSERT_TRUE(recovered_publication);
+        ASSERT_EQ(recovered_publication->state.sensor_status.countValidPhysicalAoASensors(), 2);
+        auto recovered_delivery = wait_for_delivery(
+            0x03U, recovered_publication->state.oldest_contributing_sample, previous_cycle,
+            std::chrono::steady_clock::now() + 500ms);
+        ASSERT_TRUE(recovered_delivery);
+        EXPECT_EQ(recovered_publication->state.sensor_status.aoa_primary_sensor_id,
+                  runtime_config.primary_aoa_sensor_id);
+        EXPECT_EQ(recovered_publication->state.sensor_status.aoa_secondary_sensor_id,
+                  runtime_config.secondary_aoa_sensor_id);
+        ASSERT_NO_FATAL_FAILURE(assert_surface_continuity(
+            baseline_surfaces, fcc->getCurrentSurfaceDeflections()));
+        EXPECT_EQ(adapter->stopReception(), StatusCode::OK);
+        EXPECT_EQ(fcc->stop(), StatusCode::OK);
+        EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
+        EXPECT_EQ(primary->shutdown(), StatusCode::OK);
+        EXPECT_EQ(secondary->shutdown(), StatusCode::OK);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(run_order(false));
+    ASSERT_NO_FATAL_FAILURE(run_order(true));
 }
 
 TEST_F(ARINC429SensorInputAdapterTest, PreservesSecondarySlotAroundSpareAndPrimaryRecovery) {

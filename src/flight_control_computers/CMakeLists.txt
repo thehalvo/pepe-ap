@@ -18,6 +18,8 @@ add_library(fcc STATIC
     control_surface_mixer.cpp
     control_surface_actuator_manager.cpp
     fcc_hil_test_framework_integration.cpp
+    fcc_hil_hardware_device.cpp
+    fcc_hil_interface_tests.cpp
     fcc_worst_case_load_tester.cpp
     fcc_structural_coverage_tools_integration.cpp
     fcc_channel_failover_test_scenarios.cpp

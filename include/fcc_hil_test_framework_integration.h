@@ -9,6 +9,8 @@
 #include <map>
 #include <atomic>
 #include <thread>
+#include <cstdint>
+#include <mutex>
 
 #include "ap_types.h"
 #include "flight_control_computer.h"
@@ -57,6 +59,45 @@ struct FCCHILTestConfig : public ap::test::HILTestConfig {
     bool generate_do178c_evidence = true;
     bool generate_arp4754a_artifacts = true;
     std::string certification_output_directory = "fcc_certification_evidence";
+
+    // Hardware interface probe requirements
+    size_t hardware_interface_probe_count = 10;
+    double max_hardware_interface_latency_ms = 20.0;
+    double analog_input_tolerance_volts = 0.05;
+};
+
+/**
+ * @brief Hardware access used by FCC HIL interface tests
+ *
+ * Implementations must exchange data with the configured physical interface.
+ * For discrete and analog inputs, the backend must apply the requested stimulus
+ * through the test fixture and return the sampled input value. Returning the
+ * request without exercising the hardware does not provide interface evidence.
+ */
+class FCCHILHardwareInterfaceTestDevice {
+public:
+    virtual ~FCCHILHardwareInterfaceTestDevice() = default;
+
+    virtual bool isPhysical() const noexcept { return false; }
+
+    virtual bool isInterfaceAvailable(const std::string& interface_name) const = 0;
+
+    virtual bool exchange(
+        const std::string& interface_name,
+        const std::vector<uint8_t>& request,
+        std::vector<uint8_t>& response,
+        std::chrono::microseconds timeout,
+        std::string& failure_reason) = 0;
+};
+
+struct FCCHILHardwareInterfaceTestEvidence {
+    bool available = false;
+    bool passed = false;
+    size_t probe_count = 0;
+    size_t failed_probe_count = 0;
+    double average_latency_ms = 0.0;
+    double max_latency_ms = 0.0;
+    std::vector<std::string> failure_reasons;
 };
 
 /**
@@ -100,7 +141,12 @@ struct FCCHILTestResults : public ap::test::HILTestResults {
     struct HardwareInterfaceMetrics {
         std::map<std::string, bool> interface_test_results;
         std::map<std::string, double> interface_latencies_ms;
+        std::map<std::string, double> interface_max_latencies_ms;
         std::map<std::string, double> interface_error_rates;
+        std::map<std::string, size_t> interface_probe_counts;
+        std::map<std::string, size_t> interface_failed_probe_counts;
+        std::map<std::string, std::vector<std::string>> interface_failure_reasons;
+        bool physical_hardware = false;
         bool all_interfaces_operational = false;
     } hardware_metrics;
 
@@ -173,6 +219,13 @@ public:
      */
     void registerCoverageAnalyzer(
         std::shared_ptr<ap::certification::StructuralCoverageAnalyzer> coverage_analyzer);
+
+    /**
+     * @brief Register the hardware device used for interface probes
+     * @param device Interface hardware adapter or null when unavailable
+     */
+    void registerHardwareInterfaceTestDevice(
+        std::shared_ptr<FCCHILHardwareInterfaceTestDevice> device);
 
     /**
      * @brief Run specific test scenario
@@ -298,6 +351,8 @@ private:
     std::shared_ptr<ap::certification::StructuralCoverageAnalyzer> coverage_analyzer_;
     std::shared_ptr<FCCPerformanceRequirementsMonitor> performance_monitor_;
     std::shared_ptr<ChannelFailoverTransientAnalyzer> transient_analyzer_;
+    std::shared_ptr<FCCHILHardwareInterfaceTestDevice> hardware_interface_test_device_;
+    mutable std::mutex hardware_interface_device_mutex_;
 
     // Test execution state
     std::atomic<bool> test_running_;
@@ -327,11 +382,23 @@ private:
     ap::certification::StructuralCoverageMetrics analyzeCoverage();
 
     // Hardware interface test helpers
-    void testARINC429Interface();
-    void testARINC664Interface();
-    void testDiscreteIOInterface();
-    void testAnalogIOInterface();
-    void testCANBusInterface();
+    FCCHILHardwareInterfaceTestEvidence testARINC429Interface(
+        const std::shared_ptr<FCCHILHardwareInterfaceTestDevice>& device) const;
+    FCCHILHardwareInterfaceTestEvidence testARINC664Interface(
+        const std::shared_ptr<FCCHILHardwareInterfaceTestDevice>& device) const;
+    FCCHILHardwareInterfaceTestEvidence testDiscreteIOInterface(
+        const std::shared_ptr<FCCHILHardwareInterfaceTestDevice>& device) const;
+    FCCHILHardwareInterfaceTestEvidence testAnalogIOInterface(
+        const std::shared_ptr<FCCHILHardwareInterfaceTestDevice>& device) const;
+    FCCHILHardwareInterfaceTestEvidence testCANBusInterface(
+        const std::shared_ptr<FCCHILHardwareInterfaceTestDevice>& device) const;
+
+    FCCHILHardwareInterfaceTestEvidence runHardwareInterfaceProbe(
+        const std::string& interface_name,
+        const std::shared_ptr<FCCHILHardwareInterfaceTestDevice>& device,
+        const std::function<std::vector<uint8_t>(size_t)>& build_probe,
+        const std::function<bool(const std::vector<uint8_t>&,
+                                 const std::vector<uint8_t>&)>& validate_response) const;
 
     // Certification evidence generation
     void generateDO178CEvidencePackage(const std::string& output_dir);

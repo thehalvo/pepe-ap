@@ -333,7 +333,7 @@ struct FlightControlComputer::ActuatorDispatcher {
 
     void start() {
         stopping = false;
-        armed = false;
+        due = TimePoint::max();
         claimed = false;
         if (last_source != FCCActuatorSource::NONE) {
             path_requires_transfer_.fill(true);
@@ -347,9 +347,8 @@ struct FlightControlComputer::ActuatorDispatcher {
         {
             std::lock_guard<std::mutex> lock(mutex);
             stopping = true;
-            armed = false;
+            due = TimePoint::max();
         }
-        wakeup.notify_all();
         if (timer.joinable()) timer.join();
         physical_paths_.stop();
     }
@@ -361,22 +360,21 @@ struct FlightControlComputer::ActuatorDispatcher {
         cycle = release;
         armed_at = start;
         expires = std::min(deadline, watchdog_limit);
-        due = fcc_actuator_timing::initialDeadline(start, expires);
         claimed = false;
-        armed = true;
-        wakeup.notify_one();
+        due = fcc_actuator_timing::initialDeadline(start, expires);
         return true;
     }
 
     TimePoint beginControl(TimePoint start, TimePoint cycle_deadline) {
         auto lock = lockForControl(mutex, cycle_deadline);
-        if (!lock.owns_lock() || !armed) return {};
-        const auto deadline = fcc_actuator_timing::controlDeadline(due, start);
+        if (!lock.owns_lock()) return {};
+        const auto initial = due.load();
+        if (initial == TimePoint::max()) return {};
+        const auto deadline = fcc_actuator_timing::controlDeadline(initial, start);
         if (std::chrono::steady_clock::now() >= deadline) {
             expire();
-        } else if (deadline < due) {
+        } else if (deadline < initial) {
             due = deadline;
-            wakeup.notify_one();
         }
         return deadline;
     }
@@ -384,9 +382,8 @@ struct FlightControlComputer::ActuatorDispatcher {
     bool takeControl(TimePoint deadline) {
         auto lock = lockForControl(mutex, deadline);
         if (!lock.owns_lock()) return false;
-        if (armed && std::chrono::steady_clock::now() >= due) expire();
-        armed = false;
-        wakeup.notify_one();
+        if (std::chrono::steady_clock::now() >= due.load()) expire();
+        due = TimePoint::max();
         const bool owns_release = !claimed && !stopping;
         claimed = false;
         return owns_release;
@@ -493,23 +490,23 @@ private:
 #if defined(__APPLE__)
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
-        std::unique_lock<std::mutex> lock(mutex);
         while (!stopping) {
-            wakeup.wait(lock, [this] { return stopping || armed; });
-            if (stopping) break;
+            // A routine timer wake must not contend with command delivery.
+            // Only an apparent expiry needs exclusive ownership of the release.
+            const auto deadline = due.load();
             const auto now = std::chrono::steady_clock::now();
-            if (now >= due) {
-                expire();
-            } else {
-                // Bound timer coalescing while a release is outstanding. Recheck
-                // ownership and the current deadline after every wakeup.
-                wakeup.wait_until(lock, std::min(due, now + std::chrono::milliseconds(1)));
+            if (now < deadline) {
+                std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
+                continue;
             }
+            std::lock_guard<std::mutex> lock(mutex);
+            // The control thread may have already delivered or armed a later cycle.
+            if (!stopping && std::chrono::steady_clock::now() >= due.load()) expire();
         }
     }
 
     void expire() {
-        armed = false;
+        due = TimePoint::max();
         claimed = true;
         if (!pathAvailable()) return;
         // Latch a late wakeup even if the original dispatch budget has elapsed.
@@ -550,14 +547,13 @@ private:
 
     FlightControlComputer& fcc;
     std::mutex mutex;
-    std::condition_variable wakeup;
     std::thread timer;
-    bool stopping = true;
-    bool armed = false;
+    std::atomic<bool> stopping{true};
     std::atomic<bool> claimed{false};
     uint64_t cycle = 0;
     TimePoint armed_at{};
-    TimePoint due{};
+    // A disarmed monitor has no finite deadline.
+    std::atomic<TimePoint> due{TimePoint::max()};
     TimePoint expires{};
     uint32_t last_channels = 0;
     FCCActuatorSource last_source = FCCActuatorSource::NONE;
