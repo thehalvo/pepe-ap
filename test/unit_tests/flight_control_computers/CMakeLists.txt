@@ -407,7 +407,7 @@ add_test(NAME arinc653_fcc_safe_state_test COMMAND arinc653_fcc_safe_state_test)
 add_test(NAME actuator_command_resolution_test COMMAND actuator_command_resolution_test)
 add_test(NAME active_actuator_configuration_test COMMAND active_actuator_configuration_test)
 set_property(TEST active_actuator_configuration_test APPEND PROPERTY LABELS
-    PR-FCC-01 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-08 SR-FCC-09 VR-FCC-04)
+    PR-FCC-01 PR-FCC-02 SR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-08 SR-FCC-09 VR-FCC-04)
 add_test(NAME control_surface_deflection_test COMMAND control_surface_deflection_test)
 add_test(NAME fcc_protection_actuator_path_test COMMAND fcc_protection_actuator_path_test)
 set_tests_properties(fcc_protection_actuator_path_test PROPERTIES

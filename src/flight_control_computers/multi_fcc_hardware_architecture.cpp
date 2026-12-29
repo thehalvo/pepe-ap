@@ -1715,6 +1715,7 @@ ControlCommands MultiFCCHardwareArchitecture::process(
         execution_mode_ == FCCHardwareExecutionMode::PHYSICAL ||
         sensorDataIsFusedEstimate(sensor_data)) {
         std::lock_guard<std::mutex> lock(mutex_);
+        command_reference_stream_trustworthy_ = false;
         system_healthy_ = false;
         usable_channel_mask_.store(0U, std::memory_order_release);
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -1753,6 +1754,10 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     }
     auto lock = lockWithDeadline(mutex_, deadline);
     if (!lock.owns_lock()) return {};
+    // A disagreement cannot qualify its own reference. Clear authority up
+    // front so every incomplete vote leaves the reference disqualified.
+    const bool reference_authorized = command_reference_stream_trustworthy_;
+    command_reference_stream_trustworthy_ = false;
     uint32_t configured_channels = 0U;
     for (const auto& instance : fcc_instances_) {
         configured_channels |= FCCChannelVote::channelBit(instance->getInstanceId());
@@ -1897,10 +1902,6 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     uint32_t board_healthy_channels = 0U;
     uint32_t command_healthy_channels = 0U;
     const uint64_t input_sequence = ++input_sequence_;
-    const auto incomplete_vote = [&] {
-        command_reference_stream_trustworthy_ = false;
-        return reject_vote(0U);
-    };
     
     constexpr size_t channel_slots = std::numeric_limits<uint32_t>::digits;
     std::array<FCCHardwareInstance::PendingRequest, channel_slots> pending{};
@@ -1976,23 +1977,32 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         }
     }
 
-    if (std::chrono::steady_clock::now() >= deadline) return incomplete_vote();
-    // A stateful reference must see the same continuous input stream as both processors.
-    // A missing update disqualifies it from attribution until initialization.
+    if (std::chrono::steady_clock::now() >= deadline) return reject_vote(0U);
+    // Keep the independent control law current even while it lacks authority.
+    // Never seed its controller state from either board's response.
     ControlCommands reference_commands;
-    if (command_reference_stream_trustworthy_) {
-        command_reference_stream_trustworthy_ = commands.size() == 2 &&
-            isCurrentReferencePublication(publication, std::chrono::steady_clock::now());
-        if (command_reference_stream_trustworthy_) {
-            reference_commands = command_reference_channel_->process(
-                *publication, mode, guidance, input_sequence);
-            command_reference_stream_trustworthy_ =
-                ProtectionCommandArbiter::validChannelCommand(reference_commands) &&
-                command_reference_channel_->getStatus() == ChannelStatus::ACTIVE &&
-                referenceDataMatchesRequest(command_reference_channel_->getCrossChannelData(),
-                                            mode, guidance, input_sequence);
+    const bool reference_input_valid = command_reference_channel_ &&
+        isCurrentReferencePublication(publication, std::chrono::steady_clock::now());
+    if (reference_input_valid) {
+        auto& reference = *command_reference_channel_;
+        const auto status = reference.getStatus();
+        if (status == ChannelStatus::ACTIVE || status == ChannelStatus::DEGRADED ||
+            reference.initialize() == StatusCode::OK) {
+            reference_commands = reference.process(*publication, mode, guidance, input_sequence);
         }
     }
+    const auto follows_go_around_request = [&](const ControlCommands& command) {
+        return mode != AutopilotMode::GO_AROUND ||
+            (GoAroundReference{guidance.go_around_pitch_deg}.valid() &&
+             command.pitch == guidance.go_around_pitch_deg &&
+             command.pitch_angle_command == guidance.go_around_pitch_deg);
+    };
+    const bool reference_valid = reference_input_valid &&
+        ProtectionCommandArbiter::validChannelCommand(reference_commands) &&
+        follows_go_around_request(reference_commands) &&
+        command_reference_channel_->getStatus() == ChannelStatus::ACTIVE &&
+        referenceDataMatchesRequest(command_reference_channel_->getCrossChannelData(),
+                                    mode, guidance, input_sequence);
 
     // Perform cross-channel data exchange
     auto& exchanged_channel_ids = workspace_.exchanged_ids;
@@ -2024,29 +2034,26 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
 
     detectAndIsolateFaults(commands, healthy_ids);
 
-    if (num_instances_ == 2 && commands.size() == 2 &&
-        !controlCommandsAgree(commands[0], commands[1])) {
+    // The exchange accepts each verified source once and checks each full payload.
+    const bool dual_commands = num_instances_ == 2 && commands.size() == 2U;
+    const bool verified_pair = dual_commands &&
+        exchange_status == StatusCode::SUCCESS &&
+        synchronization_status == StatusCode::SUCCESS &&
+        exchanged_channel_data.size() == 2U &&
+        exchanged_channel_data[0].input_sequence == input_sequence &&
+        exchanged_channel_data[1].input_sequence == input_sequence;
+    const auto corroborated = [&](size_t index) {
+        return verified_pair && reference_valid &&
+               follows_go_around_request(commands[index]) &&
+               controlCommandsAgree(reference_commands, commands[index]);
+    };
+    const bool first_matches = corroborated(0);
+    const bool second_matches = corroborated(1);
+
+    if (dual_commands && !controlCommandsAgree(commands[0], commands[1])) {
         AP_REQUIREMENT_TRACE("SR-FCC-02", "Cross check divergent commands against the current control law");
-        // The exchange accepts each verified source only once and checks the full payload.
-        const bool verified_pair = exchange_status == StatusCode::SUCCESS &&
-            synchronization_status == StatusCode::SUCCESS &&
-            exchanged_channel_data.size() == 2 &&
-            exchanged_channel_data[0].input_sequence == input_sequence &&
-            exchanged_channel_data[1].input_sequence == input_sequence;
-        const auto corroborated = [&](const ControlCommands& candidate) {
-            if (mode == AutopilotMode::GO_AROUND &&
-                (!GoAroundReference{guidance.go_around_pitch_deg}.valid() ||
-                 candidate.pitch != guidance.go_around_pitch_deg ||
-                 candidate.pitch_angle_command != guidance.go_around_pitch_deg)) {
-                return false;
-            }
-            return controlCommandsAgree(reference_commands, candidate);
-        };
-        const bool first_matches = corroborated(commands[0]);
-        const bool second_matches = corroborated(commands[1]);
-        if (!verified_pair || !command_reference_stream_trustworthy_ || !publication ||
-            !AircraftStatePublisher::isFreshForControl(publication->state) ||
-            first_matches == second_matches) {
+        if (!reference_authorized || first_matches == second_matches ||
+            !publication || !AircraftStatePublisher::isFreshForControl(publication->state)) {
             if (!disagreement_alert_latched_) {
                 AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                                "FCC command disagreement could not be attributed to one channel");
@@ -2144,7 +2151,13 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         !vote.retainGoAroundReference(vote_commands, vote_channel_ids)) {
         return reject_vote(eligible_channels);
     }
+    // Both boards must match the reference in one complete vote before it can
+    // identify a faulty board on the next cycle.
+    const bool restore_reference_authority = first_matches && second_matches &&
+        vote.contributors == configured_channels &&
+        publication && AircraftStatePublisher::isFreshForControl(publication->state);
     if (std::chrono::steady_clock::now() >= deadline) return reject_vote(0U);
+    command_reference_stream_trustworthy_ = restore_reference_authority;
     system_healthy_ = channelCount(vote.contributors) >= 2U &&
                       exchange_status == StatusCode::SUCCESS &&
                       exchanged_channel_ids.size() == healthy_ids.size() &&

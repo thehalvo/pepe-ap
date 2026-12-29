@@ -18,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <sys/socket.h>
@@ -1030,7 +1031,7 @@ protected:
         voter_started = true;
     }
 
-    StatusCode submit() {
+    void refreshInputs() {
         const auto now = std::chrono::steady_clock::now();
         for (size_t i = 0; i < inputs.size(); ++i) {
             auto& input = inputs[i];
@@ -1039,13 +1040,38 @@ protected:
             input.fusion_metadata.fusion_time = input.timestamp;
             input.state.sensor_status.aoa_primary_timestamp = input.timestamp;
         }
+    }
+
+    StatusCode submit() {
+        refreshInputs();
         const auto fusion_status = fusion.updateWithIndependentSources({
-            {"disagreement_sensor0", inputs[0], true, "left_vane"},
-            {"disagreement_sensor1", inputs[1], true, "right_vane"}});
+            {"disagreement_sensor0", inputs[0], inputs[0].fusion_metadata.valid, "left_vane"},
+            {"disagreement_sensor1", inputs[1], inputs[1].fusion_metadata.valid, "right_vane"}});
         if (fusion_status != StatusCode::OK) return fusion_status;
         const auto publication = fusion.getLatestPublishedState();
         if (!publication) return StatusCode::ERROR_INVALID_STATE;
         return voter.updatePublishedAircraftState(*publication, inputs);
+    }
+
+    ControlCommands processWithoutPublication() {
+        refreshInputs();
+        return architecture->process(inputs, AutopilotMode::NONE);
+    }
+
+    void assertNoIsolationAndNoFailover(uint64_t after_sequence) {
+        for (int channel_id = 0; channel_id < 2; ++channel_id) {
+            const auto instance = architecture->getInstance(channel_id);
+            ASSERT_NE(instance, nullptr);
+            EXPECT_TRUE(instance->isHardwareHealthy());
+            const auto reply = instance->getCrossChannelData();
+            EXPECT_TRUE(reply.valid);
+            EXPECT_GT(reply.input_sequence, after_sequence);
+        }
+        const auto* manager = voter.getRedundancyManager();
+        ASSERT_NE(manager, nullptr);
+        EXPECT_EQ(manager->getChannelStatus(0), ChannelStatus::ACTIVE);
+        EXPECT_EQ(manager->getChannelStatus(1), ChannelStatus::ACTIVE);
+        EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 0U);
     }
 
     FCCActuatorDelivery awaitFrame(FCCActuatorSource source, uint32_t channel_mask,
@@ -1073,7 +1099,17 @@ protected:
         return frame;
     }
 
-    void assertIsolatesChannel(size_t faulty_channel) {
+    FCCActuatorDelivery loseSensor(size_t channel, uint64_t after_cycle) {
+        inputs[channel].fusion_metadata.valid = false;
+        const auto survivor = FCCChannelVote::channelBit(static_cast<int>(1U - channel));
+        const auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, survivor, after_cycle);
+        EXPECT_EQ(architecture->getHealthyChannelMask(), survivor);
+        EXPECT_FALSE(voter.isInSafeState());
+        return frame;
+    }
+
+    void assertIsolatesChannel(size_t faulty_channel,
+                               std::optional<size_t> sensor_loss_channel = std::nullopt) {
         using namespace std::chrono_literals;
         const size_t healthy_channel = 1U - faulty_channel;
         ASSERT_NO_FATAL_FAILURE(configure());
@@ -1083,6 +1119,16 @@ protected:
             static_cast<int>(healthy_channel));
         auto frame = voter.getActuatorDelivery();
         frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, frame.cycle_id);
+        if (sensor_loss_channel) {
+            ASSERT_LT(*sensor_loss_channel, inputs.size());
+            frame = loseSensor(*sensor_loss_channel, frame.cycle_id);
+            inputs[*sensor_loss_channel].fusion_metadata.valid = true;
+            frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, frame.cycle_id);
+            EXPECT_EQ(frame.channel_mask, 3U);
+            EXPECT_EQ(architecture->getHealthyChannelMask(), 3U);
+            EXPECT_FALSE(voter.isInSafeState());
+        }
+
         std::array<std::map<ControlSurfaceType, Degrees>, 2> prior_positions;
         for (size_t index = 0; index < configs.size(); ++index) {
             const auto paths = configs[index].actuator_manager->getCurrentCommands();
@@ -1094,12 +1140,14 @@ protected:
         }
 
         ASSERT_FALSE(prior_positions[healthy_channel].empty());
+
         const auto recognition_start = std::chrono::steady_clock::now();
         processors[faulty_channel]->injectOffset(0.3, frame.input_sequence + 1);
         frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE,
                            healthy_bit, frame.cycle_id);
         EXPECT_LE(std::chrono::steady_clock::now() - recognition_start, 100ms);
         EXPECT_EQ(frame.channel_mask, healthy_bit);
+        EXPECT_FALSE(voter.isInSafeState());
         EXPECT_EQ(architecture->getHealthyChannelMask(), healthy_bit);
         const auto* manager = voter.getRedundancyManager();
         ASSERT_NE(manager, nullptr);
@@ -1127,6 +1175,7 @@ protected:
             frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE,
                                healthy_bit, frame.cycle_id);
             EXPECT_EQ(frame.channel_mask, healthy_bit);
+            EXPECT_FALSE(voter.isInSafeState());
             EXPECT_EQ(architecture->getHealthyChannelMask(), healthy_bit);
             EXPECT_EQ(processors[faulty_channel]->callCount(), excluded_processor_calls);
         }
@@ -1422,6 +1471,16 @@ TEST_F(PhysicalDuplexDisagreementTest, ReferenceIsolatesSecondPhysicalChannelAnd
     ASSERT_NO_FATAL_FAILURE(assertIsolatesChannel(1));
 }
 
+TEST_F(PhysicalDuplexDisagreementTest, RecoveredPhysicalChannelIsIsolatedOnLaterDisagreement) {
+    RecordProperty("requirements", "IR-FCC-05 PR-FCC-01 SR-FCC-02 SR-FCC-03 SR-FCC-05 SR-FCC-06 SR-FCC-07 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(assertIsolatesChannel(0, 0));
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, RecoveredPhysicalChannelRemainsHealthyAfterPeerDisagreement) {
+    RecordProperty("requirements", "IR-FCC-05 PR-FCC-01 SR-FCC-02 SR-FCC-03 SR-FCC-05 SR-FCC-06 SR-FCC-07 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(assertIsolatesChannel(1, 0));
+}
+
 TEST_F(PhysicalDuplexDisagreementTest, BothPathsCheckLiveDirectorAuthority) {
     RecordProperty("requirements", "CR-SYS-02 CR-SYS-05 IR-FCC-02 IR-FCC-03");
     ASSERT_NO_FATAL_FAILURE(configure());
@@ -1657,11 +1716,7 @@ TEST_F(PhysicalDuplexDisagreementTest, NoAttributionWithoutValidatedCommonInput)
     RecordProperty("requirements", "IR-FCC-05 SR-FCC-02 SR-FCC-09 VR-FCC-04");
     ASSERT_NO_FATAL_FAILURE(configure());
     processors[0]->injectOffset(0.3, 1);
-    const auto now = std::chrono::steady_clock::now();
-    for (auto& input : inputs) {
-        input.timestamp = input.state.timestamp = input.fusion_metadata.fusion_time = now;
-    }
-    EXPECT_FALSE(architecture->process(inputs, AutopilotMode::NONE).valid);
+    EXPECT_FALSE(processWithoutPublication().valid);
     EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
     for (int id = 0; id < 2; ++id) {
         EXPECT_EQ(processors[id]->callCount(), 1U);
@@ -1701,6 +1756,56 @@ TEST_F(PhysicalDuplexDisagreementTest, AmbiguousReferenceWithholdsBothCommands) 
     EXPECT_EQ(frame.source, FCCActuatorSource::SAFE_STATE);
     EXPECT_TRUE(first_instance->isHardwareHealthy());
     EXPECT_TRUE(second_instance->isHardwareHealthy());
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, DisagreementOnReturnCannotAuthorizeIsolation) {
+    RecordProperty("requirements", "SR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0U);
+    frame = loseSensor(0, frame.cycle_id);
+
+    processors[0]->injectOffset(0.3, frame.input_sequence + 1U);
+    inputs[0].fusion_metadata.valid = true;
+    awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, frame.cycle_id);
+    EXPECT_TRUE(voter.isInSafeState());
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
+    ASSERT_NO_FATAL_FAILURE(assertNoIsolationAndNoFailover(frame.input_sequence));
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, IncompleteCycleRevokesComparisonAuthority) {
+    RecordProperty("requirements", "SR-FCC-02 SR-FCC-06 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0U);
+
+    const std::vector<SensorData> incomplete{inputs.front()};
+    ASSERT_FALSE(architecture->process(incomplete, AutopilotMode::NONE).valid);
+    processors[1]->injectOffset(0.3, frame.input_sequence + 1U);
+    awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, frame.cycle_id);
+    EXPECT_TRUE(voter.isInSafeState());
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
+    ASSERT_NO_FATAL_FAILURE(assertNoIsolationAndNoFailover(frame.input_sequence));
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, CommonReferenceDivergenceDoesNotQualifyRecovery) {
+    RecordProperty("requirements", "SR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_TRUE(processWithoutPublication().valid);
+    ASSERT_EQ(architecture->getHealthyChannelMask(), 3U);
+    processors[0]->injectOffset(0.3, 2U);
+    processors[1]->injectOffset(0.3, 2U);
+    ASSERT_NO_FATAL_FAILURE(start());
+
+    const auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0U);
+    EXPECT_FALSE(voter.isInSafeState());
+    ASSERT_NO_FATAL_FAILURE(assertNoIsolationAndNoFailover(1U));
+
+    processors[0]->injectOffset(0.0, frame.input_sequence + 1U);
+    awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, frame.cycle_id);
+    EXPECT_TRUE(voter.isInSafeState());
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
+    ASSERT_NO_FATAL_FAILURE(assertNoIsolationAndNoFailover(frame.input_sequence));
 }
 
 }
