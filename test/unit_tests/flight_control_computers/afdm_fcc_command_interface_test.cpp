@@ -1310,7 +1310,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, SoftwareChannelsVoteBeforePilotBlendingOnEve
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, HardwareChannelsVoteAndDisengageAfterDirectorSilence) {
-    RecordProperty("requirements", "FR-AFDM-08 FR-FCC-01 FR-FCC-05 IR-FCC-03 IR-FCC-05 SR-FCC-02");
+    RecordProperty("requirements", "FR-AFDM-08 FR-FCC-01 FR-FCC-05 FR-FCC-06 IR-FCC-03 IR-FCC-05 SR-FCC-02");
     auto provider = createSimulationFCCHardwareConfigurationProvider();
     ASSERT_NE(provider, nullptr);
 
@@ -1480,6 +1480,14 @@ TEST_F(AFDMFCCCommandInterfaceTest, HardwareChannelsVoteAndDisengageAfterDirecto
     }
     ASSERT_TRUE(observed) << "Channel sequences " << primary.input_sequence << " and "
                           << secondary.input_sequence << " expected at least " << next_sequence;
+    // The channels continue voting after disconnect, but no pilot axis is available.
+    const auto delivered = fcc.getControlCommands();
+    ASSERT_TRUE(delivered.valid);
+    EXPECT_DOUBLE_EQ(delivered.elevator, 0.0);
+    EXPECT_DOUBLE_EQ(delivered.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(delivered.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(delivered.throttle, SafeStateBehavior{}.commands.throttle_pct / 100.0);
+    EXPECT_DOUBLE_EQ(fcc.getIntegratedControlOutput().autopilot_contribution, 0.0);
     EXPECT_EQ(fcc.stop(), StatusCode::OK);
     EXPECT_EQ(fcc.getActuatorDelivery().source, FCCActuatorSource::NONE);
     const DisplayStatusData display_status = fcc.getCurrentDisplayStatus();

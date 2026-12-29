@@ -412,6 +412,35 @@ TEST_F(AdvancedPilotOverrideTest, AxisExpiryAndRecoveryAreNotPilotMovement) {
     EXPECT_EQ(manager.getOverrideState().detection_method, OverrideDetectionMethod::CONTROL_RATE);
 }
 
+TEST_F(AdvancedPilotOverrideTest, ExpiredAxisCannotTriggerOverrideAlongsideFreshPartialInput) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05");
+    using namespace std::chrono_literals;
+    auto detection_config = createDetectionConfig();
+    detection_config.enable_predictive_detection = false;
+    auto transition_config = createTransitionConfig();
+
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    ASSERT_EQ(manager.configure(detection_config, transition_config), StatusCode::OK);
+
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = 0.3;
+    const auto now = std::chrono::steady_clock::now();
+    sample.received_at[PilotInputSample::ELEVATOR] = now - 600ms;
+    sample.received_at[PilotInputSample::AILERON] = now;
+    ASSERT_EQ(manager.processInputSample(
+        aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::OK);
+    EXPECT_FALSE(manager.isOverrideActive());
+
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(manager.processInputSample(
+        aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::OK);
+    EXPECT_TRUE(manager.isOverrideActive());
+}
+
 TEST_F(AdvancedPilotOverrideTest, FirstReadingOnAnAxisCannotCreateAnIncreasingTrend) {
     RecordProperty("requirements", "FR-FCC-06 FR-AFDM-05");
     using namespace std::chrono_literals;
@@ -497,6 +526,106 @@ TEST_F(AdvancedPilotOverrideTest, ReleaseEvidenceUsesFreshInterveningAxesAndObse
 
     std::this_thread::sleep_for(std::chrono::milliseconds(110));
     EXPECT_FALSE(manager.canReengageAutopilot());
+}
+
+TEST_F(AdvancedPilotOverrideTest, ExplicitReengagementSnapshotMustBeFreshAndMonotonic) {
+    RecordProperty("requirements", "FR-FCC-06 FR-AFDM-06 PR-AFDM-05 SR-AFDM-06");
+    using namespace std::chrono_literals;
+    auto detection_config = createDetectionConfig();
+    detection_config.detection_timeout = 100ms;
+    detection_config.hysteresis_time = 10ms;
+    detection_config.enable_predictive_detection = false;
+    auto transition_config = createTransitionConfig();
+    transition_config.fade_out_duration = 1ms;
+    transition_config.min_manual_time = 0ms;
+
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    ASSERT_EQ(manager.configure(detection_config, transition_config), StatusCode::OK);
+
+    ControlCommands held;
+    held.valid = true;
+    held.elevator = 0.3;
+    ASSERT_EQ(manager.processInputs(
+        aircraft_state_, held, FlightPhase::CRUISE, AutopilotMode::ALTITUDE_HOLD),
+        StatusCode::OK);
+    ASSERT_TRUE(manager.isOverrideActive());
+
+    ControlCommands neutral;
+    neutral.valid = true;
+    ASSERT_EQ(manager.processInputs(
+        aircraft_state_, neutral, FlightPhase::CRUISE, AutopilotMode::NONE),
+        StatusCode::OK);
+    std::this_thread::sleep_for(12ms);
+    PilotInputSample release_sample = PilotInputSample::simultaneous(
+        neutral, std::chrono::steady_clock::now());
+    ASSERT_EQ(manager.processInputSample(
+        aircraft_state_, release_sample, FlightPhase::CRUISE, AutopilotMode::NONE),
+        StatusCode::OK);
+    ASSERT_TRUE(manager.canReengageAutopilot());
+
+    PilotInputSample partial_release_snapshot = release_sample;
+    partial_release_snapshot.received_at[PilotInputSample::AILERON] =
+        std::chrono::steady_clock::now() - 200ms;
+    partial_release_snapshot.received_at[PilotInputSample::RUDDER] =
+        partial_release_snapshot.received_at[PilotInputSample::AILERON];
+    EXPECT_TRUE(manager.canReengageAutopilot(&partial_release_snapshot));
+
+    PilotInputSample missing_required_axis = release_sample;
+    missing_required_axis.received_at[PilotInputSample::ELEVATOR] = {};
+    EXPECT_FALSE(manager.canReengageAutopilot(&missing_required_axis));
+
+    PilotInputSample stale_required_axis = release_sample;
+    stale_required_axis.received_at[PilotInputSample::ELEVATOR] =
+        std::chrono::steady_clock::now() - 200ms;
+    EXPECT_FALSE(manager.canReengageAutopilot(&stale_required_axis));
+
+    PilotInputSample future_required_axis = release_sample;
+    future_required_axis.received_at[PilotInputSample::ELEVATOR] =
+        std::chrono::steady_clock::now() + 1s;
+    EXPECT_FALSE(manager.canReengageAutopilot(&future_required_axis));
+
+    PilotInputSample regressed_required_axis = release_sample;
+    regressed_required_axis.received_at[PilotInputSample::ELEVATOR] -= 1ms;
+    EXPECT_FALSE(manager.canReengageAutopilot(&regressed_required_axis));
+
+    EXPECT_TRUE(manager.canReengageAutopilot(&release_sample));
+    EXPECT_EQ(manager.clearOverride(&release_sample), StatusCode::OK);
+}
+
+TEST_F(AdvancedPilotOverrideTest, ExpiredNeutralObservationRestartsTheReleaseWindow) {
+    RecordProperty("requirements", "FR-FCC-06 FR-AFDM-06 PR-AFDM-05 SR-AFDM-06");
+    using namespace std::chrono_literals;
+    auto detection_config = createDetectionConfig();
+    detection_config.detection_timeout = 1s;
+    detection_config.hysteresis_time = 10ms;
+    detection_config.enable_predictive_detection = false;
+    auto transition_config = createTransitionConfig();
+    transition_config.fade_out_duration = 1ms;
+    transition_config.min_manual_time = 0ms;
+
+    PilotOverrideManager manager(config_);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    ASSERT_EQ(manager.configure(detection_config, transition_config), StatusCode::OK);
+    const auto observe = [&](double elevator, TimePoint received) {
+        PilotInputSample sample;
+        sample.commands.valid = true;
+        sample.commands.elevator = elevator;
+        sample.received_at[PilotInputSample::ELEVATOR] = received;
+        return manager.processInputSample(
+            aircraft_state_, sample, FlightPhase::CRUISE, AutopilotMode::ALTITUDE_HOLD);
+    };
+
+    const auto now = std::chrono::steady_clock::now();
+    ASSERT_EQ(observe(0.3, now - 425ms), StatusCode::OK);
+    ASSERT_TRUE(manager.isOverrideActive());
+    ASSERT_EQ(observe(0.0, now - 400ms), StatusCode::OK);
+    std::this_thread::sleep_until(now + 110ms);
+    ASSERT_EQ(observe(0.0, std::chrono::steady_clock::now()), StatusCode::OK);
+    EXPECT_FALSE(manager.canReengageAutopilot());
+    std::this_thread::sleep_for(12ms);
+    ASSERT_EQ(observe(0.0, std::chrono::steady_clock::now()), StatusCode::OK);
+    EXPECT_TRUE(manager.canReengageAutopilot());
 }
 
 TEST_F(AdvancedPilotOverrideTest, DisconnectSwitchRequiresExplicitRelease) {

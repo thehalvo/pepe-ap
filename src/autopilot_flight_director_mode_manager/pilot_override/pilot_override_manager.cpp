@@ -7,6 +7,11 @@ namespace ap {
 
 namespace {
 constexpr double kNeutralLimit = 0.05;
+
+std::chrono::duration<double, std::milli> releaseObservationLimit(const OverrideDetectionConfig& config) {
+    using Duration = std::chrono::duration<double, std::milli>;
+    return std::min(Duration{config.detection_timeout}, Duration{PilotInputSample::maximum_age_ms});
+}
 }
 
 PilotOverrideManager::PilotOverrideManager(const AircraftConfiguration& config)
@@ -373,7 +378,7 @@ void PilotOverrideManager::updateReleaseEvidence(
     const PilotInputSample& sample, TimePoint now, bool override_detected) {
     // Only a new observation of the intervening axis advances its release time.
     // Expired axes read as zero in the scheduler and cannot prove release.
-    const auto max_gap = detection_config_.detection_timeout;
+    const auto max_gap = releaseObservationLimit(detection_config_);
     for (std::size_t i = 0; i < release_axes_.size(); ++i) {
         auto& axis = release_axes_[i];
         const auto received = sample.received_at[i];
@@ -409,7 +414,7 @@ bool PilotOverrideManager::canReengageAutopilotUnlocked(
         return false;
     }
 
-    const auto max_age = detection_config_.detection_timeout.count();
+    const auto max_age = releaseObservationLimit(detection_config_).count();
     bool observed_intervention = false;
     for (std::size_t i = 0; i < release_axes_.size(); ++i) {
         const auto& axis = release_axes_[i];
@@ -422,8 +427,15 @@ bool PilotOverrideManager::canReengageAutopilotUnlocked(
             }
         }
 
-        // A new input may have arrived since the last scheduled detection.
-        if (latest_sample && latest_sample->received_at[i] > axis.last_sample) {
+        if (latest_sample && axis.required) {
+            const auto received = latest_sample->received_at[i];
+            const auto value = latest_sample->commands.*PilotInputSample::axes[i];
+            if (!PilotInputSample::fresh(received, now, max_age) ||
+                received < axis.last_sample || !std::isfinite(value) ||
+                std::abs(value) > kNeutralLimit) {
+                return false;
+            }
+        } else if (latest_sample && latest_sample->received_at[i] > axis.last_sample) {
             const auto value = latest_sample->commands.*PilotInputSample::axes[i];
             if (!std::isfinite(value) || std::abs(value) > kNeutralLimit) {
                 return false;

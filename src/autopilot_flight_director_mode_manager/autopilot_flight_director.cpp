@@ -1474,6 +1474,8 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     // AP_REQUIREMENT_TRACE: IR-AFDM-06, SR-FCC-03, DR-SIF-01
     // =========================================================================
     const auto validation_start = std::chrono::steady_clock::now();
+    const PilotInputSample pilot_observation = PilotInputSample::simultaneous(
+        accepted_pilot_input, validation_start);
     const bool submitted_fused_sample =
         !from_fcc && state.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE;
     const bool rejected_fused_sample = submitted_fused_sample &&
@@ -1495,8 +1497,7 @@ StatusCode AutopilotFlightDirector::processInputsBody(
         isCriticalSensorStateValidForModeLogicUnlocked() &&
         AircraftStatePublisher::isFreshForControl(state);
     if (!from_fcc) {
-        scheduler_pilot_input_ = PilotInputSample::simultaneous(pilot_input, validation_start);
-        scheduler_pilot_input_.commands.valid = accepted_pilot_input.valid;
+        scheduler_pilot_input_ = pilot_observation;
         if (!rejected_fused_sample) {
             scheduler_aircraft_state_ = state;
             scheduler_input_valid_ = true;
@@ -1565,7 +1566,11 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     auto override_start_time = std::chrono::steady_clock::now();
     const AircraftState override_state = sensor_state_valid
         ? state : invalidAircraftStateForControl();
-    const auto override_result = processAdvancedPilotOverrideUnlocked(pilot_input, override_state);
+    const auto override_result = override_manager_
+        ? override_manager_->processInputSample(
+              override_state, pilot_observation,
+              flight_phase_context_.current_phase, active_mode_)
+        : processAdvancedPilotOverrideUnlocked(pilot_input, override_state);
     auto override_time = std::chrono::steady_clock::now() - override_start_time;
     double overrideTimeMs = std::chrono::duration<double, std::milli>(override_time).count();
     

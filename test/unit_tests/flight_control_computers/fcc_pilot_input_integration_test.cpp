@@ -118,6 +118,22 @@ protected:
         return cmds;
     }
 
+    ControlCommands configureManualFallback() {
+        SafeStateBehavior behavior;
+        auto& commands = behavior.commands;
+        commands.elevator_deg = 4.0;
+        commands.aileron_deg = -3.0;
+        commands.rudder_deg = 2.0;
+        commands.throttle_pct = 30.0;
+        fcc_->configureSafeStateBehavior(behavior);
+
+        const auto& surfaces = aircraft_config_.control_surfaces;
+        return createPilotInputs(commands.elevator_deg / surfaces.elevator.coefficient_deg,
+                                 commands.aileron_deg / surfaces.aileron.coefficient_deg,
+                                 commands.rudder_deg / surfaces.rudder.coefficient_deg,
+                                 commands.throttle_pct / 100.0);
+    }
+
     ControlCommands getVotedReference() {
         fcc_->setTargets(10100.0, 45.0, 0.0);
         EXPECT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
@@ -201,12 +217,14 @@ TEST_F(FCCPilotInputIntegrationTest, PilotRateLimitUsesOnlyNewObservationsOnEach
 }
 
 TEST_F(FCCPilotInputIntegrationTest, EachAxisExpiresWithItsOwnObservationAndRecovers) {
-    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06");
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05");
     using namespace std::chrono_literals;
     ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
               StatusCode::OK);
     const auto vote = getVotedReference();
     ASSERT_TRUE(vote.valid);
+
+    const auto safe = configureManualFallback();
     ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
 
     const auto now = std::chrono::steady_clock::now();
@@ -222,7 +240,8 @@ TEST_F(FCCPilotInputIntegrationTest, EachAxisExpiresWithItsOwnObservationAndReco
     ASSERT_TRUE(both.valid);
     EXPECT_DOUBLE_EQ(both.elevator, sample.commands.elevator);
     EXPECT_DOUBLE_EQ(both.aileron, sample.commands.aileron);
-    EXPECT_DOUBLE_EQ(both.throttle, vote.throttle);
+    EXPECT_DOUBLE_EQ(both.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(both.throttle, safe.throttle);
 
     std::this_thread::sleep_until(now + 200ms);
     EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
@@ -230,8 +249,10 @@ TEST_F(FCCPilotInputIntegrationTest, EachAxisExpiresWithItsOwnObservationAndReco
     EXPECT_NE(fcc_->generatePilotInputIntegrationReport().find("Current Mode: UNAVAILABLE"), std::string::npos);
     const auto partial = fcc_->integrateControlInputs(AircraftState{});
     ASSERT_TRUE(partial.valid);
-    EXPECT_DOUBLE_EQ(partial.elevator, vote.elevator);
+    EXPECT_DOUBLE_EQ(partial.elevator, safe.elevator);
     EXPECT_DOUBLE_EQ(partial.aileron, sample.commands.aileron);
+    EXPECT_DOUBLE_EQ(partial.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(partial.throttle, safe.throttle);
     EXPECT_DOUBLE_EQ(fcc_->getPilotInputState().processed_inputs.elevator, 0.0);
     EXPECT_TRUE(fcc_->validatePilotInputTiming());
 
@@ -240,10 +261,12 @@ TEST_F(FCCPilotInputIntegrationTest, EachAxisExpiresWithItsOwnObservationAndReco
     EXPECT_FALSE(fcc_->getPilotInputState().inputs_valid);
     EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
     EXPECT_NE(fcc_->generatePilotInputIntegrationReport().find("COMPLIANCE: FAIL"), std::string::npos);
-    const auto automatic = fcc_->integrateControlInputs(AircraftState{});
-    ASSERT_TRUE(automatic.valid);
-    EXPECT_DOUBLE_EQ(automatic.elevator, vote.elevator);
-    EXPECT_DOUBLE_EQ(automatic.aileron, vote.aileron);
+    const auto fallback = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(fallback.valid);
+    EXPECT_DOUBLE_EQ(fallback.elevator, safe.elevator);
+    EXPECT_DOUBLE_EQ(fallback.aileron, safe.aileron);
+    EXPECT_DOUBLE_EQ(fallback.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(fallback.throttle, safe.throttle);
     EXPECT_DOUBLE_EQ(fcc_->getIntegratedControlOutput().pilot_contribution, 0.0);
 
     sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
@@ -252,7 +275,326 @@ TEST_F(FCCPilotInputIntegrationTest, EachAxisExpiresWithItsOwnObservationAndReco
     const auto recovered = fcc_->integrateControlInputs(AircraftState{});
     ASSERT_TRUE(recovered.valid);
     EXPECT_DOUBLE_EQ(recovered.elevator, sample.commands.elevator);
-    EXPECT_DOUBLE_EQ(recovered.aileron, vote.aileron);
+    EXPECT_DOUBLE_EQ(recovered.aileron, safe.aileron);
+    EXPECT_DOUBLE_EQ(recovered.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(recovered.throttle, safe.throttle);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, ManualInputAvailabilityReportsPartialLossTotalLossAndRecovery) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05 IR-FCC-04");
+    using namespace std::chrono_literals;
+
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+    auto state = fcc_->getPilotInputState();
+    EXPECT_TRUE(state.manual_authority_required);
+    EXPECT_TRUE(state.manual_input_degraded);
+    EXPECT_TRUE(state.available_axes.none());
+
+    PilotInputSample neutral_elevator;
+    neutral_elevator.commands.valid = true;
+    neutral_elevator.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->setPilotInputSample(neutral_elevator), StatusCode::OK);
+    state = fcc_->getPilotInputState();
+    EXPECT_TRUE(state.manual_input_degraded);
+    EXPECT_TRUE(state.available_axes[PilotInputSample::ELEVATOR]);
+    EXPECT_FALSE(state.available_axes[PilotInputSample::AILERON]);
+    EXPECT_FALSE(state.available_axes[PilotInputSample::RUDDER]);
+    EXPECT_FALSE(state.available_axes[PilotInputSample::THROTTLE]);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.elevator, 0.0);
+    EXPECT_TRUE(state.inputs_valid);
+
+    auto metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_DOUBLE_EQ(metrics.at("manual_authority_required"), 1.0);
+    EXPECT_DOUBLE_EQ(metrics.at("manual_input_degraded"), 1.0);
+    EXPECT_DOUBLE_EQ(metrics.at("pilot_input_lost"), 0.0);
+    EXPECT_DOUBLE_EQ(metrics.at("pilot_axis_elevator_available"), 1.0);
+    EXPECT_DOUBLE_EQ(metrics.at("pilot_axis_aileron_available"), 0.0);
+
+    ControlCommands neutral_inputs;
+    ASSERT_EQ(fcc_->setPilotInputs(neutral_inputs), StatusCode::OK);
+    state = fcc_->getPilotInputState();
+    ASSERT_TRUE(state.available_axes.all());
+    EXPECT_FALSE(state.manual_input_degraded);
+    EXPECT_TRUE(state.manual_authority_required);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.elevator, 0.0);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.throttle, 0.0);
+
+    ASSERT_EQ(fcc_->setPilotInputs(createPilotInputs(0.2, -0.1, 0.3, 0.6)), StatusCode::OK);
+    state = fcc_->getPilotInputState();
+    ASSERT_TRUE(state.available_axes.all());
+    const auto recovered_at = state.received_at[PilotInputSample::ELEVATOR];
+    std::this_thread::sleep_until(recovered_at + 510ms);
+    state = fcc_->getPilotInputState();
+    EXPECT_TRUE(state.manual_authority_required);
+    EXPECT_TRUE(state.manual_input_degraded);
+    EXPECT_FALSE(state.inputs_valid);
+    EXPECT_TRUE(state.available_axes.none());
+    EXPECT_DOUBLE_EQ(state.raw_inputs.elevator, 0.0);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.aileron, 0.0);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.rudder, 0.0);
+    EXPECT_DOUBLE_EQ(state.raw_inputs.throttle, 0.0);
+    EXPECT_NE(fcc_->generatePilotInputIntegrationReport().find("Manual Input Availability: LOST"),
+              std::string::npos);
+
+    metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_DOUBLE_EQ(metrics.at("manual_input_degraded"), 1.0);
+    EXPECT_DOUBLE_EQ(metrics.at("pilot_input_lost"), 1.0);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, AutomaticAuthorityDoesNotAnnunciateMissingPilotInput) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 IR-FCC-04");
+    ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+
+    auto state = fcc_->getPilotInputState();
+    EXPECT_FALSE(state.manual_authority_required);
+    EXPECT_FALSE(state.manual_input_degraded);
+    EXPECT_TRUE(state.available_axes.none());
+
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+    state = fcc_->getPilotInputState();
+    EXPECT_TRUE(state.manual_authority_required);
+    EXPECT_TRUE(state.manual_input_degraded);
+
+    ASSERT_EQ(fcc_->setPilotOverrideState(false, false, 0.0), StatusCode::OK);
+    state = fcc_->getPilotInputState();
+    EXPECT_FALSE(state.manual_authority_required);
+    EXPECT_FALSE(state.manual_input_degraded);
+    EXPECT_TRUE(state.available_axes.none());
+
+    const auto metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_DOUBLE_EQ(metrics.at("manual_authority_required"), 0.0);
+    EXPECT_DOUBLE_EQ(metrics.at("manual_input_degraded"), 0.0);
+    EXPECT_DOUBLE_EQ(metrics.at("pilot_input_lost"), 0.0);
+    EXPECT_NE(fcc_->generatePilotInputIntegrationReport().find(
+                  "Manual Input Availability: NOT REQUIRED"),
+              std::string::npos);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, AutomaticAuthorityKeepsVotesForMissingPilotAxes) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06");
+    ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    const auto vote = getVotedReference();
+    ASSERT_TRUE(vote.valid);
+
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = 0.3;
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::AUTOPILOT_ONLY),
+              StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(false, false, 0.0), StatusCode::OK);
+
+    const auto integrated = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(integrated.valid);
+    EXPECT_DOUBLE_EQ(integrated.elevator, vote.elevator);
+    EXPECT_DOUBLE_EQ(integrated.aileron, vote.aileron);
+    EXPECT_DOUBLE_EQ(integrated.rudder, vote.rudder);
+    EXPECT_DOUBLE_EQ(integrated.throttle, vote.throttle);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, StabilityAugmentationRequiresAnObservedManualAxis) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06");
+    ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto vote = getVotedReference();
+    const auto safe = configureManualFallback();
+    ASSERT_EQ(fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_WITH_STABILITY),
+              StatusCode::OK);
+    const auto unavailable = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(unavailable.valid);
+    EXPECT_DOUBLE_EQ(unavailable.elevator, safe.elevator);
+    EXPECT_DOUBLE_EQ(fcc_->getIntegratedControlOutput().autopilot_contribution, 0.0);
+
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = 0.2;
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    const auto augmented = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(augmented.valid);
+    EXPECT_DOUBLE_EQ(augmented.elevator, sample.commands.elevator + 0.3 * vote.elevator);
+    EXPECT_DOUBLE_EQ(augmented.aileron, safe.aileron);
+    EXPECT_DOUBLE_EQ(augmented.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(augmented.throttle, safe.throttle);
+
+    ASSERT_EQ(fcc_->setPilotOverrideState(false, true, 1.0), StatusCode::OK);
+    const auto manual = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(manual.valid);
+    EXPECT_DOUBLE_EQ(manual.elevator, sample.commands.elevator);
+    EXPECT_DOUBLE_EQ(manual.aileron, safe.aileron);
+    EXPECT_DOUBLE_EQ(fcc_->getIntegratedControlOutput().autopilot_contribution, 0.0);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, GracefulTransferUsesSafeFallbackForMissingAxes) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05");
+    ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    const auto vote = getVotedReference();
+    ASSERT_TRUE(vote.valid);
+
+    const auto safe = configureManualFallback();
+
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = 0.2;
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, true, 0.4), StatusCode::OK);
+
+    const auto integrated = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(integrated.valid);
+    const auto output = fcc_->getIntegratedControlOutput();
+    EXPECT_EQ(output.mode_used, PilotInputIntegrationMode::BLENDED);
+    EXPECT_DOUBLE_EQ(output.pilot_contribution, 0.4);
+    EXPECT_DOUBLE_EQ(output.autopilot_contribution, 0.6);
+    EXPECT_DOUBLE_EQ(integrated.elevator, 0.4 * sample.commands.elevator + 0.6 * vote.elevator);
+    EXPECT_DOUBLE_EQ(integrated.aileron, safe.aileron);
+    EXPECT_DOUBLE_EQ(integrated.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(integrated.throttle, safe.throttle);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, AuthorityLossInvalidatesIntegratedCommandSnapshot) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05");
+    ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    ASSERT_TRUE(getVotedReference().valid);
+    ASSERT_EQ(fcc_->setPilotInputs(createPilotInputs(0.2, -0.1, 0.05, 0.6)), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::AUTOPILOT_ONLY),
+              StatusCode::OK);
+
+    ASSERT_TRUE(fcc_->integrateControlInputs(AircraftState{}).valid);
+    ASSERT_TRUE(fcc_->getIntegratedControlOutput().commands.valid);
+    ASSERT_EQ(fcc_->setMode(AutopilotMode::NONE), StatusCode::OK);
+    EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
+
+    ASSERT_EQ(fcc_->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_TRUE(fcc_->integrateControlInputs(AircraftState{}).valid);
+    ASSERT_TRUE(fcc_->getIntegratedControlOutput().commands.valid);
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+    EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, ZeroWeightOverrideSnapshotExpiresWithPilotInput) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05");
+    using namespace std::chrono_literals;
+    ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    ASSERT_TRUE(getVotedReference().valid);
+    ASSERT_EQ(fcc_->setPilotInputs(createPilotInputs(-0.2, 0.1, 0.05, 0.7)), StatusCode::OK);
+    const auto input_time = fcc_->getPilotInputState().last_input_time;
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, true, 0.0), StatusCode::OK);
+
+    const auto integrated = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(integrated.valid);
+    const auto output = fcc_->getIntegratedControlOutput();
+    ASSERT_TRUE(output.commands.valid);
+    EXPECT_EQ(output.mode_used, PilotInputIntegrationMode::BLENDED);
+    EXPECT_DOUBLE_EQ(output.pilot_contribution, 0.0);
+    EXPECT_DOUBLE_EQ(output.autopilot_contribution, 1.0);
+
+    std::this_thread::sleep_until(input_time + 501ms);
+    EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, DirectorAuthorityLossInvalidatesIntegratedSnapshot) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-05 FR-FCC-06 FR-AFDM-06");
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    fcc_->setAFDMCommandInterface(link);
+    ASSERT_EQ(director.processInputs(createValidSensorData().state, {}), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10000.0), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(director.publishCommandToFCC(
+                  {}, AutopilotMode::ALTITUDE_HOLD, director.getCurrentState()), StatusCode::OK);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!fcc_->getIntegratedControlOutput().commands.valid &&
+           std::chrono::steady_clock::now() < deadline) {
+        ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(fcc_->getIntegratedControlOutput().commands.valid);
+    ASSERT_EQ(fcc_->stop(), StatusCode::OK);
+
+    ASSERT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
+    EXPECT_FALSE(fcc_->integrateControlInputs(AircraftState{}).valid);
+    EXPECT_FALSE(fcc_->getIntegratedControlOutput().commands.valid);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, ManualDeliveryExpiresWithItsPilotInput) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05");
+    using namespace std::chrono_literals;
+    ASSERT_EQ(fcc_->setAutopilotCommands(ControlCommands{}, AutopilotMode::ALTITUDE_HOLD),
+              StatusCode::OK);
+    ASSERT_TRUE(getVotedReference().valid);
+
+    const auto input_time = std::chrono::steady_clock::now();
+    PilotInputSample sample;
+    sample.commands = createPilotInputs(-0.2, 0.1, 0.05, 0.7);
+    sample.commands.valid = true;
+    sample.received_at.fill(input_time);
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+    auto sensor = createValidSensorData();
+    ASSERT_EQ(fcc_->updateSensorData(sensor), StatusCode::OK);
+    ASSERT_EQ(fcc_->start(), StatusCode::OK);
+
+    const auto input_expiry = input_time + 500ms;
+    while (std::chrono::steady_clock::now() < input_expiry - 50ms) {
+        sensor.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fcc_->updateSensorData(sensor), StatusCode::OK);
+        std::this_thread::sleep_for(2ms);
+    }
+
+    FCCActuatorDelivery delivery;
+    while (std::chrono::steady_clock::now() < input_expiry) {
+        sensor.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fcc_->updateSensorData(sensor), StatusCode::OK);
+        delivery = fcc_->getActuatorDelivery();
+        const auto output = fcc_->getIntegratedControlOutput();
+        if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+            output.commands.valid && output.pilot_contribution == 1.0 &&
+            delivery.accepted_at >= input_expiry - 50ms) {
+            break;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    ASSERT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    ASSERT_TRUE(fcc_->getIntegratedControlOutput().commands.valid);
+    EXPECT_GE(delivery.accepted_at, input_expiry - 50ms);
+    EXPECT_LT(delivery.accepted_at, input_expiry);
+    EXPECT_EQ(delivery.valid_until, input_expiry);
+}
+
+TEST_F(FCCPilotInputIntegrationTest, PartialManualInputUsesConfiguredFallbackWithoutAVote) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 FR-AFDM-06 PR-AFDM-05");
+    const auto safe = configureManualFallback();
+
+    PilotInputSample sample;
+    sample.commands.valid = true;
+    sample.commands.elevator = 0.25;
+    sample.received_at[PilotInputSample::ELEVATOR] = std::chrono::steady_clock::now();
+    ASSERT_EQ(fcc_->setPilotInputSample(sample), StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotInputIntegrationMode(PilotInputIntegrationMode::PILOT_ONLY),
+              StatusCode::OK);
+    ASSERT_EQ(fcc_->setPilotOverrideState(true, false, 1.0), StatusCode::OK);
+
+    const auto integrated = fcc_->integrateControlInputs(AircraftState{});
+    ASSERT_TRUE(integrated.valid);
+    EXPECT_DOUBLE_EQ(integrated.elevator, sample.commands.elevator);
+    EXPECT_DOUBLE_EQ(integrated.aileron, safe.aileron);
+    EXPECT_DOUBLE_EQ(integrated.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(integrated.throttle, safe.throttle);
 }
 
 TEST_F(FCCPilotInputIntegrationTest, ManualOverrideRetainsSafeTargetsAtTheAgeLimit) {
@@ -308,7 +650,7 @@ TEST_F(FCCPilotInputIntegrationTest, FCCVoteCannotBeReplacedByDirectCommands) {
     ASSERT_EQ(fcc_->updateSensorData(createValidSensorData()), StatusCode::OK);
 
     const ControlCommands afdm_commands = createAutopilotCommands(0.75, 0.4, 0.2, 0.8);
-    ASSERT_EQ(fcc_->setAutopilotCommands(afdm_commands, AutopilotMode::NONE),
+    ASSERT_EQ(fcc_->setAutopilotCommands(afdm_commands, AutopilotMode::ALTITUDE_HOLD),
               StatusCode::OK);
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
     EXPECT_EQ(fcc_->setControlCommands(afdm_commands), StatusCode::ERROR_ACCESS_DENIED);
@@ -337,6 +679,8 @@ TEST_F(FCCPilotInputIntegrationTest, FCCVoteCannotBeReplacedByDirectCommands) {
 TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop) {
     RecordProperty("requirements", "FR-FCC-01 FR-FCC-06 PR-FCC-01");
     using namespace std::chrono_literals;
+    const auto safe = configureManualFallback();
+
     const SensorData sensor_data = createValidSensorData();
     ASSERT_EQ(fcc_->updateSensorData(sensor_data), StatusCode::OK);
 
@@ -382,9 +726,18 @@ TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop
            !fcc_->getIntegratedControlOutput().commands.valid) {
         std::this_thread::sleep_for(2ms);
     }
-    const auto automatic = fcc_->getIntegratedControlOutput();
-    EXPECT_TRUE(automatic.commands.valid);
-    EXPECT_EQ(automatic.pilot_contribution, 0.0);
+    const auto fallback = fcc_->getIntegratedControlOutput();
+    EXPECT_TRUE(fallback.commands.valid);
+    EXPECT_EQ(fallback.pilot_contribution, 0.0);
+    EXPECT_EQ(fallback.autopilot_contribution, 0.0);
+    EXPECT_EQ(fallback.mode_used, PilotInputIntegrationMode::PILOT_ONLY);
+    EXPECT_DOUBLE_EQ(fallback.commands.elevator, safe.elevator);
+    EXPECT_DOUBLE_EQ(fallback.commands.aileron, safe.aileron);
+    EXPECT_DOUBLE_EQ(fallback.commands.rudder, safe.rudder);
+    EXPECT_DOUBLE_EQ(fallback.commands.throttle, safe.throttle);
+    const auto metrics = fcc_->getPilotInputIntegrationMetrics();
+    EXPECT_DOUBLE_EQ(metrics.at("pilot_weight"), 0.0);
+    EXPECT_DOUBLE_EQ(metrics.at("autopilot_weight"), 0.0);
     EXPECT_EQ(fcc_->getPilotInputState().last_input_time, received);
     EXPECT_FALSE(fcc_->validatePilotInputTiming());
     EXPECT_EQ(fcc_->getActuatorDelivery().source, FCCActuatorSource::CHANNEL_VOTE);
@@ -393,6 +746,20 @@ TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop
     sensor_feed_active.store(false, std::memory_order_release);
     sensor_feed.join();
     EXPECT_FALSE(sensor_feed_failed.load(std::memory_order_acquire));
+}
+
+TEST_F(FCCPilotInputIntegrationTest, ManualInputLossWithoutVoteDoesNotCreateControl) {
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-06");
+    FlightControlComputer uninitialized_fcc(50.0);
+
+    const auto integrated = uninitialized_fcc.integrateControlInputs(AircraftState{});
+    EXPECT_FALSE(integrated.valid);
+
+    const auto output = uninitialized_fcc.getIntegratedControlOutput();
+    EXPECT_FALSE(output.commands.valid);
+    EXPECT_EQ(output.mode_used, PilotInputIntegrationMode::PILOT_ONLY);
+    EXPECT_DOUBLE_EQ(output.pilot_contribution, 0.0);
+    EXPECT_DOUBLE_EQ(output.autopilot_contribution, 0.0);
 }
 
 TEST_F(FCCPilotInputIntegrationTest, PilotInputRateLimiting_IsApplied) {
@@ -434,6 +801,9 @@ TEST_F(FCCPilotInputIntegrationTest, DisengagedSimulationLimitsTheFirstManualAil
     using namespace std::chrono_literals;
     aircraft_config_.control_surfaces.aileron.max_rate_deg_per_sec = 10.0;
     ASSERT_EQ(fcc_->setAircraftConfiguration(aircraft_config_), StatusCode::OK);
+    SafeStateBehavior fallback;
+    fallback.commands.elevator_deg = 0.125 * aircraft_config_.control_surfaces.elevator.coefficient_deg;
+    fcc_->configureSafeStateBehavior(fallback);
     ASSERT_EQ(fcc_->getMode(), AutopilotMode::NONE);
     auto sensor = createValidSensorData();
     sensor.state.attitude.roll = 5.0;
@@ -453,8 +823,10 @@ TEST_F(FCCPilotInputIntegrationTest, DisengagedSimulationLimitsTheFirstManualAil
     ASSERT_TRUE(fcc_->getRedundancyManager()->getChannelCrossChannelData(0, channel));
     EXPECT_LT(channel.commands.aileron, 0.0);
     EXPECT_DOUBLE_EQ(manual.aileron, 0.4);
-    EXPECT_DOUBLE_EQ(manual.elevator, channel.commands.elevator);
+    EXPECT_DOUBLE_EQ(manual.elevator, 0.125);
+    EXPECT_NE(manual.elevator, channel.commands.elevator);
     EXPECT_DOUBLE_EQ(fcc_->getIntegratedControlOutput().pilot_contribution, 1.0);
+    EXPECT_DOUBLE_EQ(fcc_->getIntegratedControlOutput().autopilot_contribution, 0.0);
     EXPECT_FALSE(fcc_->getControlCommands().valid);
 
     auto* mixer = fcc_->getControlSurfaceMixer();

@@ -28,6 +28,7 @@
 #include "hal/platform/platform_hal.h"
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -205,6 +206,10 @@ struct PilotInputState {
 
     // Processed/filtered pilot inputs
     ControlCommands processed_inputs;
+
+    std::bitset<PilotInputSample::axes.size()> available_axes{};
+    bool manual_authority_required = false;
+    bool manual_input_degraded = false;
 
     // Override detection flags
     bool override_active;           // Pilot is actively overriding
@@ -1634,6 +1639,10 @@ private:
      * @requirement FR-FCC-06 Pilot control input integration
      */
     ControlCommands integrateControlInputsInternal(const ControlCommands& voted_commands);
+    bool automaticControlEngagedUnlocked() const noexcept;
+    bool manualAuthorityRequiredUnlocked() const noexcept;
+    using PilotAxisMask = std::bitset<PilotInputSample::axes.size()>;
+    PilotAxisMask availablePilotAxesUnlocked(TimePoint now) const noexcept;
     Milliseconds pilotInputAgeLimit() const noexcept;
     bool pilotInputCurrentUnlocked(TimePoint now) const noexcept;
     IntegratedControlOutput currentIntegratedOutputUnlocked(TimePoint now) const noexcept;
@@ -1721,6 +1730,10 @@ private:
     // FR-FCC-06: Pilot control input integration
     PilotInputState pilot_input_state_;
     ControlCommands& autopilot_commands_ = actuator_memory_.autopilot_commands;
+    std::atomic<uint64_t> surface_command_authority_generation_{0};
+    uint64_t integrated_surface_command_authority_generation_{0};
+    uint64_t actuator_delivery_authority_generation_{0};
+    bool integrated_output_requires_fresh_pilot_input_{false};
     std::shared_ptr<AFDMFCCCommandInterface> afdm_command_interface_;
     std::atomic<uint64_t> afdm_binding_generation_{0};
     uint64_t afdm_authority_generation_{0};

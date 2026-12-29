@@ -222,7 +222,11 @@ flowchart LR
 
 Each axis expires independently. A new message with the same value refreshes that axis. Reading a cached value or receiving a message for another axis leaves its age unchanged.
 
-With the autopilot disengaged, the FCC uses each current pilot axis without waiting for an override. Missing or expired axes retain the channel vote during normal operation. At 50 Hz, the FCC accepts pilot input for less than 500 ms in normal operation and less than 40 ms for a permitted safe state override.
+With the autopilot disengaged or the pilot taking over, the FCC uses the configured safe state target for each missing or expired manual axis. Current axes continue to follow the pilot through the applicable handover and control limits. If all manual inputs expire, both contribution weights are zero. The envelope and stall protections still apply.
+
+The amber MANUAL INPUT DEGRADED caution appears when manual control is required and any axis is unavailable. It clears when all axes are current or automatic control resumes. The FCC reports availability separately for elevator, aileron, rudder and throttle.
+
+At 50 Hz, normal pilot observations expire at 500 ms. A permitted safe state override uses a 40 ms limit. A fresh neutral observation can provide evidence of pilot release. Silence cannot release an override or reengage the autopilot.
 
 ### From vote to delivery
 

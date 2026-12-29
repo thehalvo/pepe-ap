@@ -100,6 +100,10 @@ def verify(text):
     print(cockpit.group())
     if int(cockpit[1]) < 10 * float(cockpit[2]):
         raise RuntimeError("Cockpit status delivery fell below 10 Hz")
+    # The simulation starts in manual flight without a pilot input producer.
+    caution = "VISUAL WARNING: MANUAL INPUT DEGRADED (Color: amber,"
+    if text.count(caution) != 1:
+        raise RuntimeError("Expected one amber caution for unavailable manual controls")
     if rejected or lost:
         raise RuntimeError("Director rejected a nominal input or monitoring lost data")
     if re.search(r"\[(?:ERROR|CRITICAL)\]|Primary sensor failure detected|Frozen value detected", text):
@@ -123,7 +127,7 @@ if __name__ == "__main__":
                     r"\bcycle\b.{0,40}\blate\b|\bcontrol\b.{0,40}\bunavailable\b|"
                     r"\bunavailable\b.{0,40}\bcontrol\b|Simulation recorded|"
                     r"FCC (?:accepted|received|transmitted|recorded)|budget overruns|"
-                    r"SPS .*?the AoA vote|failed|violation",
+                    r"SPS .*?the AoA vote|MANUAL INPUT DEGRADED|failed|violation",
                     re.IGNORECASE,
                 )
                 faults = [line for line in lines[:-15] if diagnostic.search(line)]

@@ -814,6 +814,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    WarningConfig pilot_input_degraded_warning{};
+    pilot_input_degraded_warning.id = "PILOT_INPUT_DEGRADED";
+    pilot_input_degraded_warning.message = "MANUAL INPUT DEGRADED";
+    pilot_input_degraded_warning.priority = WarningPriority::MEDIUM;
+    pilot_input_degraded_warning.type = WarningType::VISUAL;
+    pilot_input_degraded_warning.source = Subsystem::FLIGHT_CONTROL;
+    pilot_input_degraded_warning.visual_color = "amber";
+    if (warning_system->registerWarning(pilot_input_degraded_warning) != StatusCode::OK) {
+        AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                        "Failed to register the pilot input crew caution");
+        return 1;
+    }
+
     // Register for warnings
     warning_system->registerWarningCallback(
         [](const ActiveWarning& warning) {
@@ -1520,6 +1533,7 @@ int main(int argc, char** argv) {
     bool fcc_alert_active = false;
     bool stall_timing_alert = false;
     bool fusion_degraded_alert_active = false;
+    bool pilot_input_alert_active = false;
     FCCControlWarning fcc_warning(next_integration_time);
     ap::waitForPeriodicRelease(next_integration_time);
     while (shutdown_requested == 0) {
@@ -1737,6 +1751,19 @@ int main(int argc, char** argv) {
         fcc->setPilotOverrideState(override_state.is_active,
                                    override_state.transition_in_progress,
                                    override_state.transition_progress);
+
+        const bool pilot_input_degraded = fcc->getPilotInputState().manual_input_degraded;
+        if (pilot_input_degraded != pilot_input_alert_active) {
+            const auto alert_status = pilot_input_degraded
+                ? warning_system->activateWarning(pilot_input_degraded_warning.id)
+                : warning_system->deactivateWarning(pilot_input_degraded_warning.id);
+            if (alert_status == StatusCode::OK) {
+                pilot_input_alert_active = pilot_input_degraded;
+            } else {
+                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                             "Pilot input crew caution update failed");
+            }
+        }
 
         if (state_snapshot && std::chrono::steady_clock::now() >= next_status_report_time) {
             const auto& fused_state = *state_snapshot;

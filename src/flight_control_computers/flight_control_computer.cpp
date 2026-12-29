@@ -299,9 +299,25 @@ struct FlightControlComputer::ActuatorDispatcher {
         bool trusted_state = false;
         TimePoint input_deadline{};
         uint64_t rejection_count = 0;
+        uint64_t surface_authority_generation = 0;
+        TimePoint pilot_input_deadline = TimePoint::max();
         uint64_t director_binding = 0;
         uint64_t director_authority = 0;
         std::shared_ptr<AFDMFCCCommandInterface> director{};
+
+        bool commandAuthorityCurrent() const {
+            const auto& owner = dispatcher.fcc;
+            const auto now = std::chrono::steady_clock::now();
+            return surface_authority_generation ==
+                       owner.surface_command_authority_generation_.load(std::memory_order_acquire) &&
+                   now < pilot_input_deadline &&
+                   director_binding == owner.afdm_binding_generation_.load(std::memory_order_acquire) &&
+                   director_authority == (director ? director->currentAuthority(deadline) : 0U);
+        }
+
+        bool commandAuthorityRevoked() const {
+            return !safe_request && vote_valid && !commandAuthorityCurrent();
+        }
 
         bool operator()() const {
             if (!dispatcher.permitted(deadline)) return false;
@@ -312,8 +328,7 @@ struct FlightControlComputer::ActuatorDispatcher {
                 return false;
             }
             if (!safe_request && (!vote_valid || !owner.healthy_ || timing_fault ||
-                director_binding != owner.afdm_binding_generation_.load(std::memory_order_acquire) ||
-                director_authority != (director ? director->currentAuthority(deadline) : 0U))) {
+                !commandAuthorityCurrent())) {
                 return false;
             }
             return dispatcher.permitted(deadline) && (!trusted_state ||
@@ -1729,6 +1744,7 @@ StatusCode FlightControlComputer::setModeUnlocked(AutopilotMode mode) {
     // Check if mode is actually changing
     if (mode != current_mode_) {
         AutopilotMode previous_mode = current_mode_;
+        surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
         current_mode_ = mode;
         autopilot_pitch_guidance_ = mode == AutopilotMode::GO_AROUND
             ? limitGoAroundReference(aircraft_config_).pitch_deg : 0.0;
@@ -2799,6 +2815,8 @@ bool FlightControlComputer::deliveryCurrentUnlocked() const {
         return isInSafeState() || sensor_input_rejected_;
     }
     return !sensor_input_rejected_ && !isInSafeState() &&
+           actuator_delivery_authority_generation_ ==
+               surface_command_authority_generation_.load(std::memory_order_acquire) &&
            (!afdm_command_interface_ ||
             afdm_command_interface_->currentAuthority() == afdm_authority_generation_) &&
            !timing_violation_latched_.load(std::memory_order_acquire);
@@ -3478,6 +3496,8 @@ void FlightControlComputer::controlLoop() {
 
         FCCChannelVote vote;
         ControlCommands commands;
+        uint64_t surface_authority_generation = 0U;
+        TimePoint pilot_input_deadline = TimePoint::max();
         if (runtime_checkpoint() && !actuator_dispatcher_->timedOut() && healthy_ && protection.complete &&
             input_current(steady_clock::now())) {
             bool control_law_targets_updated = false;
@@ -3504,6 +3524,14 @@ void FlightControlComputer::controlLoop() {
                         data_mutex_, control_deadline);
                     if (lock.owns_lock()) {
                         commands = integrateControlInputsInternal(vote.commands);
+                        surface_authority_generation =
+                            surface_command_authority_generation_.load(std::memory_order_acquire);
+                        if (integrated_output_requires_fresh_pilot_input_) {
+                            pilot_input_deadline = oldest_integrated_pilot_input_ +
+                                std::chrono::duration_cast<TimePoint::duration>(
+                                    std::chrono::duration<double, std::milli>(
+                                        pilotInputAgeLimit()));
+                        }
                         if (oldest_integrated_pilot_input_ != TimePoint{} &&
                             !pilot_input_state_.timing_compliant) {
                             const auto elapsed = pilot_input_metrics_.at("integration_time_ms");
@@ -3549,9 +3577,11 @@ void FlightControlComputer::controlLoop() {
                      sensor_processing_status != StatusCode::OK))) {
                     condition = SafeStateEntryCondition::SENSOR_COMPLETE_FAILURE;
                 }
-            } else if (!healthy_ || !commands.valid || !director_current() ||
+            } else if (!healthy_ || !commands.valid ||
                        (vote.contributors & ~delivery_channels) != 0U) {
                 condition = SafeStateEntryCondition::CONTROL_PATH_FAILURE;
+            } else if (!director_current()) {
+                commands = {};
             }
             check_release_state(condition);
         }
@@ -3591,7 +3621,9 @@ void FlightControlComputer::controlLoop() {
             *actuator_dispatcher_, deadline, false, safe_state_active, safe_request,
             vote.commands.valid && channel_mask != 0U, trusted_state,
             trusted_state ? controlInputDeadline(sensor_data) : TimePoint{},
-            rejection_count_at_read, director_binding, director_authority, director_interface};
+            rejection_count_at_read, surface_authority_generation,
+            pilot_input_deadline,
+            director_binding, director_authority, director_interface};
         const bool owns_release = (!delivery_started || control_deadline != TimePoint{}) &&
             actuator_dispatcher_->takeControl(deadline);
         if (!owns_release) {
@@ -3621,7 +3653,8 @@ void FlightControlComputer::controlLoop() {
                 healthy_ = false;
                 check_release_state(SafeStateEntryCondition::ACTUATOR_COMPLETE_FAILURE);
             } else if (result.accepted_at == TimePoint{} && commands.valid &&
-                       !safe_state_active && runtime_checkpoint() && running_) {
+                       !safe_state_active && !commit_permitted.commandAuthorityRevoked() &&
+                       runtime_checkpoint() && running_) {
                 check_release_state(input_current(steady_clock::now())
                     ? SafeStateEntryCondition::CONTROL_PATH_FAILURE
                     : SafeStateEntryCondition::SENSOR_COMPLETE_FAILURE);
@@ -3677,9 +3710,15 @@ void FlightControlComputer::controlLoop() {
                     accepted.sample_time = latency_sensor_timestamp;
                     accepted.valid_until = std::min(
                         accepted.valid_until, controlInputDeadline(sensor_data));
+                    if (pilot_input_deadline != TimePoint::max()) {
+                        accepted.valid_until = std::min(
+                            accepted.valid_until, pilot_input_deadline);
+                    }
                 }
                 actuator_dispatcher_->acknowledge(
                     accepted, software_failover_count);
+                actuator_delivery_authority_generation_ = safe_request
+                    ? 0U : surface_authority_generation;
                 autopilot_commands_ = safe_request ? ControlCommands{} : vote.commands;
                 control_commands_ = trusted_state ? commands : ControlCommands{};
             } else if (running_) {
@@ -6370,13 +6409,38 @@ StatusCode FlightControlComputer::setAutoBrake(double brake_command) {
 // FR-FCC-06: Pilot Control Input Integration Implementation
 // =============================================================================
 
+bool FlightControlComputer::automaticControlEngagedUnlocked() const noexcept {
+    return current_mode_ != AutopilotMode::NONE && !afdm_communication_loss_.latched &&
+           (!afdm_mode_status_valid_ || afdm_autopilot_engaged_);
+}
+
+bool FlightControlComputer::manualAuthorityRequiredUnlocked() const noexcept {
+    const bool full_manual_blend =
+        pilot_input_state_.integration_mode == PilotInputIntegrationMode::BLENDED &&
+        pilot_input_state_.transition_progress >= 1.0;
+    return !automaticControlEngagedUnlocked() || pilot_input_state_.override_active ||
+           pilot_input_state_.integration_mode == PilotInputIntegrationMode::PILOT_ONLY ||
+           pilot_input_state_.integration_mode == PilotInputIntegrationMode::PILOT_WITH_STABILITY ||
+           full_manual_blend;
+}
+
 Milliseconds FlightControlComputer::pilotInputAgeLimit() const noexcept {
     return std::max(cycle_time_ms_ * 2.0, PilotInputSample::maximum_age_ms);
 }
 
+FlightControlComputer::PilotAxisMask FlightControlComputer::availablePilotAxesUnlocked(
+    TimePoint now) const noexcept {
+    PilotAxisMask available;
+    if (!pilot_input_state_.inputs_valid) return available;
+    const auto limit = pilotInputAgeLimit();
+    for (std::size_t i = 0; i < available.size(); ++i) {
+        available[i] = PilotInputSample::fresh(pilot_input_state_.received_at[i], now, limit);
+    }
+    return available;
+}
+
 bool FlightControlComputer::pilotInputCurrentUnlocked(TimePoint now) const noexcept {
-    return pilot_input_state_.inputs_valid &&
-           PilotInputSample::fresh(pilot_input_state_.last_input_time, now, pilotInputAgeLimit());
+    return availablePilotAxesUnlocked(now).any();
 }
 
 StatusCode FlightControlComputer::setPilotInputs(const ControlCommands& pilot_inputs) {
@@ -6507,6 +6571,7 @@ void FlightControlComputer::setAFDMCommandInterface(
 }
 
 void FlightControlComputer::resetDirectorGuidanceUnlocked(uint64_t authority) {
+    surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
     afdm_authority_generation_ = authority;
     last_afdm_command_sequence_ = 0U;
     emergency_descent_bank_ = 0.0;
@@ -6707,6 +6772,11 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
         pending_target_capture_ &= ~message.flags;
     }
     // Only mode and guidance are inputs. Surface authority stays in the FCC.
+    const bool autopilot_engaged =
+        (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
+    if (current_mode_ != active_mode || afdm_autopilot_engaged_ != autopilot_engaged) {
+        surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
+    }
     current_mode_ = active_mode;
     last_afdm_command_sequence_ = message.sequence_number;
     emergency_descent_bank_ = active_mode == AutopilotMode::DESCENT
@@ -6716,8 +6786,7 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
     pilot_input_metrics_[
         "afdm_command_interface_stream_silence_duration_ms"] = 0.0;
     afdm_mode_status_valid_ = true;
-    afdm_autopilot_engaged_ =
-        (message.flags & AFDMFCCCommandInterface::FLAG_AUTOPILOT_ENGAGED) != 0U;
+    afdm_autopilot_engaged_ = autopilot_engaged;
     afdm_flight_director_active_ =
         (message.flags & AFDMFCCCommandInterface::FLAG_FLIGHT_DIRECTOR_ACTIVE) != 0U;
     afdm_autothrottle_engaged_ = message.autothrottle_engaged;
@@ -6792,6 +6861,9 @@ StatusCode FlightControlComputer::setPilotOverrideState(bool override_active,
         std::lock_guard<std::mutex> lock(data_mutex_);
 
         const bool was_override_active = pilot_input_state_.override_active;
+        const auto previous_integration_mode = pilot_input_state_.integration_mode;
+        const bool was_full_blend = previous_integration_mode == PilotInputIntegrationMode::BLENDED &&
+            pilot_input_state_.transition_progress >= 1.0;
 
         // Detect state change for callback
         state_changed = (was_override_active != override_active) ||
@@ -6811,6 +6883,13 @@ StatusCode FlightControlComputer::setPilotOverrideState(bool override_active,
             pilot_input_state_.integration_mode = PilotInputIntegrationMode::PILOT_ONLY;
         } else if (transition_in_progress) {
             pilot_input_state_.integration_mode = PilotInputIntegrationMode::BLENDED;
+        }
+        const bool full_blend =
+            pilot_input_state_.integration_mode == PilotInputIntegrationMode::BLENDED &&
+            bounded_transition_progress >= 1.0;
+        if (state_changed || previous_integration_mode != pilot_input_state_.integration_mode ||
+            was_full_blend != full_blend) {
+            surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
         }
 
         // Record override start time for metrics
@@ -6847,7 +6926,10 @@ StatusCode FlightControlComputer::setPilotOverrideState(bool override_active,
 StatusCode FlightControlComputer::setPilotInputIntegrationMode(PilotInputIntegrationMode mode) {
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
-        pilot_input_state_.integration_mode = mode;
+        if (pilot_input_state_.integration_mode != mode) {
+            surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
+            pilot_input_state_.integration_mode = mode;
+        }
     }
 
     std::string mode_str;
@@ -6886,7 +6968,10 @@ PilotInputState FlightControlComputer::getPilotInputState() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
     auto state = pilot_input_state_;
     const auto now = std::chrono::steady_clock::now();
-    state.inputs_valid = pilotInputCurrentUnlocked(now);
+    state.available_axes = availablePilotAxesUnlocked(now);
+    state.manual_authority_required = manualAuthorityRequiredUnlocked();
+    state.manual_input_degraded = state.manual_authority_required && !state.available_axes.all();
+    state.inputs_valid = state.available_axes.any();
     PilotInputSample::retainCurrent(state.raw_inputs, state.received_at, now, pilotInputAgeLimit(), {});
     PilotInputSample::retainCurrent(state.processed_inputs, state.received_at, now, pilotInputAgeLimit(), {});
     state.raw_inputs.valid = state.processed_inputs.valid = state.inputs_valid;
@@ -6900,7 +6985,12 @@ IntegratedControlOutput FlightControlComputer::getIntegratedControlOutput() cons
 }
 
 IntegratedControlOutput FlightControlComputer::currentIntegratedOutputUnlocked(TimePoint now) const noexcept {
-    if (integrated_output_.pilot_contribution > 0.0 &&
+    if (integrated_surface_command_authority_generation_ !=
+            surface_command_authority_generation_.load(std::memory_order_acquire) ||
+        !directorGuidanceCurrentUnlocked()) {
+        return {};
+    }
+    if (integrated_output_requires_fresh_pilot_input_ &&
         !PilotInputSample::fresh(oldest_integrated_pilot_input_, now, pilotInputAgeLimit())) {
         return {};
     }
@@ -6910,6 +7000,7 @@ IntegratedControlOutput FlightControlComputer::currentIntegratedOutputUnlocked(T
 // Process pilot inputs and integrate with autopilot commands (public API with locking)
 ControlCommands FlightControlComputer::integrateControlInputs(const AircraftState&) {
     std::unique_lock<std::mutex> lock(data_mutex_);
+    synchronizeDirectorAuthorityUnlocked();
     const auto result = integrateControlInputsInternal(autopilot_commands_);
     const auto pilot = integrated_output_.pilot_contribution;
     const auto automatic = integrated_output_.autopilot_contribution;
@@ -6932,27 +7023,41 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     AP_REQUIREMENT_TRACE("FR-FCC-07", "Maintain control surface commands within defined limits");
 
     const auto integration_start = std::chrono::steady_clock::now();
-    if (!pilotInputCurrentUnlocked(integration_start)) {
-        if (integrated_output_.pilot_contribution > 0.0) {
-            pilot_input_metrics_.at("pilot_weight") = 0.0;
-            pilot_input_metrics_.at("autopilot_weight") = 1.0;
-        }
-        integrated_output_ = {voted_commands, 0.0, 1.0, true, false, false,
-                              PilotInputIntegrationMode::AUTOPILOT_ONLY, integration_start};
+    const bool manual_authority_required = manualAuthorityRequiredUnlocked();
+    const auto available = availablePilotAxesUnlocked(integration_start);
+    integrated_surface_command_authority_generation_ =
+        surface_command_authority_generation_.load(std::memory_order_acquire);
+    integrated_output_requires_fresh_pilot_input_ = false;
+    const ControlCommands safe_manual_commands =
+        manual_authority_required && !available.all() && control_surface_mixer_
+            ? control_surface_mixer_->convertSafeStateCommands(safe_state_behavior_.commands)
+            : ControlCommands{};
+    const auto& missing_axis_commands = manual_authority_required
+        ? safe_manual_commands : voted_commands;
+    if (available.none()) {
+        const auto mode = manual_authority_required
+            ? PilotInputIntegrationMode::PILOT_ONLY
+            : PilotInputIntegrationMode::AUTOPILOT_ONLY;
+        const auto commands = voted_commands.valid ? missing_axis_commands : ControlCommands{};
+        const double autopilot_weight = !manual_authority_required && voted_commands.valid ? 1.0 : 0.0;
+        integrated_output_ = {commands, 0.0, autopilot_weight, true, false, false,
+                              mode, integration_start};
         oldest_integrated_pilot_input_ = {};
-        return voted_commands;
+        return commands;
     }
     ControlCommands result;
 
-    // A disconnect takes effect independently of override updates. Keep the
-    // configured blend for the next engagement.
-    const bool disengaged = current_mode_ == AutopilotMode::NONE ||
-                            (afdm_mode_status_valid_ && !afdm_autopilot_engaged_);
+    // Allow an active transition to finish, then make pilot takeover authoritative.
     const bool transferring_to_pilot = !afdm_communication_loss_.latched &&
         pilot_input_state_.override_active &&
         pilot_input_state_.transition_in_progress && voted_commands.valid &&
-        pilot_input_state_.integration_mode == PilotInputIntegrationMode::BLENDED;
-    const auto mode = disengaged && !transferring_to_pilot
+        pilot_input_state_.integration_mode == PilotInputIntegrationMode::BLENDED &&
+        pilot_input_state_.transition_progress < 1.0;
+    const bool stability_mode_engaged =
+        pilot_input_state_.integration_mode == PilotInputIntegrationMode::PILOT_WITH_STABILITY &&
+        voted_commands.valid && automaticControlEngagedUnlocked() && !pilot_input_state_.override_active;
+    const auto mode = manual_authority_required && !transferring_to_pilot &&
+                      !stability_mode_engaged
         ? PilotInputIntegrationMode::PILOT_ONLY : pilot_input_state_.integration_mode;
     double pilot_weight = 0.0;
     double autopilot_weight = 1.0;
@@ -6988,20 +7093,32 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
             break;
     }
 
-    // Blend only observed axes. An absent axis must keep the unmodified vote.
+    // Blend fresh observations and select the proper fallback for each absent axis.
     oldest_integrated_pilot_input_ = {};
     bool limits_applied = false;
+    bool all_axes_resolved = true;
     const auto blend = [&](PilotInputSample::Axis axis, double minimum, double maximum) {
         const auto field = PilotInputSample::axes[axis];
-        const auto received = pilot_input_state_.received_at[axis];
-        if (!PilotInputSample::fresh(received, integration_start, pilotInputAgeLimit())) {
-            return voted_commands.valid ? voted_commands.*field : 0.0;
+        if (!available[axis]) {
+            if (missing_axis_commands.valid) return missing_axis_commands.*field;
+            all_axes_resolved = false;
+            return 0.0;
         }
+        const auto received = pilot_input_state_.received_at[axis];
         if (oldest_integrated_pilot_input_ == TimePoint{} || received < oldest_integrated_pilot_input_) {
             oldest_integrated_pilot_input_ = received;
         }
-        const double value = pilot_weight * (pilot_input_state_.processed_inputs.*field) +
-                             autopilot_weight * (voted_commands.*field);
+        double value = 0.0;
+        if (pilot_weight != 0.0) {
+            value += pilot_weight * (pilot_input_state_.processed_inputs.*field);
+        }
+        if (autopilot_weight != 0.0) {
+            if (!voted_commands.valid) {
+                all_axes_resolved = false;
+                return 0.0;
+            }
+            value += autopilot_weight * (voted_commands.*field);
+        }
         const double limited = std::clamp(value, minimum, maximum);
         limits_applied = limits_applied || limited != value;
         return limited;
@@ -7014,7 +7131,7 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     result.aileron = blend(PilotInputSample::AILERON, -roll_authority, roll_authority);
     result.rudder = blend(PilotInputSample::RUDDER, -1.0, 1.0);
     result.throttle = blend(PilotInputSample::THROTTLE, 0.0, 1.0);
-    result.valid = autopilot_weight == 0.0 || voted_commands.valid;
+    result.valid = all_axes_resolved;
     if (!result.valid) {
         result = ControlCommands{};
     }
@@ -7028,6 +7145,9 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
     integrated_output_.authority_limited_applied = limits_applied;
     integrated_output_.mode_used = mode;
     integrated_output_.timestamp = integration_start;
+    integrated_output_requires_fresh_pilot_input_ =
+        oldest_integrated_pilot_input_ != TimePoint{} &&
+        (manual_authority_required || pilot_weight > 0.0);
 
     // Update metrics
     auto integration_end = std::chrono::steady_clock::now();
@@ -7035,8 +7155,6 @@ ControlCommands FlightControlComputer::integrateControlInputsInternal(
         integration_end - integration_start).count();
 
     pilot_input_metrics_["integration_time_ms"] = integration_time_ms;
-    pilot_input_metrics_["pilot_weight"] = pilot_weight;
-    pilot_input_metrics_["autopilot_weight"] = autopilot_weight;
     pilot_input_metrics_["limits_applied"] = limits_applied ? 1.0 : 0.0;
     pilot_input_metrics_["integration_count"]++;
 
@@ -7062,11 +7180,21 @@ void FlightControlComputer::setPilotOverrideCallback(
 std::map<std::string, double> FlightControlComputer::getPilotInputIntegrationMetrics() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
     auto metrics = pilot_input_metrics_;
-    if (integrated_output_.pilot_contribution > 0.0 &&
-        !currentIntegratedOutputUnlocked(std::chrono::steady_clock::now()).commands.valid) {
-        metrics["pilot_weight"] = 0.0;
-        metrics["autopilot_weight"] = 0.0;
-    }
+    const auto now = std::chrono::steady_clock::now();
+    const auto output = currentIntegratedOutputUnlocked(now);
+    const auto available_axes = availablePilotAxesUnlocked(now);
+    const bool manual_authority_required = manualAuthorityRequiredUnlocked();
+    metrics["pilot_weight"] = output.commands.valid ? output.pilot_contribution : 0.0;
+    metrics["autopilot_weight"] = output.commands.valid ? output.autopilot_contribution : 0.0;
+    metrics["manual_authority_required"] = manual_authority_required ? 1.0 : 0.0;
+    metrics["manual_input_degraded"] =
+        manual_authority_required && !available_axes.all() ? 1.0 : 0.0;
+    metrics["pilot_input_lost"] =
+        manual_authority_required && available_axes.none() ? 1.0 : 0.0;
+    metrics["pilot_axis_elevator_available"] = available_axes[PilotInputSample::ELEVATOR] ? 1.0 : 0.0;
+    metrics["pilot_axis_aileron_available"] = available_axes[PilotInputSample::AILERON] ? 1.0 : 0.0;
+    metrics["pilot_axis_rudder_available"] = available_axes[PilotInputSample::RUDDER] ? 1.0 : 0.0;
+    metrics["pilot_axis_throttle_available"] = available_axes[PilotInputSample::THROTTLE] ? 1.0 : 0.0;
     return metrics;
 }
 
@@ -7111,6 +7239,20 @@ std::string FlightControlComputer::generatePilotInputIntegrationReport() const {
     report << "   Current Mode: " << (output.commands.valid ? mode_str : "UNAVAILABLE") << "\n";
     report << "   Override Active: " << (pilot_input_state_.override_active ? "YES" : "NO") << "\n";
     report << "   Transition Progress: " << (pilot_input_state_.transition_progress * 100.0) << "%\n\n";
+    const auto available_axes = availablePilotAxesUnlocked(now);
+    const bool manual_authority_required = manualAuthorityRequiredUnlocked();
+    const bool manual_input_degraded = manual_authority_required && !available_axes.all();
+    report << "   Manual Authority Required: " << (manual_authority_required ? "YES" : "NO") << "\n";
+    report << "   Manual Input Availability: "
+           << (!manual_authority_required ? "NOT REQUIRED" :
+               (manual_input_degraded ? (available_axes.none() ? "LOST" : "DEGRADED") : "AVAILABLE"))
+           << "\n";
+    report << "   Pilot Axes Available: elevator="
+           << (available_axes[PilotInputSample::ELEVATOR] ? "YES" : "NO")
+           << ", aileron=" << (available_axes[PilotInputSample::AILERON] ? "YES" : "NO")
+           << ", rudder=" << (available_axes[PilotInputSample::RUDDER] ? "YES" : "NO")
+           << ", throttle=" << (available_axes[PilotInputSample::THROTTLE] ? "YES" : "NO")
+           << "\n\n";
 
     report << "2. INPUT PROCESSING METRICS\n";
     report << "   ------------------------\n";
