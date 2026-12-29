@@ -8,6 +8,7 @@
 #include "arinc429_ins_gps_labels.h"
 #include "arinc_429_interface.h"
 #include "avionics_bus_manager.h"
+#include "aircraft_state_publisher.h"
 #include "data_fusion.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
@@ -28,6 +29,8 @@
 #include <future>
 #include <limits>
 #include <optional>
+#include <sstream>
+#include <utility>
 
 using namespace avionics;
 using namespace testing;
@@ -1991,6 +1994,557 @@ TEST_F(ARINC429SensorInputAdapterTest,
                   runtime_config.secondary_aoa_sensor_id);
         ASSERT_NO_FATAL_FAILURE(assert_surface_continuity(
             baseline_surfaces, fcc->getCurrentSurfaceDeflections()));
+        EXPECT_EQ(adapter->stopReception(), StatusCode::OK);
+        EXPECT_EQ(fcc->stop(), StatusCode::OK);
+        EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
+        EXPECT_EQ(primary->shutdown(), StatusCode::OK);
+        EXPECT_EQ(secondary->shutdown(), StatusCode::OK);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(run_order(false));
+    ASSERT_NO_FATAL_FAILURE(run_order(true));
+}
+
+TEST_F(ARINC429SensorInputAdapterTest,
+       ScheduledFusionRejectsCompoundSensorFaultsAcrossChannelOrders) {
+    RecordProperty("requirements",
+                   "FR-SIF-01 FR-SIF-02 FR-SIF-03 FR-SIF-04 FR-SIF-05 FR-SIF-06 FR-SIF-07 FR-SIF-08 VR-SIF-01 SR-SIF-06 DR-SIF-01 DR-SIF-02 SR-FCC-03 SR-FCC-04 SR-FCC-05 SR-FCC-06 SR-FCC-07 FR-FCC-02");
+    using namespace std::chrono_literals;
+
+    struct CycleResult {
+        StatusCode fusion_status{StatusCode::ERROR_GENERAL};
+        std::optional<ap::AircraftStatePublication> publication;
+        ARINC429SensorInputAdapter::ValidatedAcquisition acquisition;
+        std::vector<ap::DataFusionManager::SensorChannelInput> inputs;
+    };
+
+    const auto run_order = [&](bool secondary_first) {
+        ap::ApplicationRuntimeConfiguration runtime_config(ap::AircraftConfiguration{});
+        runtime_config.primary_sensor_bus = "fault_primary_bus";
+        runtime_config.secondary_sensor_bus = "fault_secondary_bus";
+        runtime_config.primary_aoa_sensor_id = "fault_primary_probe";
+        runtime_config.secondary_aoa_sensor_id = "fault_secondary_probe";
+
+        auto sensor_interface = std::make_shared<ap::SensorInterface>();
+        ASSERT_EQ(ap::registerApplicationBusSensors(
+                      *sensor_interface, runtime_config.primary_sensor_bus,
+                      runtime_config.secondary_sensor_bus,
+                      runtime_config.primary_aoa_sensor_id,
+                      runtime_config.secondary_aoa_sensor_id),
+                  StatusCode::OK);
+        ASSERT_EQ(sensor_interface->initialize(), StatusCode::OK);
+
+        const std::vector<std::string> channel_sources = secondary_first
+            ? std::vector<std::string>{runtime_config.secondary_sensor_bus,
+                                       runtime_config.primary_sensor_bus}
+            : std::vector<std::string>{runtime_config.primary_sensor_bus,
+                                       runtime_config.secondary_sensor_bus};
+        ARINC429SensorInputAdapter::Config adapter_config;
+        adapter_config.authoritative_source_priority = channel_sources;
+        adapter_config.stale_data_timeout = 100ms;
+        auto adapter = std::make_unique<ARINC429SensorInputAdapter>(adapter_config);
+        auto fcc = std::make_shared<FlightControlComputer>(50.0);
+        ASSERT_EQ(adapter->initialize(), StatusCode::OK);
+        ASSERT_EQ(adapter->connectSensorInterface(sensor_interface), StatusCode::OK);
+        ASSERT_EQ(adapter->connectFCC(
+                      fcc, ARINC429SensorInputAdapter::FCCConnection::SCHEDULED_FUSION),
+                  StatusCode::OK);
+
+        auto provider = ap::createSimulationFCCHardwareConfigurationProvider();
+        ASSERT_NE(provider, nullptr);
+        std::vector<ap::FCCHardwareConfig> channel_configs;
+        ASSERT_EQ(provider->createChannels(
+                      runtime_config.aircraft, runtime_config.fcc_update_rate_hz,
+                      channel_sources, channel_configs),
+                  StatusCode::OK);
+        ASSERT_EQ(channel_configs.size(), 2U);
+        auto architecture = std::make_shared<ap::MultiFCCHardwareArchitecture>(
+            2, ap::FCCHardwareExecutionMode::SIMULATION);
+        ASSERT_EQ(architecture->initialize(channel_configs), StatusCode::OK);
+        ASSERT_EQ(fcc->setMultiFCCHardwareArchitecture(architecture), StatusCode::OK);
+        ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
+        auto protection = std::make_shared<ap::StandardFEP>(runtime_config.aircraft);
+        ASSERT_EQ(protection->initialize(), StatusCode::OK);
+        protection->setRedundantMonitoringEnabled(true);
+        ASSERT_TRUE(protection->isRedundantMonitoringAvailable());
+        fcc->setFEP(protection);
+        ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+        ASSERT_EQ(fcc->setMode(ap::AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+        fcc->setTargets(12000.0, 90.0);
+
+        ARINC429Interface::Config bus_config;
+        bus_config.data_rate = ARINC429DataRate::HIGH_SPEED;
+        bus_config.port_name = runtime_config.primary_sensor_bus;
+        auto primary = std::make_shared<ARINC429Interface>(bus_config);
+        ASSERT_EQ(primary->initialize(), StatusCode::OK);
+        bus_config.port_name = runtime_config.secondary_sensor_bus;
+        auto secondary = std::make_shared<ARINC429Interface>(bus_config);
+        ASSERT_EQ(secondary->initialize(), StatusCode::OK);
+        ASSERT_EQ(adapter->connectARINC429Interface(
+                      runtime_config.primary_sensor_bus, primary), StatusCode::OK);
+        ASSERT_EQ(adapter->connectARINC429Interface(
+                      runtime_config.secondary_sensor_bus, secondary), StatusCode::OK);
+        ASSERT_EQ(adapter->startReception(), StatusCode::OK);
+
+        ap::DataFusionManager fusion;
+        ASSERT_EQ(fusion.initialize(), StatusCode::OK);
+
+        const auto transmit_airspeed = [](
+                const std::shared_ptr<ARINC429Interface>& bus,
+                double airspeed,
+                ARINC429SSM status = ARINC429SSM::NORMAL_OPERATION) {
+            ARINC429Word word = arinc429_utils::encodeAirspeed(airspeed);
+            word.setSSM(static_cast<uint8_t>(status));
+            word.calculateParity();
+            word.timestamp = std::chrono::steady_clock::now();
+            const StatusCode result = bus->transmitWord(word);
+            return std::pair<StatusCode, ap::TimePoint>{result, word.timestamp};
+        };
+
+        const auto transmit_frame = [&](
+                const std::shared_ptr<ARINC429Interface>& bus,
+                double airspeed,
+                bool include_airspeed) {
+            if (include_airspeed) {
+                EXPECT_EQ(transmit_airspeed(bus, airspeed).first, StatusCode::OK);
+            }
+            EXPECT_EQ(bus->transmitAltitude(12000.0), StatusCode::OK);
+            EXPECT_EQ(bus->transmitAttitude(2.0, 1.0, 90.0), StatusCode::OK);
+            EXPECT_EQ(bus->transmitAngleOfAttack(5.0), StatusCode::OK);
+            for (const auto label : {ARINC429Label::PITCH_RATE,
+                                     ARINC429Label::ROLL_RATE,
+                                     ARINC429Label::YAW_RATE}) {
+                EXPECT_EQ(bus->transmitLabel(
+                              label, ARINC429Interface::encodeFloatToARINC429(0.0F)),
+                          StatusCode::OK);
+            }
+        };
+
+        std::size_t frame_counter = 0;
+        auto next_frame_release = std::chrono::steady_clock::now();
+        const auto publish_cycle = [&](std::optional<double> primary_airspeed,
+                                       std::chrono::steady_clock::time_point deadline) {
+            CycleResult result;
+            while (std::chrono::steady_clock::now() < deadline) {
+                // Use a fixed release clock so host wakeup jitter does not accumulate.
+                std::this_thread::sleep_until(std::min(next_frame_release, deadline));
+                const auto released = std::chrono::steady_clock::now();
+                if (released >= deadline) break;
+                do {
+                    next_frame_release += ARINC429SensorInputAdapter::MAX_UPDATE_PERIOD;
+                } while (next_frame_release <= released);
+                const double nominal_airspeed =
+                    215.0 + 0.1 * static_cast<double>(frame_counter++ % 3U);
+                transmit_frame(primary, primary_airspeed.value_or(nominal_airspeed),
+                               primary_airspeed.has_value());
+                transmit_frame(secondary, nominal_airspeed, true);
+                std::this_thread::sleep_for(3ms);
+                result.acquisition = adapter->acquireForFusion();
+                if (!result.acquisition || result.acquisition->size() != 2U) continue;
+                if ((*result.acquisition)[0].fusion_metadata.source_id != channel_sources[0] ||
+                    (*result.acquisition)[1].fusion_metadata.source_id != channel_sources[1]) {
+                    ADD_FAILURE() << "The acquired sensor channels changed their configured order";
+                    return result;
+                }
+
+                auto inputs = ap::collectIndependentFusionInputs(
+                    runtime_config, result.acquisition);
+                if (inputs.size() != 2U ||
+                    inputs[0].source_id != runtime_config.primary_sensor_bus ||
+                    inputs[1].source_id != runtime_config.secondary_sensor_bus ||
+                    !inputs[1].valid) {
+                    continue;
+                }
+                result.inputs = inputs;
+                result.fusion_status = fusion.updateWithIndependentSources(inputs);
+                if (result.fusion_status != StatusCode::OK) continue;
+                result.publication = fusion.getLatestPublishedState();
+                if (!result.publication) continue;
+                const StatusCode fcc_status = adapter->updateFCCWithPublishedState(
+                    *result.publication, result.acquisition);
+                if (fcc_status != StatusCode::OK) {
+                    ADD_FAILURE() << "The FCC rejected a current fused publication with status "
+                                  << static_cast<int>(fcc_status);
+                    result.publication.reset();
+                    result.fusion_status = fcc_status;
+                    continue;
+                }
+                return result;
+            }
+            return result;
+        };
+
+        const auto drive_until_delivery = [&](
+                uint32_t channel_mask,
+                uint64_t after_cycle,
+                ap::TimePoint minimum_sample_time,
+                std::optional<double> primary_airspeed,
+                std::chrono::steady_clock::time_point deadline)
+            -> std::optional<ap::FCCActuatorDelivery> {
+            ap::TimePoint latest_sample_time{};
+            while (std::chrono::steady_clock::now() < deadline) {
+                auto cycle = publish_cycle(
+                    primary_airspeed,
+                    std::min(deadline, std::chrono::steady_clock::now() + 40ms));
+                if (cycle.publication) {
+                    latest_sample_time = cycle.publication->state.oldest_contributing_sample;
+                }
+                const auto delivery = fcc->getActuatorDelivery();
+                if (delivery.source == ap::FCCActuatorSource::CHANNEL_VOTE &&
+                    delivery.channel_mask == channel_mask &&
+                    delivery.cycle_id > after_cycle &&
+                    delivery.sample_time >= minimum_sample_time &&
+                    delivery.sample_time <= delivery.accepted_at &&
+                    delivery.accepted_at - delivery.sample_time < 50ms) {
+                    EXPECT_FALSE(fcc->isInSafeState())
+                        << "FCC entered safe state during an accepted channel vote";
+                    return delivery;
+                }
+            }
+            const auto delivery = fcc->getActuatorDelivery();
+            ADD_FAILURE() << "Actuator vote timeout, expected mask " << channel_mask
+                          << ", actual mask " << delivery.channel_mask
+                          << ", expected sample time "
+                          << std::chrono::duration<double, std::milli>(
+                                 latest_sample_time.time_since_epoch()).count()
+                          << " ms, minimum sample time "
+                          << std::chrono::duration<double, std::milli>(
+                                 minimum_sample_time.time_since_epoch()).count()
+                          << " ms, actual sample time "
+                          << std::chrono::duration<double, std::milli>(
+                                 delivery.sample_time.time_since_epoch()).count()
+                          << " ms, cycle " << delivery.cycle_id;
+            return std::nullopt;
+        };
+
+        const auto find_bus_status = [&](const std::string& source_id)
+            -> std::optional<ap::SensorInterface::SensorSourceRuntimeStatus> {
+            const auto snapshot = sensor_interface->getSensorConnectivitySnapshot();
+            const auto source = std::find_if(
+                snapshot.sources.begin(), snapshot.sources.end(),
+                [&](const auto& candidate) {
+                    return candidate.interface_name == source_id &&
+                           candidate.kind == ap::SensorInterface::SensorSourceKind::BUS &&
+                           candidate.type == ap::SensorInterface::SensorSourceType::AIR_DATA;
+                });
+            if (source == snapshot.sources.end()) return std::nullopt;
+            return *source;
+        };
+
+        const auto describe_stale_cycle = [&](
+                const CycleResult& cycle,
+                const std::optional<ap::SensorInterface::SensorSourceRuntimeStatus>& status) {
+            std::ostringstream details;
+            const auto now = std::chrono::steady_clock::now();
+            details << "fusion status " << static_cast<int>(cycle.fusion_status)
+                    << ", acquisition count "
+                    << (cycle.acquisition ? cycle.acquisition->size() : 0U);
+            if (cycle.acquisition) {
+                for (const auto& sample : *cycle.acquisition) {
+                    details << ", acquisition source " << sample.fusion_metadata.source_id
+                            << " valid " << sample.fusion_metadata.valid
+                            << " age ms "
+                            << std::chrono::duration<double, std::milli>(now - sample.timestamp).count()
+                            << " oldest age ms "
+                            << std::chrono::duration<double, std::milli>(
+                                   now - ap::AircraftStatePublisher::oldestContributingSample(sample)).count();
+                }
+            }
+            details << ", input count " << cycle.inputs.size();
+            for (const auto& input : cycle.inputs) {
+                details << ", input source " << input.source_id
+                        << " valid " << input.valid
+                        << " age ms "
+                        << std::chrono::duration<double, std::milli>(
+                               now - input.sensor_data.timestamp).count()
+                        << " oldest age ms "
+                        << std::chrono::duration<double, std::milli>(
+                               now - ap::AircraftStatePublisher::oldestContributingSample(
+                                        input.sensor_data)).count();
+            }
+            if (status) {
+                details << ", runtime source " << status->source_id
+                        << " interface " << status->interface_name
+                        << " fresh " << status->fresh
+                        << " valid " << status->valid
+                        << " airspeed fresh " << status->airspeed_fresh
+                        << " airspeed valid " << status->airspeed_valid
+                        << " timeout ms " << status->freshness_timeout.count()
+                        << " update age ms "
+                        << std::chrono::duration<double, std::milli>(now - status->last_update).count()
+                        << " airspeed age ms "
+                        << std::chrono::duration<double, std::milli>(
+                               now - status->airspeed_last_update).count();
+            }
+            if (cycle.publication) {
+                details << ", contributors";
+                for (const auto& source : cycle.publication->metadata.contributing_sources) {
+                    details << " " << source;
+                }
+                details << ", rejected";
+                for (const auto& source : cycle.publication->metadata.rejected_sources) {
+                    details << " " << source;
+                }
+            }
+            return details.str();
+        };
+
+        const auto maximum_surface_delta = [](
+                const ap::ControlSurfaceDeflections& reference,
+                const ap::ControlSurfaceDeflections& current) {
+            const std::array<double, 13> reference_values = {
+                reference.elevator_left, reference.elevator_right,
+                reference.horizontal_stabilizer, reference.aileron_left,
+                reference.aileron_right, reference.rudder_upper,
+                reference.rudder_lower, reference.spoiler_left,
+                reference.spoiler_right, reference.elevon_left,
+                reference.elevon_right, reference.flaperon_left,
+                reference.flaperon_right};
+            const std::array<double, 13> current_values = {
+                current.elevator_left, current.elevator_right,
+                current.horizontal_stabilizer, current.aileron_left,
+                current.aileron_right, current.rudder_upper,
+                current.rudder_lower, current.spoiler_left,
+                current.spoiler_right, current.elevon_left,
+                current.elevon_right, current.flaperon_left,
+                current.flaperon_right};
+            double maximum = 0.0;
+            for (std::size_t index = 0; index < reference_values.size(); ++index) {
+                maximum = std::max(maximum,
+                                   std::abs(current_values[index] - reference_values[index]));
+            }
+            return maximum;
+        };
+
+        auto initial = publish_cycle(
+            215.0, std::chrono::steady_clock::now() + 1s);
+        ASSERT_TRUE(initial.publication);
+        ASSERT_EQ(initial.publication->metadata.contributing_sources.size(), 2U);
+        ASSERT_EQ(architecture->startAll(), StatusCode::OK);
+        ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+        const uint64_t before_dual_cycle = fcc->getActuatorDelivery().cycle_id;
+        auto dual = publish_cycle(
+            215.0, std::chrono::steady_clock::now() + 1s);
+        ASSERT_TRUE(dual.publication);
+        ASSERT_EQ(dual.publication->metadata.contributing_sources.size(), 2U);
+        EXPECT_LT(std::chrono::steady_clock::now() -
+                      dual.publication->state.oldest_contributing_sample,
+                  50ms);
+        auto dual_delivery = drive_until_delivery(
+            0x03U, before_dual_cycle,
+            dual.publication->state.oldest_contributing_sample, 215.0,
+            std::chrono::steady_clock::now() + 500ms);
+        ASSERT_TRUE(dual_delivery);
+        const auto baseline_surfaces = fcc->getCurrentSurfaceDeflections();
+        ASSERT_NE(baseline_surfaces.timestamp, ap::TimePoint{});
+
+        const std::size_t secondary_channel_index = secondary_first ? 0U : 1U;
+        const uint32_t secondary_channel_mask = uint32_t{1} << secondary_channel_index;
+        const auto airspeed_fault_started = std::chrono::steady_clock::now();
+        const auto failures_before_functional_test =
+            adapter->getLabelStatistics(ARINC429Label::COMPUTED_AIRSPEED)
+                .ssm_failures.load();
+        const auto functional_test = transmit_airspeed(
+            primary, 285.0, ARINC429SSM::FUNCTIONAL_TEST);
+        ASSERT_EQ(functional_test.first, StatusCode::OK);
+
+        bool stale_source_detected = false;
+        std::optional<ap::AircraftStatePublication> stale_publication;
+        std::chrono::steady_clock::duration stale_detection_time{};
+        std::optional<ap::SensorInterface::SensorSourceRuntimeStatus> misleading_status;
+        std::optional<SensorData> stale_primary_sample;
+        CycleResult last_stale_cycle;
+        std::chrono::steady_clock::duration last_primary_sample_age{};
+        std::chrono::steady_clock::duration last_primary_oldest_age{};
+        const auto stale_deadline = airspeed_fault_started + 100ms;
+        while (std::chrono::steady_clock::now() < stale_deadline) {
+            auto cycle = publish_cycle(
+                std::nullopt, std::chrono::steady_clock::now() + 20ms);
+            last_stale_cycle = cycle;
+            misleading_status = find_bus_status(runtime_config.primary_sensor_bus);
+            stale_primary_sample = adapter->getValidatedSensorDataForSource(
+                runtime_config.primary_sensor_bus);
+            if (!cycle.publication || !stale_primary_sample) continue;
+            const auto sample_age = std::chrono::steady_clock::now() -
+                                    stale_primary_sample->timestamp;
+            last_primary_sample_age = sample_age;
+            last_primary_oldest_age = std::chrono::steady_clock::now() -
+                ap::AircraftStatePublisher::oldestContributingSample(*stale_primary_sample);
+            if (sample_age <= 50ms) continue;
+            if (!misleading_status || !misleading_status->fresh ||
+                !misleading_status->airspeed_fresh ||
+                cycle.publication->metadata.contributing_sources !=
+                    std::vector<std::string>{runtime_config.secondary_sensor_bus}) {
+                continue;
+            }
+            stale_publication = cycle.publication;
+            stale_detection_time = std::chrono::steady_clock::now() - airspeed_fault_started;
+            stale_source_detected = true;
+            break;
+        }
+        ASSERT_TRUE(stale_source_detected)
+            << "sample age ms "
+            << std::chrono::duration<double, std::milli>(last_primary_sample_age).count()
+            << ", oldest sample age ms "
+            << std::chrono::duration<double, std::milli>(last_primary_oldest_age).count()
+            << ", " << describe_stale_cycle(last_stale_cycle, misleading_status);
+        EXPECT_LE(stale_detection_time, 100ms);
+        ASSERT_TRUE(stale_primary_sample);
+        EXPECT_TRUE(stale_primary_sample->airspeed_valid);
+        EXPECT_TRUE(stale_primary_sample->altitude_valid);
+        EXPECT_GT(std::chrono::steady_clock::now() - stale_primary_sample->timestamp, 50ms);
+        ASSERT_TRUE(misleading_status);
+        EXPECT_TRUE(misleading_status->fresh);
+        EXPECT_TRUE(misleading_status->airspeed_fresh);
+        EXPECT_TRUE(misleading_status->airspeed_valid);
+        EXPECT_EQ(misleading_status->freshness_timeout, 100ms);
+        EXPECT_LT(misleading_status->airspeed_last_update, functional_test.second);
+        EXPECT_GT(std::chrono::steady_clock::now() -
+                      misleading_status->airspeed_last_update,
+                  50ms);
+        EXPECT_LT(std::chrono::steady_clock::now() -
+                      misleading_status->airspeed_last_update,
+                  100ms);
+        EXPECT_NE(std::find(stale_publication->metadata.rejected_sources.begin(),
+                            stale_publication->metadata.rejected_sources.end(),
+                            runtime_config.primary_sensor_bus),
+                  stale_publication->metadata.rejected_sources.end());
+        EXPECT_EQ(ap::AircraftStatePublisher::validateControlSource(
+                      *stale_primary_sample, runtime_config.primary_sensor_bus,
+                      std::chrono::steady_clock::now()),
+                  StatusCode::ERROR_TIMING_VIOLATION);
+        EXPECT_EQ(adapter->getLabelStatistics(ARINC429Label::COMPUTED_AIRSPEED)
+                      .ssm_failures.load(),
+                  failures_before_functional_test + 1U);
+
+        auto stale_delivery = drive_until_delivery(
+            secondary_channel_mask, dual_delivery->cycle_id,
+            stale_publication->state.oldest_contributing_sample, std::nullopt,
+            airspeed_fault_started + 200ms);
+        ASSERT_TRUE(stale_delivery);
+        EXPECT_LE(stale_delivery->accepted_at - airspeed_fault_started, 200ms);
+        EXPECT_LE(maximum_surface_delta(
+                      baseline_surfaces, fcc->getCurrentSurfaceDeflections()),
+                  2.0);
+
+        bool partial_label_expired = false;
+        const auto expiry_deadline = airspeed_fault_started + 180ms;
+        while (std::chrono::steady_clock::now() < expiry_deadline) {
+            auto cycle = publish_cycle(
+                std::nullopt, std::chrono::steady_clock::now() + 20ms);
+            if (!cycle.publication) continue;
+            const auto status = find_bus_status(runtime_config.primary_sensor_bus);
+            if (status && !status->fresh && !status->airspeed_fresh) {
+                partial_label_expired = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(partial_label_expired);
+
+        std::optional<ap::AircraftStatePublication> recovered_publication;
+        uint64_t before_recovery_vote = fcc->getActuatorDelivery().cycle_id;
+        const auto recovery_deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < recovery_deadline) {
+            before_recovery_vote = fcc->getActuatorDelivery().cycle_id;
+            auto cycle = publish_cycle(
+                215.0, std::chrono::steady_clock::now() + 100ms);
+            if (cycle.publication &&
+                cycle.publication->metadata.contributing_sources.size() == 2U) {
+                recovered_publication = cycle.publication;
+                break;
+            }
+        }
+        ASSERT_TRUE(recovered_publication);
+        auto recovered_delivery = drive_until_delivery(
+            0x03U, before_recovery_vote,
+            recovered_publication->state.oldest_contributing_sample, 215.0,
+            std::chrono::steady_clock::now() + 500ms);
+        ASSERT_TRUE(recovered_delivery);
+        EXPECT_LE(maximum_surface_delta(
+                      baseline_surfaces, fcc->getCurrentSurfaceDeflections()),
+                  2.0);
+
+        const uint64_t before_discrepancy_delivery = recovered_delivery->cycle_id;
+        const auto discrepancy_started = std::chrono::steady_clock::now();
+        std::optional<ap::AircraftStatePublication> isolated_publication;
+        CycleResult last_conflict_cycle;
+        const auto discrepancy_deadline = discrepancy_started + 100ms;
+        while (std::chrono::steady_clock::now() < discrepancy_deadline) {
+            auto cycle = publish_cycle(
+                250.0, std::chrono::steady_clock::now() + 20ms);
+            last_conflict_cycle = cycle;
+            if (!cycle.publication) continue;
+            const auto& contributors = cycle.publication->metadata.contributing_sources;
+            if (contributors == std::vector<std::string>{runtime_config.secondary_sensor_bus} &&
+                std::find(cycle.publication->metadata.rejected_sources.begin(),
+                          cycle.publication->metadata.rejected_sources.end(),
+                          runtime_config.primary_sensor_bus) !=
+                    cycle.publication->metadata.rejected_sources.end()) {
+                isolated_publication = cycle.publication;
+                break;
+            }
+        }
+        ASSERT_TRUE(isolated_publication);
+        const auto primary_conflict_input = std::find_if(
+            last_conflict_cycle.inputs.begin(), last_conflict_cycle.inputs.end(),
+            [&](const auto& input) {
+                return input.source_id == runtime_config.primary_sensor_bus;
+            });
+        const auto secondary_conflict_input = std::find_if(
+            last_conflict_cycle.inputs.begin(), last_conflict_cycle.inputs.end(),
+            [&](const auto& input) {
+                return input.source_id == runtime_config.secondary_sensor_bus;
+            });
+        ASSERT_NE(primary_conflict_input, last_conflict_cycle.inputs.end());
+        ASSERT_NE(secondary_conflict_input, last_conflict_cycle.inputs.end());
+        EXPECT_TRUE(primary_conflict_input->valid);
+        EXPECT_TRUE(secondary_conflict_input->valid);
+        EXPECT_NEAR(primary_conflict_input->sensor_data.state.airspeed, 250.0, 0.5);
+        EXPECT_NEAR(secondary_conflict_input->sensor_data.state.airspeed, 215.0, 0.5);
+        const auto discrepancy_detected_at = std::chrono::steady_clock::now();
+        EXPECT_LE(discrepancy_detected_at - discrepancy_started, 100ms);
+        auto isolated_delivery = drive_until_delivery(
+            secondary_channel_mask, before_discrepancy_delivery,
+            isolated_publication->state.oldest_contributing_sample, 250.0,
+            discrepancy_started + 200ms);
+        ASSERT_TRUE(isolated_delivery);
+        EXPECT_LE(isolated_delivery->accepted_at - discrepancy_started, 200ms);
+        SensorData surviving_channel_input;
+        uint64_t surviving_input_sequence = 0;
+        ASSERT_TRUE(architecture->getInstance(
+                        static_cast<int>(secondary_channel_index))->getLastSensorData(
+                            surviving_channel_input, surviving_input_sequence));
+        EXPECT_EQ(surviving_channel_input.fusion_metadata.source_id,
+                  runtime_config.secondary_sensor_bus);
+        EXPECT_EQ(isolated_delivery->channel_mask, secondary_channel_mask);
+        EXPECT_LE(maximum_surface_delta(
+                      baseline_surfaces, fcc->getCurrentSurfaceDeflections()),
+                  2.0);
+
+        std::optional<ap::AircraftStatePublication> conflict_recovery;
+        uint64_t before_recovered_vote = fcc->getActuatorDelivery().cycle_id;
+        const auto conflict_recovery_deadline = std::chrono::steady_clock::now() + 1s;
+        while (std::chrono::steady_clock::now() < conflict_recovery_deadline) {
+            before_recovered_vote = fcc->getActuatorDelivery().cycle_id;
+            auto cycle = publish_cycle(
+                215.0, std::chrono::steady_clock::now() + 100ms);
+            if (cycle.publication &&
+                cycle.publication->metadata.contributing_sources.size() == 2U) {
+                conflict_recovery = cycle.publication;
+                break;
+            }
+        }
+        ASSERT_TRUE(conflict_recovery);
+        auto recovered_dual_delivery = drive_until_delivery(
+            0x03U, before_recovered_vote,
+            conflict_recovery->state.oldest_contributing_sample, 215.0,
+            std::chrono::steady_clock::now() + 500ms);
+        ASSERT_TRUE(recovered_dual_delivery);
+        EXPECT_LE(maximum_surface_delta(
+                      baseline_surfaces, fcc->getCurrentSurfaceDeflections()),
+                  2.0);
+
         EXPECT_EQ(adapter->stopReception(), StatusCode::OK);
         EXPECT_EQ(fcc->stop(), StatusCode::OK);
         EXPECT_EQ(architecture->stopAll(), StatusCode::OK);

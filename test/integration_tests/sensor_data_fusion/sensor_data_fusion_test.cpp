@@ -25,9 +25,12 @@
 
 #include "../test_fixtures.h"
 #include "sensor_interface.h"
+#include "sensor_fusion_metadata.h"
 #include "data_fusion.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
+#include <array>
+#include <cmath>
 #include <memory>
 #include <thread>
 #include <chrono>
@@ -540,45 +543,73 @@ TEST_F(SensorDataFusionIntegrationTest, UpdateRateRequirements) {
  *              within specified tolerances of reference instrumentation
  * @requirement [PR-SIF-02] System shall maintain airspeed measurement accuracy of +/- 3 knots
  *
- * Verifies that the data fusion system meets the specified accuracy
- * tolerances for airspeed measurement per VR-SIF-03 acceptance criteria.
+ * Verifies that a shared airspeed bias is rejected using separate reference
+ * instrumentation even when the contributing sources agree.
  */
 TEST_F(SensorDataFusionIntegrationTest, AccuracyTolerances) {
-    // Requirement 3.2 specifies ±3 knots error in airspeed measurement
-    // We'll test this by creating sensors with known disagreement
-    
-    // First, add sensors with airspeed values that disagree by more than the tolerance
-    auto high_airspeed_sensor = std::make_unique<MockAirDataSensor>("High Airspeed", true);
-    high_airspeed_sensor->initialize();
-    high_airspeed_sensor->setAirspeed(255.0);  // 5 knots higher than nominal 250
-    
-    auto low_airspeed_sensor = std::make_unique<MockAirDataSensor>("Low Airspeed", true);
-    low_airspeed_sensor->initialize();
-    low_airspeed_sensor->setAirspeed(245.0);  // 5 knots lower than nominal 250
-    
-    // Add these to the sensor interface
-    ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(high_airspeed_sensor)), StatusCode::OK);
-    ASSERT_EQ(sensor_interface->addAirDataSensor(std::move(low_airspeed_sensor)), StatusCode::OK);
-    
-    // Update the sensor interface
-    ASSERT_EQ(sensor_interface->update(), StatusCode::OK);
-    
-    // Get the updated sensor data
-    SensorData updated_data = sensor_interface->getSensorData();
-    
-    // Update the data fusion
-    ASSERT_EQ(data_fusion->update(updated_data), StatusCode::OK);
-    
-    // Get the fused state
-    AircraftState fused_state = data_fusion->getFusedState();
-    
-    // The fused airspeed should be close to the average of all sensors
-    // We have 4 sensors: 2 at 250 knots, 1 at 255 knots, 1 at 245 knots
-    // So the average is 250 knots
-    
-    // Requirement 3.2: The system shall not exceed ±3 knots error in airspeed measurement
-    EXPECT_NEAR(fused_state.airspeed, 250.0, 3.0) 
-        << "Fused airspeed error exceeds ±3 knots requirement";
+    RecordProperty("requirements", "VR-SIF-03 PR-SIF-02");
+    const auto timestamp = std::chrono::steady_clock::now();
+    const auto make_input = [timestamp](const std::string& source_id) {
+        SensorData data;
+        data.airspeed_valid = true;
+        data.altitude_valid = true;
+        data.attitude_valid = true;
+        data.aoa_valid = true;
+        data.sideslip_valid = true;
+        data.rates_valid = true;
+        data.airspeed_knots = data.state.airspeed = 160.0;
+        data.altitude_ft = data.state.altitude = 10000.0;
+        data.aoa_deg = data.state.angle_of_attack = 3.0;
+        data.state.attitude.pitch = 2.5;
+        data.state.attitude.roll = 0.0;
+        data.state.attitude.yaw = 45.0;
+        data.attitude = data.state.attitude;
+        data.state.heading = 45.0;
+        data.state.nz = 1.0;
+        data.timestamp = data.state.timestamp = timestamp;
+        data.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+        data.state.origin = data.origin;
+        data.fusion_metadata.origin = data.origin;
+        prepareSensorFusionMetadata(data, source_id);
+        return data;
+    };
+
+    const auto make_channel = [&make_input](const std::string& source_id) {
+        DataFusionManager::SensorChannelInput channel;
+        channel.source_id = source_id;
+        channel.sensor_data = make_input(source_id);
+        channel.valid = true;
+        return channel;
+    };
+    auto primary = make_channel("PITOT_PRIMARY");
+    auto secondary = make_channel("PITOT_SECONDARY");
+
+    SensorData instrument = make_input("FLIGHT_TEST_REFERENCE");
+    instrument.airspeed_knots = instrument.state.airspeed = 150.0;
+    prepareSensorFusionMetadata(instrument, "FLIGHT_TEST_REFERENCE");
+    ASSERT_NE(primary.source_id, instrument.fusion_metadata.source_id);
+    ASSERT_NE(secondary.source_id, instrument.fusion_metadata.source_id);
+    ASSERT_EQ(primary.sensor_data.timestamp, instrument.timestamp);
+    ASSERT_EQ(secondary.sensor_data.timestamp, instrument.timestamp);
+
+    auto scenario_fusion = std::make_unique<DataFusionManager>();
+    ASSERT_EQ(StatusCode::OK,
+              scenario_fusion->addFilter(std::make_unique<KalmanFilter>()));
+    ASSERT_EQ(StatusCode::OK,
+              scenario_fusion->addFilter(std::make_unique<KalmanFilter>()));
+    ASSERT_EQ(StatusCode::OK, scenario_fusion->initialize());
+    EXPECT_EQ(StatusCode::ERROR_SENSOR_FAILURE,
+              scenario_fusion->updateWithIndependentSources(
+                  {primary, secondary}, &instrument));
+    EXPECT_TRUE(scenario_fusion->getCrossValidationMetrics().filters_consistent);
+
+    const auto accuracy = scenario_fusion->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(accuracy.status,
+              DataFusionManager::AirspeedAccuracyStatus::OUTSIDE_TOLERANCE);
+    ASSERT_TRUE(accuracy.absolute_error_knots.has_value());
+    EXPECT_DOUBLE_EQ(*accuracy.absolute_error_knots, 10.0);
+    EXPECT_EQ(accuracy.validation_count, 1U);
+    EXPECT_EQ(accuracy.violation_count, 1U);
 }
 
 /**

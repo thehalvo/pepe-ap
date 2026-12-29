@@ -1,5 +1,6 @@
 #include "application_fcc.h"
 
+#include "autopilot_flight_director.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "flight_control_computer.h"
 #include "hal/platform/platform_hal.h"
@@ -119,6 +120,15 @@ std::optional<ApplicationFCC> createApplicationFCC(
     }
     fcc->setHardwareRequiredAtStartup(!simulation);
     return result;
+}
+
+StatusCode registerApplicationDirectorWithFCC(
+    AutopilotFlightDirector& director,
+    const std::shared_ptr<FlightControlComputer>& fcc) {
+    if (!fcc) return StatusCode::ERROR_INVALID_PARAMETER;
+    const StatusCode source_status = director.setScheduledAircraftStateSource(fcc);
+    if (source_status != StatusCode::OK) return source_status;
+    return director.registerWithScheduler();
 }
 
 }

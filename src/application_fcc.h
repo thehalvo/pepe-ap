@@ -12,6 +12,7 @@
 
 namespace ap {
 
+class AutopilotFlightDirector;
 class FlightControlComputer;
 
 struct ApplicationFCC {
@@ -25,6 +26,12 @@ struct ApplicationFCC {
 // process layout. The caller retains responsibility for starting control.
 std::optional<ApplicationFCC> createApplicationFCC(
     const ApplicationRuntimeConfiguration& runtime_config);
+
+// Wire the application director to its FCC publication source and register
+// the director callbacks after the application producers are registered.
+StatusCode registerApplicationDirectorWithFCC(
+    AutopilotFlightDirector& director,
+    const std::shared_ptr<FlightControlComputer>& fcc);
 
 std::vector<DataFusionManager::SensorChannelInput> collectIndependentFusionInputs(
     const ApplicationRuntimeConfiguration& config,

@@ -1093,6 +1093,28 @@ TEST_F(DataFusionManagerTest, ReportsMissingAndStaleAccuracyReferencesWithoutBlo
     EXPECT_FALSE(accuracy.absolute_error_knots.has_value());
 }
 
+TEST_F(DataFusionManagerTest, InvalidAccuracyReferenceCannotEstablishCompliance) {
+    RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
+    const auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    auto primary = makeIndependentInput("PRIMARY", 3.0, timestamp);
+    auto secondary = makeIndependentInput("SECONDARY", 3.0, timestamp);
+    primary.sensor_data.state.airspeed = primary.sensor_data.airspeed_knots = 160.0;
+    secondary.sensor_data.state.airspeed = secondary.sensor_data.airspeed_knots = 160.0;
+    auto invalid_reference = makeIndependentInput(
+        "REFERENCE_INSTRUMENT", 3.0, timestamp).sensor_data;
+    invalid_reference.state.airspeed = invalid_reference.airspeed_knots = 150.0;
+    prepareSensorFusionMetadata(invalid_reference, "REFERENCE_INSTRUMENT");
+    invalid_reference.fusion_metadata.valid = false;
+
+    EXPECT_EQ(data_fusion_manager->updateWithIndependentSources(
+                  {primary, secondary}, &invalid_reference), StatusCode::OK);
+    EXPECT_TRUE(data_fusion_manager->getLatestPublishedState());
+    const auto accuracy = data_fusion_manager->getAirspeedAccuracyMetrics();
+    EXPECT_EQ(accuracy.status, DataFusionManager::AirspeedAccuracyStatus::INVALID_REFERENCE);
+    EXPECT_FALSE(accuracy.absolute_error_knots.has_value());
+    EXPECT_EQ(accuracy.validation_count, 0U);
+}
+
 TEST_F(DataFusionManagerTest, DoesNotUseReferenceFromAContributingSource) {
     RecordProperty("requirements", "PR-SIF-02 VR-SIF-03");
     const auto timestamp = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);

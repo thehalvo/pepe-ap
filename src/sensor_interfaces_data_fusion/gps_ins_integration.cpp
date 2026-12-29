@@ -117,6 +117,7 @@ public:
         
         // Mechanize INS equations
         INSMechanization::mechanize(nav_solution_, calibrated_imu, dt);
+        nav_solution_.timestamp = current_time;
         
         // Kalman filter prediction
         filter_.predict(calibrated_imu, nav_solution_, dt);
@@ -186,6 +187,7 @@ public:
         }
         last_gps_time_ = gps_timestamp;
         nav_solution_.timestamp = gps_timestamp;
+        nav_solution_.time_since_last_gps_s = 0.0;
         
         nav_solution_.num_satellites_used = valid_measurements.size();
         

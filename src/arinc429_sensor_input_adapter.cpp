@@ -2434,12 +2434,15 @@ ARINC429SensorInputAdapter::selectAuthoritativeSensorMappingLocked(
 
 ARINC429SensorInputAdapter::SensorDataMapping
 ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
-    const std::vector<std::string>& source_ids) const {
+    const std::vector<std::string>& source_ids,
+    std::chrono::milliseconds freshness_timeout) const {
     const auto now = std::chrono::steady_clock::now();
     const auto zero_time = std::chrono::steady_clock::time_point{};
-    const auto is_fresh_sample = [now, this](
+    const auto effective_timeout =
+        std::min(config_.stale_data_timeout, freshness_timeout);
+    const auto is_fresh_sample = [now, effective_timeout](
                                      std::chrono::steady_clock::time_point timestamp) {
-        return ap::isSensorSampleFresh(timestamp, now, config_.stale_data_timeout);
+        return ap::isSensorSampleFresh(timestamp, now, effective_timeout);
     };
     std::vector<const SensorDataMapping*> active_sources;
     active_sources.reserve(source_sensor_data_.size());
@@ -3203,14 +3206,14 @@ ARINC429SensorInputAdapter::fuseSensorMappingsLocked(
     }
 
     const auto full_velocity = [&](const SensorDataMapping& source) {
-        return hasHorizontalVelocity(source, now, config_.stale_data_timeout) &&
-               hasDownVelocity(source, now, config_.stale_data_timeout);
+        return hasHorizontalVelocity(source, now, effective_timeout) &&
+               hasDownVelocity(source, now, effective_timeout);
     };
     const bool any_full_velocity = std::any_of(active_sources.begin(), active_sources.end(),
         [&](const auto* source) { return full_velocity(*source); });
     const auto horizontal_velocity = [&](const SensorDataMapping& source) {
         return any_full_velocity ? full_velocity(source)
-                                 : hasHorizontalVelocity(source, now, config_.stale_data_timeout);
+                                 : hasHorizontalVelocity(source, now, effective_timeout);
     };
     const FusionValue north_velocity = fuse_scalar(
         [](const SensorDataMapping& source) { return source.north_velocity_from_arinc; },
@@ -3549,6 +3552,9 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
         }
 
         const auto now = std::chrono::steady_clock::now();
+        // Keep one 50 Hz release period in reserve for downstream validation.
+        const auto scheduled_control_input_age =
+            ap::AircraftStatePublisher::maximum_control_state_age - MAX_UPDATE_PERIOD;
         validated_source_samples.reserve(fcc_source_names.size());
         source_samples.reserve(fcc_source_names.size());
         for (const auto& source_id : fcc_source_names) {
@@ -3557,6 +3563,12 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
             if (source != source_sensor_data_.end()) {
                 validated_sample = getValidatedSensorDataForSourceLocked(
                     source_id, busAoAProbeId(registrations, source_id), source->second, now);
+            }
+            if (connection == FCCConnection::SCHEDULED_FUSION && validated_sample &&
+                !ap::isSensorSampleFresh(
+                    ap::AircraftStatePublisher::oldestContributingSample(*validated_sample),
+                    now, scheduled_control_input_age)) {
+                validated_sample.reset();
             }
             validated_source_samples.push_back(validated_sample);
 
@@ -3585,7 +3597,12 @@ void ARINC429SensorInputAdapter::deliverSensorDataToFCC(bool scheduled) {
                 source_samples.push_back(std::move(sample));
             }
         }
-        fused_mapping = fuseSensorMappingsLocked(fcc_source_names);
+        const auto aggregate_freshness_timeout =
+            connection == FCCConnection::SCHEDULED_FUSION
+                ? scheduled_control_input_age
+                : std::chrono::milliseconds::max();
+        fused_mapping = fuseSensorMappingsLocked(
+            fcc_source_names, aggregate_freshness_timeout);
         for (auto& sample : source_samples) {
             sample.aoa_rejected = std::find(
                 fused_mapping.aoa_rejected_sources.begin(),

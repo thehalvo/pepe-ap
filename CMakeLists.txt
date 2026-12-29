@@ -130,12 +130,12 @@ target_link_libraries(test_arinc429_sensor_input_adapter
 add_test(
   NAME ARINC429SensorInputAdapterTests
   COMMAND test_arinc429_sensor_input_adapter
-    --gtest_filter=-ARINC429SensorInputAdapterTest.ScheduledFusionPreservesSecondaryIdentityAcrossBothChannelOrders
+    --gtest_filter=-ARINC429SensorInputAdapterTest.ScheduledFusion*Across*ChannelOrders
 )
 add_test(
   NAME ARINC429ScheduledFailoverTest
   COMMAND test_arinc429_sensor_input_adapter
-    --gtest_filter=ARINC429SensorInputAdapterTest.ScheduledFusionPreservesSecondaryIdentityAcrossBothChannelOrders
+    --gtest_filter=ARINC429SensorInputAdapterTest.ScheduledFusion*Across*ChannelOrders
 )
 set_tests_properties(
   ARINC429SensorInputAdapterTests
@@ -143,7 +143,7 @@ set_tests_properties(
 )
 set_tests_properties(
   ARINC429ScheduledFailoverTest
-  PROPERTIES TIMEOUT 60 LABELS "unit;VR-FCC-04;SR-FCC-05;DR-SIF-02"
+  PROPERTIES TIMEOUT 60 LABELS "unit;integration;VR-SIF-01;VR-FCC-04;SR-FCC-05;DR-SIF-02"
 )
 
 add_executable(test_startup_hardware_requirements

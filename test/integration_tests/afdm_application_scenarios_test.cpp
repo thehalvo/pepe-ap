@@ -1,0 +1,266 @@
+#include "afdm_fcc_command_interface.h"
+#include "application_fcc.h"
+#include "application_runtime_configuration.h"
+#include "autopilot_flight_director.h"
+#include "autopilot_rtos_scheduler.h"
+#include "flight_control_computer.h"
+#include "pilot_interfaces/mode_control_panel.h"
+#include "rtos_integration.h"
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace ap::test {
+namespace {
+
+using namespace std::chrono_literals;
+
+class AFDMApplicationScenariosTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        ASSERT_EQ(setenv("AP_HARDWARE_MODE", "simulation", 1), 0);
+        ASSERT_EQ(setenv("AP_ARINC653_MODE", "disabled", 1), 0);
+        ASSERT_EQ(setenv("AP_SENSOR_ARINC429_PRIMARY", "simulation_sensor_bus_primary", 1), 0);
+        ASSERT_EQ(setenv("AP_SENSOR_ARINC429_SECONDARY", "simulation_sensor_bus_secondary", 1), 0);
+        ASSERT_EQ(setenv("AP_FMS_ARINC429", "simulation_fms_bus", 1), 0);
+        ASSERT_EQ(setenv("AP_DISPLAY_ARINC429", "simulation_display_status_bus", 1), 0);
+        ASSERT_EQ(setenv("AP_SENSOR_AOA_PRIMARY_ID", "SIM_AOA_PRIMARY", 1), 0);
+        ASSERT_EQ(setenv("AP_SENSOR_AOA_SECONDARY_ID", "SIM_AOA_SECONDARY", 1), 0);
+
+        auto& manager = AircraftConfigurationManager::getInstance();
+        ASSERT_TRUE(manager.loadConfiguration(AircraftType::GENERIC_NARROW_BODY));
+        runtime_config_ = ApplicationRuntimeConfiguration::fromEnvironment(
+            manager.getConfiguration());
+        std::string configuration_error;
+        ASSERT_TRUE(runtime_config_.validate(configuration_error)) << configuration_error;
+        ASSERT_EQ(fusion_.initialize(), StatusCode::OK);
+
+        auto application = createApplicationFCC(runtime_config_);
+        ASSERT_TRUE(application);
+        application_fcc_ = std::move(*application);
+        fcc_ = application_fcc_.computer;
+        ASSERT_EQ(fcc_->initialize(), StatusCode::OK);
+        ASSERT_EQ(application_fcc_.architecture->startAll(), StatusCode::OK);
+
+        ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(
+                      publisher_, receiver_), StatusCode::OK);
+        ASSERT_EQ(publisher_->initialize(), StatusCode::OK);
+        ASSERT_EQ(receiver_->initialize(), StatusCode::OK);
+        fcc_->setAFDMCommandInterface(receiver_);
+
+        director_ = std::make_unique<AutopilotFlightDirector>(runtime_config_.aircraft);
+        ASSERT_EQ(director_->initialize(), StatusCode::OK);
+        ASSERT_EQ(director_->initializeARINC653Partitioning(false), StatusCode::OK);
+        ASSERT_EQ(director_->setFCCCommandInterface(publisher_), StatusCode::OK);
+
+        if (!getRTOSIntegrationManager().isInitialized()) {
+            ASSERT_FALSE(director_->areSchedulerTasksRegistered());
+        }
+        ASSERT_TRUE(initializeRTOS());
+        auto& scheduler = getAutopilotRTOSScheduler();
+        const auto first_acquisition = std::chrono::steady_clock::now();
+        ASSERT_EQ(scheduler.registerTaskFunctions(
+                      {{"data_fusion", [this] {
+                            const auto status = publishFreshAircraftState();
+                            if (status != StatusCode::OK) producer_error_ = status;
+                        }},
+                       {"flight_envelope_protection", [] {}}},
+                      first_acquisition, &producer_owner_),
+                  TaskRegistrationStatus::SUCCESS);
+        ASSERT_EQ(registerApplicationDirectorWithFCC(*director_, fcc_), StatusCode::OK);
+
+        panel_.initialize(director_.get(), &director_->getAnnunciationManager());
+    }
+
+    void TearDown() override {
+        if (getRTOSIntegrationManager().isRunning()) EXPECT_TRUE(stopRTOS());
+        EXPECT_EQ(producer_error_.load(), StatusCode::OK);
+        if (director_) {
+            director_->disengageAll();
+            director_.reset();
+        }
+        if (fcc_) {
+            fcc_->setAFDMCommandInterface(nullptr);
+            fcc_->stop();
+        }
+        if (application_fcc_.architecture) {
+            application_fcc_.architecture->stopAll();
+        }
+        if (publisher_) publisher_->shutdown();
+        if (receiver_) receiver_->shutdown();
+        auto& scheduler = getAutopilotRTOSScheduler();
+        scheduler.unregisterTaskFunctions(
+            {"data_fusion", "flight_envelope_protection"}, &producer_owner_);
+    }
+
+    StatusCode publishFreshAircraftState() {
+        const auto now = std::chrono::steady_clock::now();
+        const std::string source_ids[] = {
+            runtime_config_.primary_sensor_bus,
+            runtime_config_.secondary_sensor_bus};
+        const std::string vane_ids[] = {
+            runtime_config_.primary_aoa_sensor_id,
+            runtime_config_.secondary_aoa_sensor_id};
+
+        auto channels = std::make_shared<std::vector<SensorData>>(2);
+        for (std::size_t index = 0; index < channels->size(); ++index) {
+            auto& sample = (*channels)[index];
+            sample.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+            sample.state.origin = sample.origin;
+            sample.state.timestamp = now;
+            sample.state.oldest_contributing_sample = now;
+            sample.state.flight_phase = FlightPhase::CRUISE;
+            sample.state.sensor_validity_flags = 0x3FU;
+            sample.state.airspeed = 180.0;
+            sample.state.altitude = 10000.0;
+            sample.state.angle_of_attack = 3.0;
+            sample.state.attitude.pitch = 1.0;
+            sample.state.attitude.roll = 0.0;
+            sample.state.attitude.yaw = 90.0;
+            sample.state.heading = 90.0;
+            sample.state.track = 90.0;
+            sample.state.track_valid = true;
+            sample.state.ground_speed = 180.0;
+            sample.state.engine_operating = true;
+            auto& sensor_status = sample.state.sensor_status;
+            sensor_status.aoa_primary_valid = true;
+            sensor_status.aoa_primary_reading_available = true;
+            sensor_status.aoa_primary_sensor_id = vane_ids[index];
+            sensor_status.aoa_primary_deg = 3.0;
+            sensor_status.aoa_primary_quality = 1.0;
+            sensor_status.aoa_primary_timestamp = now;
+            sensor_status.airspeed_primary_valid = true;
+            sensor_status.airspeed_primary_kts = 180.0;
+            sensor_status.updateAggregateStatus();
+            sensor_status.last_update = now;
+
+            sample.airspeed_valid = true;
+            sample.altitude_valid = true;
+            sample.attitude_valid = true;
+            sample.aoa_valid = true;
+            sample.rates_valid = true;
+            sample.airspeed_knots = sample.state.airspeed;
+            sample.altitude_ft = sample.state.altitude;
+            sample.attitude = sample.state.attitude;
+            sample.aoa_deg = sample.state.angle_of_attack;
+            sample.timestamp = now;
+            sample.signalQuality = 1.0;
+            sample.fusion_metadata.source_id = source_ids[index];
+            sample.fusion_metadata.contributing_sources = {source_ids[index]};
+            sample.fusion_metadata.quality_factor = 1.0;
+            sample.fusion_metadata.confidence = 1.0;
+            sample.fusion_metadata.valid = true;
+            sample.fusion_metadata.origin = sample.origin;
+            sample.fusion_metadata.fusion_time = now;
+        }
+
+        const auto inputs = collectIndependentFusionInputs(runtime_config_, channels);
+        const StatusCode fusion_status = fusion_.updateWithIndependentSources(inputs);
+        if (fusion_status != StatusCode::OK) return fusion_status;
+        const auto publication = fusion_.getLatestPublishedState();
+        return publication
+            ? fcc_->updatePublishedAircraftState(*publication, *channels)
+            : StatusCode::ERROR_INVALID_STATE;
+    }
+
+    ApplicationRuntimeConfiguration runtime_config_ = ApplicationRuntimeConfiguration(
+        AircraftConfiguration{});
+    DataFusionManager fusion_;
+    ApplicationFCC application_fcc_;
+    std::shared_ptr<FlightControlComputer> fcc_;
+    std::shared_ptr<AFDMFCCCommandInterface> publisher_;
+    std::shared_ptr<AFDMFCCCommandInterface> receiver_;
+    std::unique_ptr<AutopilotFlightDirector> director_;
+    pilot_interfaces::ModeControlPanel panel_;
+    int producer_owner_ = 0;
+    std::atomic<StatusCode> producer_error_{StatusCode::OK};
+};
+
+TEST_F(AFDMApplicationScenariosTest, LateRegistrationRejectsEarlyEngagementAndTransmitsHeadingZero) {
+    RecordProperty("requirements", "VR-AFDM-01 FR-AFDM-01 FR-AFDM-03 IR-AFDM-01 IR-AFDM-02 IR-AFDM-06 PR-AFDM-01 PR-AFDM-03 SR-AFDM-05 SR-AFDM-06");
+    auto& scheduler = getAutopilotRTOSScheduler();
+    EXPECT_TRUE(director_->areSchedulerTasksRegistered());
+    EXPECT_TRUE(scheduler.ownsTaskFunctions(
+        {"data_fusion", "flight_envelope_protection"}, &producer_owner_, false));
+    EXPECT_TRUE(scheduler.ownsTaskFunctions(
+        {"autopilot_mode_manager", "flight_director", "pilot_input_processing",
+         "mode_transition_manager"}, director_.get(), false));
+
+    pilot_interfaces::MCPModeRequest early_selection;
+    early_selection.requested_mode = AutopilotMode::HEADING_HOLD;
+    early_selection.target_type = pilot_interfaces::MCPModeTargetType::LATERAL;
+    early_selection.action = pilot_interfaces::MCPModeAction::ENGAGE;
+    early_selection.target_heading_deg = 0U;
+    ASSERT_TRUE(panel_.enqueueModeRequest(early_selection));
+    panel_.update(0.02);
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::NONE);
+    AFDMFCCCommandMessage frame;
+    EXPECT_EQ(receiver_->peek(frame), StatusCode::ERROR_TIMEOUT);
+
+    ASSERT_EQ(publishFreshAircraftState(), StatusCode::OK);
+    const auto selected_at = std::chrono::steady_clock::now();
+    ASSERT_TRUE(panel_.enqueueModeRequest(early_selection));
+    panel_.update(0.02);
+    ASSERT_EQ(director_->getActiveMode(), AutopilotMode::HEADING_HOLD);
+    ASSERT_TRUE(startRTOS());
+    ASSERT_TRUE(director_->areSchedulerTasksRunning());
+    StatusCode received;
+    while ((received = receiver_->peek(frame)) == StatusCode::ERROR_TIMEOUT &&
+           std::chrono::steady_clock::now() < selected_at + 1s) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_EQ(received, StatusCode::OK);
+    EXPECT_EQ(frame.active_mode, static_cast<uint32_t>(AutopilotMode::HEADING_HOLD));
+    EXPECT_EQ(frame.active_lateral_mode, static_cast<uint32_t>(AutopilotMode::HEADING_HOLD));
+    EXPECT_EQ(frame.active_vertical_mode, static_cast<uint32_t>(AutopilotMode::NONE));
+    EXPECT_TRUE(frame.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID);
+    EXPECT_TRUE(frame.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID);
+    EXPECT_DOUBLE_EQ(frame.target_heading_deg, 0.0);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_LE(std::chrono::steady_clock::now() - selected_at, 1s);
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(receiver_->getStatistics().rejected_messages, 0U);
+    ASSERT_EQ(director_->processTimingEnforcement(), StatusCode::OK);
+    const auto annunciation = director_->getAnnunciationManager().getModeAnnunciation(
+        AutopilotMode::HEADING_HOLD);
+    EXPECT_TRUE(annunciation.active);
+    EXPECT_TRUE(annunciation.timing_compliant);
+    EXPECT_LE(annunciation.actual_display_time_ms, 500.0);
+}
+
+TEST_F(AFDMApplicationScenariosTest, QueuedEngagementExpiresBeforeDelayedFreshMeasurements) {
+    RecordProperty("requirements", "VR-AFDM-01 FR-AFDM-01 IR-AFDM-06 PR-AFDM-01 SR-AFDM-06");
+    ASSERT_EQ(publishFreshAircraftState(), StatusCode::OK);
+    ASSERT_EQ(director_->setModeTarget(AutopilotMode::HEADING_HOLD, 90.0), StatusCode::OK);
+    const auto requested_at = std::chrono::steady_clock::now();
+    ASSERT_EQ(director_->requestModeEngagement(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::NONE);
+
+    std::this_thread::sleep_until(requested_at + 1050ms);
+    ASSERT_EQ(publishFreshAircraftState(), StatusCode::OK);
+    ASSERT_EQ(director_->setModeTarget(AutopilotMode::HEADING_HOLD, 90.0), StatusCode::OK);
+    EXPECT_EQ(director_->processTimingEnforcement(), StatusCode::ERROR_TIMEOUT);
+    EXPECT_EQ(director_->processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::NONE);
+    EXPECT_EQ(publisher_->getStatistics().published_messages, 0U);
+    AFDMFCCCommandMessage frame;
+    EXPECT_EQ(receiver_->peek(frame), StatusCode::ERROR_TIMEOUT);
+
+    ASSERT_EQ(director_->requestModeEngagement(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_EQ(director_->processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::HEADING_HOLD);
+}
+
+}
+}

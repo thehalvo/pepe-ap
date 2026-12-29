@@ -190,13 +190,27 @@ TEST_F(GPSDenialConditionSimulatorTest, MeasurementsContainSpoofingError) {
     ASSERT_TRUE(measurements.has_value());
     EXPECT_GE(measurements->size(), 4);
 
-    // Check that pseudoranges include the spoofed offset
-    for (const auto& meas : *measurements) {
-        // The spoofing offset should be included in the pseudorange
-        // We cannot verify exact values without the true range, but we can check
-        // that measurements are being generated
-        EXPECT_GT(meas.pseudorange_m, 0.0);
-    }
+    const auto mean_errors = [this](const std::vector<GPSRawMeasurement>& samples) {
+        Eigen::Vector2d errors = Eigen::Vector2d::Zero();
+        for (const auto& sample : samples) {
+            const Eigen::Vector3d line = sample.satellite_position_ecef_m - test_position_ecef_;
+            const auto velocity = sample.satellite_velocity_ecef_ms - test_velocity_ecef_;
+            errors.x() += sample.pseudorange_m - line.norm();
+            errors.y() += sample.pseudorange_rate_ms - velocity.dot(line.normalized());
+        }
+        return Eigen::Vector2d(errors / static_cast<double>(samples.size()));
+    };
+    const auto spoofed = mean_errors(*measurements);
+    EXPECT_NEAR(spoofed.x(), scenario.position_error_inject_m, 10.0);
+    EXPECT_NEAR(spoofed.y(), scenario.velocity_error_inject_ms, 0.3);
+
+    simulator_->stopDenialScenario();
+    const auto recovered = simulator_->generateGPSMeasurements(
+        test_position_ecef_, test_velocity_ecef_);
+    ASSERT_TRUE(recovered.has_value());
+    const auto nominal = mean_errors(*recovered);
+    EXPECT_NEAR(nominal.x(), 0.0, 10.0);
+    EXPECT_NEAR(nominal.y(), 0.0, 0.3);
 }
 
 /**
@@ -523,15 +537,16 @@ TEST_F(GPSDeniedConditionTestingFrameworkTest, ValidateResultsChecksRequirements
         [](const GPSDeniedConditionTestingFramework::RequirementValidation& v) {
             return v.requirement_id == "VR-SIF-04";
         });
-    EXPECT_NE(vr_sif_04, validations.end());
-    EXPECT_TRUE(vr_sif_04->satisfied);
+    ASSERT_NE(vr_sif_04, validations.end());
+    // A declared pass without estimator samples cannot establish accuracy.
+    EXPECT_FALSE(vr_sif_04->satisfied);
 
     // Find PR-SIF-05 validation (200ms detection)
     auto pr_sif_05 = std::find_if(validations.begin(), validations.end(),
         [](const GPSDeniedConditionTestingFramework::RequirementValidation& v) {
             return v.requirement_id == "PR-SIF-05";
         });
-    EXPECT_NE(pr_sif_05, validations.end());
+    ASSERT_NE(pr_sif_05, validations.end());
     EXPECT_TRUE(pr_sif_05->satisfied);  // 150ms < 200ms
 }
 
@@ -557,6 +572,283 @@ TEST_F(GPSDeniedConditionTestingFrameworkTest, ProgressCallbackIsInvoked) {
     // Should have started at 0 and ended at 100
     EXPECT_FLOAT_EQ(progress_values.front(), 0.0);
     EXPECT_FLOAT_EQ(progress_values.back(), 100.0);
+}
+
+class GPSDeniedEstimatorMeasurementTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        RecordProperty("requirements", "VR-SIF-04");
+        framework_ = std::make_unique<GPSDeniedConditionTestingFramework>();
+        ASSERT_EQ(framework_->initialize(), ap::StatusCode::OK);
+
+        auto test_config = framework_->getTestExecutionConfig();
+        test_config.simulation_timestep = 25ms;
+        test_config.max_test_duration = 1000ms;
+        test_config.detection_measurement_window = 100ms;
+        test_config.reacquisition_timeout = 500ms;
+        test_config.reacquisition_measurement_window = 60ms;
+        test_config.generate_detailed_logs = false;
+        test_config.synthetic_reference_position_ecef_m = reference_position_ecef_;
+        test_config.synthetic_reference_velocity_ecef_ms = Eigen::Vector3d::Zero();
+        test_config.synthetic_reference_attitude = Eigen::Quaterniond::Identity();
+        framework_->setTestExecutionConfig(test_config);
+
+        GPSINSConfig integration_config;
+        integration_config.initial_alignment_time_s = 0.0;
+        integration_config.initial_position_uncertainty_m = 1.0;
+        integration_config.initial_velocity_uncertainty_ms = 0.1;
+        integration_config.initial_attitude_uncertainty_deg = 0.1;
+        system_ = std::make_unique<GPSINSTightlyCoupledIntegration>(integration_config);
+        ASSERT_TRUE(system_->initialize(estimated_position_ecef_, Eigen::Vector3d::Zero(),
+                                        Eigen::Quaterniond::Identity()));
+
+        ASSERT_TRUE(processIMUSample(*system_, std::chrono::steady_clock::now()));
+        for (int update = 0; update < 2; ++update) {
+            ASSERT_TRUE(system_->processGPSMeasurements(
+                createMeasurements(std::chrono::steady_clock::now()), createGPSSolution()));
+            std::this_thread::sleep_for(1ms);
+        }
+
+        const auto solution = system_->getNavigationSolution();
+        ASSERT_EQ(solution.integration_state, GPSINSIntegrationState::NAVIGATION);
+        ASSERT_TRUE(solution.solution_valid);
+        framework_->registerSystemUnderTest(system_.get());
+    }
+
+    void TearDown() override {
+        if (framework_) {
+            framework_->setEstimatorSampleDriver({});
+            framework_->shutdown();
+        }
+    }
+
+    std::vector<GPSRawMeasurement> createMeasurements(
+        std::chrono::steady_clock::time_point timestamp) const {
+        std::vector<GPSRawMeasurement> measurements;
+        constexpr int satellite_count = 8;
+        constexpr double elevation = 45.0 * M_PI / 180.0;
+        for (int index = 0; index < satellite_count; ++index) {
+            const double azimuth = 2.0 * M_PI * index / satellite_count;
+            const Eigen::Vector3d direction(
+                std::sin(elevation),
+                std::cos(elevation) * std::cos(azimuth),
+                std::cos(elevation) * std::sin(azimuth));
+            GPSRawMeasurement measurement{};
+            measurement.satellite_prn = static_cast<uint8_t>(index + 1);
+            measurement.satellite_position_ecef_m =
+                estimated_position_ecef_ + 20200000.0 * direction;
+            measurement.satellite_velocity_ecef_ms.setZero();
+            measurement.pseudorange_m = GPSMeasurementPredictor::predictPseudorange(
+                estimated_position_ecef_, measurement.satellite_position_ecef_m, 0.0);
+            measurement.pseudorange_rate_ms = GPSMeasurementPredictor::predictPseudorangeRate(
+                estimated_position_ecef_, Eigen::Vector3d::Zero(),
+                measurement.satellite_position_ecef_m,
+                measurement.satellite_velocity_ecef_ms, 0.0);
+            measurement.carrier_phase_cycles = 0.0;
+            measurement.cnr_db_hz = 45.0;
+            measurement.cycle_slip_detected = false;
+            measurement.half_cycle_resolved = true;
+            measurement.lock_time_s = 10;
+            measurement.ionosphere_correction_m = 0.0;
+            measurement.troposphere_correction_m = 0.0;
+            measurement.satellite_clock_correction_s = 0.0;
+            measurement.timestamp = timestamp;
+            measurements.push_back(measurement);
+        }
+        return measurements;
+    }
+
+    GPSData createGPSSolution() const {
+        GPSData gps{};
+        gps.latitude_deg = 0.0;
+        gps.longitude_deg = 0.0;
+        gps.altitude_msl_m = 2.0;
+        gps.altitude_wgs84_m = 2.0;
+        gps.velocity_north_ms = 0.0;
+        gps.velocity_east_ms = 0.0;
+        gps.velocity_down_ms = 0.0;
+        return gps;
+    }
+
+    bool processIMUSample(
+        GPSINSTightlyCoupledIntegration& system,
+        std::chrono::steady_clock::time_point timestamp,
+        const Eigen::Vector3d& angular_rate = Eigen::Vector3d::Zero()) const {
+        IMUData imu{};
+        imu.specific_force_mps2 = Eigen::Vector3d(0.0, 0.0, -9.80665);
+        imu.angular_rate_rps = angular_rate;
+        imu.temperature_c = 25.0f;
+        imu.data_valid = true;
+        imu.timestamp = timestamp;
+        return system.processIMU(imu);
+    }
+
+    void configureEstimatorDriver(
+        bool inject_attitude_overshoot,
+        bool& inputs_valid,
+        GPSINSNavigationSolution* first_reacquisition_solution = nullptr,
+        bool* first_reacquisition_available = nullptr) {
+        framework_->setEstimatorSampleDriver(
+            [this, inject_attitude_overshoot, &inputs_valid,
+                first_reacquisition_solution, first_reacquisition_available,
+                recovery_sample = std::size_t{0}]
+            (GPSINSTightlyCoupledIntegration& system,
+                GPSDeniedConditionTestingFramework::EstimatorMeasurementPhase phase,
+                std::chrono::steady_clock::time_point sample_time) mutable {
+                if (phase == GPSDeniedConditionTestingFramework::EstimatorMeasurementPhase::PRE_DENIAL) {
+                    return;
+                }
+                if (phase == GPSDeniedConditionTestingFramework::EstimatorMeasurementPhase::GPS_DENIED) {
+                    if (system.getNavigationSolution().integration_state !=
+                        GPSINSIntegrationState::GPS_OUTAGE) {
+                        inputs_valid = system.enterGPSOutageMode() && inputs_valid;
+                    }
+                    inputs_valid = processIMUSample(system, sample_time) && inputs_valid;
+                    return;
+                }
+
+                const std::size_t sample_index = recovery_sample++;
+                if (sample_index == 0) {
+                    inputs_valid = system.processGPSMeasurements(
+                        createMeasurements(sample_time), createGPSSolution()) && inputs_valid;
+                    if (inputs_valid && first_reacquisition_solution != nullptr &&
+                        first_reacquisition_available != nullptr) {
+                        *first_reacquisition_solution = system.getNavigationSolution();
+                        *first_reacquisition_available = true;
+                    }
+                    return;
+                }
+                const Eigen::Vector3d angular_rate = inject_attitude_overshoot && sample_index == 1
+                    ? Eigen::Vector3d(0.0, 0.0, 0.4)
+                    : Eigen::Vector3d::Zero();
+                inputs_valid = processIMUSample(system, sample_time, angular_rate) && inputs_valid;
+            });
+    }
+
+    std::unique_ptr<GPSDeniedConditionTestingFramework> framework_;
+    std::unique_ptr<GPSINSTightlyCoupledIntegration> system_;
+    Eigen::Vector3d reference_position_ecef_{6378137.0, 0.0, 0.0};
+    Eigen::Vector3d estimated_position_ecef_{6378139.0, 0.0, 0.0};
+};
+
+TEST_F(GPSDeniedEstimatorMeasurementTest, FailsWhenEstimatorMeasurementsAreUnavailable) {
+    framework_->registerSystemUnderTest(nullptr);
+    framework_->setEstimatorSampleDriver({});
+
+    const auto scenario =
+        GPSDeniedConditionTestingFramework::createCompleteOutageScenario(25ms);
+    const auto result = framework_->executeTest(scenario);
+
+    EXPECT_FALSE(result.test_passed);
+    EXPECT_FALSE(result.reacquisition.measurement_data_available);
+    EXPECT_FALSE(result.reacquisition.smooth_transition);
+    EXPECT_FALSE(result.filter_health.measurement_data_available);
+    EXPECT_EQ(result.ins_performance.measurement_sample_count, 0U);
+    EXPECT_FALSE(result.failure_reasons.empty());
+    for (const auto& validation : framework_->validateResults({result})) {
+        EXPECT_FALSE(validation.satisfied) << validation.requirement_id;
+    }
+    for (const auto& validation : framework_->validateResults({})) {
+        EXPECT_FALSE(validation.satisfied) << validation.requirement_id;
+    }
+}
+
+TEST_F(GPSDeniedEstimatorMeasurementTest, MeasuresRealEstimatorBeforeDuringAndAfterDenial) {
+    bool inputs_valid = true;
+    GPSINSNavigationSolution first_reacquisition_solution{};
+    bool first_reacquisition_available = false;
+    const auto baseline_solution = system_->getNavigationSolution();
+    configureEstimatorDriver(false, inputs_valid, &first_reacquisition_solution,
+                             &first_reacquisition_available);
+
+    const auto scenario =
+        GPSDeniedConditionTestingFramework::createCompleteOutageScenario(50ms);
+    const auto result = framework_->executeTest(scenario);
+
+    EXPECT_TRUE(inputs_valid);
+    EXPECT_TRUE(result.test_passed);
+    ASSERT_TRUE(first_reacquisition_available);
+    EXPECT_DOUBLE_EQ(first_reacquisition_solution.time_since_last_gps_s, 0.0);
+    EXPECT_TRUE(result.filter_health.measurement_data_available);
+    EXPECT_DOUBLE_EQ(result.filter_health.innovation_chi_squared,
+                     first_reacquisition_solution.innovation_chi_squared);
+    EXPECT_GT(result.filter_health.covariance_trace, 0.0);
+    EXPECT_TRUE(result.reacquisition.pre_denial_measurement_available);
+    EXPECT_TRUE(result.ins_performance.measurement_data_available);
+    EXPECT_GE(result.ins_performance.measurement_sample_count, 2U);
+    EXPECT_TRUE(result.reacquisition.measurement_data_available);
+    EXPECT_GE(result.reacquisition.outage_sample_count, 2U);
+    EXPECT_GE(result.reacquisition.post_reacquisition_sample_count, 2U);
+    EXPECT_TRUE(result.reacquisition.gps_reacquired);
+    EXPECT_TRUE(result.reacquisition.smooth_transition);
+    EXPECT_LT(result.reacquisition.max_transient_attitude_deg, 0.1);
+    const auto validations = framework_->validateResults({result});
+    EXPECT_TRUE(std::any_of(validations.begin(), validations.end(), [](const auto& check) {
+        return check.requirement_id == "VR-SIF-04" && check.satisfied;
+    }));
+    const double elapsed_seconds = std::chrono::duration<double>(
+        first_reacquisition_solution.timestamp - baseline_solution.timestamp).count();
+    const auto test_config = framework_->getTestExecutionConfig();
+    const Eigen::Vector3d independent_reference_position =
+        test_config.synthetic_reference_position_ecef_m +
+        test_config.synthetic_reference_velocity_ecef_ms * elapsed_seconds;
+    const double measured_position_error =
+        (first_reacquisition_solution.position_ecef_m - independent_reference_position).norm();
+    EXPECT_GT(measured_position_error, 1.0);
+    EXPECT_NEAR(result.reacquisition.position_error_at_reacquisition_m,
+                measured_position_error, 1e-6);
+    EXPECT_NEAR(result.reacquisition.velocity_error_at_reacquisition_ms,
+                first_reacquisition_solution.velocity_ecef_ms.norm(), 1e-6);
+    EXPECT_NEAR(result.reacquisition.attitude_error_at_reacquisition_deg,
+                first_reacquisition_solution.attitude_quaternion.angularDistance(
+                    test_config.synthetic_reference_attitude) * 180.0 / M_PI, 1e-6);
+}
+
+TEST_F(GPSDeniedEstimatorMeasurementTest, SmoothRecoveryWithPositionBiasFailsAccuracy) {
+    auto config = framework_->getTestExecutionConfig();
+    config.synthetic_reference_position_ecef_m.x() -= 20.0;
+    framework_->setTestExecutionConfig(config);
+    bool inputs_valid = true;
+    configureEstimatorDriver(false, inputs_valid);
+    const auto result = framework_->executeTest(
+        GPSDeniedConditionTestingFramework::createCompleteOutageScenario(50ms));
+
+    ASSERT_TRUE(inputs_valid);
+    ASSERT_TRUE(result.reacquisition.measurement_data_available);
+    EXPECT_TRUE(result.reacquisition.smooth_transition);
+    EXPECT_GT(result.reacquisition.position_error_at_reacquisition_m,
+              config.position_error_tolerance_m);
+    EXPECT_FALSE(result.test_passed);
+}
+
+TEST_F(GPSDeniedEstimatorMeasurementTest, IncompleteRecoveryWindowCannotPass) {
+    auto config = framework_->getTestExecutionConfig();
+    config.reacquisition_timeout = 40ms;
+    framework_->setTestExecutionConfig(config);
+    bool inputs_valid = true;
+    configureEstimatorDriver(false, inputs_valid);
+    const auto result = framework_->executeTest(
+        GPSDeniedConditionTestingFramework::createCompleteOutageScenario(50ms));
+    EXPECT_TRUE(inputs_valid);
+    EXPECT_TRUE(result.reacquisition.gps_reacquired);
+    EXPECT_FALSE(result.reacquisition.measurement_data_available);
+    EXPECT_FALSE(result.reacquisition.smooth_transition);
+    EXPECT_FALSE(result.test_passed);
+}
+
+TEST_F(GPSDeniedEstimatorMeasurementTest, FailsWhenRecoveryAttitudeOvershoots) {
+    bool inputs_valid = true;
+    configureEstimatorDriver(true, inputs_valid);
+
+    const auto scenario =
+        GPSDeniedConditionTestingFramework::createCompleteOutageScenario(50ms);
+    const auto result = framework_->executeTest(scenario);
+
+    EXPECT_TRUE(inputs_valid);
+    EXPECT_FALSE(result.test_passed);
+    EXPECT_TRUE(result.reacquisition.measurement_data_available);
+    EXPECT_FALSE(result.reacquisition.smooth_transition);
+    EXPECT_GT(result.reacquisition.max_transient_attitude_deg, 0.5);
 }
 
 /**

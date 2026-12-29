@@ -1476,8 +1476,7 @@ int main(int argc, char** argv) {
     };
 
     // Starting the FCC creates the RTOS tasks for all registered callbacks.
-    if (afdm->setScheduledAircraftStateSource(fcc) != StatusCode::OK ||
-        afdm->registerWithScheduler() != StatusCode::OK) {
+    if (registerApplicationDirectorWithFCC(*afdm, fcc) != StatusCode::OK) {
         AP_LOG_CRITICAL(Subsystem::AUTOPILOT_DIRECTOR,
                         "Failed to register flight director tasks before RTOS startup");
         stop_control_runtime();

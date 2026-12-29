@@ -163,17 +163,17 @@ target_link_libraries(cascading_sensor_failure_procedures_test PRIVATE
 add_test(NAME cascading_sensor_failure_procedures_test COMMAND cascading_sensor_failure_procedures_test)
 
 # GPS Denied Condition Testing Framework tests (VR-SIF-04)
-# Temporarily disabled due to missing symbol implementations
-# add_executable(gps_denied_condition_testing_framework_test gps_denied_condition_testing_framework_test.cpp)
-# target_link_libraries(gps_denied_condition_testing_framework_test PRIVATE
-#     gtest
-#     gtest_main
-#     gmock
-#     sensor_fusion
-#     autopilot_system
-#     Eigen3::Eigen
-# )
-# add_test(NAME gps_denied_condition_testing_framework_test COMMAND gps_denied_condition_testing_framework_test)
+add_executable(gps_denied_condition_testing_framework_test gps_denied_condition_testing_framework_test.cpp)
+target_link_libraries(gps_denied_condition_testing_framework_test PRIVATE
+    gtest
+    gtest_main
+    gmock
+    sensor_fusion
+    autopilot_system
+    Eigen3::Eigen
+)
+add_test(NAME gps_denied_condition_testing_framework_test COMMAND gps_denied_condition_testing_framework_test)
+set_tests_properties(gps_denied_condition_testing_framework_test PROPERTIES LABELS "VR-SIF-04")
 
 # Flight Phase Sensor Weighting Adapter tests (DR-SIF-03)
 # Tests adaptive sensor weighting based on flight phase and dynamics

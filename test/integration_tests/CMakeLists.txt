@@ -54,6 +54,34 @@ target_link_libraries(autopilot_handover_integration_test
     sensor_interface
 )
 
+add_test(NAME AutopilotHandoverIntegrationTest COMMAND autopilot_handover_integration_test)
+set_tests_properties(AutopilotHandoverIntegrationTest PROPERTIES
+    ENVIRONMENT "AP_HARDWARE_MODE=simulation;AP_AUDIO_BACKEND=simulator;SDL_AUDIODRIVER=dummy"
+    LABELS "VR-AFDM-01;VR-AFDM-02;PR-AFDM-02"
+)
+
+add_executable(afdm_application_scenarios_test
+    afdm_application_scenarios_test.cpp
+)
+
+target_link_libraries(afdm_application_scenarios_test
+    PRIVATE
+    gtest
+    gtest_main
+    pthread
+    autopilot_system
+    autopilot_flight_director
+    fcc
+    pilot_interfaces
+)
+
+add_test(NAME AFDMApplicationScenariosTest COMMAND afdm_application_scenarios_test)
+set_tests_properties(AFDMApplicationScenariosTest PROPERTIES
+    TIMEOUT 10
+    ENVIRONMENT "AP_HARDWARE_MODE=simulation;AP_AUDIO_BACKEND=simulator;SDL_AUDIODRIVER=dummy;AP_ARINC653_MODE=disabled"
+    LABELS "VR-AFDM-01;FR-AFDM-01;FR-AFDM-03;IR-AFDM-01;IR-AFDM-02;IR-AFDM-06;PR-AFDM-01;PR-AFDM-03;SR-AFDM-05;SR-AFDM-06;application"
+)
+
 # Build flight dynamics certification test
 add_executable(flight_dynamics_certification_test
     flight_dynamics_certification_test.cpp

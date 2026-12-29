@@ -27,6 +27,7 @@
 #include "data_fusion.h"
 #include "sensor_fusion_metadata.h"
 #include "sensor_interface.h"
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <thread>
@@ -422,93 +423,99 @@ TEST_F(EnhancedSensorFusionIntegrationTest, RedundancyCrossValidation) {
  * fused state meets DO-178C specified tolerances per VR-SIF-03.
  */
 TEST_F(EnhancedSensorFusionIntegrationTest, AccuracyRequirements) {
-    const int WARMUP_UPDATES = 50;
-    const int TEST_UPDATES = 100;
-    
-    // Warmup phase
-    for (int i = 0; i < WARMUP_UPDATES; ++i) {
-        double time_sec = i * 0.025;
-        SensorData sensor_data = generateRealisticSensorData(time_sec);
-        
-        acquireSample(sensor_data);
-        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
-        StatusCode result = fusion_manager_->update(sensor_interface_->getSensorData());
-        ASSERT_TRUE(result == StatusCode::OK || result == StatusCode::ERROR_TIMING_VIOLATION);
-        
-    }
-    
-    // Test phase - steady flight conditions
-    std::vector<double> airspeed_errors;
-    std::vector<double> altitude_errors;
-    std::vector<double> attitude_errors;
-    
-    // Continue from the warmup trajectory before holding the reference steady.
-    SensorData reference_data = generateRealisticSensorData(WARMUP_UPDATES * 0.025);
-    reference_data.state.airspeed = 150.0;
-    
-    Attitude steady_error{};
-    for (int i = 0; i < TEST_UPDATES; ++i) {
-        // Generate steady state sensor data with small variations
-        SensorData sensor_data = reference_data;
-        
-        // Add small, realistic variations
-        std::normal_distribution<double> small_noise(0.0, 0.1);
-        sensor_data.state.attitude.pitch +=
-            correlatedNoise(steady_error.pitch, small_noise(random_engine_));
-        sensor_data.state.attitude.roll +=
-            correlatedNoise(steady_error.roll, small_noise(random_engine_));
-        sensor_data.state.airspeed += small_noise(random_engine_);
-        sensor_data.state.altitude += small_noise(random_engine_);
-        
-        acquireSample(sensor_data);
-        SensorData instrument;
-        instrument.timestamp = instrument.state.timestamp = sensor_data.timestamp;
-        instrument.airspeed_valid = true;
-        instrument.airspeed_knots = instrument.state.airspeed = reference_data.state.airspeed;
-        prepareSensorFusionMetadata(instrument, "FLIGHT_TEST_REFERENCE");
-        ASSERT_EQ(StatusCode::OK, sensor_interface_->update(sensor_data));
-        ASSERT_EQ(StatusCode::OK, fusion_manager_->update(
-            sensor_interface_->getSensorData(), &instrument));
-        const auto accuracy = fusion_manager_->getAirspeedAccuracyMetrics();
-        ASSERT_EQ(accuracy.status, DataFusionManager::AirspeedAccuracyStatus::WITHIN_TOLERANCE);
-        ASSERT_TRUE(accuracy.absolute_error_knots.has_value());
-        EXPECT_LE(*accuracy.absolute_error_knots, 3.0);
-        
-        if (fusion_manager_->isValid()) {
-            AircraftState fused_state = fusion_manager_->getFusedState();
-            
-            // Calculate errors relative to reference
-            double airspeed_error = abs(fused_state.airspeed - reference_data.state.airspeed);
-            EXPECT_DOUBLE_EQ(*accuracy.absolute_error_knots, airspeed_error);
-            double altitude_error = abs(fused_state.altitude - reference_data.state.altitude);
-            double attitude_error = std::max({
-                abs(fused_state.attitude.pitch - reference_data.state.attitude.pitch),
-                abs(fused_state.attitude.roll - reference_data.state.attitude.roll)
-            });
-            
-            airspeed_errors.push_back(airspeed_error);
-            altitude_errors.push_back(altitude_error);
-            attitude_errors.push_back(attitude_error);
+    RecordProperty("requirements", "VR-SIF-03 PR-SIF-02 PR-SIF-06 PR-SIF-07");
+    struct EnvelopeCondition {
+        double airspeed_knots;
+        double roll_degrees;
+        double pitch_degrees;
+        double heading_degrees;
+    };
+    const std::array<EnvelopeCondition, 4> envelope{{
+        {70.0, -4.0, 9.0, 350.0},
+        {150.0, 0.0, 3.0, 45.0},
+        {240.0, 20.0, 12.0, 180.0},
+        {110.0, -18.0, -3.0, 2.0}}};
+    constexpr int SAMPLES_PER_CONDITION = 20;
+    std::normal_distribution<double> attitude_noise(0.0, 0.1);
+    std::normal_distribution<double> airspeed_noise(0.0, 0.5);
+
+    for (const auto& condition : envelope) {
+        auto scenario_fusion = std::make_unique<DataFusionManager>();
+        ASSERT_EQ(StatusCode::OK,
+                  scenario_fusion->addFilter(std::make_unique<KalmanFilter>()));
+        ASSERT_EQ(StatusCode::OK,
+                  scenario_fusion->addFilter(std::make_unique<KalmanFilter>()));
+        ASSERT_EQ(StatusCode::OK, scenario_fusion->initialize());
+
+        for (int sample_index = 0; sample_index < SAMPLES_PER_CONDITION; ++sample_index) {
+            SensorData sensor_data;
+            sensor_data.airspeed_valid = true;
+            sensor_data.altitude_valid = true;
+            sensor_data.attitude_valid = true;
+            sensor_data.aoa_valid = true;
+            sensor_data.sideslip_valid = true;
+            sensor_data.rates_valid = true;
+            sensor_data.state.airspeed = condition.airspeed_knots +
+                airspeed_noise(random_engine_);
+            sensor_data.state.altitude = 10000.0;
+            sensor_data.state.attitude.roll = condition.roll_degrees +
+                attitude_noise(random_engine_);
+            sensor_data.state.attitude.pitch = condition.pitch_degrees +
+                attitude_noise(random_engine_);
+            sensor_data.state.attitude.yaw = condition.heading_degrees +
+                attitude_noise(random_engine_);
+            sensor_data.state.heading = condition.heading_degrees +
+                attitude_noise(random_engine_);
+            sensor_data.state.angle_of_attack = 3.0;
+            sensor_data.state.nz = 1.0;
+            acquireSample(sensor_data);
+            prepareSensorFusionMetadata(sensor_data, "FLIGHT_TEST_SENSOR_SUITE");
+
+            SensorData instrument;
+            instrument.airspeed_valid = true;
+            instrument.altitude_valid = true;
+            instrument.attitude_valid = true;
+            instrument.timestamp = instrument.state.timestamp = sensor_data.timestamp;
+            instrument.state.airspeed = instrument.airspeed_knots =
+                condition.airspeed_knots;
+            instrument.state.altitude = instrument.altitude_ft = 10000.0;
+            instrument.state.attitude.roll = condition.roll_degrees;
+            instrument.state.attitude.pitch = condition.pitch_degrees;
+            instrument.state.attitude.yaw = condition.heading_degrees;
+            instrument.attitude = instrument.state.attitude;
+            instrument.state.heading = condition.heading_degrees;
+            prepareSensorFusionMetadata(instrument, "FLIGHT_TEST_REFERENCE");
+
+            ASSERT_EQ(StatusCode::OK,
+                      scenario_fusion->update(sensor_data, &instrument))
+                << "Envelope condition at " << condition.airspeed_knots
+                << " knots, sample " << sample_index;
+            const auto airspeed_accuracy =
+                scenario_fusion->getAirspeedAccuracyMetrics();
+            ASSERT_EQ(airspeed_accuracy.status,
+                      DataFusionManager::AirspeedAccuracyStatus::WITHIN_TOLERANCE);
+            ASSERT_TRUE(airspeed_accuracy.absolute_error_knots.has_value());
+
+            const AircraftState fused_state = scenario_fusion->getFusedState();
+            const double roll_error = std::abs(std::remainder(
+                fused_state.attitude.roll - instrument.state.attitude.roll, 360.0));
+            const double pitch_error = std::abs(
+                fused_state.attitude.pitch - instrument.state.attitude.pitch);
+            const double heading_error = std::abs(std::remainder(
+                fused_state.heading - instrument.state.heading, 360.0));
+            EXPECT_LE(*airspeed_accuracy.absolute_error_knots, 3.0)
+                << "Airspeed sample error at " << condition.airspeed_knots
+                << " knots, sample " << sample_index;
+            EXPECT_LE(roll_error, 0.5)
+                << "Roll sample error at " << condition.airspeed_knots
+                << " knots, sample " << sample_index;
+            EXPECT_LE(pitch_error, 0.5)
+                << "Pitch sample error at " << condition.airspeed_knots
+                << " knots, sample " << sample_index;
+            EXPECT_LE(heading_error, 1.0)
+                << "Heading sample error at " << condition.airspeed_knots
+                << " knots, sample " << sample_index;
         }
-        
-    }
-    
-    // Analyze accuracy
-    ASSERT_EQ(airspeed_errors.size(), TEST_UPDATES);
-    if (!airspeed_errors.empty()) {
-        double avg_airspeed_error = std::accumulate(airspeed_errors.begin(), airspeed_errors.end(), 0.0) / airspeed_errors.size();
-        double avg_altitude_error = std::accumulate(altitude_errors.begin(), altitude_errors.end(), 0.0) / altitude_errors.size();
-        double avg_attitude_error = std::accumulate(attitude_errors.begin(), attitude_errors.end(), 0.0) / attitude_errors.size();
-        
-        std::cout << "Accuracy Analysis:" << std::endl;
-        std::cout << "  Average airspeed error: " << avg_airspeed_error << " knots" << std::endl;
-        std::cout << "  Average altitude error: " << avg_altitude_error << " m" << std::endl;
-        std::cout << "  Average attitude error: " << avg_attitude_error << " degrees" << std::endl;
-        
-        // Verify accuracy requirements
-        EXPECT_LE(avg_airspeed_error, 3.0);
-        EXPECT_LT(avg_altitude_error, 50.0); // Better than ±50 ft requirement
-        EXPECT_LT(avg_attitude_error, 2.0);  // ±2 degrees attitude accuracy
     }
 }
 

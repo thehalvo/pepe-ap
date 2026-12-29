@@ -775,6 +775,43 @@ void SensorFaultInjectionEngine::SensorFaultScenario::setupDO178CRobustnessTest(
     setDuration(std::chrono::seconds(180));
 }
 
+void SensorFaultInjectionEngine::SensorFaultScenario::setupTripleRedundancyTest() {
+    using namespace std::chrono_literals;
+    auto blockage = createSensorFaultConfig(
+        SensorFaultPattern::PITOT_BLOCKAGE, FaultSeverity::CRITICAL);
+    blockage.requirement_id = "VR-SIF-01";
+    blockage.expected_behavior = "Isolate the frozen probe and retain the two healthy probes";
+    blockage.safety_critical = true;
+    blockage.duration = 1s;
+
+    // Restore each probe before freezing the next member of the vote.
+    auto onset = 1s;
+    for (const auto* probe : {"sensor:pitot_left", "sensor:pitot_center", "sensor:pitot_right"}) {
+        blockage.test_case_id = std::string("single_freeze_") + probe;
+        addFault(probe, blockage, onset);
+        onset += 2s;
+    }
+    setDuration(onset);
+}
+
+void SensorFaultInjectionEngine::SensorFaultScenario::setupSensorFusionStressTest() {
+    using namespace std::chrono_literals;
+    auto blockage = createSensorFaultConfig(
+        SensorFaultPattern::PITOT_BLOCKAGE, FaultSeverity::CRITICAL);
+    auto vane = createSensorFaultConfig(
+        SensorFaultPattern::AOA_VANE_DAMAGE, FaultSeverity::MAJOR);
+    for (auto* fault : {&blockage, &vane}) {
+        fault->requirement_id = "VR-SIF-01";
+        fault->test_case_id = "simultaneous_pitot_freeze_and_aoa_drift";
+        fault->expected_behavior = "Reject both faulty inputs and retain the healthy sources";
+        fault->safety_critical = true;
+        fault->duration = 2s;
+    }
+    addFault("sensor:pitot_left", blockage, 1s);
+    addFault("sensor:aoa_right", vane, 1s);
+    setDuration(4s);
+}
+
 //=============================================================================
 // SensorFaultScenarioFactory Implementation
 //=============================================================================

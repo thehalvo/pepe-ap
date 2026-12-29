@@ -519,7 +519,9 @@ private:
                                   bool source_valid);
     ap::SensorData assembleSensorData() const;
     SensorDataMapping fuseSensorMappingsLocked(
-        const std::vector<std::string>& source_ids = {}) const;
+        const std::vector<std::string>& source_ids = {},
+        std::chrono::milliseconds freshness_timeout =
+            std::chrono::milliseconds::max()) const;
     SensorDataMapping selectAuthoritativeSensorMappingLocked(
         const std::vector<std::string>& rejected_sources) const;
     std::vector<ap::SensorData> selectFCCSensorInputs(

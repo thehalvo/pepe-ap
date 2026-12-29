@@ -35,6 +35,12 @@ using namespace std::chrono_literals;
 constexpr int child_command_descriptor = 200;
 constexpr int child_auxiliary_descriptor = 201;
 
+enum class DirectorInputRequest {
+    NONE,
+    ENGAGE_ALTITUDE,
+    DISENGAGE
+};
+
 bool setCloseOnExec(int descriptor) {
     const int flags = fcntl(descriptor, F_GETFD, 0);
     return flags >= 0 && fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC) == 0;
@@ -197,23 +203,25 @@ std::optional<FCCCommandProcessStatus> waitForFCCStatus(
     return std::nullopt;
 }
 
-StatusCode sendFreshInput(int descriptor, uint64_t& sequence, bool request_altitude_hold);
+StatusCode sendFreshInput(int descriptor, uint64_t& sequence,
+                          DirectorInputRequest request);
 
 std::optional<FCCCommandProcessStatus> driveDirectorUntil(
     int input_descriptor,
     int status_descriptor,
     uint64_t& sequence,
     std::chrono::milliseconds timeout,
-    bool request_altitude_hold,
+    DirectorInputRequest request,
     const std::function<bool(const FCCCommandProcessStatus&)>& matches) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     auto next_input = std::chrono::steady_clock::now();
-    bool send_selection = request_altitude_hold;
+    bool send_selection = request != DirectorInputRequest::NONE;
     while (std::chrono::steady_clock::now() < deadline) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_input) {
             const StatusCode send_status =
-                sendFreshInput(input_descriptor, sequence, send_selection);
+                sendFreshInput(input_descriptor, sequence,
+                               send_selection ? request : DirectorInputRequest::NONE);
             if (send_status != StatusCode::OK && send_status != StatusCode::ERROR_QUEUE_FULL) {
                 return std::nullopt;
             }
@@ -229,7 +237,7 @@ std::optional<FCCCommandProcessStatus> driveDirectorUntil(
     return std::nullopt;
 }
 
-DirectorProcessInput freshInput(uint64_t sequence, bool request_altitude_hold) {
+DirectorProcessInput freshInput(uint64_t sequence, DirectorInputRequest request) {
     DirectorProcessInput input;
     input.sequence = sequence;
     auto& state = input.state;
@@ -257,7 +265,7 @@ DirectorProcessInput freshInput(uint64_t sequence, bool request_altitude_hold) {
     state.sensor_status.airspeed_secondary_valid = true;
     state.sensor_status.airspeed_standby_valid = true;
     state.sensor_status.any_airspeed_valid = true;
-    if (request_altitude_hold) {
+    if (request == DirectorInputRequest::ENGAGE_ALTITUDE) {
         pilot_interfaces::MCPModeRequest selection;
         selection.requested_mode = AutopilotMode::ALTITUDE_HOLD;
         selection.target_type = pilot_interfaces::MCPModeTargetType::VERTICAL;
@@ -265,17 +273,25 @@ DirectorProcessInput freshInput(uint64_t sequence, bool request_altitude_hold) {
         selection.target_altitude_ft = 12000U;
         selection.timestamp_ms = 0U;
         input.selection = selection;
+    } else if (request == DirectorInputRequest::DISENGAGE) {
+        pilot_interfaces::MCPModeRequest selection;
+        selection.requested_mode = AutopilotMode::NONE;
+        selection.target_type = pilot_interfaces::MCPModeTargetType::BOTH;
+        selection.action = pilot_interfaces::MCPModeAction::DISENGAGE;
+        selection.timestamp_ms = 0U;
+        input.selection = selection;
     }
     return input;
 }
 
-StatusCode sendFreshInput(int descriptor, uint64_t& sequence, bool request_altitude_hold) {
+StatusCode sendFreshInput(int descriptor, uint64_t& sequence,
+                          DirectorInputRequest request) {
     ++sequence;
-    return sendDirectorInput(descriptor, freshInput(sequence, request_altitude_hold));
+    return sendDirectorInput(descriptor, freshInput(sequence, request));
 }
 
 DirectorProcessInput freshLNavInput(uint64_t sequence, bool request_lnav) {
-    DirectorProcessInput input = freshInput(sequence, false);
+    DirectorProcessInput input = freshInput(sequence, DirectorInputRequest::NONE);
     input.state.nav_valid = true;
     input.state.position.latitude = 34.0;
     input.state.position.longitude = -118.0;
@@ -427,7 +443,7 @@ struct DirectorNavigationFeed {
 }
 
 TEST(AFDMFCCProcessIntegrationTest, ExecRolesExchangeCommandsAndReportTimeoutAndRevoke) {
-    RecordProperty("requirements", "IR-AFDM-02 IR-FCC-03");
+    RecordProperty("requirements", "VR-AFDM-01 FR-AFDM-01 FR-AFDM-03 IR-AFDM-02 SR-AFDM-06 IR-FCC-03");
     ASSERT_EQ(setenv("AP_HARDWARE_MODE", "simulation", 1), 0);
     ASSERT_EQ(setenv("AP_AUDIO_BACKEND", "simulator", 1), 0);
     ASSERT_EQ(setenv("SDL_AUDIODRIVER", "dummy", 1), 0);
@@ -492,7 +508,8 @@ TEST(AFDMFCCProcessIntegrationTest, ExecRolesExchangeCommandsAndReportTimeoutAnd
 
     uint64_t input_sequence = 0U;
     auto accepted = driveDirectorUntil(
-        children.input_descriptor, children.status_descriptor, input_sequence, 3s, true,
+        children.input_descriptor, children.status_descriptor, input_sequence, 3s,
+        DirectorInputRequest::ENGAGE_ALTITUDE,
         [](const FCCCommandProcessStatus& status) {
             return status.event == FCCCommandProcessEvent::COMMAND_ACCEPTED &&
                    status.active_mode == AutopilotMode::ALTITUDE_HOLD;
@@ -511,10 +528,12 @@ TEST(AFDMFCCProcessIntegrationTest, ExecRolesExchangeCommandsAndReportTimeoutAnd
     ASSERT_TRUE(silent);
     EXPECT_GE(silent->receive_silence_duration_ms, 500U);
     EXPECT_EQ(silent->active_mode, AutopilotMode::NONE);
+    EXPECT_FALSE(receiveFCCStatus(children.status_descriptor, 750ms));
     ASSERT_EQ(kill(children.director, SIGCONT), 0);
 
     auto disarmed = driveDirectorUntil(
-        children.input_descriptor, children.status_descriptor, input_sequence, 3s, false,
+        children.input_descriptor, children.status_descriptor, input_sequence, 3s,
+        DirectorInputRequest::NONE,
         [&](const FCCCommandProcessStatus& status) {
             return status.event == FCCCommandProcessEvent::COMMAND_ACCEPTED &&
                    status.active_mode == AutopilotMode::NONE &&
@@ -522,15 +541,27 @@ TEST(AFDMFCCProcessIntegrationTest, ExecRolesExchangeCommandsAndReportTimeoutAnd
         });
     ASSERT_TRUE(disarmed);
 
+    auto pilot_disarmed = driveDirectorUntil(
+        children.input_descriptor, children.status_descriptor, input_sequence, 3s,
+        DirectorInputRequest::DISENGAGE,
+        [&](const FCCCommandProcessStatus& status) {
+            return status.event == FCCCommandProcessEvent::COMMAND_ACCEPTED &&
+                   status.active_mode == AutopilotMode::NONE &&
+                   status.command_sequence > disarmed->command_sequence;
+        });
+    ASSERT_TRUE(pilot_disarmed);
+
     auto recovered = driveDirectorUntil(
-        children.input_descriptor, children.status_descriptor, input_sequence, 3s, true,
+        children.input_descriptor, children.status_descriptor, input_sequence, 3s,
+        DirectorInputRequest::ENGAGE_ALTITUDE,
         [](const FCCCommandProcessStatus& status) {
             return status.event == FCCCommandProcessEvent::COMMAND_ACCEPTED &&
                    status.active_mode == AutopilotMode::ALTITUDE_HOLD;
         });
     ASSERT_TRUE(recovered);
-    EXPECT_GT(recovered->command_sequence, accepted->command_sequence);
+    EXPECT_GT(recovered->command_sequence, pilot_disarmed->command_sequence);
     EXPECT_GT(recovered->authority_generation, accepted->authority_generation);
+    EXPECT_EQ(recovered->authority_generation, pilot_disarmed->authority_generation);
 
     ASSERT_EQ(kill(children.director, SIGTERM), 0);
     const auto revoked = waitForFCCStatus(

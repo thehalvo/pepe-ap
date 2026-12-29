@@ -35,6 +35,7 @@
 #include <chrono>
 #include <atomic>
 #include <optional>
+#include <cstddef>
 
 namespace autopilot {
 namespace sensors {
@@ -73,7 +74,7 @@ struct GPSDenialScenario {
     std::chrono::milliseconds recovery_time{5000};    // Time for reacquisition
 
     // Severity parameters
-    double signal_attenuation_db{100.0};              // Signal strength reduction
+    double signal_attenuation_db{0.0};              // Signal strength reduction
     uint8_t satellites_remaining{0};                  // Satellites still visible
     double position_error_inject_m{0.0};              // Injected position error
     double velocity_error_inject_ms{0.0};             // Injected velocity error
@@ -120,6 +121,8 @@ struct GPSDenialTestResult {
 
     // Navigation accuracy during outage
     struct INSOnlyPerformance {
+        bool measurement_data_available{false};
+        std::size_t measurement_sample_count{0};
         double max_position_error_m{0.0};
         double max_velocity_error_ms{0.0};
         double max_attitude_error_deg{0.0};
@@ -135,9 +138,17 @@ struct GPSDenialTestResult {
     // Reacquisition performance
     struct ReacquisitionMetrics {
         bool gps_reacquired{false};
+        bool pre_denial_measurement_available{false};
+        bool measurement_data_available{false};
+        std::size_t outage_sample_count{0};
+        std::size_t post_reacquisition_sample_count{0};
         std::chrono::microseconds reacquisition_time{0};
+        double pre_denial_position_error_m{0.0};
+        double pre_denial_velocity_error_ms{0.0};
+        double pre_denial_attitude_error_deg{0.0};
         double position_error_at_reacquisition_m{0.0};
         double velocity_error_at_reacquisition_ms{0.0};
+        double attitude_error_at_reacquisition_deg{0.0};
         bool smooth_transition{false};                // No transients per SR-FCC-07
         double max_transient_attitude_deg{0.0};
         std::chrono::microseconds convergence_time{0}; // Time to steady state
@@ -146,11 +157,12 @@ struct GPSDenialTestResult {
 
     // Filter health
     struct FilterHealth {
+        bool measurement_data_available{false};
         double innovation_chi_squared{0.0};
-        bool innovation_consistent{true};
+        bool innovation_consistent{false};
         double covariance_trace{0.0};
-        bool covariance_bounded{true};
-        bool filter_numerically_stable{true};
+        bool covariance_bounded{false};
+        bool filter_numerically_stable{false};
     } filter_health;
 
     // System impact
@@ -311,6 +323,17 @@ private:
  */
 class GPSDeniedConditionTestingFramework {
 public:
+    enum class EstimatorMeasurementPhase {
+        PRE_DENIAL,
+        GPS_DENIED,
+        REACQUISITION
+    };
+
+    using EstimatorSampleDriver = std::function<void(
+        GPSINSTightlyCoupledIntegration&,
+        EstimatorMeasurementPhase,
+        std::chrono::steady_clock::time_point)>;
+
     GPSDeniedConditionTestingFramework();
     ~GPSDeniedConditionTestingFramework();
 
@@ -407,9 +430,10 @@ public:
 
         // Tolerance parameters for pass/fail criteria
         std::chrono::milliseconds detection_time_tolerance{50};
-        double position_error_tolerance_m{15.0};
+        double position_error_tolerance_m{GPSINSConfig::MAX_POSITION_ERROR_M};
         double velocity_error_tolerance_ms{2.0};
-        double attitude_error_tolerance_deg{1.0};
+        double attitude_error_tolerance_deg{GPSINSConfig::MAX_ATTITUDE_ERROR_DEG};
+        std::chrono::milliseconds reacquisition_measurement_window{250};
 
         // Evidence generation
         bool generate_detailed_logs{true};
@@ -419,10 +443,15 @@ public:
         // Reference trajectory
         bool use_synthetic_trajectory{true};
         std::string reference_trajectory_file;
+        Eigen::Vector3d synthetic_reference_position_ecef_m{
+            -2707089.0, -4260614.0, 3885105.0};
+        Eigen::Vector3d synthetic_reference_velocity_ecef_ms{100.0, 0.0, 0.0};
+        Eigen::Quaterniond synthetic_reference_attitude{Eigen::Quaterniond::Identity()};
     };
 
     void setTestExecutionConfig(const TestExecutionConfig& config);
     TestExecutionConfig getTestExecutionConfig() const;
+    void setEstimatorSampleDriver(EstimatorSampleDriver driver);
 
     /**
      * @brief Get simulator for direct access

@@ -1,11 +1,14 @@
 #include "../../include/gps_denied_condition_testing_framework.h"
 #include "../../include/sensor_fault_injection_framework.h"
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <cmath>
 #include <random>
 #include <thread>
 #include <mutex>
+#include <utility>
 #include <json/json.h>
 
 namespace autopilot {
@@ -343,7 +346,8 @@ GPSDenialConditionSimulator::generateGPSMeasurements(
         meas.pseudorange_m = true_range + sat.pseudorange_error_m;
 
         // Add spoofing position offset if applicable
-        if (pImpl_->active_scenario_.denial_type == GPSDenialType::SPOOFING_ATTACK) {
+        if (pImpl_->denial_active_ &&
+            pImpl_->active_scenario_.denial_type == GPSDenialType::SPOOFING_ATTACK) {
             meas.pseudorange_m += pImpl_->active_scenario_.position_error_inject_m;
         }
 
@@ -351,7 +355,8 @@ GPSDenialConditionSimulator::generateGPSMeasurements(
         Eigen::Vector3d relative_vel = meas.satellite_velocity_ecef_ms - true_velocity_ecef;
         meas.pseudorange_rate_ms = relative_vel.dot(los.normalized()) + sat.range_rate_error_ms;
 
-        if (pImpl_->active_scenario_.denial_type == GPSDenialType::SPOOFING_ATTACK) {
+        if (pImpl_->denial_active_ &&
+            pImpl_->active_scenario_.denial_type == GPSDenialType::SPOOFING_ATTACK) {
             meas.pseudorange_rate_ms += pImpl_->active_scenario_.velocity_error_inject_ms;
         }
 
@@ -526,6 +531,7 @@ public:
     GPSDenialConditionSimulator simulator_;
     TestExecutionConfig test_config_;
     TestProgressCallback progress_callback_;
+    EstimatorSampleDriver estimator_sample_driver_;
 
     GPSINSTightlyCoupledIntegration* system_under_test_{nullptr};
     ap::sensors::fault_injection::SensorFaultInjectionEngine* fault_engine_{nullptr};
@@ -533,35 +539,60 @@ public:
     mutable std::mutex mutex_;
     bool initialized_{false};
 
-    // Reference trajectory for error calculation
-    struct TrajectoryPoint {
-        std::chrono::milliseconds time;
-        Eigen::Vector3d position_ecef_m;
-        Eigen::Vector3d velocity_ecef_ms;
-        Eigen::Quaterniond attitude;
-    };
-    std::vector<TrajectoryPoint> reference_trajectory_;
-    size_t trajectory_index_{0};
-
-    void generateSyntheticTrajectory(std::chrono::milliseconds duration) {
-        reference_trajectory_.clear();
-
-        // Generate a simple straight and level flight trajectory
-        Eigen::Vector3d initial_position(-2707089.0, -4260614.0, 3885105.0);  // Near SF
-        Eigen::Vector3d velocity(100.0, 0.0, 0.0);  // 100 m/s eastward
-        Eigen::Quaterniond attitude = Eigen::Quaterniond::Identity();
-
-        double dt_ms = test_config_.simulation_timestep.count();
-        int num_points = duration.count() / dt_ms + 1;
-
-        for (int i = 0; i < num_points; i++) {
-            TrajectoryPoint point;
-            point.time = std::chrono::milliseconds(static_cast<int>(i * dt_ms));
-            point.position_ecef_m = initial_position + velocity * (i * dt_ms / 1000.0);
-            point.velocity_ecef_ms = velocity;
-            point.attitude = attitude;
-            reference_trajectory_.push_back(point);
+    void driveEstimatorSample(EstimatorMeasurementPhase phase) {
+        if (estimator_sample_driver_ && system_under_test_ != nullptr) {
+            estimator_sample_driver_(*system_under_test_, phase,
+                                     std::chrono::steady_clock::now());
         }
+    }
+
+    std::chrono::steady_clock::time_point reference_start_time_{};
+
+    static double quaternionDifferenceDegrees(
+        const Eigen::Quaterniond& lhs, const Eigen::Quaterniond& rhs) {
+        return lhs.normalized().angularDistance(rhs.normalized()) * 180.0 / M_PI;
+    }
+
+    static bool hasFiniteEstimate(const GPSINSNavigationSolution& solution) {
+        const double attitude_norm = solution.attitude_quaternion.norm();
+        return solution.position_ecef_m.allFinite() &&
+            solution.velocity_ecef_ms.allFinite() &&
+            solution.attitude_quaternion.coeffs().allFinite() &&
+            std::isfinite(attitude_norm) && attitude_norm > 1e-8 &&
+            std::isfinite(solution.time_since_last_gps_s) &&
+            solution.time_since_last_gps_s >= 0.0;
+    }
+
+    static bool hasFreshTimestamp(
+        std::chrono::steady_clock::time_point timestamp,
+        std::chrono::steady_clock::time_point now) {
+        if (timestamp == std::chrono::steady_clock::time_point{}) {
+            return false;
+        }
+        return timestamp <= now && now - timestamp <= std::chrono::milliseconds{200};
+    }
+
+    bool measureErrors(
+        const GPSINSNavigationSolution& solution,
+        double& position_error_m,
+        double& velocity_error_ms,
+        double& attitude_error_deg) const {
+        const auto& attitude = test_config_.synthetic_reference_attitude;
+        if (!test_config_.use_synthetic_trajectory || solution.timestamp < reference_start_time_ ||
+            !std::isfinite(attitude.norm()) || attitude.norm() <= 1e-8) {
+            return false;
+        }
+
+        const double elapsed = std::chrono::duration<double>(
+            solution.timestamp - reference_start_time_).count();
+        const auto& velocity = test_config_.synthetic_reference_velocity_ecef_ms;
+        const Eigen::Vector3d position =
+            test_config_.synthetic_reference_position_ecef_m + velocity * elapsed;
+        position_error_m = (solution.position_ecef_m - position).norm();
+        velocity_error_ms = (solution.velocity_ecef_ms - velocity).norm();
+        attitude_error_deg = quaternionDifferenceDegrees(solution.attitude_quaternion, attitude);
+        return std::isfinite(position_error_m) && std::isfinite(velocity_error_ms) &&
+            std::isfinite(attitude_error_deg);
     }
 
     GPSDenialTestResult::DetectionMetrics measureDetection(
@@ -569,21 +600,27 @@ public:
         std::chrono::steady_clock::time_point denial_start) {
 
         GPSDenialTestResult::DetectionMetrics metrics;
+        if (system_under_test_ == nullptr) {
+            return metrics;
+        }
         auto detection_start = std::chrono::steady_clock::now();
         auto timeout = detection_start + test_config_.detection_measurement_window;
 
         while (std::chrono::steady_clock::now() < timeout) {
-            if (system_under_test_) {
-                auto solution = system_under_test_->getNavigationSolution();
-                if (solution.integration_state == GPSINSIntegrationState::GPS_OUTAGE) {
-                    metrics.outage_detected = true;
-                    metrics.detection_latency = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - denial_start);
-                    metrics.state_after_detection = solution.integration_state;
-                    break;
-                }
+            driveEstimatorSample(EstimatorMeasurementPhase::GPS_DENIED);
+            auto solution = system_under_test_->getNavigationSolution();
+            const auto observed_at = std::chrono::steady_clock::now();
+            if (solution.integration_state == GPSINSIntegrationState::GPS_OUTAGE &&
+                solution.solution_valid && hasFiniteEstimate(solution) &&
+                hasFreshTimestamp(solution.timestamp, observed_at) &&
+                solution.timestamp >= denial_start) {
+                metrics.outage_detected = true;
+                metrics.detection_latency = std::chrono::duration_cast<std::chrono::microseconds>(
+                    solution.timestamp - denial_start);
+                metrics.state_after_detection = solution.integration_state;
+                break;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
 
         metrics.detection_within_requirement =
@@ -591,108 +628,212 @@ public:
             metrics.detection_latency <= std::chrono::microseconds(
                 scenario.expected_detection_time.count() * 1000);
 
-        // Check alert generation timing
-        metrics.alert_generated = metrics.outage_detected;  // Simplified: alert on detection
-        metrics.alert_latency = metrics.detection_latency + std::chrono::microseconds(50000);
-        metrics.alert_within_requirement =
-            metrics.alert_latency <= std::chrono::microseconds(
-                scenario.expected_alert_time.count() * 1000);
-
         return metrics;
     }
 
     GPSDenialTestResult::INSOnlyPerformance measureINSPerformance(
-        const GPSDenialScenario& scenario,
-        std::chrono::milliseconds measurement_duration) {
+        std::chrono::milliseconds measurement_duration,
+        std::chrono::steady_clock::time_point baseline_timestamp,
+        std::chrono::steady_clock::time_point& last_sample_timestamp,
+        std::optional<Eigen::Quaterniond>& last_outage_attitude) {
 
         GPSDenialTestResult::INSOnlyPerformance perf;
         auto start_time = std::chrono::steady_clock::now();
-        auto start_index = trajectory_index_;
-
         double max_pos_err = 0.0;
         double max_vel_err = 0.0;
         double max_att_err = 0.0;
+        double first_position_error = 0.0;
+        double first_velocity_error = 0.0;
+        double first_attitude_error = 0.0;
+        std::chrono::steady_clock::time_point first_sample_timestamp{};
+        const auto sample_period = test_config_.simulation_timestep;
+        auto next_release = start_time;
+        if (sample_period.count() <= 0 || measurement_duration < sample_period) return perf;
 
         while (std::chrono::steady_clock::now() - start_time < measurement_duration) {
-            if (trajectory_index_ >= reference_trajectory_.size()) break;
+            driveEstimatorSample(EstimatorMeasurementPhase::GPS_DENIED);
+            const auto solution = system_under_test_->getNavigationSolution();
+            const auto sampled_at = std::chrono::steady_clock::now();
+            const auto availability = simulator_.getGPSAvailability();
+            const bool expected_outage = !availability.gps_available;
+            const bool state_matches = expected_outage
+                ? solution.integration_state == GPSINSIntegrationState::GPS_OUTAGE
+                : solution.integration_state == GPSINSIntegrationState::GPS_OUTAGE ||
+                  solution.integration_state == GPSINSIntegrationState::DEGRADED ||
+                  solution.integration_state == GPSINSIntegrationState::NAVIGATION;
 
-            auto ins_error = simulator_.getAccumulatedINSError();
+            if (!solution.solution_valid || !hasFiniteEstimate(solution) || !state_matches ||
+                !hasFreshTimestamp(solution.timestamp, sampled_at) ||
+                solution.timestamp <= last_sample_timestamp) {
+                return perf;
+            }
 
-            double pos_err = ins_error.position_error_m.norm();
-            double vel_err = ins_error.velocity_error_ms.norm();
-            double att_err = ins_error.attitude_error_rad.norm() * 180.0 / M_PI;
+            double pos_err = 0.0;
+            double vel_err = 0.0;
+            double att_err = 0.0;
+            if (!measureErrors(solution, pos_err, vel_err, att_err)) {
+                return perf;
+            }
+
+            if (perf.measurement_sample_count == 0) {
+                first_position_error = pos_err;
+                first_velocity_error = vel_err;
+                first_attitude_error = att_err;
+                first_sample_timestamp = solution.timestamp;
+            }
 
             max_pos_err = std::max(max_pos_err, pos_err);
             max_vel_err = std::max(max_vel_err, vel_err);
             max_att_err = std::max(max_att_err, att_err);
-
-            // Record history
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start_time);
+                solution.timestamp - baseline_timestamp);
             perf.position_error_history.emplace_back(elapsed, pos_err);
             perf.velocity_error_history.emplace_back(elapsed, vel_err);
+            ++perf.measurement_sample_count;
+            last_sample_timestamp = solution.timestamp;
+            last_outage_attitude = solution.attitude_quaternion.normalized();
 
-            trajectory_index_++;
-            std::this_thread::sleep_for(test_config_.simulation_timestep);
+            next_release += sample_period;
+            const auto now = std::chrono::steady_clock::now();
+            while (next_release <= now) {
+                next_release += sample_period;
+            }
+            std::this_thread::sleep_until(std::min(next_release, start_time + measurement_duration));
         }
 
+        const auto required_samples = static_cast<std::size_t>(std::max<std::int64_t>(
+            2, measurement_duration.count() / sample_period.count()));
+        perf.measurement_data_available =
+            perf.measurement_sample_count >= required_samples;
         perf.max_position_error_m = max_pos_err;
         perf.max_velocity_error_ms = max_vel_err;
         perf.max_attitude_error_deg = max_att_err;
 
-        // Calculate drift rates
-        double elapsed_minutes = measurement_duration.count() / 60000.0;
+        const double elapsed_minutes = perf.measurement_sample_count > 1
+            ? std::chrono::duration<double, std::ratio<60>>(
+                last_sample_timestamp - first_sample_timestamp).count()
+            : 0.0;
         if (elapsed_minutes > 0) {
-            perf.position_drift_rate_m_per_min = max_pos_err / elapsed_minutes;
-            perf.velocity_drift_rate_ms_per_min = max_vel_err / elapsed_minutes;
-            perf.heading_drift_rate_deg_per_min = max_att_err / elapsed_minutes;
+            perf.position_drift_rate_m_per_min =
+                std::abs(max_pos_err - first_position_error) / elapsed_minutes;
+            perf.velocity_drift_rate_ms_per_min =
+                std::abs(max_vel_err - first_velocity_error) / elapsed_minutes;
+            perf.heading_drift_rate_deg_per_min =
+                std::abs(max_att_err - first_attitude_error) / elapsed_minutes;
         }
 
         // Estimate time until degraded based on drift rate
         if (perf.position_drift_rate_m_per_min > 0) {
-            double minutes_to_degraded =
-                test_config_.position_error_tolerance_m / perf.position_drift_rate_m_per_min;
-            perf.time_until_degraded = std::chrono::seconds(static_cast<int>(minutes_to_degraded * 60));
+            const double seconds = 60.0 * test_config_.position_error_tolerance_m /
+                perf.position_drift_rate_m_per_min;
+            if (seconds >= 0.0 && seconds < static_cast<double>(std::chrono::seconds::max().count())) {
+                perf.time_until_degraded = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::duration<double>(seconds));
+            }
         }
 
         return perf;
     }
 
-    GPSDenialTestResult::ReacquisitionMetrics measureReacquisition(
-        const GPSDenialScenario& scenario) {
+    void measureReacquisition(
+        GPSDenialTestResult& result,
+        std::chrono::steady_clock::time_point last_sample_timestamp,
+        const std::optional<Eigen::Quaterniond>& last_outage_attitude) {
 
-        GPSDenialTestResult::ReacquisitionMetrics metrics;
-        auto reacq_start = std::chrono::steady_clock::now();
-        auto timeout = reacq_start + test_config_.reacquisition_timeout;
-
-        // Stop denial to allow reacquisition
+        auto& metrics = result.reacquisition;
+        metrics.outage_sample_count = result.ins_performance.measurement_sample_count;
         simulator_.stopDenialScenario();
-
-        while (std::chrono::steady_clock::now() < timeout) {
-            if (system_under_test_) {
-                auto solution = system_under_test_->getNavigationSolution();
-                if (solution.integration_state == GPSINSIntegrationState::NAVIGATION) {
-                    metrics.gps_reacquired = true;
-                    metrics.reacquisition_time = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - reacq_start);
-                    metrics.satellites_used_at_reacquisition = solution.num_satellites_used;
-
-                    // Get error at reacquisition
-                    auto ins_error = simulator_.getAccumulatedINSError();
-                    metrics.position_error_at_reacquisition_m = ins_error.position_error_m.norm();
-                    metrics.velocity_error_at_reacquisition_ms = ins_error.velocity_error_ms.norm();
-
-                    // Check for transients
-                    metrics.smooth_transition = true;  // Would need actual attitude monitoring
-                    metrics.max_transient_attitude_deg = 0.5;  // Placeholder
-
-                    break;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto window = test_config_.reacquisition_measurement_window;
+        if (!metrics.pre_denial_measurement_available ||
+            !result.ins_performance.measurement_data_available ||
+            !last_outage_attitude || window.count() <= 0) {
+            return;
         }
 
-        return metrics;
+        const auto start = std::chrono::steady_clock::now();
+        const auto timeout = start + test_config_.reacquisition_timeout;
+        const auto sample_period = test_config_.simulation_timestep;
+        const auto tolerance = test_config_.attitude_error_tolerance_deg;
+        auto next_release = start;
+        auto previous_attitude = *last_outage_attitude;
+        std::chrono::steady_clock::time_point end{};
+        std::size_t stable_samples = 0;
+
+        while (std::chrono::steady_clock::now() < timeout) {
+            driveEstimatorSample(EstimatorMeasurementPhase::REACQUISITION);
+            const auto solution = system_under_test_->getNavigationSolution();
+            const auto now = std::chrono::steady_clock::now();
+            const bool fresh_navigation =
+                solution.integration_state == GPSINSIntegrationState::NAVIGATION &&
+                solution.solution_valid && hasFiniteEstimate(solution) &&
+                hasFreshTimestamp(solution.timestamp, now) &&
+                solution.timestamp > last_sample_timestamp && solution.timestamp >= start &&
+                solution.num_satellites_used >= 4 &&
+                solution.time_since_last_gps_s <=
+                    std::chrono::duration<double>(solution.timestamp - start).count();
+            if (now > timeout || (!fresh_navigation && metrics.gps_reacquired)) {
+                return;
+            }
+            if (fresh_navigation) {
+                if (!metrics.gps_reacquired) {
+                    if (!measureErrors(solution, metrics.position_error_at_reacquisition_m,
+                                       metrics.velocity_error_at_reacquisition_ms,
+                                       metrics.attitude_error_at_reacquisition_deg)) {
+                        return;
+                    }
+                    // Capture diagnostics from the same fix as the recovery errors.
+                    auto& health = result.filter_health;
+                    const auto covariance = system_under_test_->getStateCovariance();
+                    health.innovation_chi_squared = solution.innovation_chi_squared;
+                    health.innovation_consistent = system_under_test_->isHealthy();
+                    health.covariance_trace = covariance.trace();
+                    health.filter_numerically_stable = covariance.allFinite() &&
+                        (covariance.diagonal().array() >= 0.0).all() &&
+                        std::isfinite(health.innovation_chi_squared);
+                    health.covariance_bounded = health.filter_numerically_stable &&
+                        solution.position_uncertainty_m.maxCoeff() < GPSINSConfig::MAX_POSITION_ERROR_M &&
+                        solution.velocity_uncertainty_ms.maxCoeff() < GPSINSConfig::MAX_VELOCITY_ERROR_MS &&
+                        solution.attitude_uncertainty_rad.maxCoeff() * 180.0 / M_PI <=
+                            GPSINSConfig::MAX_ATTITUDE_ERROR_DEG;
+                    health.measurement_data_available = true;
+                    metrics.gps_reacquired = true;
+                    metrics.reacquisition_time =
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            solution.timestamp - start);
+                    metrics.satellites_used_at_reacquisition = solution.num_satellites_used;
+                    end = solution.timestamp + window;
+                }
+
+                // Measure both the excursion from the outage and any step between fixes.
+                const auto& attitude = solution.attitude_quaternion;
+                const double transient = std::max(
+                    quaternionDifferenceDegrees(*last_outage_attitude, attitude),
+                    quaternionDifferenceDegrees(previous_attitude, attitude));
+                metrics.max_transient_attitude_deg =
+                    std::max(metrics.max_transient_attitude_deg, transient);
+                ++metrics.post_reacquisition_sample_count;
+                if (transient > tolerance) {
+                    stable_samples = 0;
+                    metrics.convergence_time = std::chrono::microseconds{0};
+                } else if (++stable_samples == 2) {
+                    metrics.convergence_time = std::chrono::duration_cast<std::chrono::microseconds>(
+                        solution.timestamp - start);
+                }
+                previous_attitude = attitude;
+                last_sample_timestamp = solution.timestamp;
+                if (solution.timestamp >= end) {
+                    const auto intervals = (window.count() - 1) / sample_period.count() + 1;
+                    metrics.measurement_data_available = metrics.post_reacquisition_sample_count >=
+                        static_cast<std::size_t>(intervals + 1);
+                    metrics.smooth_transition = metrics.measurement_data_available &&
+                        metrics.max_transient_attitude_deg <= tolerance;
+                    return;
+                }
+            }
+            next_release += sample_period;
+            if (next_release <= now) return;
+            std::this_thread::sleep_until(std::min(timeout, next_release));
+        }
     }
 };
 
@@ -926,11 +1067,24 @@ GPSDenialTestResult GPSDeniedConditionTestingFramework::executeTest(
                      std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
     result.execution_time = std::chrono::system_clock::now();
 
-    // Generate synthetic reference trajectory if needed
-    if (pImpl_->test_config_.use_synthetic_trajectory) {
-        pImpl_->generateSyntheticTrajectory(scenario.duration);
-        pImpl_->trajectory_index_ = 0;
+    GPSINSNavigationSolution baseline_solution{};
+    pImpl_->driveEstimatorSample(
+        GPSDeniedConditionTestingFramework::EstimatorMeasurementPhase::PRE_DENIAL);
+    if (pImpl_->system_under_test_ != nullptr) {
+        baseline_solution = pImpl_->system_under_test_->getNavigationSolution();
     }
+
+    // Only the time origin comes from the estimator. The configured trajectory
+    // supplies the reference position, velocity and attitude independently.
+    auto& recovery = result.reacquisition;
+    pImpl_->reference_start_time_ = baseline_solution.timestamp;
+    recovery.pre_denial_measurement_available =
+        pImpl_->system_under_test_ != nullptr &&
+        baseline_solution.integration_state == GPSINSIntegrationState::NAVIGATION &&
+        baseline_solution.solution_valid && pImpl_->hasFiniteEstimate(baseline_solution) &&
+        pImpl_->hasFreshTimestamp(baseline_solution.timestamp, std::chrono::steady_clock::now()) &&
+        pImpl_->measureErrors(baseline_solution, recovery.pre_denial_position_error_m,
+            recovery.pre_denial_velocity_error_ms, recovery.pre_denial_attitude_error_deg);
 
     // Report progress
     if (pImpl_->progress_callback_) {
@@ -938,43 +1092,55 @@ GPSDenialTestResult GPSDeniedConditionTestingFramework::executeTest(
     }
 
     // Start the denial scenario
-    auto denial_start = std::chrono::steady_clock::now();
-    pImpl_->simulator_.startDenialScenario(scenario);
+    const auto denial_start = std::chrono::steady_clock::now();
+    const bool denial_started = pImpl_->simulator_.startDenialScenario(scenario);
 
     if (pImpl_->progress_callback_) {
         pImpl_->progress_callback_(scenario, 10.0, "Measuring detection performance");
     }
 
     // Measure detection performance
-    result.detection = pImpl_->measureDetection(scenario, denial_start);
+    if (denial_started) {
+        result.detection = pImpl_->measureDetection(scenario, denial_start);
+    }
 
     if (pImpl_->progress_callback_) {
         pImpl_->progress_callback_(scenario, 30.0, "Measuring INS only performance");
     }
 
     // Measure INS performance during outage
-    result.ins_performance = pImpl_->measureINSPerformance(scenario,
-        std::chrono::milliseconds(std::min(scenario.duration.count(),
-            pImpl_->test_config_.max_test_duration.count() / 2)));
+    const bool duration_supported = scenario.duration.count() > 0 &&
+        scenario.duration <= pImpl_->test_config_.max_test_duration;
+    auto last_sample_timestamp = baseline_solution.timestamp;
+    std::optional<Eigen::Quaterniond> last_outage_attitude;
+    if (denial_started && duration_supported && recovery.pre_denial_measurement_available) {
+        result.ins_performance = pImpl_->measureINSPerformance(
+            scenario.duration, baseline_solution.timestamp,
+            last_sample_timestamp, last_outage_attitude);
+    }
 
     if (pImpl_->progress_callback_) {
         pImpl_->progress_callback_(scenario, 70.0, "Measuring reacquisition performance");
     }
 
     // Measure reacquisition performance
-    result.reacquisition = pImpl_->measureReacquisition(scenario);
-
-    // Check filter health
-    result.filter_health.innovation_consistent = true;
-    result.filter_health.covariance_bounded = true;
-    result.filter_health.filter_numerically_stable = true;
+    pImpl_->measureReacquisition(result, last_sample_timestamp, last_outage_attitude);
 
     // Determine pass/fail
     result.test_passed =
         result.detection.detection_within_requirement &&
+        result.ins_performance.measurement_data_available &&
         (result.ins_performance.position_drift_rate_m_per_min <=
             scenario.max_acceptable_drift_rate_m_per_min) &&
-        result.reacquisition.gps_reacquired;
+        result.reacquisition.gps_reacquired &&
+        result.reacquisition.measurement_data_available &&
+        result.reacquisition.smooth_transition &&
+        result.reacquisition.position_error_at_reacquisition_m <
+            pImpl_->test_config_.position_error_tolerance_m &&
+        result.reacquisition.velocity_error_at_reacquisition_ms <
+            pImpl_->test_config_.velocity_error_tolerance_ms &&
+        result.reacquisition.attitude_error_at_reacquisition_deg <=
+            pImpl_->test_config_.attitude_error_tolerance_deg;
 
     // Record satisfied requirements
     for (const auto& req : scenario.traced_requirements) {
@@ -986,10 +1152,22 @@ GPSDenialTestResult GPSDeniedConditionTestingFramework::executeTest(
     }
 
     // Record failure reasons
-    if (!result.detection.detection_within_requirement) {
+    if (!result.detection.outage_detected) {
+        result.failure_reasons.push_back("No valid GPS outage observation within the detection window");
+    } else if (!result.detection.detection_within_requirement) {
         result.failure_reasons.push_back(
             "Detection time " + std::to_string(result.detection.detection_latency.count() / 1000) +
             "ms exceeded requirement " + std::to_string(scenario.expected_detection_time.count()) + "ms");
+    }
+    if (!recovery.pre_denial_measurement_available) {
+        result.failure_reasons.push_back(
+            "Pre denial estimator or independent reference measurement was unavailable");
+    }
+    if (!duration_supported) {
+        result.failure_reasons.push_back("Requested GPS denial duration is outside the test window");
+    } else if (!result.ins_performance.measurement_data_available) {
+        result.failure_reasons.push_back(
+            "Estimator measurements during GPS denial were unavailable or time misaligned");
     }
     if (result.ins_performance.position_drift_rate_m_per_min >
         scenario.max_acceptable_drift_rate_m_per_min) {
@@ -999,6 +1177,33 @@ GPSDenialTestResult GPSDeniedConditionTestingFramework::executeTest(
     }
     if (!result.reacquisition.gps_reacquired) {
         result.failure_reasons.push_back("GPS reacquisition failed within timeout");
+    }
+    if (!result.reacquisition.measurement_data_available) {
+        result.failure_reasons.push_back(
+            "Reacquisition error measurements were unavailable or time misaligned");
+    }
+    if (result.reacquisition.measurement_data_available &&
+        !result.reacquisition.smooth_transition) {
+        result.failure_reasons.push_back(
+            "Measured reacquisition attitude transient exceeded configured tolerance");
+    }
+    if (result.reacquisition.measurement_data_available &&
+        result.reacquisition.attitude_error_at_reacquisition_deg >
+            pImpl_->test_config_.attitude_error_tolerance_deg) {
+        result.failure_reasons.push_back(
+            "Measured reacquisition attitude error exceeded configured tolerance");
+    }
+    if (result.reacquisition.measurement_data_available &&
+        result.reacquisition.position_error_at_reacquisition_m >=
+            pImpl_->test_config_.position_error_tolerance_m) {
+        result.failure_reasons.push_back(
+            "Measured reacquisition position error exceeded configured tolerance");
+    }
+    if (result.reacquisition.measurement_data_available &&
+        result.reacquisition.velocity_error_at_reacquisition_ms >=
+            pImpl_->test_config_.velocity_error_tolerance_ms) {
+        result.failure_reasons.push_back(
+            "Measured reacquisition velocity error exceeded configured tolerance");
     }
 
     if (pImpl_->progress_callback_) {
@@ -1069,6 +1274,12 @@ GPSDeniedConditionTestingFramework::getTestExecutionConfig() const {
     return pImpl_->test_config_;
 }
 
+void GPSDeniedConditionTestingFramework::setEstimatorSampleDriver(
+    EstimatorSampleDriver driver) {
+    std::lock_guard<std::mutex> lock(pImpl_->mutex_);
+    pImpl_->estimator_sample_driver_ = std::move(driver);
+}
+
 GPSDenialConditionSimulator* GPSDeniedConditionTestingFramework::getSimulator() {
     return &pImpl_->simulator_;
 }
@@ -1084,13 +1295,23 @@ GPSDeniedConditionTestingFramework::validateResults(
 
     std::vector<RequirementValidation> validations;
 
+    const bool all_detected = !results.empty() &&
+        std::all_of(results.begin(), results.end(), [](const GPSDenialTestResult& result) {
+            return result.detection.outage_detected;
+        });
+
     // VR-SIF-04: GPS denied sensor fusion performance
     {
         RequirementValidation val;
         val.requirement_id = "VR-SIF-04";
         val.requirement_text = "Testing shall verify sensor fusion algorithm performance under GPS denied conditions";
-        val.satisfied = std::all_of(results.begin(), results.end(),
-            [](const GPSDenialTestResult& r) { return r.test_passed; });
+        val.satisfied = all_detected && std::all_of(results.begin(), results.end(),
+            [](const GPSDenialTestResult& r) {
+                return r.test_passed && r.ins_performance.measurement_data_available &&
+                    r.reacquisition.pre_denial_measurement_available &&
+                    r.reacquisition.gps_reacquired && r.reacquisition.measurement_data_available &&
+                    r.reacquisition.smooth_transition;
+            });
         val.evidence = "Executed " + std::to_string(results.size()) + " GPS denial scenarios";
         validations.push_back(val);
     }
@@ -1108,7 +1329,7 @@ GPSDeniedConditionTestingFramework::validateResults(
         val.measured_value = worst_detection;
         val.required_value = 200.0;
         val.measurement_unit = "ms";
-        val.satisfied = worst_detection <= 200.0;
+        val.satisfied = all_detected && worst_detection <= 200.0;
         validations.push_back(val);
     }
 
@@ -1127,7 +1348,7 @@ GPSDeniedConditionTestingFramework::validateResults(
         val.measured_value = worst_detection;
         val.required_value = 100.0;
         val.measurement_unit = "ms";
-        val.satisfied = worst_detection <= 100.0;
+        val.satisfied = all_detected && worst_detection <= 100.0;
         validations.push_back(val);
     }
 
@@ -1136,7 +1357,7 @@ GPSDeniedConditionTestingFramework::validateResults(
         RequirementValidation val;
         val.requirement_id = "SR-FCC-04";
         val.requirement_text = "Automatically switch to fallback mode when sensor discrepancies detected";
-        val.satisfied = std::all_of(results.begin(), results.end(),
+        val.satisfied = all_detected && std::all_of(results.begin(), results.end(),
             [](const GPSDenialTestResult& r) {
                 return r.detection.outage_detected &&
                        r.detection.state_after_detection == GPSINSIntegrationState::GPS_OUTAGE;
