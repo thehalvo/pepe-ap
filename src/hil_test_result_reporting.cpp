@@ -213,17 +213,18 @@ RequirementEvaluation evaluateRequirement(
                                     ? "PASS"
                                     : "FAIL";
         }
-    } else if (requirement_id == "VR-FEP-01") {
+    } else if (requirement_id == "VR-FEP-01" || requirement_id == "VR-FEP-04") {
         evaluation.measured_value = results.max_fep_response_time_ms;
         evaluation.limit_value = record.max_fep_response_time_ms;
         evaluation.units = "ms";
         evaluation.basis = "flight envelope edge intervention";
-        if (!results.envelope_protection_triggered) {
+        if (results.fep_timing_violations > 0) {
+            evaluation.status = "FAIL";
+        } else if (!results.envelope_protection_triggered) {
             evaluation.status = "NOT_EXERCISED";
         } else {
             evaluation.status = results.max_fep_response_time_ms <= record.max_fep_response_time_ms &&
                                         results.max_fep_response_time_ms > 0.0 &&
-                                        results.fep_timing_violations == 0 &&
                                         results.test_passed
                                     ? "PASS"
                                     : "FAIL";

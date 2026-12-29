@@ -418,6 +418,39 @@ TEST_F(FEPInterventionLogicTest, MinimumSpeedCorrectionContinuesAcrossHardLimit)
     EXPECT_GT(below_hard_limit.modified.elevator, approaching.modified.elevator);
 }
 
+TEST_F(FEPInterventionLogicTest, OverspeedCorrectionContinuesAcrossMachLimit) {
+    RecordProperty("requirements", "VR-FEP-04 VR-FEP-05 FR-FEP-09");
+    auto state = createNominalState();
+    state.altitude = 41000.0;
+    state.attitude.pitch = -10.0;
+    state.vertical_speed = -4000.0;
+    intervention_logic_->setPredictiveIntervention(LimitType::MAX_SPEED, false, 0.0);
+    intervention_logic_->setInterventionParameters(
+        LimitType::MAX_SPEED, 0.0, 0.0, std::chrono::milliseconds(1));
+    ControlCommands request;
+    request.valid = true;
+    request.elevator = -0.2;
+    // Establish the existing FCC command before the speed limiter takes authority.
+    state.airspeed = 225.0;
+    ASSERT_EQ(intervention_logic_->applyIntervention(request, state, {}).modified.elevator,
+              request.elevator);
+    std::vector<EnvelopeLimit> limits{
+        createLimit(LimitType::MAX_SPEED, 225.5, 230.5, 230.45, true, false)};
+    state.airspeed = limits.front().current_value;
+    intervention_logic_->updateStrategies(state, limits);
+    std::this_thread::sleep_for(3ms);
+    intervention_logic_->updateStrategies(state, limits);
+    const auto approaching = intervention_logic_->applyIntervention(request, state, limits);
+    EXPECT_LT(approaching.modified.elevator, request.elevator);
+
+    limits.front().current_value = state.airspeed = 230.55;
+    limits.front().exceeding = true;
+    intervention_logic_->updateStrategies(state, limits);
+    const auto exceeding = intervention_logic_->applyIntervention(request, state, limits);
+    EXPECT_LE(exceeding.modified.elevator, approaching.modified.elevator);
+    EXPECT_LT(exceeding.modified.elevator, request.elevator);
+}
+
 // Main test runner
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

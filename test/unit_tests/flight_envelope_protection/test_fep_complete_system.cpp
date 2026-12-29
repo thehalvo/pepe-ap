@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "flight_envelope_protection.h"
+#include "fep_delivery_timing_test_support.h"
 #include "aircraft_configuration.h"
 #include "warning_system.h"
 #include <thread>
@@ -215,41 +216,38 @@ TEST_F(FEPCompleteSystemTest, VisualAndAuralWarnings) {
 
 // Test 7: 200ms Intervention Timing (DO-178C Section 4.2)
 TEST_F(FEPCompleteSystemTest, InterventionTimingRequirement) {
-    auto state = createCruiseState();
-
-    // Create critical scenario requiring intervention
-    state.angle_of_attack = 19.0;
-    state.airspeed = 355.0;
-
-    ASSERT_EQ(StatusCode::OK, fep_->update(state));
-
+    RecordProperty("requirements", "VR-FEP-04 PR-FEP-01");
+    ap::test::FEPActuatorDeliveryTestRig path(config_);
+    ASSERT_EQ(path.initializationStatus(), StatusCode::OK);
     ControlCommands commands;
+    commands.valid = true;
     commands.elevator = -0.5;
+    constexpr auto aoa = static_cast<size_t>(LimitType::MAX_AOA);
+    uint64_t previous_event = 0;
+    for (int i = 0; i < 100; ++i) {
+        SCOPED_TRACE(i);
+        auto state = createCruiseState();
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(StatusCode::OK, fep_->update(state));
+        state.angle_of_attack = 19.0;
+        state.airspeed = 355.0;
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(StatusCode::OK, fep_->update(state));
 
-    // Measure intervention timing
-    auto start = std::chrono::steady_clock::now();
-    auto protected_commands = fep_->protectCommands(commands);
-    auto end = std::chrono::steady_clock::now();
-
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
-
-    // Verify 200ms requirement
-    EXPECT_LT(duration.count(), 200);
-
-    // Run multiple iterations to ensure consistent timing
-    for (int i = 0; i < 100; i++) {
-        auto iter_start = std::chrono::steady_clock::now();
-        fep_->protectCommands(commands);
-        auto iter_end = std::chrono::steady_clock::now();
-
-        auto iter_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-            iter_end - iter_start);
-        EXPECT_LT(iter_duration.count(), 200);
+        const auto delivery = path.send(*fep_, state, commands);
+        ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+        ASSERT_TRUE(delivery.accepted_surfaces_match);
+        ASSERT_GT(delivery.commands.elevator, commands.elevator);
+        const auto event = fep_->getInterventionTimingEvidence().latest_by_limit[aoa];
+        ASSERT_TRUE(event.delivered);
+        EXPECT_NE(event.event_id, previous_event);
+        EXPECT_EQ(event.event_id, delivery.token.event_ids[aoa]);
+        EXPECT_EQ(event.detected_at, state.timestamp);
+        EXPECT_EQ(event.delivered_at, delivery.accepted_at);
+        EXPECT_LE(event.delivered_at - event.detected_at, 200ms);
+        previous_event = event.event_id;
     }
-
-    // Check compliance stats
-    auto stats = fep_->getTimingComplianceStats();
-    EXPECT_EQ(0, stats.first); // No violations
+    EXPECT_EQ(fep_->getTimingComplianceStats().first, 0U);
 }
 
 // Test 8: Coordination Between Protection Systems
@@ -373,14 +371,21 @@ TEST_F(FEPCompleteSystemTest, CertificationComplianceSummary) {
     auto result = fep_->protectCommands(cmd);
     EXPECT_LT(result.elevator, cmd.elevator);
 
-    // 2. AoA control accuracy (±0.5°)
-    state.angle_of_attack = 17.5;
+    ap::test::FEPActuatorDeliveryTestRig path(config_);
+    ASSERT_EQ(path.initializationStatus(), StatusCode::OK);
+    state.airspeed = 280.0;
+    state.angle_of_attack = 19.0;
+    state.timestamp = std::chrono::steady_clock::now();
     ASSERT_EQ(StatusCode::OK, fep_->update(state));
-    // Accuracy validation is done internally
-
-    // 3. 200ms intervention timing
-    auto timing_stats = fep_->getTimingComplianceStats();
-    EXPECT_EQ(0, timing_stats.first);
+    cmd.valid = true;
+    cmd.elevator = -0.5;
+    const auto delivery = path.send(*fep_, state, cmd);
+    ASSERT_TRUE(delivery.accepted_surfaces_match);
+    const auto event = fep_->getInterventionTimingEvidence().latest_by_limit[
+        static_cast<size_t>(LimitType::MAX_AOA)];
+    ASSERT_TRUE(event.delivered);
+    EXPECT_EQ(event.delivered_at, delivery.accepted_at);
+    EXPECT_LE(event.delivered_at - state.timestamp, 200ms);
 
     // 4. All limit types protected
     std::vector<LimitType> all_limits = {

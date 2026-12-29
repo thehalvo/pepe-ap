@@ -38,6 +38,66 @@
 namespace ap {
 namespace test {
 
+TEST(StickPusherPitchReductionRateMeasurementTest, IncludesFlatAndRisingAoAIntervals) {
+    using Validator = StickPusherPitchReductionRateValidator;
+
+    const auto start = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    RecordProperty("requirements", "VR-SP-04 PR-SP-04");
+    const double aoa_values[] = {16.0, 14.0, 14.0, 15.0, 7.0};
+    const int elapsed_seconds[] = {0, 1, 3, 4, 5};
+    std::vector<Validator::PitchRateSample> samples;
+    for (size_t i = 0; i < 5; ++i) {
+        Validator::PitchRateSample sample{};
+        sample.timestamp = start + std::chrono::seconds(elapsed_seconds[i]);
+        sample.aoa_deg = aoa_values[i];
+        sample.pusher_active = i < 4;
+        samples.push_back(sample);
+    }
+
+    const double rate = Validator::calculateAoAReductionRate(samples);
+    EXPECT_DOUBLE_EQ(rate, 1.8);
+    EXPECT_FALSE(Validator::meetsMinimumAoAReductionRate(rate));
+}
+
+TEST(StickPusherPitchReductionRateMeasurementTest, EnforcesStrictTwoDegreeBoundary) {
+    using Validator = StickPusherPitchReductionRateValidator;
+
+    const auto start = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    Validator::PitchRateSample first{};
+    first.timestamp = start;
+    first.aoa_deg = 10.0;
+    first.pusher_active = true;
+
+    auto below = first;
+    below.timestamp = start + std::chrono::seconds(1);
+    below.aoa_deg = 8.001;
+    const double below_rate = Validator::calculateAoAReductionRate({first, below});
+    EXPECT_NEAR(below_rate, 1.999, 1.0e-12);
+    EXPECT_FALSE(Validator::meetsMinimumAoAReductionRate(below_rate));
+
+    auto at_requirement = first;
+    at_requirement.timestamp = start + std::chrono::seconds(1);
+    at_requirement.aoa_deg = 8.0;
+    const double threshold_rate =
+        Validator::calculateAoAReductionRate({first, at_requirement});
+    EXPECT_DOUBLE_EQ(threshold_rate, 2.0);
+    EXPECT_TRUE(Validator::meetsMinimumAoAReductionRate(threshold_rate));
+}
+
+TEST(StickPusherPitchReductionRateMeasurementTest, StatisticsIncludeZeroAndNegativeRates) {
+    using Validator = StickPusherPitchReductionRateValidator;
+    std::vector<Validator::ValidationResult> results(3);
+    results[0].average_aoa_reduction_rate = 0.0;
+    results[1].average_aoa_reduction_rate = -1.0;
+    results[2].average_aoa_reduction_rate = 2.0;
+
+    const auto stats = Validator::calculateStatistics(results);
+
+    EXPECT_DOUBLE_EQ(stats.min_achieved_rate, -1.0);
+    EXPECT_DOUBLE_EQ(stats.max_achieved_rate, 2.0);
+    EXPECT_DOUBLE_EQ(stats.average_achieved_rate, 1.0 / 3.0);
+}
+
 /**
  * @brief Test fixture for stick pusher pitch reduction rate validation
  */
@@ -219,9 +279,8 @@ TEST_F(StickPusherPitchReductionRateValidationTest, MinimumPitchReductionRateReq
     // Verify requirement is met
     EXPECT_TRUE(result.meets_2_deg_sec_requirement)
         << "Stick pusher must achieve at least 2 deg/sec AoA reduction rate";
-    EXPECT_GE(result.average_aoa_reduction_rate,
-              StickPusherPitchReductionRateValidator::MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC -
-              StickPusherPitchReductionRateValidator::PITCH_RATE_TOLERANCE_DEG_SEC)
+    EXPECT_TRUE(StickPusherPitchReductionRateValidator::meetsMinimumAoAReductionRate(
+        result.average_aoa_reduction_rate))
         << "Average AoA reduction rate must meet PR-SP-04 requirement";
 }
 
@@ -271,8 +330,8 @@ TEST_F(StickPusherPitchReductionRateValidationTest, StandardConditionsValidation
     EXPECT_EQ(stats.conditions_passed, stats.total_conditions_tested)
         << "All approach-to-stall conditions must meet 2 deg/sec requirement";
     EXPECT_GE(stats.min_achieved_rate,
-              StickPusherPitchReductionRateValidator::MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC - 0.2)
-        << "Minimum achieved rate must be near 2 deg/sec";
+              StickPusherPitchReductionRateValidator::MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC)
+        << "Minimum achieved rate must meet 2 deg/sec";
 }
 
 /**
@@ -296,8 +355,8 @@ TEST_F(StickPusherPitchReductionRateValidationTest, CleanConfigurationPitchReduc
 
     EXPECT_TRUE(result.overall_compliant)
         << "Clean configuration must achieve compliant pitch reduction rate";
-    EXPECT_GE(result.average_aoa_reduction_rate, 1.9)
-        << "Clean config rate should be at or near 2 deg/sec";
+    EXPECT_GE(result.average_aoa_reduction_rate, 2.0)
+        << "Clean config rate must meet 2 deg/sec";
 }
 
 /**
@@ -321,8 +380,8 @@ TEST_F(StickPusherPitchReductionRateValidationTest, LandingConfigurationPitchRed
 
     EXPECT_TRUE(result.overall_compliant)
         << "Landing configuration must achieve compliant pitch reduction rate";
-    EXPECT_GE(result.average_aoa_reduction_rate, 1.9)
-        << "Landing config rate should be at or near 2 deg/sec";
+    EXPECT_GE(result.average_aoa_reduction_rate, 2.0)
+        << "Landing config rate must meet 2 deg/sec";
 }
 
 /**
@@ -346,8 +405,8 @@ TEST_F(StickPusherPitchReductionRateValidationTest, HighAltitudePitchReductionRa
 
     EXPECT_TRUE(result.overall_compliant)
         << "High altitude must achieve compliant pitch reduction rate";
-    EXPECT_GE(result.average_aoa_reduction_rate, 1.9)
-        << "High altitude rate should be at or near 2 deg/sec";
+    EXPECT_GE(result.average_aoa_reduction_rate, 2.0)
+        << "High altitude rate must meet 2 deg/sec";
 }
 
 /**

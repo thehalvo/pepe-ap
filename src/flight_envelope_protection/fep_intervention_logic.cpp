@@ -360,11 +360,8 @@ void FEPInterventionLogic::applyGraduatedLimiting(ControlCommands& commands,
         case LimitType::MAX_SPEED:
         case LimitType::MIN_SPEED: {
             // Speed protection via pitch control
-            const double speed_reference =
-                limit.type == LimitType::MAX_SPEED && limit.current_value > limit.hard_limit
-                    ? limit.hard_limit
-                    : limit.soft_limit;
-            double speed_error = limit.current_value - speed_reference;
+            // Keep the correction continuous when crossing either hard speed limit.
+            const double speed_error = limit.current_value - limit.soft_limit;
             double pitch_correction = 0.0;
 
             if (limit.type == LimitType::MAX_SPEED && speed_error > 0) {

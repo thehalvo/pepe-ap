@@ -130,7 +130,7 @@ void AircraftDynamicsModel::update(double dt_seconds) {
     computeAtmosphereProperties();
 }
 
-void AircraftDynamicsModel::setControls(const ControlCommands& controls) {
+bool AircraftDynamicsModel::setControls(const ControlCommands& controls) {
     std::lock_guard<std::mutex> lock(state_mutex_);
     controls_ = controls;
     controls_.elevator = std::isfinite(controls_.elevator)
@@ -141,6 +141,9 @@ void AircraftDynamicsModel::setControls(const ControlCommands& controls) {
         ? std::clamp(controls_.rudder, -1.0, 1.0) : 0.0;
     controls_.throttle = std::isfinite(controls_.throttle)
         ? std::clamp(controls_.throttle, 0.0, 1.0) : 0.0;
+    return controls.valid && controls_.elevator == controls.elevator &&
+           controls_.aileron == controls.aileron && controls_.rudder == controls.rudder &&
+           controls_.throttle == controls.throttle;
 }
 
 AircraftState AircraftDynamicsModel::getAircraftState() const {
@@ -196,6 +199,7 @@ AircraftState AircraftDynamicsModel::getAircraftState() const {
         state.sideslip_angle = 0.0;
     }
 
+    state.temperature_c = atmosphere_.temperature_C;
     state.flap_position_deg = flap_position_deg_;
     state.flap_position = flap_position_deg_;
     state.gear_extended = gear_extended_;

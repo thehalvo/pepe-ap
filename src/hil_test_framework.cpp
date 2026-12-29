@@ -1,4 +1,5 @@
 #include "hil_test_framework.h"
+#include "protection_command_arbiter.h"
 #include "afdm_fcc_command_interface.h"
 #include "hil_test_result_reporting.h"
 #include <iostream>
@@ -230,8 +231,8 @@ bool HILTestFramework::initialize(const HILTestConfig& config) {
     processor_utilization_meter_.reset();
     
     // Reset timing validation state
-    fep_envelope_detected_ = false;
-    fep_limit_detections_.clear();
+    pending_fep_delivery_ = {};
+    current_control_commands_ = {};
     sps_condition_detected_ = false;
     sps_shaker_condition_detected_ = false;
     sps_pusher_condition_detected_ = false;
@@ -405,6 +406,9 @@ HILTestResults HILTestFramework::runTest(
         return results;
     }
     
+    const auto initial_fep = fep_ ? fep_->getInterventionTimingEvidence()
+                                  : FEPInterventionTimingEvidence{};
+
     // Run test setup
     if (test_setup) {
         test_setup();
@@ -490,6 +494,25 @@ HILTestResults HILTestFramework::runTest(
         results.avg_fep_response_time_ms = std::accumulate(fep_response_time_history_.begin(), fep_response_time_history_.end(), 0.0) / fep_response_time_history_.size();
         results.safety_response_time_ms = results.max_fep_response_time_ms;
     }
+    // A missing receipt must not appear as a zero millisecond response or be
+    // hidden by another limit whose correction did reach the aircraft.
+    if (fep_) {
+        const auto final_fep = fep_->getInterventionTimingEvidence();
+        if (final_fep.detected_events < initial_fep.detected_events ||
+            final_fep.timing_violations < initial_fep.timing_violations) {
+            results.error_messages.emplace_back("FEP timing evidence reset during the test");
+        } else {
+            const auto expected = final_fep.detected_events - initial_fep.detected_events +
+                                  initial_fep.pending_events;
+            if (expected > fep_response_time_history_.size()) {
+                results.error_messages.emplace_back("Missing aircraft acceptance for " +
+                    std::to_string(expected - fep_response_time_history_.size()) +
+                    " FEP intervention events");
+            }
+            results.fep_timing_violations = static_cast<int>(
+                final_fep.timing_violations - initial_fep.timing_violations);
+        }
+    }
     
     if (!sps_response_time_history_.empty()) {
         results.max_sps_response_time_ms = *std::max_element(sps_response_time_history_.begin(), sps_response_time_history_.end());
@@ -524,6 +547,7 @@ HILTestResults HILTestFramework::runTest(
     bool timing_valid = (results.max_loop_latency_ms <= config_.max_loop_latency_ms) &&
                        (results.max_fcc_execution_time_ms <= config_.max_fcc_execution_time_ms) &&
                        (results.max_sensor_pipeline_latency_ms <= config_.max_sensor_pipeline_latency_ms) &&
+                       (results.fep_timing_violations == 0) &&
                        (results.max_fep_response_time_ms <= config_.max_fep_response_time_ms) &&
                        (!config_.validate_sps_timing ||
                         ((results.max_sps_response_time_ms <= config_.max_sps_shaker_response_ms) &&
@@ -536,7 +560,10 @@ HILTestResults HILTestFramework::runTest(
     if (results.max_loop_latency_ms > config_.max_loop_latency_ms) results.loop_timing_violations++;
     if (results.max_fcc_execution_time_ms > config_.max_fcc_execution_time_ms) results.fcc_timing_violations++;
     if (results.max_sensor_pipeline_latency_ms > config_.max_sensor_pipeline_latency_ms) results.sensor_timing_violations++;
-    if (results.max_fep_response_time_ms > config_.max_fep_response_time_ms) results.fep_timing_violations++;
+    if (results.max_fep_response_time_ms > config_.max_fep_response_time_ms &&
+        results.fep_timing_violations == 0) {
+        ++results.fep_timing_violations;
+    }
     if (config_.validate_sps_timing &&
         results.max_sps_response_time_ms > config_.max_sps_shaker_response_ms) {
         results.sps_timing_violations++;
@@ -634,12 +661,29 @@ void HILTestFramework::executeSystemCycle() {
     // Process flight control computer
     processFlightControlComputer();
     
-    // Process flight envelope protection
-    processFlightEnvelopeProtection();
-    
-    // Process stall protection
-    processStallProtection();
-    
+    // Only the corrections that survive arbitration can earn a delivery receipt.
+    const auto state = getCurrentAircraftState();
+    const bool fep_ready = processFlightEnvelopeProtection(state);
+    const bool sps_ready = processStallProtection(state);
+    if (fep_ready || sps_ready) {
+        ControlCommands request;
+        if (fcc_) {
+            request = getCurrentControlCommands();
+        } else {
+            // A protection only simulation starts each cycle with neutral inputs.
+            request.valid = true;
+        }
+        const auto result = ProtectionCommandArbiter{}.arbitrate(
+            request, state, fep_ready ? fep_.get() : nullptr,
+            sps_ready ? sps_.get() : nullptr, nullptr, true, true);
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        current_control_commands_ = result.commands;
+        pending_fep_delivery_ = result.fep_delivery;
+    } else if (!fcc_) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        current_control_commands_ = {};
+    }
+
     // Validate timing requirements
     if (config_.enable_timing_validation) {
         validateTiming();
@@ -657,21 +701,49 @@ void HILTestFramework::executeSystemCycle() {
 }
 
 void HILTestFramework::updateAircraftDynamics(double dt_seconds) {
+    const bool accepted = aircraft_model_ && aircraft_model_->setControls(current_control_commands_);
+    if (pending_fep_delivery_.limit_mask != 0U) {
+        recordFEPDelivery(std::chrono::steady_clock::now(), accepted);
+        pending_fep_delivery_ = {};
+    }
     if (!aircraft_model_) return;
-    
-    // Apply current control commands to aircraft model
-    aircraft_model_->setControls(current_control_commands_);
-    
-    // Update aircraft dynamics
+
     aircraft_model_->update(dt_seconds);
-    
-    // Get updated aircraft state
-    current_aircraft_state_ = aircraft_model_->getAircraftState();
+    const auto state = aircraft_model_->getAircraftState();
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    current_aircraft_state_ = state;
+}
+
+void HILTestFramework::recordFEPDelivery(TimePoint attempted_at, bool accepted) {
+    if (!fep_) return;
+    fep_->recordInterventionDeliveryAttempt(pending_fep_delivery_, attempted_at, accepted);
+    if (!accepted) return;
+
+    const auto evidence = fep_->getInterventionTimingEvidence();
+    for (size_t i = 0; i < evidence.latest_by_limit.size(); ++i) {
+        const auto& event = evidence.latest_by_limit[i];
+        if (!(pending_fep_delivery_.limit_mask & (1U << i)) ||
+            event.event_id != pending_fep_delivery_.event_ids[i] ||
+            !event.delivered || event.delivered_at != attempted_at) {
+            continue;
+        }
+        envelope_protection_triggered_ = true;
+        ++safety_intervention_count_;
+        fep_response_time_history_.push_back(event.response_time_ms);
+        if (data_logger_) {
+            data_logger_->logTiming("FEP_RESPONSE", event.response_time_ms);
+            if (event.response_time_ms > config_.max_fep_response_time_ms) {
+                data_logger_->logTimingViolation("FEP", "Response Time",
+                    event.response_time_ms, config_.max_fep_response_time_ms);
+            }
+        }
+    }
 }
 
 void HILTestFramework::updateSensorData() {
     // Measure sensor pipeline latency (sensor read → fused state)
     sensor_update_start_ = std::chrono::high_resolution_clock::now();
+    const auto sample_start = std::chrono::steady_clock::now();
     
     AirData sensed_air_data;
     InertialData sensed_inertial_data;
@@ -821,6 +893,7 @@ void HILTestFramework::updateSensorData() {
         sensed_state.load_factor_g = sensed_state.nz;
         sensed_state.mach_number = next_air_data.mach;
         sensed_state.vertical_speed = next_air_data.vertical_speed;
+        sensed_state.oldest_contributing_sample = sample_start;
         sensed_state.timestamp = std::chrono::steady_clock::now();
         current_aircraft_state_ = sensed_state;
     }
@@ -1072,134 +1145,14 @@ void HILTestFramework::processFlightControlComputer() {
     }
 }
 
-void HILTestFramework::processFlightEnvelopeProtection() {
-    if (!fep_) return;
+bool HILTestFramework::processFlightEnvelopeProtection(const AircraftState& state) {
+    if (!fep_) return false;
 
-    AircraftState state;
-    state.airspeed = static_cast<Knots>(current_air_data_.indicated_airspeed);
-    state.altitude = static_cast<Feet>(current_air_data_.pressure_altitude);
-    state.angle_of_attack = static_cast<Degrees>(current_air_data_.angle_of_attack);
-    state.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
-    state.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
-    state.attitude.yaw = static_cast<Degrees>(current_inertial_data_.heading_deg);
-    state.heading = static_cast<Degrees>(current_inertial_data_.heading_deg);
-    state.nz = current_inertial_data_.az_g;
-    state.bank_angle = state.attitude.roll;
-    state.load_factor_g = state.nz;
-    state.mach_number = current_air_data_.mach;
-    state.vertical_speed = current_air_data_.vertical_speed;
-
-    auto hard_limit_exceeded = [&state](const EnvelopeLimit& limit) {
-        switch (limit.type) {
-            case LimitType::MIN_SPEED:
-                return state.airspeed < limit.hard_limit;
-            case LimitType::MAX_SPEED:
-                return state.airspeed > limit.hard_limit;
-            case LimitType::MAX_AOA:
-                return state.angle_of_attack > limit.hard_limit;
-            case LimitType::MIN_AOA:
-                return state.angle_of_attack < limit.hard_limit;
-            case LimitType::MAX_BANK_ANGLE:
-                return std::abs(state.attitude.roll) > limit.hard_limit;
-            case LimitType::MAX_PITCH_UP:
-                return state.attitude.pitch > limit.hard_limit;
-            case LimitType::MAX_PITCH_DOWN:
-                return state.attitude.pitch < limit.hard_limit;
-            case LimitType::MAX_LOAD_FACTOR:
-                return state.nz > limit.hard_limit;
-            case LimitType::MIN_LOAD_FACTOR:
-                return state.nz < limit.hard_limit;
-        }
-        return false;
-    };
-
-    const auto limits = fep_->getLimits();
-    for (auto detection = fep_limit_detections_.begin();
-         detection != fep_limit_detections_.end();) {
-        const auto limit = std::find_if(
-            limits.begin(), limits.end(),
-            [type = detection->first](const EnvelopeLimit& candidate) {
-                return candidate.type == type;
-            });
-        if (limit == limits.end() || !hard_limit_exceeded(*limit)) {
-            detection = fep_limit_detections_.erase(detection);
-        } else {
-            ++detection;
-        }
-    }
-
-    const auto detection_start = std::chrono::high_resolution_clock::now();
-    for (const auto& limit : limits) {
-        if (hard_limit_exceeded(limit) &&
-            fep_limit_detections_.find(limit.type) == fep_limit_detections_.end()) {
-            fep_limit_detections_.emplace(
-                limit.type, std::make_pair(detection_start, false));
-        }
-    }
-    fep_envelope_detected_ = !fep_limit_detections_.empty();
-
-    // Measure FEP execution time
-    double execution_time_ms = measureExecutionTime([this]() {
-        AircraftState state;
-        state.airspeed = static_cast<Knots>(current_air_data_.indicated_airspeed);
-        state.altitude = static_cast<Feet>(current_air_data_.pressure_altitude);
-        state.angle_of_attack = static_cast<Degrees>(current_air_data_.angle_of_attack);
-        state.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
-        state.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
-        state.attitude.yaw = static_cast<Degrees>(current_inertial_data_.heading_deg);
-        state.heading = static_cast<Degrees>(current_inertial_data_.heading_deg);
-        state.nz = current_inertial_data_.az_g;
-        state.bank_angle = state.attitude.roll;
-        state.load_factor_g = state.nz;
-        state.mach_number = current_air_data_.mach;
-        state.vertical_speed = current_air_data_.vertical_speed;
-
-        fep_->update(state);
-        current_control_commands_ = fep_->protectCommands(current_control_commands_);
-        current_fep_status_.active = fep_->isProtectionActive();
+    bool ready = false;
+    const double execution_time_ms = measureExecutionTime([&] {
+        ready = fep_->update(state) == StatusCode::OK;
+        current_fep_status_.active = ready && fep_->isProtectionActive();
     });
-
-    // Measure response time after each configured hard limit becomes active
-    const auto updated_limits = fep_->getLimits();
-    const auto response_end = std::chrono::high_resolution_clock::now();
-    for (auto& detection_entry : fep_limit_detections_) {
-        const LimitType type = detection_entry.first;
-        auto& detection = detection_entry.second;
-        if (detection.second) {
-            continue;
-        }
-
-        const auto limit = std::find_if(
-            updated_limits.begin(), updated_limits.end(),
-            [type](const EnvelopeLimit& candidate) {
-                return candidate.type == type;
-            });
-        if (limit == updated_limits.end() || !limit->exceeding) {
-            continue;
-        }
-
-        detection.second = true;
-        envelope_protection_triggered_ = true;
-        safety_intervention_count_++;
-        const double response_time_ms = std::chrono::duration<double>(
-            response_end - detection.first).count() * 1000.0;
-
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            fep_response_time_history_.push_back(response_time_ms);
-        }
-
-        if (data_logger_) {
-            data_logger_->logTiming("FEP_RESPONSE", response_time_ms);
-
-            if (response_time_ms > config_.max_fep_response_time_ms) {
-                data_logger_->logTimingViolation("FEP", "Response Time",
-                                                response_time_ms, config_.max_fep_response_time_ms);
-            }
-        }
-    }
-
-    fep_envelope_detected_ = !fep_limit_detections_.empty();
 
     if (data_logger_) {
         data_logger_->logTiming("FEP", execution_time_ms);
@@ -1216,10 +1169,11 @@ void HILTestFramework::processFlightEnvelopeProtection() {
         std::lock_guard<std::mutex> lock(state_mutex_);
         fep_execution_time_history_.push_back(execution_time_ms);
     }
+    return ready;
 }
 
-void HILTestFramework::processStallProtection() {
-    if (!sps_) return;
+bool HILTestFramework::processStallProtection(const AircraftState& state) {
+    if (!sps_) return false;
 
     // Check for stall conditions (5 knot margin for shaker, critical AoA for pusher)
     bool approaching_stall = (current_air_data_.indicated_airspeed < 140.0) ||  // 5 knot margin above stall
@@ -1233,27 +1187,11 @@ void HILTestFramework::processStallProtection() {
         sps_detection_start_ = std::chrono::high_resolution_clock::now();
     }
 
-    // Measure SPS execution time
-    double execution_time_ms = measureExecutionTime([this]() {
-        AircraftState state;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            state = current_aircraft_state_;
-        }
-        state.airspeed = static_cast<Knots>(current_air_data_.indicated_airspeed);
-        state.altitude = static_cast<Feet>(current_air_data_.pressure_altitude);
-        state.angle_of_attack = static_cast<Degrees>(current_air_data_.angle_of_attack);
-        state.attitude.pitch = static_cast<Degrees>(current_inertial_data_.pitch_deg);
-        state.attitude.roll = static_cast<Degrees>(current_inertial_data_.roll_deg);
-        state.attitude.yaw = static_cast<Degrees>(current_inertial_data_.heading_deg);
-        state.bank_angle = state.attitude.roll;
-        state.load_factor_g = state.nz;
-        state.mach_number = current_air_data_.mach;
-        state.vertical_speed = current_air_data_.vertical_speed;
-
-        sps_->update(state);
-        current_control_commands_ = sps_->protectCommands(current_control_commands_);
-        current_sps_status_.active = (sps_->getStickShakerStatus().active || sps_->getStickPusherStatus().active);
+    bool ready = false;
+    const double execution_time_ms = measureExecutionTime([&] {
+        ready = sps_->update(state) == StatusCode::OK;
+        current_sps_status_.active = ready &&
+            (sps_->getStickShakerStatus().active || sps_->getStickPusherStatus().active);
     });
 
     bool shaker_active = sps_->getStickShakerStatus().active;
@@ -1387,6 +1325,7 @@ void HILTestFramework::processStallProtection() {
         std::lock_guard<std::mutex> lock(state_mutex_);
         sps_execution_time_history_.push_back(execution_time_ms);
     }
+    return ready;
 }
 
 template<typename Func>

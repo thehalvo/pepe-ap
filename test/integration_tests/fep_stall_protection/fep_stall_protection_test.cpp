@@ -43,6 +43,7 @@
 #include "stall_protection.h"
 #include "fep_stall_protection_coordinator.h"
 #include "protection_command_arbiter.h"
+#include "fep_delivery_timing_test_support.h"
 #include "ap_types.h"
 #include <gtest/gtest.h>
 #include <memory>
@@ -488,6 +489,8 @@ TEST_F(FEPStallProtectionIntegrationTest, HighAoAResponse) {
     
     // Create state data approaching the AoA limit
     AircraftState high_aoa_state = normal_state_;
+    high_aoa_state.timestamp = std::chrono::steady_clock::now();
+    high_aoa_state.oldest_contributing_sample = high_aoa_state.timestamp;
     
     // Set AoA to slightly below the hard limit but above the soft limit
     high_aoa_state.angle_of_attack = (aoa_limit.soft_limit + aoa_limit.hard_limit) / 2.0;
@@ -496,25 +499,8 @@ TEST_F(FEPStallProtectionIntegrationTest, HighAoAResponse) {
     ControlCommands pitch_up_command;
     pitch_up_command.elevator = -0.5;
     
-    // Record start time
-    auto start_time = std::chrono::steady_clock::now();
-    
-    // Update FEP with the high AoA state
     ASSERT_EQ(fep->update(high_aoa_state), StatusCode::OK);
-    
-    // Apply FEP to the pitch-up command
     ControlCommands protected_commands = fep->protectCommands(pitch_up_command);
-    
-    // Record end time
-    auto end_time = std::chrono::steady_clock::now();
-    
-    // Calculate intervention time
-    auto intervention_time = std::chrono::duration_cast<std::chrono::milliseconds>(
-        end_time - start_time).count();
-    
-    // Requirement 4.2: Intervention timing < 200 ms
-    EXPECT_LT(intervention_time, 200) 
-        << "FEP intervention took " << intervention_time << "ms, exceeding 200ms requirement";
     
     // Verify protection was applied - elevator command should be limited
     EXPECT_GT(protected_commands.elevator, pitch_up_command.elevator)
@@ -531,15 +517,30 @@ TEST_F(FEPStallProtectionIntegrationTest, HighAoAResponse) {
         [](const auto& limit) { return limit.type == LimitType::MAX_AOA; });
     ASSERT_NE(current_aoa_limit, current_limits.end());
     high_aoa_state.angle_of_attack = current_aoa_limit->hard_limit + 1.0;
-    
-    // Update FEP again
+    high_aoa_state.timestamp = std::chrono::steady_clock::now();
+    high_aoa_state.oldest_contributing_sample = high_aoa_state.timestamp;
     ASSERT_EQ(fep->update(high_aoa_state), StatusCode::OK);
-    
-    // Apply FEP to the pitch-up command again
-    protected_commands = fep->protectCommands(pitch_up_command);
-    
-    EXPECT_GT(protected_commands.elevator, 0.0)
+
+    FEPActuatorDeliveryTestRig actuator_path(config_);
+    ASSERT_EQ(actuator_path.initializationStatus(), StatusCode::OK);
+    pitch_up_command.valid = true;
+    const auto delivery = actuator_path.send(*fep, high_aoa_state, pitch_up_command);
+    ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+    ASSERT_TRUE(delivery.accepted_surfaces_match);
+    ASSERT_NE(delivery.token.limit_mask, 0U);
+    EXPECT_GT(delivery.commands.elevator, 0.0)
         << "FEP did not override with nose-down command when exceeding AoA hard limit";
+
+    const size_t aoa_index = static_cast<size_t>(LimitType::MAX_AOA);
+    ASSERT_NE(delivery.token.limit_mask & (1U << aoa_index), 0U);
+    const auto evidence = fep->getInterventionTimingEvidence();
+    const auto& record = evidence.latest_by_limit[aoa_index];
+    ASSERT_EQ(record.event_id, delivery.token.event_ids[aoa_index]);
+    EXPECT_EQ(record.detected_at, high_aoa_state.oldest_contributing_sample);
+    ASSERT_TRUE(record.delivered);
+    EXPECT_EQ(record.delivered_at, delivery.accepted_at);
+    EXPECT_GT(delivery.accepted->elevator_left, 0.0);
+    EXPECT_LE(record.response_time_ms, evidence.budget_ms);
 }
 
 /**
@@ -1146,55 +1147,51 @@ TEST_F(FEPStallProtectionIntegrationTest, ProtectionPriorityResolution) {
  * and meet their respective timing requirements (FEP: 200ms, SPS: 1s stick pusher).
  */
 TEST_F(FEPStallProtectionIntegrationTest, SimultaneousActivationTiming) {
-    // Create a state that triggers both protections
+    RecordProperty("requirements", "VR-FEP-04 PR-FEP-01 PR-SP-03 SR-SP-04");
+    FEPActuatorDeliveryTestRig actuator_path(config_);
+    ASSERT_EQ(actuator_path.initializationStatus(), StatusCode::OK);
     AircraftState critical_state = normal_state_;
-    critical_state.angle_of_attack = 17.0;    // Critical stall AoA
-    critical_state.airspeed = 340.0;          // Near VMO
-    critical_state.attitude.roll = 40.0;      // High bank
-    
-    auto start_time = std::chrono::steady_clock::now();
-    
-    // Update both systems simultaneously
+    critical_state.angle_of_attack = 17.0;
+    critical_state.airspeed = 340.0;
+    critical_state.attitude.roll = critical_state.bank_angle = 40.0;
+    const auto onset = std::chrono::steady_clock::now();
+    critical_state.timestamp = critical_state.oldest_contributing_sample = onset;
     ASSERT_EQ(fep->update(critical_state), StatusCode::OK);
-    ASSERT_EQ(sps->update(critical_state), StatusCode::OK);
-    
-    // Apply protections
+    ASSERT_NO_FATAL_FAILURE(submitCriticalMeasurements(critical_state));
+    ASSERT_EQ(fep->update(critical_state), StatusCode::OK);
+    const auto pusher = sps->getStickPusherStatus();
+    ASSERT_TRUE(pusher.active);
+    EXPECT_GE(pusher.start_time, onset);
+    EXPECT_LE(pusher.start_time - onset, std::chrono::seconds(1));
+
     ControlCommands test_command;
     test_command.elevator = -0.7;
     test_command.aileron = 0.5;
-    
-    auto protection_start = std::chrono::steady_clock::now();
-    ControlCommands fep_protected = fep->protectCommands(test_command);
-    auto fep_time = std::chrono::steady_clock::now();
-    
-    ControlCommands sps_protected = sps->protectCommands(fep_protected);
-    auto sps_time = std::chrono::steady_clock::now();
-    
-    // Calculate timing for each system
-    auto fep_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        fep_time - protection_start).count();
-    auto sps_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        sps_time - fep_time).count();
-    auto total_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        sps_time - start_time).count();
-    
-    // Requirement validation
-    EXPECT_LT(fep_duration, 200) 
-        << "FEP protection took " << fep_duration << "ms, exceeding 200ms requirement";
-    
-    // Total protection chain should still be well under limits
-    EXPECT_LT(total_duration, 300) 
-        << "Total protection chain took " << total_duration << "ms, may be too slow";
-    
-    // Validate that stick pusher activated if in critical stall
-    if (sps->getState() == StallProtectionState::STALL_PROTECTION) {
-        StickPusherStatus pusher = sps->getStickPusherStatus();
-        EXPECT_TRUE(pusher.active) << "Stick pusher not active in critical stall state";
-        
-        auto pusher_activation_time = std::chrono::duration_cast<std::chrono::milliseconds>(
-            pusher.start_time - start_time).count();
-        EXPECT_LT(pusher_activation_time, 1000) 
-            << "Stick pusher took " << pusher_activation_time << "ms, exceeding 1000ms requirement";
+
+    test_command.valid = true;
+    const auto arbitration = ProtectionCommandArbiter{}.arbitrate(
+        test_command, critical_state, fep.get(), sps.get(), nullptr, true);
+    ASSERT_TRUE(arbitration.command_valid);
+    const auto delivery = actuator_path.sendArbitrated(
+        *fep, critical_state, arbitration);
+    ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+    ASSERT_TRUE(delivery.accepted_surfaces_match);
+    ASSERT_NE(delivery.token.limit_mask & interventionLimitBit(LimitType::MAX_BANK_ANGLE), 0U);
+    EXPECT_LT(delivery.commands.aileron, 0.0);
+    EXPECT_GT(delivery.accepted->aileron_left, 0.0);
+    EXPECT_LT(delivery.accepted->aileron_right, 0.0);
+    EXPECT_GT(delivery.accepted->elevator_left, 0.0);
+    EXPECT_GT(delivery.accepted->elevator_right, 0.0);
+
+    const auto evidence = fep->getInterventionTimingEvidence();
+    for (size_t index = 0; index < FEP_LIMIT_TYPE_COUNT; ++index) {
+        if ((delivery.token.limit_mask & (1U << index)) == 0U) continue;
+        const auto& record = evidence.latest_by_limit[index];
+        ASSERT_EQ(record.event_id, delivery.token.event_ids[index]);
+        EXPECT_EQ(record.detected_at, critical_state.oldest_contributing_sample);
+        ASSERT_TRUE(record.delivered);
+        EXPECT_EQ(record.delivered_at, delivery.accepted_at);
+        EXPECT_LE(record.response_time_ms, evidence.budget_ms);
     }
 }
 
@@ -1470,6 +1467,7 @@ TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
     // Test 1: FEP 200ms requirement under various conditions
     struct TimingTestScenario {
         std::string name;
+        LimitType expected_limit;
         AircraftState state;
         ControlCommands commands;
         double max_fep_time_ms;
@@ -1478,6 +1476,7 @@ TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
     std::vector<TimingTestScenario> timing_scenarios = {
         {
             "Overspeed scenario",
+            LimitType::MAX_SPEED,
             [this]() {
                 AircraftState state = normal_state_;
                 state.airspeed = 355.0;
@@ -1492,9 +1491,17 @@ TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
         },
         {
             "High AoA scenario",
+            LimitType::MAX_AOA,
             [this]() {
                 AircraftState state = normal_state_;
-                state.angle_of_attack = 15.0;
+                const auto limits = fep->getLimits();
+                const auto aoa_limit = std::find_if(
+                    limits.begin(), limits.end(), [](const EnvelopeLimit& limit) {
+                        return limit.type == LimitType::MAX_AOA;
+                    });
+                if (aoa_limit != limits.end()) {
+                    state.angle_of_attack = aoa_limit->hard_limit + 1.0;
+                }
                 return state;
             }(),
             []() {
@@ -1506,6 +1513,7 @@ TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
         },
         {
             "Excessive bank scenario",
+            LimitType::MAX_BANK_ANGLE,
             [this]() {
                 AircraftState state = normal_state_;
                 state.attitude.roll = 55.0;
@@ -1519,20 +1527,49 @@ TEST_F(FEPStallProtectionIntegrationTest, ComprehensiveTimingValidation) {
             200.0
         }
     };
-    
+
     for (const auto& scenario : timing_scenarios) {
-        ASSERT_EQ(fep->update(scenario.state), StatusCode::OK);
-        
-        auto start_time = std::chrono::high_resolution_clock::now();
-        ControlCommands result = fep->protectCommands(scenario.commands);
-        auto end_time = std::chrono::high_resolution_clock::now();
-        
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(
-            end_time - start_time).count() / 1000.0;
-        
-        EXPECT_LT(duration, scenario.max_fep_time_ms)
-            << "Scenario '" << scenario.name << "': FEP took " << duration 
-            << "ms, exceeding " << scenario.max_fep_time_ms << "ms requirement";
+        SCOPED_TRACE(scenario.name);
+        FEPActuatorDeliveryTestRig actuator_path(config_);
+        ASSERT_EQ(actuator_path.initializationStatus(), StatusCode::OK);
+        auto state = scenario.state;
+        state.timestamp = std::chrono::steady_clock::now();
+        state.oldest_contributing_sample = state.timestamp;
+        ASSERT_EQ(fep->update(state), StatusCode::OK);
+
+        auto command = scenario.commands;
+        command.valid = true;
+        const auto delivery = actuator_path.send(*fep, state, command);
+        ASSERT_EQ(delivery.actuator_status, StatusCode::OK) << scenario.name;
+        ASSERT_TRUE(delivery.accepted_surfaces_match) << scenario.name;
+        ASSERT_NE(delivery.token.limit_mask, 0U) << scenario.name;
+        const size_t expected_index = static_cast<size_t>(scenario.expected_limit);
+        ASSERT_NE(delivery.token.limit_mask & (1U << expected_index), 0U)
+            << scenario.name;
+
+        const auto evidence = fep->getInterventionTimingEvidence();
+        const auto& expected_record = evidence.latest_by_limit[expected_index];
+        ASSERT_EQ(expected_record.event_id,
+                  delivery.token.event_ids[expected_index]);
+        EXPECT_EQ(expected_record.detected_at, state.oldest_contributing_sample);
+        ASSERT_TRUE(expected_record.delivered);
+        EXPECT_EQ(expected_record.delivered_at, delivery.accepted_at);
+        EXPECT_LE(expected_record.response_time_ms, scenario.max_fep_time_ms)
+            << "Scenario '" << scenario.name << "' exceeded the end to end response budget";
+
+        switch (scenario.expected_limit) {
+            case LimitType::MAX_SPEED:
+                EXPECT_LT(delivery.accepted->elevator_left, 0.0);
+                break;
+            case LimitType::MAX_AOA:
+                EXPECT_GT(delivery.accepted->elevator_left, 0.0);
+                break;
+            case LimitType::MAX_BANK_ANGLE:
+                EXPECT_GT(delivery.accepted->aileron_left, 0.0);
+                break;
+            default:
+                FAIL() << "Unexpected timing scenario limit";
+        }
     }
     
     // Test 2: Stick pusher 1-second requirement

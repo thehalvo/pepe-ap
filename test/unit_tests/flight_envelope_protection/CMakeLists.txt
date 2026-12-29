@@ -51,6 +51,7 @@ target_link_libraries(test_fep_dynamic_timing PRIVATE
     gtest
     gtest_main
     flight_envelope_protection
+    autopilot_system
 )
 
 # FEP Intervention Logic unit tests

@@ -1,6 +1,22 @@
 # Acceptance Tests for Autopilot Flight Director & Mode Manager
 cmake_minimum_required(VERSION 3.10)
 
+add_executable(stall_protection_configuration_envelope_test
+    stall_protection_configuration_envelope_test.cpp
+)
+target_link_libraries(stall_protection_configuration_envelope_test PRIVATE
+    GTest::gtest_main
+    sps_lib
+)
+add_test(
+    NAME stall_protection_configuration_envelope_test
+    COMMAND stall_protection_configuration_envelope_test
+)
+set_tests_properties(stall_protection_configuration_envelope_test PROPERTIES
+    TIMEOUT 180
+    LABELS "VR-SP-05;DR-SP-01"
+)
+
 # Add acceptance test executable
 add_executable(autopilot_acceptance_tests
     autopilot_acceptance_test_suite.cpp

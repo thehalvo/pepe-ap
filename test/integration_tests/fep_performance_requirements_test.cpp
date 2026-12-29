@@ -4,6 +4,7 @@
 #include <random>
 #include <numeric>
 #include "flight_envelope_protection.h"
+#include "fep_delivery_timing_test_support.h"
 #include "aircraft_configuration.h"
 #include "test_utils.h"
 #include "certification.h"
@@ -94,6 +95,9 @@ TEST_F(FEPPerformanceRequirementsIntegrationTest, AllPerformanceRequirements) {
         {"Return to normal", 2.0, 290.0, 1.0, 3.0, 0.0, false}
     };
 
+    FEPActuatorDeliveryTestRig actuator_path(config_);
+    ASSERT_EQ(actuator_path.initializationStatus(), StatusCode::OK);
+
     std::vector<double> all_timing_samples;
     int timing_violations = 0;
     int vmo_trigger_validations = 0;
@@ -111,6 +115,8 @@ TEST_F(FEPPerformanceRequirementsIntegrationTest, AllPerformanceRequirements) {
             state.angle_of_attack = interpolate(getCurrentAoA(), phase.target_aoa, progress);
             state.altitude = 30000.0;
             state.attitude = {0.0, 10.0, 90.0};
+            state.timestamp = std::chrono::steady_clock::now();
+            state.oldest_contributing_sample = state.timestamp;
 
             ASSERT_EQ(fep_->update(state), StatusCode::OK);
 
@@ -118,17 +124,27 @@ TEST_F(FEPPerformanceRequirementsIntegrationTest, AllPerformanceRequirements) {
             commands.elevator = phase.elevator_input;
             commands.aileron = 0.0;
             commands.rudder = 0.0;
+            commands.valid = true;
 
-            auto cmd_start = std::chrono::high_resolution_clock::now();
-            ControlCommands protected_commands = fep_->protectCommands(commands);
-            auto cmd_end = std::chrono::high_resolution_clock::now();
+            const auto delivery = actuator_path.send(*fep_, state, commands);
+            ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+            ASSERT_TRUE(delivery.accepted_surfaces_match);
+            const ControlCommands& protected_commands = delivery.commands;
 
-            double timing_ms = std::chrono::duration<double, std::milli>(
-                cmd_end - cmd_start).count();
-            all_timing_samples.push_back(timing_ms);
-
-            if (timing_ms > 200.0) {
-                timing_violations++;
+            if (delivery.token.limit_mask != 0U) {
+                const auto evidence = fep_->getInterventionTimingEvidence();
+                for (size_t index = 0; index < FEP_LIMIT_TYPE_COUNT; ++index) {
+                    if ((delivery.token.limit_mask & (1U << index)) == 0U) continue;
+                    const auto& record = evidence.latest_by_limit[index];
+                    ASSERT_EQ(record.event_id, delivery.token.event_ids[index]);
+                    EXPECT_EQ(record.detected_at, state.oldest_contributing_sample);
+                    ASSERT_TRUE(record.delivered);
+                    EXPECT_EQ(record.delivered_at, delivery.accepted_at);
+                    EXPECT_LE(record.response_time_ms, evidence.budget_ms)
+                        << "Envelope event missed accepted output timing budget";
+                    if (record.response_time_ms > evidence.budget_ms) ++timing_violations;
+                    all_timing_samples.push_back(record.response_time_ms);
+                }
             }
 
             bool intervention_applied = isInterventionApplied(commands, protected_commands);
@@ -148,52 +164,77 @@ TEST_F(FEPPerformanceRequirementsIntegrationTest, AllPerformanceRequirements) {
         }
     }
 
-    double avg_timing = std::accumulate(all_timing_samples.begin(),
-                                      all_timing_samples.end(), 0.0) / all_timing_samples.size();
-    double max_timing = *std::max_element(all_timing_samples.begin(),
-                                        all_timing_samples.end());
-
+    ASSERT_FALSE(all_timing_samples.empty());
+    const double max_timing = *std::max_element(
+        all_timing_samples.begin(), all_timing_samples.end());
     EXPECT_EQ(timing_violations, 0) << "Timing violations detected";
     EXPECT_LE(max_timing, 200.0) << "Maximum timing exceeds 200ms requirement";
     EXPECT_GT(vmo_trigger_validations, 0) << "VMO-5 trigger not tested";
 }
 
 TEST_F(FEPPerformanceRequirementsIntegrationTest, TimingUnderExtremeConditions) {
+    FEPActuatorDeliveryTestRig actuator_path(config_);
+    ASSERT_EQ(actuator_path.initializationStatus(), StatusCode::OK);
+
     AircraftState extreme_state;
     extreme_state.airspeed = 355.0;
     extreme_state.altitude = 40000.0;
     extreme_state.angle_of_attack = 19.0;
     extreme_state.attitude = {70.0, 25.0, 90.0};
     extreme_state.nz = 2.7;
+    const int stress_cycles = 1000;
+    std::vector<double> response_times_ms;
+    response_times_ms.reserve(stress_cycles);
 
-    ASSERT_EQ(fep_->update(extreme_state), StatusCode::OK);
+    std::mt19937 generator(42);
+    std::uniform_real_distribution<double> command_distribution(-1.0, 1.0);
 
-    const int STRESS_CYCLES = 1000;
-    std::vector<double> stress_timings;
+    for (int cycle = 0; cycle < stress_cycles; ++cycle) {
+        AircraftState safe_state = extreme_state;
+        safe_state.airspeed = 250.0;
+        safe_state.angle_of_attack = 3.0;
+        safe_state.attitude.roll = 0.0;
+        safe_state.attitude.pitch = 0.0;
+        safe_state.nz = 1.0;
+        safe_state.timestamp = std::chrono::steady_clock::now();
+        safe_state.oldest_contributing_sample = safe_state.timestamp;
+        ASSERT_EQ(fep_->update(safe_state), StatusCode::OK);
 
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_real_distribution<> cmd_dist(-1.0, 1.0);
+        extreme_state.timestamp = std::chrono::steady_clock::now();
+        extreme_state.oldest_contributing_sample = extreme_state.timestamp;
+        ASSERT_EQ(fep_->update(extreme_state), StatusCode::OK);
 
-    for (int i = 0; i < STRESS_CYCLES; i++) {
         ControlCommands commands;
-        commands.elevator = cmd_dist(gen);
-        commands.aileron = cmd_dist(gen);
-        commands.rudder = cmd_dist(gen) * 0.5;
+        commands.elevator = command_distribution(generator);
+        commands.aileron = command_distribution(generator);
+        commands.rudder = command_distribution(generator) * 0.5;
+        commands.valid = true;
+        const auto delivery = actuator_path.send(*fep_, extreme_state, commands);
+        ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+        ASSERT_TRUE(delivery.accepted_surfaces_match);
+        ASSERT_NE(delivery.token.limit_mask, 0U);
+        EXPECT_GT(delivery.accepted->elevator_left, 0.0);
 
-        auto start = std::chrono::high_resolution_clock::now();
-        ControlCommands protected_cmd = fep_->protectCommands(commands);
-        auto end = std::chrono::high_resolution_clock::now();
-
-        double timing_ms = std::chrono::duration<double, std::milli>(end - start).count();
-        stress_timings.push_back(timing_ms);
+        const auto evidence = fep_->getInterventionTimingEvidence();
+        size_t delivered_limit_count = 0;
+        for (size_t index = 0; index < FEP_LIMIT_TYPE_COUNT; ++index) {
+            if ((delivery.token.limit_mask & (1U << index)) == 0U) continue;
+            const auto& record = evidence.latest_by_limit[index];
+            ASSERT_EQ(record.event_id, delivery.token.event_ids[index]);
+            EXPECT_EQ(record.detected_at, extreme_state.oldest_contributing_sample);
+            ASSERT_TRUE(record.delivered);
+            EXPECT_EQ(record.delivered_at, delivery.accepted_at);
+            EXPECT_LE(record.response_time_ms, evidence.budget_ms);
+            response_times_ms.push_back(record.response_time_ms);
+            ++delivered_limit_count;
+        }
+        EXPECT_GT(delivered_limit_count, 0U);
     }
 
-    auto max_stress_timing = *std::max_element(stress_timings.begin(), stress_timings.end());
-    int stress_violations = std::count_if(stress_timings.begin(), stress_timings.end(),
-                                        [](double t) { return t > 200.0; });
-
-    EXPECT_EQ(stress_violations, 0) << "Timing violations under stress";
+    ASSERT_FALSE(response_times_ms.empty());
+    const double max_response_time_ms = *std::max_element(
+        response_times_ms.begin(), response_times_ms.end());
+    EXPECT_LE(max_response_time_ms, 200.0);
 }
 
 } // namespace test

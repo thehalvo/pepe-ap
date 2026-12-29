@@ -330,15 +330,13 @@ private:
     std::chrono::high_resolution_clock::time_point previous_air_data_sample_time_;
     double previous_air_data_altitude_ft_ = 0.0;
     bool has_previous_air_data_sample_ = false;
-    std::chrono::high_resolution_clock::time_point fep_detection_start_;
     std::chrono::high_resolution_clock::time_point sps_detection_start_;
     std::chrono::high_resolution_clock::time_point sps_shaker_detection_start_;
     std::chrono::high_resolution_clock::time_point sps_pusher_detection_start_;
     std::chrono::high_resolution_clock::time_point mode_transition_start_;
-    std::map<LimitType, std::pair<std::chrono::high_resolution_clock::time_point, bool>> fep_limit_detections_;
+    FEPInterventionDeliveryToken pending_fep_delivery_{};
     
     // Timing validation state
-    bool fep_envelope_detected_ = false;
     bool sps_condition_detected_ = false;
     bool sps_shaker_condition_detected_ = false;
     bool sps_pusher_condition_detected_ = false;
@@ -369,8 +367,9 @@ private:
     void monitorSensorFaults();
     void processAutopilotLogic();
     void processFlightControlComputer();
-    void processFlightEnvelopeProtection();
-    void processStallProtection();
+    bool processFlightEnvelopeProtection(const AircraftState& state);
+    bool processStallProtection(const AircraftState& state);
+    void recordFEPDelivery(TimePoint attempted_at, bool accepted);
     void validateTiming();
     void injectRandomFaults();
     void monitorCPUUtilization();

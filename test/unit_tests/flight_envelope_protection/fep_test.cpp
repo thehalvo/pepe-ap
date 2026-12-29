@@ -24,6 +24,7 @@
  */
 
 #include "flight_envelope_protection.h"
+#include "fep_delivery_timing_test_support.h"
 #include "aircraft_state_publisher.h"
 #include "flight_envelope_calculator.h"
 #include "stall_configuration_schedule.h"
@@ -745,32 +746,43 @@ TEST_F(FlightEnvelopeProtectionTest, PrimaryLimitFlagsUpdateWithoutHysteresis) {
  * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
  */
 TEST_F(FlightEnvelopeProtectionTest, TimingRequirements) {
-    // The specification requires FEP to respond within 200ms of detecting exceedance
-    
-    // Create a state that exceeds a limit
-    AircraftState state = createNormalAircraftState();
-    state.angle_of_attack = 16.0; // Above max AoA limit
-    
-    // Measure time to update and protect
-    auto start_time = std::chrono::steady_clock::now();
-    
-    // Update with this state
-    EXPECT_EQ(fep->update(state), StatusCode::OK);
-    
-    // Create commands that would make it worse
-    ControlCommands original_cmds = createClimbCommands();
-    
-    // Apply protection
-    ControlCommands protected_cmds = fep->protectCommands(original_cmds);
-    
-    auto end_time = std::chrono::steady_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time).count();
-    
-    // The total time should be well under 200ms
-    EXPECT_LT(duration, 200) << "FEP response time was " << duration << " ms, exceeding the 200 ms requirement";
-    
-    // Verification of protection effect
-    EXPECT_NE(protected_cmds.elevator, original_cmds.elevator);
+    RecordProperty("requirements", "VR-FEP-04 PR-FEP-01");
+    FEPActuatorDeliveryTestRig path(AircraftConfiguration{});
+    ASSERT_EQ(path.initializationStatus(), StatusCode::OK);
+    auto state = createNormalAircraftState();
+    state.angle_of_attack = 19.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    state.oldest_contributing_sample = state.timestamp - std::chrono::milliseconds(50);
+    const auto onset = state.oldest_contributing_sample;
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+    auto request = createClimbCommands();
+    request.valid = true;
+
+    // A failed attempt and a fresh observation must preserve the original clock.
+    const auto first = fep->evaluateCommand(request);
+    constexpr auto index = static_cast<size_t>(LimitType::MAX_AOA);
+    ASSERT_NE(first.delivery.event_ids[index], 0U);
+    fep->recordInterventionDeliveryAttempt(first.delivery, std::chrono::steady_clock::now(), false);
+    ASSERT_EQ(fep->getInterventionTimingEvidence().delivered_events, 0U);
+    state.oldest_contributing_sample = state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(fep->update(state), StatusCode::OK);
+    const auto delivery = path.send(*fep, state, request);
+    ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+    ASSERT_TRUE(delivery.accepted_surfaces_match);
+    ASSERT_TRUE(delivery.accepted);
+    EXPECT_GT(delivery.accepted->elevator_left, 0.0);
+    EXPECT_GT(delivery.accepted->elevator_right, 0.0);
+
+    const auto event = fep->getInterventionTimingEvidence().latest_by_limit[index];
+    ASSERT_TRUE(event.delivered);
+    EXPECT_EQ(event.event_id, first.delivery.event_ids[index]);
+    EXPECT_EQ(event.failed_delivery_attempts, 1U);
+    EXPECT_EQ(event.detected_at, onset);
+    EXPECT_EQ(event.delivered_at, delivery.accepted_at);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        delivery.accepted_at - onset).count();
+    EXPECT_DOUBLE_EQ(event.response_time_ms, elapsed_ms);
+    EXPECT_LE(event.response_time_ms, 200.0);
 }
 
 /**

@@ -26,6 +26,7 @@
 #include <numeric>
 #include "flight_envelope_protection.h"
 #include "aircraft_configuration.h"
+#include "fep_delivery_timing_test_support.h"
 #include "logger.h"
 #include "test_utils.h"
 
@@ -68,67 +69,62 @@ protected:
  * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
  */
 TEST_F(FEPPerformanceValidationTest, InterventionTimingRequirement200ms) {
-    // Create an overspeed scenario
-    AircraftState state;
-    state.airspeed = 355.0; // Above VMO
-    state.altitude = 35000.0;
-    state.angle_of_attack = 2.0;
-    state.attitude = {0.0, 10.0, 90.0}; // level flight
-    state.nz = 1.0;
-    
-    // Update FEP with the state
-    ASSERT_EQ(fep_->update(state), StatusCode::OK);
-    
-    // Test timing for multiple intervention cycles
-    const int NUM_TESTS = 100;
+    FEPActuatorDeliveryTestRig actuator_path(config_);
+    ASSERT_EQ(actuator_path.initializationStatus(), StatusCode::OK);
+
+    const int num_tests = 100;
     std::vector<double> response_times_ms;
-    
-    for (int i = 0; i < NUM_TESTS; i++) {
-        ControlCommands original_commands;
-        original_commands.elevator = 0.5; // Nose down command (would increase speed)
-        original_commands.aileron = 0.0;
-        original_commands.rudder = 0.0;
-        
-        // Measure intervention timing
-        auto start_time = std::chrono::high_resolution_clock::now();
-        ControlCommands protected_commands = fep_->protectCommands(original_commands);
-        auto end_time = std::chrono::high_resolution_clock::now();
-        
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
-        double response_time_ms = duration.count() / 1000.0;
-        response_times_ms.push_back(response_time_ms);
-        
-        // Verify protection was applied
-        EXPECT_LT(protected_commands.elevator, original_commands.elevator) 
-            << "Overspeed protection should reduce nose-down command";
-        
-        // Small delay between tests
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    response_times_ms.reserve(num_tests);
+    uint64_t previous_event_id = 0;
+
+    for (int iteration = 0; iteration < num_tests; ++iteration) {
+        AircraftState safe_state;
+        safe_state.airspeed = 250.0;
+        safe_state.altitude = 35000.0;
+        safe_state.angle_of_attack = 2.0;
+        safe_state.attitude = {0.0, 10.0, 90.0};
+        safe_state.nz = 1.0;
+        safe_state.timestamp = std::chrono::steady_clock::now();
+        safe_state.oldest_contributing_sample = safe_state.timestamp;
+        ASSERT_EQ(fep_->update(safe_state), StatusCode::OK);
+
+        AircraftState state = safe_state;
+        state.airspeed = 355.0;
+        state.timestamp = std::chrono::steady_clock::now();
+        state.oldest_contributing_sample = state.timestamp;
+        ASSERT_EQ(fep_->update(state), StatusCode::OK);
+
+        ControlCommands requested;
+        requested.elevator = 0.5;
+        requested.valid = true;
+        const auto delivery = actuator_path.send(*fep_, state, requested);
+        ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+        ASSERT_TRUE(delivery.accepted_surfaces_match);
+        ASSERT_NE(delivery.token.limit_mask, 0U);
+        EXPECT_LT(delivery.commands.elevator, requested.elevator);
+        EXPECT_LT(delivery.accepted->elevator_left, 0.0);
+
+        const size_t speed_index = static_cast<size_t>(LimitType::MAX_SPEED);
+        const auto evidence = fep_->getInterventionTimingEvidence();
+        const auto& record = evidence.latest_by_limit[speed_index];
+        ASSERT_EQ(record.event_id, delivery.token.event_ids[speed_index]);
+        EXPECT_NE(record.event_id, previous_event_id);
+        previous_event_id = record.event_id;
+        EXPECT_EQ(record.detected_at, state.oldest_contributing_sample);
+        ASSERT_TRUE(record.delivered);
+        EXPECT_EQ(record.delivered_at, delivery.accepted_at);
+        const double full_response_time_ms = std::chrono::duration<double, std::milli>(
+            delivery.accepted_at - record.detected_at).count();
+        EXPECT_DOUBLE_EQ(record.response_time_ms, full_response_time_ms);
+        EXPECT_LE(record.response_time_ms, evidence.budget_ms);
+        response_times_ms.push_back(record.response_time_ms);
     }
-    
-    // Calculate statistics
-    double avg_response_time = std::accumulate(response_times_ms.begin(), response_times_ms.end(), 0.0) / NUM_TESTS;
-    auto max_it = std::max_element(response_times_ms.begin(), response_times_ms.end());
-    double max_response_time = *max_it;
-    
-    // Count violations
-    int violations_count = std::count_if(response_times_ms.begin(), response_times_ms.end(),
-                                       [](double t) { return t > 200.0; });
-    
-    // DO-178C Section 4.2 requirement: intervention must occur within 200ms
-    EXPECT_LE(max_response_time, 200.0) 
-        << "Maximum response time " << max_response_time << "ms exceeds 200ms requirement";
-    
-    EXPECT_EQ(violations_count, 0) 
-        << violations_count << " out of " << NUM_TESTS << " interventions exceeded 200ms";
-    
-    // Log performance statistics
-    std::cout << "FEP Intervention Timing Performance:" << std::endl;
-    std::cout << "  Average response time: " << avg_response_time << "ms" << std::endl;
-    std::cout << "  Maximum response time: " << max_response_time << "ms" << std::endl;
-    std::cout << "  Timing violations: " << violations_count << "/" << NUM_TESTS << std::endl;
-    std::cout << "  DO-178C Section 4.2 compliance: " 
-              << (violations_count == 0 ? "PASS" : "FAIL") << std::endl;
+
+    EXPECT_EQ(fep_->getInterventionTimingEvidence().delivered_events,
+              static_cast<uint64_t>(num_tests));
+    const double max_response_time_ms = *std::max_element(
+        response_times_ms.begin(), response_times_ms.end());
+    EXPECT_LE(max_response_time_ms, 200.0);
 }
 
 /**
@@ -275,55 +271,74 @@ TEST_F(FEPPerformanceValidationTest, CombinedPerformanceUnderStress) {
     state.attitude = {0.0, 60.0, 90.0}; // High bank angle
     state.nz = 2.3; // Near max load factor
     
-    ASSERT_EQ(fep_->update(state), StatusCode::OK);
-    
-    // Test timing with multiple active protections
+    FEPActuatorDeliveryTestRig actuator_path(config_);
+    ASSERT_EQ(actuator_path.initializationStatus(), StatusCode::OK);
+
     const int NUM_STRESS_TESTS = 50;
     std::vector<double> stress_response_times_ms;
     
     for (int i = 0; i < NUM_STRESS_TESTS; i++) {
+        AircraftState safe_state = state;
+        safe_state.airspeed = 250.0;
+        safe_state.angle_of_attack = 3.0;
+        safe_state.attitude.roll = 0.0;
+        safe_state.nz = 1.0;
+        safe_state.timestamp = std::chrono::steady_clock::now();
+        safe_state.oldest_contributing_sample = safe_state.timestamp;
+        ASSERT_EQ(fep_->update(safe_state), StatusCode::OK);
+
+        state.timestamp = std::chrono::steady_clock::now();
+        state.oldest_contributing_sample = state.timestamp;
+        ASSERT_EQ(fep_->update(state), StatusCode::OK);
+
         ControlCommands commands;
         commands.elevator = -0.6; // Pull up (would increase load factor and AoA)
         commands.aileron = 0.7;   // Increase bank
         commands.rudder = 0.1;
-        
-        auto start_time = std::chrono::high_resolution_clock::now();
-        ControlCommands protected_commands = fep_->protectCommands(commands);
-        auto end_time = std::chrono::high_resolution_clock::now();
-        
-        auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end_time - start_time);
-        double response_time_ms = duration.count() / 1000.0;
-        stress_response_times_ms.push_back(response_time_ms);
-        
-        // Verify multiple protections were applied
-        EXPECT_GT(protected_commands.elevator, commands.elevator) 
+        commands.valid = true;
+
+        const auto delivery = actuator_path.send(*fep_, state, commands);
+        ASSERT_EQ(delivery.actuator_status, StatusCode::OK);
+        ASSERT_TRUE(delivery.accepted_surfaces_match);
+        ASSERT_NE(delivery.token.limit_mask, 0U);
+        EXPECT_GT(delivery.commands.elevator, commands.elevator)
             << "Load factor protection should limit pull-up";
-        EXPECT_LT(std::abs(protected_commands.aileron), std::abs(commands.aileron)) 
+        EXPECT_LT(std::abs(delivery.commands.aileron), std::abs(commands.aileron))
             << "Bank angle protection should limit aileron";
+        EXPECT_GT(delivery.accepted->aileron_left, 0.0)
+            << "Accepted left aileron should carry the bank recovery correction";
+
+        const auto evidence = fep_->getInterventionTimingEvidence();
+        for (size_t index = 0; index < FEP_LIMIT_TYPE_COUNT; ++index) {
+            if ((delivery.token.limit_mask & (1U << index)) == 0U) continue;
+            const auto& record = evidence.latest_by_limit[index];
+            ASSERT_EQ(record.event_id, delivery.token.event_ids[index]);
+            EXPECT_EQ(record.detected_at, state.oldest_contributing_sample);
+            ASSERT_TRUE(record.delivered);
+            EXPECT_EQ(record.delivered_at, delivery.accepted_at);
+            EXPECT_LE(record.response_time_ms, evidence.budget_ms);
+            stress_response_times_ms.push_back(record.response_time_ms);
+        }
     }
     
-    // Calculate stress test statistics
+    ASSERT_FALSE(stress_response_times_ms.empty());
     double max_stress_time = *std::max_element(stress_response_times_ms.begin(), 
                                               stress_response_times_ms.end());
-    
-    // Even under stress with multiple protections, must meet 200ms requirement
     EXPECT_LE(max_stress_time, 200.0) 
-        << "Response time under stress (" << max_stress_time 
+        << "Detection through accepted actuator delivery under stress (" << max_stress_time
         << "ms) exceeds 200ms requirement";
     
     std::cout << "Combined performance under stress:" << std::endl;
-    std::cout << "  Maximum response time with multiple protections: " 
+    std::cout << "  Maximum response time with multiple protections: "
               << max_stress_time << "ms" << std::endl;
     std::cout << "  DO-178C compliance under stress: " 
               << (max_stress_time <= 200.0 ? "PASS" : "FAIL") << std::endl;
 }
 
 /**
- * @test Timing consistency and determinism
- * @requirement [VR-FEP-04] Tests verify FEP response timing is consistent and deterministic
- * @requirement [PR-FEP-01] Detect envelope exceedance and initiate override within 200 ms
+ * @test Protection command calculation timing consistency
  */
-TEST_F(FEPPerformanceValidationTest, TimingConsistencyAndDeterminism) {
+TEST_F(FEPPerformanceValidationTest, ProtectionCommandCalculationConsistency) {
     // Test timing consistency across repeated identical scenarios
     AircraftState state;
     state.airspeed = 346.0; // VMO-4, should trigger protection
@@ -376,7 +391,7 @@ TEST_F(FEPPerformanceValidationTest, TimingConsistencyAndDeterminism) {
     // Calculate coefficient of variation (relative standard deviation)
     double cv = (std_dev / mean) * 100.0;
     
-    // Timing should be consistent (low coefficient of variation)
+    // Calculation latency should be consistent (low coefficient of variation)
     EXPECT_LT(cv, 20.0) << "Timing variance too high - not deterministic enough";
     
     std::cout << "Timing consistency analysis:" << std::endl;

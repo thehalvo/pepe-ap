@@ -840,56 +840,43 @@ TEST_F(AoAReductionRateTest, MetricsRecordingForCertification) {
  *              at least 2 degrees per second from approach-to-stall condition
  */
 TEST_F(AoAReductionRateTest, SustainedAoAReductionRate) {
+    RecordProperty("requirements", "VR-SP-04 PR-SP-04");
     activateStickPusher();
 
     AircraftState state = createDefaultAircraftState();
     state.airspeed = 130.0;
     state.angle_of_attack = 18.5;
+    const double initial_aoa = state.angle_of_attack;
 
     ControlCommands commands;
+    commands.valid = true;
     commands.elevator = 0.15;
 
-    // Track rate over 30 samples (1.5 seconds)
-    std::vector<double> instantaneous_rates;
-    double prev_aoa = state.angle_of_attack;
-    auto prev_time = std::chrono::steady_clock::now();
-
-    for (int i = 0; i < 30; i++) {
+    // Track the full response over 30 samples, including every elapsed interval.
+    constexpr int num_samples = 30;
+    constexpr double dt = 0.05;
+    for (int i = 0; i < num_samples; i++) {
         ASSERT_EQ(updateWithFreshAoA(state), StatusCode::OK);
         ControlCommands protected_commands = sps_->protectCommands(commands);
 
-        // Simulate AoA reduction
+        ASSERT_TRUE(protected_commands.valid);
         const double aoa_rate =
-            SimplifiedElevatorModel::predictAoAReductionRate(
+            SimplifiedElevatorModel::predictAoARate(
                 protected_commands.elevator,
                 state.airspeed,
                 state.angle_of_attack);
-        state.angle_of_attack -= aoa_rate * 0.05;
+        state.angle_of_attack += aoa_rate * dt;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-        // Calculate instantaneous rate
-        auto current_time = std::chrono::steady_clock::now();
-        double dt = std::chrono::duration<double>(current_time - prev_time).count();
-        double inst_rate = (prev_aoa - state.angle_of_attack) / dt;
-
-        instantaneous_rates.push_back(inst_rate);
-        prev_aoa = state.angle_of_attack;
-        prev_time = current_time;
     }
 
-    // Check that rate is sustained above 2 deg/sec for majority of samples
-    int compliant_samples = 0;
-    for (const auto& rate : instantaneous_rates) {
-        if (rate >= 1.8) { // Allow 10% tolerance
-            compliant_samples++;
-        }
-    }
+    constexpr double response_duration = num_samples * dt;
+    const double measured_average_rate =
+        (initial_aoa - state.angle_of_attack) / response_duration;
+    std::cout << "Measured average rate: " << measured_average_rate << " deg/sec" << std::endl;
 
-    double compliance_percentage = (double)compliant_samples / instantaneous_rates.size() * 100.0;
-    std::cout << "Rate compliance: " << compliance_percentage << "% of samples meet target" << std::endl;
-
-    EXPECT_GE(compliance_percentage, 80.0) << "At least 80% of samples should meet or approach target rate";
+    EXPECT_GE(measured_average_rate, 2.0)
+        << "Average AoA reduction rate must meet 2 deg/sec over the full response";
 }
 
 // Test rate validation at critical low airspeed
@@ -920,8 +907,8 @@ TEST_F(AoAReductionRateTest, LowAirspeedRateValidation) {
             state.angle_of_attack);
     std::cout << "Expected rate at low airspeed: " << expected_rate << " deg/sec" << std::endl;
 
-    // Rate should still approach target even at low airspeed
-    EXPECT_GE(expected_rate, 1.5) << "Should achieve at least 1.5 deg/sec even at low airspeed";
+    EXPECT_GE(expected_rate, 2.0)
+        << "Low airspeed rate must meet 2 deg/sec requirement";
 }
 
 } // namespace test

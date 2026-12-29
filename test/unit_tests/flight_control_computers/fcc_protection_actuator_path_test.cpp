@@ -1407,7 +1407,7 @@ TEST(FCCProtectionActuatorPathTest, PredictiveFEPBankCommandReachesSPSWithoutAct
 
 static void checkConnectedBankRecovery(
     const std::shared_ptr<StandardFEP>& fep, const std::shared_ptr<StandardSPS>& sps,
-    double bank_angle, double requested_aileron, double expected_aileron,
+    double bank_angle, double requested_aileron, std::optional<double> expected_aileron,
     bool coordinator_enabled = true) {
     auto fcc = std::make_shared<FlightControlComputer>(50.0);
     ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
@@ -1426,6 +1426,10 @@ static void checkConnectedBankRecovery(
 
     fcc->setFEP(fep);
     fcc->setSPS(sps);
+    auto fep_sps_coordinator =
+        std::make_shared<FEPStallProtectionCoordinator>(fep, sps);
+    ASSERT_EQ(fep_sps_coordinator->initialize(), StatusCode::OK);
+    fcc->setFEPStallProtectionCoordinator(fep_sps_coordinator);
     fcc->setFCCFEPCoordinationModule(connected_fep_coordinator);
     ASSERT_EQ(fcc->initialize(), StatusCode::OK);
     ASSERT_EQ(
@@ -1456,8 +1460,8 @@ static void checkConnectedBankRecovery(
         ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
         delivery = fcc->getActuatorDelivery();
         commands = fcc->getControlCommands();
-        if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
-            commands.valid && commands.aileron * bank_angle < 0.0) {
+        if (delivery.source == FCCActuatorSource::CHANNEL_VOTE && commands.valid) {
+            EXPECT_LT(commands.aileron * bank_angle, 0.0) << "Cycle " << delivery.cycle_id;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -1473,19 +1477,36 @@ static void checkConnectedBankRecovery(
     const auto* actuator_manager = fcc->getControlSurfaceActuatorManager();
     ASSERT_NE(actuator_manager, nullptr);
     expectAileronsCorrectTowardLevel(*actuator_manager, bank_angle);
+    if (requested_aileron * bank_angle > 0.0) {
+        EXPECT_GT(commands.elevator, 0.0);
+        expectPitchDownOnBothElevators(*actuator_manager);
+    }
     const StatusCode stop_status = fcc->stop();
 
     EXPECT_EQ(stop_status, StatusCode::OK);
     EXPECT_TRUE(healthy_while_running);
     EXPECT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    EXPECT_NE(delivery.actuator_path_mask, 0U);
+    EXPECT_GE(delivery.accepted_at, onset);
     EXPECT_LE(delivery.accepted_at, deadline);
     EXPECT_TRUE(bank_protection_active);
     EXPECT_TRUE(stall_protection_active);
     EXPECT_TRUE(commands.valid);
     EXPECT_DOUBLE_EQ(unprotected_aileron, requested_aileron);
     EXPECT_DOUBLE_EQ(pilot_aileron, requested_aileron);
-    EXPECT_NEAR(commands.aileron, expected_aileron, 1e-9);
-    if (requested_aileron != expected_aileron) {
+    EXPECT_LT(commands.aileron * bank_angle, 0.0);
+    EXPECT_LE(std::abs(commands.aileron), 1.0);
+    if (expected_aileron) {
+        EXPECT_NEAR(commands.aileron, *expected_aileron, 1e-9);
+    }
+    const auto limits = fep->getLimits();
+    const auto bank = std::find_if(limits.begin(), limits.end(), [](const auto& limit) {
+        return limit.type == LimitType::MAX_BANK_ANGLE;
+    });
+    ASSERT_NE(bank, limits.end());
+    EXPECT_TRUE(bank->approaching);
+    EXPECT_EQ(bank->exceeding, std::abs(bank_angle) > bank->hard_limit);
+    if (bank->exceeding && commands.aileron != requested_aileron) {
         const auto bank_index = static_cast<size_t>(LimitType::MAX_BANK_ANGLE);
         const auto record = fep->getInterventionTimingEvidence().latest_by_limit[bank_index];
         EXPECT_TRUE(record.delivered);
@@ -1526,6 +1547,33 @@ TEST(FCCProtectionActuatorPathTest, ConnectedFCCTransmitsUnchangedBankRecoveryFo
             std::make_shared<FixedAileronFEP>(config, correction),
             std::make_shared<FixedAileronSPS>(config, -correction),
             40.0 * direction, correction, correction);
+    }
+}
+
+TEST(FCCProtectionActuatorPathTest, ConnectedFCCProtectsBothBankDirectionsBeforeAndBeyondTheHardLimit) {
+    RecordProperty("requirements", "VR-FEP-01 VR-FEP-02 VR-FEP-05 VR-FEP-07 PR-FEP-04 FR-FEP-06 FR-SP-06 SR-FCC-04");
+    const AircraftConfiguration config;
+    const double soft_limit = config.envelope_limits.max_bank_angle_deg.soft_limit;
+    const double hard_limit = config.envelope_limits.max_bank_angle_deg.hard_limit;
+    ASSERT_GT(hard_limit, soft_limit);
+
+    const std::array<double, 2> bank_magnitudes = {
+        soft_limit + (hard_limit - soft_limit) * 0.5,
+        hard_limit + 2.0
+    };
+    ASSERT_GT(bank_magnitudes[0], soft_limit);
+    ASSERT_LT(bank_magnitudes[0], hard_limit);
+    ASSERT_GT(bank_magnitudes[1], hard_limit);
+
+    for (const double direction : {1.0, -1.0}) {
+        for (const double bank_magnitude : bank_magnitudes) {
+            const double bank_angle = direction * bank_magnitude;
+            SCOPED_TRACE(bank_angle);
+            checkConnectedBankRecovery(
+                std::make_shared<StandardFEP>(config),
+                std::make_shared<StandardSPS>(config),
+                bank_angle, 0.4 * direction, std::nullopt);
+        }
     }
 }
 

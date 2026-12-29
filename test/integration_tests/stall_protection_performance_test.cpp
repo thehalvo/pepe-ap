@@ -130,6 +130,7 @@ TEST_F(StallProtectionPerformanceTest, PitchRateImprovedPrediction) {
  * @requirement [PR-SP-04] Stick pusher shall command pitch reduction of at least 2 deg/sec
  */
 TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
+    RecordProperty("requirements", "VR-SP-04 PR-SP-04");
     AP_REQUIREMENT_TRACE("STALL-PERF-2", "Verify 2°/second AoA reduction rate is achieved by stick pusher");
     
     // Get aircraft into deep stall condition
@@ -155,22 +156,25 @@ TEST_F(StallProtectionPerformanceTest, AoAReductionRatePerformance) {
     ASSERT_TRUE(sps_->getStickPusherStatus().active);
 
     ControlCommands pilot_commands;
+    pilot_commands.valid = true;
     pilot_commands.elevator = 0.1;
     double active_time = 0.0;
     double active_reduction = 0.0;
     for (int i = 0; i < 150; ++i) {
         const bool active = sps_->getStickPusherStatus().active;
         const auto commands = sps_->protectCommands(pilot_commands);
-        const double rate = SimplifiedElevatorModel::predictAoAReductionRate(
+        const double signed_rate = SimplifiedElevatorModel::predictAoARate(
             commands.elevator, state.airspeed, state.angle_of_attack);
+        ASSERT_TRUE(std::isfinite(signed_rate));
         if (active) {
+            ASSERT_TRUE(commands.valid);
             const double required = SimplifiedElevatorModel::calculateRequiredElevator(
                 2.0, state.airspeed, state.angle_of_attack);
             EXPECT_GE(commands.elevator + 1.0e-9, required);
         }
         constexpr double dt = 0.02;
         const double previous = state.angle_of_attack;
-        state.angle_of_attack -= rate * dt;
+        state.angle_of_attack += signed_rate * dt;
         if (active) {
             active_time += dt;
             active_reduction += previous - state.angle_of_attack;

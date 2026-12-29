@@ -7,6 +7,7 @@
 #include <string>
 
 #include <gtest/gtest.h>
+#include <mock_hardware_interfaces.h>
 
 namespace {
 
@@ -48,7 +49,7 @@ TEST_F(HILTestResultReportingTest, WritesTraceableResultArtifacts) {
     record.test_name = "HIL verification result reporting";
     record.description = "Checks durable HIL evidence output";
     record.requirement_ids = {
-        "VR-FCC-01", "VR-FCC-03", "VR-FCC-04", "VR-FEP-01", "VR-SIF-01"
+        "VR-FCC-01", "VR-FCC-03", "VR-FCC-04", "VR-FEP-01", "VR-FEP-04", "VR-SIF-01"
     };
     record.started_at = std::chrono::system_clock::now();
     record.ended_at = record.started_at + std::chrono::milliseconds(120);
@@ -95,6 +96,7 @@ TEST_F(HILTestResultReportingTest, WritesTraceableResultArtifacts) {
     EXPECT_NE(json.find("\"id\":\"VR-FCC-03\",\"status\":\"PASS\""), std::string::npos);
     EXPECT_NE(json.find("\"id\":\"VR-FCC-04\",\"status\":\"PASS\""), std::string::npos);
     EXPECT_NE(json.find("\"id\":\"VR-FEP-01\",\"status\":\"PASS\""), std::string::npos);
+    EXPECT_NE(json.find("\"id\":\"VR-FEP-04\",\"status\":\"PASS\""), std::string::npos);
     EXPECT_NE(json.find("\"id\":\"VR-SIF-01\",\"status\":\"PASS\""), std::string::npos);
 
     const std::string xml = readFile(output_directory_ / "Test.xml");
@@ -113,6 +115,77 @@ TEST_F(HILTestResultReportingTest, WritesTraceableResultArtifacts) {
     const std::string fault_report = readFile(output_directory_ / "fault_compliance_report.txt");
     EXPECT_NE(fault_report.find("Sensor Fault Status: PASS"), std::string::npos);
     EXPECT_NE(fault_report.find("Channel Failover Status: PASS"), std::string::npos);
+}
+
+TEST_F(HILTestResultReportingTest, BankResponseWaitsForTheModelToAcceptTheCommand) {
+    RecordProperty("requirements", "VR-FEP-04 PR-FEP-01");
+    ap::test::HILTestConfig config;
+    config.enable_logging = false;
+    config.enable_cpu_monitoring = false;
+    config.enable_result_reporting = false;
+
+    auto fep = std::make_shared<ap::StandardFEP>(ap::AircraftConfiguration{});
+    ASSERT_EQ(fep->initialize(), ap::StatusCode::OK);
+    auto aircraft = ap::test::HILTestUtils::createStandardAircraft();
+    ASSERT_TRUE(aircraft->initialize());
+    ap::test::AircraftModelState initial;
+    initial.roll = 40.0;
+    aircraft->setState(initial);
+
+    ap::test::HILTestFramework framework;
+    framework.addFlightEnvelopeProtection(fep);
+    framework.setAircraftDynamicsModel(aircraft);
+    ASSERT_TRUE(framework.initialize(config));
+    framework.executeSystemCycle();
+    constexpr auto bank = static_cast<size_t>(ap::LimitType::MAX_BANK_ANGLE);
+    const auto pending = fep->getInterventionTimingEvidence().latest_by_limit[bank];
+    ASSERT_TRUE(pending.active);
+    EXPECT_FALSE(pending.delivered);
+    EXPECT_EQ(pending.detected_at, framework.getCurrentAircraftState().oldest_contributing_sample);
+    EXPECT_LT(framework.getCurrentControlCommands().aileron, 0.0);
+    EXPECT_EQ(framework.getSafetyInterventionCount(), 0);
+
+    const auto next_cycle = std::chrono::steady_clock::now();
+    framework.executeSystemCycle();
+    const auto delivered = fep->getInterventionTimingEvidence().latest_by_limit[bank];
+    ASSERT_TRUE(delivered.delivered);
+    EXPECT_EQ(delivered.event_id, pending.event_id);
+    EXPECT_GE(delivered.delivered_at, next_cycle);
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        delivered.delivered_at - pending.detected_at).count();
+    EXPECT_DOUBLE_EQ(delivered.response_time_ms, elapsed_ms);
+    EXPECT_LE(delivered.response_time_ms, config.max_fep_response_time_ms);
+    EXPECT_GE(framework.getSafetyInterventionCount(), 1);
+}
+
+TEST_F(HILTestResultReportingTest, MissingAircraftReceiptFailsTheInterventionDeadline) {
+    RecordProperty("requirements", "VR-FEP-04 PR-FEP-01");
+    ap::test::HILTestConfig config;
+    config.enable_logging = false;
+    config.enable_cpu_monitoring = false;
+    config.enable_result_reporting = false;
+    config.max_test_duration_sec = 1.0;
+
+    auto fep = std::make_shared<ap::StandardFEP>(ap::AircraftConfiguration{});
+    ASSERT_EQ(fep->initialize(), ap::StatusCode::OK);
+    auto air = std::make_shared<ap::test::MockAirDataSensor>();
+    ASSERT_EQ(air->initialize(), ap::StatusCode::OK);
+    air->setAirspeed(355.0);
+    air->setAltitude(10000.0);
+    ap::test::HILTestFramework framework;
+    framework.addAirDataSensors({air});
+    framework.addFlightEnvelopeProtection(fep);
+    // Leave the aircraft disconnected so every delivery attempt is rejected.
+    const auto results = framework.runTest(config, {}, [&] {
+        return fep->getInterventionTimingEvidence().timing_violations > 0;
+    }, {});
+    const auto evidence = fep->getInterventionTimingEvidence();
+    EXPECT_GT(evidence.failed_delivery_attempts, 0U);
+    EXPECT_EQ(evidence.delivered_events, 0U);
+    EXPECT_FALSE(results.envelope_protection_triggered);
+    EXPECT_FALSE(results.test_passed);
+    EXPECT_GT(results.fep_timing_violations, 0);
+    EXPECT_FALSE(results.error_messages.empty());
 }
 
 TEST_F(HILTestResultReportingTest, FrameworkPersistsDirectRunResult) {

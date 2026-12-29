@@ -172,8 +172,8 @@ public:
     // Update the model for a time step
     void update(double dt_seconds);
     
-    // Set control surface and throttle inputs
-    void setControls(const ControlCommands& controls);
+    // Return true when the model accepted the valid command without clipping.
+    bool setControls(const ControlCommands& controls);
     
     // Get current aircraft state
     AircraftState getAircraftState() const;

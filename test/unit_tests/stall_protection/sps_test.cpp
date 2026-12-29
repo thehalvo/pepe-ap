@@ -795,23 +795,38 @@ TEST_F(StallProtectionTest, PitchRateCannotCreateCorrectiveAuthorityOutsideFiveD
     auto* standard_sps = dynamic_cast<StandardSPS*>(sps.get());
     ASSERT_NE(standard_sps, nullptr);
 
-    standard_sps->setStallAoA(14.5);
-    standard_sps->setWarningMargin(3.0);
-    standard_sps->setProtectionMargin(2.0);
-
-    AircraftState state = createHighAoAState(8.5);
+    const double stall_reference_aoa = config_.stall_params.base_stall_aoa_deg;
+    const double safe_aoa = stall_reference_aoa - 6.0;
+    AircraftState state = createHighAoAState(safe_aoa);
+    state.flap_position_deg = 0.0;
+    state.gear_extended = state.gear_down = false;
     state.airspeed = 150.0;
-    ASSERT_EQ(sps->update(state), StatusCode::OK);
-    ASSERT_NEAR(sps->getAoAMargin(), 6.0, 1.0e-9);
-    EXPECT_FALSE(sps->getStickPusherStatus().active);
-
-    const auto neutral = createNeutralCommands();
     state.pitch_rate = 10.0;
-    for (int update = 1; update <= 10; ++update) {
-        SCOPED_TRACE(update);
+    auto neutral = createNeutralCommands();
+    neutral.valid = true;
+
+    // Hold the measured margin constant for longer than the pusher response deadline.
+    const auto start = std::chrono::steady_clock::now();
+    for (int sample = 0; sample < 55; ++sample) {
+        SCOPED_TRACE(sample);
+        std::this_thread::sleep_until(start + sample * std::chrono::milliseconds(20));
+        const auto previous = state.timestamp;
+        refreshAoAMeasurement(state);
+        ASSERT_GT(state.timestamp, previous);
         ASSERT_EQ(sps->update(state), StatusCode::OK);
+        const auto vote = standard_sps->getAoASensorVotingResult();
+        ASSERT_TRUE(vote.voting_valid);
+        ASSERT_EQ(vote.agreeing_sensor_count, 2);
+        EXPECT_TRUE(vote.primary_contributed);
+        EXPECT_TRUE(vote.secondary_contributed);
+        EXPECT_NEAR(stall_reference_aoa - vote.voted_aoa_deg, 6.0, 1.0e-9);
+        EXPECT_GT(stall_reference_aoa - vote.minimum_agreeing_aoa_deg,
+                  StandardSPS::NUISANCE_AOA_MARGIN_DEG_PUBLIC);
+        EXPECT_LT(standard_sps->getPredictedAoAMargin(), sps->getAoAMargin());
         EXPECT_LT(sps->getState(), StallProtectionState::STALL_PROTECTION);
-        EXPECT_FALSE(sps->getStickPusherStatus().active);
+        const auto pusher = sps->getStickPusherStatus();
+        EXPECT_FALSE(pusher.active);
+        EXPECT_DOUBLE_EQ(pusher.force_command_normalized, 0.0);
         EXPECT_FALSE(standard_sps->isAutopilotOverrideActive());
         EXPECT_DOUBLE_EQ(sps->protectCommands(neutral).elevator, 0.0);
     }
@@ -819,6 +834,25 @@ TEST_F(StallProtectionTest, PitchRateCannotCreateCorrectiveAuthorityOutsideFiveD
     EXPECT_EQ(sps->getState(), StallProtectionState::STALL_WARNING);
     EXPECT_TRUE(sps->getStickShakerStatus().active);
     EXPECT_EQ(standard_sps->getOverrideAuthority(), SPSOverrideAuthority::PITCH_LIMITING);
+
+    // The same system still commands the pusher after fresh measurements
+    // establish a sustained actual stall.
+    AircraftState stalled_state = createHighAoAState(stall_reference_aoa + 1.5);
+    stalled_state.airspeed = 150.0;
+    for (int sample = 0; sample < 2; ++sample) {
+        if (sample > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        refreshAoAMeasurement(stalled_state);
+        ASSERT_EQ(sps->update(stalled_state), StatusCode::OK);
+        if (sample == 0) {
+            EXPECT_FALSE(sps->getStickPusherStatus().active);
+        }
+    }
+
+    ASSERT_TRUE(sps->getStickPusherStatus().active);
+    EXPECT_GT(sps->getStickPusherStatus().force_command_normalized, 0.0);
+    EXPECT_GT(sps->protectCommands(neutral).elevator, 0.0);
 }
 
 TEST_F(StallProtectionTest, PusherReleasesBelowCriticalAoAWithWideProtectionMargin) {

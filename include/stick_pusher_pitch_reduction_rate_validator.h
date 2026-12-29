@@ -41,11 +41,6 @@ public:
     static constexpr double MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC = 2.0;
 
     /**
-     * @brief Tolerance for pitch reduction rate measurement
-     */
-    static constexpr double PITCH_RATE_TOLERANCE_DEG_SEC = 0.1;
-
-    /**
      * @brief Maximum time allowed to achieve target rate after activation
      */
     static constexpr double MAX_RESPONSE_TIME_MS = 500.0;
@@ -100,6 +95,17 @@ public:
         double pusher_force;              // Normalized pusher force command (0 to 1)
         bool pusher_active;               // Pusher active status
     };
+
+    /**
+     * @brief Calculate the measured average AoA reduction rate over active response intervals
+     */
+    static double calculateAoAReductionRate(
+        const std::vector<PitchRateSample>& samples);
+
+    /**
+     * @brief Check measured average AoA reduction rate against PR-SP-04
+     */
+    static bool meetsMinimumAoAReductionRate(double rate) noexcept;
 
     /**
      * @brief Validation result for a single test condition
@@ -210,6 +216,12 @@ public:
             , meets_certification_requirements(false)
             , certification_status("NOT VALIDATED") {}
     };
+
+    /**
+     * @brief Aggregate validation results including every measured rate
+     */
+    static ValidationStatistics calculateStatistics(
+        const std::vector<ValidationResult>& results);
 
     /**
      * @brief Constructor
@@ -358,13 +370,6 @@ private:
     double calculatePitchReductionRate(const std::vector<PitchRateSample>& samples) const;
 
     /**
-     * @brief Calculate AoA reduction rate from samples
-     * @param samples Pitch rate samples
-     * @return Calculated AoA reduction rate
-     */
-    double calculateAoAReductionRate(const std::vector<PitchRateSample>& samples) const;
-
-    /**
      * @brief Calculate response time from samples
      * @param samples Pitch rate samples
      * @param target_rate Target pitch reduction rate
@@ -389,14 +394,6 @@ private:
      * @param result Validation result to analyze
      */
     void analyzeCompliance(ValidationResult& result) const;
-
-    /**
-     * @brief Calculate aggregate statistics from results
-     * @param results Vector of validation results
-     * @return Aggregate statistics
-     */
-    ValidationStatistics calculateStatistics(
-        const std::vector<ValidationResult>& results) const;
 
     /**
      * @brief Log progress message

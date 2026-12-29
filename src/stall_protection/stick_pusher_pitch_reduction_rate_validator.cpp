@@ -829,7 +829,7 @@ double StickPusherPitchReductionRateValidator::calculatePitchReductionRate(
 }
 
 double StickPusherPitchReductionRateValidator::calculateAoAReductionRate(
-    const std::vector<PitchRateSample>& samples) const {
+    const std::vector<PitchRateSample>& samples) {
 
     if (samples.size() < 2) return 0.0;
 
@@ -838,11 +838,22 @@ double StickPusherPitchReductionRateValidator::calculateAoAReductionRate(
     double duration = 0.0;
     for (size_t i = 1; i < samples.size(); ++i) {
         if (!samples[i - 1].pusher_active) continue;
-        reduction += samples[i - 1].aoa_deg - samples[i].aoa_deg;
-        duration += std::chrono::duration<double>(
+        const double interval_reduction = samples[i - 1].aoa_deg - samples[i].aoa_deg;
+        const double interval_duration = std::chrono::duration<double>(
             samples[i].timestamp - samples[i - 1].timestamp).count();
+        if (!std::isfinite(interval_reduction) || !std::isfinite(interval_duration) ||
+            interval_duration <= 0.0) {
+            return 0.0;
+        }
+        reduction += interval_reduction;
+        duration += interval_duration;
     }
     return duration > 0.0 ? reduction / duration : 0.0;
+}
+
+bool StickPusherPitchReductionRateValidator::meetsMinimumAoAReductionRate(
+    double rate) noexcept {
+    return std::isfinite(rate) && rate >= MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC;
 }
 
 double StickPusherPitchReductionRateValidator::calculateResponseTime(
@@ -911,7 +922,7 @@ void StickPusherPitchReductionRateValidator::analyzeCompliance(
 
     // Check 2 deg/sec requirement
     result.meets_2_deg_sec_requirement =
-        (result.average_aoa_reduction_rate >= MINIMUM_PITCH_REDUCTION_RATE_DEG_SEC - PITCH_RATE_TOLERANCE_DEG_SEC);
+        meetsMinimumAoAReductionRate(result.average_aoa_reduction_rate);
 
     if (!result.meets_2_deg_sec_requirement) {
         result.failures.push_back(
@@ -967,7 +978,7 @@ void StickPusherPitchReductionRateValidator::analyzeCompliance(
 
 StickPusherPitchReductionRateValidator::ValidationStatistics
 StickPusherPitchReductionRateValidator::calculateStatistics(
-    const std::vector<ValidationResult>& results) const {
+    const std::vector<ValidationResult>& results) {
 
     ValidationStatistics stats;
     stats.total_conditions_tested = results.size();
@@ -991,10 +1002,9 @@ StickPusherPitchReductionRateValidator::calculateStatistics(
 
     // Rate statistics
     std::vector<double> rates;
+    rates.reserve(results.size());
     for (const auto& result : results) {
-        if (result.average_aoa_reduction_rate > 0) {
-            rates.push_back(result.average_aoa_reduction_rate);
-        }
+        rates.push_back(result.average_aoa_reduction_rate);
     }
 
     if (!rates.empty()) {
