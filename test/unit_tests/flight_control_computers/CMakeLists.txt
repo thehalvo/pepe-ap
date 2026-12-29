@@ -45,6 +45,25 @@ target_link_libraries(production_hardware_provider_test PRIVATE
 add_test(NAME production_hardware_provider_test
          COMMAND production_hardware_provider_test)
 
+add_executable(fcc_board_test
+    fcc_board_actuators_test.cpp
+    fcc_board_control_test.cpp
+    fcc_board_health_test.cpp
+    fcc_board_links_test.cpp
+    fcc_board_memory_test.cpp
+    fcc_board_package_test.cpp
+    fcc_board_processor_test.cpp
+    fcc_board_startup_test.cpp
+)
+target_link_libraries(fcc_board_test PRIVATE gtest_main fcc autopilot_system)
+if(NOT AP_FCC_BOARD_PACKAGE_SOURCE)
+    target_compile_definitions(fcc_board_test PRIVATE AP_USE_NATIVE_FCC_BOARD)
+endif()
+add_test(NAME fcc_board_test COMMAND fcc_board_test)
+set_property(TEST fcc_board_test APPEND PROPERTY LABELS
+    FR-FCC-01 FR-FCC-03 FR-FCC-05 IR-FCC-02 IR-FCC-05 SR-FCC-01
+    SR-FCC-05 SR-FCC-06 DR-FCC-04 DR-FCC-05 DR-FCC-06)
+
 add_executable(fcc_fms_navigation_interface_test
     fcc_fms_navigation_interface_test.cpp
 )

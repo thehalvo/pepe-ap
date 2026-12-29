@@ -1377,6 +1377,23 @@ TEST_F(PhysicalDuplexDisagreementTest, BothPathsCheckLiveDirectorAuthority) {
     EXPECT_NE(voter.getActuatorDelivery().cycle_id, cycle);
 }
 
+TEST_F(PhysicalDuplexDisagreementTest, LossOfChannelProtectionLeavesPeerInService) {
+    RecordProperty("requirements", "DR-FCC-05 SR-FCC-05 SR-FCC-06");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    for (const auto& config : configs) {
+        ASSERT_TRUE(config.platform_hal->get_mpu()->is_mpu_enabled());
+    }
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0);
+    const auto fault = std::chrono::steady_clock::now();
+    ASSERT_EQ(configs[0].platform_hal->get_mpu()->disable_mpu(), autopilot::hal::HALResult::SUCCESS);
+    const auto surviving = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 2U, frame.cycle_id);
+    EXPECT_LE(std::chrono::steady_clock::now() - fault, std::chrono::milliseconds(200));
+    EXPECT_EQ(surviving.channel_mask, 2U);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 2U);
+    EXPECT_FALSE(voter.isInSafeState());
+}
+
 TEST_F(PhysicalDuplexDisagreementTest, BoardMonitorExceptionIsolatedToItsChannel) {
     RecordProperty("requirements", "CR-SYS-05 CR-HW-03 SR-FCC-05");
     ASSERT_NO_FATAL_FAILURE(configure());

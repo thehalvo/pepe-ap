@@ -30,6 +30,59 @@ bool FCCControlProcessorResponse::matches(
            ProtectionCommandArbiter::validChannelCommand(commands);
 }
 
+bool isCurrentFCCChannelInput(const SensorData& channel_input,
+                              const std::string& expected_source_id,
+                              TimePoint now) {
+    const AircraftState& state = channel_input.state;
+    const bool timestamp_valid =
+        channel_input.timestamp != TimePoint{} && now >= channel_input.timestamp &&
+        channel_input.timestamp >= now - std::chrono::milliseconds(100);
+    const bool state_valid =
+        std::isfinite(state.airspeed) && state.airspeed >= 20.0 &&
+        state.airspeed <= 600.0 &&
+        std::isfinite(state.altitude) && state.altitude >= -1000.0 &&
+        state.altitude <= 50000.0 &&
+        std::isfinite(state.angle_of_attack) &&
+        std::isfinite(state.attitude.pitch) && std::abs(state.attitude.pitch) <= 90.0 &&
+        std::isfinite(state.attitude.roll) && std::abs(state.attitude.roll) <= 180.0 &&
+        std::isfinite(state.attitude.yaw) && std::abs(state.attitude.yaw) <= 360.0 &&
+        std::isfinite(state.pitch_rate) && std::abs(state.pitch_rate) <= 100.0 &&
+        std::isfinite(state.roll_rate) && std::abs(state.roll_rate) <= 100.0 &&
+        std::isfinite(state.yaw_rate) && std::abs(state.yaw_rate) <= 100.0;
+    return channel_input.fusion_metadata.source_id == expected_source_id &&
+           !expected_source_id.empty() && channel_input.fusion_metadata.valid &&
+           !channel_input.fusion_metadata.unresolved_disagreement &&
+           channel_input.fusion_metadata.quality_factor > 0.0 &&
+           channel_input.fusion_metadata.quality_factor <= 1.0 &&
+           channel_input.fusion_metadata.confidence > 0.0 &&
+           channel_input.fusion_metadata.confidence <= 1.0 &&
+           std::isfinite(channel_input.fusion_metadata.uncertainty) &&
+           channel_input.fusion_metadata.uncertainty >= 0.0 &&
+           std::isfinite(channel_input.signalQuality) &&
+           channel_input.signalQuality > 0.0 && channel_input.signalQuality <= 1.0 &&
+           !sensorDataIsFusedEstimate(channel_input) &&
+           channel_input.fusion_metadata.origin ==
+               SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
+           channel_input.origin == SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
+           state.origin == SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
+           channel_input.timestamp == state.timestamp &&
+           channel_input.timestamp == channel_input.fusion_metadata.fusion_time &&
+           channel_input.airspeed_knots == state.airspeed &&
+           channel_input.altitude_ft == state.altitude &&
+           channel_input.aoa_deg == state.angle_of_attack &&
+           channel_input.attitude.pitch == state.attitude.pitch &&
+           channel_input.attitude.roll == state.attitude.roll &&
+           channel_input.attitude.yaw == state.attitude.yaw &&
+           channel_input.fusion_metadata.contributing_sources.size() == 1 &&
+           channel_input.fusion_metadata.contributing_sources.front() == expected_source_id &&
+           std::find(channel_input.fusion_metadata.rejected_sources.begin(),
+                     channel_input.fusion_metadata.rejected_sources.end(), expected_source_id) ==
+               channel_input.fusion_metadata.rejected_sources.end() &&
+           timestamp_valid && state_valid && channel_input.airspeed_valid &&
+           channel_input.altitude_valid && channel_input.attitude_valid &&
+           channel_input.aoa_valid && channel_input.rates_valid;
+}
+
 namespace {
 
 constexpr double CONTROL_COMMAND_AGREEMENT_TOLERANCE = 0.1;
@@ -99,59 +152,6 @@ bool isCurrentControlPublication(const SensorData* publication, TimePoint now) {
 bool isCurrentReferencePublication(const SensorData* publication, TimePoint now) {
     return isCurrentControlPublication(publication, now) &&
            publication->fusion_metadata.contributing_sources.size() == 2;
-}
-
-bool isCurrentChannelInput(const SensorData& channel_input,
-                           const std::string& expected_source_id,
-                           TimePoint now) {
-    const AircraftState& state = channel_input.state;
-    const bool timestamp_valid =
-        channel_input.timestamp != TimePoint{} && now >= channel_input.timestamp &&
-        now - channel_input.timestamp <= std::chrono::milliseconds(100);
-    const bool state_valid =
-        std::isfinite(state.airspeed) && state.airspeed >= 20.0 &&
-        state.airspeed <= 600.0 &&
-        std::isfinite(state.altitude) && state.altitude >= -1000.0 &&
-        state.altitude <= 50000.0 &&
-        std::isfinite(state.angle_of_attack) &&
-        std::isfinite(state.attitude.pitch) && std::abs(state.attitude.pitch) <= 90.0 &&
-        std::isfinite(state.attitude.roll) && std::abs(state.attitude.roll) <= 180.0 &&
-        std::isfinite(state.attitude.yaw) && std::abs(state.attitude.yaw) <= 360.0 &&
-        std::isfinite(state.pitch_rate) && std::abs(state.pitch_rate) <= 100.0 &&
-        std::isfinite(state.roll_rate) && std::abs(state.roll_rate) <= 100.0 &&
-        std::isfinite(state.yaw_rate) && std::abs(state.yaw_rate) <= 100.0;
-    return channel_input.fusion_metadata.source_id == expected_source_id &&
-           !expected_source_id.empty() && channel_input.fusion_metadata.valid &&
-           !channel_input.fusion_metadata.unresolved_disagreement &&
-           channel_input.fusion_metadata.quality_factor > 0.0 &&
-           channel_input.fusion_metadata.quality_factor <= 1.0 &&
-           channel_input.fusion_metadata.confidence > 0.0 &&
-           channel_input.fusion_metadata.confidence <= 1.0 &&
-           std::isfinite(channel_input.fusion_metadata.uncertainty) &&
-           channel_input.fusion_metadata.uncertainty >= 0.0 &&
-           std::isfinite(channel_input.signalQuality) &&
-           channel_input.signalQuality > 0.0 && channel_input.signalQuality <= 1.0 &&
-           !sensorDataIsFusedEstimate(channel_input) &&
-           channel_input.fusion_metadata.origin ==
-               SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
-           channel_input.origin == SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
-           state.origin == SensorDataOrigin::VALIDATED_SENSOR_SELECTION &&
-           channel_input.timestamp == state.timestamp &&
-           channel_input.timestamp == channel_input.fusion_metadata.fusion_time &&
-           channel_input.airspeed_knots == state.airspeed &&
-           channel_input.altitude_ft == state.altitude &&
-           channel_input.aoa_deg == state.angle_of_attack &&
-           channel_input.attitude.pitch == state.attitude.pitch &&
-           channel_input.attitude.roll == state.attitude.roll &&
-           channel_input.attitude.yaw == state.attitude.yaw &&
-           channel_input.fusion_metadata.contributing_sources.size() == 1 &&
-           channel_input.fusion_metadata.contributing_sources.front() == expected_source_id &&
-           std::find(channel_input.fusion_metadata.rejected_sources.begin(),
-                     channel_input.fusion_metadata.rejected_sources.end(), expected_source_id) ==
-               channel_input.fusion_metadata.rejected_sources.end() &&
-           timestamp_valid && state_valid && channel_input.airspeed_valid &&
-           channel_input.altitude_valid && channel_input.attitude_valid &&
-           channel_input.aoa_valid && channel_input.rates_valid;
 }
 
 bool referenceDataMatchesRequest(const CrossChannelData& data,
@@ -546,9 +546,11 @@ StatusCode FCCHardwareInstance::initialize() {
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        status = config_.control_processor->initialize();
+        status = config_.control_processor->initializeForAircraft(
+            config_.aircraft_configuration, config_.update_rate_hz);
         if (status != StatusCode::SUCCESS &&
             status != StatusCode::ALREADY_INITIALIZED) {
+            config_.control_processor->shutdown();
             fcc_->stop();
             return status;
         }
@@ -583,6 +585,8 @@ StatusCode FCCHardwareInstance::initialize() {
     } catch (const std::exception& exception) {
         monitoring_ = false;
         initialized_ = false;
+        if (require_physical_hardware_) config_.control_processor->shutdown();
+        fcc_->stop();
         std::cerr << "FCC hardware monitoring thread creation failed: "
                   << exception.what() << std::endl;
         AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
@@ -602,6 +606,19 @@ StatusCode FCCHardwareInstance::start() {
     }
     if (config_.externally_scheduled_control) {
         if (require_physical_hardware_) {
+            // External scheduling bypasses FlightControlComputer::startImpl.
+            // Bind the channel storage allocated during initialize before arming it.
+            const auto protection = fcc_->getMemoryProtectionController();
+            if (!protection ||
+                fcc_->initializeMemoryProtectionIfAvailable() != StatusCode::OK) {
+                return StatusCode::ERROR_HARDWARE_FAILURE;
+            }
+            const auto layout = std::atomic_load(&fcc_->memory_protection_layout_snapshot_);
+            if (!layout || !layout->physical_hardware ||
+                protection->enable() != StatusCode::OK ||
+                !protection->validateControlLoopProtection()) {
+                return StatusCode::ERROR_HARDWARE_FAILURE;
+            }
             const StatusCode processor_status = config_.control_processor->start();
             if (processor_status != StatusCode::SUCCESS) {
                 return processor_status;
@@ -847,8 +864,8 @@ ControlCommands FCCHardwareInstance::processChannelInput(
             return ControlCommands{};
         }
 
-        const auto response = config_.control_processor->processVerifiedInput(
-            sensor_data, mode, guidance, input_sequence);
+        const auto response = config_.control_processor->processVerifiedInputUntil(
+            sensor_data, mode, guidance, input_sequence, deadline);
         if (!response.matches(config_.instance_id, input_sequence, sensor_data.timestamp) ||
             !config_.control_processor->isHealthy()) {
             reportHardwareFault();
@@ -966,6 +983,13 @@ void FCCHardwareInstance::monitorHardwareHealth() {
                                               : FCCHardwareHealth{};
             const bool has_board_support = fcc_ &&
                 fcc_->getBoardSupportPackage() != nullptr;
+            if (require_physical_hardware_ && started_) {
+                const auto protection = fcc_->getMemoryProtectionController();
+                if (!protection || !protection->validateControlLoopProtection() ||
+                    fcc_->memory_protection_failure_handled_.load(std::memory_order_acquire)) {
+                    reportHardwareFault();
+                }
+            }
             const double utilization = require_physical_hardware_
                 ? (config_.control_processor
                        ? config_.control_processor->getUtilizationPercent()
@@ -1441,18 +1465,7 @@ StatusCode MultiFCCHardwareArchitecture::initialize(
             for (const auto& previous_identities : actuator_identities_by_fcc) {
                 for (const auto& current_identity : current_actuator_identities) {
                     for (const auto& previous_identity : previous_identities) {
-                        const bool shared_resource =
-                            current_identity.actuator_serial_number ==
-                                previous_identity.actuator_serial_number ||
-                            current_identity.controller_serial_number ==
-                                previous_identity.controller_serial_number ||
-                            current_identity.power_source_serial_number ==
-                                previous_identity.power_source_serial_number ||
-                            current_identity.io_board_serial_number ==
-                                previous_identity.io_board_serial_number ||
-                            current_identity.isolation_domain ==
-                                previous_identity.isolation_domain;
-                        if (shared_resource) {
+                        if (current_identity.sharesResourcesWith(previous_identity)) {
                             instance->stop();
                             return StatusCode::ERROR_HARDWARE_FAILURE;
                         }
@@ -1682,7 +1695,7 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     for (const auto& instance : fcc_instances_) {
         const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
         const auto& expected_source_id = instance->getConfig().sensor_source_id;
-        valid_channel_inputs[channel_id] = isCurrentChannelInput(
+        valid_channel_inputs[channel_id] = isCurrentFCCChannelInput(
             channel_sensor_data[channel_id], expected_source_id, now);
     }
     if (publication) {

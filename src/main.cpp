@@ -457,7 +457,7 @@ int main(int argc, char** argv) {
     std::string production_hardware_error;
     if (process_launch.role != ProcessRole::DIRECTOR && !simulation_mode &&
         installProductionHardwareProviders(
-            createLinkedProductionFCCBoardPackage, production_hardware_error) !=
+            createLinkedProductionFCCBoardPackage, production_hardware_error, &runtime_config) !=
             StatusCode::SUCCESS) {
         std::cerr << production_hardware_error << std::endl;
         AP_LOG_CRITICAL(Subsystem::GENERAL, production_hardware_error);

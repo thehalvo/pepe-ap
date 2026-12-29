@@ -29,6 +29,14 @@ add_library(fcc STATIC
     multi_fcc_hardware_architecture.cpp
     fcc_hardware_configuration_provider.cpp
     production_hardware_providers.cpp
+    production_fcc_board_package.cpp
+    fcc_board_actuators.cpp
+    fcc_board_control.cpp
+    fcc_board_health.cpp
+    fcc_board_links.cpp
+    fcc_board_memory.cpp
+    fcc_board_processor.cpp
+    fcc_board_startup.cpp
     cross_channel_data_link.cpp
     physical_channel_separation.cpp
     fcc_fms_navigation_interface.cpp
@@ -44,7 +52,10 @@ if(AP_FCC_BOARD_PACKAGE_SOURCE)
     endif()
     target_sources(fcc PRIVATE "${AP_FCC_BOARD_PACKAGE_SOURCE}")
 else()
-    target_sources(fcc PRIVATE production_fcc_board_package_unavailable.cpp)
+    target_sources(fcc PRIVATE linked_fcc_board_package.cpp)
+    if(CMAKE_DL_LIBS)
+        target_link_libraries(fcc PRIVATE ${CMAKE_DL_LIBS})
+    endif()
 endif()
 
 # Add include path for this component

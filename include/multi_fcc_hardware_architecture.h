@@ -48,6 +48,10 @@ struct VotingResult {
     double confidence = 0.0;
 };
 
+bool isCurrentFCCChannelInput(const SensorData& channel_input,
+                              const std::string& expected_source_id,
+                              TimePoint now);
+
 struct FCCControlProcessorResponse {
     ControlCommands commands;
     int channel_id = -1;
@@ -61,6 +65,9 @@ class FCCControlProcessorHandle {
 public:
     virtual ~FCCControlProcessorHandle() = default;
     virtual StatusCode initialize() = 0;
+    virtual StatusCode initializeForAircraft(const AircraftConfiguration&, Hertz) {
+        return initialize();
+    }
     virtual StatusCode performBuiltInTest() = 0;
     virtual StatusCode start() = 0;
     virtual StatusCode shutdown() = 0;
@@ -74,6 +81,11 @@ public:
     virtual FCCControlProcessorResponse processVerifiedInput(
         const SensorData&, AutopilotMode, const FMSGuidanceTargets&, uint64_t) {
         return {};
+    }
+    virtual FCCControlProcessorResponse processVerifiedInputUntil(
+        const SensorData& input, AutopilotMode mode, const FMSGuidanceTargets& guidance,
+        uint64_t sequence, TimePoint) {
+        return processVerifiedInput(input, mode, guidance, sequence);
     }
     virtual StatusCode setTargets(
         Feet altitude, Degrees heading, double vertical_speed) = 0;

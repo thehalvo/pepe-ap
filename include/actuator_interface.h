@@ -149,6 +149,14 @@ struct ActuatorHardwareIdentity {
     std::string io_board_serial_number;
     std::string isolation_domain;
     bool enforces_command_deadline = false;
+
+    bool sharesResourcesWith(const ActuatorHardwareIdentity& other) const {
+        return actuator_serial_number == other.actuator_serial_number ||
+               controller_serial_number == other.controller_serial_number ||
+               power_source_serial_number == other.power_source_serial_number ||
+               io_board_serial_number == other.io_board_serial_number ||
+               isolation_domain == other.isolation_domain;
+    }
 };
 
 /**

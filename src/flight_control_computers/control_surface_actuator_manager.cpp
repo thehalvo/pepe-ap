@@ -1381,12 +1381,15 @@ StatusCode ControlSurfaceActuatorManager::emergencyShutdown() {
                 continue;
             }
 
-            StatusCode status = actuator->setEnabled(false);
-            if (status != StatusCode::OK) {
-                actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::FAILED;
+            try {
+                const bool disabled = actuator->setEnabled(false) == StatusCode::OK &&
+                                      !actuator->isEnabled();
+                all_disabled = all_disabled && disabled;
+                actuator_health_[actuator->getConfig().actuator_id] =
+                    disabled ? ActuatorHealth::DEGRADED : ActuatorHealth::FAILED;
+            } catch (...) {
+                // A fault on one path must not prevent shutdown of the others.
                 all_disabled = false;
-            } else {
-                actuator_health_[actuator->getConfig().actuator_id] = ActuatorHealth::DEGRADED;
             }
         }
     }

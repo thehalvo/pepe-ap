@@ -123,30 +123,36 @@ StatusCode FCCMemoryProtectionController::enableLocked() {
             : StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
-    std::vector<uint32_t> enabled_regions;
-    enabled_regions.reserve(regions_.size());
+    std::vector<uint32_t> configured_regions;
+    configured_regions.reserve(regions_.size());
 
-    const auto rollback = [this, &enabled_regions]() {
-        for (const uint32_t region_number : enabled_regions) {
+    const auto rollback = [this, &configured_regions]() {
+        bool rollback_verified = true;
+        for (const uint32_t region_number : configured_regions) {
             const auto region_result = mpu_->disable_region(region_number);
-            if (region_result != autopilot::hal::HALResult::SUCCESS) {
-                AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
-                             "DR-FCC-05: MPU region rollback failed");
+            if (region_result != autopilot::hal::HALResult::SUCCESS ||
+                mpu_->is_region_enabled(region_number)) {
+                rollback_verified = false;
+                AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
+                                "DR-FCC-05: MPU region rollback failed verification");
             }
         }
         const auto disable_result = mpu_->disable_mpu();
         const bool mpu_remains_enabled = mpu_->is_mpu_enabled();
         if (disable_result != autopilot::hal::HALResult::SUCCESS ||
             mpu_remains_enabled) {
+            rollback_verified = false;
             AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,
                             "DR-FCC-05: MPU rollback could not disable protection hardware");
         }
         protection_enabled_ = mpu_remains_enabled;
+        if (!rollback_verified) regions_configured_ = false;
         last_validation_passed_ = false;
     };
 
     // Configure all regions before enabling
     for (const auto& region : regions_) {
+        configured_regions.push_back(region.region_number);
         auto hal_config = toHALConfig(region);
         auto result = mpu_->configure_region(hal_config);
         if (result != autopilot::hal::HALResult::SUCCESS) {
@@ -163,8 +169,6 @@ StatusCode FCCMemoryProtectionController::enableLocked() {
             rollback();
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
-
-        enabled_regions.push_back(region.region_number);
 
         if (!regionMatchesReadback(region)) {
             AP_LOG_CRITICAL(Subsystem::FLIGHT_CONTROL,

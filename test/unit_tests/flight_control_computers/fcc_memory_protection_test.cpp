@@ -308,6 +308,40 @@ TEST_F(FCCMemoryProtectionTest, RejectsIncorrectMpuReadback) {
     EXPECT_FALSE(controller_->isProtectionEnabled());
 }
 
+TEST_F(FCCMemoryProtectionTest, RollsBackRegionWhoseConfigurationCallFails) {
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
+    EXPECT_CALL(*mock_mpu_, configure_region(_))
+        .WillOnce(Return(HALResult::ERROR_HARDWARE_FAULT));
+    EXPECT_CALL(*mock_mpu_, disable_region(0))
+        .WillOnce(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, disable_mpu())
+        .WillOnce(Return(HALResult::SUCCESS));
+    ON_CALL(*mock_mpu_, is_region_enabled(_)).WillByDefault(Return(false));
+    ON_CALL(*mock_mpu_, is_mpu_enabled()).WillByDefault(Return(false));
+
+    EXPECT_EQ(controller_->enable(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(controller_->isProtectionEnabled());
+    EXPECT_TRUE(controller_->getStatus().all_regions_configured);
+}
+
+TEST_F(FCCMemoryProtectionTest, RollsBackRegionWhoseEnableCallFails) {
+    ASSERT_EQ(controller_->initialize(mock_mpu_), StatusCode::OK);
+    ASSERT_EQ(configureTestRegions(), StatusCode::OK);
+    EXPECT_CALL(*mock_mpu_, enable_region(0))
+        .WillOnce(Return(HALResult::ERROR_HARDWARE_FAULT));
+    EXPECT_CALL(*mock_mpu_, disable_region(0))
+        .WillOnce(Return(HALResult::SUCCESS));
+    EXPECT_CALL(*mock_mpu_, disable_mpu())
+        .WillOnce(Return(HALResult::SUCCESS));
+    ON_CALL(*mock_mpu_, is_region_enabled(_)).WillByDefault(Return(false));
+    ON_CALL(*mock_mpu_, is_mpu_enabled()).WillByDefault(Return(false));
+
+    EXPECT_EQ(controller_->enable(), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_FALSE(controller_->isProtectionEnabled());
+    EXPECT_TRUE(controller_->getStatus().all_regions_configured);
+}
+
 /**
  * @test Verify individual region configuration
  * @requirement DR-FCC-05

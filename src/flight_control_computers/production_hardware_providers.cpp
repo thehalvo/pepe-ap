@@ -81,8 +81,12 @@ public:
         board_package_->shutdown();
     }
 
-    StatusCode initialize(std::shared_ptr<PlatformHAL>& platform, std::string& error) {
-        if (board_package_->initialize() != StatusCode::SUCCESS) {
+    StatusCode initialize(std::shared_ptr<PlatformHAL>& platform, std::string& error,
+                          const ApplicationRuntimeConfiguration* runtime) {
+        const auto status = runtime ? board_package_->initializeForApplication(*runtime, error)
+                                    : board_package_->initialize();
+        if (status != StatusCode::SUCCESS) {
+            if (!error.empty()) return StatusCode::ERROR_HARDWARE_FAILURE;
             return fail(error, "The linked FCC board package failed to initialize");
         }
         platform = board_package_->getApplicationPlatformHAL();
@@ -105,7 +109,8 @@ public:
         const std::vector<std::string>& sensor_source_ids,
         std::vector<FCCHardwareConfig>& channels) override {
         if (!std::isfinite(update_rate_hz) || update_rate_hz < 50.0 ||
-            update_rate_hz > 1000.0 || sensor_source_ids.size() != resources_.size()) {
+            update_rate_hz > 1000.0 || sensor_source_ids.size() != resources_.size() ||
+            !board_package_->acceptsConfiguration(aircraft_configuration, update_rate_hz)) {
             return StatusCode::ERROR_INVALID_PARAMETER;
         }
         for (size_t i = 0; i < resources_.size(); ++i) {
@@ -138,7 +143,8 @@ private:
 
 StatusCode installProductionHardwareProviders(
     const ProductionFCCBoardPackageFactory& factory,
-    std::string& error) {
+    std::string& error,
+    const ApplicationRuntimeConfiguration* runtime) {
     // Serialize board initialization without holding the registry lock across driver calls.
     static std::mutex installation_mutex;
     std::lock_guard<std::mutex> installation_lock(installation_mutex);
@@ -165,7 +171,7 @@ StatusCode installProductionHardwareProviders(
         }
         auto provider = std::make_shared<ProductionFCCHardwareConfigurationProvider>(
             std::move(package));
-        const auto status = provider->initialize(platform, error);
+        const auto status = provider->initialize(platform, error, runtime);
         if (status != StatusCode::SUCCESS) {
             return status;
         }
