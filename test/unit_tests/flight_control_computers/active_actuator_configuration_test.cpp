@@ -824,6 +824,8 @@ private:
 
 class ReferenceTestProcessor final : public FCCControlProcessorHandle {
 public:
+    enum class Stall { NONE, TARGETS, COMPUTE };
+
     ReferenceTestProcessor(int channel_id,
                            std::string processor_id,
                            const AircraftConfiguration& aircraft)
@@ -837,6 +839,8 @@ public:
     StatusCode shutdown() override { return StatusCode::OK; }
     StatusCode setTargets(Feet altitude, Degrees heading, double vertical_speed) override {
         if (fail_targets.load()) throw std::runtime_error("Processor target transfer failure");
+        ++target_updates;
+        waitForRelease(Stall::TARGETS);
         reference_.setTargets(altitude, heading, vertical_speed);
         return StatusCode::OK;
     }
@@ -850,6 +854,15 @@ public:
     }
     std::atomic<bool> fail_targets{false};
     std::atomic<bool> fail_monitor{false};
+    std::function<void()> before_reply;
+    std::atomic<unsigned> target_updates{0};
+    std::atomic<Stall> stall{Stall::NONE};
+    std::atomic<TimePoint> blocked_at{TimePoint{}};
+    std::atomic<bool> resumed{false};
+    void release() {
+        if (!released_) resume_.set_value();
+        released_ = true;
+    }
     size_t callCount() const { return calls_.load(); }
     void injectOffset(double offset, uint64_t first_sequence) {
         elevator_offset_.store(offset);
@@ -867,7 +880,9 @@ public:
         const SensorData& input, AutopilotMode mode,
         const FMSGuidanceTargets& guidance, uint64_t sequence) override {
         ++calls_;
+        waitForRelease(Stall::COMPUTE);
         auto commands = reference_.process(input, mode, guidance, sequence);
+        if (before_reply) before_reply();
         if (sequence >= first_invalid_sequence_.load()) {
             return {commands, channel_id_ + 2, sequence, input.timestamp};
         }
@@ -878,6 +893,16 @@ public:
     }
 
 private:
+    void waitForRelease(Stall point) {
+        if (stall.load() != point) return;
+        blocked_at = std::chrono::steady_clock::now();
+        gate_.wait_for(std::chrono::seconds(2));
+        resumed = true;
+    }
+
+    bool released_ = false;
+    std::promise<void> resume_;
+    std::shared_future<void> gate_ = resume_.get_future().share();
     int channel_id_;
     std::string processor_id_;
     FCCChannel reference_;
@@ -899,6 +924,9 @@ protected:
     } peers;
 
     void TearDown() override {
+        for (auto& processor : processors) {
+            if (processor) processor->release();
+        }
         if (voter_started) EXPECT_EQ(voter.stop(), StatusCode::OK);
         if (architecture) EXPECT_EQ(architecture->stopAll(), StatusCode::OK);
     }
@@ -1106,6 +1134,50 @@ protected:
         EXPECT_EQ(manager->getIsolationTimingMonitor().getEventsForChannel(
                       static_cast<int>(faulty_channel)).size(), 1U);
         EXPECT_GT(processors[healthy_channel]->callCount(), 0U);
+    }
+
+    void verifyProcessorStall(size_t failed, ReferenceTestProcessor::Stall operation) {
+        using namespace std::chrono_literals;
+        ASSERT_NO_FATAL_FAILURE(configure());
+        ASSERT_NO_FATAL_FAILURE(start());
+        const auto initial = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0);
+        const auto& stalled = processors[failed];
+        const auto survivor = FCCChannelVote::channelBit(static_cast<int>(1U - failed));
+        stalled->stall = operation;
+        auto frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, survivor, initial.cycle_id);
+        const auto blocked_at = stalled->blocked_at.load();
+        ASSERT_NE(blocked_at, TimePoint{});
+        EXPECT_GE(frame.accepted_at, blocked_at);
+        EXPECT_LT(frame.accepted_at - blocked_at, 20ms);
+        EXPECT_LE(frame.accepted_at - frame.sample_time, 40ms);
+        EXPECT_FALSE(voter.isInSafeState());
+        EXPECT_EQ(architecture->getHealthyChannelMask(), survivor);
+        const auto instance = architecture->getInstance(static_cast<int>(failed));
+        ASSERT_TRUE(instance);
+        const auto unavailable = instance->getCrossChannelData();
+        EXPECT_FALSE(unavailable.valid);
+        EXPECT_FALSE(unavailable.mode_commands.mode_data_valid);
+        EXPECT_FALSE(unavailable.commands.valid);
+        SensorData last_input;
+        uint64_t last_sequence = 0;
+        EXPECT_FALSE(instance->getLastSensorData(last_input, last_sequence));
+        const auto count = stalled->callCount();
+        const auto sequence = frame.input_sequence;
+        frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, survivor, frame.cycle_id);
+        EXPECT_GT(frame.input_sequence, sequence);
+        EXPECT_FALSE(stalled->resumed);
+        EXPECT_EQ(stalled->callCount(), count);
+
+        stalled->release();
+        frame = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, survivor, frame.cycle_id);
+        EXPECT_TRUE(stalled->resumed);
+        EXPECT_EQ(stalled->callCount(), count);
+        EXPECT_FALSE(instance->getCrossChannelData().valid);
+        EXPECT_EQ(architecture->getHealthyChannelMask(), survivor);
+        const auto* manager = voter.getRedundancyManager();
+        ASSERT_NE(manager, nullptr);
+        EXPECT_EQ(manager->getChannelStatus(static_cast<int>(failed)), ChannelStatus::FAILED);
+        EXPECT_EQ(manager->getDeadlineEnforcer().getStatistics().total_failovers, 1U);
     }
 
     DataFusionManager fusion;
@@ -1406,6 +1478,27 @@ TEST_F(PhysicalDuplexDisagreementTest, BoardMonitorExceptionIsolatedToItsChannel
     EXPECT_FALSE(voter.isInSafeState());
 }
 
+TEST_F(PhysicalDuplexDisagreementTest, FaultAfterPrimaryReplyPreservesSecondaryVote) {
+    RecordProperty("requirements", "PR-FCC-01 SR-FCC-05 SR-FCC-06 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    const auto primary = architecture->getInstance(0);
+    ASSERT_TRUE(primary);
+    processors[1]->before_reply = [primary] {
+        // Collection releases the primary snapshot before waiting for this reply.
+        if (primary->getCrossChannelData().valid) primary->reportHardwareFault();
+    };
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& input : inputs) {
+        input.timestamp = input.state.timestamp = input.fusion_metadata.fusion_time = now;
+    }
+    EXPECT_TRUE(architecture->process(inputs, AutopilotMode::NONE).valid);
+    EXPECT_EQ(primary->getHardwareStatus(), HardwareStatus::CRITICAL_FAILURE);
+    EXPECT_FALSE(primary->getCrossChannelData().valid);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 2U);
+    EXPECT_EQ(processors[0]->callCount(), 1U);
+    EXPECT_EQ(processors[1]->callCount(), 1U);
+}
+
 TEST_F(PhysicalDuplexDisagreementTest, TargetTransferExceptionLeavesPeerInService) {
     RecordProperty("requirements", "CR-SYS-05 SR-FCC-05 SR-FCC-06");
     ASSERT_NO_FATAL_FAILURE(configure());
@@ -1416,6 +1509,64 @@ TEST_F(PhysicalDuplexDisagreementTest, TargetTransferExceptionLeavesPeerInServic
     EXPECT_GT(surviving.cycle_id, frame.cycle_id);
     EXPECT_EQ(architecture->getHealthyChannelMask(), 1U);
     EXPECT_FALSE(voter.isInSafeState());
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, BlockedPrimaryTargetsDoNotDelaySecondaryControl) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-08 VR-FCC-04");
+    verifyProcessorStall(0, ReferenceTestProcessor::Stall::TARGETS);
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, BlockedSecondaryCalculationCannotReplacePrimaryVote) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-08 VR-FCC-04");
+    verifyProcessorStall(1, ReferenceTestProcessor::Stall::COMPUTE);
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, StandaloneTargetsReachThePeerBeforeTheBlockedCallReturns) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "PR-FCC-01 SR-FCC-05 SR-FCC-06 SR-FCC-08");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    processors[0]->stall = ReferenceTestProcessor::Stall::TARGETS;
+    const auto start_time = std::chrono::steady_clock::now();
+    architecture->setTargets(12000.0, 42.0, 500.0);
+    EXPECT_LT(std::chrono::steady_clock::now() - start_time, 20ms);
+    EXPECT_NE(processors[0]->blocked_at.load(), TimePoint{});
+    EXPECT_FALSE(processors[0]->resumed);
+    EXPECT_EQ(processors[1]->target_updates, 1U);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 2U);
+    architecture->setTargets(12500.0, 45.0, 0.0);
+    EXPECT_EQ(processors[0]->target_updates, 1U);
+    EXPECT_EQ(processors[1]->target_updates, 2U);
+    processors[0]->release();
+    const auto now = std::chrono::steady_clock::now();
+    for (auto& input : inputs) {
+        input.timestamp = input.state.timestamp = input.fusion_metadata.fusion_time = now;
+    }
+    EXPECT_TRUE(architecture->process(inputs, AutopilotMode::NONE).valid);
+    EXPECT_EQ(processors[0]->callCount(), 0U);
+    EXPECT_EQ(processors[1]->callCount(), 1U);
+    EXPECT_EQ(processors[1]->target_updates, 2U);
+}
+
+TEST_F(PhysicalDuplexDisagreementTest, TwoBlockedCalculationsEnterSafeState) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "PR-FCC-01 SR-FCC-06 SR-FCC-08 SR-FCC-09 VR-FCC-04");
+    ASSERT_NO_FATAL_FAILURE(configure());
+    ASSERT_NO_FATAL_FAILURE(start());
+    const auto initial = awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, 0);
+    for (auto& processor : processors) processor->stall = ReferenceTestProcessor::Stall::COMPUTE;
+    const auto safe = awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, initial.cycle_id);
+    for (const auto& processor : processors) {
+        const auto blocked_at = processor->blocked_at.load();
+        ASSERT_NE(blocked_at, TimePoint{});
+        EXPECT_GE(safe.accepted_at, blocked_at);
+        EXPECT_LT(safe.accepted_at - blocked_at, 20ms);
+        EXPECT_FALSE(processor->resumed);
+    }
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
+    EXPECT_TRUE(voter.isInSafeState());
+    for (auto& processor : processors) processor->release();
+    awaitFrame(FCCActuatorSource::SAFE_STATE, 0U, safe.cycle_id);
+    EXPECT_EQ(architecture->getHealthyChannelMask(), 0U);
 }
 
 TEST_F(PhysicalDuplexDisagreementTest, InvalidProcessorResponsePropagatesToParentOnce) {

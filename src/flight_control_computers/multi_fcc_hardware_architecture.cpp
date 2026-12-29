@@ -2,6 +2,8 @@
 #include "aircraft_state_publisher.h"
 #include "control_path_lock.h"
 #include "fcc_actuator_timing.h"
+#include "fcc_processor_execution.h"
+#include "fcc_processor_worker.h"
 #include "fcc_memory_protection_controller.h"
 #include "physical_channel_separation.h"
 #include "timing_certification_evidence.h"
@@ -10,6 +12,7 @@
 #include "control_surface_actuator_manager.h"
 #include "hal/platform/platform_hal.h"
 #include "logger.h"
+#include "watchdog_monitor.h"
 #include <iostream>
 #include <sstream>
 #include <algorithm>
@@ -435,6 +438,78 @@ VotingResult ByzantineFaultTolerantVoter::performPBFT(
     return decision;
 }
 
+// Diagnostics must not wait on a control call or leave the monitor blocked
+// on a processor lock during shutdown. All callback inputs outlive the caller.
+class FCCProcessorSupervisor {
+public:
+    enum class Operation { INITIALIZE, TEST, START, PROBE, VERIFY, SHUTDOWN };
+
+    struct Request {
+        Operation operation;
+        TimePoint deadline;
+    };
+
+    struct Result {
+        StatusCode status = StatusCode::ERROR_HARDWARE_FAILURE;
+        double utilization = std::numeric_limits<double>::quiet_NaN();
+    };
+
+    explicit FCCProcessorSupervisor(const FCCHardwareConfig& config)
+        : worker_([processor = config.control_processor,
+                   aircraft = config.aircraft_configuration,
+                   rate = config.update_rate_hz,
+                   identity = config.physical_resources.processor.processor_id](
+                      const Request& request) -> Result {
+              const auto expired = [&] {
+                  return std::chrono::steady_clock::now() >= request.deadline;
+              };
+              try {
+                  switch (request.operation) {
+                      case Operation::INITIALIZE:
+                          return {processor->initializeForAircraft(aircraft, rate)};
+                      case Operation::TEST:
+                          return {processor->performBuiltInTest()};
+                      case Operation::START:
+                          return {processor->start()};
+                      case Operation::SHUTDOWN:
+                          return {processor->shutdown()};
+                      case Operation::VERIFY:
+                          if (!processor->isPhysicalProcessor() || expired() ||
+                              processor->getProcessorIdentity() != identity) return {};
+                          break;
+                      case Operation::PROBE:
+                          break;
+                  }
+                  if (expired() || !processor->supportsVerifiedResponses() ||
+                      expired() || !processor->isHealthy() || expired()) return {};
+                  return {StatusCode::OK, processor->getUtilizationPercent()};
+              } catch (...) {
+                  // A completed diagnostic failure still permits an orderly shutdown.
+                  return {};
+              }
+          }) {}
+
+    Result run(Operation operation) {
+        const auto budget = operation == Operation::PROBE || operation == Operation::VERIFY
+            ? std::chrono::milliseconds(FCC_WATCHDOG_TIMEOUT_MS)
+            : std::chrono::milliseconds(100);
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        std::unique_lock<std::timed_mutex> lock(mutex_, std::defer_lock);
+        Result result;
+        if (!lock.try_lock_until(deadline) || !worker_.submit({operation, deadline}, deadline) ||
+            !worker_.collect(result)) {
+            return {StatusCode::ERROR_TIMEOUT};
+        }
+        return result;
+    }
+
+private:
+    std::timed_mutex mutex_;
+    FCCProcessorWorker<Request, Result> worker_;
+};
+
+using ProcessorOperation = FCCProcessorSupervisor::Operation;
+
 FCCHardwareInstance::FCCHardwareInstance(
     const FCCHardwareConfig& config,
     Hertz update_rate,
@@ -546,21 +621,27 @@ StatusCode FCCHardwareInstance::initialize() {
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
 
-        status = config_.control_processor->initializeForAircraft(
-            config_.aircraft_configuration, config_.update_rate_hz);
+        try {
+            processor_execution_ = std::make_unique<FCCProcessorExecution>(
+                config_.control_processor, config_.instance_id);
+            processor_supervisor_ = std::make_unique<FCCProcessorSupervisor>(config_);
+        } catch (const std::exception& exception) {
+            AP_LOG_ERROR(Subsystem::FLIGHT_CONTROL,
+                         "FCC processor worker creation failed: " + std::string(exception.what()));
+            processor_execution_.reset();
+            fcc_->stop();
+            return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
+        }
+        status = processor_supervisor_->run(ProcessorOperation::INITIALIZE).status;
         if (status != StatusCode::SUCCESS &&
             status != StatusCode::ALREADY_INITIALIZED) {
-            config_.control_processor->shutdown();
+            processor_supervisor_->run(ProcessorOperation::SHUTDOWN);
             fcc_->stop();
             return status;
         }
-        if (config_.control_processor->performBuiltInTest() !=
-                StatusCode::SUCCESS ||
-            !config_.control_processor->isHealthy() ||
-            !config_.control_processor->isPhysicalProcessor() ||
-            config_.control_processor->getProcessorIdentity() !=
-                config_.physical_resources.processor.processor_id) {
-            config_.control_processor->shutdown();
+        if (processor_supervisor_->run(ProcessorOperation::TEST).status != StatusCode::OK ||
+            processor_supervisor_->run(ProcessorOperation::VERIFY).status != StatusCode::OK) {
+            processor_supervisor_->run(ProcessorOperation::SHUTDOWN);
             fcc_->stop();
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
@@ -569,9 +650,7 @@ StatusCode FCCHardwareInstance::initialize() {
     // Initialize cross-channel communication
     status = cross_channel_link_->initialize();
     if (status != StatusCode::SUCCESS) {
-        if (require_physical_hardware_ && config_.control_processor) {
-            config_.control_processor->shutdown();
-        }
+        if (processor_supervisor_) processor_supervisor_->run(ProcessorOperation::SHUTDOWN);
         fcc_->stop();
         return status;
     }
@@ -585,7 +664,7 @@ StatusCode FCCHardwareInstance::initialize() {
     } catch (const std::exception& exception) {
         monitoring_ = false;
         initialized_ = false;
-        if (require_physical_hardware_) config_.control_processor->shutdown();
+        if (processor_supervisor_) processor_supervisor_->run(ProcessorOperation::SHUTDOWN);
         fcc_->stop();
         std::cerr << "FCC hardware monitoring thread creation failed: "
                   << exception.what() << std::endl;
@@ -619,7 +698,7 @@ StatusCode FCCHardwareInstance::start() {
                 !protection->validateControlLoopProtection()) {
                 return StatusCode::ERROR_HARDWARE_FAILURE;
             }
-            const StatusCode processor_status = config_.control_processor->start();
+            const auto processor_status = processor_supervisor_->run(ProcessorOperation::START).status;
             if (processor_status != StatusCode::SUCCESS) {
                 return processor_status;
             }
@@ -655,8 +734,13 @@ StatusCode FCCHardwareInstance::stopInternal(bool intentional_shutdown) {
     }
 
     StatusCode processor_status = StatusCode::SUCCESS;
-    if (require_physical_hardware_ && config_.control_processor) {
-        processor_status = config_.control_processor->shutdown();
+    if (processor_supervisor_) {
+        // Never reenter a driver while its outstanding request still owns it.
+        processor_status = processor_execution_->active()
+            ? StatusCode::ERROR_TIMEOUT
+            : processor_supervisor_->run(ProcessorOperation::SHUTDOWN).status;
+        processor_execution_.reset();
+        processor_supervisor_.reset();
     }
     const StatusCode status = fcc_->stop();
     const StatusCode fcc_status =
@@ -734,9 +818,7 @@ BITResult FCCHardwareInstance::executeHardwareBIT() {
 
             // The processor BIT is only run while its channel is stopped.
             if (channel_stopped &&
-                (!config_.control_processor ||
-                 config_.control_processor->performBuiltInTest() !=
-                     StatusCode::SUCCESS)) {
+                processor_supervisor_->run(ProcessorOperation::TEST).status != StatusCode::OK) {
                 all_pass = false;
             }
         }
@@ -828,6 +910,59 @@ ControlCommands FCCHardwareInstance::processSensorData(
     return processChannelInput(sensor_data, mode, guidance, input_sequence, nullptr);
 }
 
+FCCHardwareInstance::PendingRequest FCCHardwareInstance::beginPhysicalControl(
+    const SensorData& input, AutopilotMode mode, const FMSGuidanceTargets& guidance,
+    uint64_t sequence, const SensorData* publication, bool update_targets,
+    TimePoint processor_deadline) {
+    auto lock = lockForControl(mutex_, processor_deadline);
+    if (!lock || !initialized_ || !started_ || !processor_execution_ ||
+        hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) return {};
+
+    has_input_snapshot_ = false;
+    last_cross_channel_data_.valid = false;
+    const auto status = publication
+        ? fcc_->updatePublishedChannelInput(*publication, input)
+        : fcc_->updateSensorData(input);
+    if (status != StatusCode::OK) return {};
+    if (!processor_execution_->submitControl(
+            input, mode, guidance, sequence, update_targets, processor_deadline)) {
+        reportHardwareFault();
+        return {};
+    }
+    return lock;
+}
+
+ControlCommands FCCHardwareInstance::finishPhysicalControl(
+    PendingRequest pending, const SensorData& input, AutopilotMode mode,
+    const FMSGuidanceTargets& guidance, uint64_t sequence) {
+    if (!pending) return {};
+    FCCControlProcessorResponse response;
+    if (!processor_execution_->collect(response) ||
+        !response.matches(config_.instance_id, sequence, input.timestamp) ||
+        hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) {
+        reportHardwareFault();
+        return {};
+    }
+
+    last_sensor_data_ = input;
+    input_sequence_ = sequence;
+    last_commands_ = response.commands;
+    has_input_snapshot_ = true;
+    last_cross_channel_data_ = CrossChannelData{};
+    last_cross_channel_data_.commands = response.commands;
+    last_cross_channel_data_.input_sequence = sequence;
+    last_cross_channel_data_.timestamp = std::chrono::steady_clock::now();
+    auto& targets = last_cross_channel_data_.mode_commands;
+    targets.active_mode = mode;
+    targets.target_altitude_ft = guidance.target_altitude_ft;
+    targets.target_heading_deg = guidance.target_heading_deg;
+    targets.target_vertical_speed_fpm = guidance.target_vertical_speed_fpm;
+    targets.target_airspeed_kts = guidance.target_airspeed_kts;
+    targets.mode_data_valid = true;
+    last_cross_channel_data_.valid = true;
+    return response.commands;
+}
+
 ControlCommands FCCHardwareInstance::processChannelInput(
     const SensorData& channel_data,
     AutopilotMode mode,
@@ -835,70 +970,49 @@ ControlCommands FCCHardwareInstance::processChannelInput(
     uint64_t input_sequence,
     const SensorData* publication,
     TimePoint deadline) {
+    if (require_physical_hardware_) {
+        const auto cutoff = fcc_actuator_timing::processorDeadline(
+            deadline, std::chrono::steady_clock::now());
+        auto pending = beginPhysicalControl(channel_data, mode, guidance, input_sequence,
+                                            publication, false, cutoff);
+        return finishPhysicalControl(std::move(pending), channel_data, mode, guidance,
+                                     input_sequence);
+    }
     auto lock = lockWithDeadline(mutex_, deadline);
-    if (!lock.owns_lock()) return {};
-    if (!initialized_ || (require_physical_hardware_ && !started_) ||
-        (!control_channel_ && !require_physical_hardware_)) {
-        return ControlCommands{};
-    }
-    if (require_physical_hardware_) {
-        has_input_snapshot_ = false;
-        last_cross_channel_data_.valid = false;
-    }
+    if (!lock || !initialized_ || !control_channel_) return {};
+    const auto status = publication
+        ? fcc_->updatePublishedChannelInput(*publication, channel_data)
+        : fcc_->updateSensorData(channel_data);
+    if (status != StatusCode::OK) return {};
 
-    if (fcc_) {
-        const StatusCode sensor_status = publication
-            ? fcc_->updatePublishedChannelInput(*publication, channel_data)
-            : fcc_->updateSensorData(channel_data);
-        if (sensor_status != StatusCode::OK) {
-            return ControlCommands{};
-        }
-    }
-
-    const auto& sensor_data = channel_data;
     input_sequence_ = input_sequence;
-    if (require_physical_hardware_) {
-        if (!config_.control_processor ||
-            !config_.control_processor->isHealthy()) {
-            reportHardwareFault();
-            return ControlCommands{};
-        }
-
-        const auto response = config_.control_processor->processVerifiedInputUntil(
-            sensor_data, mode, guidance, input_sequence, deadline);
-        if (!response.matches(config_.instance_id, input_sequence, sensor_data.timestamp) ||
-            !config_.control_processor->isHealthy()) {
-            reportHardwareFault();
-            return ControlCommands{};
-        }
-
-        const auto& commands = response.commands;
-        last_sensor_data_ = sensor_data;
-        last_commands_ = commands;
-        has_input_snapshot_ = true;
-        last_cross_channel_data_ = CrossChannelData{};
-        last_cross_channel_data_.commands = commands;
-        last_cross_channel_data_.input_sequence = input_sequence;
-        last_cross_channel_data_.timestamp = std::chrono::steady_clock::now();
-        last_cross_channel_data_.mode_commands.active_mode = mode;
-        last_cross_channel_data_.mode_commands.target_altitude_ft = guidance.target_altitude_ft;
-        last_cross_channel_data_.mode_commands.target_heading_deg = guidance.target_heading_deg;
-        last_cross_channel_data_.mode_commands.target_vertical_speed_fpm =
-            guidance.target_vertical_speed_fpm;
-        last_cross_channel_data_.mode_commands.target_airspeed_kts = guidance.target_airspeed_kts;
-        last_cross_channel_data_.mode_commands.mode_data_valid = true;
-        last_cross_channel_data_.valid = true;
-        return commands;
-    }
-
-    ControlCommands commands =
-        control_channel_->process(sensor_data, mode, guidance, input_sequence);
+    const auto commands = control_channel_->process(channel_data, mode, guidance, input_sequence);
     if (commands.valid) {
-        last_sensor_data_ = sensor_data;
+        last_sensor_data_ = channel_data;
         last_commands_ = commands;
         has_input_snapshot_ = true;
     }
     return commands;
+}
+
+FCCHardwareInstance::PendingRequest FCCHardwareInstance::beginPhysicalTargets(
+    Feet altitude, Degrees heading, double vertical_speed, TimePoint processor_deadline) {
+    auto lock = lockForControl(mutex_, processor_deadline);
+    if (!lock || !initialized_ || !processor_execution_ ||
+        hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) return {};
+    if (!processor_execution_->submitTargets(altitude, heading, vertical_speed, processor_deadline)) {
+        reportHardwareFault();
+        return {};
+    }
+    return lock;
+}
+
+bool FCCHardwareInstance::finishPhysicalTargets(PendingRequest pending) {
+    if (!pending) return false;
+    FCCControlProcessorResponse unused;
+    if (processor_execution_->collect(unused)) return true;
+    reportHardwareFault();
+    return false;
 }
 
 void FCCHardwareInstance::setTargets(
@@ -908,30 +1022,23 @@ void FCCHardwareInstance::setTargets(
 
 bool FCCHardwareInstance::applyTargets(
     Feet altitude, Degrees heading, double vertical_speed, TimePoint deadline) {
-    auto lock = lockWithDeadline(mutex_, deadline);
-    if (!lock.owns_lock()) return false;
-    if (!initialized_ || hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) return true;
     if (require_physical_hardware_) {
-        try {
-            if (!config_.control_processor ||
-                config_.control_processor->setTargets(altitude, heading, vertical_speed) !=
-                    StatusCode::SUCCESS) {
-                reportHardwareFault();
-            }
-        } catch (...) {
-            reportHardwareFault();
-        }
+        const auto cutoff = fcc_actuator_timing::processorDeadline(
+            deadline, std::chrono::steady_clock::now());
+        return finishPhysicalTargets(beginPhysicalTargets(altitude, heading, vertical_speed, cutoff));
     }
-    if (control_channel_) {
-        control_channel_->setTargets(altitude, heading, vertical_speed);
-    }
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (!lock) return false;
+    if (!initialized_ || hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) return true;
+    if (control_channel_) control_channel_->setTargets(altitude, heading, vertical_speed);
     return std::chrono::steady_clock::now() < deadline;
 }
 
 bool FCCHardwareInstance::getLastSensorData(
     SensorData& sensor_data, uint64_t& input_sequence) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (require_physical_hardware_ && has_input_snapshot_) {
+    if (require_physical_hardware_ && started_ && has_input_snapshot_ &&
+        hardware_fault_time_.load(std::memory_order_acquire) == TimePoint{}) {
         sensor_data = last_sensor_data_;
         input_sequence = input_sequence_;
         return true;
@@ -942,14 +1049,17 @@ bool FCCHardwareInstance::getLastSensorData(
 
 CrossChannelData FCCHardwareInstance::getCrossChannelData(TimePoint deadline) const {
     auto lock = lockWithDeadline(mutex_, deadline);
-    if (!lock.owns_lock()) return {};
-    if (require_physical_hardware_ && has_input_snapshot_) {
-        return last_cross_channel_data_;
+    if (lock) {
+        if (control_channel_) return control_channel_->getCrossChannelData();
+        if (started_ && has_input_snapshot_ &&
+            hardware_fault_time_.load(std::memory_order_acquire) == TimePoint{}) {
+            return last_cross_channel_data_;
+        }
     }
-    if (!control_channel_) {
-        return CrossChannelData{};
-    }
-    return control_channel_->getCrossChannelData();
+    CrossChannelData unavailable{};
+    unavailable.valid = false;
+    unavailable.mode_commands.mode_data_valid = false;
+    return unavailable;
 }
 
 void FCCHardwareInstance::reportHardwareFault() {
@@ -990,15 +1100,13 @@ void FCCHardwareInstance::monitorHardwareHealth() {
                     reportHardwareFault();
                 }
             }
-            const double utilization = require_physical_hardware_
-                ? (config_.control_processor
-                       ? config_.control_processor->getUtilizationPercent()
-                       : std::numeric_limits<double>::quiet_NaN())
-                : (fcc_ ? fcc_->getCpuUtilization()
-                        : std::numeric_limits<double>::quiet_NaN());
-            const bool processor_available = !require_physical_hardware_ ||
-                (config_.control_processor && config_.control_processor->supportsVerifiedResponses() &&
-                 config_.control_processor->isHealthy());
+            if (require_physical_hardware_ &&
+                hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{}) return;
+            const auto sample = require_physical_hardware_
+                ? processor_supervisor_->run(ProcessorOperation::PROBE)
+                : FCCProcessorSupervisor::Result{StatusCode::OK, fcc_->getCpuUtilization()};
+            const double utilization = sample.utilization;
+            const bool processor_available = sample.status == StatusCode::OK;
             if (!processor_available) reportHardwareFault();
             const bool processor_healthy = processor_available && std::isfinite(utilization) &&
                 utilization >= 0.0 && utilization <= 70.0;
@@ -1073,13 +1181,9 @@ PowerStatus FCCHardwareInstance::checkPowerSupply() {
 bool FCCHardwareInstance::checkProcessor() {
     try {
         if (require_physical_hardware_) {
-            const auto& processor = config_.control_processor;
             const auto& platform = config_.platform_hal;
-            if (!processor || !platform ||
-                !processor->isPhysicalProcessor() ||
-                !processor->supportsVerifiedResponses() ||
-                processor->getProcessorIdentity() !=
-                    config_.physical_resources.processor.processor_id ||
+            if (!processor_supervisor_ || !platform ||
+                hardware_fault_time_.load(std::memory_order_acquire) != TimePoint{} ||
                 config_.expected_processor_device_id == 0 ||
                 platform->get_platform() ==
                     autopilot::hal::HardwarePlatform::SIMULATION ||
@@ -1089,9 +1193,9 @@ bool FCCHardwareInstance::checkProcessor() {
                 return false;
             }
 
-            const double utilization = processor->getUtilizationPercent();
-            return processor->isHealthy() && std::isfinite(utilization) &&
-                   utilization >= 0.0 && utilization <= 70.0;
+            const auto sample = processor_supervisor_->run(ProcessorOperation::VERIFY);
+            return sample.status == StatusCode::OK && std::isfinite(sample.utilization) &&
+                   sample.utilization >= 0.0 && sample.utilization <= 70.0;
         }
         if (!fcc_) return false;
         const double utilization = fcc_->getCpuUtilization();
@@ -1107,10 +1211,7 @@ bool FCCHardwareInstance::checkIOInterfaces() {
         if (!fcc_ ||
             (!require_physical_hardware_ &&
              (!control_channel_ ||
-              control_channel_->getStatus() == ChannelStatus::FAILED)) ||
-            (require_physical_hardware_ &&
-             (!config_.control_processor ||
-              !config_.control_processor->isHealthy()))) {
+              control_channel_->getStatus() == ChannelStatus::FAILED))) {
             return false;
         }
 
@@ -1645,6 +1746,11 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     uint32_t allowed_channels,
     TimePoint deadline) {
 
+    const bool physical_execution = execution_mode_ == FCCHardwareExecutionMode::PHYSICAL;
+    const bool update_targets = deadline != TimePoint::max();
+    if (physical_execution) {
+        deadline = fcc_actuator_timing::controlDeadline(deadline, std::chrono::steady_clock::now());
+    }
     auto lock = lockWithDeadline(mutex_, deadline);
     if (!lock.owns_lock()) return {};
     uint32_t configured_channels = 0U;
@@ -1769,10 +1875,18 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     
     // The FCC submits targets and inputs together. Standalone callers set
     // targets explicitly before submitting their sensor data.
-    if (deadline != TimePoint::max() &&
-        !setTargetsUnlocked(guidance.target_altitude_ft, guidance.target_heading_deg,
-                            guidance.target_vertical_speed_fpm, deadline)) {
-        return reject_vote(0U);
+    if (update_targets) {
+        if (physical_execution) {
+            if (command_reference_channel_) {
+                command_reference_channel_->setTargets(
+                    guidance.target_altitude_ft, guidance.target_heading_deg,
+                    guidance.target_vertical_speed_fpm);
+            }
+        } else if (!setTargetsUnlocked(
+                       guidance.target_altitude_ft, guidance.target_heading_deg,
+                       guidance.target_vertical_speed_fpm, deadline)) {
+            return reject_vote(0U);
+        }
     }
     auto& commands = workspace_.commands;
     auto& healthy_ids = workspace_.healthy_ids;
@@ -1788,8 +1902,28 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         return reject_vote(0U);
     };
     
+    constexpr size_t channel_slots = std::numeric_limits<uint32_t>::digits;
+    std::array<FCCHardwareInstance::PendingRequest, channel_slots> pending{};
+    const TimePoint processor_deadline = physical_execution
+        ? fcc_actuator_timing::processorDeadline(deadline, std::chrono::steady_clock::now())
+        : deadline;
+    const auto append_if_healthy = [&](const std::shared_ptr<FCCHardwareInstance>& instance,
+                                       const ControlCommands& channel_commands) {
+        if (!ProtectionCommandArbiter::validChannelCommand(channel_commands) ||
+            !instance->isHardwareHealthy(deadline)) {
+            return;
+        }
+        const uint32_t channel_bit = FCCChannelVote::channelBit(instance->getInstanceId());
+        commands.push_back(channel_commands);
+        healthy_ids.push_back(instance->getInstanceId());
+        healthy_instances.push_back(instance);
+        command_healthy_channels |= channel_bit;
+    };
+
+    // Issue every eligible request before waiting on any board. Drain issued
+    // requests even if the release expires partway through dispatch.
     for (const auto& instance : fcc_instances_) {
-        if (std::chrono::steady_clock::now() >= deadline) return incomplete_vote();
+        if (std::chrono::steady_clock::now() >= processor_deadline) break;
         const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
         const uint32_t channel_bit = FCCChannelVote::channelBit(instance->getInstanceId());
         if ((eligible_channels & channel_bit) == 0U) continue;
@@ -1805,6 +1939,17 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
             continue;
         }
 
+        if (physical_execution) {
+            try {
+                pending[channel_id] = instance->beginPhysicalControl(
+                    channel_input, mode, guidance, input_sequence, publication,
+                    update_targets, processor_deadline);
+            } catch (...) {
+                instance->reportHardwareFault();
+            }
+            continue;
+        }
+
         ControlCommands channel_commands;
         try {
             channel_commands = instance->processChannelInput(
@@ -1813,14 +1958,22 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
             instance->reportHardwareFault();
             continue;
         }
-        if (!ProtectionCommandArbiter::validChannelCommand(channel_commands) ||
-            !instance->isHardwareHealthy(deadline)) {
-            continue;
+        append_if_healthy(instance, channel_commands);
+    }
+
+    if (physical_execution) {
+        for (const auto& instance : fcc_instances_) {
+            const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
+            if (!pending[channel_id]) continue;
+            try {
+                const auto channel_commands = instance->finishPhysicalControl(
+                    std::move(pending[channel_id]), channel_sensor_data[channel_id],
+                    mode, guidance, input_sequence);
+                append_if_healthy(instance, channel_commands);
+            } catch (...) {
+                instance->reportHardwareFault();
+            }
         }
-        commands.push_back(channel_commands);
-        healthy_ids.push_back(instance->getInstanceId());
-        healthy_instances.push_back(instance);
-        command_healthy_channels |= channel_bit;
     }
 
     if (std::chrono::steady_clock::now() >= deadline) return incomplete_vote();
@@ -1853,6 +2006,21 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
     const StatusCode synchronization_status =
         synchronizeAllInstancesUnlocked(healthy_instances, deadline);
     if (std::chrono::steady_clock::now() >= deadline) return reject_vote(0U);
+
+    // A monitor can revoke a reply while another board is computing or the
+    // pair is synchronizing. Keep the current independent reply from its peer.
+    if (physical_execution) {
+        for (size_t i = healthy_instances.size(); i > 0; --i) {
+            const size_t index = i - 1;
+            const auto& instance = healthy_instances[index];
+            if (instance->hardware_fault_time_.load(std::memory_order_acquire) == TimePoint{}) {
+                continue;
+            }
+            commands.erase(commands.begin() + index);
+            healthy_ids.erase(healthy_ids.begin() + index);
+            healthy_instances.erase(healthy_instances.begin() + index);
+        }
+    }
 
     detectAndIsolateFaults(commands, healthy_ids);
 
@@ -1988,14 +2156,45 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
 
 void MultiFCCHardwareArchitecture::setTargets(
     Feet altitude, Degrees heading, double vertical_speed) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    setTargetsUnlocked(altitude, heading, vertical_speed);
+    const auto deadline = execution_mode_ == FCCHardwareExecutionMode::PHYSICAL
+        ? std::chrono::steady_clock::now() + fcc_actuator_timing::command_generation
+        : TimePoint::max();
+    auto lock = lockWithDeadline(mutex_, deadline);
+    if (lock) setTargetsUnlocked(altitude, heading, vertical_speed, deadline);
 }
 
 bool MultiFCCHardwareArchitecture::setTargetsUnlocked(
     Feet altitude, Degrees heading, double vertical_speed, TimePoint deadline) {
-    for (const auto& instance : fcc_instances_) {
-        if (!instance->applyTargets(altitude, heading, vertical_speed, deadline)) return false;
+    if (execution_mode_ == FCCHardwareExecutionMode::PHYSICAL) {
+        constexpr size_t channel_slots = std::numeric_limits<uint32_t>::digits;
+        std::array<FCCHardwareInstance::PendingRequest, channel_slots> pending{};
+        const auto processor_start = std::chrono::steady_clock::now();
+        const TimePoint processor_deadline =
+            fcc_actuator_timing::processorDeadline(deadline, processor_start);
+
+        for (const auto& instance : fcc_instances_) {
+            const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
+            try {
+                pending[channel_id] = instance->beginPhysicalTargets(
+                    altitude, heading, vertical_speed, processor_deadline);
+            } catch (...) {
+                instance->reportHardwareFault();
+            }
+        }
+
+        for (const auto& instance : fcc_instances_) {
+            const size_t channel_id = static_cast<size_t>(instance->getInstanceId());
+            if (!pending[channel_id]) continue;
+            try {
+                instance->finishPhysicalTargets(std::move(pending[channel_id]));
+            } catch (...) {
+                instance->reportHardwareFault();
+            }
+        }
+    } else {
+        for (const auto& instance : fcc_instances_) {
+            if (!instance->applyTargets(altitude, heading, vertical_speed, deadline)) return false;
+        }
     }
     if (command_reference_channel_) {
         command_reference_channel_->setTargets(altitude, heading, vertical_speed);

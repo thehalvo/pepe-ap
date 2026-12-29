@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -131,7 +132,12 @@ public:
 
 class TestFCCBoardSensorSource final : public FCCBoardSensorSource {
 public:
-    std::string sourceIdentity() const override { return identity; }
+    std::string sourceIdentity() const override {
+        if (hold_identity_until != ap::TimePoint{}) {
+            std::this_thread::sleep_until(hold_identity_until);
+        }
+        return identity;
+    }
     StatusCode read(FCCBoardSensorSample& result,
                     ap::TimePoint requested_sample_time,
                     ap::TimePoint deadline) override {
@@ -147,6 +153,7 @@ public:
     }
 
     std::string identity = kSourceId;
+    ap::TimePoint hold_identity_until{};
     FCCBoardSensorSample sample;
     StatusCode read_status = StatusCode::SUCCESS;
     int read_calls = 0;
@@ -448,6 +455,19 @@ TEST_F(FCCBoardControlTest, RejectsRepeatedBoardSamplesAndExpiredDeadlines) {
     reply = control_->handle(request);
     EXPECT_EQ(reply.status, StatusCode::ERROR_TIMEOUT);
     EXPECT_FALSE(reply.result.commands.valid);
+}
+
+TEST_F(FCCBoardControlTest, ExpiredIdentityCheckDoesNotStartAnotherSensorRead) {
+    RecordProperty("requirements", "PR-FCC-01 SR-FCC-06 SR-FCC-08");
+    ASSERT_EQ(initializeBoard().status, StatusCode::SUCCESS);
+    ASSERT_EQ(startBoard().status, StatusCode::SUCCESS);
+    auto request = makeComputeRequest(10);
+    request.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3);
+    source_->hold_identity_until = request.deadline;
+    const auto reply = control_->handle(request);
+    EXPECT_EQ(reply.status, StatusCode::ERROR_TIMEOUT);
+    EXPECT_FALSE(reply.result.commands.valid);
+    EXPECT_EQ(source_->read_calls, 0);
 }
 
 TEST_F(FCCBoardControlTest, ShutdownReleasesTheChannelAfterHealthAndDeadlineLoss) {

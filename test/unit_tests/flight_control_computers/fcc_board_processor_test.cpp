@@ -3,10 +3,14 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -32,6 +36,8 @@ struct ObservedRequest {
 
 class FCCBoardProcessorTestPort final : public FCCBoardProcessorPort {
 public:
+    enum class BlockedCall : uint8_t { NONE, IDENTITY, HEALTH, EXCHANGE };
+
     FCCBoardProcessorTestPort(std::string identity, int channel_id, uint32_t device_id)
         : identity_(std::move(identity)) {
         health_.channel_id = channel_id;
@@ -42,9 +48,13 @@ public:
         health_.memory_protected = true;
     }
 
-    std::string processorIdentity() const override { return identity_; }
+    std::string processorIdentity() const override {
+        waitOnGate(BlockedCall::IDENTITY);
+        return identity_;
+    }
 
     bool readHealth(FCCBoardHealthSample& sample) const noexcept override {
+        waitOnGate(BlockedCall::HEALTH);
         sample = health_;
         sample.sampled_at = std::chrono::steady_clock::now();
         return health_available_;
@@ -69,6 +79,10 @@ public:
         if (request.input) observed.input_sample_time = request.input->timestamp;
         requests.push_back(observed);
 
+        waitOnGate(BlockedCall::EXCHANGE,
+                   request.operation,
+                   request.input);
+
         reply.operation = request.operation;
         reply.channel_id = request.channel_id;
         reply.device_id = request.device_id;
@@ -88,6 +102,55 @@ public:
         return transport_status;
     }
 
+    void blockNextExchange(FCCBoardOperation operation) {
+        prepareBlock(BlockedCall::EXCHANGE, operation);
+    }
+
+    void blockNextIdentity() {
+        prepareBlock(BlockedCall::IDENTITY, FCCBoardOperation::INITIALIZE);
+    }
+
+    void blockNextHealth() {
+        prepareBlock(BlockedCall::HEALTH, FCCBoardOperation::INITIALIZE);
+    }
+
+    void prepareBlock(BlockedCall call, FCCBoardOperation operation) {
+        std::lock_guard<std::mutex> lock(gate_mutex_);
+        blocked_call_ = call;
+        blocked_operation_ = operation;
+        blocked_call_entered_ = false;
+        release_exchange_ = false;
+        exchange_finished_ = false;
+        late_input_sample_time_ = {};
+    }
+
+    bool waitForBlockedCall(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(gate_mutex_);
+        return gate_changed_.wait_for(lock, timeout,
+                                      [this] { return blocked_call_entered_; });
+    }
+
+    void releaseBlockedExchange() {
+        std::lock_guard<std::mutex> lock(gate_mutex_);
+        release_exchange_ = true;
+        gate_changed_.notify_all();
+    }
+
+    bool waitForExchangeFinished(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(gate_mutex_);
+        return gate_changed_.wait_for(lock, timeout,
+                                      [this] { return exchange_finished_; });
+    }
+
+    TimePoint lateInputSampleTime() const {
+        std::lock_guard<std::mutex> lock(gate_mutex_);
+        return late_input_sample_time_;
+    }
+
+    bool waitForBlockedExchange(std::chrono::milliseconds timeout) {
+        return waitForBlockedCall(timeout);
+    }
+
     std::string identity_;
     mutable FCCBoardHealthSample health_;
     bool health_available_ = true;
@@ -95,6 +158,36 @@ public:
     StatusCode reply_status = StatusCode::SUCCESS;
     std::function<void(const FCCBoardRequest&, FCCBoardReply&)> reply_mutator;
     std::vector<ObservedRequest> requests;
+
+private:
+    void waitOnGate(BlockedCall call,
+                    FCCBoardOperation operation = FCCBoardOperation::INITIALIZE,
+                    const SensorData* input = nullptr) const {
+        std::unique_lock<std::mutex> lock(gate_mutex_);
+        if (blocked_call_ != call ||
+            (call == BlockedCall::EXCHANGE && operation != blocked_operation_)) {
+            return;
+        }
+        blocked_call_ = BlockedCall::NONE;
+        blocked_call_entered_ = true;
+        gate_changed_.notify_all();
+        gate_changed_.wait_for(lock, std::chrono::seconds(1),
+                               [this] { return release_exchange_; });
+        if (call == BlockedCall::EXCHANGE && input) {
+            late_input_sample_time_ = input->timestamp;
+        }
+        exchange_finished_ = true;
+        gate_changed_.notify_all();
+    }
+
+    mutable std::mutex gate_mutex_;
+    mutable std::condition_variable gate_changed_;
+    mutable BlockedCall blocked_call_ = BlockedCall::NONE;
+    FCCBoardOperation blocked_operation_ = FCCBoardOperation::INITIALIZE;
+    mutable bool blocked_call_entered_ = false;
+    bool release_exchange_ = false;
+    mutable bool exchange_finished_ = false;
+    mutable TimePoint late_input_sample_time_{};
 };
 
 FCCHardwareConfig makeChannel(int channel_id) {
@@ -325,6 +418,112 @@ TEST(FCCBoardProcessorTest, SendsShutdownAfterTelemetryDisappearsAndOnlyOnce) {
     EXPECT_EQ(processor->shutdown(), StatusCode::SUCCESS);
     ASSERT_EQ(port->requests.size(), 2U);
     EXPECT_EQ(port->requests[1].operation, FCCBoardOperation::SHUTDOWN);
+}
+
+TEST(FCCBoardProcessorTest, ReadsFreshTelemetryDuringAnActiveExchange) {
+    const auto channel = makeChannel(0);
+    const auto port = makePort(channel);
+    const auto processor = createFCCBoardProcessor(channel, port);
+    ASSERT_NE(processor, nullptr);
+    ASSERT_EQ(processor->initialize(), StatusCode::SUCCESS);
+
+    port->blockNextExchange(FCCBoardOperation::SELF_TEST);
+    StatusCode self_test_status = StatusCode::ERROR_GENERAL;
+    std::thread self_test([&] {
+        self_test_status = processor->performBuiltInTest();
+    });
+    const bool exchange_entered =
+        port->waitForBlockedExchange(std::chrono::seconds(1));
+    EXPECT_TRUE(exchange_entered);
+
+    bool healthy = false;
+    double utilization = std::numeric_limits<double>::quiet_NaN();
+    if (exchange_entered) {
+        std::thread health_query([&] { healthy = processor->isHealthy(); });
+        std::thread utilization_query([&] {
+            utilization = processor->getUtilizationPercent();
+        });
+        health_query.join();
+        utilization_query.join();
+        EXPECT_TRUE(healthy);
+        EXPECT_DOUBLE_EQ(utilization, 25.0);
+    }
+
+    port->releaseBlockedExchange();
+    self_test.join();
+    EXPECT_EQ(self_test_status, StatusCode::SUCCESS);
+    EXPECT_EQ(processor->shutdown(), StatusCode::SUCCESS);
+}
+
+TEST(FCCBoardProcessorTest, QuarantinesALateComputeReplyAndOwnsItsInput) {
+    const auto channel = makeChannel(0);
+    const auto port = makePort(channel);
+    const auto processor = createStartedProcessor(channel, port);
+    ASSERT_NE(processor, nullptr);
+
+    const auto sample_time = std::chrono::steady_clock::now();
+    auto input = makeInput(sample_time);
+    port->blockNextExchange(FCCBoardOperation::COMPUTE);
+    FCCControlProcessorResponse response;
+    std::thread compute([&] {
+        response = processor->processVerifiedInputUntil(
+            input, AutopilotMode::HEADING_HOLD, FMSGuidanceTargets{}, 99,
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+    });
+
+    const bool exchange_entered =
+        port->waitForBlockedExchange(std::chrono::seconds(1));
+    EXPECT_TRUE(exchange_entered);
+    compute.join();
+    EXPECT_FALSE(response.commands.valid);
+    EXPECT_FALSE(port->waitForExchangeFinished(std::chrono::milliseconds(0)));
+
+    input.timestamp = sample_time + std::chrono::milliseconds(5);
+    port->releaseBlockedExchange();
+    const bool exchange_finished =
+        port->waitForExchangeFinished(std::chrono::seconds(1));
+    EXPECT_TRUE(exchange_finished);
+    EXPECT_EQ(port->lateInputSampleTime(), sample_time);
+    ASSERT_EQ(port->requests.size(), 4U);
+    EXPECT_EQ(port->requests.back().operation, FCCBoardOperation::COMPUTE);
+    EXPECT_EQ(port->requests.back().input_sample_time, sample_time);
+    EXPECT_EQ(processor->shutdown(), StatusCode::ERROR_TIMEOUT);
+}
+
+TEST(FCCBoardProcessorTest, BoundsIdentityAndHealthChecksInsideComputeExchange) {
+    for (int blocked_call = 0; blocked_call < 2; ++blocked_call) {
+        const auto channel = makeChannel(0);
+        const auto port = makePort(channel);
+        const auto processor = createStartedProcessor(channel, port);
+        ASSERT_NE(processor, nullptr);
+        if (blocked_call == 0) {
+            port->blockNextIdentity();
+        } else {
+            port->blockNextHealth();
+        }
+
+        const auto sample_time = std::chrono::steady_clock::now();
+        FCCControlProcessorResponse response;
+        std::thread compute([&] {
+            response = processor->processVerifiedInputUntil(
+                makeInput(sample_time), AutopilotMode::HEADING_HOLD,
+                FMSGuidanceTargets{}, static_cast<uint64_t>(100 + blocked_call),
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(100));
+        });
+        const bool check_entered =
+            port->waitForBlockedCall(std::chrono::seconds(1));
+        EXPECT_TRUE(check_entered);
+        compute.join();
+        EXPECT_FALSE(response.commands.valid);
+        EXPECT_FALSE(port->waitForExchangeFinished(std::chrono::milliseconds(0)));
+
+        port->releaseBlockedExchange();
+        const bool check_finished =
+            port->waitForExchangeFinished(std::chrono::seconds(1));
+        EXPECT_TRUE(check_finished);
+        ASSERT_EQ(port->requests.size(), 3U);
+        EXPECT_EQ(processor->shutdown(), StatusCode::ERROR_TIMEOUT);
+    }
 }
 
 }

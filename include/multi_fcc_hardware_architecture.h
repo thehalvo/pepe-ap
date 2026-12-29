@@ -19,6 +19,8 @@ namespace ap {
 
 // Forward declarations
 class FCCHardwareInstance;
+class FCCProcessorExecution;
+class FCCProcessorSupervisor;
 class PhysicalChannelSeparation;
 class TimingCertificationEvidence;
 
@@ -293,6 +295,19 @@ public:
 
 private:
     friend class MultiFCCHardwareArchitecture;
+    // The coordinator keeps this lock from submission through collection.
+    // Hardware runs on a separate worker which never takes the instance lock.
+    using PendingRequest = std::unique_lock<std::mutex>;
+    PendingRequest beginPhysicalControl(const SensorData& input, AutopilotMode mode,
+                                        const FMSGuidanceTargets& guidance, uint64_t sequence,
+                                        const SensorData* publication, bool update_targets,
+                                        TimePoint processor_deadline);
+    ControlCommands finishPhysicalControl(PendingRequest pending, const SensorData& input,
+                                          AutopilotMode mode, const FMSGuidanceTargets& guidance,
+                                          uint64_t sequence);
+    PendingRequest beginPhysicalTargets(Feet altitude, Degrees heading, double vertical_speed,
+                                        TimePoint processor_deadline);
+    bool finishPhysicalTargets(PendingRequest pending);
     bool applyTargets(Feet altitude, Degrees heading, double vertical_speed, TimePoint deadline);
     ControlCommands processChannelInput(const SensorData& channel_data,
                                         AutopilotMode mode,
@@ -337,6 +352,8 @@ private:
     // Embedded FCC software instance
     std::shared_ptr<FlightControlComputer> fcc_;
     std::unique_ptr<FCCChannel> control_channel_;
+    std::unique_ptr<FCCProcessorExecution> processor_execution_;
+    std::unique_ptr<FCCProcessorSupervisor> processor_supervisor_;
     
     // Hardware status
     std::atomic<HardwareStatus> hardware_status_;

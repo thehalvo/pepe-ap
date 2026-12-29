@@ -1,35 +1,118 @@
 #include "fcc_board_processor.h"
 #include "fcc_actuator_timing.h"
+#include "fcc_processor_worker.h"
 
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 namespace ap {
 namespace {
 
 constexpr Hertz FCC_CONTROL_RATE_HZ = 50.0;
-constexpr auto FCC_CONTROL_EXCHANGE_RESERVE = fcc_actuator_timing::channel_exchange;
-constexpr auto FCC_CONTROL_TRANSPORT_BUDGET =
-    (fcc_actuator_timing::command_generation - FCC_CONTROL_EXCHANGE_RESERVE) / 2;
 constexpr auto FCC_LIFECYCLE_TRANSPORT_BUDGET = std::chrono::milliseconds(100);
 
 bool validChannelId(int channel_id) {
     return channel_id == 0 || channel_id == 1;
 }
 
+// The driver borrows arguments only for the duration of exchange. Keep the
+// values in the worker even if the caller has already abandoned the request.
+struct BoardExchange {
+    FCCBoardRequest request;
+    std::unique_ptr<AircraftConfiguration> aircraft;
+    std::optional<SensorData> input;
+    bool require_healthy;
+    bool require_memory_protection;
+};
+
+enum class BoardProbe { IDENTITY, HEALTH, PROTECTED_HEALTH };
+
+struct BoardObservation {
+    bool identity_matches = false;
+    std::optional<double> utilization;
+};
+
+struct BoardConnection {
+    BoardConnection(const FCCHardwareConfig& channel, std::shared_ptr<FCCBoardProcessorPort> driver)
+        : port(std::move(driver)), channel_id(channel.instance_id),
+          device_id(channel.expected_processor_device_id),
+          identity(channel.physical_resources.processor.processor_id) {}
+
+    bool identityMatches() const {
+        try {
+            return port->processorIdentity() == identity;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::optional<double> utilization(bool require_protection) const {
+        return readFCCBoardUtilization(*port, channel_id, device_id, require_protection);
+    }
+
+    FCCBoardReply exchange(const BoardExchange& job) {
+        auto request = job.request;
+        request.aircraft = job.aircraft.get();
+        request.input = job.input ? &*job.input : nullptr;
+        const auto expired = [&] { return std::chrono::steady_clock::now() >= request.deadline; };
+        if (expired() || !identityMatches() || expired() ||
+            (job.require_healthy && !utilization(job.require_memory_protection))) {
+            return {};
+        }
+        if (expired()) return {};
+
+        FCCBoardReply reply;
+        exchange_attempted.store(true, std::memory_order_release);
+        try {
+            const auto status = port->exchange(request, reply);
+            if (status != StatusCode::SUCCESS) {
+                reply.status = status;
+                return reply;
+            }
+        } catch (...) {
+            return {};
+        }
+        if (expired() || reply.operation != request.operation ||
+            reply.channel_id != channel_id || reply.device_id != device_id ||
+            reply.transaction != request.transaction || reply.status != StatusCode::SUCCESS) {
+            return {};
+        }
+        if (job.require_healthy &&
+            (!identityMatches() || expired() || !utilization(job.require_memory_protection))) {
+            return {};
+        }
+        return reply;
+    }
+
+    const std::shared_ptr<FCCBoardProcessorPort> port;
+    const int channel_id;
+    const uint32_t device_id;
+    const std::string identity;
+    std::atomic<bool> exchange_attempted{false};
+};
+
 class FCCBoardControlProcessor final : public FCCControlProcessorHandle {
 public:
     FCCBoardControlProcessor(const FCCHardwareConfig& channel,
                              std::shared_ptr<FCCBoardProcessorPort> port)
-        : channel_id_(channel.instance_id),
-          device_id_(channel.expected_processor_device_id),
-          expected_identity_(channel.physical_resources.processor.processor_id),
+        : connection_(std::make_shared<BoardConnection>(channel, std::move(port))),
           aircraft_(channel.aircraft_configuration),
-          port_(std::move(port)) {}
+          exchange_worker_([connection = connection_](const BoardExchange& request) {
+              return connection->exchange(request);
+          }),
+          telemetry_worker_([connection = connection_](const BoardProbe& probe) {
+              BoardObservation sample;
+              if (probe == BoardProbe::IDENTITY) {
+                  sample.identity_matches = connection->identityMatches();
+              } else {
+                  sample.utilization = connection->utilization(probe == BoardProbe::PROTECTED_HEALTH);
+              }
+              return sample;
+          }) {}
 
     ~FCCBoardControlProcessor() override {
         shutdown();
@@ -47,8 +130,7 @@ public:
             state == State::STARTED) {
             return StatusCode::ALREADY_INITIALIZED;
         }
-        if (state != State::READY || update_rate != FCC_CONTROL_RATE_HZ ||
-            !configurationIdentityValid()) {
+        if (state != State::READY || update_rate != FCC_CONTROL_RATE_HZ) {
             return StatusCode::ERROR_INVALID_PARAMETER;
         }
 
@@ -82,7 +164,8 @@ public:
         std::lock_guard<std::mutex> lock(operation_mutex_);
         const auto state = state_.load(std::memory_order_acquire);
         if (state == State::STARTED) {
-            return isHealthy() ? StatusCode::SUCCESS : fail(StatusCode::ERROR_HARDWARE_FAILURE);
+            return isHealthy() ? StatusCode::SUCCESS
+                               : fail(StatusCode::ERROR_HARDWARE_FAILURE);
         }
         if (state != State::SELF_TESTED) return StatusCode::ERROR_NOT_INITIALIZED;
 
@@ -100,7 +183,8 @@ public:
         shutdown_attempted_ = true;
 
         const auto state = state_.load(std::memory_order_acquire);
-        if (!exchange_attempted_ || state == State::STOPPED) {
+        if (!connection_->exchange_attempted.load(std::memory_order_acquire) ||
+            state == State::STOPPED) {
             state_.store(State::STOPPED, std::memory_order_release);
             shutdown_status_ = StatusCode::SUCCESS;
             return shutdown_status_;
@@ -152,19 +236,12 @@ public:
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (caller_deadline <= now) {
+        const auto compute_deadline = fcc_actuator_timing::boardDeadline(caller_deadline, now);
+        if (compute_deadline <= now) {
             fail(StatusCode::ERROR_TIMEOUT);
             return {};
         }
-        TimePoint compute_deadline = now + FCC_CONTROL_TRANSPORT_BUDGET;
-        if (caller_deadline != TimePoint::max()) {
-            if (caller_deadline <= now + FCC_CONTROL_EXCHANGE_RESERVE) {
-                fail(StatusCode::ERROR_TIMEOUT);
-                return {};
-            }
-            compute_deadline = std::min(
-                compute_deadline, caller_deadline - FCC_CONTROL_EXCHANGE_RESERVE);
-        }
+
         FCCBoardRequest request;
         request.operation = FCCBoardOperation::COMPUTE;
         request.deadline = compute_deadline;
@@ -185,7 +262,7 @@ public:
             return {};
         }
         if (std::chrono::steady_clock::now() >= compute_deadline ||
-            !reply.result.matches(channel_id_, sequence, input.timestamp)) {
+            !reply.result.matches(connection_->channel_id, sequence, input.timestamp)) {
             fail(StatusCode::ERROR_TIMING_VIOLATION);
             return {};
         }
@@ -195,7 +272,8 @@ public:
     StatusCode setTargets(Feet altitude,
                           Degrees heading,
                           double vertical_speed) override {
-        std::lock_guard<std::mutex> lock(target_mutex_);
+        std::unique_lock<std::mutex> lock(target_mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
         if (!std::isfinite(altitude) || !std::isfinite(heading) ||
             !std::isfinite(vertical_speed)) {
             targets_.reset();
@@ -211,24 +289,21 @@ public:
             state != State::STARTED) {
             return false;
         }
-        return deviceHealthy(state == State::STARTED);
+        return std::isfinite(getUtilizationPercent());
     }
 
     bool isPhysicalProcessor() const override {
-        return configurationIdentityValid();
+        return observe(BoardProbe::IDENTITY).identity_matches;
     }
 
     std::string getProcessorIdentity() const override {
-        return portIdentityMatches() ? expected_identity_ : std::string{};
+        return isPhysicalProcessor() ? connection_->identity : std::string{};
     }
 
     double getUtilizationPercent() const override {
-        if (!port_) return std::numeric_limits<double>::quiet_NaN();
-        const auto state = state_.load(std::memory_order_acquire);
-        const auto utilization = readFCCBoardUtilization(
-            *port_, channel_id_, device_id_, state == State::STARTED);
-        return utilization ? *utilization
-                           : std::numeric_limits<double>::quiet_NaN();
+        const auto probe = state_.load(std::memory_order_acquire) == State::STARTED
+            ? BoardProbe::PROTECTED_HEALTH : BoardProbe::HEALTH;
+        return observe(probe).utilization.value_or(std::numeric_limits<double>::quiet_NaN());
     }
 
 private:
@@ -241,24 +316,13 @@ private:
         STOPPED
     };
 
-    bool configurationIdentityValid() const {
-        return port_ && validChannelId(channel_id_) && device_id_ != 0 &&
-               !expected_identity_.empty() && portIdentityMatches();
-    }
-
-    bool portIdentityMatches() const {
-        if (!port_ || expected_identity_.empty()) return false;
-        try {
-            return port_->processorIdentity() == expected_identity_;
-        } catch (...) {
-            return false;
-        }
-    }
-
-    bool deviceHealthy(bool require_memory_protection) const {
-        if (!port_ || device_id_ == 0) return false;
-        return readFCCBoardUtilization(*port_, channel_id_, device_id_,
-                                       require_memory_protection).has_value();
+    BoardObservation observe(BoardProbe probe) const {
+        const auto deadline = std::chrono::steady_clock::now() + FCC_LIFECYCLE_TRANSPORT_BUDGET;
+        std::unique_lock<std::timed_mutex> lock(telemetry_mutex_, std::defer_lock);
+        BoardObservation sample;
+        if (!lock.try_lock_until(deadline) || !telemetry_worker_.submit(probe, deadline) ||
+            !telemetry_worker_.collect(sample)) return {};
+        return sample;
     }
 
     StatusCode exchangeLifecycle(FCCBoardRequest request,
@@ -272,46 +336,29 @@ private:
                                bool require_healthy,
                                FCCBoardReply* output = nullptr,
                                bool require_memory_protection = true) {
-        if (!configurationIdentityValid()) {
-            return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
-        const auto before = std::chrono::steady_clock::now();
-        if (request.deadline == TimePoint{} || before >= request.deadline) {
-            return StatusCode::ERROR_TIMEOUT;
-        }
-        if (require_healthy && !deviceHealthy(require_memory_protection)) {
-            return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
+        if (std::chrono::steady_clock::now() >= request.deadline) return StatusCode::ERROR_TIMEOUT;
         if (transaction_ == std::numeric_limits<uint64_t>::max()) {
             return StatusCode::ERROR_HARDWARE_FAILURE;
         }
-        request.channel_id = channel_id_;
-        request.device_id = device_id_;
+        request.channel_id = connection_->channel_id;
+        request.device_id = connection_->device_id;
         request.transaction = ++transaction_;
 
-        FCCBoardReply reply;
-        exchange_attempted_ = true;
-        StatusCode transport_status = StatusCode::ERROR_HARDWARE_FAILURE;
+        BoardExchange job{request, nullptr, std::nullopt, require_healthy, require_memory_protection};
         try {
-            transport_status = port_->exchange(request, reply);
-        } catch (...) {
-            return StatusCode::ERROR_HARDWARE_FAILURE;
+            if (request.aircraft) job.aircraft = std::make_unique<AircraftConfiguration>(*request.aircraft);
+            if (request.input) job.input = *request.input;
+        } catch (const std::bad_alloc&) {
+            return StatusCode::ERROR_MEMORY_ALLOCATION_FAILED;
         }
-        const auto after = std::chrono::steady_clock::now();
-        if (after >= request.deadline) return StatusCode::ERROR_TIMEOUT;
-        if (transport_status != StatusCode::SUCCESS) return transport_status;
-        if (reply.operation != request.operation ||
-            reply.channel_id != channel_id_ || reply.device_id != device_id_ ||
-            reply.transaction != request.transaction ||
-            reply.status != StatusCode::SUCCESS) {
-            return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
-        if (require_healthy &&
-            (!portIdentityMatches() || !deviceHealthy(require_memory_protection))) {
-            return StatusCode::ERROR_HARDWARE_FAILURE;
-        }
-        if (output) *output = reply;
-        return StatusCode::SUCCESS;
+        job.request.aircraft = nullptr;
+        job.request.input = nullptr;
+        FCCBoardReply reply;
+        if (!exchange_worker_.submit(std::move(job), request.deadline) ||
+            !exchange_worker_.collect(reply) ||
+            std::chrono::steady_clock::now() >= request.deadline) return StatusCode::ERROR_TIMEOUT;
+        if (reply.status == StatusCode::SUCCESS && output) *output = reply;
+        return reply.status;
     }
 
     StatusCode fail(StatusCode status) {
@@ -319,16 +366,15 @@ private:
         return status;
     }
 
-    const int channel_id_;
-    const uint32_t device_id_;
-    const std::string expected_identity_;
+    const std::shared_ptr<BoardConnection> connection_;
     const AircraftConfiguration aircraft_;
-    const std::shared_ptr<FCCBoardProcessorPort> port_;
+    mutable std::timed_mutex telemetry_mutex_;
+    FCCProcessorWorker<BoardExchange, FCCBoardReply> exchange_worker_;
+    mutable FCCProcessorWorker<BoardProbe, BoardObservation> telemetry_worker_;
     mutable std::mutex operation_mutex_;
     mutable std::mutex target_mutex_;
     std::optional<FCCBoardTargets> targets_;
     uint64_t transaction_ = 0;
-    bool exchange_attempted_ = false;
     bool shutdown_attempted_ = false;
     StatusCode shutdown_status_ = StatusCode::SUCCESS;
     std::atomic<State> state_{State::READY};
@@ -348,20 +394,14 @@ std::shared_ptr<FCCControlProcessorHandle> createFCCBoardProcessor(
     }
 
     try {
-        if (port->processorIdentity() !=
-            channel.physical_resources.processor.processor_id) {
-            return {};
-        }
+        auto processor = std::make_shared<FCCBoardControlProcessor>(channel,
+                                                                    std::move(port));
+        if (!processor->isPhysicalProcessor() ||
+            !std::isfinite(processor->getUtilizationPercent())) return {};
+        return processor;
     } catch (...) {
         return {};
     }
-
-    if (!readFCCBoardUtilization(*port, channel.instance_id,
-                                 channel.expected_processor_device_id, false)) {
-        return {};
-    }
-
-    return std::make_shared<FCCBoardControlProcessor>(channel, std::move(port));
 }
 
 }

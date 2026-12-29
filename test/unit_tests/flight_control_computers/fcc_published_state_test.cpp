@@ -727,6 +727,49 @@ TEST(FCCActuatorTimingTest, NeitherPhaseCanExtendAnEarlierWatchdogDeadline) {
     EXPECT_EQ(fcc_actuator_timing::initialDeadline(release, TimePoint{}), release);
 }
 
+TEST(FCCActuatorTimingTest, ProcessorAndBoardDeadlinesKeepTheirAllocatedReserves) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-08");
+    const auto release = TimePoint{} + 100ms;
+    const auto full_control = release + 8ms;
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(full_control, release), release + 5ms);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(full_control, release), release + 3ms);
+
+    const auto earlier_control = release + 6ms;
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(earlier_control, release), release + 3ms);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(earlier_control, release), release + 3ms);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(earlier_control, release + 3ms), release + 4ms);
+
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(TimePoint::max(), release), release + 5ms);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(TimePoint::max(), release), release + 3ms);
+}
+
+TEST(FCCActuatorTimingTest, ProcessorAndBoardDeadlinesHandleExpiredAndTruncatedBudgets) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-08");
+    const auto release = TimePoint{} + 100ms;
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(release - 1ms, release), release);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(release - 1ms, release), release);
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(release + 2ms, release), release);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(release + 1ms, release), release);
+
+    const auto truncated_control = release + 7500us;
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(truncated_control, release), release + 4500us);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(truncated_control, release), release + 3ms);
+}
+
+TEST(FCCActuatorTimingTest, ProcessorAndBoardDeadlinesStayWithinTimePointLimits) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 SR-FCC-05 SR-FCC-06 SR-FCC-08");
+    const auto earliest = TimePoint::min();
+    const auto latest = TimePoint::max();
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(latest, earliest), earliest + 5ms);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(latest, earliest), earliest + 3ms);
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(earliest, earliest), earliest);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(earliest, earliest), earliest);
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(latest, latest), latest);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(latest, latest), latest);
+    EXPECT_EQ(fcc_actuator_timing::processorDeadline(latest, latest - 1ms), latest - 1ms);
+    EXPECT_EQ(fcc_actuator_timing::boardDeadline(latest, latest - 1ms), latest - 1ms);
+}
+
 TEST_P(FCCDeliveryTest, DeadlineTransfersOnceBeforeBlockedProtectionReturns) {
     RecordProperty("requirements", "FR-FCC-03 PR-FCC-01 IR-FCC-02 SR-FCC-07 SR-FCC-09 VR-FCC-04");
     protection->timed_stall = [this](TimePoint entered) { timedStall(entered); };

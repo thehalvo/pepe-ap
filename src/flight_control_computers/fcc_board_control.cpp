@@ -579,11 +579,13 @@ StatusCode FCCBoardControl::compute(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
+    if (!timeRemains(request.deadline)) return StatusCode::ERROR_TIMEOUT;
     FCCBoardSensorSample sample;
     if (!sensor_source_ || assigned_sensor_source_id_.empty() ||
         sensor_source_->sourceIdentity() != assigned_sensor_source_id_) {
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
+    if (!timeRemains(request.deadline)) return StatusCode::ERROR_TIMEOUT;
     const StatusCode source_status = sensor_source_->read(
         sample, request.input->timestamp, request.deadline);
     if (source_status == StatusCode::ERROR_TIMEOUT) return source_status;
@@ -610,14 +612,22 @@ StatusCode FCCBoardControl::compute(
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
 
+    if (!timeRemains(request.deadline)) return StatusCode::ERROR_TIMEOUT;
     channel_->setTargets(targets.altitude_ft, targets.heading_deg,
                          targets.vertical_speed_fpm);
+    if (!timeRemains(request.deadline)) {
+        started_ = false;
+        return StatusCode::ERROR_TIMEOUT;
+    }
     last_sensor_sequence_ = sample.sequence;
     last_input_sequence_ = request.input_sequence;
     const ControlCommands commands = channel_->process(
         sample.data, request.mode, request.guidance, request.input_sequence);
     const auto completed_at = std::chrono::steady_clock::now();
-    if (completed_at >= request.deadline) return StatusCode::ERROR_TIMEOUT;
+    if (completed_at >= request.deadline) {
+        started_ = false;
+        return StatusCode::ERROR_TIMEOUT;
+    }
     if (completed_at - started_at >= kControlProcessingLimit) {
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
