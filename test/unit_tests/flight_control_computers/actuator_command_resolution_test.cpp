@@ -510,24 +510,19 @@ TEST_F(ActuatorCommandResolutionTest, PhysicalFailoverStepIsLimited) {
     failover.aileron_right = -10.0;
     failover.rudder_upper = 5.0;
     ASSERT_EQ(actuator_manager_->sendFailoverCommands(failover), StatusCode::OK);
-
+    const auto feedback = actuator_manager_->getAllFeedback();
     const auto commands = actuator_manager_->getCurrentCommands();
+    ASSERT_EQ(commands.size(), feedback.size());
     for (const auto& command : commands) {
-        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
-            EXPECT_DOUBLE_EQ(command.command.position, 5.0);
+        const auto& measurement = feedback.at(command.surface_type);
+        ASSERT_TRUE(measurement.position_valid);
+        EXPECT_DOUBLE_EQ(command.failover_reference_position, measurement.actual_position);
+        EXPECT_LE(std::abs(command.command.position - measurement.actual_position),
+                  ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
+        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT ||
+            command.surface_type == ControlSurfaceType::AILERON_RIGHT ||
+            command.surface_type == ControlSurfaceType::RUDDER_UPPER) {
             EXPECT_TRUE(command.failover_transient_constrained);
-        } else if (command.surface_type == ControlSurfaceType::AILERON_RIGHT) {
-            EXPECT_DOUBLE_EQ(command.command.position, -6.0);
-            EXPECT_TRUE(command.failover_transient_constrained);
-        } else if (command.surface_type == ControlSurfaceType::RUDDER_UPPER) {
-            EXPECT_DOUBLE_EQ(command.command.position, 3.0);
-            EXPECT_TRUE(command.failover_transient_constrained);
-        }
-
-        if (command.failover_transient_constrained) {
-            EXPECT_LE(
-                std::abs(command.command.position - command.failover_reference_position),
-                ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
         }
     }
 
@@ -540,46 +535,58 @@ TEST_F(ActuatorCommandResolutionTest, PhysicalFailoverStepIsLimited) {
     EXPECT_TRUE(metrics.all_steps_within_limit);
 }
 
-TEST_F(ActuatorCommandResolutionTest, PhysicalFailoverLimitContinuesUntilTargetIsReached) {
+TEST(PhysicalFailoverWindowTest, RequiresSettledFeedbackAfterTheLastCommand) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "SR-FCC-07 VR-FCC-04");
+    failover::TransferWindow unstarted;
+    const TimePoint start{};
+    EXPECT_FALSE(unstarted.canRelease(start + 101ms, start + 99ms, true));
+
+    failover::TransferWindow window;
+    window.start(start);
+    EXPECT_FALSE(window.canRelease(start + 99ms, start + 50ms, true));
+    EXPECT_FALSE(window.canRelease(start + 101ms, start - 1ms, true));
+    EXPECT_FALSE(window.canRelease(start + 101ms, start + 99ms, false));
+    EXPECT_FALSE(window.canRelease(start + 100ms, start + 100ms, true));
+    EXPECT_TRUE(window.canRelease(start + 100ms, start + 99ms, true));
+
+    window.start(start + 200ms);
+    EXPECT_FALSE(window.canRelease(start + 299ms, start + 298ms, true));
+    EXPECT_TRUE(window.canRelease(start + 300ms, start + 299ms, true));
+}
+
+TEST_F(ActuatorCommandResolutionTest, PhysicalFailoverWindowRetainsMeasuredOriginUntilRelease) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
     ControlSurfaceDeflections baseline;
     ASSERT_EQ(actuator_manager_->sendCommands(baseline), StatusCode::OK);
-
     ControlSurfaceDeflections target;
     target.elevator_left = 10.0;
+    ASSERT_EQ(actuator_manager_->sendFailoverCommands(target), StatusCode::OK);
+    const auto measurement = actuator_manager_->getFeedback(ControlSurfaceType::ELEVATOR_LEFT);
+    ASSERT_TRUE(measurement.position_valid);
+    const auto measured_origin = measurement.actual_position;
+    ASSERT_TRUE(actuator_manager_->getLastAcceptedDeflections());
+    EXPECT_DOUBLE_EQ(actuator_manager_->getLastAcceptedDeflections()->elevator_left, 2.0);
 
     ASSERT_EQ(actuator_manager_->sendFailoverCommands(target), StatusCode::OK);
-    auto commands = actuator_manager_->getCurrentCommands();
-    for (const auto& command : commands) {
-        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
-            EXPECT_DOUBLE_EQ(command.command.position, 2.0);
-        }
-    }
-
-    const std::vector<double> expected_positions = {4.0, 6.0, 8.0, 10.0};
-    for (const double expected_position : expected_positions) {
+    for (const double requested_position : {10.0, 15.0, -15.0}) {
+        target.elevator_left = requested_position;
         ASSERT_EQ(actuator_manager_->sendCommands(target), StatusCode::OK);
-        commands = actuator_manager_->getCurrentCommands();
-        for (const auto& command : commands) {
+        for (const auto& command : actuator_manager_->getCurrentCommands()) {
             if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
-                EXPECT_DOUBLE_EQ(command.command.position, expected_position);
-                EXPECT_LE(
-                    std::abs(command.command.position - command.failover_reference_position),
-                    ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
+                EXPECT_DOUBLE_EQ(command.failover_reference_position, measured_origin);
+                EXPECT_LE(std::abs(command.command.position - measured_origin),
+                          ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
+                EXPECT_TRUE(command.failover_transient_constrained);
             }
         }
     }
 
-    target.elevator_left = 15.0;
-    ASSERT_EQ(actuator_manager_->sendCommands(target), StatusCode::OK);
-    commands = actuator_manager_->getCurrentCommands();
-    for (const auto& command : commands) {
-        if (command.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
-            EXPECT_DOUBLE_EQ(command.command.position, 15.0);
-            EXPECT_FALSE(command.failover_transient_constrained);
-        }
-    }
-
-    EXPECT_EQ(actuator_manager_->getFailoverTransientMetrics().failover_events, 1U);
+    const auto& metrics = actuator_manager_->getFailoverTransientMetrics();
+    EXPECT_EQ(metrics.failover_events, 2U);
+    EXPECT_LE(metrics.max_applied_step_deg,
+              ControlSurfaceActuatorManager::getFailoverTransientLimit() + 1e-9);
+    EXPECT_TRUE(metrics.all_steps_within_limit);
 }
 
 TEST_F(ActuatorCommandResolutionTest, OrdinaryCommandsAreNotFailoverLimited) {

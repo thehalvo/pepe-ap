@@ -148,6 +148,188 @@ std::shared_ptr<HardwareIdentityActuator> makeTestActuator(const std::string& id
 
 }
 
+TEST(ActiveActuatorConfigurationTest, PositionDisagreementStopsTransferWithoutRebasing) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    ControlSurfaceActuatorManager manager;
+    auto primary = makeTestActuator("PRIMARY");
+    auto secondary = makeTestActuator("SECONDARY");
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, primary), StatusCode::OK);
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, secondary, true),
+              StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    auto requested = createDeflections();
+    requested.elevator_left = 0.0;
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    const auto initial = manager.getLastAcceptedDeflections();
+    ASSERT_TRUE(initial);
+
+    primary->position = 0.0;
+    secondary->position = 0.2;
+    requested.elevator_left = 8.0;
+    const size_t primary_calls = primary->calls;
+    const size_t secondary_calls = secondary->calls;
+    EXPECT_NE(manager.sendFailoverCommands(requested), StatusCode::OK);
+    EXPECT_EQ(primary->calls, primary_calls);
+    EXPECT_EQ(secondary->calls, secondary_calls);
+    ASSERT_TRUE(manager.getLastAcceptedDeflections());
+    EXPECT_EQ(manager.getLastAcceptedDeflections()->timestamp, initial->timestamp);
+    EXPECT_FALSE(manager.getFeedback(ControlSurfaceType::ELEVATOR_LEFT).position_valid);
+    EXPECT_GT(manager.getFailoverTransientMetrics().feedback_disagreements, 0U);
+
+    primary->position = 0.0;
+    secondary->position = 0.0;
+    ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+    const auto first_transfer = manager.getLastAcceptedDeflections();
+    ASSERT_TRUE(first_transfer);
+    EXPECT_DOUBLE_EQ(first_transfer->elevator_left, 2.0);
+
+    primary->position = 2.0;
+    secondary->position = 2.2;
+    requested.elevator_left = 10.0;
+    const size_t transfer_primary_calls = primary->calls;
+    const size_t transfer_secondary_calls = secondary->calls;
+    EXPECT_NE(manager.sendFailoverCommands(requested), StatusCode::OK);
+    EXPECT_EQ(primary->calls, transfer_primary_calls);
+    EXPECT_EQ(secondary->calls, transfer_secondary_calls);
+    ASSERT_TRUE(manager.getLastAcceptedDeflections());
+    EXPECT_EQ(manager.getLastAcceptedDeflections()->timestamp, first_transfer->timestamp);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left,
+                     first_transfer->elevator_left);
+}
+
+TEST(ActiveActuatorConfigurationTest, PositionSurvivorContinuesPhysicalTransfer) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    ControlSurfaceActuatorManager manager;
+    auto primary = makeTestActuator("PRIMARY");
+    auto secondary = makeTestActuator("SECONDARY");
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, primary), StatusCode::OK);
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, secondary, true),
+              StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    auto requested = createDeflections();
+    requested.elevator_left = 0.0;
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    ASSERT_EQ(manager.setActuatorEnabled("PRIMARY", false), StatusCode::OK);
+    requested.elevator_left = 8.0;
+    const size_t primary_calls = primary->calls;
+    const size_t secondary_calls = secondary->calls;
+    ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+    EXPECT_EQ(primary->calls, primary_calls);
+    EXPECT_EQ(secondary->calls, secondary_calls + 1);
+    ASSERT_TRUE(manager.getLastAcceptedDeflections());
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 2.0);
+    EXPECT_TRUE(manager.getFeedback(ControlSurfaceType::ELEVATOR_LEFT).position_valid);
+}
+
+TEST(ActiveActuatorConfigurationTest, PhysicalBoardsCompareFeedbackBeforeWriting) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04 IR-FCC-02");
+    const auto permit = [] { return true; };
+    using Paths = FCCActuatorPaths<decltype(permit)>;
+    Paths::Managers managers;
+    auto primary = makeTestActuator("BOARD_A");
+    auto secondary = makeTestActuator("BOARD_B");
+    for (size_t i = 0; i < managers.size(); ++i) {
+        managers[i] = std::make_shared<ControlSurfaceActuatorManager>();
+        ASSERT_EQ(managers[i]->addActuator(ControlSurfaceType::ELEVATOR_LEFT,
+                                            i ? secondary : primary), StatusCode::OK);
+        ASSERT_EQ(managers[i]->initialize(), StatusCode::OK);
+    }
+    Paths paths;
+    paths.start(managers);
+    auto frame = createDeflections();
+    const auto send = [&](bool transfer) {
+        return paths.send(frame, transfer, {}, permit, std::chrono::steady_clock::now() + 100ms);
+    };
+    primary->position = 1.09;
+    secondary->position = 1.5;
+    const auto rejected = send(true);
+    for (size_t i = 0; i < managers.size(); ++i) {
+        EXPECT_NE(rejected[i].status, StatusCode::OK);
+        EXPECT_FALSE(managers[i]->getLastAcceptedDeflections());
+        EXPECT_EQ(managers[i]->getFailoverTransientMetrics().feedback_disagreements, 1U);
+    }
+    EXPECT_EQ(primary->calls, 0U);
+    EXPECT_EQ(secondary->calls, 0U);
+
+    // Within tolerance, both boards must honor the more restrictive reading.
+    secondary->position = 1.12;
+    const auto accepted = send(true);
+    for (const auto& receipt : accepted) {
+        ASSERT_EQ(receipt.status, StatusCode::OK);
+        ASSERT_TRUE(receipt.reference);
+        EXPECT_DOUBLE_EQ(receipt.reference->elevator_left, 3.0);
+    }
+    primary->position = 1.8;
+    secondary->position = 1.3;
+    const auto interrupted = send(false);
+    for (const auto& receipt : interrupted) EXPECT_NE(receipt.status, StatusCode::OK);
+    EXPECT_EQ(primary->calls, 1U);
+    EXPECT_EQ(secondary->calls, 1U);
+    for (const auto& manager : managers) {
+        EXPECT_FALSE(manager->getFeedback(ControlSurfaceType::ELEVATOR_LEFT).position_valid);
+    }
+
+    // One sensor reports excessive travel even though the average is below two degrees.
+    primary->position = 3.10;
+    secondary->position = 3.08;
+    const auto exceeded = send(true);
+    for (size_t i = 0; i < managers.size(); ++i) {
+        EXPECT_NE(exceeded[i].status, StatusCode::OK);
+        EXPECT_EQ(managers[i]->getFailoverTransientMetrics().measured_violations, 1U);
+    }
+    EXPECT_EQ(primary->calls, 1U);
+    EXPECT_EQ(secondary->calls, 1U);
+}
+
+TEST(ActiveActuatorConfigurationTest, StaleAndRepeatedSamplesCannotMoveTheTransferOrigin) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    auto actuator = makeTestActuator("TRANSFER_SENSOR");
+    ControlSurfaceActuatorManager manager;
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    auto frame = createDeflections();
+    actuator->sample_time = std::chrono::steady_clock::now() - 30ms;
+    EXPECT_NE(manager.sendFailoverCommands(frame), StatusCode::OK);
+    EXPECT_EQ(actuator->calls, 0U);
+    actuator->sample_time = std::chrono::steady_clock::now();
+    ASSERT_EQ(manager.sendCommands(frame), StatusCode::OK);
+    ASSERT_TRUE(manager.getLastAcceptedDeflections());
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 2.0);
+    actuator->position = 1.5;
+    EXPECT_NE(manager.sendCommands(frame), StatusCode::OK);
+    EXPECT_EQ(actuator->calls, 1U);
+    actuator->sample_time.reset();
+    ASSERT_EQ(manager.sendCommands(frame), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 2.0);
+    EXPECT_EQ(manager.getFailoverTransientMetrics().missing_measurements, 2U);
+}
+
+TEST(ActiveActuatorConfigurationTest, UnconstrainedTransferStillLimitsRemainingTravel) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    auto actuator = makeTestActuator("REVERSAL");
+    ControlSurfaceActuatorManager manager;
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    auto frame = createDeflections();
+    frame.elevator_left = 1.2;
+    ASSERT_EQ(manager.sendFailoverCommands(frame), StatusCode::OK);
+    ASSERT_FALSE(manager.getCurrentCommands().front().failover_transient_constrained);
+    actuator->position = 1.2;
+    frame.elevator_left = -1.0;
+    ASSERT_EQ(manager.sendCommands(frame), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 0.4);
+    manager.resetFailoverTransientMetrics();
+    actuator->position = 0.3;
+    EXPECT_NE(manager.sendCommands(frame), StatusCode::OK);
+    EXPECT_EQ(actuator->calls, 2U);
+    EXPECT_NEAR(manager.getFailoverTransientMetrics().max_cumulative_travel_deg, 2.1, 1e-9);
+    EXPECT_FALSE(manager.getFailoverTransientMetrics().all_steps_within_limit);
+}
+
 TEST(ActiveActuatorConfigurationTest, PhysicalPathsDoNotWaitForAStalledPeer) {
     using namespace std::chrono_literals;
     RecordProperty("requirements", "IR-FCC-02 SR-FCC-05 SR-FCC-07 CR-HW-03");
@@ -191,6 +373,7 @@ TEST(ActiveActuatorConfigurationTest, PhysicalPathsDoNotWaitForAStalledPeer) {
     EXPECT_FALSE(managers[0]->getLastAcceptedDeflections());
 
     slow->on_send = {};
+    slow->position = peer->position = 3.0;
     paths.start(managers);
     frame.elevator_left = 16.0;
     const auto recovered = paths.send(frame, false, {true, false}, permitted,
@@ -199,8 +382,8 @@ TEST(ActiveActuatorConfigurationTest, PhysicalPathsDoNotWaitForAStalledPeer) {
     ASSERT_EQ(recovered[0].status, StatusCode::OK);
     ASSERT_TRUE(recovered[0].reference);
     ASSERT_TRUE(next[1].reference);
-    EXPECT_NEAR(recovered[0].reference->elevator_left, next[1].reference->elevator_left, 2.0);
-    EXPECT_GT(recovered[0].reference->elevator_left, next[1].reference->elevator_left);
+    EXPECT_DOUBLE_EQ(next[1].reference->elevator_left, 6.0);
+    EXPECT_DOUBLE_EQ(recovered[0].reference->elevator_left, slow->position + 2.0);
 }
 
 TEST(ActiveActuatorConfigurationTest, FactoryConfiguresIndependentPaths) {
@@ -326,6 +509,46 @@ TEST(ActiveActuatorConfigurationTest, RequiresAnActualDeliveryPath) {
     EXPECT_EQ(actuator->calls, 1U);
 }
 
+TEST(ActiveActuatorConfigurationTest, CumulativeMeasuredTravelStopsFailoverAtItsLimit) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    ControlSurfaceActuatorManager manager;
+    auto actuator = makeTestActuator("TRAVEL");
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    actuator->position = 0.0;
+    auto requested = createDeflections();
+    requested.elevator_left = 0.0;
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    requested.elevator_left = 1.0;
+    ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+
+    for (const double position : {0.5, 1.0, 0.5, 1.0}) {
+        actuator->position = position;
+        ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+    }
+
+    const auto at_limit = manager.getFailoverTransientMetrics();
+    EXPECT_NEAR(at_limit.max_cumulative_travel_deg, 2.0, 1e-9);
+    EXPECT_TRUE(at_limit.all_steps_within_limit);
+    const size_t accepted_send_count = actuator->calls;
+
+    actuator->position = 0.5;
+    EXPECT_NE(manager.sendFailoverCommands(requested), StatusCode::OK);
+    EXPECT_EQ(actuator->calls, accepted_send_count);
+
+    const auto exceeded = manager.getFailoverTransientMetrics();
+    EXPECT_NEAR(exceeded.max_cumulative_travel_deg, 2.5, 1e-9);
+    EXPECT_FALSE(exceeded.all_steps_within_limit);
+    manager.resetFailoverTransientMetrics();
+    EXPECT_NE(manager.sendFailoverCommands(requested), StatusCode::OK);
+    EXPECT_EQ(actuator->calls, accepted_send_count);
+    ASSERT_EQ(manager.emergencyShutdown(), StatusCode::OK);
+    ASSERT_EQ(manager.setActuatorEnabled("TRAVEL", true), StatusCode::OK);
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getCurrentCommands().front().failover_reference_position, 0.5);
+}
+
 TEST(ActiveActuatorConfigurationTest, RejectedCommandsNeverAdvanceTheRecoveryReference) {
     RecordProperty("requirements", "FR-FCC-03 IR-FCC-02 SR-FCC-05 SR-FCC-07 VR-FCC-04");
     for (const bool explicit_failover : {false, true}) {
@@ -350,6 +573,8 @@ TEST(ActiveActuatorConfigurationTest, RejectedCommandsNeverAdvanceTheRecoveryRef
         requested.elevator_left = 18.5;
         requested.elevator_right = 8.17;
         ASSERT_NE(manager->sendCommands(requested), StatusCode::OK);
+        ASSERT_TRUE(manager->getFailoverReference());
+        EXPECT_DOUBLE_EQ(manager->getFailoverReference()->elevator_right, 8.2);
         ASSERT_NE(manager->sendFailoverCommands(requested), StatusCode::OK);
         const auto complete = manager->getLastAcceptedDeflections();
         ASSERT_TRUE(complete);
@@ -358,8 +583,13 @@ TEST(ActiveActuatorConfigurationTest, RejectedCommandsNeverAdvanceTheRecoveryRef
         const auto partial = manager->getFailoverReference();
         ASSERT_TRUE(partial);
         EXPECT_DOUBLE_EQ(partial->elevator_left, 0.9);
-        EXPECT_DOUBLE_EQ(partial->elevator_right, 8.2);
         const auto paths = manager->getCurrentCommands();
+        for (const auto& path : paths) {
+            if (path.surface_type == ControlSurfaceType::ELEVATOR_RIGHT) {
+                EXPECT_DOUBLE_EQ(partial->elevator_right, path.command.position);
+                EXPECT_LE(std::abs(partial->elevator_right - path.failover_reference_position), 2.0);
+            }
+        }
         EXPECT_EQ(std::count_if(paths.begin(), paths.end(),
                                 [](const auto& path) { return path.command_valid; }), 8);
 
@@ -372,49 +602,73 @@ TEST(ActiveActuatorConfigurationTest, RejectedCommandsNeverAdvanceTheRecoveryRef
                                     : manager->sendCommands(requested), StatusCode::OK);
         const auto restored = manager->getLastAcceptedDeflections();
         ASSERT_TRUE(restored);
-        EXPECT_DOUBLE_EQ(restored->elevator_left, 2.9);
+        EXPECT_LE(std::abs(restored->elevator_left - feedback.actual_position), 2.0);
+        if (feedback.position_error < -0.5) {
+            EXPECT_DOUBLE_EQ(restored->elevator_left, feedback.commanded_position);
+        }
         EXPECT_GT(restored->timestamp, first->timestamp);
         ASSERT_EQ(manager->sendCommands(requested), StatusCode::OK);
         ASSERT_TRUE(manager->getLastAcceptedDeflections());
-        EXPECT_DOUBLE_EQ(manager->getLastAcceptedDeflections()->elevator_left, 4.9);
+        EXPECT_LE(std::abs(manager->getLastAcceptedDeflections()->elevator_left -
+                           feedback.actual_position), 2.0);
         EXPECT_LE(manager->getFailoverTransientMetrics().max_applied_step_deg, 2.0 + 1e-9);
     }
 }
 
-TEST(ActiveActuatorConfigurationTest, TransferUsesEachLatestAcceptedPosition) {
-    RecordProperty("requirements", "FR-FCC-03 SR-FCC-05 SR-FCC-07 VR-FCC-04");
-    auto first = ControlSurfaceActuatorManagerFactory::createSimulatedConfiguration();
-    auto second = ControlSurfaceActuatorManagerFactory::createSimulatedConfiguration();
-    ASSERT_NE(first, nullptr);
-    ASSERT_NE(second, nullptr);
-    ASSERT_EQ(first->initialize(), StatusCode::OK);
-    ASSERT_EQ(second->initialize(), StatusCode::OK);
+TEST(ActiveActuatorConfigurationTest, TransferUsesEachLatestMeasuredPosition) {
+    RecordProperty("requirements", "FR-FCC-03 FR-FCC-07 SR-FCC-05 SR-FCC-07 VR-FCC-04");
+    ControlSurfaceActuatorManager previous;
+    ControlSurfaceActuatorManager receiver;
+    const auto previous_left = makeTestActuator("PREVIOUS_LEFT");
+    const auto previous_right = makeTestActuator("PREVIOUS_RIGHT");
+    const auto receiver_left = makeTestActuator("RECEIVER_LEFT");
+    const auto receiver_right = makeTestActuator("RECEIVER_RIGHT");
+    receiver_left->position = 0.46;
+    receiver_right->position = -0.46;
+
+    ASSERT_EQ(previous.addActuator(ControlSurfaceType::ELEVATOR_LEFT, previous_left), StatusCode::OK);
+    ASSERT_EQ(previous.addActuator(ControlSurfaceType::ELEVATOR_RIGHT, previous_right), StatusCode::OK);
+    ASSERT_EQ(receiver.addActuator(ControlSurfaceType::ELEVATOR_LEFT, receiver_left), StatusCode::OK);
+    ASSERT_EQ(receiver.addActuator(ControlSurfaceType::ELEVATOR_RIGHT, receiver_right), StatusCode::OK);
+    ASSERT_EQ(previous.initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver.initialize(), StatusCode::OK);
+
+    auto previous_command = createDeflections();
+    previous_command.elevator_left = -8.3;
+    previous_command.elevator_right = 7.6;
+    ASSERT_EQ(previous.sendCommands(previous_command), StatusCode::OK);
+    const auto peer_history = previous.getLastAcceptedDeflections();
+    ASSERT_TRUE(peer_history);
+    EXPECT_DOUBLE_EQ(peer_history->elevator_left, -8.3);
+    EXPECT_DOUBLE_EQ(peer_history->elevator_right, 7.6);
+
     auto requested = createDeflections();
-    ASSERT_EQ(first->sendCommands(requested), StatusCode::OK);
-    const auto initial = first->getLastAcceptedDeflections();
-    ASSERT_TRUE(initial);
-    ASSERT_EQ(first->setActuatorEnabled("SIM_ELEVATOR_LEFT_PRIMARY", false), StatusCode::OK);
-    requested.elevator_left = -17.7;
-    requested.elevator_right = 14.77;
-    ASSERT_NE(first->sendCommands(requested), StatusCode::OK);
-    const auto reference = first->getFailoverReference();
-    ASSERT_TRUE(reference);
-    EXPECT_DOUBLE_EQ(reference->elevator_left, 4.2);
-    EXPECT_DOUBLE_EQ(reference->elevator_right, 14.8);
-    requested.elevator_right = -17.7;
-    ASSERT_EQ(second->sendFailoverCommands(requested, *reference), StatusCode::OK);
-    const auto accepted = second->getLastAcceptedDeflections();
-    ASSERT_TRUE(accepted);
-    EXPECT_DOUBLE_EQ(accepted->elevator_left, 2.2);
-    EXPECT_DOUBLE_EQ(accepted->elevator_right, 12.8);
-    for (const auto& path : second->getCurrentCommands()) {
-        EXPECT_EQ(path.command.timestamp, accepted->timestamp);
-        EXPECT_TRUE(path.command_valid);
-        EXPECT_LE(std::abs(path.command.position - path.failover_reference_position), 2.0 + 1e-9);
+    requested.elevator_left = 20.0;
+    requested.elevator_right = -20.0;
+    for (int transfer = 0; transfer < 2; ++transfer) {
+        ASSERT_EQ(receiver.sendFailoverCommands(requested, *peer_history), StatusCode::OK);
+        const auto accepted = receiver.getLastAcceptedDeflections();
+        ASSERT_TRUE(accepted);
+        EXPECT_DOUBLE_EQ(accepted->elevator_left, 2.4);
+        EXPECT_DOUBLE_EQ(accepted->elevator_right, -2.4);
+
+        const auto paths = receiver.getCurrentCommands();
+        ASSERT_EQ(paths.size(), 2U);
+        for (const auto& path : paths) {
+            EXPECT_EQ(path.command.timestamp, accepted->timestamp);
+            EXPECT_TRUE(path.command_valid);
+            if (path.surface_type == ControlSurfaceType::ELEVATOR_LEFT) {
+                EXPECT_DOUBLE_EQ(path.failover_reference_position, 0.46);
+                EXPECT_DOUBLE_EQ(path.command.position, 2.4);
+            } else {
+                ASSERT_EQ(path.surface_type, ControlSurfaceType::ELEVATOR_RIGHT);
+                EXPECT_DOUBLE_EQ(path.failover_reference_position, -0.46);
+                EXPECT_DOUBLE_EQ(path.command.position, -2.4);
+            }
+            EXPECT_LE(std::abs(path.command.position - path.failover_reference_position),
+                      2.0 + 1e-9);
+        }
     }
-    ASSERT_EQ(second->sendFailoverCommands(requested, *initial), StatusCode::OK);
-    ASSERT_TRUE(second->getLastAcceptedDeflections());
-    EXPECT_DOUBLE_EQ(second->getLastAcceptedDeflections()->elevator_right, 10.8);
 }
 
 TEST(ActiveActuatorConfigurationTest, MalformedFrameHasNoPartialWrites) {
@@ -501,12 +755,90 @@ TEST(ActiveActuatorConfigurationTest, DriverCanObserveOnlyCompletedFrames) {
     first->result = StatusCode::OK;
     ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
     ASSERT_TRUE(manager.getLastAcceptedDeflections());
-    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 7.2);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, first->position + 2.0);
     ASSERT_EQ(manager.emergencyShutdown(), StatusCode::OK);
     for (const auto& path : manager.getCurrentCommands()) {
         EXPECT_FALSE(path.command_valid);
     }
     EXPECT_NE(manager.sendCommands(requested), StatusCode::OK);
+}
+
+TEST(ActiveActuatorConfigurationTest, TrackingLagConstrainsOnlyFurtherTravel) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    for (const Degrees previous : {-1.0, 1.0}) {
+        SCOPED_TRACE(previous);
+        ControlSurfaceActuatorManager manager;
+        auto actuator = makeTestActuator("TRACKING_" + std::to_string(previous));
+        ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator), StatusCode::OK);
+        ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+        auto requested = createDeflections();
+        requested.elevator_left = previous;
+        actuator->position = previous;
+        ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+
+        actuator->position = 0.0;
+        requested.elevator_left = previous * 8.0;
+        ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+        auto commands = manager.getCurrentCommands();
+        ASSERT_EQ(commands.size(), 1U);
+        EXPECT_DOUBLE_EQ(commands.front().command.position, previous);
+        EXPECT_TRUE(commands.front().failover_transient_constrained);
+        EXPECT_GT(previous * commands.front().command.rate, 0.0);
+        const auto lag_metrics = manager.getFailoverTransientMetrics();
+        EXPECT_GT(lag_metrics.tracking_errors, 0U);
+        EXPECT_DOUBLE_EQ(lag_metrics.max_tracking_error_deg, 1.0);
+
+        requested.elevator_left = previous * -8.0;
+        ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+        commands = manager.getCurrentCommands();
+        ASSERT_EQ(commands.size(), 1U);
+        EXPECT_LE(previous * commands.front().command.position, 0.0);
+        EXPECT_TRUE(commands.front().failover_transient_constrained);
+    }
+}
+
+TEST(ActiveActuatorConfigurationTest, TrackingNominalResponseAndRecovery) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    auto requested = createDeflections();
+    requested.elevator_left = 8.0;
+    auto first_request = createDeflections();
+    first_request.elevator_left = 1.0;
+
+    ControlSurfaceActuatorManager nominal;
+    auto nominal_actuator = makeTestActuator("TRACKING_NOMINAL");
+    nominal_actuator->position = 1.0;
+    ASSERT_EQ(nominal.addActuator(ControlSurfaceType::ELEVATOR_LEFT, nominal_actuator),
+              StatusCode::OK);
+    ASSERT_EQ(nominal.initialize(), StatusCode::OK);
+    ASSERT_EQ(nominal.sendCommands(first_request), StatusCode::OK);
+    ASSERT_EQ(nominal.sendFailoverCommands(requested), StatusCode::OK);
+    auto commands = nominal.getCurrentCommands();
+    ASSERT_EQ(commands.size(), 1U);
+    EXPECT_DOUBLE_EQ(commands.front().command.position, 3.0);
+    EXPECT_EQ(nominal.getFailoverTransientMetrics().tracking_errors, 0U);
+
+    ControlSurfaceActuatorManager recovering;
+    auto actuator = makeTestActuator("TRACKING_RECOVERY");
+    actuator->position = 1.0;
+    ASSERT_EQ(recovering.addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator),
+              StatusCode::OK);
+    ASSERT_EQ(recovering.initialize(), StatusCode::OK);
+    ASSERT_EQ(recovering.sendCommands(first_request), StatusCode::OK);
+
+    actuator->position = 0.0;
+    ASSERT_EQ(recovering.sendFailoverCommands(requested), StatusCode::OK);
+    commands = recovering.getCurrentCommands();
+    ASSERT_EQ(commands.size(), 1U);
+    EXPECT_DOUBLE_EQ(commands.front().command.position, 1.0);
+
+    actuator->position = 1.0;
+    ASSERT_EQ(recovering.sendFailoverCommands(requested), StatusCode::OK);
+    commands = recovering.getCurrentCommands();
+    ASSERT_EQ(commands.size(), 1U);
+    EXPECT_DOUBLE_EQ(commands.front().command.position, 2.0);
+    EXPECT_GT(recovering.getFailoverTransientMetrics().tracking_errors, 0U);
+    EXPECT_DOUBLE_EQ(recovering.getFailoverTransientMetrics().max_tracking_error_deg, 1.0);
 }
 
 TEST(ActiveActuatorConfigurationTest, ExpiredAuthorityStopsRemainingDriverCalls) {
@@ -556,12 +888,70 @@ TEST(ActiveActuatorConfigurationTest, ExpiredAuthorityStopsRemainingDriverCalls)
     EXPECT_EQ(manager.getLastAcceptedDeflections()->timestamp, accepted->timestamp);
     first->on_send = {};
     current = true;
+    first->position = 6.0;
+    second->position = 4.0;
     frame.elevator_left = -14.0;
     frame.elevator_right = -14.0;
     ASSERT_EQ(manager.trySendCommands(frame, true, &*reference, permitted), StatusCode::OK);
     ASSERT_TRUE(manager.getLastAcceptedDeflections());
-    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 4.8);
-    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_right, 2.2);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, first->position - 2.0);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_right, second->position - 2.0);
+}
+
+TEST(ActiveActuatorConfigurationTest, OrdinaryDispatchMonitorsDisplacementFromTransferOrigin) {
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    ControlSurfaceActuatorManager manager;
+    auto actuator = makeTestActuator("TRANSFER_WINDOW");
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+
+    auto requested = createDeflections();
+    requested.elevator_left = 12.0;
+    actuator->position = 0.0;
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    ASSERT_TRUE(manager.getLastAcceptedDeflections());
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 12.0);
+
+    ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 2.0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 2.0);
+    EXPECT_DOUBLE_EQ(manager.getCurrentCommands().front().failover_reference_position, 0.0);
+
+    actuator->position = 2.01;
+    EXPECT_NE(manager.sendCommands(requested), StatusCode::OK);
+    const auto metrics = manager.getFailoverTransientMetrics();
+    EXPECT_EQ(metrics.measured_violations, 1U);
+    EXPECT_NEAR(metrics.max_measured_displacement_deg, 2.01, 1e-9);
+    EXPECT_FALSE(metrics.all_steps_within_limit);
+}
+
+TEST(ActiveActuatorConfigurationTest, SettledTransferReturnsToOrdinaryDelivery) {
+    using namespace std::chrono_literals;
+    RecordProperty("requirements", "FR-FCC-07 SR-FCC-07 VR-FCC-04");
+    auto actuator = makeTestActuator("SETTLED");
+    ControlSurfaceActuatorManager manager;
+    ASSERT_EQ(manager.addActuator(ControlSurfaceType::ELEVATOR_LEFT, actuator), StatusCode::OK);
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    auto requested = createDeflections();
+    requested.elevator_left = 5.0;
+    ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+    ASSERT_TRUE(manager.getLastAcceptedDeflections());
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 2.0);
+    actuator->position = 2.0;
+    std::this_thread::sleep_for(110ms);
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 4.0);
+    actuator->position = 4.0;
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 5.0);
+    requested.elevator_left = 12.0;
+    ASSERT_EQ(manager.sendCommands(requested), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getLastAcceptedDeflections()->elevator_left, 12.0);
+    actuator->position = 10.0;
+    ASSERT_EQ(manager.sendFailoverCommands(requested), StatusCode::OK);
+    EXPECT_DOUBLE_EQ(manager.getCurrentCommands().front().failover_reference_position, 10.0);
 }
 
 TEST(ActiveActuatorConfigurationTest, DispatcherNeverQueuesBehindAnActiveWrite) {

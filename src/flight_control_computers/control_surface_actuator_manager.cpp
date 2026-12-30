@@ -16,6 +16,7 @@ namespace ap {
 namespace {
 
 constexpr auto kActuatorHealthCheckPeriod = std::chrono::milliseconds(50);
+constexpr auto kTransferFeedbackPeriod = std::chrono::milliseconds(20);
 
 }
 
@@ -392,6 +393,7 @@ StatusCode ControlSurfaceActuatorManager::initialize() {
 
     pending_commands_.reserve(configured_ids.size());
     pending_feedback_.reserve(configured_ids.size());
+    path_history_.resize(configured_ids.size());
     {
         std::lock_guard<std::mutex> snapshot_lock(snapshot_mutex_);
         current_commands_.reserve(configured_ids.size());
@@ -628,7 +630,7 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
     }
     AP_REQUIREMENT_TRACE("FR-FCC-03", "Track acceptance on each configured actuator path");
     AP_REQUIREMENT_TRACE("IR-FCC-02", "Distribute commands to all configured actuators");
-    AP_REQUIREMENT_TRACE("SR-FCC-07", "Bound transfer from the last accepted surface positions");
+    AP_REQUIREMENT_TRACE("SR-FCC-07", "Bound transfer from measured surface positions");
 
     if (!initialized_) {
         return StatusCode::NOT_INITIALIZED;
@@ -667,20 +669,72 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
     pending_commands_.resize(actuator_health_.size());
     pending_feedback_.resize(actuator_health_.size());
 
+    const auto release = permit ? permit->release : failover::FeedbackExchange::Release{};
+    bool monitoring = false;
+    // Sample each physical path exactly once before either board writes.
+    for (const auto& [surface_type, actuators] : actuator_map_) {
+        const auto& history = delivery_history_.at(surface_type);
+        const bool guarded = failover_command || history.recovering || history.origin || history.slewing;
+        monitoring = monitoring || guarded;
+        auto& feedback = measurements_[static_cast<size_t>(surface_type)];
+        feedback = {};
+        for (const auto& actuator : actuators) {
+            auto& sample = path_history_[path_index].sample_time;
+            auto& observation = pending_feedback_[path_index++];
+            const auto& config = actuator->getConfig();
+            observation.surface = surface_type;
+            observation.actuator_id = config.actuator_id;
+            observation.feedback = {};
+            observation.operational = false;
+            try {
+                if (!permit || permit->check()) {
+                    observation.operational = readHealthyFeedback(*actuator, observation.feedback);
+                }
+            } catch (...) {
+                observation.operational = false;
+            }
+            if (!observation.operational) continue;
+            const auto stamp = observation.feedback.timestamp;
+            if (guarded || release.exchange) {
+                if (stamp <= sample || stamp < std::chrono::steady_clock::now() - kTransferFeedbackPeriod) {
+                    observation.operational = false;
+                    continue;
+                }
+                feedback.positions.add(observation.feedback.actual_position, config.position_tolerance);
+                feedback.transfer = failover_command || history.recovering;
+                feedback.oldest = std::min(feedback.oldest, stamp);
+            }
+            sample = std::max(sample, stamp);
+        }
+    }
+    if (release.exchange &&
+        !release.exchange->compare(release.sequence, measurements_, monitoring)) {
+        invalidateCommands();
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+
+    path_index = 0;
     for (const auto& [surface_type, actuators] : actuator_map_) {
         const auto fields = surfaceFields(surface_type);
         auto& history = delivery_history_.at(surface_type);
-        if (last_accepted && last_accepted->timestamp > history.timestamp) {
-            history.position = last_accepted->*fields.position;
-            history.timestamp = last_accepted->timestamp;
-        }
-        const bool limit_step = failover_command || history.recovering;
+        const size_t surface_begin = path_index;
+        const auto& feedback = measurements_[static_cast<size_t>(surface_type)];
+        const bool transfer = failover_command || history.recovering ||
+                              (feedback.transfer && !history.origin);
+        const bool limit_step = transfer || history.origin || history.slewing ||
+                                feedback.positions.disagrees();
+        const bool use_peer = last_accepted && last_accepted->timestamp > history.timestamp;
+        const Degrees previous = use_peer ? last_accepted->*fields.position : history.position;
+        const auto previous_time = use_peer ? last_accepted->timestamp : history.timestamp;
         const Degrees requested = deflections.*fields.position;
-        bool constrained = false;
-        const Degrees target = limit_step
-            ? limitFailoverDeflection(requested, history.position, constrained)
-            : requested;
-        auto command = createActuatorCommand(history, target, command_start);
+        const bool revoked = permit && permit->revoked;
+        const auto decision = limit_step && !revoked
+            ? limitFailoverDeflection(history, actuators, surface_begin, requested,
+                                      command_start, transfer, previous, previous_time, feedback)
+            : SurfaceDecision{requested, previous, previous};
+        auto command = createActuatorCommand(decision.measured, previous_time,
+                                             decision.target, command_start);
+        command.engage = !decision.fault;
         if (permit) command.valid_until = permit->deadline;
         // Position rounding can increase the apparent rate between accepted commands.
         auto max_rate = std::numeric_limits<DegreesPerSecond>::max();
@@ -690,13 +744,12 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
         if (const auto limit = fields.rateLimit(deflections)) {
             max_rate = std::min(max_rate, *limit);
             command.rate_limit = max_rate;
-            if (history.timestamp == TimePoint{} && command.position != history.position) {
+            if (!limit_step && previous_time == TimePoint{} && command.position != previous) {
                 command.rate = deflections.*fields.rate;
             }
         }
         command.rate = std::clamp(command.rate, -max_rate, max_rate);
 
-        const size_t surface_begin = path_index;
         size_t accepted_paths = 0;
         for (const auto& actuator : actuators) {
             auto& observation = pending_feedback_[path_index];
@@ -709,12 +762,20 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
             path.surface_type = surface_type;
             path.command = command;
             path.requested_position = requested;
-            path.failover_reference_position = history.position;
-            path.failover_transient_constrained = constrained;
-            observation.actuator_id = path.actuator_id;
-            observation.surface = surface_type;
-            observation.operational = false;
-            observation.health = ActuatorHealth::UNKNOWN;
+            path.failover_reference_position = history.origin && observation.operational
+                ? path_history_[path_index - 1].movement.reference() : decision.reference;
+            path.failover_transient_constrained = decision.constrained;
+            if (decision.fault) {
+                path.actuator_healthy = false;
+                path.command_valid = false;
+                path.fault_description = decision.fault;
+                observation.health = observation.operational ? ActuatorHealth::DEGRADED : ActuatorHealth::FAILED;
+                observation.operational = false;
+                actuator_health_.at(path.actuator_id) = observation.health;
+                ++failed_commands_;
+                ++total_commands_sent_;
+                continue;
+            }
             StatusCode status = StatusCode::ERROR_GENERAL;
             bool actuator_enabled = false;
             bool driver_threw = false;
@@ -765,7 +826,7 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
         }
 
         // A failed send cannot advance a surface reference, even on the normal path.
-        history.recovering = accepted_paths == 0 || constrained;
+        history.recovering = accepted_paths == 0;
         if (accepted_paths == 0) {
             any_command_failed = true;
         } else {
@@ -773,13 +834,14 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
                 ++degraded_surface_count;
             }
             if (limit_step) {
-                const double step = std::abs(command.position - history.position);
+                const double step = std::abs(command.position - decision.reference);
                 auto& metrics = failover_transient_metrics_;
                 metrics.max_applied_step_deg = std::max(metrics.max_applied_step_deg, step);
                 if (step > PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + 1e-9) {
                     metrics.all_steps_within_limit = false;
                 }
             }
+            history.slewing = decision.constrained;
             history.position = command.position;
             history.timestamp = command.timestamp;
             if (fields.rate) {
@@ -827,32 +889,115 @@ StatusCode ControlSurfaceActuatorManager::sendCommandsInternal(
     return any_command_failed ? StatusCode::ERROR_GENERAL : StatusCode::OK;
 }
 
-Degrees ControlSurfaceActuatorManager::limitFailoverDeflection(
-    Degrees requested_deflection,
-    Degrees reference_position,
-    bool& constrained) {
-    ++failover_transient_metrics_.surfaces_checked;
-    const double requested_step = std::abs(requested_deflection - reference_position);
-    failover_transient_metrics_.max_requested_step_deg = std::max(
-        failover_transient_metrics_.max_requested_step_deg,
-        requested_step);
-
-    const Degrees lower_limit = reference_position - PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG;
-    const Degrees upper_limit = reference_position + PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG;
-    const Degrees limited_deflection = std::clamp(
-        requested_deflection,
-        lower_limit,
-        upper_limit);
-    constrained = std::abs(limited_deflection - requested_deflection) > 1e-9;
-
-    if (constrained) {
-        ++failover_transient_metrics_.constrained_commands;
-        failover_transient_metrics_.max_excess_step_deg = std::max(
-            failover_transient_metrics_.max_excess_step_deg,
-            std::max(0.0, requested_step - PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG));
+ControlSurfaceActuatorManager::SurfaceDecision
+ControlSurfaceActuatorManager::limitFailoverDeflection(
+    SurfaceHistory& history, const SurfaceActuators& actuators,
+    size_t begin, Degrees requested, TimePoint command_start,
+    bool transfer, Degrees previous, TimePoint previous_time,
+    const failover::SurfaceFeedback& feedback) {
+    AP_REQUIREMENT_TRACE("FR-FCC-07", "Intersect measured travel and installed actuator limits");
+    AP_REQUIREMENT_TRACE("SR-FCC-07", "Monitor physical displacement through transfer and settling");
+    auto& metrics = failover_transient_metrics_;
+    ++metrics.surfaces_checked;
+    const auto sample = feedback.positions.agreed();
+    history.disagreement = feedback.positions.disagrees();
+    if (history.disagreement) {
+        ++metrics.feedback_disagreements;
+        return {0.0, 0.0, 0.0, true, "Actuator positions disagree"};
+    }
+    if (!sample || feedback.oldest < std::chrono::steady_clock::now() - kTransferFeedbackPeriod) {
+        ++metrics.missing_measurements;
+        return {0.0, 0.0, 0.0, true, "Physical position unavailable"};
     }
 
-    return limited_deflection;
+    failover::TrackingError tracking;
+    if (previous_time != TimePoint{}) {
+        tracking.observe(previous, sample->low, feedback.positions.tolerance());
+        tracking.observe(previous, sample->high, feedback.positions.tolerance());
+    }
+    const Degrees measured = (sample->low + sample->high) / 2.0;
+    metrics.max_tracking_error_deg = std::max(metrics.max_tracking_error_deg, tracking.maximum());
+    if (tracking.outsideTolerance()) ++metrics.tracking_errors;
+
+    if (transfer) {
+        // A repeated transfer prolongs protection without restoring any travel.
+        history.window.start(command_start);
+        if (!history.origin) {
+            history.origin = sample;
+            history.low_movement = {};
+            history.high_movement = {};
+            for (size_t i = 0; i < actuators.size(); ++i) {
+                path_history_[begin + i].movement = {};
+            }
+        }
+    }
+
+    const auto origin = history.origin.value_or(*sample);
+    failover::CommandBounds bounds(origin);
+    if (history.origin) {
+        // Track the surface across loss of a path and each independent sensor
+        // so opposing changes cannot disappear in the combined reading.
+        const auto observe = [&](failover::TravelMonitor& motion, Degrees position) {
+            motion.observe(position);
+            metrics.max_measured_displacement_deg = std::max(
+                metrics.max_measured_displacement_deg, motion.displacement());
+            metrics.max_cumulative_travel_deg = std::max(
+                metrics.max_cumulative_travel_deg, motion.travel());
+            if (motion.exceeded()) history.exceeded = true;
+            bounds.restrictTo(position - motion.remaining(), position + motion.remaining());
+        };
+        observe(history.low_movement, sample->low);
+        observe(history.high_movement, sample->high);
+        // A change in sensor ordering must not hide an excursion on the other board.
+        const auto excursion = std::max(sample->high - origin.low, origin.high - sample->low);
+        if (excursion > PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + failover::measurement_roundoff) {
+            history.exceeded = true;
+            metrics.max_measured_displacement_deg = std::max(
+                metrics.max_measured_displacement_deg, excursion);
+        }
+        for (size_t i = 0; i < actuators.size(); ++i) {
+            const auto& path = pending_feedback_[begin + i];
+            if (path.operational) {
+                observe(path_history_[begin + i].movement, path.feedback.actual_position);
+            }
+        }
+        if (history.exceeded) {
+            ++metrics.measured_violations;
+            metrics.all_steps_within_limit = false;
+            return {measured, (origin.low + origin.high) / 2.0, measured, true,
+                    "Physical failover travel exceeded"};
+        }
+        // Validate the final reading before releasing the fixed reference.
+        if (!transfer && history.window.canRelease(feedback.oldest, history.timestamp,
+                                                   !tracking.outsideTolerance())) {
+            history.origin.reset();
+            bounds = failover::CommandBounds(*sample);
+        }
+    }
+
+    for (const auto& actuator : actuators) {
+        const auto& config = actuator->getConfig();
+        bounds.restrictTo(config.min_position, config.max_position);
+    }
+    tracking.constrain(bounds);
+    const auto reference = history.origin.value_or(*sample);
+    const auto target = bounds.limit(requested);
+    if (!target) {
+        return {measured, (reference.low + reference.high) / 2.0, measured, true,
+                "No admissible actuator position"};
+    }
+    const Degrees limiting_position = *target > (reference.low + reference.high) / 2.0
+        ? reference.low : reference.high;
+    const auto requested_step = std::max(std::abs(requested - reference.low),
+                                         std::abs(requested - reference.high));
+    metrics.max_requested_step_deg = std::max(metrics.max_requested_step_deg, requested_step);
+    const bool constrained = *target != std::round(requested * kCommandScale) / kCommandScale;
+    if (constrained) {
+        ++metrics.constrained_commands;
+        metrics.max_excess_step_deg = std::max(metrics.max_excess_step_deg,
+            requested_step - PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG);
+    }
+    return {*target, limiting_position, measured, constrained};
 }
 
 // Quantize deflection angle to command resolution per PR-FCC-07
@@ -896,7 +1041,8 @@ Degrees ControlSurfaceActuatorManager::quantizeToResolution(Degrees deflection_d
 
 // Create actuator command from deflection angle
 ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
-    const SurfaceHistory& history,
+    Degrees position,
+    TimePoint previous_time,
     Degrees deflection_deg,
     TimePoint timestamp) {
     AP_REQUIREMENT_TRACE("FCC-ACT-2.4", "Convert deflection angle to quantized actuator command");
@@ -905,9 +1051,9 @@ ActuatorCommand ControlSurfaceActuatorManager::createActuatorCommand(
     ActuatorCommand command;
     command.timestamp = timestamp;
     command.position = quantizeToResolution(deflection_deg);
-    if (history.timestamp != TimePoint{} && timestamp > history.timestamp) {
-        const double dt = std::chrono::duration<double>(timestamp - history.timestamp).count();
-        command.rate = (command.position - history.position) / dt;
+    if (previous_time != TimePoint{} && timestamp > previous_time) {
+        const double dt = std::chrono::duration<double>(timestamp - previous_time).count();
+        command.rate = (command.position - position) / dt;
     }
     command.engage = true;
 
@@ -924,8 +1070,6 @@ StatusCode ControlSurfaceActuatorManager::sendCommandToActuator(
     if (permit && !permit->check()) return StatusCode::ERROR_TIMING_VIOLATION;
     auto& health = actuator_health_.at(path.actuator_id);
     const bool was_healthy = health == ActuatorHealth::HEALTHY;
-    path.feedback = ActuatorStatus{};
-    path.operational = readHealthyFeedback(actuator, path.feedback);
     health = path.operational ? ActuatorHealth::HEALTHY : ActuatorHealth::FAILED;
     const auto& config = actuator.getConfig();
     if (!std::isfinite(command.rate) || !std::isfinite(command.position) ||
@@ -967,13 +1111,34 @@ std::vector<ActuatorPathStatus> ControlSurfaceActuatorManager::inspectActuatorPa
     std::vector<ActuatorPathStatus> paths;
     paths.reserve(actuator_health_.size());
     for (const auto& [surface, actuators] : actuator_map_) {
+        const auto begin = paths.size();
+        const auto& history = delivery_history_.at(surface);
+        const bool transferring = history.origin || history.recovering || history.slewing;
+        failover::PositionAgreement agreement;
         for (const auto& actuator : actuators) {
             auto& path = paths.emplace_back();
             path.surface = surface;
             path.actuator_id = actuator->getConfig().actuator_id;
-            path.operational = readHealthyFeedback(*actuator, path.feedback);
+            try {
+                path.operational = readHealthyFeedback(*actuator, path.feedback);
+            } catch (...) {
+                path.operational = false;
+            }
+            if (path.operational && transferring) {
+                path.operational = path.feedback.timestamp >=
+                    std::chrono::steady_clock::now() - kTransferFeedbackPeriod;
+                if (path.operational) {
+                    agreement.add(path.feedback.actual_position, actuator->getConfig().position_tolerance);
+                }
+            }
             path.health = path.operational ? actuator_health_.at(path.actuator_id) : ActuatorHealth::FAILED;
-            path.commanded_position = delivery_history_.at(surface).position;
+            path.commanded_position = history.position;
+        }
+        if (agreement.disagrees() || history.disagreement || history.exceeded) {
+            for (size_t i = begin; i < paths.size(); ++i) {
+                paths[i].operational = false;
+                paths[i].health = ActuatorHealth::FAILED;
+            }
         }
     }
     return paths;
@@ -1202,7 +1367,14 @@ std::map<std::string, double> ControlSurfaceActuatorManager::TransmissionMetrics
         {"failover_transient_events", static_cast<double>(failover.failover_events)},
         {"failover_transient_surfaces_checked", static_cast<double>(failover.surfaces_checked)},
         {"failover_transient_commands_constrained", static_cast<double>(failover.constrained_commands)},
-        {"failover_transient_max_applied_step_deg", failover.max_applied_step_deg}
+        {"failover_transient_max_applied_step_deg", failover.max_applied_step_deg},
+        {"failover_max_measured_displacement_deg", failover.max_measured_displacement_deg},
+        {"failover_max_cumulative_travel_deg", failover.max_cumulative_travel_deg},
+        {"failover_max_tracking_error_deg", failover.max_tracking_error_deg},
+        {"failover_feedback_disagreements", static_cast<double>(failover.feedback_disagreements)},
+        {"failover_missing_measurements", static_cast<double>(failover.missing_measurements)},
+        {"failover_tracking_errors", static_cast<double>(failover.tracking_errors)},
+        {"failover_measured_violations", static_cast<double>(failover.measured_violations)}
     };
 }
 
@@ -1307,8 +1479,15 @@ std::string ControlSurfaceActuatorManager::getCertificationReport() const {
            << failover.max_applied_step_deg << " degrees\n";
     report << "Maximum Excess Step: " << std::fixed << std::setprecision(4)
            << failover.max_excess_step_deg << " degrees\n";
+    report << "Maximum Measured Displacement: " << failover.max_measured_displacement_deg << " degrees\n";
+    report << "Maximum Cumulative Travel: " << failover.max_cumulative_travel_deg << " degrees\n";
+    report << "Maximum Tracking Error: " << failover.max_tracking_error_deg << " degrees\n";
+    report << "Position Disagreements: " << failover.feedback_disagreements << "\n";
+    report << "Missing Measurements: " << failover.missing_measurements << "\n";
+    report << "Measured Violations: " << failover.measured_violations << "\n";
     const bool physical_failover_compliant =
         failover.all_steps_within_limit &&
+        failover.feedback_disagreements == 0 && failover.missing_measurements == 0 &&
         failover.max_applied_step_deg <=
             PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG + 1e-9;
     report << "Physical Failover Compliance Status: "
@@ -1394,6 +1573,15 @@ StatusCode ControlSurfaceActuatorManager::emergencyShutdown() {
         }
     }
 
+    // A measured excursion inhibits the surface until a complete shutdown.
+    // Reenabling it requires a new transfer from fresh physical feedback.
+    if (all_disabled) {
+        for (auto& [surface, history] : delivery_history_) {
+            history.origin.reset();
+            history.exceeded = false;
+            history.disagreement = false;
+        }
+    }
     clearFeedbackSnapshot();
     return all_disabled ? StatusCode::OK : StatusCode::ERROR_GENERAL;
 }

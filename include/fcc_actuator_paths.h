@@ -44,10 +44,11 @@ public:
                   TimePoint deadline) {
         Receipts receipts;
         std::array<bool, 2> submitted{};
+        const auto release = feedback_.begin(deadline, transfer || recovering[0] || recovering[1]);
         for (size_t i = 0; i < paths_.size(); ++i) {
             submitted[i] = paths_[i].submit({
                 frame, transfer || recovering[i], recovering[i] ? references_[1 - i] : std::nullopt,
-                permit, deadline});
+                permit, deadline, release});
         }
         // Both requests have already been issued. Wait against one absolute
         // deadline and collect only receipts belonging to this release.
@@ -75,6 +76,7 @@ private:
         std::optional<ControlSurfaceDeflections> reference;
         Permit permit;
         TimePoint deadline;
+        failover::FeedbackExchange::Release release;
     };
 
     class Path {
@@ -124,7 +126,7 @@ private:
             Receipt receipt;
             receipt.status = manager.trySendCommands(request.frame, request.transfer,
                 request.reference ? &*request.reference : nullptr, permitted,
-                &receipt.command_time, request.deadline);
+                &receipt.command_time, request.deadline, request.release);
             receipt.accepted_at = std::chrono::steady_clock::now();
             if (receipt.status == StatusCode::OK &&
                 (receipt.command_time < start || receipt.command_time > receipt.accepted_at ||
@@ -168,6 +170,7 @@ private:
         Receipt receipt_;
     };
 
+    failover::FeedbackExchange feedback_;
     std::array<Path, 2> paths_;
     std::array<std::optional<ControlSurfaceDeflections>, 2> references_;
 };

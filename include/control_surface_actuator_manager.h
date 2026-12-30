@@ -4,6 +4,7 @@
 #include "ap_types.h"
 #include "actuator_interface.h"
 #include "control_surface_mixer.h"
+#include "physical_failover.h"
 #include <memory>
 #include <map>
 #include <mutex>
@@ -75,8 +76,6 @@ struct AggregatedActuatorFeedback {
     AggregatedActuatorFeedback() : timestamp(std::chrono::steady_clock::now()) {}
 };
 
-constexpr double PHYSICAL_FAILOVER_TRANSIENT_LIMIT_DEG = 2.0;
-
 /**
  * @brief Resolution enforcement statistics for certification
  */
@@ -101,16 +100,17 @@ struct PhysicalFailoverTransientMetrics {
     double max_requested_step_deg = 0.0;
     double max_applied_step_deg = 0.0;
     double max_excess_step_deg = 0.0;
+    size_t feedback_disagreements = 0;
+    size_t missing_measurements = 0;
+    size_t tracking_errors = 0;
+    size_t measured_violations = 0;
+    Degrees max_tracking_error_deg = 0.0;
+    Degrees max_measured_displacement_deg = 0.0;
+    Degrees max_cumulative_travel_deg = 0.0;
     bool all_steps_within_limit = true;
 
     void reset() {
-        failover_events = 0;
-        surfaces_checked = 0;
-        constrained_commands = 0;
-        max_requested_step_deg = 0.0;
-        max_applied_step_deg = 0.0;
-        max_excess_step_deg = 0.0;
-        all_steps_within_limit = true;
+        *this = {};
     }
 };
 
@@ -222,7 +222,7 @@ public:
     bool tryGetLastAcceptedDeflections(std::optional<ControlSurfaceDeflections>& result,
                                        TimePoint deadline) const;
 
-    // Includes partial deliveries for limiting the next transfer of authority only.
+    // Includes partial deliveries for tracking error and rate calculations.
     std::optional<ControlSurfaceDeflections> getFailoverReference() const;
 
     // Borrow the predicate only for this call. A revoked command cannot resume mid frame.
@@ -232,11 +232,12 @@ public:
                                const ControlSurfaceDeflections* last_accepted,
                                const Permit& permit,
                                TimePoint* accepted_command_time = nullptr,
-                               TimePoint deadline = TimePoint::max()) {
+                               TimePoint deadline = TimePoint::max(),
+                               failover::FeedbackExchange::Release release = {}) {
         if (accepted_command_time) *accepted_command_time = TimePoint{};
         SendPermit guard{&permit, [](const void* context) {
             return static_cast<bool>((*static_cast<const Permit*>(context))());
-        }, accepted_command_time, deadline};
+        }, accepted_command_time, deadline, release};
         return sendCommandsInternal(deflections, failover, last_accepted, &guard);
     }
 
@@ -350,6 +351,26 @@ private:
         Degrees position = 0.0;
         TimePoint timestamp{};
         bool recovering = false;
+        bool slewing = false;
+        std::optional<failover::PositionRange> origin;
+        failover::TransferWindow window;
+        bool exceeded = false;
+        bool disagreement = false;
+        failover::TravelMonitor low_movement;
+        failover::TravelMonitor high_movement;
+    };
+
+    struct PathHistory {
+        TimePoint sample_time{};
+        failover::TravelMonitor movement;
+    };
+
+    struct SurfaceDecision {
+        Degrees target;
+        Degrees reference;
+        Degrees measured;
+        bool constrained = false;
+        const char* fault = nullptr;
     };
 
     struct SendPermit {
@@ -357,6 +378,7 @@ private:
         bool (*predicate)(const void*);
         TimePoint* accepted_command_time;
         TimePoint deadline;
+        failover::FeedbackExchange::Release release;
         bool revoked = false;
 
         bool check() {
@@ -376,20 +398,25 @@ private:
                                     const ControlSurfaceDeflections* last_accepted = nullptr,
                                     SendPermit* permit = nullptr);
 
-    Degrees limitFailoverDeflection(Degrees requested_deflection,
-                                    Degrees reference_position,
-                                    bool& constrained);
+    using SurfaceActuators = std::vector<std::shared_ptr<ActuatorInterface>>;
+    SurfaceDecision limitFailoverDeflection(
+        SurfaceHistory& history, const SurfaceActuators& actuators,
+        size_t begin, Degrees requested, TimePoint command_start,
+        bool transfer, Degrees previous, TimePoint previous_time,
+        const failover::SurfaceFeedback& feedback);
 
     /**
      * @brief Convert surface deflection angle to actuator command
-     * @param history Accepted reference for this surface
+     * @param position Rate reference for this surface
+     * @param previous_time Time of the prior command
      * @param deflection_deg Deflection angle in degrees
      * @param timestamp Common time of the command frame
      * @return Actuator command structure
      *
      * PR-FCC-07: Commands are quantized to 0.1 degree resolution
      */
-    ActuatorCommand createActuatorCommand(const SurfaceHistory& history,
+    ActuatorCommand createActuatorCommand(Degrees position,
+                                         TimePoint previous_time,
                                          Degrees deflection_deg,
                                          TimePoint timestamp);
 
@@ -432,11 +459,13 @@ private:
     ActuatorConfig getDefaultActuatorConfig(ControlSurfaceType type) const;
 
     // Actuator bindings
-    std::map<ControlSurfaceType, std::vector<std::shared_ptr<ActuatorInterface>>> actuator_map_;
+    std::map<ControlSurfaceType, SurfaceActuators> actuator_map_;
 
     mutable std::mutex topology_mutex_;
     mutable std::mutex operation_mutex_;
     std::map<ControlSurfaceType, SurfaceHistory> delivery_history_;
+    std::vector<PathHistory> path_history_;
+    failover::FeedbackFrame measurements_{};
     std::vector<ExtendedActuatorCommand> pending_commands_;
     std::vector<ActuatorPathStatus> pending_feedback_;
 
