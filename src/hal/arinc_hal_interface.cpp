@@ -85,15 +85,25 @@ public:
         tx_message_count_++;
         
         if (loopback_enabled_) {
-            rx_buffer_.push_back(word);
+            const auto timestamp = std::chrono::steady_clock::now();
+            rx_buffer_.push_back(RxEntry{word, timestamp});
             rx_message_count_++;
-            last_rx_timestamp_ = std::chrono::steady_clock::now();
+            last_rx_timestamp_ = timestamp;
         }
         
         return HALResult::SUCCESS;
     }
     
     HALResult read_word(uint32_t& word) override {
+        std::chrono::steady_clock::time_point timestamp;
+        RxTimestampQuality quality;
+        return read_timestamped_word(word, timestamp, quality);
+    }
+
+    HALResult read_timestamped_word(
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality) override {
         if (!rx_enabled_) {
             return HALResult::ERROR_NOT_INITIALIZED;
         }
@@ -102,13 +112,12 @@ public:
             return HALResult::ERROR_TIMEOUT;
         }
         
-        word = rx_buffer_.front();
+        const auto received = rx_buffer_.front();
         rx_buffer_.erase(rx_buffer_.begin());
-        
-        if (config_.enable_parity_check) {
-            
-        }
-        
+        word = received.word;
+        timestamp = received.timestamp;
+        quality = RxTimestampQuality::HARDWARE_CAPTURE;
+        last_rx_timestamp_ = received.timestamp;
         return HALResult::SUCCESS;
     }
     
@@ -177,6 +186,11 @@ public:
     }
     
 private:
+    struct RxEntry {
+        uint32_t word;
+        std::chrono::steady_clock::time_point timestamp;
+    };
+
     bool tx_buffer_full() const {
         return tx_buffer_.size() >= config_.tx_buffer_size;
     }
@@ -189,7 +203,7 @@ private:
     uint32_t tx_message_count_{0};
     uint32_t rx_message_count_{0};
     std::vector<uint32_t> tx_buffer_;
-    std::vector<uint32_t> rx_buffer_;
+    std::vector<RxEntry> rx_buffer_;
     std::set<uint8_t> label_filters_;
     std::chrono::steady_clock::time_point last_rx_timestamp_;
 };

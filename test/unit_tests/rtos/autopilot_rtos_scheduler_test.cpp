@@ -571,8 +571,10 @@ TEST_F(AutopilotRTOSSchedulerTest, AnchorsControlToAcquisitionAndClearsItOnRemov
         Clock::now() - acquisition).count();
     execute();
     EXPECT_LT(fusion, 20U);
-    // The first release is at 27 ms, less any time spent registering.
-    const auto registration_ms = (25U - fusion) % 20U;
+    // The 22 word frame takes 7.92 ms. With a 22 ms old acquisition,
+    // the next fusion release is at 28 ms, less any registration time.
+    constexpr uint32_t until_fusion_ms = 28U - 22U;
+    const auto registration_ms = (20U + until_fusion_ms - fusion) % 20U;
     EXPECT_LE(22U + registration_ms, static_cast<uint64_t>(elapsed));
     EXPECT_EQ(control, (fusion + 10U) % 20U);
     ASSERT_TRUE(scheduler.unregisterTaskFunction("data_fusion"));

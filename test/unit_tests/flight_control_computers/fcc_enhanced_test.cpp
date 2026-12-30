@@ -69,7 +69,7 @@ protected:
     void deliverSample(FCCTimingValidation::FCCTimingBreakdown& result) {
         test_sensor_data_.timestamp = steady_clock::now();
         ASSERT_EQ(fcc_->updateSensorData(test_sensor_data_), StatusCode::OK);
-        // Wait for this sample. A later cycle without new data has no new latency.
+        // Wait for an accepted delivery measured from this sample.
         const auto deadline = test_sensor_data_.timestamp + milliseconds(100);
         do {
             result = FCCTimingValidation::getLatestBreakdown();

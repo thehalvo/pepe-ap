@@ -3,6 +3,7 @@
 // Requirement References: IR-FCC-01, IR-SIF-01, IR-SIF-02, IR-AFDM-04, PR-FCC-01, PR-SIF-01
 
 #include "../../include/hal/arinc429_hardware_drivers.h"
+#include "arinc429_rx_timestamp.h"
 #include <cstring>
 #include <thread>
 #include <algorithm>
@@ -21,6 +22,22 @@ namespace timing {
     constexpr std::chrono::microseconds BIT_TEST_TIMEOUT{10000};
     constexpr std::chrono::microseconds REGISTER_WRITE_DELAY{1};
     constexpr uint32_t MAX_RETRY_COUNT = 3;
+}
+
+namespace {
+bool is_valid_rx_status(uint32_t status) {
+    return status != 0xFFFFFFFFU;
+}
+
+void observe_empty_fifo_status(
+    uint32_t status,
+    uint32_t empty_mask,
+    std::chrono::steady_clock::time_point observation_time,
+    std::optional<std::chrono::steady_clock::time_point>& empty_bound) {
+    if (is_valid_rx_status(status) && (status & empty_mask)) {
+        empty_bound = observation_time;
+    }
+}
 }
 
 // Compliance logging helper
@@ -80,8 +97,13 @@ HALResult HoltHI3593Driver::initialize(const HardwareConfig& config) {
     if (initialized_.load()) {
         return HALResult::ERROR_ALREADY_INITIALIZED;
     }
+    if (config.synchronized_rx_timestamps) {
+        return HALResult::ERROR_NOT_SUPPORTED;
+    }
 
     config_ = config;
+    rx_empty_bounds_.fill(std::nullopt);
+    last_rx_timestamp_ = std::chrono::steady_clock::time_point{};
 
     // Perform hardware reset
     write_register(hi3593::REG_CONTROL, hi3593::CTRL_RESET);
@@ -150,6 +172,8 @@ HALResult HoltHI3593Driver::shutdown() {
     // Put device in reset state
     write_register(hi3593::REG_CONTROL, hi3593::CTRL_RESET);
 
+    rx_empty_bounds_.fill(std::nullopt);
+    last_rx_timestamp_ = std::chrono::steady_clock::time_point{};
     initialized_.store(false);
     log_compliance_event("HI-3593", "Shutdown complete");
 
@@ -165,6 +189,8 @@ HALResult HoltHI3593Driver::reset() {
 
     bool was_tx_enabled = tx_enabled_.load();
     bool was_rx_enabled = rx_enabled_.load();
+    rx_empty_bounds_.fill(std::nullopt);
+    last_rx_timestamp_ = std::chrono::steady_clock::time_point{};
 
     // Perform hardware reset
     write_register(hi3593::REG_CONTROL, hi3593::CTRL_RESET);
@@ -188,6 +214,16 @@ HALResult HoltHI3593Driver::reset() {
     }
     if (was_rx_enabled) {
         control |= hi3593::CTRL_RX1_ENABLE | hi3593::CTRL_RX2_ENABLE;
+        const auto empty_observation_time = std::chrono::steady_clock::now();
+        const uint32_t status = read_register(hi3593::REG_STATUS);
+        if (!is_valid_rx_status(status)) {
+            rx_enabled_.store(false);
+            return HALResult::ERROR_HARDWARE_FAULT;
+        }
+        observe_empty_fifo_status(status, hi3593::STATUS_RX1_FIFO_EMPTY,
+                                  empty_observation_time, rx_empty_bounds_[0]);
+        observe_empty_fifo_status(status, hi3593::STATUS_RX2_FIFO_EMPTY,
+                                  empty_observation_time, rx_empty_bounds_[1]);
     }
     write_register(hi3593::REG_CONTROL, control);
     tx_enabled_.store(was_tx_enabled);
@@ -204,6 +240,9 @@ HALResult HoltHI3593Driver::configure_transceiver(const HardwareConfig& config) 
 
     if (!initialized_.load()) {
         return HALResult::ERROR_NOT_INITIALIZED;
+    }
+    if (config.synchronized_rx_timestamps) {
+        return HALResult::ERROR_NOT_SUPPORTED;
     }
 
     config_ = config;
@@ -284,6 +323,17 @@ HALResult HoltHI3593Driver::enable_receiver() {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto empty_observation_time = std::chrono::steady_clock::now();
+    const uint32_t status = read_register(hi3593::REG_STATUS);
+    if (!is_valid_rx_status(status)) {
+        rx_enabled_.store(false);
+        rx_empty_bounds_.fill(std::nullopt);
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+    observe_empty_fifo_status(status, hi3593::STATUS_RX1_FIFO_EMPTY,
+                              empty_observation_time, rx_empty_bounds_[0]);
+    observe_empty_fifo_status(status, hi3593::STATUS_RX2_FIFO_EMPTY,
+                              empty_observation_time, rx_empty_bounds_[1]);
     uint32_t control = read_register(hi3593::REG_CONTROL);
     control |= hi3593::CTRL_RX1_ENABLE | hi3593::CTRL_RX2_ENABLE;
     write_register(hi3593::REG_CONTROL, control);
@@ -303,6 +353,8 @@ HALResult HoltHI3593Driver::disable_receiver() {
     control &= ~(hi3593::CTRL_RX1_ENABLE | hi3593::CTRL_RX2_ENABLE);
     write_register(hi3593::REG_CONTROL, control);
     rx_enabled_.store(false);
+    rx_empty_bounds_.fill(std::nullopt);
+    last_rx_timestamp_ = std::chrono::steady_clock::time_point{};
 
     log_compliance_event("HI-3593", "Receivers disabled");
     return HALResult::SUCCESS;
@@ -335,6 +387,15 @@ HALResult HoltHI3593Driver::write_word(uint32_t word) {
 }
 
 HALResult HoltHI3593Driver::read_word(uint32_t& word) {
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality;
+    return read_timestamped_word(word, timestamp, quality);
+}
+
+HALResult HoltHI3593Driver::read_timestamped_word(
+    uint32_t& word,
+    std::chrono::steady_clock::time_point& timestamp,
+    RxTimestampQuality& quality) {
     if (!initialized_.load()) {
         return HALResult::ERROR_NOT_INITIALIZED;
     }
@@ -344,11 +405,13 @@ HALResult HoltHI3593Driver::read_word(uint32_t& word) {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-
-    // Check if data is available on either receiver
+    const auto empty_observation_time = std::chrono::steady_clock::now();
     uint32_t status = read_register(hi3593::REG_STATUS);
-
-    // Check for errors first
+    if (!is_valid_rx_status(status)) {
+        rx_empty_bounds_.fill(std::nullopt);
+        last_rx_timestamp_ = {};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
     if (status & hi3593::STATUS_PARITY_ERROR) {
         diagnostics_.parity_errors++;
         update_diagnostics_on_error(status);
@@ -362,24 +425,19 @@ HALResult HoltHI3593Driver::read_word(uint32_t& word) {
         update_diagnostics_on_error(status);
     }
 
-    // Try receiver 1 first
+    observe_empty_fifo_status(status, hi3593::STATUS_RX1_FIFO_EMPTY,
+                              empty_observation_time, rx_empty_bounds_[0]);
+    observe_empty_fifo_status(status, hi3593::STATUS_RX2_FIFO_EMPTY,
+                              empty_observation_time, rx_empty_bounds_[1]);
+
     if (!(status & hi3593::STATUS_RX1_FIFO_EMPTY)) {
-        word = read_register(hi3593::REG_RX1_DATA);
-        diagnostics_.total_words_received++;
-        last_rx_timestamp_ = std::chrono::steady_clock::now();
-        diagnostics_.last_reception = last_rx_timestamp_;
-        return HALResult::SUCCESS;
+        return read_timestamped_word_from_channel_locked(
+            0, status, empty_observation_time, word, timestamp, quality);
     }
-
-    // Try receiver 2
     if (!(status & hi3593::STATUS_RX2_FIFO_EMPTY)) {
-        word = read_register(hi3593::REG_RX2_DATA);
-        diagnostics_.total_words_received++;
-        last_rx_timestamp_ = std::chrono::steady_clock::now();
-        diagnostics_.last_reception = last_rx_timestamp_;
-        return HALResult::SUCCESS;
+        return read_timestamped_word_from_channel_locked(
+            1, status, empty_observation_time, word, timestamp, quality);
     }
-
     return HALResult::ERROR_TIMEOUT;
 }
 
@@ -548,6 +606,7 @@ HALResult HoltHI3593Driver::perform_bit_test() {
 }
 
 HALResult HoltHI3593Driver::get_rx_timestamp(std::chrono::microseconds& timestamp) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
         last_rx_timestamp_.time_since_epoch());
     return HALResult::SUCCESS;
@@ -559,6 +618,16 @@ HALResult HoltHI3593Driver::get_signal_quality(float& quality_percent) const {
 }
 
 HALResult HoltHI3593Driver::read_word_from_channel(uint32_t channel, uint32_t& word) {
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality;
+    return read_timestamped_word_from_channel(channel, word, timestamp, quality);
+}
+
+HALResult HoltHI3593Driver::read_timestamped_word_from_channel(
+    uint32_t channel,
+    uint32_t& word,
+    std::chrono::steady_clock::time_point& timestamp,
+    RxTimestampQuality& quality) {
     if (!initialized_.load()) {
         return HALResult::ERROR_NOT_INITIALIZED;
     }
@@ -568,20 +637,57 @@ HALResult HoltHI3593Driver::read_word_from_channel(uint32_t channel, uint32_t& w
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-
+    const auto empty_observation_time = std::chrono::steady_clock::now();
     uint32_t status = read_register(hi3593::REG_STATUS);
-    uint32_t empty_mask = channel == 0 ? hi3593::STATUS_RX1_FIFO_EMPTY : hi3593::STATUS_RX2_FIFO_EMPTY;
+    return read_timestamped_word_from_channel_locked(
+        channel, status, empty_observation_time, word, timestamp, quality);
+}
 
+HALResult HoltHI3593Driver::read_timestamped_word_from_channel_locked(
+    uint32_t channel,
+    uint32_t status,
+    std::chrono::steady_clock::time_point empty_observation_time,
+    uint32_t& word,
+    std::chrono::steady_clock::time_point& timestamp,
+    RxTimestampQuality& quality) {
+    const uint32_t empty_mask = channel == 0 ?
+        hi3593::STATUS_RX1_FIFO_EMPTY : hi3593::STATUS_RX2_FIFO_EMPTY;
+    if (!is_valid_rx_status(status)) {
+        rx_empty_bounds_.fill(std::nullopt);
+        last_rx_timestamp_ = {};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
     if (status & empty_mask) {
+        observe_empty_fifo_status(
+            status, empty_mask, empty_observation_time, rx_empty_bounds_[channel]);
         return HALResult::ERROR_TIMEOUT;
     }
 
-    uint32_t reg = channel == 0 ? hi3593::REG_RX1_DATA : hi3593::REG_RX2_DATA;
-    word = read_register(reg);
+    const auto acquired_at = rx_empty_bounds_[channel];
+    const uint32_t data_register = channel == 0 ?
+        hi3593::REG_RX1_DATA : hi3593::REG_RX2_DATA;
+    const uint32_t received_word = read_register(data_register);
     diagnostics_.total_words_received++;
-    last_rx_timestamp_ = std::chrono::steady_clock::now();
-    diagnostics_.last_reception = last_rx_timestamp_;
 
+    const auto post_read_observation_time = std::chrono::steady_clock::now();
+    const uint32_t post_read_status = read_register(hi3593::REG_STATUS);
+    observe_empty_fifo_status(
+        post_read_status, empty_mask, post_read_observation_time, rx_empty_bounds_[channel]);
+    if (!is_valid_rx_status(post_read_status)) {
+        rx_empty_bounds_.fill(std::nullopt);
+        last_rx_timestamp_ = {};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+
+    if (!acquired_at) {
+        return HALResult::TIMING_ERROR;
+    }
+
+    word = received_word;
+    timestamp = *acquired_at;
+    quality = RxTimestampQuality::CONSERVATIVE_FIFO_BOUND;
+    last_rx_timestamp_ = *acquired_at;
+    diagnostics_.last_reception = *acquired_at;
     return HALResult::SUCCESS;
 }
 
@@ -748,6 +854,8 @@ HALResult HoltHI3598Driver::initialize(const HardwareConfig& config) {
     }
 
     config_ = config;
+    channel_empty_bounds_.fill(std::nullopt);
+    channel_timestamps_.fill(std::chrono::steady_clock::time_point{});
 
     // Perform hardware reset
     write_register(hi3598::REG_CONTROL, hi3598::CTRL_RESET);
@@ -803,6 +911,8 @@ HALResult HoltHI3598Driver::shutdown() {
     write_register(hi3598::REG_INTERRUPT_ENABLE, 0);
     write_register(hi3598::REG_CONTROL, hi3598::CTRL_RESET);
 
+    channel_empty_bounds_.fill(std::nullopt);
+    channel_timestamps_.fill(std::chrono::steady_clock::time_point{});
     initialized_.store(false);
     log_compliance_event("HI-3598", "Shutdown complete");
 
@@ -821,6 +931,8 @@ HALResult HoltHI3598Driver::reset() {
     for (uint32_t ch = 0; ch < hi3598::NUM_CHANNELS; ++ch) {
         was_enabled[ch] = channel_enabled_[ch].load();
     }
+    channel_empty_bounds_.fill(std::nullopt);
+    channel_timestamps_.fill(std::chrono::steady_clock::time_point{});
 
     // Reset hardware
     write_register(hi3598::REG_CONTROL, hi3598::CTRL_RESET);
@@ -848,6 +960,21 @@ HALResult HoltHI3598Driver::reset() {
     }
 
     // Re-enable channels
+    const auto empty_observation_time = std::chrono::steady_clock::now();
+    const uint32_t status = read_register(hi3598::REG_STATUS);
+    if (!is_valid_rx_status(status)) {
+        for (auto& enabled : channel_enabled_) {
+            enabled.store(false);
+        }
+        channel_empty_bounds_.fill(std::nullopt);
+        channel_timestamps_.fill(std::chrono::steady_clock::time_point{});
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+    for (uint32_t ch = 0; ch < hi3598::NUM_CHANNELS; ++ch) {
+        observe_empty_fifo_status(status, 1U << (ch + 8),
+                                  empty_observation_time, channel_empty_bounds_[ch]);
+    }
+
     uint32_t current_control = read_register(hi3598::REG_CONTROL);
     current_control |= channel_enable_mask;
     write_register(hi3598::REG_CONTROL, current_control);
@@ -920,6 +1047,20 @@ HALResult HoltHI3598Driver::enable_receiver() {
 
     // Enable all channels
     std::lock_guard<std::mutex> lock(mutex_);
+    const auto empty_observation_time = std::chrono::steady_clock::now();
+    const uint32_t status = read_register(hi3598::REG_STATUS);
+    if (!is_valid_rx_status(status)) {
+        for (auto& enabled : channel_enabled_) {
+            enabled.store(false);
+        }
+        channel_empty_bounds_.fill(std::nullopt);
+        channel_timestamps_.fill(std::chrono::steady_clock::time_point{});
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+    for (uint32_t channel = 0; channel < hi3598::NUM_CHANNELS; ++channel) {
+        observe_empty_fifo_status(status, 1U << (channel + 8),
+                                  empty_observation_time, channel_empty_bounds_[channel]);
+    }
     uint32_t control = read_register(hi3598::REG_CONTROL);
     control |= hi3598::CTRL_ENABLE_ALL;
     write_register(hi3598::REG_CONTROL, control);
@@ -945,6 +1086,8 @@ HALResult HoltHI3598Driver::disable_receiver() {
     for (auto& enabled : channel_enabled_) {
         enabled.store(false);
     }
+    channel_empty_bounds_.fill(std::nullopt);
+    channel_timestamps_.fill(std::chrono::steady_clock::time_point{});
 
     log_compliance_event("HI-3598", "All receivers disabled");
     return HALResult::SUCCESS;
@@ -956,8 +1099,16 @@ HALResult HoltHI3598Driver::write_word(uint32_t word) {
 }
 
 HALResult HoltHI3598Driver::read_word(uint32_t& word) {
-    // Read from currently selected channel
-    return read_word_from_channel(active_channel_, word);
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality;
+    return read_timestamped_word(word, timestamp, quality);
+}
+
+HALResult HoltHI3598Driver::read_timestamped_word(
+    uint32_t& word,
+    std::chrono::steady_clock::time_point& timestamp,
+    RxTimestampQuality& quality) {
+    return read_timestamped_word_from_channel(active_channel_, word, timestamp, quality);
 }
 
 bool HoltHI3598Driver::is_data_available() const {
@@ -1033,6 +1184,7 @@ HALResult HoltHI3598Driver::perform_bit_test() {
 }
 
 HALResult HoltHI3598Driver::get_rx_timestamp(std::chrono::microseconds& timestamp) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
         channel_timestamps_[active_channel_].time_since_epoch());
     return HALResult::SUCCESS;
@@ -1044,6 +1196,16 @@ HALResult HoltHI3598Driver::get_signal_quality(float& quality_percent) const {
 }
 
 HALResult HoltHI3598Driver::read_word_from_channel(uint32_t channel, uint32_t& word) {
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality;
+    return read_timestamped_word_from_channel(channel, word, timestamp, quality);
+}
+
+HALResult HoltHI3598Driver::read_timestamped_word_from_channel(
+    uint32_t channel,
+    uint32_t& word,
+    std::chrono::steady_clock::time_point& timestamp,
+    RxTimestampQuality& quality) {
     if (!initialized_.load()) {
         return HALResult::ERROR_NOT_INITIALIZED;
     }
@@ -1057,27 +1219,60 @@ HALResult HoltHI3598Driver::read_word_from_channel(uint32_t channel, uint32_t& w
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-
-    uint32_t status = read_register(hi3598::REG_STATUS);
-    uint32_t channel_ready_mask = (1U << channel);
-    uint32_t channel_empty_mask = (1U << (channel + 8));
-
-    if (!(status & channel_ready_mask) || (status & channel_empty_mask)) {
+    const auto empty_observation_time = std::chrono::steady_clock::now();
+    const uint32_t status = read_register(hi3598::REG_STATUS);
+    if (!is_valid_rx_status(status)) {
+        channel_empty_bounds_[channel].reset();
+        channel_timestamps_[channel] = std::chrono::steady_clock::time_point{};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+    const uint32_t channel_ready_mask = 1U << channel;
+    const uint32_t channel_empty_mask = 1U << (channel + 8);
+    if (status & channel_empty_mask) {
+        observe_empty_fifo_status(
+            status, channel_empty_mask, empty_observation_time, channel_empty_bounds_[channel]);
+        return HALResult::ERROR_TIMEOUT;
+    }
+    if (!(status & channel_ready_mask)) {
         return HALResult::ERROR_TIMEOUT;
     }
 
-    // Check for channel errors
-    uint32_t channel_error_mask = (1U << (channel + 16));
+    const uint32_t channel_error_mask = 1U << (channel + 16);
     if (status & channel_error_mask) {
         diagnostics_.parity_errors++;
     }
 
-    // Read data from channel
-    word = read_register(get_channel_data_register(channel));
-    diagnostics_.total_words_received++;
-    channel_timestamps_[channel] = std::chrono::steady_clock::now();
-    diagnostics_.last_reception = channel_timestamps_[channel];
+    auto acquired_at = channel_empty_bounds_[channel];
+    if (acquired_at && config_.synchronized_rx_timestamps) {
+        const uint32_t capture = read_register(hi3598::REG_TIMESTAMP_BASE + channel * hi3598::CHANNEL_OFFSET);
+        acquired_at = arinc429_detail::expand_rx_timestamp(
+            capture, *acquired_at, std::chrono::steady_clock::now());
+    }
 
+    const uint32_t received_word = read_register(get_channel_data_register(channel));
+    diagnostics_.total_words_received++;
+
+    const auto post_read_observation_time = std::chrono::steady_clock::now();
+    const uint32_t post_read_status = read_register(hi3598::REG_STATUS);
+    observe_empty_fifo_status(
+        post_read_status, channel_empty_mask, post_read_observation_time,
+        channel_empty_bounds_[channel]);
+    if (!is_valid_rx_status(post_read_status)) {
+        channel_empty_bounds_[channel].reset();
+        channel_timestamps_[channel] = {};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+
+    if (!acquired_at) {
+        return HALResult::TIMING_ERROR;
+    }
+
+    word = received_word;
+    timestamp = *acquired_at;
+    quality = config_.synchronized_rx_timestamps ?
+        RxTimestampQuality::HARDWARE_CAPTURE : RxTimestampQuality::CONSERVATIVE_FIFO_BOUND;
+    channel_timestamps_[channel] = *acquired_at;
+    diagnostics_.last_reception = *acquired_at;
     return HALResult::SUCCESS;
 }
 
@@ -1091,6 +1286,17 @@ HALResult HoltHI3598Driver::enable_channel(uint32_t channel) {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto empty_observation_time = std::chrono::steady_clock::now();
+    const uint32_t status = read_register(hi3598::REG_STATUS);
+    if (!is_valid_rx_status(status)) {
+        channel_enabled_[channel].store(false);
+        channel_empty_bounds_[channel].reset();
+        channel_timestamps_[channel] = std::chrono::steady_clock::time_point{};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+    observe_empty_fifo_status(status, 1U << (channel + 8),
+                              empty_observation_time, channel_empty_bounds_[channel]);
 
     uint32_t control = read_register(hi3598::REG_CONTROL);
     control |= (1U << channel);
@@ -1115,6 +1321,8 @@ HALResult HoltHI3598Driver::disable_channel(uint32_t channel) {
     control &= ~(1U << channel);
     write_register(hi3598::REG_CONTROL, control);
     channel_enabled_[channel].store(false);
+    channel_empty_bounds_[channel].reset();
+    channel_timestamps_[channel] = std::chrono::steady_clock::time_point{};
 
     return HALResult::SUCCESS;
 }
@@ -1173,6 +1381,7 @@ HALResult HoltHI3598Driver::get_channel_timestamp(uint32_t channel,
         return HALResult::ERROR_INVALID_PARAMETER;
     }
 
+    std::lock_guard<std::mutex> lock(mutex_);
     timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
         channel_timestamps_[channel].time_since_epoch());
     return HALResult::SUCCESS;
@@ -1246,6 +1455,11 @@ HALResult DDCBU65170Driver::initialize(const HardwareConfig& config) {
     }
 
     config_ = config;
+    rx_empty_bounds_.fill(std::nullopt);
+    rx_timestamps_.fill(std::chrono::steady_clock::time_point{});
+    for (auto& enabled : rx_channel_enabled_) {
+        enabled.store(false);
+    }
 
     // Master reset
     write_register(bu65170::REG_GLOBAL_CONTROL, bu65170::GCTRL_MASTER_RESET);
@@ -1327,6 +1541,8 @@ HALResult DDCBU65170Driver::shutdown() {
     // Master reset
     write_register(bu65170::REG_GLOBAL_CONTROL, bu65170::GCTRL_MASTER_RESET);
 
+    rx_empty_bounds_.fill(std::nullopt);
+    rx_timestamps_.fill(std::chrono::steady_clock::time_point{});
     initialized_.store(false);
     log_compliance_event("BU-65170", "Shutdown complete");
 
@@ -1350,6 +1566,11 @@ HALResult DDCBU65170Driver::reset() {
     for (uint32_t ch = 0; ch < bu65170::NUM_RX_CHANNELS; ++ch) {
         rx_was_enabled[ch] = rx_channel_enabled_[ch].load();
     }
+    rx_empty_bounds_.fill(std::nullopt);
+    rx_timestamps_.fill(std::chrono::steady_clock::time_point{});
+    for (auto& enabled : rx_channel_enabled_) {
+        enabled.store(false);
+    }
 
     // Master reset
     write_register(bu65170::REG_GLOBAL_CONTROL, bu65170::GCTRL_MASTER_RESET);
@@ -1370,6 +1591,14 @@ HALResult DDCBU65170Driver::reset() {
 
     configure_bit_timing(true);
 
+    for (uint32_t ch = 0; ch < bu65170::NUM_RX_CHANNELS; ++ch) {
+        const uint32_t rx_base = get_rx_channel_base(ch);
+        write_register(rx_base + bu65170::REG_RX_CONTROL, bu65170::RXCTRL_FIFO_CLEAR);
+        std::this_thread::sleep_for(timing::REGISTER_WRITE_DELAY);
+        write_register(rx_base + bu65170::REG_RX_CONTROL,
+                       bu65170::RXCTRL_TIMESTAMP | bu65170::RXCTRL_LABEL_FILTER);
+    }
+
     // Restore channel states
     for (uint32_t ch = 0; ch < bu65170::NUM_TX_CHANNELS; ++ch) {
         if (tx_was_enabled[ch]) {
@@ -1378,8 +1607,17 @@ HALResult DDCBU65170Driver::reset() {
     }
     for (uint32_t ch = 0; ch < bu65170::NUM_RX_CHANNELS; ++ch) {
         if (rx_was_enabled[ch]) {
-            enable_rx_channel(ch);
+            const auto enable_result = enable_rx_channel_locked(ch);
+            if (enable_result != HALResult::SUCCESS) {
+                return enable_result;
+            }
         }
+    }
+    if (std::any_of(rx_was_enabled.begin(), rx_was_enabled.end(), [](bool enabled) {
+            return enabled;
+        })) {
+        global_ctrl |= bu65170::GCTRL_RX_ENABLE;
+        write_register(bu65170::REG_GLOBAL_CONTROL, global_ctrl);
     }
 
     diagnostics_.reset();
@@ -1480,12 +1718,16 @@ HALResult DDCBU65170Driver::enable_receiver() {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
+    auto result = enable_rx_channel_locked(active_rx_channel_);
+    if (result != HALResult::SUCCESS) {
+        return result;
+    }
+
     uint32_t global_ctrl = read_register(bu65170::REG_GLOBAL_CONTROL);
     global_ctrl |= bu65170::GCTRL_RX_ENABLE;
     write_register(bu65170::REG_GLOBAL_CONTROL, global_ctrl);
 
-    // Enable primary RX channel
-    return enable_rx_channel(active_rx_channel_);
+    return HALResult::SUCCESS;
 }
 
 HALResult DDCBU65170Driver::disable_receiver() {
@@ -1503,6 +1745,8 @@ HALResult DDCBU65170Driver::disable_receiver() {
         write_register(rx_base + bu65170::REG_RX_CONTROL, ctrl);
         rx_channel_enabled_[ch].store(false);
     }
+    rx_empty_bounds_.fill(std::nullopt);
+    rx_timestamps_.fill(std::chrono::steady_clock::time_point{});
 
     uint32_t global_ctrl = read_register(bu65170::REG_GLOBAL_CONTROL);
     global_ctrl &= ~bu65170::GCTRL_RX_ENABLE;
@@ -1517,7 +1761,16 @@ HALResult DDCBU65170Driver::write_word(uint32_t word) {
 }
 
 HALResult DDCBU65170Driver::read_word(uint32_t& word) {
-    return read_word_from_channel(active_rx_channel_, word);
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality;
+    return read_timestamped_word(word, timestamp, quality);
+}
+
+HALResult DDCBU65170Driver::read_timestamped_word(
+    uint32_t& word,
+    std::chrono::steady_clock::time_point& timestamp,
+    RxTimestampQuality& quality) {
+    return read_timestamped_word_from_channel(active_rx_channel_, word, timestamp, quality);
 }
 
 bool DDCBU65170Driver::is_data_available() const {
@@ -1623,6 +1876,7 @@ HALResult DDCBU65170Driver::perform_bit_test() {
 }
 
 HALResult DDCBU65170Driver::get_rx_timestamp(std::chrono::microseconds& timestamp) const {
+    std::lock_guard<std::mutex> lock(mutex_);
     timestamp = std::chrono::duration_cast<std::chrono::microseconds>(
         rx_timestamps_[active_rx_channel_].time_since_epoch());
     return HALResult::SUCCESS;
@@ -1784,6 +2038,16 @@ HALResult DDCBU65170Driver::write_word_to_channel(uint32_t channel, uint32_t wor
 }
 
 HALResult DDCBU65170Driver::read_word_from_channel(uint32_t channel, uint32_t& word) {
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality;
+    return read_timestamped_word_from_channel(channel, word, timestamp, quality);
+}
+
+HALResult DDCBU65170Driver::read_timestamped_word_from_channel(
+    uint32_t channel,
+    uint32_t& word,
+    std::chrono::steady_clock::time_point& timestamp,
+    RxTimestampQuality& quality) {
     if (!initialized_.load()) {
         return HALResult::ERROR_NOT_INITIALIZED;
     }
@@ -1797,10 +2061,14 @@ HALResult DDCBU65170Driver::read_word_from_channel(uint32_t channel, uint32_t& w
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-
-    uint32_t rx_base = get_rx_channel_base(channel);
-    uint32_t status = read_register(rx_base + bu65170::REG_RX_STATUS);
-
+    const uint32_t rx_base = get_rx_channel_base(channel);
+    const auto empty_observation_time = std::chrono::steady_clock::now();
+    const uint32_t status = read_register(rx_base + bu65170::REG_RX_STATUS);
+    if (!is_valid_rx_status(status)) {
+        rx_empty_bounds_[channel].reset();
+        rx_timestamps_[channel] = std::chrono::steady_clock::time_point{};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
     // Check for errors
     if (status & bu65170::STATUS_PARITY_ERROR) {
         diagnostics_.parity_errors++;
@@ -1813,14 +2081,41 @@ HALResult DDCBU65170Driver::read_word_from_channel(uint32_t channel, uint32_t& w
     }
 
     if (status & bu65170::STATUS_FIFO_EMPTY) {
+        observe_empty_fifo_status(status, bu65170::STATUS_FIFO_EMPTY,
+                                  empty_observation_time, rx_empty_bounds_[channel]);
         return HALResult::ERROR_TIMEOUT;
     }
 
-    word = read_register(rx_base + bu65170::REG_RX_DATA);
-    diagnostics_.total_words_received++;
-    rx_timestamps_[channel] = std::chrono::steady_clock::now();
-    diagnostics_.last_reception = rx_timestamps_[channel];
+    auto acquired_at = rx_empty_bounds_[channel];
+    if (acquired_at && config_.synchronized_rx_timestamps) {
+        const uint32_t capture = read_register(rx_base + bu65170::REG_RX_TIMESTAMP);
+        acquired_at = arinc429_detail::expand_rx_timestamp(
+            capture, *acquired_at, std::chrono::steady_clock::now());
+    }
 
+    const uint32_t received_word = read_register(rx_base + bu65170::REG_RX_DATA);
+    diagnostics_.total_words_received++;
+
+    const auto post_read_observation_time = std::chrono::steady_clock::now();
+    const uint32_t post_read_status = read_register(rx_base + bu65170::REG_RX_STATUS);
+    observe_empty_fifo_status(post_read_status, bu65170::STATUS_FIFO_EMPTY,
+                              post_read_observation_time, rx_empty_bounds_[channel]);
+    if (!is_valid_rx_status(post_read_status)) {
+        rx_empty_bounds_[channel].reset();
+        rx_timestamps_[channel] = {};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+
+    if (!acquired_at) {
+        return HALResult::TIMING_ERROR;
+    }
+
+    word = received_word;
+    timestamp = *acquired_at;
+    quality = config_.synchronized_rx_timestamps ?
+        RxTimestampQuality::HARDWARE_CAPTURE : RxTimestampQuality::CONSERVATIVE_FIFO_BOUND;
+    rx_timestamps_[channel] = *acquired_at;
+    diagnostics_.last_reception = *acquired_at;
     return HALResult::SUCCESS;
 }
 
@@ -1853,11 +2148,31 @@ HALResult DDCBU65170Driver::disable_tx_channel(uint32_t channel) {
 }
 
 HALResult DDCBU65170Driver::enable_rx_channel(uint32_t channel) {
+    if (!initialized_.load()) {
+        return HALResult::ERROR_NOT_INITIALIZED;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    return enable_rx_channel_locked(channel);
+}
+
+HALResult DDCBU65170Driver::enable_rx_channel_locked(uint32_t channel) {
     if (channel >= bu65170::NUM_RX_CHANNELS) {
         return HALResult::ERROR_INVALID_PARAMETER;
     }
 
     uint32_t rx_base = get_rx_channel_base(channel);
+    const auto empty_observation_time = std::chrono::steady_clock::now();
+    const uint32_t status = read_register(rx_base + bu65170::REG_RX_STATUS);
+    if (!is_valid_rx_status(status)) {
+        rx_channel_enabled_[channel].store(false);
+        rx_empty_bounds_[channel].reset();
+        rx_timestamps_[channel] = std::chrono::steady_clock::time_point{};
+        return HALResult::ERROR_HARDWARE_FAULT;
+    }
+    observe_empty_fifo_status(status, bu65170::STATUS_FIFO_EMPTY,
+                              empty_observation_time, rx_empty_bounds_[channel]);
+
     uint32_t ctrl = read_register(rx_base + bu65170::REG_RX_CONTROL);
     ctrl |= bu65170::RXCTRL_ENABLE;
     write_register(rx_base + bu65170::REG_RX_CONTROL, ctrl);
@@ -1867,15 +2182,22 @@ HALResult DDCBU65170Driver::enable_rx_channel(uint32_t channel) {
 }
 
 HALResult DDCBU65170Driver::disable_rx_channel(uint32_t channel) {
+    if (!initialized_.load()) {
+        return HALResult::ERROR_NOT_INITIALIZED;
+    }
+
     if (channel >= bu65170::NUM_RX_CHANNELS) {
         return HALResult::ERROR_INVALID_PARAMETER;
     }
 
+    std::lock_guard<std::mutex> lock(mutex_);
     uint32_t rx_base = get_rx_channel_base(channel);
     uint32_t ctrl = read_register(rx_base + bu65170::REG_RX_CONTROL);
     ctrl &= ~bu65170::RXCTRL_ENABLE;
     write_register(rx_base + bu65170::REG_RX_CONTROL, ctrl);
     rx_channel_enabled_[channel].store(false);
+    rx_empty_bounds_[channel].reset();
+    rx_timestamps_[channel] = std::chrono::steady_clock::time_point{};
 
     return HALResult::SUCCESS;
 }

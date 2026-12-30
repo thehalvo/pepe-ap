@@ -816,7 +816,7 @@ TEST_F(AdvancedEnvironmentalTest, FlightEnvelopeBoundaryTesting) {
 
 // Test 5: Long duration stability tests for drift and accuracy degradation
 TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
-    RecordProperty("requirements", "PR-FCC-05");
+    RecordProperty("requirements", "PR-FCC-02 PR-FCC-05 CR-PT-02");
 
     // Start systems
     ASSERT_EQ(fcc_->start(), StatusCode::OK);
@@ -847,13 +847,27 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     constexpr int cpu_settling_cycles = 25;
     constexpr int cpu_measurement_cycles = 250;
     constexpr auto input_freshness_limit = milliseconds(40);
-    auto next_nominal_release = steady_clock::now();
-    uint64_t previous_delivery_cycle_id = 0;
-    TimePoint previous_delivery_sample_time{};
+    // Phase the 50 Hz sensor feed between control releases so the two threads
+    // do not race to publish and consume an input at the same instant.
+    cruise_data.timestamp = cruise_data.state.timestamp = steady_clock::now();
+    ASSERT_EQ(fcc_->updateSensorData(cruise_data), StatusCode::OK);
+    auto first_delivery = fcc_->getActuatorDelivery();
+    while ((first_delivery.source != FCCActuatorSource::CHANNEL_VOTE ||
+            first_delivery.sample_time != cruise_data.timestamp) &&
+           steady_clock::now() < cruise_data.timestamp + input_freshness_limit) {
+        std::this_thread::sleep_for(milliseconds(1));
+        first_delivery = fcc_->getActuatorDelivery();
+    }
+    ASSERT_EQ(first_delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    ASSERT_EQ(first_delivery.sample_time, cruise_data.timestamp);
+    auto next_nominal_release = first_delivery.accepted_at + nominal_cycle_period / 2;
+    uint64_t previous_delivery_cycle_id = first_delivery.cycle_id;
+    TimePoint previous_delivery_sample_time = first_delivery.sample_time;
     const auto cpu_settling_start = steady_clock::now();
     TimePoint cpu_measurement_start{};
     size_t settling_delivery_cycles = 0;
     size_t accepted_cpu_delivery_cycles = 0;
+    size_t distinct_cpu_samples = 0;
 
     for (int cycle = 0; cycle < cpu_settling_cycles + cpu_measurement_cycles; ++cycle) {
         std::this_thread::sleep_until(next_nominal_release);
@@ -872,16 +886,18 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
             const auto now = steady_clock::now();
             if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
                 delivery.cycle_id > previous_delivery_cycle_id &&
-                delivery.sample_time > previous_delivery_sample_time &&
-                delivery.sample_time <= now &&
-                now - delivery.sample_time <= input_freshness_limit) {
+                delivery.sample_time >= previous_delivery_sample_time &&
+                delivery.sample_time <= delivery.accepted_at &&
+                delivery.accepted_at <= now &&
+                delivery.accepted_at - delivery.sample_time <= input_freshness_limit) {
                 previous_delivery_cycle_id = delivery.cycle_id;
-                previous_delivery_sample_time = delivery.sample_time;
                 if (cycle < cpu_settling_cycles) {
                     ++settling_delivery_cycles;
                 } else {
                     ++accepted_cpu_delivery_cycles;
+                    if (delivery.sample_time > previous_delivery_sample_time) ++distinct_cpu_samples;
                 }
+                previous_delivery_sample_time = delivery.sample_time;
             }
             std::this_thread::sleep_until(std::min(
                 steady_clock::now() + milliseconds(5), cycle_deadline));
@@ -900,6 +916,9 @@ TEST_F(AdvancedEnvironmentalTest, LongDurationStabilityTest) {
     ASSERT_GE(accepted_cpu_delivery_cycles,
               static_cast<size_t>(cpu_measurement_cycles * 0.8))
         << "Too few fresh FCC delivery cycles were sampled in the CPU measurement window";
+    ASSERT_GE(distinct_cpu_samples, static_cast<size_t>(cpu_measurement_cycles * 0.8))
+        << "Observed " << accepted_cpu_delivery_cycles << " timely deliveries from "
+        << distinct_cpu_samples << " distinct acquisitions";
     const double cpu_settling_duration_seconds = duration<double>(
         cpu_measurement_start - cpu_settling_start).count();
 

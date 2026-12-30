@@ -80,6 +80,7 @@ This builds `build/local/bin/autopilot_app` and writes compiler settings for edi
 (
   cd build/local || exit 1
   unset AP_SENSOR_ARINC429_PRIMARY AP_SENSOR_ARINC429_SECONDARY
+  unset AP_SENSOR_ARINC429_PRIMARY_TIMESTAMP AP_SENSOR_ARINC429_SECONDARY_TIMESTAMP
   unset AP_SENSOR_AOA_PRIMARY_ID AP_SENSOR_AOA_SECONDARY_ID
   unset AP_DISPLAY_ARINC429 AP_FMS_ARINC429 AP_AFDX_DEVICE
   AP_HARDWARE_MODE=simulation AP_AUDIO_BACKEND=simulator \
@@ -118,6 +119,10 @@ flowchart TD
 ```
 
 Production requires separate ARINC 429 devices for the two sensor buses, the FMS and the display, two angle of attack sensor identifiers and an AFDX network device.
+
+Set `AP_SENSOR_ARINC429_PRIMARY_TIMESTAMP` and `AP_SENSOR_ARINC429_SECONDARY_TIMESTAMP` independently. Use `STEADY_US32` only when the HI3598 or BU65170 board exposes the acquisition time of the word at the head of the receive FIFO in the low 32 bits of the application steady clock in microseconds. The board must keep that clock synchronized and the timestamp paired with the word until the data read removes it. Verify both properties on the installed board.
+
+The default `FIFO_BOUND` uses the last confirmed empty time of each receive FIFO as the earliest possible acquisition time for queued words. This gives an upper bound on age that includes buffering and may overstate latency. The HI3593 uses this mode.
 
 The default [FCC board package](src/flight_control_computers/production_fcc_board_package.cpp) runs on a Linux supervisor at 50 Hz. The system image must provide `/usr/lib/pepe/libfcc_hal.so.1` with the `pepe_fcc_discover_v1` entry point in [fcc_board_inventory.h](include/fcc_board_inventory.h). Build the driver with the same headers and C++ ABI as the application. Discovery checks the inventory size and supplies the application platform, two physical boards in sensor bus order, their installed wiring and disabled actuator drivers. Each board needs its own processor, power, memory protection unit, sensor source and Ethernet interface. Use the local IPv4 address and port for each interface. The package opens and verifies both datagram sockets or duplicates verified sockets supplied by the driver.
 
@@ -164,6 +169,8 @@ Compare these timestamps when debugging [`AircraftStatePublication`](include/ap_
 | `published_at` | Time the publisher stored the result |
 
 For example, if the two contributing samples are 8 ms and 43 ms old, the [freshness check](include/aircraft_state_publisher.h) will fail in 7 ms. Publishing a new estimate does not reset the 50 ms age limit on its inputs.
+
+For each accepted control vote, the FCC measures the time from the oldest contributing acquisition to the last actuator acceptance. Reusing a publication adds another latency measurement without counting a new sensor input. A delay above 40 ms violates the loop delay requirement even if the state still passes the 50 ms freshness check.
 
 ### Following a heading selection
 
@@ -267,7 +274,7 @@ These are nominal periods from the [scheduler](src/rtos/autopilot_rtos_scheduler
 | Mode management, flight director and mode transitions | 100 ms | 10 Hz |
 | Display updates | 80 ms | 12.5 Hz |
 
-Fusion and control share a frame clock. The scheduler offsets the first FCC release by 6 ms to allow input transfer and fusion. Several control cycles can use one guidance selection. Each cycle still needs fresh aircraft data.
+Fusion and control share a frame clock. With the sensor acquisition time available, the scheduler reserves 8 ms for the 22 words on each parallel bus. The FCC runs 10 ms after fusion starts to allow for fusion and protection updates. Several control cycles can use one guidance selection. Each cycle still needs fresh aircraft data.
 
 ## Code map
 

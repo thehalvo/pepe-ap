@@ -421,7 +421,8 @@ TEST_F(FCCWCETAnalysisTest, MeasuresCompletedCyclesAndResetsBetweenRuns) {
     ASSERT_TRUE(monitors->getCpuUtilizationMonitor());
     ASSERT_EQ(monitors->getPerformanceMonitor()->stopContinuousMonitoring(), StatusCode::OK);
     const auto delays = monitors->getLoopDelayValidator();
-    EXPECT_EQ(delays->getMeasurementCount(), 1U);
+    EXPECT_GE(delays->getMeasurementCount(), 2U);
+    EXPECT_GT(delays->getStatistics().analysis_period, Duration::zero());
     const auto observation = delays->getWorstCaseDelay();
     EXPECT_EQ(observation.sensor_input_time, input.timestamp);
     EXPECT_GT(observation.actuator_output_time, input.timestamp);

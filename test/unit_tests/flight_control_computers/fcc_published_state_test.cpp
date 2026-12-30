@@ -11,9 +11,11 @@
 #include "cockpit_display_status_interface.h"
 #include "fault_detector.h"
 #include "fcc_actuator_timing.h"
+#include "fcc_loop_delay_validator.h"
 #include "fcc_fms_navigation_interface.h"
 #include "fcc_hardware_configuration_provider.h"
 #include "fcc_memory_protection_test_support.h"
+#include "timing_validation.h"
 #include "flight_control_computer.h"
 #include "flight_envelope_protection.h"
 #include "multi_fcc_hardware_architecture.h"
@@ -296,6 +298,27 @@ protected:
         EXPECT_TRUE(fcc.validateLatencyRequirement());
     }
 
+    void verifyDeliveryTiming(bool compliant) {
+        const auto delay = std::chrono::duration<double, std::milli>(
+            last.accepted_at - last.sample_time).count();
+        EXPECT_NEAR(fcc.getInputToOutputLatency(), delay, 0.001);
+        EXPECT_EQ(fcc.validateLatencyRequirement(), compliant);
+
+        // The timing record is published after the actuator receipt and safety events.
+        auto timing = FCCTimingValidation::getLatestBreakdown();
+        const auto deadline = std::chrono::steady_clock::now() + 5ms;
+        while ((!timing.loopDelayMeasured || timing.sensorInputTime != last.sample_time ||
+                std::abs(timing.totalLoopDelay - delay) > 0.001) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(100us);
+            timing = FCCTimingValidation::getLatestBreakdown();
+        }
+        EXPECT_TRUE(timing.loopDelayMeasured);
+        EXPECT_EQ(timing.sensorInputTime, last.sample_time);
+        EXPECT_NEAR(timing.totalLoopDelay, delay, 0.001);
+        EXPECT_EQ(timing.loopDelayCompliant, compliant);
+    }
+
     void awaitFrame(FCCActuatorSource source, uint32_t mask, bool refresh = true,
                     TimePoint required_sample = {}) {
         const auto deadline = std::chrono::steady_clock::now() + 200ms;
@@ -462,9 +485,8 @@ TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
     std::this_thread::sleep_for(1ms);
     ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false));
     EXPECT_EQ(last.sample_time, first_sample);
-    EXPECT_TRUE(std::isfinite(fcc.getInputToOutputLatency()));
-    EXPECT_TRUE(fcc.validateLatencyRequirement());
-    EXPECT_EQ(fcc.getInputToOutputLatency(), first_latency);
+    EXPECT_GT(fcc.getInputToOutputLatency(), first_latency + 5.0);
+    verifyDeliveryTiming(true);
     ASSERT_NO_FATAL_FAILURE(verifyLinks());
     const auto first_aileron = fcc.getAutopilotCommands().aileron;
     ASSERT_NO_FATAL_FAILURE(failChannel(0));
@@ -490,6 +512,48 @@ TEST_P(FCCDeliveryTest, SurvivingVoteReachesEveryLinkUntilBothChannelsFail) {
     EXPECT_EQ(fcc.getSafeStateEntryCondition(), SafeStateEntryCondition::MULTIPLE_CHANNEL_FAILURE);
     EXPECT_EQ(fcc.getSafeStatePhase(), SafeStatePhase::CREW_ALERTED);
     EXPECT_FALSE(fcc.isHealthy());
+}
+
+TEST_P(FCCDeliveryTest, RepeatedDeliveryLatencyRecordsAndRecoversAtTheLimit) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-01 CR-PT-02 CR-PT-05");
+    ASSERT_NO_FATAL_FAILURE(start());
+    constexpr Milliseconds delay_limit = FCCLoopDelayValidator::MAX_LOOP_DELAY_REQUIREMENT;
+
+    for (int crossing = 0; crossing < 2; ++crossing) {
+        SCOPED_TRACE(crossing);
+        if (crossing != 0) {
+            // Aim for 45 ms at the second release, allowing for time spent observing the first.
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - last.accepted_at);
+            ASSERT_NO_FATAL_FAILURE(publish(5ms + elapsed, true, true));
+            ASSERT_EQ(fcc.updatePublishedAircraftState(publication, channels), StatusCode::OK);
+            ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false,
+                                               publication.state.oldest_contributing_sample));
+        }
+        verifyDeliveryTiming(true);
+        const auto sample = last.sample_time;
+        do {
+            const auto age = std::chrono::duration<double, std::milli>(last.accepted_at - sample);
+            SCOPED_TRACE(::testing::Message() << "Awaiting repeat after cycle " << last.cycle_id
+                << " with input age " << age.count() << " ms");
+            ASSERT_NO_FATAL_FAILURE(awaitFrame(FCCActuatorSource::CHANNEL_VOTE, 3U, false, sample));
+        } while (last.accepted_at - sample <= std::chrono::duration<double, std::milli>(delay_limit));
+
+        ASSERT_LT(last.accepted_at - sample, FlightControlComputer::maximum_publication_age);
+        verifyDeliveryTiming(false);
+
+        FCCSafetyEvent event;
+        size_t over_limit_events = 0;
+        while (fcc.tryReadSafetyEvent(event)) {
+            if (event.code != FCCSafetyEventCode::INPUT_OUTPUT_LATENCY_LIMIT_EXCEEDED) continue;
+            ++over_limit_events;
+            EXPECT_EQ(event.cycle_id, static_cast<uint32_t>(last.cycle_id));
+            const auto delay = std::chrono::duration<double, std::milli>(last.accepted_at - sample);
+            EXPECT_NEAR(event.value, delay.count(), 0.001);
+            EXPECT_DOUBLE_EQ(event.auxiliary_value, delay_limit);
+        }
+        EXPECT_EQ(over_limit_events, 1U);
+    }
 }
 
 TEST_P(FCCDeliveryTest, FusedDeliveryLatencyUsesOldestContributingSample) {
@@ -1934,7 +1998,7 @@ TEST_F(FCCPublishedStateTest, OldestContributorLimitsAcceptanceAndContinuedUse) 
 }
 
 TEST_F(FCCPublishedStateTest, RoutesDirectInputsByConfiguredSourceIdentity) {
-    RecordProperty("requirements", "FR-FCC-02 SR-FCC-04 SR-FCC-05");
+    RecordProperty("requirements", "FR-FCC-02 PR-FCC-02 SR-FCC-04 SR-FCC-05 CR-PT-02");
     FlightControlComputer fcc(config);
     ASSERT_NO_FATAL_FAILURE(configureArchitecture(fcc));
     ASSERT_EQ(fcc.initialize(), StatusCode::OK);
@@ -1944,15 +2008,21 @@ TEST_F(FCCPublishedStateTest, RoutesDirectInputsByConfiguredSourceIdentity) {
         sample.timestamp = sample.state.timestamp = sample.fusion_metadata.fusion_time = now;
     }
 
+    channels[1].state.oldest_contributing_sample = now - 10ms;
     SensorData accepted;
     ASSERT_EQ(fcc.updateRedundantSensorData({channels[1], channels[0]}, &accepted), StatusCode::OK);
     EXPECT_EQ(accepted.fusion_metadata.source_id, sources[0]);
+    EXPECT_EQ(accepted.timestamp, now);
+    EXPECT_EQ(accepted.state.oldest_contributing_sample, now - 10ms);
     channels[0].fusion_metadata.valid = false;
     channels[0].timestamp = TimePoint{};
+    channels[0].state.oldest_contributing_sample = now - 20ms;
+    channels[1].state.oldest_contributing_sample = now + 10ms;
     channels[1].timestamp = channels[1].state.timestamp =
         channels[1].fusion_metadata.fusion_time = now + 20ms;
     ASSERT_EQ(fcc.updateRedundantSensorData({channels[1], channels[0]}, &accepted), StatusCode::OK);
     EXPECT_EQ(accepted.fusion_metadata.source_id, sources[1]);
+    EXPECT_EQ(accepted.state.oldest_contributing_sample, now + 10ms);
     EXPECT_DOUBLE_EQ(accepted.state.airspeed, channels[1].state.airspeed);
     EXPECT_DOUBLE_EQ(fcc.getLastReasonablenessResults().at("airspeed").actual_rate, 0.0);
 

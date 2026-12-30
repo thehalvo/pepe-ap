@@ -1040,7 +1040,7 @@ TEST(ARINC429AoASPSFlowTest, CompleteAoALossUsesFreshAirspeedInEveryFCCMode) {
 }
 
 TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
-    RecordProperty("requirements", "FR-SP-02 FR-SP-04 IR-SP-02 DR-SP-04 SR-SP-07");
+    RecordProperty("requirements", "FR-SP-02 FR-SP-04 IR-SP-02 DR-SP-04 SR-SP-07 CR-PT-02");
 
     auto fcc = std::make_shared<ap::FlightControlComputer>(50.0);
     ASSERT_TRUE(ap::test::connectSimulationMemoryProtection(*fcc));
@@ -1061,9 +1061,10 @@ TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
         return data;
     };
     const auto updates = [&] { return sps->getPerformanceMetrics().at("total_updates"); };
-    const auto reject_without_backup = [&](const SensorData& data) {
+    const auto reject_without_backup = [&](const SensorData& data,
+                                           StatusCode expected = StatusCode::ERROR_SENSOR_FAILURE) {
         const double before = updates();
-        EXPECT_EQ(fcc->updateSensorData(data), StatusCode::ERROR_SENSOR_FAILURE);
+        EXPECT_EQ(fcc->updateSensorData(data), expected);
         std::this_thread::sleep_for(100ms);
         EXPECT_DOUBLE_EQ(updates(), before);
         EXPECT_NE(fcc->getActuatorDelivery().source, ap::FCCActuatorSource::CHANNEL_VOTE);
@@ -1083,7 +1084,7 @@ TEST(ARINC429AoASPSFlowTest, DirectAoALossFeedsOnlyFreshAirspeedWarning) {
 
     reject_without_backup(sample(80.0, std::chrono::steady_clock::now()));
     reject_without_backup(sample(600.0, std::chrono::steady_clock::now()));
-    reject_without_backup(sample(160.0, {}));
+    reject_without_backup(sample(160.0, {}), StatusCode::ERROR_TIMING_VIOLATION);
     reject_without_backup(sample(160.0, std::chrono::steady_clock::now() - 1s));
     auto invalid_speed = sample(120.0, std::chrono::steady_clock::now());
     invalid_speed.airspeed_valid = false;

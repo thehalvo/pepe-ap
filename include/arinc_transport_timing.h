@@ -2,10 +2,17 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 
 namespace avionics::transport_timing {
 
 using Clock = std::chrono::steady_clock;
+
+// The two sensor buses run in parallel at 100 kbit/s. Each word occupies
+// 32 bits followed by a four bit gap before the next transmission.
+inline constexpr std::size_t sensor_frame_words = 22;
+inline constexpr auto sensor_frame_transfer =
+    std::chrono::microseconds{10} * (32 + 4) * sensor_frame_words;
 
 inline constexpr bool isLatencyWithinBudget(Clock::duration latency,
                                             Clock::duration budget) noexcept {

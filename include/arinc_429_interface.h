@@ -240,6 +240,7 @@ public:
         bool enable_performance_monitoring{true};
         std::chrono::milliseconds fault_detection_timeout{200};
         double max_error_rate{0.001}; // 0.1% maximum error rate
+        bool synchronized_rx_timestamps{false};
     };
     
     explicit ARINC429Interface(const Config& config);
@@ -334,7 +335,9 @@ private:
     
     // Performance monitoring
     mutable PerformanceMetrics metrics_;
-    std::atomic<bool> latest_timing_compliant_{true};
+    std::atomic<bool> latest_tx_timing_compliant_{true};
+    std::atomic<bool> latest_rx_timing_compliant_{true};
+    std::atomic<bool> latest_rx_acquisition_valid_{true};
     std::atomic<std::chrono::steady_clock::time_point> critical_expiry_{
         std::chrono::steady_clock::time_point::max()};
     
@@ -352,8 +355,6 @@ private:
     void processReceivedWord(const ARINC429Word& word);
     bool validateWord(const ARINC429Word& word) const;
     void updatePerformanceMetrics(bool transmission_success, bool parity_error = false);
-    void updateTransportLatency(std::chrono::steady_clock::duration latency,
-                                bool transport_completed);
     void checkDataStaleness();
     
     // DO-178C compliance helpers

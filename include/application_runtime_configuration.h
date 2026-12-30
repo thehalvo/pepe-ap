@@ -15,6 +15,12 @@ enum class RuntimeHardwareMode {
     INVALID
 };
 
+enum class SensorTimestampMode {
+    FIFO_BOUND,
+    STEADY_US32,
+    INVALID
+};
+
 struct ApplicationRuntimeConfiguration {
     AircraftConfiguration aircraft;
 
@@ -24,6 +30,8 @@ struct ApplicationRuntimeConfiguration {
     double fcc_update_rate_hz = 50.0;
     std::string primary_sensor_bus;
     std::string secondary_sensor_bus;
+    SensorTimestampMode primary_sensor_timestamp = SensorTimestampMode::FIFO_BOUND;
+    SensorTimestampMode secondary_sensor_timestamp = SensorTimestampMode::FIFO_BOUND;
     std::string fms_bus;
     std::string primary_aoa_sensor_id;
     std::string secondary_aoa_sensor_id;

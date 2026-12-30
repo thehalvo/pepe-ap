@@ -231,7 +231,7 @@ StatusCode transmitSimulatedCruiseSample(avionics::ARINC429Interface& bus,
 
     constexpr float velocity_scale =
         static_cast<float>(1.0 / ARINC429INSGPSScaling::VELOCITY_COMPONENT_SCALE_KTS);
-    std::array<ARINC429Word, 22> words{{
+    std::array<ARINC429Word, avionics::transport_timing::sensor_frame_words> words{{
         encode::encodeAirspeed(indicated_airspeed + airspeed_error),
         mach_word,
         encode::encodeAltitude(altitude + altitude_error),
@@ -724,12 +724,16 @@ int main(int argc, char** argv) {
     avionics::ARINC429Interface::Config primary_sensor_bus_config;
     primary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
     primary_sensor_bus_config.port_name = runtime_config.primary_sensor_bus;
+    primary_sensor_bus_config.synchronized_rx_timestamps =
+        runtime_config.primary_sensor_timestamp == SensorTimestampMode::STEADY_US32;
     auto primary_sensor_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(primary_sensor_bus_config));
 
     avionics::ARINC429Interface::Config secondary_sensor_bus_config;
     secondary_sensor_bus_config.data_rate = avionics::ARINC429DataRate::HIGH_SPEED;
     secondary_sensor_bus_config.port_name = runtime_config.secondary_sensor_bus;
+    secondary_sensor_bus_config.synchronized_rx_timestamps =
+        runtime_config.secondary_sensor_timestamp == SensorTimestampMode::STEADY_US32;
     auto secondary_sensor_bus = std::shared_ptr<avionics::ARINC429Interface>(
         avionics::createARINC429Interface(secondary_sensor_bus_config));
 
@@ -1600,7 +1604,12 @@ int main(int argc, char** argv) {
             FCCSafetyEvent event;
             for (uint32_t i = 0; i < FCCSafetyEventRecorder::CAPACITY &&
                  fcc->tryReadSafetyEvent(event); ++i) {
-                if (event.code == FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE) {
+                if (event.code == FCCSafetyEventCode::INPUT_OUTPUT_LATENCY_LIMIT_EXCEEDED) {
+                    AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                        "Sensor age exceeded the actuator limit on cycle " +
+                        std::to_string(event.cycle_id) + ", age_ms=" + std::to_string(event.value) +
+                        ", limit_ms=" + std::to_string(event.auxiliary_value));
+                } else if (event.code == FCCSafetyEventCode::ACTUATOR_COMMAND_FAILURE) {
                     AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
                         "Actuator delivery failed on cycle " + std::to_string(event.cycle_id) +
                         ", status=" + std::to_string(static_cast<int>(event.value)) +

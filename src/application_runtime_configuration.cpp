@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <string_view>
 
 namespace ap {
 namespace {
@@ -13,6 +14,13 @@ namespace {
 std::string environmentValue(const char* name, const std::string& fallback) {
     const char* value = std::getenv(name);
     return value != nullptr && value[0] != '\0' ? value : fallback;
+}
+
+SensorTimestampMode sensorTimestampMode(const char* name) {
+    const char* value = std::getenv(name);
+    if (!value || std::string_view(value) == "FIFO_BOUND") return SensorTimestampMode::FIFO_BOUND;
+    if (std::string_view(value) == "STEADY_US32") return SensorTimestampMode::STEADY_US32;
+    return SensorTimestampMode::INVALID;
 }
 
 uintptr_t arinc429HardwareAddress(const std::string& port_name) {
@@ -123,6 +131,8 @@ ApplicationRuntimeConfiguration ApplicationRuntimeConfiguration::fromEnvironment
     config.secondary_sensor_bus = environmentValue(
         "AP_SENSOR_ARINC429_SECONDARY",
         simulation ? "simulation_sensor_bus_secondary" : "");
+    config.primary_sensor_timestamp = sensorTimestampMode("AP_SENSOR_ARINC429_PRIMARY_TIMESTAMP");
+    config.secondary_sensor_timestamp = sensorTimestampMode("AP_SENSOR_ARINC429_SECONDARY_TIMESTAMP");
     config.fms_bus = environmentValue(
         "AP_FMS_ARINC429",
         simulation ? "simulation_fms_bus" : "");
@@ -166,6 +176,17 @@ bool ApplicationRuntimeConfiguration::validate(std::string& error) const {
         return false;
     }
 
+    const auto supports_timestamps = [this](const std::string& bus, SensorTimestampMode mode) {
+        return mode == SensorTimestampMode::FIFO_BOUND ||
+               (mode == SensorTimestampMode::STEADY_US32 &&
+                hardware_mode == RuntimeHardwareMode::PRODUCTION &&
+                (bus.rfind("hi3598:", 0) == 0 || bus.rfind("bu65170:", 0) == 0));
+    };
+    if (!supports_timestamps(primary_sensor_bus, primary_sensor_timestamp) ||
+        !supports_timestamps(secondary_sensor_bus, secondary_sensor_timestamp)) {
+        error = "Sensor timestamp mode must be FIFO_BOUND or STEADY_US32 on a synchronized HI3598 or BU65170 board";
+        return false;
+    }
     if (hardware_mode == RuntimeHardwareMode::PRODUCTION) {
         const uintptr_t primary_address = arinc429HardwareAddress(primary_sensor_bus);
         const uintptr_t secondary_address = arinc429HardwareAddress(secondary_sensor_bus);

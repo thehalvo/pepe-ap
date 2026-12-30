@@ -268,12 +268,9 @@ void FCCLoopDelayValidator::calculateStatistics() const {
         }
     }
     
-    // Calculate analysis period
-    if (!completed_measurements_.empty()) {
-        auto duration = completed_measurements_.back().sensor_input_time - 
-                       completed_measurements_.front().sensor_input_time;
-        stats.analysis_period = duration;
-    }
+    // Successive deliveries can share the same acquisition time.
+    stats.analysis_period = completed_measurements_.back().actuator_output_time -
+                            completed_measurements_.front().actuator_output_time;
     
     cached_stats_ = stats;
     stats_valid_ = true;

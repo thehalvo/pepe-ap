@@ -1,4 +1,5 @@
 #include "autopilot_rtos_scheduler.h"
+#include "arinc_transport_timing.h"
 #include "logger.h"
 #include "error_management.h"
 #include "subsystem_errors.h"
@@ -520,9 +521,9 @@ bool AutopilotRTOSScheduler::createRegisteredTasks(
     if (paired) {
         epoch = clock->getTickCount();
         if (first_acquisition) {
-            // A complete set of 17 words with four bit gaps on each parallel
-            // 100 kbit/s link takes 6.12 ms. Schedule fusion at the next ms.
-            constexpr uint32_t transfer_ms = 7;
+            // Reserve the full sensor frame before the first fusion release.
+            constexpr uint32_t transfer_ms = std::chrono::ceil<std::chrono::milliseconds>(
+                avionics::transport_timing::sensor_frame_transfer).count();
             const auto* fusion = getTaskConfig("data_fusion");
             const auto* control = getTaskConfig("flight_control_computer");
             if (!fusion || !control || fusion->period_ms <= transfer_ms ||

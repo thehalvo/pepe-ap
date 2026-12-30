@@ -241,9 +241,11 @@ TEST(ARINC429InterfaceLifecycleTest, RejectsEmptyQueueCapacities) {
 }
 
 TEST(ARINC429InterfaceLifecycleTest, ShutdownCancelsWaitingReaderAndIdleTransmitter) {
-    RecordProperty("requirements", "IR-FCC-01");
+    RecordProperty("requirements", "IR-FCC-01 PR-FCC-02 CR-PT-02 SR-FCC-05");
     using namespace std::chrono_literals;
-    ARINC429Interface interface(ARINC429Interface::Config{});
+    ARINC429Interface::Config config;
+    config.rx_timeout = 1s;
+    ARINC429Interface interface(config);
     ASSERT_EQ(interface.initialize(), StatusCode::SUCCESS);
     std::promise<void> entered;
     ARINC429Word pending(0x12345678);
@@ -253,7 +255,11 @@ TEST(ARINC429InterfaceLifecycleTest, ShutdownCancelsWaitingReaderAndIdleTransmit
     });
     ASSERT_EQ(entered.get_future().wait_for(1s), std::future_status::ready);
     EXPECT_EQ(reader.wait_for(20ms), std::future_status::timeout);
+    const auto shutdown_started = std::chrono::steady_clock::now();
     ASSERT_EQ(interface.shutdown(), StatusCode::SUCCESS);
+    EXPECT_LT(std::chrono::steady_clock::now() - shutdown_started,
+              FlightControlComputer::maximum_publication_age);
+    EXPECT_EQ(interface.getPerformanceMetrics().timing_violations.load(), 0U);
     EXPECT_FALSE(interface.isInitialized());
     EXPECT_EQ(interface.transmitLabel(ARINC429Label::ANGLE_OF_ATTACK, 123),
               StatusCode::NOT_INITIALIZED);
@@ -1732,7 +1738,7 @@ TEST_F(ARINC429SensorInputAdapterTest, KeepsConfiguredSecondaryInputAfterPrimary
 
 TEST_F(ARINC429SensorInputAdapterTest,
        ScheduledFusionPreservesSecondaryIdentityAcrossBothChannelOrders) {
-    RecordProperty("requirements", "VR-FCC-04 SR-FCC-05 DR-SIF-02");
+    RecordProperty("requirements", "VR-FCC-04 SR-FCC-05 DR-SIF-02 PR-FCC-02 CR-PT-02");
     using namespace std::chrono_literals;
 
     const auto run_order = [&](bool secondary_first) {
@@ -1870,7 +1876,14 @@ TEST_F(ARINC429SensorInputAdapterTest,
                 }
                 std::this_thread::sleep_for(1ms);
             }
-            ADD_FAILURE() << "No current actuator delivery arrived for the expected channels";
+            const auto last = fcc->getActuatorDelivery();
+            ADD_FAILURE() << "Expected mask " << channel_mask << " after cycle " << after_cycle
+                          << " with sample " << sample_time.time_since_epoch().count()
+                          << ", last source " << static_cast<int>(last.source)
+                          << ", mask " << last.channel_mask << ", cycle " << last.cycle_id
+                          << ", sample " << last.sample_time.time_since_epoch().count()
+                          << ", safe state condition "
+                          << static_cast<int>(fcc->getSafeStateEntryCondition());
             return std::nullopt;
         };
 
@@ -1941,7 +1954,8 @@ TEST_F(ARINC429SensorInputAdapterTest,
         ASSERT_TRUE(secondary_publication);
         ASSERT_NO_FATAL_FAILURE(assert_secondary_publication(*secondary_publication));
         auto secondary_delivery = wait_for_delivery(
-            secondary_channel_mask, secondary_publication->state.timestamp, dual_delivery->cycle_id,
+            secondary_channel_mask, secondary_publication->state.oldest_contributing_sample,
+            dual_delivery->cycle_id,
             primary_loss_at + 200ms);
         ASSERT_TRUE(secondary_delivery);
         ASSERT_GE(secondary_delivery->accepted_at, primary_loss_at);
@@ -1957,7 +1971,8 @@ TEST_F(ARINC429SensorInputAdapterTest,
             ASSERT_TRUE(current_publication);
             ASSERT_NO_FATAL_FAILURE(assert_secondary_publication(*current_publication));
             auto current_delivery = wait_for_delivery(
-                secondary_channel_mask, current_publication->state.timestamp, previous_cycle,
+                secondary_channel_mask, current_publication->state.oldest_contributing_sample,
+                previous_cycle,
                 std::chrono::steady_clock::now() + 500ms);
             ASSERT_TRUE(current_delivery);
             SensorData secondary_channel_input;

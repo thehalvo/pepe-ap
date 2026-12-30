@@ -90,7 +90,8 @@ struct FlightControlComputer::FaultDetectorStorage {
 // Tracking accuracy validation constants
 static constexpr Feet ALTITUDE_ACCURACY_REQUIREMENT = 50.0;  // ±50 ft
 static constexpr Degrees HEADING_ACCURACY_REQUIREMENT = 2.0;  // ±2°
-static constexpr Milliseconds LOOP_DELAY_REQUIREMENT = 40.0;  // 40ms max
+static constexpr Milliseconds LOOP_DELAY_REQUIREMENT =
+    FCCLoopDelayValidator::MAX_LOOP_DELAY_REQUIREMENT;
 static constexpr double CPU_UTILIZATION_THRESHOLD = 70.0;    // 70% max
 static constexpr double HEADING_ERROR_FILTER_ALPHA = 0.5;
 static constexpr double PILOT_INPUT_MAX_CHANGE_PER_NOMINAL_CYCLE = 0.1;
@@ -1830,12 +1831,15 @@ StatusCode FlightControlComputer::updateSensorData(
         return StatusCode::ERROR_INVALID_SOURCE;
     }
 
-    SensorData data_copy = data;
-    if (data_copy.timestamp == TimePoint()) {
-        data_copy.timestamp = std::chrono::steady_clock::now();
+    const auto oldest_input = AircraftStatePublisher::oldestContributingSample(data);
+    if (oldest_input <= TimePoint{} || oldest_input > data.timestamp ||
+        data.timestamp > std::chrono::steady_clock::now()) {
+        return rejectSensorInput(
+            StatusCode::ERROR_TIMING_VIOLATION,
+            data.fault_occurrence_time.value_or(oldest_input));
     }
 
-    const SensorData normalized_data = normalizeSensorData(data_copy);
+    const SensorData normalized_data = normalizeSensorData(data);
     bool airspeed_accepted = false;
     const bool sensor_data_valid = validateSensorReasonableness(
         normalized_data, previous_sensor_data_, &airspeed_accepted);
@@ -1879,8 +1883,8 @@ std::optional<AircraftState> FlightControlComputer::directAirspeedBackupUnlocked
 
     const auto now = std::chrono::steady_clock::now();
     const auto timestamp = AircraftStatePublisher::oldestContributingSample(sample);
-    if (sample.timestamp > now || timestamp > sample.timestamp ||
-        now - timestamp >= maximum_publication_age ||
+    if (timestamp <= TimePoint{} || timestamp > sample.timestamp || sample.timestamp > now ||
+        timestamp <= now - maximum_publication_age ||
         (current_sensor_data_.airspeed_valid && timestamp <= current_sensor_data_.timestamp)) {
         return std::nullopt;
     }
@@ -2035,11 +2039,13 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
     }
 
     const auto now = std::chrono::steady_clock::now();
+    const auto oldest_allowed = now - std::chrono::milliseconds(100);
     const auto complete_sample = [&](const SensorData& sample) {
+        const auto oldest = AircraftStatePublisher::oldestContributingSample(sample);
         return sample.fusion_metadata.valid &&
             isSensorDataStructurallyValid(sample) &&
-            sample.timestamp > TimePoint{} && now >= sample.timestamp &&
-            now - sample.timestamp <= std::chrono::milliseconds(100);
+            oldest > TimePoint{} && oldest >= oldest_allowed &&
+            oldest <= sample.timestamp && sample.timestamp <= now;
     };
     std::vector<SensorData> ordered;
     ordered.reserve(2);
@@ -2110,14 +2116,18 @@ StatusCode FlightControlComputer::updateRedundantSensorData(
     }
     ordered[0].fusion_metadata.valid = primary_valid;
     ordered[1].fusion_metadata.valid = secondary_valid;
+    SensorData selected = ordered[primary_valid ? 0 : 1];
     if (primary_valid && secondary_valid) {
+        // Both channels contribute to the vote even when the primary supplies the state.
+        selected.state.oldest_contributing_sample = std::min(
+            AircraftStatePublisher::oldestContributingSample(ordered[0]),
+            AircraftStatePublisher::oldestContributingSample(ordered[1]));
         fault_detector_->clearInputDiscrepancy();
     } else {
         const auto& rejected = ordered[primary_valid ? 1 : 0];
         recordSensorRejection(StatusCode::ERROR_SENSOR_FAILURE,
                               rejected.fault_occurrence_time.value_or(rejected.timestamp));
     }
-    SensorData selected = ordered[primary_valid ? 0 : 1];
     attachValidatedAoAProbes(selected.state.sensor_status, ordered[0], ordered[1], now);
     if (accepted_sample) *accepted_sample = selected;
     return acceptSensorInput(selected, std::move(ordered));
@@ -2909,17 +2919,27 @@ ControlCommands FlightControlComputer::evaluateSimulationCommands() {
 }
 
 TimePoint FlightControlComputer::controlInputDeadline(const SensorData& input) const {
+    const auto oldest_sample = AircraftStatePublisher::oldestContributingSample(input);
+    const auto saturated_deadline = [](TimePoint sample_time,
+                                       std::chrono::steady_clock::duration limit) {
+        return sample_time > TimePoint::max() - limit
+            ? TimePoint::max()
+            : sample_time + limit;
+    };
     if (input.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE) {
-        return input.state.oldest_contributing_sample + maximum_publication_age;
+        return saturated_deadline(oldest_sample, maximum_publication_age);
     }
     const auto limit = std::chrono::duration<double, std::milli>(
         100.0 + std::min(50.0, 5.0 * cycle_time_ms_));
-    return input.timestamp + std::chrono::duration_cast<TimePoint::duration>(limit);
+    return saturated_deadline(
+        oldest_sample, std::chrono::duration_cast<TimePoint::duration>(limit));
 }
 
 bool FlightControlComputer::controlInputFresh(const SensorData& input, TimePoint now) const {
-    return input.timestamp != TimePoint{} && input.timestamp <= now &&
-           freshPublicationInput(input, now) && now < controlInputDeadline(input);
+    const auto oldest_sample = AircraftStatePublisher::oldestContributingSample(input);
+    return oldest_sample > TimePoint{} && oldest_sample <= input.timestamp &&
+           input.timestamp <= now && freshPublicationInput(input, now) &&
+           now < controlInputDeadline(input);
 }
 
 bool FlightControlComputer::healthSampleFreshUnlocked(TimePoint now) const {
@@ -3132,7 +3152,7 @@ void FlightControlComputer::controlLoop() {
     
     // Initialize metrics tracking variables
     TimePoint sensor_data_timestamp;
-    TimePoint last_latency_publication_timestamp;
+    TimePoint last_tracking_publication_timestamp;
     TimePoint previous_cycle_start_time;
     TimePoint recovery_candidate_since{};
     // Keep the publication metadata buffers across releases. Direct samples
@@ -3338,8 +3358,7 @@ void FlightControlComputer::controlLoop() {
         auto sensor_end = steady_clock::now();
         const bool sensor_data_available = sensor_snapshot_available &&
             sensor_data_timestamp != TimePoint();
-        const TimePoint latency_sensor_timestamp = sensor_data_available &&
-                sensor_data.origin == SensorDataOrigin::FUSED_STATE_ESTIMATE
+        const TimePoint latency_sensor_timestamp = sensor_data_available
             ? AircraftStatePublisher::oldestContributingSample(sensor_data)
             : sensor_data_timestamp;
         const TimePoint latency_publication_timestamp = sensor_data_available &&
@@ -3481,7 +3500,8 @@ void FlightControlComputer::controlLoop() {
             !memory_protection_failure_handled_) {
             if (input_current(control_start)) {
                 if (!scheduled_stall_updates_) last_backup_airspeed_timestamp_ = {};
-                if (sensor_data.state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE) {
+                if (sensor_data.state.origin != SensorDataOrigin::FUSED_STATE_ESTIMATE &&
+                    sensor_data.state.oldest_contributing_sample == TimePoint{}) {
                     sensor_data.state.oldest_contributing_sample = sensor_data.timestamp;
                 }
                 protection = updateProtectionSystems(sensor_data.state, event_cycle, control_deadline);
@@ -3671,11 +3691,14 @@ void FlightControlComputer::controlLoop() {
                 const bool current_sensor_delivery = !safe_request &&
                     sensor_data_available && !sensor_input_rejected &&
                     sensor_processing_status == StatusCode::OK && trusted_state &&
-                    latency_sensor_timestamp != TimePoint{} &&
+                    latency_sensor_timestamp > TimePoint{} &&
                     latency_sensor_timestamp <= actuator_sent;
                 new_sensor_sample = current_sensor_delivery &&
-                    latency_publication_timestamp > last_latency_publication_timestamp;
+                    latency_publication_timestamp > last_tracking_publication_timestamp;
                 if (new_sensor_sample) {
+                    last_tracking_publication_timestamp = latency_publication_timestamp;
+                }
+                if (current_sensor_delivery) {
                     const double total_delay = duration<double, std::milli>(
                         actuator_sent - latency_sensor_timestamp).count();
                     current_input_output_latency_.store(
@@ -3683,15 +3706,8 @@ void FlightControlComputer::controlLoop() {
                     timing_breakdown.totalLoopDelay = total_delay;
                     timing_breakdown.sensorInputTime = latency_sensor_timestamp;
                     timing_breakdown.loopDelayMeasured = true;
-                    last_latency_publication_timestamp = latency_publication_timestamp;
                 }
-                // A successful repeat keeps the first response time for this publication.
-                // It cannot replace a missing receipt or count as a new measurement.
-                const bool repeated_delivery = current_sensor_delivery &&
-                    latency_publication_timestamp == last_latency_publication_timestamp &&
-                    latency_sensor_timestamp == actuator_delivery_.sample_time &&
-                    latency_measurement_valid_.load(std::memory_order_acquire);
-                latency_measurement_valid_.store(new_sensor_sample || repeated_delivery,
+                latency_measurement_valid_.store(current_sensor_delivery,
                                                  std::memory_order_release);
                 FCCActuatorDelivery accepted;
                 accepted.source = source;
@@ -3789,16 +3805,16 @@ void FlightControlComputer::controlLoop() {
                    cpu_utilization_.load(std::memory_order_relaxed) <= CPU_UTILIZATION_THRESHOLD) {
             cpu_utilization_event_latched_.store(false, std::memory_order_relaxed);
         }
-        if (latency_measurement_valid_.load(std::memory_order_acquire) &&
-            current_input_output_latency_.load(std::memory_order_relaxed) > 40.0 &&
-            !input_output_latency_event_latched_.exchange(true, std::memory_order_relaxed)) {
-            safety_event_recorder_.tryRecord({
-                FCCSafetyEventCode::INPUT_OUTPUT_LATENCY_LIMIT_EXCEEDED,
-                static_cast<uint32_t>(cycle_id),
-                current_input_output_latency_.load(std::memory_order_relaxed), 40.0});
-        } else if (!latency_measurement_valid_.load(std::memory_order_acquire) ||
-                   current_input_output_latency_.load(std::memory_order_relaxed) <= 40.0) {
-            input_output_latency_event_latched_.store(false, std::memory_order_relaxed);
+        if (timing_breakdown.loopDelayMeasured) {
+            const double measured_delay = timing_breakdown.totalLoopDelay;
+            if (measured_delay > LOOP_DELAY_REQUIREMENT &&
+                !input_output_latency_event_latched_.exchange(true, std::memory_order_relaxed)) {
+                safety_event_recorder_.tryRecord({
+                    FCCSafetyEventCode::INPUT_OUTPUT_LATENCY_LIMIT_EXCEEDED,
+                    event_cycle, measured_delay, LOOP_DELAY_REQUIREMENT});
+            } else if (measured_delay <= LOOP_DELAY_REQUIREMENT) {
+                input_output_latency_event_latched_.store(false, std::memory_order_relaxed);
+            }
         }
 
         recordAccuracyMetrics(sensor_data, mode, fms_guidance.target_altitude_ft,
@@ -3834,9 +3850,11 @@ void FlightControlComputer::controlLoop() {
         if (processor_sample) {
             observation.cpu_percent = processor_sample->utilization_percent;
         }
-        if (new_sensor_sample) {
+        if (timing_breakdown.loopDelayMeasured) {
             observation.sensor_input = latency_sensor_timestamp;
             observation.actuator_sent = actuator_sent;
+        }
+        if (new_sensor_sample) {
             observation.altitude_hold = fms_guidance.vertical_mode == AutopilotMode::ALTITUDE_HOLD;
             observation.heading_hold = fms_guidance.lateral_mode == AutopilotMode::HEADING_HOLD;
             observation.target_altitude = fms_guidance.target_altitude_ft;
@@ -3903,8 +3921,8 @@ void FlightControlComputer::controlLoop() {
         performance_monitor->recordCycle(observation);
         timing_breakdown.totalCycleTime = execution_time_ms;
         timing_breakdown.cycleTimeCompliant = timing_breakdown.totalCycleTime <= CONTROL_LOOP_MAXIMUM_MS;
-        timing_breakdown.loopDelayCompliant = new_sensor_sample &&
-            timing_breakdown.totalLoopDelay <= FCCLoopDelayValidator::MAX_LOOP_DELAY_REQUIREMENT;
+        timing_breakdown.loopDelayCompliant = timing_breakdown.loopDelayMeasured &&
+            timing_breakdown.totalLoopDelay <= LOOP_DELAY_REQUIREMENT;
         FCCTimingValidation::recordTimingBreakdown(timing_breakdown);
         recordControlCycleDuration(execution_time);
 
@@ -5787,7 +5805,7 @@ bool FlightControlComputer::generateSensorTimingReport(const std::string& filena
         // Check specific FCC timing requirements
         bool fcc_timing_compliant = health.overall_compliant &&
                                    health.system_min_rate_hz >= 50.0 &&  // FCC requires 50Hz
-                                   health.system_max_loop_delay_ms <= 40.0;  // FCC requires ≤40ms
+                                   health.system_max_loop_delay_ms <= LOOP_DELAY_REQUIREMENT;
 
         if (fcc_timing_compliant) {
             AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,

@@ -700,7 +700,8 @@ TEST_F(FCCPilotInputIntegrationTest, SlowIntegrationProducerInputIsHeldByFccLoop
     std::thread sensor_feed([this, sensor_data, &sensor_feed_active, &sensor_feed_failed]() {
         while (sensor_feed_active.load(std::memory_order_acquire)) {
             SensorData current_sensor_data = sensor_data;
-            current_sensor_data.timestamp = TimePoint();
+            current_sensor_data.timestamp = current_sensor_data.state.timestamp =
+                std::chrono::steady_clock::now();
             if (fcc_->updateSensorData(current_sensor_data) != StatusCode::OK) {
                 sensor_feed_failed.store(true, std::memory_order_release);
             }

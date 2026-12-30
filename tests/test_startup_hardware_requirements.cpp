@@ -103,6 +103,7 @@ TEST(ApplicationRuntimeConfigurationTest, ProductionRejectsMissingPhysicalHardwa
 }
 
 TEST(ApplicationRuntimeConfigurationTest, ProductionAcceptsDistinctConfiguredDevices) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
     AircraftConfiguration aircraft;
     ApplicationRuntimeConfiguration config(aircraft);
     config.enable_arinc653_partitioning = true;
@@ -116,6 +117,34 @@ TEST(ApplicationRuntimeConfigurationTest, ProductionAcceptsDistinctConfiguredDev
 
     std::string error;
     EXPECT_TRUE(config.validate(error)) << error;
+    config.secondary_sensor_timestamp = SensorTimestampMode::STEADY_US32;
+    EXPECT_TRUE(config.validate(error)) << error;
+    config.primary_sensor_timestamp = SensorTimestampMode::STEADY_US32;
+    EXPECT_FALSE(config.validate(error));
+    config.primary_sensor_bus = "bu65170:0x40000000";
+    EXPECT_TRUE(config.validate(error)) << error;
+    config.secondary_sensor_timestamp = SensorTimestampMode::INVALID;
+    EXPECT_FALSE(config.validate(error));
+}
+
+TEST(ApplicationRuntimeConfigurationTest, ParsesSensorTimestampModesIndependently) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    ScopedEnvironmentValue primary("AP_SENSOR_ARINC429_PRIMARY_TIMESTAMP");
+    ScopedEnvironmentValue secondary("AP_SENSOR_ARINC429_SECONDARY_TIMESTAMP");
+    const AircraftConfiguration aircraft;
+    auto config = ApplicationRuntimeConfiguration::fromEnvironment(aircraft);
+    EXPECT_EQ(config.primary_sensor_timestamp, SensorTimestampMode::FIFO_BOUND);
+    EXPECT_EQ(config.secondary_sensor_timestamp, SensorTimestampMode::FIFO_BOUND);
+
+    ASSERT_EQ(setenv("AP_SENSOR_ARINC429_SECONDARY_TIMESTAMP", "STEADY_US32", 1), 0);
+    config = ApplicationRuntimeConfiguration::fromEnvironment(aircraft);
+    EXPECT_EQ(config.primary_sensor_timestamp, SensorTimestampMode::FIFO_BOUND);
+    EXPECT_EQ(config.secondary_sensor_timestamp, SensorTimestampMode::STEADY_US32);
+    for (const char* value : {"", "unknown"}) {
+        ASSERT_EQ(setenv("AP_SENSOR_ARINC429_PRIMARY_TIMESTAMP", value, 1), 0);
+        config = ApplicationRuntimeConfiguration::fromEnvironment(aircraft);
+        EXPECT_EQ(config.primary_sensor_timestamp, SensorTimestampMode::INVALID);
+    }
 }
 
 TEST(ApplicationRuntimeConfigurationTest, ProductionRejectsExplicitPartitioningOptOut) {

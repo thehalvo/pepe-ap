@@ -12,6 +12,14 @@ namespace hal {
 
 using avionics::ARINC629Message;
 
+enum class RxTimestampQuality {
+    UNAVAILABLE,
+    // The adapter supplied the capture for this FIFO head.
+    HARDWARE_CAPTURE,
+    // The time is an earliest possible value from a confirmed empty FIFO observation.
+    CONSERVATIVE_FIFO_BOUND
+};
+
 class ARINC429HAL {
 public:
     struct HardwareConfig {
@@ -38,6 +46,9 @@ public:
         uintptr_t base_address;
         uint32_t irq_number;
         InterruptPriority interrupt_priority;
+        // True only when the adapter register contains low 32 bit steady clock microseconds
+        // captured for the matching FIFO head.
+        bool synchronized_rx_timestamps{false};
     };
     
     struct TransceiverStatus {
@@ -69,6 +80,12 @@ public:
     
     virtual HALResult write_word(uint32_t word) = 0;
     virtual HALResult read_word(uint32_t& word) = 0;
+    // Successful reads pair one FIFO word with its time in the application steady clock.
+    // A timing error consumes an invalid head and leaves the output values unchanged.
+    virtual HALResult read_timestamped_word(
+        uint32_t&, std::chrono::steady_clock::time_point&, RxTimestampQuality&) {
+        return HALResult::ERROR_NOT_SUPPORTED;
+    }
     virtual bool is_data_available() const = 0;
     
     virtual HALResult set_label_filter(uint8_t label, bool enable) = 0;

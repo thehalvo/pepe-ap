@@ -12,9 +12,29 @@
 #include "hal/arinc429_hardware_drivers.h"
 #include "hal/arinc_hal_interface.h"
 #include "hal/hal_types.h"
+#include "../../../src/hal/arinc429_rx_timestamp.h"
 
 using namespace autopilot::hal;
 using namespace testing;
+
+TEST(ARINC429CaptureTimeTest, ExpandsWrappedCounterOnlyInsideConfirmedWindow) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    using arinc429_detail::expand_rx_timestamp;
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    const auto wrap = Clock::time_point{std::chrono::microseconds{1LL << 32}};
+    const auto empty = wrap - 8us;
+    const auto received = wrap + 4us;
+
+    EXPECT_EQ(expand_rx_timestamp(0xFFFFFFF8U, empty, received), empty);
+    EXPECT_EQ(expand_rx_timestamp(0U, empty, received), wrap);
+    EXPECT_EQ(expand_rx_timestamp(4U, empty, received), received);
+    EXPECT_FALSE(expand_rx_timestamp(0xFFFFFFF7U, empty, received));
+    EXPECT_FALSE(expand_rx_timestamp(5U, empty, received));
+    EXPECT_FALSE(expand_rx_timestamp(0U, received, empty));
+    EXPECT_FALSE(expand_rx_timestamp(0U, {}, received));
+    EXPECT_FALSE(expand_rx_timestamp(0U, wrap - std::chrono::microseconds{1LL << 31}, wrap));
+}
 
 // Test fixture for HoltHI3593Driver tests
 class HoltHI3593DriverTest : public ::testing::Test {
@@ -97,6 +117,15 @@ protected:
         config.irq_number = 0;
         config.interrupt_priority = InterruptPriority::MEDIUM;
         return config;
+    }
+
+    void simulateRxData(uint32_t channel, uint32_t data) {
+        const uint32_t data_register = hi3598::REG_RX_DATA_BASE +
+            (channel * hi3598::CHANNEL_OFFSET);
+        register_space_[data_register / sizeof(uint32_t)] = data;
+        register_space_[hi3598::REG_STATUS / sizeof(uint32_t)] &=
+            ~(1U << (channel + 8));
+        register_space_[hi3598::REG_STATUS / sizeof(uint32_t)] |= 1U << channel;
     }
 
     uint32_t* register_space_;
@@ -271,6 +300,71 @@ TEST_F(HoltHI3593DriverTest, ReadWordSuccess) {
     HALResult result = driver.read_word(received_word);
     EXPECT_EQ(result, HALResult::SUCCESS);
     EXPECT_EQ(received_word, expected_data);
+}
+
+TEST_F(HoltHI3593DriverTest, SynchronizedCaptureIsRejectedWhenUnavailable) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    HoltHI3593Driver driver(simulated_base_);
+    auto config = createConfig();
+    config.synchronized_rx_timestamps = true;
+
+    EXPECT_EQ(driver.initialize(config), HALResult::ERROR_NOT_SUPPORTED);
+}
+
+TEST_F(HoltHI3593DriverTest, MissingHardwareStatusDoesNotEstablishEmptyBound) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    HoltHI3593Driver driver(simulated_base_);
+    const auto config = createConfig();
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+
+    register_space_[hi3593::REG_STATUS / sizeof(uint32_t)] = 0xFFFFFFFFU;
+    EXPECT_EQ(driver.enable_receiver(), HALResult::ERROR_HARDWARE_FAULT);
+
+    register_space_[hi3593::REG_STATUS / sizeof(uint32_t)] =
+        hi3593::STATUS_TX_READY | hi3593::STATUS_RX2_FIFO_EMPTY;
+    ASSERT_EQ(driver.enable_receiver(), HALResult::SUCCESS);
+    simulateRxData(0, 0x10000004);
+
+    uint32_t word = 0xA5A5A5A5;
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::UNAVAILABLE;
+    EXPECT_EQ(driver.read_timestamped_word(word, timestamp, quality), HALResult::TIMING_ERROR);
+    EXPECT_EQ(word, 0xA5A5A5A5U);
+    EXPECT_EQ(driver.get_diagnostics().total_words_received, 1U);
+}
+
+TEST_F(HoltHI3593DriverTest, ConservativeBoundSurvivesBacklogAndRefreshesAfterEmpty) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    HoltHI3593Driver driver(simulated_base_);
+    const auto config = createConfig();
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+    ASSERT_EQ(driver.enable_receiver(), HALResult::SUCCESS);
+    const auto enabled_time = std::chrono::steady_clock::now();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    simulateRxData(0, 0x10000001);
+    uint32_t word = 0;
+    std::chrono::steady_clock::time_point first_timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::CONSERVATIVE_FIFO_BOUND;
+    ASSERT_EQ(driver.read_timestamped_word(word, first_timestamp, quality), HALResult::SUCCESS);
+    EXPECT_EQ(word, 0x10000001U);
+    EXPECT_LE(first_timestamp, enabled_time);
+    EXPECT_EQ(quality, RxTimestampQuality::CONSERVATIVE_FIFO_BOUND);
+
+    simulateRxData(0, 0x10000002);
+    std::chrono::steady_clock::time_point backlog_timestamp;
+    ASSERT_EQ(driver.read_timestamped_word(word, backlog_timestamp, quality), HALResult::SUCCESS);
+    EXPECT_EQ(word, 0x10000002U);
+    EXPECT_EQ(backlog_timestamp, first_timestamp);
+
+    register_space_[hi3593::REG_STATUS / sizeof(uint32_t)] |= hi3593::STATUS_RX1_FIFO_EMPTY;
+    EXPECT_EQ(driver.read_timestamped_word(word, backlog_timestamp, quality), HALResult::ERROR_TIMEOUT);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    simulateRxData(0, 0x10000003);
+    std::chrono::steady_clock::time_point refreshed_timestamp;
+    ASSERT_EQ(driver.read_timestamped_word(word, refreshed_timestamp, quality), HALResult::SUCCESS);
+    EXPECT_EQ(word, 0x10000003U);
+    EXPECT_GT(refreshed_timestamp, first_timestamp);
 }
 
 TEST_F(HoltHI3593DriverTest, ReadWordFromEmptyFifoFails) {
@@ -461,6 +555,99 @@ TEST_F(HoltHI3598DriverTest, ChannelStatus) {
     EXPECT_FALSE(status.tx_ready);  // RX only device
 }
 
+TEST_F(HoltHI3598DriverTest, TimestampedReadPairsChannelDataWithCaptureRegister) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    HoltHI3598Driver driver(simulated_base_);
+    auto config = createConfig();
+    config.synchronized_rx_timestamps = true;
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+    ASSERT_EQ(driver.enable_channel(3), HALResult::SUCCESS);
+
+    const auto expected_capture = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch());
+    const uint32_t timestamp_register = hi3598::REG_TIMESTAMP_BASE +
+        (3 * hi3598::CHANNEL_OFFSET);
+    register_space_[timestamp_register / sizeof(uint32_t)] =
+        static_cast<uint32_t>(static_cast<uint64_t>(expected_capture.count()));
+    simulateRxData(3, 0x30000003);
+
+    uint32_t word = 0;
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::CONSERVATIVE_FIFO_BOUND;
+    ASSERT_EQ(driver.read_timestamped_word_from_channel(3, word, timestamp, quality),
+              HALResult::SUCCESS);
+    EXPECT_EQ(word, 0x30000003U);
+    EXPECT_EQ(std::chrono::duration_cast<std::chrono::microseconds>(
+                  timestamp.time_since_epoch()), expected_capture);
+    EXPECT_EQ(quality, RxTimestampQuality::HARDWARE_CAPTURE);
+}
+
+TEST_F(HoltHI3598DriverTest, AmbiguousCaptureIsDiscardedWithoutPublishingPair) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    HoltHI3598Driver driver(simulated_base_);
+    auto config = createConfig();
+    config.synchronized_rx_timestamps = true;
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+    ASSERT_EQ(driver.enable_channel(2), HALResult::SUCCESS);
+
+    const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch());
+    const uint32_t timestamp_register = hi3598::REG_TIMESTAMP_BASE +
+        (2 * hi3598::CHANNEL_OFFSET);
+    register_space_[timestamp_register / sizeof(uint32_t)] = static_cast<uint32_t>(
+        static_cast<uint64_t>(now_us.count()) + 0x80000000ULL);
+    simulateRxData(2, 0x20000002);
+
+    uint32_t word = 0xA5A5A5A5;
+    const auto original_timestamp = std::chrono::steady_clock::time_point{};
+    auto timestamp = original_timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::CONSERVATIVE_FIFO_BOUND;
+    EXPECT_EQ(driver.read_timestamped_word_from_channel(2, word, timestamp, quality),
+              HALResult::TIMING_ERROR);
+    EXPECT_EQ(word, 0xA5A5A5A5U);
+    EXPECT_EQ(timestamp, original_timestamp);
+    EXPECT_EQ(quality, RxTimestampQuality::CONSERVATIVE_FIFO_BOUND);
+    EXPECT_EQ(driver.get_diagnostics().total_words_received, 1U);
+}
+
+TEST_F(HoltHI3598DriverTest, EmptyBoundRequiresExplicitEmptyStatus) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    HoltHI3598Driver driver(simulated_base_);
+    const auto config = createConfig();
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+
+    register_space_[hi3598::REG_STATUS / sizeof(uint32_t)] = 0xFFFFFFFFU;
+    EXPECT_EQ(driver.enable_channel(4), HALResult::ERROR_HARDWARE_FAULT);
+
+    register_space_[hi3598::REG_STATUS / sizeof(uint32_t)] =
+        hi3598::STATUS_FIFO_EMPTY_MASK & ~(1U << 12);
+    ASSERT_EQ(driver.enable_channel(4), HALResult::SUCCESS);
+    uint32_t word = 0xB6B6B6B6;
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::UNAVAILABLE;
+    EXPECT_EQ(driver.read_timestamped_word_from_channel(4, word, timestamp, quality),
+              HALResult::ERROR_TIMEOUT);
+
+    register_space_[hi3598::REG_STATUS / sizeof(uint32_t)] |= 1U << 4;
+    register_space_[(hi3598::REG_RX_DATA_BASE + (4 * hi3598::CHANNEL_OFFSET)) /
+                    sizeof(uint32_t)] = 0x40000004;
+    EXPECT_EQ(driver.read_timestamped_word_from_channel(4, word, timestamp, quality),
+              HALResult::TIMING_ERROR);
+    EXPECT_EQ(word, 0xB6B6B6B6U);
+
+    register_space_[hi3598::REG_STATUS / sizeof(uint32_t)] = 0xFFFFFFFFU;
+    EXPECT_EQ(driver.read_timestamped_word_from_channel(4, word, timestamp, quality),
+              HALResult::ERROR_HARDWARE_FAULT);
+    register_space_[hi3598::REG_STATUS / sizeof(uint32_t)] = hi3598::STATUS_FIFO_EMPTY_MASK;
+    EXPECT_EQ(driver.read_timestamped_word_from_channel(4, word, timestamp, quality),
+              HALResult::ERROR_TIMEOUT);
+    simulateRxData(4, 0x40000005U);
+    ASSERT_EQ(driver.read_timestamped_word_from_channel(4, word, timestamp, quality),
+              HALResult::SUCCESS);
+    EXPECT_EQ(word, 0x40000005U);
+    EXPECT_EQ(quality, RxTimestampQuality::CONSERVATIVE_FIFO_BOUND);
+}
+
 TEST_F(HoltHI3598DriverTest, LoopbackNotSupported) {
     HoltHI3598Driver driver(simulated_base_);
     auto config = createConfig();
@@ -578,6 +765,78 @@ TEST_F(DDCBU65170DriverTest, ReadFromSpecificChannel) {
     HALResult result = driver.read_word_from_channel(3, received);
     EXPECT_EQ(result, HALResult::SUCCESS);
     EXPECT_EQ(received, expected);
+}
+
+TEST_F(DDCBU65170DriverTest, TimestampedReadUsesMatchingReceiverCaptureRegister) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    DDCBU65170Driver driver(simulated_base_);
+    auto config = createConfig();
+    config.synchronized_rx_timestamps = true;
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+    ASSERT_EQ(driver.enable_rx_channel(5), HALResult::SUCCESS);
+
+    const auto expected_capture = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch());
+    const uint32_t rx_base = bu65170::REG_RX_BASE +
+        (5 * bu65170::RX_CHANNEL_SIZE);
+    register_space_[(rx_base + bu65170::REG_RX_TIMESTAMP) / sizeof(uint32_t)] =
+        static_cast<uint32_t>(static_cast<uint64_t>(expected_capture.count()));
+    simulateRxData(5, 0x50000005);
+
+    uint32_t word = 0;
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::CONSERVATIVE_FIFO_BOUND;
+    ASSERT_EQ(driver.read_timestamped_word_from_channel(5, word, timestamp, quality),
+              HALResult::SUCCESS);
+    EXPECT_EQ(word, 0x50000005U);
+    EXPECT_EQ(std::chrono::duration_cast<std::chrono::microseconds>(
+                  timestamp.time_since_epoch()), expected_capture);
+    EXPECT_EQ(quality, RxTimestampQuality::HARDWARE_CAPTURE);
+}
+
+TEST_F(DDCBU65170DriverTest, FallbackTimestampUsesEmptyFifoBound) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    DDCBU65170Driver driver(simulated_base_);
+    const auto config = createConfig();
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+    ASSERT_EQ(driver.enable_rx_channel(3), HALResult::SUCCESS);
+    const auto enabled_time = std::chrono::steady_clock::now();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    simulateRxData(3, 0x30000003);
+
+    uint32_t word = 0;
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::HARDWARE_CAPTURE;
+    ASSERT_EQ(driver.read_timestamped_word_from_channel(3, word, timestamp, quality),
+              HALResult::SUCCESS);
+    EXPECT_EQ(word, 0x30000003U);
+    EXPECT_LE(timestamp, enabled_time);
+    EXPECT_EQ(quality, RxTimestampQuality::CONSERVATIVE_FIFO_BOUND);
+}
+
+TEST_F(DDCBU65170DriverTest, MissingHardwareStatusDoesNotEstablishEmptyBound) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    DDCBU65170Driver driver(simulated_base_);
+    const auto config = createConfig();
+    ASSERT_EQ(driver.initialize(config), HALResult::SUCCESS);
+
+    const uint32_t rx_base = bu65170::REG_RX_BASE +
+        (3 * bu65170::RX_CHANNEL_SIZE);
+    register_space_[(rx_base + bu65170::REG_RX_STATUS) / sizeof(uint32_t)] = 0xFFFFFFFFU;
+    EXPECT_EQ(driver.enable_rx_channel(3), HALResult::ERROR_HARDWARE_FAULT);
+
+    register_space_[(rx_base + bu65170::REG_RX_STATUS) / sizeof(uint32_t)] =
+        bu65170::STATUS_READY;
+    ASSERT_EQ(driver.enable_rx_channel(3), HALResult::SUCCESS);
+    simulateRxData(3, 0x30000004);
+
+    uint32_t word = 0xC7C7C7C7;
+    std::chrono::steady_clock::time_point timestamp;
+    RxTimestampQuality quality = RxTimestampQuality::UNAVAILABLE;
+    EXPECT_EQ(driver.read_timestamped_word_from_channel(3, word, timestamp, quality),
+              HALResult::TIMING_ERROR);
+    EXPECT_EQ(word, 0xC7C7C7C7U);
 }
 
 TEST_F(DDCBU65170DriverTest, DmaConfiguration) {

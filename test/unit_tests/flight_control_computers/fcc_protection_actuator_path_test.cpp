@@ -26,6 +26,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace ap {
 namespace test {
@@ -1452,21 +1453,48 @@ static void checkConnectedBankRecovery(
     ASSERT_EQ(fcc->start(), StatusCode::OK);
 
     const auto deadline = onset + std::chrono::milliseconds(200);
+    std::vector<TimePoint> acquisitions{onset};
     FCCActuatorDelivery delivery;
     ControlCommands commands;
     do {
-        refreshAoAProtectionSample(sensor_data, std::chrono::steady_clock::now());
-        ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
-        ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
+        // Sample at 50 Hz independently of how often the test checks the actuator.
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= acquisitions.back() + std::chrono::milliseconds(20)) {
+            refreshAoAProtectionSample(sensor_data, now);
+            ASSERT_EQ(fcc->updateSensorData(sensor_data), StatusCode::OK);
+            ASSERT_EQ(fcc->setPilotInputs(pilot_input), StatusCode::OK);
+            acquisitions.push_back(now);
+        }
         delivery = fcc->getActuatorDelivery();
         commands = fcc->getControlCommands();
         if (delivery.source == FCCActuatorSource::CHANNEL_VOTE && commands.valid) {
+            const auto latency_ms = fcc->getInputToOutputLatency();
+            if (fcc->getActuatorDelivery().cycle_id != delivery.cycle_id) {
+                delivery = {};
+                continue;
+            }
+            EXPECT_NE(std::find(acquisitions.begin(), acquisitions.end(), delivery.sample_time),
+                      acquisitions.end());
+            EXPECT_GE(delivery.accepted_at, delivery.sample_time);
+            const auto age = std::chrono::duration<double, std::milli>(
+                delivery.accepted_at - delivery.sample_time);
+            EXPECT_NEAR(latency_ms, age.count(), 0.001);
             EXPECT_LT(commands.aileron * bank_angle, 0.0) << "Cycle " << delivery.cycle_id;
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     } while (std::chrono::steady_clock::now() < deadline);
 
+    if (delivery.source != FCCActuatorSource::CHANNEL_VOTE || !commands.valid) {
+        FCCSafetyEvent event;
+        while (fcc->tryReadSafetyEvent(event)) {
+            if (event.code == FCCSafetyEventCode::ACTUATOR_DEADLINE_TRANSFER) {
+                ADD_FAILURE() << "Cycle " << event.cycle_id << " transferred after "
+                              << event.value << " ms, receipt after "
+                              << event.auxiliary_value << " ms";
+            }
+        }
+    }
     const bool healthy_while_running = fcc->isHealthy();
     const double unprotected_aileron =
         connected_fep_coordinator->getCurrentState().fcc_commanded.aileron;
@@ -1516,7 +1544,7 @@ static void checkConnectedBankRecovery(
 }
 
 TEST(FCCProtectionActuatorPathTest, ConnectedFCCPreservesBankCorrectionDuringStallProtection) {
-    RecordProperty("requirements", "PR-FEP-04 FR-FEP-06 FR-SP-06 SR-FCC-04");
+    RecordProperty("requirements", "PR-FEP-04 FR-FEP-06 FR-SP-06 SR-FCC-04 PR-FCC-02 CR-PT-02");
     const AircraftConfiguration config;
     for (const double direction : {1.0, -1.0}) {
         SCOPED_TRACE(direction);

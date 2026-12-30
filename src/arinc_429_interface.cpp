@@ -1,11 +1,15 @@
 #include "arinc_429_interface.h"
 #include "hal/arinc429_hardware_drivers.h"
+#include "arinc_429_receive_adapter_internal.h"
 #include <algorithm>
 #include <cmath>
 #include <sstream>
 #include <iomanip>
 #include <fstream>
 #include <condition_variable>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 using namespace autopilot;
 
@@ -97,7 +101,7 @@ private:
 
 public:
     StatusCode initialize(const ARINC429Interface::Config& config) override {
-        (void)config;
+        if (config.synchronized_rx_timestamps) return StatusCode::INVALID_PARAMETER;
         std::lock_guard<std::mutex> lock(mock_mutex_);
         initialized_ = true;
         return StatusCode::SUCCESS;
@@ -212,6 +216,7 @@ private:
             case hal::HALResult::ERROR_TIMEOUT: return StatusCode::ERROR_TIMEOUT;
             case hal::HALResult::ERROR_NOT_INITIALIZED: return StatusCode::NOT_INITIALIZED;
             case hal::HALResult::ERROR_INVALID_PARAMETER: return StatusCode::INVALID_PARAMETER;
+            case hal::HALResult::TIMING_ERROR: return StatusCode::ERROR_TIMING_VIOLATION;
             case hal::HALResult::ERROR_BUSY: return StatusCode::ERROR_GENERAL;
             case hal::HALResult::ERROR_SELF_TEST_FAILED: return StatusCode::WARNING;
             default: return StatusCode::ERROR_GENERAL;
@@ -234,6 +239,7 @@ public:
         hal_config_.enable_hardware_filtering = true;
         hal_config_.rx_buffer_size = config.rx_buffer_size;
         hal_config_.tx_buffer_size = config.tx_buffer_size;
+        hal_config_.synchronized_rx_timestamps = config.synchronized_rx_timestamps;
         hal_config_.base_address = parseBaseAddress(config.port_name);
         hal_config_.irq_number = 0;
         hal_config_.interrupt_priority = hal::InterruptPriority::HIGH;
@@ -293,26 +299,19 @@ public:
     }
 
     StatusCode receiveWord(ARINC429Word& word, std::chrono::milliseconds timeout) override {
-        if (!initialized_ || !hal_driver_) {
-            return StatusCode::NOT_INITIALIZED;
-        }
-
-        // Poll for data with timeout
         auto start = std::chrono::steady_clock::now();
         while (true) {
+            hal::HALResult result;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (hal_driver_->is_data_available()) {
-                    uint32_t raw_word = 0;
-                    auto result = hal_driver_->read_word(raw_word);
-                    if (result == hal::HALResult::SUCCESS) {
-                        word.raw_word = raw_word;
-                        word.timestamp = std::chrono::steady_clock::now();
-                        return StatusCode::SUCCESS;
-                    }
-                    return statusCodeFromHal(result);
+                if (!initialized_ || !hal_driver_) {
+                    return StatusCode::NOT_INITIALIZED;
                 }
+                result = arinc429_detail::readTimestampedWord(
+                    *hal_driver_, word, hal_config_.synchronized_rx_timestamps);
             }
+            if (result == hal::HALResult::SUCCESS) return StatusCode::SUCCESS;
+            if (result != hal::HALResult::ERROR_TIMEOUT) return statusCodeFromHal(result);
 
             auto elapsed = std::chrono::steady_clock::now() - start;
             if (elapsed >= timeout) {
@@ -397,7 +396,9 @@ StatusCode ARINC429Interface::initialize() {
         const StatusCode status = hardware_->initialize(config_);
         if (status != StatusCode::SUCCESS) return status;
 
-        latest_timing_compliant_.store(true);
+        latest_tx_timing_compliant_.store(true);
+        latest_rx_timing_compliant_.store(true);
+        latest_rx_acquisition_valid_.store(true);
         critical_expiry_.store(std::chrono::steady_clock::time_point::max());
         {
             std::lock_guard<std::mutex> handler_lock(handler_mutex_);
@@ -448,11 +449,13 @@ StatusCode ARINC429Interface::finishShutdown() {
     tx_cv_.notify_all();
     monitor_cv_.notify_all();
 
-    if (rx_thread_.joinable()) rx_thread_.join();
     if (tx_thread_.joinable()) tx_thread_.join();
     if (monitor_thread_.joinable()) monitor_thread_.join();
 
+    // Interrupt the outstanding read before joining the receiver. Waiting for its
+    // timeout during bus replacement can expire the healthy channel's input.
     const auto status = hardware_->shutdown();
+    if (rx_thread_.joinable()) rx_thread_.join();
     {
         std::scoped_lock queues(rx_mutex_, tx_mutex_);
         while (!rx_buffer_.empty()) rx_buffer_.pop();
@@ -513,7 +516,6 @@ StatusCode ARINC429Interface::receiveWord(ARINC429Word& word, std::chrono::milli
     word = rx_buffer_.front();
     rx_buffer_.pop();
     
-    updatePerformanceMetrics(true);
     return StatusCode::SUCCESS;
 }
 
@@ -638,6 +640,7 @@ StatusCode ARINC429Interface::runLoopbackTest() {
 bool ARINC429Interface::isHealthy() const {
     if (!initialized_.load()) return false;
     if (!hardware_->isHealthy()) return false;
+    if (!latest_rx_acquisition_valid_.load()) return false;
     if (!isWithinPerformanceConstraints()) return false;
     
     std::lock_guard<std::mutex> lock(fault_mutex_);
@@ -651,6 +654,10 @@ StatusCode ARINC429Interface::detectFaults() {
     
     if (!hardware_->isHealthy()) {
         active_faults_.push_back("Hardware interface unhealthy");
+    }
+
+    if (!latest_rx_acquisition_valid_.load()) {
+        active_faults_.push_back("Receive timestamp acquisition failed");
     }
     
     if (getPerformanceMetrics().getErrorRate() > config_.max_error_rate) {
@@ -713,22 +720,49 @@ StatusCode ARINC429Interface::generateComplianceReport() const {
 }
 
 void ARINC429Interface::receiveThreadFunction() {
+#if defined(__APPLE__)
+    // Match the sensor producer and fusion tasks while draining a sensor frame.
+    if (config_.data_rate == ARINC429DataRate::HIGH_SPEED) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+#endif
     std::unique_lock<std::mutex> lock(rx_mutex_);
     while (initialized_) {
         lock.unlock();
         ARINC429Word word;
         StatusCode status = hardware_->receiveWord(word, config_.rx_timeout);
+        if (!initialized_.load()) return;
 
         if (status == StatusCode::SUCCESS) {
+            if (!hardware_->isSimulationBackend()) {
+                latest_rx_acquisition_valid_.store(true);
+                const auto receive_latency = std::chrono::steady_clock::now() - word.timestamp;
+                latest_rx_timing_compliant_.store(transport_timing::recordLatency(
+                    metrics_, receive_latency, config_.rx_timeout, true));
+            }
             processReceivedWord(word);
         } else if (status != StatusCode::ERROR_TIMEOUT) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            latest_rx_timing_compliant_.store(false);
+            metrics_.timing_violations.fetch_add(1);
+            if (status == StatusCode::ERROR_TIMING_VIOLATION) {
+                // The driver discarded the word. Continue draining the receive FIFO.
+                latest_rx_acquisition_valid_.store(false);
+                metrics_.words_received.fetch_add(1);
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            }
         }
         lock.lock();
     }
 }
 
 void ARINC429Interface::transmitThreadFunction() {
+#if defined(__APPLE__)
+    // In simulation the transmitter feeds the receive FIFO.
+    if (hardware_->isSimulationBackend() && config_.data_rate == ARINC429DataRate::HIGH_SPEED) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+#endif
     std::unique_lock<std::mutex> lock(tx_mutex_);
     while (initialized_) {
         tx_cv_.wait(lock, [this] { return !tx_buffer_.empty() || !initialized_; });
@@ -749,7 +783,8 @@ void ARINC429Interface::transmitThreadFunction() {
         const auto call_latency = std::chrono::steady_clock::now() - call_started_at;
         const auto transport_latency = wait_latency + std::max(
             call_latency, std::chrono::duration_cast<std::chrono::steady_clock::duration>(wire_latency));
-        updateTransportLatency(transport_latency, status == StatusCode::SUCCESS);
+        latest_tx_timing_compliant_.store(transport_timing::recordLatency(
+            metrics_, transport_latency, config_.tx_timeout, status == StatusCode::SUCCESS));
         updatePerformanceMetrics(status == StatusCode::SUCCESS);
         lock.lock();
     }
@@ -769,6 +804,7 @@ void ARINC429Interface::monitorThreadFunction() {
 }
 
 void ARINC429Interface::processReceivedWord(const ARINC429Word& word) {
+    metrics_.words_received.fetch_add(1);
     if (!validateWord(word)) {
         // Notify monitoring clients without queuing a measurement or refreshing its age.
         if (isAirDataFailureStatus(word)) {
@@ -797,7 +833,9 @@ void ARINC429Interface::processReceivedWord(const ARINC429Word& word) {
     std::lock_guard<std::mutex> handler_lock(handler_mutex_);
     auto it = label_handlers_.find(word.getLabel());
     if (it != label_handlers_.end()) {
-        it->second.last_received = std::chrono::steady_clock::now();
+        it->second.last_received = hardware_->isSimulationBackend()
+            ? std::chrono::steady_clock::now()
+            : word.timestamp;
         if (it->second.is_critical) {
             critical_expiry_.store(transport_timing::firstExpiry(label_handlers_));
         }
@@ -825,12 +863,6 @@ void ARINC429Interface::updatePerformanceMetrics(bool transmission_success, bool
     }
 }
 
-void ARINC429Interface::updateTransportLatency(
-    std::chrono::steady_clock::duration latency, bool transport_completed) {
-    latest_timing_compliant_.store(transport_timing::recordLatency(
-        metrics_, latency, config_.tx_timeout, transport_completed));
-}
-
 void ARINC429Interface::checkDataStaleness() {
     std::lock_guard<std::mutex> lock(handler_mutex_);
     for (const auto& handler_pair : label_handlers_) {
@@ -854,7 +886,8 @@ void ARINC429Interface::logComplianceEvent(const std::string& event) const {
 }
 
 bool ARINC429Interface::checkTimingConstraints() const {
-    if (!initialized_.load() || !latest_timing_compliant_.load() ||
+    if (!initialized_.load() || !latest_tx_timing_compliant_.load() ||
+        !latest_rx_timing_compliant_.load() ||
         std::chrono::steady_clock::now() > critical_expiry_.load()) {
         return false;
     }

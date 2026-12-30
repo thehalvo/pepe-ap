@@ -14,6 +14,7 @@
 #include <array>
 #include <mutex>
 #include <functional>
+#include <optional>
 
 namespace autopilot {
 namespace hal {
@@ -266,6 +267,10 @@ public:
 
     HALResult write_word(uint32_t word) override;
     HALResult read_word(uint32_t& word) override;
+    HALResult read_timestamped_word(
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality) override;
     bool is_data_available() const override;
 
     HALResult set_label_filter(uint8_t label, bool enable) override;
@@ -280,6 +285,11 @@ public:
 
     // Extended functionality for production use
     HALResult read_word_from_channel(uint32_t channel, uint32_t& word);
+    HALResult read_timestamped_word_from_channel(
+        uint32_t channel,
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality);
     HALResult set_data_rate(bool high_speed);
     HALResult enable_interrupts(uint32_t mask, ARINC429InterruptCallback callback);
     HALResult disable_interrupts();
@@ -311,6 +321,7 @@ private:
     // Diagnostics tracking
     mutable ARINC429DiagnosticData diagnostics_;
     std::chrono::steady_clock::time_point last_rx_timestamp_;
+    std::array<std::optional<std::chrono::steady_clock::time_point>, 2> rx_empty_bounds_{};
 
     // Interrupt handling
     ARINC429InterruptCallback interrupt_callback_;
@@ -323,6 +334,13 @@ private:
     void update_diagnostics_on_error(uint32_t status);
     void apply_label_filters();
     HALResult configure_clock_divider();
+    HALResult read_timestamped_word_from_channel_locked(
+        uint32_t channel,
+        uint32_t status,
+        std::chrono::steady_clock::time_point empty_observation_time,
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality);
 };
 
 // HOLT HI-3598 Hardware Driver
@@ -351,6 +369,10 @@ public:
 
     HALResult write_word(uint32_t word) override;
     HALResult read_word(uint32_t& word) override;
+    HALResult read_timestamped_word(
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality) override;
     bool is_data_available() const override;
 
     HALResult set_label_filter(uint8_t label, bool enable) override;
@@ -365,6 +387,11 @@ public:
 
     // Extended functionality for multi-channel reception
     HALResult read_word_from_channel(uint32_t channel, uint32_t& word);
+    HALResult read_timestamped_word_from_channel(
+        uint32_t channel,
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality);
     HALResult enable_channel(uint32_t channel);
     HALResult disable_channel(uint32_t channel);
     HALResult get_channel_status(uint32_t channel, TransceiverStatus& status) const;
@@ -385,6 +412,8 @@ private:
 
     // Per-channel timestamps
     std::array<std::chrono::steady_clock::time_point, hi3598::NUM_CHANNELS> channel_timestamps_;
+    std::array<std::optional<std::chrono::steady_clock::time_point>, hi3598::NUM_CHANNELS>
+        channel_empty_bounds_{};
 
     // Diagnostics tracking
     mutable ARINC429DiagnosticData diagnostics_;
@@ -423,6 +452,10 @@ public:
 
     HALResult write_word(uint32_t word) override;
     HALResult read_word(uint32_t& word) override;
+    HALResult read_timestamped_word(
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality) override;
     bool is_data_available() const override;
 
     HALResult set_label_filter(uint8_t label, bool enable) override;
@@ -444,6 +477,11 @@ public:
 
     HALResult write_word_to_channel(uint32_t channel, uint32_t word);
     HALResult read_word_from_channel(uint32_t channel, uint32_t& word);
+    HALResult read_timestamped_word_from_channel(
+        uint32_t channel,
+        uint32_t& word,
+        std::chrono::steady_clock::time_point& timestamp,
+        RxTimestampQuality& quality);
     HALResult enable_tx_channel(uint32_t channel);
     HALResult disable_tx_channel(uint32_t channel);
     HALResult enable_rx_channel(uint32_t channel);
@@ -475,6 +513,8 @@ private:
 
     // Per-channel timestamps
     std::array<std::chrono::steady_clock::time_point, bu65170::NUM_RX_CHANNELS> rx_timestamps_;
+    std::array<std::optional<std::chrono::steady_clock::time_point>, bu65170::NUM_RX_CHANNELS>
+        rx_empty_bounds_{};
 
     // Diagnostics tracking
     mutable ARINC429DiagnosticData diagnostics_;
@@ -488,6 +528,7 @@ private:
     HALResult wait_for_rx_data(uint32_t channel, std::chrono::microseconds timeout);
     void configure_bit_timing(bool high_speed);
     HALResult perform_channel_loopback_test(uint32_t tx_channel, uint32_t rx_channel);
+    HALResult enable_rx_channel_locked(uint32_t channel);
 };
 
 // Production HAL Factory extension for hardware driver selection

@@ -5,8 +5,10 @@
 #include "ap_types.h"
 #include "logger.h"
 #include "redundancy_manager.h"
+#include "timing_validation.h"
 #include <gtest/gtest.h>
 #include <atomic>
+#include <cmath>
 #include <string>
 #include <memory>
 #include <thread>
@@ -53,6 +55,25 @@ protected:
         data.state.angle_of_attack = 2.0;
         
         return data;
+    }
+
+    void deliverNominalSample(SensorData sample) {
+        using namespace std::chrono_literals;
+        sample.timestamp = sample.state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fcc->updateSensorData(sample), StatusCode::OK);
+        // The first cycle establishes the CPU baseline. Observe the next receipt
+        // while this input is still within its nominal latency budget.
+        double first_delay = -1.0;
+        do {
+            const auto timing = FCCTimingValidation::getLatestBreakdown();
+            if (timing.loopDelayMeasured && timing.sensorInputTime == sample.timestamp) {
+                if (first_delay >= 0.0 && timing.totalLoopDelay > first_delay) return;
+                first_delay = timing.totalLoopDelay;
+            }
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < sample.timestamp + 40ms);
+        FAIL() << "Expected two measured deliveries within 40 ms at 100 Hz. First delay "
+               << first_delay << " ms, latest delay " << fcc->getInputToOutputLatency() << " ms";
     }
 
     void allowAccuracyScenarioTransitions() {
@@ -532,16 +553,11 @@ TEST_F(FlightControlComputerTest, HeadingHoldAccuracyVerification) {
 
 // Test input-to-output latency validation (40ms requirement)
 TEST_F(FlightControlComputerTest, InputOutputLatencyValidation) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
     // Start the FCC
     EXPECT_EQ(fcc->start(), StatusCode::OK);
     
-    // Update sensor data with timestamp
-    SensorData data = createValidSensorData();
-    data.timestamp = std::chrono::steady_clock::now();
-    fcc->updateSensorData(data);
-    
-    // Wait for processing to complete
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_NO_FATAL_FAILURE(deliverNominalSample(createValidSensorData()));
     
     // Check that latency is recorded
     Milliseconds latency = fcc->getInputToOutputLatency();
@@ -554,6 +570,57 @@ TEST_F(FlightControlComputerTest, InputOutputLatencyValidation) {
     EXPECT_TRUE(fcc->validateLatencyRequirement());
     
     // Stop the FCC
+    EXPECT_EQ(fcc->stop(), StatusCode::OK);
+}
+
+TEST_F(FlightControlComputerTest, BackdatedAcquisitionTimeReachesActuatorReceipt) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    using namespace std::chrono_literals;
+
+    ASSERT_EQ(fcc->setMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    fcc->setTargets(10000.0, 45.0);
+    ASSERT_EQ(fcc->start(), StatusCode::OK);
+
+    const auto newest_sample = std::chrono::steady_clock::now() - 4ms;
+    const auto acquired_at = newest_sample - 12ms;
+    SensorData sample = createValidSensorData();
+    sample.timestamp = newest_sample;
+    sample.state.timestamp = newest_sample;
+    sample.state.oldest_contributing_sample = acquired_at;
+
+    ASSERT_EQ(fcc->updateSensorData(sample), StatusCode::OK);
+
+    FCCActuatorDelivery delivery;
+    const auto deadline = std::chrono::steady_clock::now() + 250ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+        delivery = fcc->getActuatorDelivery();
+        if (delivery.source == FCCActuatorSource::CHANNEL_VOTE &&
+            delivery.sample_time == acquired_at) {
+            break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+
+    ASSERT_EQ(delivery.source, FCCActuatorSource::CHANNEL_VOTE);
+    ASSERT_EQ(delivery.sample_time, acquired_at);
+    ASSERT_GE(delivery.accepted_at, acquired_at);
+    const double acquisition_to_receipt_ms =
+        std::chrono::duration<double, std::milli>(delivery.accepted_at - acquired_at).count();
+    EXPECT_GT(acquisition_to_receipt_ms, 12.0);
+    const double measured_latency_ms = fcc->getInputToOutputLatency();
+    EXPECT_TRUE(std::isfinite(measured_latency_ms));
+    EXPECT_GE(measured_latency_ms + 0.5, acquisition_to_receipt_ms);
+
+    SensorData invalid_sample = sample;
+    invalid_sample.timestamp = TimePoint{};
+    invalid_sample.state.oldest_contributing_sample = TimePoint{};
+    EXPECT_EQ(fcc->updateSensorData(invalid_sample), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_TRUE(std::isnan(fcc->getInputToOutputLatency()));
+    EXPECT_FALSE(fcc->validateLatencyRequirement());
+    invalid_sample.timestamp = newest_sample;
+    invalid_sample.state.oldest_contributing_sample = newest_sample + 1ms;
+    EXPECT_EQ(fcc->updateSensorData(invalid_sample), StatusCode::ERROR_TIMING_VIOLATION);
+
     EXPECT_EQ(fcc->stop(), StatusCode::OK);
 }
 
@@ -673,10 +740,7 @@ TEST_F(FlightControlComputerTest, PerformanceValidationDifferentModes) {
     
     // Test in NONE mode (no tracking requirements apply)
     EXPECT_EQ(fcc->setMode(AutopilotMode::NONE), StatusCode::OK);
-    SensorData data = createValidSensorData();
-    fcc->updateSensorData(data);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_NO_FATAL_FAILURE(deliverNominalSample(createValidSensorData()));
     
     // Altitude and heading validation should return true (not applicable)
     EXPECT_TRUE(fcc->validateAltitudeAccuracy());
@@ -692,9 +756,7 @@ TEST_F(FlightControlComputerTest, PerformanceValidationDifferentModes) {
     SensorData approach_data = createValidSensorData();
     approach_data.state.altitude = 3010.0; // 10 ft error - within spec
     approach_data.state.attitude.yaw = 271.0; // 1° error - within spec
-    fcc->updateSensorData(approach_data);
-    
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_NO_FATAL_FAILURE(deliverNominalSample(approach_data));
     
     // All requirements should be met in approach mode
     EXPECT_TRUE(fcc->validateAltitudeAccuracy());
@@ -728,10 +790,7 @@ TEST_F(FlightControlComputerTest, ComprehensivePerformanceMonitoring) {
         SensorData test_data = createValidSensorData();
         test_data.state.altitude = scenario.first;
         test_data.state.attitude.yaw = scenario.second;
-        test_data.timestamp = std::chrono::steady_clock::now();
-        
-        fcc->updateSensorData(test_data);
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ASSERT_NO_FATAL_FAILURE(deliverNominalSample(test_data));
         
         // Verify metrics are being recorded
         EXPECT_GE(fcc->getAltitudeTrackingError(), 0.0);

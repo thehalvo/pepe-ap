@@ -1,8 +1,11 @@
 #include "arinc_429_interface.h"
 #include "arinc_629_interface.h"
+#include "hal/arinc429_hardware_drivers.h"
+#include "../src/arinc_429_receive_adapter_internal.h"
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -24,6 +27,119 @@ using avionics::ARINC629MessageID;
 using avionics::ARINC629Priority;
 using avionics::StatusCode;
 using namespace std::chrono_literals;
+
+TEST(ARINCTransportTimingTest, ReservesTheWholeSensorFrameBeforeFusion) {
+    RecordProperty("requirements", "PR-FCC-01 PR-FCC-02 CR-PT-01 CR-PT-02");
+    using namespace avionics::transport_timing;
+    constexpr auto bit_rate = static_cast<uint32_t>(avionics::ARINC429DataRate::HIGH_SPEED);
+    EXPECT_EQ(sensor_frame_words, 22U);
+    EXPECT_EQ(sensor_frame_transfer * bit_rate, 22 * 36 * 1s);
+    EXPECT_EQ(std::chrono::ceil<std::chrono::milliseconds>(sensor_frame_transfer), 8ms);
+}
+
+TEST(ARINC429ProductionReceiveAdapterTest, PropagatesConservativeHardwareBufferTimestamp) {
+    using namespace autopilot::hal;
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+
+    std::array<uint32_t, 0x100 / sizeof(uint32_t)> registers{};
+    registers[hi3593::REG_STATUS / sizeof(uint32_t)] =
+        hi3593::STATUS_TX_READY |
+        hi3593::STATUS_RX1_FIFO_EMPTY |
+        hi3593::STATUS_RX2_FIFO_EMPTY;
+
+    const auto base_address = reinterpret_cast<uintptr_t>(registers.data());
+    HoltHI3593Driver hardware(base_address);
+    ARINC429HAL::HardwareConfig hardware_config{};
+    hardware_config.channel_id = 0;
+    hardware_config.transceiver_type = ARINC429HAL::HardwareConfig::TransceiverType::HOLT_HI_3593;
+    hardware_config.clock_source = ARINC429HAL::HardwareConfig::ClockSource::INTERNAL;
+    hardware_config.enable_parity_check = true;
+    hardware_config.enable_hardware_filtering = true;
+    hardware_config.rx_buffer_size = 32;
+    hardware_config.tx_buffer_size = 32;
+    hardware_config.base_address = base_address;
+    hardware_config.irq_number = 0;
+    hardware_config.interrupt_priority = InterruptPriority::HIGH;
+    hardware_config.synchronized_rx_timestamps = false;
+
+    ASSERT_EQ(hardware.initialize(hardware_config), HALResult::SUCCESS);
+    ASSERT_EQ(hardware.enable_receiver(), HALResult::SUCCESS);
+
+    constexpr uint32_t expected_word = 0x65A5A5A5;
+    registers[hi3593::REG_RX1_DATA / sizeof(uint32_t)] = expected_word;
+    registers[hi3593::REG_STATUS / sizeof(uint32_t)] =
+        hi3593::STATUS_TX_READY | hi3593::STATUS_RX2_FIFO_EMPTY;
+    const auto queued_at = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(2ms);
+
+    ARINC429Word received_word;
+    ASSERT_EQ(avionics::arinc429_detail::readTimestampedWord(hardware, received_word, false),
+              HALResult::SUCCESS);
+    EXPECT_EQ(received_word.raw_word, expected_word);
+    EXPECT_GT(received_word.timestamp, std::chrono::steady_clock::time_point{});
+    EXPECT_LE(received_word.timestamp, queued_at);
+    EXPECT_GE(std::chrono::steady_clock::now() - received_word.timestamp, 2ms);
+
+    EXPECT_EQ(hardware.shutdown(), HALResult::SUCCESS);
+}
+
+TEST(ARINC429ProductionReceiveAdapterTest, RecoversAfterDiscardingCaptureBeforeLastEmpty) {
+    using namespace autopilot::hal;
+    using Clock = std::chrono::steady_clock;
+    using std::chrono::microseconds;
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+
+    std::array<uint32_t, 0x200 / sizeof(uint32_t)> registers{};
+    auto& status = registers[hi3598::REG_STATUS / sizeof(uint32_t)];
+    auto& data = registers[hi3598::REG_RX_DATA_BASE / sizeof(uint32_t)];
+    auto& capture = registers[hi3598::REG_TIMESTAMP_BASE / sizeof(uint32_t)];
+    status = hi3598::STATUS_FIFO_EMPTY_MASK;
+    ARINC429HAL::HardwareConfig config{};
+    config.transceiver_type = ARINC429HAL::HardwareConfig::TransceiverType::HOLT_HI_3598;
+    config.base_address = reinterpret_cast<uintptr_t>(registers.data());
+    config.rx_buffer_size = hi3598::RX_FIFO_DEPTH;
+    config.synchronized_rx_timestamps = true;
+    HoltHI3598Driver hardware(config.base_address);
+    const auto stale = std::chrono::duration_cast<microseconds>(Clock::now().time_since_epoch()) - 1ms;
+    ASSERT_EQ(hardware.initialize(config), HALResult::SUCCESS);
+    ASSERT_EQ(hardware.enable_receiver(), HALResult::SUCCESS);
+
+    status = (status & ~(1U << 8)) | 1U;
+    data = 0x12345678U;
+    capture = static_cast<uint32_t>(stale.count());
+    ARINC429Word received;
+    EXPECT_EQ(avionics::arinc429_detail::readTimestampedWord(hardware, received, true),
+              HALResult::TIMING_ERROR);
+    EXPECT_EQ(received.raw_word, 0U);
+    EXPECT_EQ(received.timestamp, Clock::time_point{});
+
+    const auto acquired = std::chrono::duration_cast<microseconds>(Clock::now().time_since_epoch());
+    capture = static_cast<uint32_t>(acquired.count());
+    data = 0x87654321U;
+    std::this_thread::sleep_for(2ms);
+    ASSERT_EQ(avionics::arinc429_detail::readTimestampedWord(hardware, received, true),
+              HALResult::SUCCESS);
+    EXPECT_EQ(received.raw_word, data);
+    EXPECT_EQ(received.timestamp, Clock::time_point{acquired});
+    EXPECT_EQ(hardware.shutdown(), HALResult::SUCCESS);
+}
+
+TEST(ARINC429ProductionReceiveAdapterTest, RejectsMissingFutureAndUnsynchronizedCaptureTimestamps) {
+    using autopilot::hal::RxTimestampQuality;
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_FALSE(avionics::arinc429_detail::isValidRxTimestamp(
+        now, RxTimestampQuality::UNAVAILABLE, false, now));
+    EXPECT_FALSE(avionics::arinc429_detail::isValidRxTimestamp(
+        std::chrono::steady_clock::time_point{}, RxTimestampQuality::HARDWARE_CAPTURE, false, now));
+    EXPECT_FALSE(avionics::arinc429_detail::isValidRxTimestamp(
+        now + 1ms, RxTimestampQuality::HARDWARE_CAPTURE, false, now));
+    EXPECT_FALSE(avionics::arinc429_detail::isValidRxTimestamp(
+        now, RxTimestampQuality::CONSERVATIVE_FIFO_BOUND, true, now));
+    EXPECT_TRUE(avionics::arinc429_detail::isValidRxTimestamp(
+        now, RxTimestampQuality::HARDWARE_CAPTURE, true, now));
+}
 
 template <typename Predicate>
 bool waitUntil(Predicate predicate, std::chrono::milliseconds timeout) {
@@ -78,6 +194,13 @@ TEST(ARINCTransportTimingTest, AcceptsBudgetBoundaryAndRejectsOverrun) {
     EXPECT_FALSE(avionics::transport_timing::meetsTransportDeadline(10ms + tick, 10ms));
     EXPECT_TRUE(avionics::transport_timing::meetsTransportDeadline(50ms - tick, 100ms));
     EXPECT_FALSE(avionics::transport_timing::meetsTransportDeadline(50ms, 100ms));
+}
+
+TEST_F(ARINC429TransportTimingTest, RejectsHardwareCaptureOnSimulationPort) {
+    RecordProperty("requirements", "PR-FCC-02 CR-PT-02");
+    config.synchronized_rx_timestamps = true;
+    interface = avionics::createARINC429Interface(config);
+    EXPECT_EQ(interface->initialize(), StatusCode::INVALID_PARAMETER);
 }
 
 TEST_F(ARINC429TransportTimingTest, CriticalLabelTimingIgnoresUnseenLabelsAndRecovers) {
