@@ -16,7 +16,9 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // Create FMS integration manager
+    // Different providers can reuse the same plan revision and leg numbers.
+    approach_capture_monitor_.reset();
+    invalidateApproachCaptureUnlocked();
     fms_integration_ = std::make_shared<FMSAutopilotIntegration>(fms_interface, nav_database);
 
     // Initialize FMS integration
@@ -314,8 +316,32 @@ StatusCode AutopilotFlightDirector::updateFMSGuidanceBody(const AircraftState& s
                 ? (vertical_guidance->external_source ? vertical_guidance->timestamp : state.timestamp)
                 : TimePoint{};
 
+        const bool active_approach_mode = isApproachGuidanceMode(active_mode_);
+        if (active_approach_mode) {
+            refreshApproachCaptureUnlocked();
+        }
+
         const bool lateral_available = hasCurrentFMSLateralGuidanceUnlocked();
         const bool vertical_available = hasCurrentFMSVerticalGuidanceUnlocked();
+        const bool approach_lateral_command_lost =
+            active_mode_ == AutopilotMode::APPROACH_LNAV && !lateral_available;
+        const bool approach_vnav_command_lost =
+            active_mode_ == AutopilotMode::APPROACH_VNAV &&
+            (!lateral_available || !vertical_available);
+        if (approach_lateral_command_lost || approach_vnav_command_lost) {
+            // Missing guidance commands make the active approach unusable even
+            // when the raw approach source still reports a capture.
+            invalidateApproachCaptureUnlocked();
+        }
+
+        if (active_approach_mode && approach_capture_loss_pending_) {
+            const auto failures = collectAutomaticReversionFailures(
+                scheduler_aircraft_state_);
+            const StatusCode reversion_status = checkModeReversionUnlocked(failures);
+            if (reversion_status != StatusCode::OK) {
+                return reversion_status;
+            }
+        }
 
         switch (active_mode_) {
             case AutopilotMode::NAVIGATION:
@@ -341,15 +367,6 @@ StatusCode AutopilotFlightDirector::updateFMSGuidanceBody(const AircraftState& s
                     reversion_mode = AutopilotMode::VNAV;
                 } else {
                     reversion_mode = AutopilotMode::ALTITUDE_HOLD;
-                }
-                break;
-
-            case AutopilotMode::APPROACH_LNAV:
-            case AutopilotMode::APPROACH_VNAV:
-                if (!lateral_available ||
-                    (active_mode_ == AutopilotMode::APPROACH_VNAV &&
-                     !vertical_available)) {
-                    reversion_mode = AutopilotMode::GO_AROUND;
                 }
                 break;
 

@@ -64,6 +64,8 @@ protected:
     StatusCode submitPhase(FlightPhase phase) {
         auto state = createValidAircraftState();
         state.flight_phase = phase;
+        state.nav_valid = phase == FlightPhase::APPROACH;
+        state.approach_captured = phase == FlightPhase::APPROACH;
         return flight_director_->processInputs(state, createNeutralPilotInputs());
     }
 

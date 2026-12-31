@@ -280,6 +280,8 @@ void ModeEngagementInterlock::initializeModePreconditions() {
          "Maximum 250 knots for approach mode", nullptr},
         {PreconditionType::FLIGHT_PHASE_REQUIRED, static_cast<double>(FlightPhase::APPROACH), 0.0, true,
          "Aircraft must be in approach phase", nullptr},
+        {PreconditionType::APPROACH_CAPTURE, 1.0, 0.0, true,
+         "Approach guidance must be captured", nullptr},
         {PreconditionType::BANK_ANGLE_MAXIMUM, 0.0, 20.0, true,
          "Bank angle must be less than 20 degrees for approach engagement", nullptr}
     };

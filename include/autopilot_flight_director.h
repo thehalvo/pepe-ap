@@ -2,6 +2,7 @@
 #define AUTOPILOT_FLIGHT_DIRECTOR_H
 
 #include "ap_types.h"
+#include "approach_capture_monitor.h"
 #include "pilot_input_sample.h"
 #include "aircraft_configuration.h"
 #include "go_around_guidance.h"
@@ -2239,7 +2240,8 @@ private:
     bool isCriticalSensorStateValidForModeLogicUnlocked() const;
     StatusCode processFlightPhaseStateMachineUnlocked(
         const AircraftState& state,
-        const ControlCommands* pilot_input = nullptr);
+        const ControlCommands* pilot_input = nullptr,
+        bool* deferred_approach_engagement = nullptr);
     std::map<SystemFailureType, FailureSeverity>
     collectAutomaticReversionFailures(const AircraftState& state) const;
     void prepareReversionTarget(AutopilotMode target_mode,
@@ -2577,6 +2579,10 @@ private:
         const AFDMCommunicationLossStatus& status, uint64_t current_authority);
     void invalidateScheduledApprovalUnlocked(const std::string& reason);
     StatusCode acceptScheduledAircraftStateUnlocked(const AircraftState& state);
+    void storeScheduledStateUnlocked(AircraftState state);
+    bool sampleApproachCaptureUnlocked(ApproachCaptureMonitor& monitor) const;
+    bool refreshApproachCaptureUnlocked();
+    void invalidateApproachCaptureUnlocked();
     StatusCode validateScheduledStateUnlocked();
     bool hasCurrentSensorValidationUnlocked() const;
     void queueScheduledPilotSampleUnlocked(const PilotInputSample& sample);
@@ -2662,6 +2668,9 @@ private:
     std::chrono::steady_clock::time_point last_mode_change_time_;
     bool mode_transition_has_occurred_{false};
     AircraftState scheduler_aircraft_state_{};
+    ApproachCaptureMonitor approach_capture_monitor_;
+    bool measured_approach_capture_{false};
+    bool approach_capture_loss_pending_{false};
     PilotInputSample scheduler_pilot_input_{};
     std::optional<std::weak_ptr<const FlightControlComputer>> scheduler_state_source_;
     std::optional<AFDMSensorInputValidator::ValidationResult> scheduler_validation_;

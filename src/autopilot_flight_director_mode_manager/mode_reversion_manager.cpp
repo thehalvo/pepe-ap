@@ -142,6 +142,23 @@ void ModeReversionManager::loadDefaultReversionRules() {
         .priority = ReversionPriority::EMERGENCY
     });
 
+    for (const auto mode : {
+             AutopilotMode::APPROACH,
+             AutopilotMode::APPROACH_LNAV,
+             AutopilotMode::APPROACH_VNAV}) {
+        registerReversionRule({
+            .from_mode = mode,
+            .to_mode = AutopilotMode::GO_AROUND,
+            .failure_type = SystemFailureType::APPROACH_CAPTURE_LOST,
+            .min_severity = FailureSeverity::HAZARDOUS,
+            .condition_check = [](const AircraftState&) { return true; },
+            .reversion_reason = "Approach capture lost, initiating go around",
+            .requires_pilot_notification = true,
+            .max_reversion_time = std::chrono::milliseconds(200),
+            .priority = ReversionPriority::EMERGENCY
+        });
+    }
+
     for (uint8_t mode_value = 1;
          mode_value < static_cast<uint8_t>(AutopilotMode::NUM_MODES);
          ++mode_value) {

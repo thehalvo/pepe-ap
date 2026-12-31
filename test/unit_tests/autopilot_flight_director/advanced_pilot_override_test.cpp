@@ -39,6 +39,11 @@ protected:
     }
 
     void engageWithCurrentSnapshot(AutopilotMode mode) {
+        if (mode == AutopilotMode::APPROACH) {
+            aircraft_state_.nav_valid = true;
+            aircraft_state_.localizer_captured = true;
+            aircraft_state_.glideslope_captured = true;
+        }
         aircraft_state_.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(
             autopilot_->updateScheduledInputSnapshot(aircraft_state_, pilot_input_),

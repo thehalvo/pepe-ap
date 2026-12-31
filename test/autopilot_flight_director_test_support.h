@@ -56,6 +56,7 @@ inline StatusCode requestPhaseTransitionWithObservedState(
     state.vertical_speed = observation->vertical_speed;
     state.on_ground = observation->on_ground;
     state.gear_down = observation->gear_down;
+    state.nav_valid = observation->approach_captured;
     state.approach_captured = observation->approach_captured;
     state.sensor_validity_flags = 0xFFFFU;
     state.radar_altitude = state.altitude;

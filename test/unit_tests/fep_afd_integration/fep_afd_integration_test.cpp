@@ -62,6 +62,8 @@ protected:
     
     StatusCode submitState(FlightPhase phase) {
         test_state_.flight_phase = phase;
+        test_state_.nav_valid = phase == FlightPhase::APPROACH;
+        test_state_.approach_captured = phase == FlightPhase::APPROACH;
         test_state_.timestamp = std::chrono::steady_clock::now();
         return afd_->updateScheduledInputSnapshot(test_state_, test_pilot_input_);
     }

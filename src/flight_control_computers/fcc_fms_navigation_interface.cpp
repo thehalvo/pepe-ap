@@ -1385,7 +1385,8 @@ void FCCFMSNavigationInterface::updateLateralGuidanceUnlocked(
         lateral_guidance_.capture_mode = fms_lateral.capture_mode;
     } else {
         lateral_guidance_.capture_mode =
-            std::abs(lateral_guidance_.track_angle_error_deg) > 5.0;
+            std::abs(lateral_guidance_.track_angle_error_deg) >
+            FMSValidationCriteria::MAX_TRACKING_ANGLE_ERROR_DEG;
     }
 }
 

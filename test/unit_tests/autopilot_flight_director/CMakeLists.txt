@@ -166,6 +166,18 @@ add_test(NAME mode_transition_recording_test COMMAND mode_transition_recording_t
 add_test(NAME mode_reversion_priority_matrix_test COMMAND mode_reversion_priority_matrix_test)
 add_test(NAME automatic_mode_transition_test COMMAND automatic_mode_transition_test)
 
+add_executable(approach_capture_test
+    approach_capture_eligibility_test.cpp
+    approach_capture_monitor_test.cpp
+)
+target_link_libraries(approach_capture_test PRIVATE
+    GTest::gtest_main autopilot_flight_director autopilot_system
+)
+add_test(NAME approach_capture_test COMMAND approach_capture_test)
+set_tests_properties(approach_capture_test PROPERTIES
+    LABELS "unit;FR-AFDM-01;FR-AFDM-03;FR-AFDM-04;FR-AFDM-07;FR-AFDM-08;SR-AFDM-06;FR-FCC-04;FR-FCC-05"
+)
+
 # Automatic Go-Around Trigger tests (FR-AFDM-04, FR-AFDM-08, PR-FEP-01)
 # Tests automatic go-around trigger criteria for landing abort conditions
 add_executable(automatic_go_around_trigger_test automatic_go_around_trigger_test.cpp)

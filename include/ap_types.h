@@ -539,6 +539,10 @@ struct AircraftState {
     bool track_valid = false; // North is a valid measured track, distinct from missing data.
     bool normal_acceleration_valid = true;
 
+    bool hasCapturedILS() const noexcept {
+        return !on_ground && nav_valid && localizer_captured && glideslope_captured;
+    }
+
     static bool normalLoadInSensorRange(double load_g) noexcept {
         return load_g >= -3.0 && load_g <= 6.0;
     }

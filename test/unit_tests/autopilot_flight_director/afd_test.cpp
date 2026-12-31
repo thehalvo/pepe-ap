@@ -445,6 +445,8 @@ TEST_F(AutopilotFlightDirectorTest, InvalidMeasurementCannotReuseLastAcceptedSam
     RecordProperty("requirements", "FR-AFDM-01 IR-AFDM-06 SR-AFDM-06");
     AircraftState approach_state = createValidAircraftState();
     approach_state.flight_phase = FlightPhase::APPROACH;
+    approach_state.nav_valid = true;
+    approach_state.approach_captured = true;
     approach_state.altitude = 800.0;
     approach_state.airspeed = 130.0;
     ASSERT_EQ(
@@ -481,6 +483,81 @@ TEST_F(AutopilotFlightDirectorTest, InvalidMeasurementCannotReuseLastAcceptedSam
             *flight_director, approach_state, createNeutralPilotInputs()),
         StatusCode::OK);
     EXPECT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+}
+
+TEST_F(AutopilotFlightDirectorTest, FusedCaptureRequiresBothValidatedReceiverAxes) {
+    RecordProperty("requirements", "FR-AFDM-04 FR-AFDM-08 SR-AFDM-06");
+    auto state = createValidAircraftState();
+    state.flight_phase = FlightPhase::APPROACH;
+    state.airspeed = state.ground_speed = 140.0;
+    state.altitude = state.radar_altitude = state.radio_altitude = 2000.0;
+    state.temperature_c = 11.0;
+    state.heading = state.track = state.attitude.yaw;
+    state.track_valid = true;
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    state.sensor_status.airspeed_primary_valid = true;
+    state.sensor_status.aoa_primary_valid = true;
+    state.sensor_status.updateAggregateStatus();
+    auto submit = [&] {
+        state.timestamp = state.oldest_contributing_sample = std::chrono::steady_clock::now();
+        return flight_director->processInputs(state, {});
+    };
+    state.approach_captured = true;
+    state.nav_valid = true;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_NE(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    state.localizer_captured = true;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_NE(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    state.glideslope_captured = true;
+    state.nav_valid = false;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_NE(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    state.nav_valid = true;
+    state.approach_captured = false;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    state.glideslope_captured = false;
+    state.approach_captured = true;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
+    const auto history = flight_director->getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history.front().failure_type, SystemFailureType::APPROACH_CAPTURE_LOST);
+}
+
+TEST_F(AutopilotFlightDirectorTest, DirectCaptureCannotOverrideNavigationFailure) {
+    RecordProperty("requirements", "FR-AFDM-08 SR-AFDM-06");
+    auto state = createValidAircraftState();
+    state.flight_phase = FlightPhase::APPROACH;
+    state.airspeed = 140.0;
+    state.altitude = state.radar_altitude = 2000.0;
+    state.approach_captured = true;
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    EXPECT_NE(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    state.nav_valid = true;
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    state.nav_valid = false;
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::GO_AROUND);
+}
+
+TEST_F(AutopilotFlightDirectorTest, CaptureLossDisengagesWhenGoAroundIsBlocked) {
+    RecordProperty("requirements", "FR-AFDM-08 SR-AFDM-06");
+    auto state = createValidAircraftState();
+    state.flight_phase = FlightPhase::APPROACH;
+    state.airspeed = 75.0;
+    state.altitude = state.radar_altitude = 2000.0;
+    state.nav_valid = true;
+    state.approach_captured = true;
+    ASSERT_EQ(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    state.approach_captured = false;
+    EXPECT_NE(submitCurrentAircraftState(*flight_director, state), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(flight_director->getFlightDirectorCueSnapshot().fresh);
 }
 
 TEST_F(AutopilotFlightDirectorTest, InterlockReceivesCurrentSensorState) {
@@ -579,6 +656,8 @@ TEST_F(AutopilotFlightDirectorTest, DirectEngagementUsesMeasuredPhaseForDifferen
     RecordProperty("requirements", "FR-AFDM-04 SR-AFDM-06");
     AircraftState state = createValidAircraftState();
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
+    state.approach_captured = true;
     state.altitude = 5000.0;
     state.airspeed = 180.0;
     state.timestamp = std::chrono::steady_clock::now();
@@ -644,6 +723,8 @@ TEST_F(AutopilotFlightDirectorTest, PublicEligibilityChecksRequireAcceptedMeasur
     ASSERT_EQ(flight_director->enableFormalStateMachine(false), StatusCode::OK);
     AircraftState state = createValidAircraftState();
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
+    state.approach_captured = true;
     state.altitude = 5000.0;
     state.airspeed = 180.0;
     ASSERT_EQ(
@@ -723,6 +804,8 @@ TEST_F(AutopilotFlightDirectorTest, CurrentStatePublishesAxisAndArmedModes) {
 
     AircraftState approach_state = createValidAircraftState();
     approach_state.flight_phase = FlightPhase::APPROACH;
+    approach_state.nav_valid = true;
+    approach_state.approach_captured = true;
     approach_state.altitude = 3000.0;
     approach_state.airspeed = 180.0;
     ASSERT_EQ(
@@ -751,6 +834,8 @@ TEST_F(AutopilotFlightDirectorTest, ModeTransitions) {
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
 
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
+    state.approach_captured = true;
     ASSERT_EQ(
         submitCurrentAircraftState(
             *flight_director, state, createNeutralPilotInputs()),
@@ -983,6 +1068,8 @@ TEST_F(AutopilotFlightDirectorTest, ApproachUsesSelectedHeadingAndSpeed) {
     state.airspeed = 130.0;
     state.airspeed_reference = 145.0;
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
+    state.approach_captured = true;
     ASSERT_EQ(
         submitCurrentAircraftState(
             *flight_director, state, createNeutralPilotInputs()),
@@ -1012,6 +1099,8 @@ TEST_F(AutopilotFlightDirectorTest, ApproachUsesAircraftReferenceSpeedAndCurrent
     state.airspeed = 150.0;
     state.airspeed_reference = 145.0;
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
+    state.approach_captured = true;
     ASSERT_EQ(
         submitCurrentAircraftState(
             *flight_director, state, createNeutralPilotInputs()),
@@ -1124,6 +1213,7 @@ TEST_F(AutopilotFlightDirectorTest, SensorFailureReversionUsesAcceptedLowAltitud
     state.altitude = 500.0;
     state.radar_altitude = 500.0;
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
     state.approach_captured = true;
     ASSERT_EQ(
         submitCurrentAircraftState(
@@ -1283,6 +1373,8 @@ TEST_F(AutopilotFlightDirectorTest, ApproachHandoverIncludesFinalFeedbackBeforeT
     ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
+    state.approach_captured = true;
     ASSERT_EQ(submitCurrentAircraftState(*flight_director, state, pilot), StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     const auto start = std::chrono::steady_clock::now();

@@ -135,6 +135,7 @@ bool prepareAutopilotForApproach(AutopilotFlightDirector& autopilot, AircraftSta
     }
 
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = true;
     state.approach_captured = true;
     state.sensor_validity_flags = 0xFFFFU;
     state.sensor_status.aoa_primary_valid = true;

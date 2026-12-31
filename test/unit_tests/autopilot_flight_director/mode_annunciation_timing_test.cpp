@@ -450,6 +450,8 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, GoAroundRetiresOnlyThePreviousDi
     }
     AircraftState approach_state;
     approach_state.flight_phase = FlightPhase::APPROACH;
+    approach_state.nav_valid = true;
+    approach_state.approach_captured = true;
     approach_state.altitude = 3000.0;
     approach_state.radar_altitude = 3000.0;
     approach_state.radio_altitude = 3000.0;

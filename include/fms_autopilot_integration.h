@@ -124,6 +124,8 @@ public:
 
     std::optional<FMSPlanVersion> getActivePlanVersion() const;
 
+    std::optional<ApproachGuidanceSample> getApproachGuidance(bool& external_enabled) const;
+
     bool hasRequiredExternalGuidance(bool lateral, bool vertical) const;
 
     bool isGuidanceCurrent(

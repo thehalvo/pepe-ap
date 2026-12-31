@@ -314,6 +314,53 @@ std::optional<FMSPlanVersion> FMSInterface::getActivePlanVersion() const {
     return activePlanVersionUnlocked();
 }
 
+std::optional<ApproachGuidanceSample> FMSInterface::getApproachGuidance(
+    bool& external_guidance_enabled) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    external_guidance_enabled = external_navigation_guidance_enabled_;
+    const auto now = std::chrono::steady_clock::now();
+    const auto timestamp = external_guidance_received_at_;
+    if (!system_status_.system_operational || !system_status_.navigation_database_valid ||
+        !hasActivePlanUnlocked() || timestamp > now ||
+        !externalGuidanceCurrentUnlocked(FMSGuidanceAxis::LATERAL, timestamp, now) ||
+        !externalGuidanceCurrentUnlocked(FMSGuidanceAxis::VERTICAL, timestamp, now)) {
+        return std::nullopt;
+    }
+
+    const Waypoint& active_waypoint =
+        active_flight_plan_.waypoints[active_flight_plan_.active_waypoint_index];
+    if (active_waypoint.type != WaypointType::RUNWAY) {
+        return std::nullopt;
+    }
+
+    switch (active_waypoint.leg_type) {
+        case LegType::TRACK_TO_FIX:
+        case LegType::DIRECT_TO_FIX:
+        case LegType::COURSE_TO_FIX:
+        case LegType::ARC_TO_FIX:
+        case LegType::RADIUS_TO_FIX:
+        case LegType::VECTORS_TO_FINAL:
+            break;
+        default:
+            return std::nullopt;
+    }
+
+    const auto& lateral = external_lateral_guidance_;
+    const auto& vertical = external_vertical_guidance_;
+    const auto version = activePlanVersionUnlocked();
+    if (lateral.timestamp != timestamp || vertical.timestamp != timestamp ||
+        !lateral.guidance_valid || !vertical.guidance_valid ||
+        !lateral.external_source || !vertical.external_source ||
+        lateral.plan_version != version || vertical.plan_version != version) {
+        return std::nullopt;
+    }
+
+    return ApproachGuidanceSample{
+        version, timestamp, lateral.cross_track_error_nm, lateral.track_angle_error_deg,
+        vertical.vertical_deviation_ft, vertical.flight_path_angle_deg, lateral.capture_mode,
+        vertical.vnav_path_mode, vertical.vnav_altitude_mode};
+}
+
 bool FMSInterface::hasRequiredExternalGuidance(bool lateral, bool vertical) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!external_navigation_guidance_enabled_) {

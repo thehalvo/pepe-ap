@@ -712,6 +712,9 @@ StatusCode DataFusionManager::validateAndPublish(
         return StatusCode::ERROR_SENSOR_FAILURE;
     }
     combined_state.aircraft_configuration_required = configuration_required;
+    // Use the selected receiver's complete indication, including when only
+    // one estimate survived validation. The director acquires FMS paths separately.
+    combined_state.approach_captured = combined_state.hasCapturedILS();
     const auto fusion_complete = std::chrono::steady_clock::now();
     auto cross_validation = performCrossValidation(states);
     const auto cross_check_complete = std::chrono::steady_clock::now();
@@ -1311,7 +1314,6 @@ AircraftState DataFusionManager::combineStates(
     combined.nav_valid = states[reference_index].nav_valid;
     combined.localizer_captured = states[reference_index].localizer_captured;
     combined.glideslope_captured = states[reference_index].glideslope_captured;
-    combined.approach_captured = states[reference_index].approach_captured;
     combined.engine_operating = states[reference_index].engine_operating;
     combined.envelope_protection_active = false;
     combined.icing_detected = false;

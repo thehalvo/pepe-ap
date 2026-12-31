@@ -715,6 +715,8 @@ StatusCode AutopilotFlightDirector::initialize() {
 
     // Reset to initial state
     setActiveModeUnlocked(AutopilotMode::NONE);
+    approach_capture_monitor_.reset();
+    measured_approach_capture_ = false;
     fms_lateral_guidance_.reset();
     fms_vertical_guidance_.reset();
     fms_lateral_guidance_timestamp_ = TimePoint{};
@@ -988,10 +990,51 @@ StatusCode AutopilotFlightDirector::acceptScheduledAircraftStateUnlocked(
         invalidateScheduledApprovalUnlocked("Fused aircraft measurement is not newer than the accepted sample");
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
-    scheduler_aircraft_state_ = state;
+    storeScheduledStateUnlocked(state);
+    return StatusCode::OK;
+}
+
+void AutopilotFlightDirector::storeScheduledStateUnlocked(AircraftState state) {
+    // Keep the measured indication separate from the derived result. A later
+    // guidance withdrawal must never read our own previous capture as input.
+    const bool direct_indication = state.origin == SensorDataOrigin::DIRECT_SENSOR_CHANNEL &&
+        state.nav_valid && !state.on_ground && !state.localizer_captured &&
+        !state.glideslope_captured && state.approach_captured;
+    measured_approach_capture_ = state.hasCapturedILS() || direct_indication;
+    state.approach_captured = false;
+    scheduler_aircraft_state_ = std::move(state);
     scheduler_input_valid_ = true;
     scheduler_validation_.reset();
-    return StatusCode::OK;
+}
+
+bool AutopilotFlightDirector::sampleApproachCaptureUnlocked(
+    ApproachCaptureMonitor& monitor) const {
+    // Navigation can change or expire between tasks using the same accepted
+    // aircraft publication. Only the selected source can establish capture.
+    bool external_enabled = false;
+    const auto sample = fms_integration_
+        ? fms_integration_->getApproachGuidance(external_enabled) : std::nullopt;
+    const bool fms_captured = monitor.update(scheduler_aircraft_state_, sample);
+    return external_enabled ? fms_captured : measured_approach_capture_ && !monitor.lost();
+}
+
+bool AutopilotFlightDirector::refreshApproachCaptureUnlocked() {
+    if (approach_capture_loss_pending_) return false;
+    if (!sampleApproachCaptureUnlocked(approach_capture_monitor_)) {
+        invalidateApproachCaptureUnlocked();
+        return false;
+    }
+    scheduler_aircraft_state_.approach_captured = true;
+    return true;
+}
+
+void AutopilotFlightDirector::invalidateApproachCaptureUnlocked() {
+    scheduler_aircraft_state_.approach_captured = false;
+    if (isApproachGuidanceMode(active_mode_)) {
+        // Only leaving the failed mode clears a pending reversion.
+        approach_capture_loss_pending_ = true;
+        recordFlightDirectorCueUnlocked(ControlCommands{}, false);
+    }
 }
 
 void AutopilotFlightDirector::invalidateScheduledApprovalUnlocked(
@@ -1119,9 +1162,7 @@ bool AutopilotFlightDirector::refreshScheduledState(std::unique_lock<std::mutex>
     // FCC publications are immutable. Reuse a cached result for the same
     // publication and validate only when a newer acquisition arrives.
     if (!scheduler_input_valid_ || current->timestamp > scheduler_aircraft_state_.timestamp) {
-        scheduler_aircraft_state_ = std::move(*current);
-        scheduler_input_valid_ = true;
-        scheduler_validation_.reset();
+        storeScheduledStateUnlocked(std::move(*current));
     }
     return AircraftStatePublisher::isFreshForControl(scheduler_aircraft_state_);
 }
@@ -1177,6 +1218,7 @@ StatusCode AutopilotFlightDirector::validateScheduledStateUnlocked() {
             return StatusCode::ERROR_INVALID_STATE;
         }
         if (sensor_input_validator_ && sensor_input_validator_->isSampleCurrent(state)) {
+            refreshApproachCaptureUnlocked();
             return StatusCode::OK;
         }
     }
@@ -1184,6 +1226,7 @@ StatusCode AutopilotFlightDirector::validateScheduledStateUnlocked() {
     // Cache failures too. A second task must not retry the same rejected
     // measurement as though it were a new observation.
     scheduler_validation_ = last_sensor_validation_;
+    if (status == StatusCode::OK) refreshApproachCaptureUnlocked();
     return status;
 }
 
@@ -1456,7 +1499,7 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     // When connected, the FCC publication is the only source for mode decisions.
     const bool from_fcc = scheduler_state_source_.has_value();
     const bool available = !from_fcc || refreshScheduledState(lock);
-    const AircraftState state = !available ? invalidAircraftStateForControl()
+    AircraftState state = !available ? invalidAircraftStateForControl()
         : from_fcc ? scheduler_aircraft_state_ : submitted_state;
     VALIDATE_FCC_TIMING("AutopilotFlightDirector", "processInputs");
     auto timingValidator = TimingValidation::getInstance().createValidator(
@@ -1499,11 +1542,12 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     if (!from_fcc) {
         scheduler_pilot_input_ = pilot_observation;
         if (!rejected_fused_sample) {
-            scheduler_aircraft_state_ = state;
-            scheduler_input_valid_ = true;
+            storeScheduledStateUnlocked(state);
             scheduler_validation_ = last_sensor_validation_;
+            if (sensor_state_valid) refreshApproachCaptureUnlocked();
         }
     }
+    state.approach_captured = sensor_state_valid && scheduler_aircraft_state_.approach_captured;
     timingValidator.recordMetric("sensor_validation_time_ms", validationTimeMs);
 
     if (!last_sensor_validation_.timing_compliant) {
@@ -1523,10 +1567,12 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     timingValidator.recordPhase("sensor_input_validation_complete");
 
     StatusCode timing_result = StatusCode::OK;
+    bool deferred_approach_engagement = false;
     if (sensor_state_valid) {
         // Process flight phase only after sensor validation accepts this state.
         const StatusCode phase_result =
-            processFlightPhaseStateMachineUnlocked(state, &accepted_pilot_input);
+            processFlightPhaseStateMachineUnlocked(
+                state, &accepted_pilot_input, &deferred_approach_engagement);
         if (phase_result != StatusCode::OK) {
             return phase_result;
         }
@@ -1591,6 +1637,13 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     
     if (override_result != StatusCode::OK) {
         return override_result;
+    }
+
+    // The direct input path receives pilot controls with the capture sample.
+    // Apply the override decision before allowing even a transient engagement.
+    if (deferred_approach_engagement && !pilot_override_active_) {
+        const auto result = engageModeUnlocked(AutopilotMode::APPROACH, EngagementSource::AUTOMATIC);
+        if (result != StatusCode::OK) return result;
     }
 
     if (mode_reversion_manager_initialized_) {
@@ -1669,6 +1722,11 @@ AutopilotFlightDirector::collectAutomaticReversionFailures(
         all_aoa_invalid ||
         all_airspeed_invalid) {
         active_failures[SystemFailureType::SENSOR_FAILURE] =
+            FailureSeverity::HAZARDOUS;
+    }
+
+    if (isApproachGuidanceMode(active_mode_) && approach_capture_loss_pending_) {
+        active_failures[SystemFailureType::APPROACH_CAPTURE_LOST] =
             FailureSeverity::HAZARDOUS;
     }
 
@@ -2231,7 +2289,8 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
     
     // The baseline must come from the same observation as the interlocks.
     if (mode != AutopilotMode::NONE) {
-        if (!sensor_input_validator_->isSampleCurrent(current_state)) {
+        if (!sensor_input_validator_->isSampleCurrent(current_state) ||
+            (isApproachGuidanceMode(mode) && !refreshApproachCaptureUnlocked())) {
             return StatusCode::ERROR_INVALID_STATE;
         }
         updateStoredHandoverAttitudeUnlocked(current_state);
@@ -2273,7 +2332,8 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
             context.aircraft_state = current_state;
             context.event_time = std::chrono::steady_clock::now();
             context.event_source = "engageMode";
-            context.is_automatic = false;
+            context.is_automatic = source == EngagementSource::REVERSION ||
+                                   source == EngagementSource::FMS_REVERSION;
             context.sequence_number = flight_phase_transition_sequence_ + 1U;
 
             const TransitionResult phase_result =
@@ -2645,6 +2705,7 @@ InterlockResult AutopilotFlightDirector::evaluateEngagementInterlocks(
             ? autopilotModeToString(requested_mode) + " is not allowed during " + flightPhaseToString(*phase)
             : "Flight phase input is invalid");
     } else {
+        if (isApproachGuidanceMode(requested_mode)) refreshApproachCaptureUnlocked();
         return mode_engagement_interlock_->evaluateEngagementInterlocks(
             requested_mode, active_mode_, *phase, scheduler_aircraft_state_, pilot_override_active_);
     }
@@ -2802,6 +2863,7 @@ void AutopilotFlightDirector::setActiveModeUnlocked(
         go_around_reference_ = limitGoAroundReference(aircraft_config_);
     }
     active_mode_ = mode;
+    if (!isApproachGuidanceMode(mode)) approach_capture_loss_pending_ = false;
     if (mode_changed) {
         if (mode_transition_record_sequence_ < std::numeric_limits<uint64_t>::max()) {
             ++mode_transition_record_sequence_;
@@ -3968,119 +4030,100 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachine(const Aircraf
 
 StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
     const AircraftState& state,
-    const ControlCommands* pilot_input) {
+    const ControlCommands* pilot_input,
+    bool* deferred_approach_engagement) {
     // The caller holds mutex_ and has accepted the sensor state.
     updateStoredHandoverAttitudeUnlocked(state);
+    const bool formal = isFormalStateMachineEnabled();
+    const auto phase = formal ? formal_state_machine_->getCurrentState()
+                              : flight_phase_context_.current_phase;
+    auto event = determineEventFromStateChange(
+        previous_aircraft_state_, state, phase, pilot_input, flight_phase_state_received_);
+    if (formal && coupled_go_around_source_ && active_mode_ == AutopilotMode::GO_AROUND &&
+        phase == FlightPhase::EMERGENCY && state.vertical_speed > 500.0 &&
+        state.radar_altitude > 100.0) {
+        event = FlightPhaseEvent::POSITIVE_CLIMB_RATE;
+    }
 
-    // DR-AFDM-01: Use formal state machine when enabled
-    // AP_REQUIREMENT_TRACE: DR-AFDM-01, DR-AFDM-02, FR-AFDM-04
-    if (use_formal_state_machine_ && formal_state_machine_ && formal_state_machine_->isInitialized()) {
-        // Detect events from aircraft state changes
-        std::optional<FlightPhaseEvent> detected_event = determineEventFromStateChange(
-            previous_aircraft_state_,
-            state,
-            formal_state_machine_->getCurrentState(),
-            pilot_input,
-            flight_phase_state_received_);
-        if (coupled_go_around_source_ && active_mode_ == AutopilotMode::GO_AROUND &&
-            formal_state_machine_->getCurrentState() == FlightPhase::EMERGENCY &&
-            state.vertical_speed > 500.0 && state.radar_altitude > 100.0) {
-            detected_event = FlightPhaseEvent::POSITIVE_CLIMB_RATE;
-        }
+    // Crossing the landing threshold must not silently disengage APP before
+    // the reversion manager has handled loss of the captured path.
+    const bool defer_landing = phase == FlightPhase::APPROACH && approach_capture_loss_pending_;
+    if (defer_landing && event == FlightPhaseEvent::LANDING_THRESHOLD) {
+        event.reset();
+    }
 
-        if (detected_event.has_value()) {
-            // Create event context
+    bool captured = false;
+    if (formal) {
+        // One measurement can establish both descent and capture. Process only
+        // that ordered pair, leaving any further events to the next sample.
+        if (event) {
             FlightPhaseEventContext context;
-            context.event = detected_event.value();
             context.aircraft_state = state;
-            context.event_time = std::chrono::steady_clock::now();
             context.event_source = "processFlightPhaseStateMachine";
             context.is_automatic = true;
-            if (pilot_input != nullptr) {
-                context.pilot_input = *pilot_input;
-            }
+            if (pilot_input) context.pilot_input = *pilot_input;
             context.recent_taxi_speed_evidence = hasRecentTaxiSpeedEvidence(
                 previous_aircraft_state_, state, flight_phase_state_received_);
-
-            // Process through formal state machine
-            TransitionResult result = formal_state_machine_->processEvent(context);
-
-            if (result == TransitionResult::ACTION_FAILED) {
-                return StatusCode::ERROR_GENERAL;
+            context.event = *event;
+            context.event_time = std::chrono::steady_clock::now();
+            auto result = formal_state_machine_->processEvent(context);
+            if (result == TransitionResult::SUCCESS &&
+                context.event == FlightPhaseEvent::DESCENT_INITIATED &&
+                formal_state_machine_->getCurrentState() == FlightPhase::DESCENT &&
+                hasApproachCaptureEvidence(state)) {
+                context.event = FlightPhaseEvent::APPROACH_CAPTURED;
+                context.event_time = std::chrono::steady_clock::now();
+                result = formal_state_machine_->processEvent(context);
             }
-            if (result == TransitionResult::TIMEOUT) {
-                return StatusCode::ERROR_TIMEOUT;
-            }
-
-            if (result == TransitionResult::SUCCESS) {
-                // Update legacy context for compatibility
-                flight_phase_context_.current_phase = formal_state_machine_->getCurrentState();
-                flight_phase_context_.previous_phase = formal_state_machine_->getPreviousState();
-                auto time_in_state = formal_state_machine_->getTimeInCurrentState();
-                flight_phase_context_.phase_duration_seconds =
-                    std::chrono::duration<double>(time_in_state).count();
-            }
+            if (result == TransitionResult::ACTION_FAILED) return StatusCode::ERROR_GENERAL;
+            if (result == TransitionResult::TIMEOUT) return StatusCode::ERROR_TIMEOUT;
+            captured = result == TransitionResult::SUCCESS &&
+                       context.event == FlightPhaseEvent::APPROACH_CAPTURED;
         }
-
         flight_phase_context_.current_phase = formal_state_machine_->getCurrentState();
         flight_phase_context_.previous_phase = formal_state_machine_->getPreviousState();
-
-        // All input paths retain the same validated observation for the next event.
-        previous_aircraft_state_ = state;
-        flight_phase_state_received_ = true;
-
-        // Update phase duration from formal state machine
-        auto time_in_state = formal_state_machine_->getTimeInCurrentState();
-        flight_phase_context_.phase_duration_seconds =
-            std::chrono::duration<double>(time_in_state).count();
-
-        // FR-AFDM-04: Evaluate automatic autopilot mode transitions
-        StatusCode mode_result = evaluateAutomaticModeTransitions(state);
-        if (mode_result != StatusCode::OK) {
-            return mode_result;
-        }
-
-        // Update mode availability for current phase
-        updateModeAvailabilityForPhase(formal_state_machine_->getCurrentState());
-
-        return StatusCode::OK;
-    }
-
-    // Legacy manual state tracking (used when formal state machine is disabled)
-    // Update phase duration
-    auto current_time = std::chrono::steady_clock::now();
-    auto duration = current_time - flight_phase_context_.phase_entry_time;
-    flight_phase_context_.phase_duration_seconds = std::chrono::duration<double>(duration).count();
-
-    const auto phase = flight_phase_context_.current_phase;
-    const auto event = determineEventFromStateChange(
-        previous_aircraft_state_, state, phase, pilot_input, flight_phase_state_received_);
-    StatusCode result = StatusCode::OK;
-    if (event == FlightPhaseEvent::TAKEOFF_INITIATED) {
-        result = performFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL, "Takeoff roll detected");
-    } else if (event == FlightPhaseEvent::DESCENT_INITIATED) {
-        result = performFlightPhaseTransition(FlightPhase::DESCENT, "Descent rate detected");
-    } else if (phase == FlightPhase::TAKEOFF_ROLL) {
-        if (event == FlightPhaseEvent::AIRBORNE) {
-            result = performFlightPhaseTransition(FlightPhase::INITIAL_CLIMB, "Aircraft airborne");
-        }
+        flight_phase_context_.phase_duration_seconds = std::chrono::duration<double>(
+            formal_state_machine_->getTimeInCurrentState()).count();
     } else {
-        result = evaluateAutomaticFlightPhaseTransitions(state);
+        flight_phase_context_.phase_duration_seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - flight_phase_context_.phase_entry_time).count();
+        StatusCode result = StatusCode::OK;
+        if (event == FlightPhaseEvent::TAKEOFF_INITIATED) {
+            result = performFlightPhaseTransition(FlightPhase::TAKEOFF_ROLL, "Takeoff roll detected");
+        } else if (event == FlightPhaseEvent::DESCENT_INITIATED) {
+            result = performFlightPhaseTransition(FlightPhase::DESCENT, "Descent rate detected");
+        } else if (phase == FlightPhase::TAKEOFF_ROLL) {
+            if (event == FlightPhaseEvent::AIRBORNE) {
+                result = performFlightPhaseTransition(FlightPhase::INITIAL_CLIMB, "Aircraft airborne");
+            }
+        } else if (!defer_landing && event != FlightPhaseEvent::APPROACH_CAPTURED) {
+            result = evaluateAutomaticFlightPhaseTransitions(state);
+        }
+        if (result != StatusCode::OK) return result;
+        if (flight_phase_context_.current_phase == FlightPhase::DESCENT &&
+            hasApproachCaptureEvidence(state)) {
+            result = performFlightPhaseTransition(FlightPhase::APPROACH, "Approach path captured");
+            if (result != StatusCode::OK) return result;
+            captured = true;
+        }
     }
-    if (result != StatusCode::OK) return result;
+
     previous_aircraft_state_ = state;
     flight_phase_state_received_ = true;
-
-    // FR-AFDM-04: Evaluate automatic autopilot mode transitions
-    // This implements the automatic CLIMB to ALTITUDE_HOLD transition when reaching cruise altitude
-    result = evaluateAutomaticModeTransitions(state);
-    if (result != StatusCode::OK) {
-        return result;
+    const auto approach_arm = armed_modes_.find(AutopilotMode::APPROACH);
+    if (captured && approach_arm != armed_modes_.end() && approach_arm->second &&
+        active_mode_ != AutopilotMode::APPROACH && !pilot_override_active_ &&
+        !pending_mode_request_.is_pending) {
+        if (deferred_approach_engagement) {
+            *deferred_approach_engagement = true;
+        } else {
+            const auto result = engageModeUnlocked(AutopilotMode::APPROACH, EngagementSource::AUTOMATIC);
+            if (result != StatusCode::OK) return result;
+        }
     }
-
-    // Update mode availability for current phase
+    const auto result = evaluateAutomaticModeTransitions(state);
+    if (result != StatusCode::OK) return result;
     updateModeAvailabilityForPhase(flight_phase_context_.current_phase);
-
     return StatusCode::OK;
 }
 
@@ -4105,7 +4148,8 @@ StatusCode AutopilotFlightDirector::requestFlightPhaseTransitionBody(
         return StatusCode::ERROR_INVALID_STATE;
     }
     const AircraftState current_state = scheduler_aircraft_state_;
-    if (!validatedEngagementPhaseUnlocked(&current_state)) {
+    if (!validatedEngagementPhaseUnlocked(&current_state) ||
+        (target_phase == FlightPhase::LANDING && approach_capture_loss_pending_)) {
         return StatusCode::ERROR_INVALID_STATE;
     }
 
@@ -4606,6 +4650,9 @@ bool AutopilotFlightDirector::meetsTransitionCriteria(const AircraftState& state
             // Transition to climb when above 1500 feet AGL
             return (state.altitude > 1500.0);
             
+        case FlightPhase::DESCENT:
+            return transition.to_phase != FlightPhase::APPROACH || hasApproachCaptureEvidence(state);
+
         case FlightPhase::APPROACH:
             // Transition to landing when below 50 feet AGL
             if (transition.to_phase == FlightPhase::LANDING) {
@@ -4719,7 +4766,9 @@ ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
 
     // FR-AFDM-07: If no autopilot engaged (override active), return pilot input
     // or neutral commands. FD cues should not provide misleading guidance.
-    if (!override_manager_ || !AircraftStatePublisher::isFreshForControl(state)) {
+    if (!override_manager_ || !AircraftStatePublisher::isFreshForControl(state) ||
+        (isApproachGuidanceMode(active_mode_) &&
+         (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked()))) {
         recordFlightDirectorCueUnlocked(ControlCommands{}, false);
         return pilot_override_active_ ? pilot_input : ControlCommands{};
     }
@@ -4999,6 +5048,10 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
     }
     if (state.mode_generation != mode_generation_ || active_mode_ != active_mode) {
         return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (isApproachGuidanceMode(active_mode) &&
+        (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked())) {
+        return StatusCode::ERROR_DATA_STALE;
     }
     // A plan can change after the scheduled task takes its director snapshot.
     if (isFMSLateralMode(active_mode) && state.heading_target_available &&
@@ -7114,6 +7167,11 @@ TransitionResult AutopilotFlightDirector::processFlightPhaseEvent(
     if (!validatedEngagementPhaseUnlocked(&state)) {
         return TransitionResult::GUARD_REJECTED;
     }
+    if (event == FlightPhaseEvent::APPROACH_CAPTURED ||
+        event == FlightPhaseEvent::LANDING_THRESHOLD) {
+        refreshApproachCaptureUnlocked();
+        if (approach_capture_loss_pending_) return TransitionResult::GUARD_REJECTED;
+    }
 
     // Create event context with aircraft state
     FlightPhaseEventContext context;
@@ -7323,6 +7381,13 @@ FlightDirectorCueSnapshot AutopilotFlightDirector::getFlightDirectorCueSnapshot(
         now - cue.generated_at <= std::chrono::milliseconds(
             FLIGHT_DIRECTOR_CUE_MAX_AGE_MS);
 
+    if (cue.fresh && isApproachGuidanceMode(active_mode_)) {
+        // A display read may reject a stale cue but must not advance capture.
+        auto monitor = approach_capture_monitor_;
+        cue.fresh = validatedEngagementPhaseUnlocked(nullptr) &&
+                    scheduler_aircraft_state_.approach_captured &&
+                    sampleApproachCaptureUnlocked(monitor);
+    }
     if (!cue.fresh) {
         cue.pitch_command_deg = 0.0;
         cue.roll_command_deg = 0.0;

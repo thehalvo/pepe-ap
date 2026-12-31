@@ -96,6 +96,13 @@ bool hasAutomaticDescentEvidence(const AircraftState& state) {
 
 } // anonymous namespace
 
+bool hasApproachCaptureEvidence(const AircraftState& state) noexcept {
+    return !state.on_ground &&
+           std::isfinite(state.altitude) &&
+           state.altitude < 5000.0 &&
+           state.approach_captured;
+}
+
 bool hasRecentTaxiSpeedEvidence(
     const AircraftState& previous_state,
     const AircraftState& current_state,
@@ -919,8 +926,7 @@ void FlightPhaseStateMachine::createDefaultGuards() {
 
     // Guard: approach path captured
     named_guards_["approach_captured"] = [](const FlightPhaseEventContext& ctx) {
-        return ctx.aircraft_state.altitude < 5000.0 &&
-               ctx.aircraft_state.approach_captured;
+        return hasApproachCaptureEvidence(ctx.aircraft_state);
     };
 
     // Guard: below 50ft on final
@@ -1090,8 +1096,7 @@ std::optional<FlightPhaseEvent> determineEventFromStateChange(
 
     // Detect approach captured
     if (current_phase == FlightPhase::DESCENT) {
-        if (current_state.approach_captured &&
-            current_state.altitude < 5000.0) {
+        if (hasApproachCaptureEvidence(current_state)) {
             return FlightPhaseEvent::APPROACH_CAPTURED;
         }
     }

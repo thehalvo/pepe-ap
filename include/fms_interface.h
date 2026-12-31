@@ -131,6 +131,18 @@ struct FMSPlanVersion {
     }
 };
 
+struct ApproachGuidanceSample {
+    FMSPlanVersion plan_version{};
+    TimePoint timestamp{};
+    double cross_track_error_nm{};
+    double track_angle_error_deg{};
+    double vertical_deviation_ft{};
+    double flight_path_angle_deg{};
+    bool capture_mode{};
+    bool vnav_path_mode{};
+    bool vnav_altitude_mode{};
+};
+
 /**
  * @brief FMS lateral guidance command for autopilot
  */
@@ -205,6 +217,7 @@ struct FMSStatus {
  * @brief FMS data validation requirements per DO-178C
  */
 struct FMSValidationCriteria {
+    static constexpr double MAX_TRACKING_ANGLE_ERROR_DEG = 5.0; // Larger errors require an intercept
     static constexpr double MAX_CROSS_TRACK_ERROR_NM = 0.3;     // Maximum allowable cross-track error
     static constexpr double MAX_ALTITUDE_DEVIATION_FT = 100.0;   // Maximum altitude deviation
     static constexpr double MAX_SPEED_DEVIATION_KNOTS = 10.0;    // Maximum speed deviation
@@ -295,6 +308,9 @@ public:
                                         VerticalGuidanceCommand& vertical, FlightPlan& plan);
 
     virtual std::optional<FMSPlanVersion> getActivePlanVersion() const;
+
+    virtual std::optional<ApproachGuidanceSample> getApproachGuidance(
+        bool& external_guidance_enabled) const;
 
     virtual bool hasRequiredExternalGuidance(bool lateral, bool vertical) const;
 

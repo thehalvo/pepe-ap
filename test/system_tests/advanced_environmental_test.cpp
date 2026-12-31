@@ -451,6 +451,11 @@ TEST_F(AdvancedEnvironmentalTest, CrosswindControlPerformance) {
         scenario_data.state.flight_phase = scenario.mode == AutopilotMode::APPROACH
             ? FlightPhase::APPROACH
             : scenario.mode == AutopilotMode::CLIMB ? FlightPhase::CLIMB : FlightPhase::CRUISE;
+        if (scenario.mode == AutopilotMode::APPROACH) {
+            scenario_data.state.nav_valid = true;
+            scenario_data.state.localizer_captured = true;
+            scenario_data.state.glideslope_captured = true;
+        }
         ASSERT_EQ(processEnvironmentalState(scenario_data.state, pilot_input), StatusCode::OK);
 
         // Set autopilot mode and targets

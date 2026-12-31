@@ -74,6 +74,10 @@ protected:
             case FlightPhase::APPROACH:
                 state.altitude = 1000.0;
                 state.airspeed = 140.0;
+                state.approach_captured = true;
+                state.nav_valid = true;
+                state.localizer_captured = true;
+                state.glideslope_captured = true;
                 break;
             case FlightPhase::LANDING:
                 state.altitude = 30.0;
@@ -111,6 +115,23 @@ protected:
             submitCurrentAircraftState(
                 *afd_, createStateForPhase(FlightPhase::APPROACH)),
             StatusCode::OK);
+    }
+
+    AircraftState createCapturedApproachState() {
+        AircraftState state = createStateForPhase(FlightPhase::APPROACH);
+        state.altitude = 4500.0;
+        state.airspeed = 150.0;
+        state.vertical_speed = -500.0;
+        return state;
+    }
+
+    AircraftState createApproachCaptureBaselineState() {
+        AircraftState state = createCapturedApproachState();
+        state.approach_captured = false;
+        state.nav_valid = false;
+        state.localizer_captured = false;
+        state.glideslope_captured = false;
+        return state;
     }
 };
 
@@ -401,6 +422,224 @@ TEST_F(FlightPhaseStateMachineTest, AutomaticDescentRejectsGroundAndNonfiniteRat
     state.vertical_speed = std::numeric_limits<double>::quiet_NaN();
     EXPECT_FALSE(determineEventFromStateChange(
         state, state, FlightPhase::CRUISE));
+}
+
+TEST_F(FlightPhaseStateMachineTest, AutomaticApproachCaptureRequiresAirborneFiniteAltitudeBelowLimit) {
+    RecordProperty("requirements", "FR-AFDM-01, FR-AFDM-04");
+    AircraftState state = createCapturedApproachState();
+    EXPECT_EQ(determineEventFromStateChange(
+                  state, state, FlightPhase::DESCENT),
+              FlightPhaseEvent::APPROACH_CAPTURED);
+
+    state.on_ground = true;
+    EXPECT_FALSE(determineEventFromStateChange(
+        state, state, FlightPhase::DESCENT));
+
+    state.on_ground = false;
+    state.altitude = 5000.0;
+    EXPECT_FALSE(determineEventFromStateChange(
+        state, state, FlightPhase::DESCENT));
+
+    state.altitude = std::numeric_limits<double>::infinity();
+    EXPECT_FALSE(determineEventFromStateChange(
+        state, state, FlightPhase::DESCENT));
+
+    state.altitude = 3000.0;
+    state.approach_captured = false;
+    EXPECT_FALSE(determineEventFromStateChange(
+        state, state, FlightPhase::DESCENT));
+}
+
+TEST_F(FlightPhaseStateMachineTest, FormalApproachCaptureGuardUsesSameFlightChecks) {
+    RecordProperty("requirements", "FR-AFDM-01");
+    transitionToCruise();
+    ASSERT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+
+    AircraftState state = createCapturedApproachState();
+    FlightPhaseEventContext context(
+        FlightPhaseEvent::APPROACH_CAPTURED, state);
+    context.is_automatic = true;
+    auto* machine = afd_->getFormalStateMachine();
+    ASSERT_NE(machine, nullptr);
+    EXPECT_TRUE(machine->canTransition(FlightPhaseEvent::APPROACH_CAPTURED, context));
+
+    context.aircraft_state.on_ground = true;
+    EXPECT_FALSE(machine->canTransition(FlightPhaseEvent::APPROACH_CAPTURED, context));
+
+    context.aircraft_state.on_ground = false;
+    context.aircraft_state.altitude = 5000.0;
+    EXPECT_FALSE(machine->canTransition(FlightPhaseEvent::APPROACH_CAPTURED, context));
+
+    context.aircraft_state.altitude = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(machine->canTransition(FlightPhaseEvent::APPROACH_CAPTURED, context));
+}
+
+TEST_F(FlightPhaseStateMachineTest, CapturePresentOnDescentEntryEmitsBothFormalEventsOnce) {
+    RecordProperty("requirements", "FR-AFDM-01, FR-AFDM-04");
+    transitionToCruise();
+
+    AircraftState capture_baseline = createApproachCaptureBaselineState();
+    capture_baseline.vertical_speed = 0.0;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, capture_baseline), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::CRUISE);
+
+    AircraftState captured_state = createCapturedApproachState();
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, captured_state), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::APPROACH);
+
+    auto evidence = afd_->getFormalStateMachineEvidence();
+    ASSERT_GE(evidence.transition_history.size(), 2U);
+    const auto descent = evidence.transition_history.end() - 2;
+    EXPECT_EQ(descent->trigger_event, FlightPhaseEvent::DESCENT_INITIATED);
+    EXPECT_EQ((descent + 1)->trigger_event, FlightPhaseEvent::APPROACH_CAPTURED);
+    EXPECT_TRUE(descent->is_automatic);
+    EXPECT_TRUE((descent + 1)->is_automatic);
+
+    const auto transition_count = evidence.transition_history.size();
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, captured_state), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::APPROACH);
+    evidence = afd_->getFormalStateMachineEvidence();
+    EXPECT_EQ(evidence.transition_history.size(), transition_count);
+}
+
+TEST_F(FlightPhaseStateMachineTest, LegacyCapturePresentOnDescentEntryEmitsBothPhaseChanges) {
+    RecordProperty("requirements", "FR-AFDM-04");
+    auto legacy = std::make_unique<AutopilotFlightDirector>(config_);
+    ASSERT_EQ(legacy->initialize(), StatusCode::OK);
+    ASSERT_EQ(legacy->enableFormalStateMachine(false), StatusCode::OK);
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy, FlightPhase::TAKEOFF_ROLL),
+              StatusCode::OK);
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy, FlightPhase::INITIAL_CLIMB),
+              StatusCode::OK);
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy, FlightPhase::CLIMB),
+              StatusCode::OK);
+    ASSERT_EQ(requestPhaseTransitionWithObservedState(*legacy, FlightPhase::CRUISE),
+              StatusCode::OK);
+
+    AircraftState capture_baseline = createApproachCaptureBaselineState();
+    capture_baseline.vertical_speed = 0.0;
+    ASSERT_EQ(submitCurrentAircraftState(*legacy, capture_baseline), StatusCode::OK);
+    EXPECT_EQ(legacy->getCurrentFlightPhase(), FlightPhase::CRUISE);
+
+    ASSERT_EQ(submitCurrentAircraftState(*legacy, createCapturedApproachState()),
+              StatusCode::OK);
+    EXPECT_EQ(legacy->getCurrentFlightPhase(), FlightPhase::APPROACH);
+    const auto history = legacy->getFlightPhaseHistory();
+    ASSERT_GE(history.size(), 2U);
+    EXPECT_EQ(history[history.size() - 2].new_phase, FlightPhase::DESCENT);
+    EXPECT_EQ(history.back().new_phase, FlightPhase::APPROACH);
+    EXPECT_TRUE(history[history.size() - 2].is_automatic);
+    EXPECT_TRUE(history.back().is_automatic);
+}
+
+TEST_F(FlightPhaseStateMachineTest, ApproachCaptureActivatesOnlyAnArmedModeAtCapture) {
+    RecordProperty("requirements", "FR-AFDM-04, SR-AFDM-06");
+    transitionToCruise();
+    ASSERT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, createApproachCaptureBaselineState()),
+              StatusCode::OK);
+
+    const AircraftState captured_state = createCapturedApproachState();
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, captured_state), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::APPROACH);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
+
+    ASSERT_EQ(afd_->armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, captured_state), StatusCode::OK);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(FlightPhaseStateMachineTest, ArmedApproachModeEngagesAtCaptureAndIsConsumed) {
+    RecordProperty("requirements", "FR-AFDM-04, SR-AFDM-06");
+    transitionToCruise();
+    ASSERT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+    ASSERT_EQ(afd_->armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, createApproachCaptureBaselineState()),
+              StatusCode::OK);
+
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, createCapturedApproachState()),
+              StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::APPROACH);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::APPROACH);
+    EXPECT_FALSE(afd_->isModeArmed(AutopilotMode::APPROACH));
+}
+
+TEST_F(FlightPhaseStateMachineTest, DisarmedApproachModeDoesNotEngageAtCapture) {
+    RecordProperty("requirements", "FR-AFDM-04, SR-AFDM-06");
+    transitionToCruise();
+    ASSERT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+    ASSERT_EQ(afd_->armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(afd_->disarmMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, createApproachCaptureBaselineState()),
+              StatusCode::OK);
+
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, createCapturedApproachState()),
+              StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::APPROACH);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(afd_->isModeArmed(AutopilotMode::APPROACH));
+}
+
+TEST_F(FlightPhaseStateMachineTest, PilotOverrideTakesPriorityOverArmedApproachCapture) {
+    RecordProperty("requirements", "FR-AFDM-04, SR-AFDM-06");
+    transitionToCruise();
+    ASSERT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+    ASSERT_EQ(afd_->armMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    AircraftState descent_state = createApproachCaptureBaselineState();
+    descent_state.vertical_speed = -500.0;
+    ControlCommands pilot_override{};
+    pilot_override.valid = true;
+    pilot_override.elevator = 0.3;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, descent_state, pilot_override),
+              StatusCode::OK);
+
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, createCapturedApproachState()),
+              StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::APPROACH);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_TRUE(afd_->isModeArmed(AutopilotMode::APPROACH));
+}
+
+TEST_F(FlightPhaseStateMachineTest, OverrideOnCaptureSampleCannotMomentarilyEngageApproach) {
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-04 FR-AFDM-06 SR-AFDM-06");
+    transitionToCruise();
+    ASSERT_EQ(requestObservedPhase(FlightPhase::DESCENT), StatusCode::OK);
+    ASSERT_EQ(afd_->armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    const auto before = afd_->getCurrentState().mode_generation;
+    ControlCommands pilot{};
+    pilot.valid = true;
+    pilot.elevator = 0.5;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, createCapturedApproachState(), pilot), StatusCode::OK);
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::APPROACH);
+    EXPECT_TRUE(afd_->isPilotOverrideActive());
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_EQ(afd_->getCurrentState().mode_generation, before);
+}
+
+TEST_F(FlightPhaseStateMachineTest, CaptureLossAtLandingThresholdWaitsForCheckedReversion) {
+    RecordProperty("requirements", "FR-AFDM-01, FR-AFDM-04, SR-AFDM-06");
+    transitionToApproach();
+    ASSERT_EQ(afd_->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    AircraftState near_threshold = createStateForPhase(FlightPhase::APPROACH);
+    near_threshold.radar_altitude = near_threshold.radio_altitude = 50.0;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, near_threshold), StatusCode::OK);
+
+    AircraftState landing_state = near_threshold;
+    landing_state.radar_altitude = landing_state.radio_altitude = 49.9;
+    landing_state.approach_captured = false;
+    landing_state.nav_valid = false;
+    landing_state.localizer_captured = false;
+    landing_state.glideslope_captured = false;
+    ASSERT_EQ(submitCurrentAircraftState(*afd_, landing_state), StatusCode::OK);
+
+    EXPECT_EQ(afd_->getCurrentFlightPhase(), FlightPhase::EMERGENCY);
+    EXPECT_EQ(afd_->getActiveMode(), AutopilotMode::GO_AROUND);
+    const auto history = afd_->getFlightPhaseHistory();
+    ASSERT_FALSE(history.empty());
+    EXPECT_EQ(history.back().new_phase, FlightPhase::EMERGENCY);
+    EXPECT_TRUE(history.back().is_automatic);
 }
 
 TEST_F(FlightPhaseStateMachineTest, LegacyPhaseTrackDetectsAutomaticTaxiAndDescent) {

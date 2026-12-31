@@ -28,7 +28,8 @@ enum class SystemFailureType : uint8_t {
     COMMUNICATION_FAILURE,  // Datalink or radio failure
     ENVELOPE_VIOLATION,     // Flight envelope protection activated
     COMPUTATIONAL_FAILURE,  // FCC or computational overload
-    AIRCRAFT_STATE_UNAVAILABLE
+    AIRCRAFT_STATE_UNAVAILABLE,
+    APPROACH_CAPTURE_LOST
 };
 
 /**

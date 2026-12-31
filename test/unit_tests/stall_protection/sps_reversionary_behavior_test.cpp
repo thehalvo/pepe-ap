@@ -49,6 +49,7 @@ protected:
     StatusCode submitState(FlightPhase phase, double altitude_m) {
         auto state = createTestState(80.0, 5.0, altitude_m);
         state.flight_phase = phase;
+        state.approach_captured = phase == FlightPhase::APPROACH;
         state.nav_valid = true;
         return afd_->updateScheduledInputSnapshot(state, createControlCommands(0.0, 0.0, 0.5));
     }

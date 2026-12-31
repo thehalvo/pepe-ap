@@ -201,6 +201,7 @@ protected:
         using pilot_interfaces::MCPButton;
         test_state_.flight_phase = button == MCPButton::APP || button == MCPButton::TO_GA
             ? FlightPhase::APPROACH : FlightPhase::CRUISE;
+        test_state_.approach_captured = button == MCPButton::APP;
         test_state_.timestamp = std::chrono::steady_clock::now();
         ASSERT_EQ(autopilot_->updateScheduledInputSnapshot(test_state_, {}), StatusCode::OK);
         mcp_->onButtonPress(button);

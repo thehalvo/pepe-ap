@@ -633,6 +633,18 @@ FMSAutopilotIntegration::getActivePlanVersion() const {
     return fms_interface_ ? fms_interface_->getActivePlanVersion() : std::nullopt;
 }
 
+std::optional<ApproachGuidanceSample>
+FMSAutopilotIntegration::getApproachGuidance(bool& external_enabled) const {
+    if (!fms_interface_) {
+        external_enabled = true;
+        return std::nullopt;
+    }
+    // Acquisition precedes mode selection, so the enabled LNAV and VNAV
+    // command caches cannot establish capture.
+    const auto sample = fms_interface_->getApproachGuidance(external_enabled);
+    return getFMSDataValidity() == FMSDataValidity::VALID ? sample : std::nullopt;
+}
+
 bool FMSAutopilotIntegration::hasRequiredExternalGuidance(bool lateral, bool vertical) const {
     return fms_interface_ && fms_interface_->hasRequiredExternalGuidance(lateral, vertical);
 }

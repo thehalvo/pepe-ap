@@ -113,6 +113,8 @@ protected:
         state.airspeed = 130.0;
         state.airspeed_reference = 125.0;
         state.flight_phase = FlightPhase::APPROACH;
+        state.nav_valid = true;
+        state.approach_captured = true;
         state.attitude.pitch = -3.0;
         state.attitude.roll = 0.0;
         state.vertical_speed = -700.0;

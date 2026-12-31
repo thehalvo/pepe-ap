@@ -515,6 +515,8 @@ bool isTakeoffPowerApplied(
     const AircraftState& state,
     const ControlCommands* pilot_input = nullptr) noexcept;
 
+bool hasApproachCaptureEvidence(const AircraftState& state) noexcept;
+
 bool hasRecentTaxiSpeedEvidence(
     const AircraftState& previous_state,
     const AircraftState& current_state,

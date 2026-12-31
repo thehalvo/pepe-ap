@@ -309,6 +309,72 @@ TEST_F(ModeEngagementInterlockTest, PreconditionsPassWhenMet) {
     EXPECT_EQ(result.status, InterlockStatus::CLEARED);
 }
 
+TEST_F(ModeEngagementInterlockTest, RequireCaptureForInitialAndRepeatedApproachEngagement) {
+    RecordProperty("requirements", "SR-AFDM-06 FR-AFDM-01");
+    for (const auto mode : {AutopilotMode::APPROACH, AutopilotMode::APPROACH_LNAV,
+                            AutopilotMode::APPROACH_VNAV}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        auto state = valid_state_;
+        state.approach_captured = false;
+        for (const auto current : {AutopilotMode::NONE, mode}) {
+            SCOPED_TRACE(static_cast<int>(current));
+            const auto blocked = interlock_->evaluateEngagementInterlocks(
+                mode, current, FlightPhase::APPROACH, state, false);
+            EXPECT_FALSE(blocked.engagement_permitted);
+            EXPECT_EQ(blocked.status, InterlockStatus::BLOCKED_PRECONDITION_FAILED);
+            ASSERT_EQ(blocked.failed_preconditions.size(), 1U);
+            EXPECT_EQ(blocked.failed_preconditions.front().type, PreconditionType::APPROACH_CAPTURE);
+        }
+        state.approach_captured = true;
+        const auto permitted = interlock_->evaluateEngagementInterlocks(
+            mode, AutopilotMode::NONE, FlightPhase::APPROACH, state, false);
+        EXPECT_TRUE(permitted.engagement_permitted);
+        EXPECT_EQ(permitted.status, InterlockStatus::CLEARED);
+    }
+}
+
+TEST_F(ModeEngagementInterlockTest, GoAroundDoesNotRequireApproachCapture) {
+    RecordProperty("requirements", "SR-AFDM-06 FR-AFDM-08");
+    valid_state_.approach_captured = false;
+    const auto result = interlock_->evaluateEngagementInterlocks(
+        AutopilotMode::GO_AROUND, AutopilotMode::NONE, FlightPhase::APPROACH, valid_state_, false);
+    EXPECT_TRUE(result.engagement_permitted);
+    EXPECT_EQ(result.status, InterlockStatus::CLEARED);
+}
+
+TEST_F(ModeEngagementInterlockTest, ApproachCaptureDoesNotReplaceIlsCaptureRequirements) {
+    AircraftState approach_state = valid_state_;
+    approach_state.approach_captured = true;
+    approach_state.altitude = 2000.0;
+    approach_state.airspeed = 150.0;
+    approach_state.gear_down = true;
+    approach_state.localizer_captured = false;
+    approach_state.glideslope_captured = false;
+
+    const InterlockResult autoland = interlock_->evaluateEngagementInterlocks(
+        AutopilotMode::AUTOLAND,
+        AutopilotMode::NONE,
+        FlightPhase::APPROACH,
+        approach_state,
+        false);
+
+    EXPECT_FALSE(autoland.engagement_permitted);
+    EXPECT_EQ(autoland.status, InterlockStatus::BLOCKED_PRECONDITION_FAILED);
+    EXPECT_EQ(autoland.failed_preconditions.size(), 2U);
+
+    approach_state.altitude = 150.0;
+    const InterlockResult landing = interlock_->evaluateEngagementInterlocks(
+        AutopilotMode::LANDING,
+        AutopilotMode::NONE,
+        FlightPhase::LANDING,
+        approach_state,
+        false);
+
+    EXPECT_FALSE(landing.engagement_permitted);
+    EXPECT_EQ(landing.status, InterlockStatus::BLOCKED_PRECONDITION_FAILED);
+    EXPECT_EQ(landing.failed_preconditions.size(), 2U);
+}
+
 // =====================================================================
 // Statistics and Compliance Reporting Tests
 // =====================================================================

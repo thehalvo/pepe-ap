@@ -311,6 +311,54 @@ TEST_F(ModeReversionPriorityMatrixTest, ApproachVnavSensorFailureGoAround) {
     EXPECT_EQ(result, AutopilotMode::GO_AROUND);
 }
 
+TEST_F(ModeReversionPriorityMatrixTest, ApproachCaptureLossGoesAroundAtAnyAltitude) {
+    std::map<SystemFailureType, FailureSeverity> failures;
+    failures[SystemFailureType::APPROACH_CAPTURE_LOST] = FailureSeverity::HAZARDOUS;
+    test_state_.altitude = 5000.0;
+
+    for (const auto mode : {
+             AutopilotMode::APPROACH,
+             AutopilotMode::APPROACH_LNAV,
+             AutopilotMode::APPROACH_VNAV}) {
+        const AutopilotMode result = manager_->checkForReversion(
+            mode, test_state_, failures);
+        EXPECT_EQ(result, AutopilotMode::GO_AROUND)
+            << "Approach capture loss did not revert mode "
+            << static_cast<unsigned int>(mode);
+    }
+}
+
+TEST_F(ModeReversionPriorityMatrixTest, ApproachCaptureLossRemainsDistinctFromSensorFailure) {
+    std::map<SystemFailureType, FailureSeverity> failures;
+    failures[SystemFailureType::APPROACH_CAPTURE_LOST] = FailureSeverity::HAZARDOUS;
+    failures[SystemFailureType::SENSOR_FAILURE] = FailureSeverity::HAZARDOUS;
+
+    const ReversionConflictAnalysis analysis = manager_->analyzeReversionCandidates(
+        AutopilotMode::APPROACH, test_state_, failures);
+
+    ASSERT_EQ(analysis.candidate_count, 2);
+    EXPECT_EQ(analysis.selected_candidate.target_mode, AutopilotMode::GO_AROUND);
+    EXPECT_EQ(analysis.selected_candidate.triggering_failure,
+              SystemFailureType::SENSOR_FAILURE);
+}
+
+TEST_F(ModeReversionPriorityMatrixTest, ApproachCaptureLossNotifiesPilot) {
+    bool callback_invoked = false;
+    std::string notification_message;
+    manager_->setPilotNotificationCallback([&](const std::string& message) {
+        callback_invoked = true;
+        notification_message = message;
+    });
+
+    const std::map<SystemFailureType, FailureSeverity> failures{
+        {SystemFailureType::APPROACH_CAPTURE_LOST, FailureSeverity::HAZARDOUS}};
+    manager_->checkForReversion(
+        AutopilotMode::APPROACH_VNAV, test_state_, failures);
+
+    EXPECT_TRUE(callback_invoked);
+    EXPECT_NE(notification_message.find("Approach capture lost"), std::string::npos);
+}
+
 // Test combined FMS and sensor failure during approach
 TEST_F(ModeReversionPriorityMatrixTest, CombinedFmsAndSensorFailureDuringApproach) {
     std::map<SystemFailureType, FailureSeverity> failures;

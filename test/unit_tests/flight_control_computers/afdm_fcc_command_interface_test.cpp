@@ -1871,6 +1871,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundCuesAndControlLawsAgreeAcrossThePitc
     state.vertical_speed = -500.0;
     state.attitude.roll = 4.0;
     state.flight_phase = FlightPhase::APPROACH;
+    state.nav_valid = state.localizer_captured = state.glideslope_captured = true;
     ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
     ASSERT_EQ(director.engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     ASSERT_EQ(director.setModeTarget(AutopilotMode::GO_AROUND, 3000.0), StatusCode::OK);
@@ -2302,6 +2303,9 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundVotesTrackTrafficAndSilenceOnBothArc
                 sample.state.attitude.pitch = sample.attitude.pitch = 12.0;
                 sample.state.vertical_speed = vertical_speed;
                 sample.state.flight_phase = FlightPhase::APPROACH;
+                sample.state.nav_valid = true;
+                sample.state.localizer_captured = true;
+                sample.state.glideslope_captured = true;
             }
             return architecture ? fcc.updateRedundantSensorData(samples) : fcc.updateSensorData(samples[0]);
         };

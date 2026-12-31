@@ -282,6 +282,7 @@ TEST_F(TimingEnforcementTest, TimingViolationDetection) {
     test_state_.radar_altitude = 3000.0;
     test_state_.radio_altitude = 3000.0;
     test_state_.airspeed = 140.0;
+    test_state_.nav_valid = true;
     test_state_.approach_captured = true;
     ASSERT_EQ(
         submitCurrentAircraftState(*afd_, test_state_, neutral_input_),

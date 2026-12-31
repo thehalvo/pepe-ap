@@ -71,6 +71,8 @@ std::shared_ptr<ap::AutopilotFlightDirector> createAutopilot() {
 ap::AircraftState measuredState(ap::FlightPhase phase) {
     ap::AircraftState state;
     state.flight_phase = phase;
+    state.nav_valid = phase == ap::FlightPhase::APPROACH;
+    state.approach_captured = phase == ap::FlightPhase::APPROACH;
     state.altitude = 8500.0;
     state.airspeed = 190.0;
     state.angle_of_attack = 3.0;
