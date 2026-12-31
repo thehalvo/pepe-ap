@@ -3,6 +3,7 @@
 
 #include "ap_types.h"
 #include "aircraft_configuration.h"
+#include "approach_reference.h"
 #include "go_around_guidance.h"
 #include "floating_point_precision.h"
 #include <algorithm>
@@ -105,6 +106,12 @@ struct FMSGuidanceTargets {
     AutopilotMode lateral_mode = AutopilotMode::NONE;
     Degrees emergency_descent_bank_deg = 0.0;
     Degrees go_around_pitch_deg = GO_AROUND_INITIAL_PITCH_DEG;
+    std::optional<ApproachReference> approach;
+    bool capture_mode = false;
+    bool vnav_path_mode = false;
+    bool vnav_altitude_mode = false;
+
+    bool hasValidApproachReference(const AircraftConfiguration& config) const noexcept;
 };
 
 /**
@@ -267,6 +274,9 @@ public:
 
 private:
     friend class ControlLawManager;
+    ControlCommands execute(const AircraftState& state, AutopilotMode mode,
+                            ControlLawFlightPhase phase, double dt,
+                            const ApproachReference* approach);
 
     ControlGains getAltitudeHoldGainsForPhase(ControlLawFlightPhase phase) const;
     
@@ -436,6 +446,10 @@ public:
     ControlGains getGainsForPhase(ControlLawFlightPhase phase) const;
 
 private:
+    friend class ControlLawManager;
+    ControlCommands execute(const AircraftState& state, AutopilotMode mode,
+                            ControlLawFlightPhase phase, double dt,
+                            const ApproachReference* approach);
     ControlGains getHeadingHoldGainsForPhase(ControlLawFlightPhase phase) const;
     
     /**
@@ -471,7 +485,8 @@ private:
      * @param dt Time delta
      * @return Bank command
      */
-    double calculateLocalizerCommand(const AircraftState& state, ControlLawFlightPhase phase, double dt);
+    double calculateLocalizerCommand(const AircraftState& state, ControlLawFlightPhase phase,
+                                     double dt, const ApproachReference* approach);
 
     // Aircraft configuration
     std::shared_ptr<const AircraftConfiguration> aircraft_config_;

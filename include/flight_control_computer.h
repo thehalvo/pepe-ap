@@ -1483,6 +1483,8 @@ private:
     uint64_t synchronizeDirectorAuthorityUnlocked();
     void capturePendingTargetsUnlocked();
     FMSGuidanceTargets selectedGuidanceUnlocked() const;
+    bool selectApproachGuidanceUnlocked(FMSGuidanceTargets& guidance,
+                                        const AircraftState& state, TimePoint deadline);
     FCCChannelVote computeVotedCommands(
         const SensorData& sensor_data,
         const std::vector<SensorData>& channel_sensor_data,
@@ -1744,6 +1746,10 @@ private:
     Degrees emergency_descent_bank_{0.0};
     uint32_t pending_target_capture_{0};
     Degrees autopilot_pitch_guidance_{0.0};
+    std::optional<ApproachReference> director_approach_reference_;
+    FMSPlanVersion approach_plan_{};
+    TimePoint approach_sample_time_{};
+    bool approach_loss_latched_{false};
     IntegratedControlOutput integrated_output_{};
     std::function<void(bool, double)> pilot_override_callback_;
     mutable std::map<std::string, double> pilot_input_metrics_;

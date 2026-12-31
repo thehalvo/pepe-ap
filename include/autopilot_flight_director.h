@@ -274,6 +274,7 @@ struct AutopilotState {
     bool vertical_speed_target_available = false;
     uint64_t mode_generation = 0U;
     std::optional<FMSPlanVersion> fms_plan_version;
+    TimePoint approach_guidance_timestamp{};
 };
 
 struct FlightDirectorCueSnapshot {
@@ -282,6 +283,8 @@ struct FlightDirectorCueSnapshot {
     double roll_command_deg = 0.0;
     uint64_t mode_generation = 0U;
     std::chrono::steady_clock::time_point generated_at{};
+    std::optional<FMSPlanVersion> approach_plan_version;
+    TimePoint approach_guidance_timestamp{};
     bool pitch_valid = false;
     bool roll_valid = false;
     bool fresh = false;

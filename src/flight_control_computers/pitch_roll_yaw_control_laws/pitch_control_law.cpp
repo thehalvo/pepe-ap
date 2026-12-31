@@ -70,6 +70,12 @@ AircraftConfiguration PitchControlLaw::getAircraftConfiguration() const {
 
 ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMode mode,
                                          ControlLawFlightPhase phase, double dt) {
+    return execute(state, mode, phase, dt, nullptr);
+}
+
+ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMode mode,
+                                         ControlLawFlightPhase phase, double dt,
+                                         const ApproachReference* approach) {
     ControlCommands commands;
 
     if (dt > 0.1) {
@@ -122,7 +128,10 @@ ControlCommands PitchControlLaw::execute(const AircraftState& state, AutopilotMo
         case AutopilotMode::APPROACH_LNAV:
         case AutopilotMode::APPROACH_VNAV:
         case AutopilotMode::AUTOLAND:
-            if (fms_guidance_active_) {
+            if (approach) {
+                target_pitch_ = approach->pitch_deg;
+                commands.pitch = commands.pitch_angle_command = target_pitch_;
+            } else if (fms_guidance_active_) {
                 target_pitch_ = std::clamp(
                     fms_flight_path_angle_ + fms_pitch_steering_command_,
                     -15.0,

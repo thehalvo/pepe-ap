@@ -1,12 +1,19 @@
 #include <gtest/gtest.h>
 
 #include "afdm_fcc_command_interface.h"
+#include "approach_capture_monitor.h"
+#include "approach_guidance.h"
 #include "autopilot_flight_director.h"
+#include "data_fusion.h"
 #include "fcc_fms_arinc429_protocol.h"
 #include "fcc_fms_navigation_interface.h"
+#include "fcc_hardware_configuration_provider.h"
 #include "fms_autopilot_integration.h"
 #include "fms_interface.h"
+#include "multi_fcc_hardware_architecture.h"
+#include "redundancy_manager.h"
 #include "../test/autopilot_flight_director_test_support.h"
+#include "../test/fcc_memory_protection_test_support.h"
 #include "navigation_database.h"
 
 #include <chrono>
@@ -178,6 +185,31 @@ AircraftState makeApproachState() {
     return state;
 }
 
+std::vector<SensorData> makeApproachInputs(const std::vector<std::string>& sources) {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<SensorData> inputs(sources.size());
+    for (size_t id = 0; id < inputs.size(); ++id) {
+        auto& input = inputs[id];
+        input.state = makeApproachState();
+        input.state.flight_phase = FlightPhase::APPROACH;
+        input.state.sensor_validity_flags = 0x3FU;
+        input.aoa_deg = input.state.angle_of_attack = 3.0;
+        input.attitude = input.state.attitude;
+        input.airspeed_knots = input.state.airspeed;
+        input.altitude_ft = input.state.altitude;
+        input.airspeed_valid = input.altitude_valid = input.attitude_valid = true;
+        input.aoa_valid = input.rates_valid = true;
+        auto& metadata = input.fusion_metadata;
+        input.origin = input.state.origin = metadata.origin = SensorDataOrigin::VALIDATED_SENSOR_SELECTION;
+        input.timestamp = input.state.timestamp = metadata.fusion_time = now;
+        metadata.valid = true;
+        metadata.source_id = sources[id];
+        metadata.contributing_sources = {sources[id]};
+        metadata.quality_factor = metadata.confidence = input.signalQuality = 1.0;
+    }
+    return inputs;
+}
+
 FCCVerticalGuidance makeApproachVerticalGuidance() {
     auto vertical = makeVerticalGuidance();
     vertical.target_altitude = 1920.0;
@@ -267,6 +299,198 @@ protected:
     std::shared_ptr<TestARINC429Bus> bus_;
     std::shared_ptr<FCCFMSNavigationInterface> navigation_;
 };
+
+TEST_F(FCCFMSExternalAcquisitionTest, BasicApproachTracksBothAxesThroughTheDirectorAndFCCVote) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05 FR-AFDM-02 FR-AFDM-03 FR-AFDM-07 FR-AFDM-08");
+    aircraft_config_.control_law_params.heading_hold = {1.0, 0.0, 0.0};
+    aircraft_config_.control_law_params.pitch_attitude = {1.0, 0.0, 0.0};
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initializeFMSIntegration(
+                  fms_, std::make_shared<NavigationDatabaseManager>(aircraft_config_)), StatusCode::OK);
+    FlightControlComputer fcc(aircraft_config_);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setFMSNavigationInterface(navigation_);
+    std::shared_ptr<AFDMFCCCommandInterface> publisher, receiver;
+    ASSERT_EQ(AFDMFCCCommandInterface::createConnectedEndpoints(publisher, receiver), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+    fcc.setAFDMCommandInterface(receiver);
+    sendPlan(makeApproachFlightPlan("VOTE09"), 1);
+    ASSERT_TRUE(waitForPlan("VOTE09"));
+    auto lateral = makeLateralGuidance(0.0);
+    lateral.capture_mode = false;
+    lateral.track_angle_error_deg = 0.0;
+    auto vertical = makeApproachVerticalGuidance();
+    vertical.pitch_steering_command_deg = 0.0;
+    vertical.flight_path_angle_deg = -2.5;
+    SensorData sample;
+    auto& state = sample.state;
+    state = makeApproachState();
+    state.flight_phase = FlightPhase::APPROACH;
+    state.attitude.pitch = -2.5;
+    state.angle_of_attack = 3.0;
+    sample.airspeed_knots = state.airspeed;
+    sample.altitude_ft = state.altitude;
+    sample.attitude = state.attitude;
+    sample.aoa_deg = state.angle_of_attack;
+    sample.airspeed_valid = sample.altitude_valid = sample.attitude_valid = true;
+    sample.aoa_valid = sample.rates_valid = true;
+
+    for (int sequence = 1; sequence <= 2; ++sequence) {
+        const double sign = sequence == 1 ? 1.0 : -1.0;
+        lateral.cross_track_error_nm = sign * 0.1;
+        vertical.vertical_deviation_ft = sign * 50.0;
+        sendGuidance(lateral, vertical, sequence, 1, 2);
+        state.timestamp = sample.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(fcc.updateSensorData(sample), StatusCode::OK);
+        if (sequence == 2) {
+            // The next runway frame may arrive between director releases.
+            const auto live = fcc.evaluateSimulationCommands();
+            ASSERT_TRUE(live.valid);
+            EXPECT_NEAR(live.pitch_angle_command, -1.5, 1e-6);
+            EXPECT_NEAR(live.bank_angle_command, 1.0, 1e-6);
+        }
+        ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+        if (sequence == 1) {
+            ASSERT_EQ(director.engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+        }
+        const auto cue = director.generateControlCommands(state, {});
+        ASSERT_TRUE(cue.valid);
+        EXPECT_NEAR(cue.pitch_angle_command, -2.5 - sign, 1e-6);
+        EXPECT_NEAR(cue.bank_angle_command, -sign, 1e-6);
+        ASSERT_EQ(director.publishCommandToFCC(cue, AutopilotMode::APPROACH), StatusCode::OK);
+        ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+        ASSERT_EQ(fcc.getMode(), AutopilotMode::APPROACH);
+        const auto result = fcc.evaluateSimulationCommands();
+        ASSERT_TRUE(result.valid);
+        EXPECT_DOUBLE_EQ(result.pitch_angle_command, cue.pitch_angle_command);
+        EXPECT_DOUBLE_EQ(result.bank_angle_command, cue.bank_angle_command);
+        if (sequence == 1) {
+            EXPECT_GT(result.elevator, 0.0);
+            EXPECT_LT(result.aileron, 0.0);
+        }
+        for (int id : {0, 1}) {
+            CrossChannelData channel;
+            ASSERT_TRUE(fcc.getRedundancyManager()->getChannelCrossChannelData(id, channel));
+            EXPECT_DOUBLE_EQ(channel.commands.pitch_angle_command, cue.pitch_angle_command);
+            EXPECT_DOUBLE_EQ(channel.commands.bank_angle_command, cue.bank_angle_command);
+        }
+    }
+    vertical.guidance_valid = false;
+    sendGuidance(lateral, vertical, 3, 1, 2);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(fcc.evaluateSimulationCommands().valid);
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::GO_AROUND);
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::GO_AROUND);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, LiveDuplexControlRejectsMissingAndWithdrawnRunwayGuidance) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05 IR-FCC-05 IR-FCC-06 SR-FCC-02");
+    const std::vector<std::string> sources{"approach_primary", "approach_secondary"};
+    auto provider = createSimulationFCCHardwareConfigurationProvider();
+    ASSERT_NE(provider, nullptr);
+    std::vector<FCCHardwareConfig> channels;
+    ASSERT_EQ(provider->createChannels(aircraft_config_, 50.0, sources, channels), StatusCode::OK);
+    auto hardware = std::make_shared<MultiFCCHardwareArchitecture>(
+        2, FCCHardwareExecutionMode::SIMULATION);
+    ASSERT_EQ(hardware->initialize(channels), StatusCode::OK);
+    FlightControlComputer fcc(aircraft_config_);
+    ASSERT_EQ(fcc.setMultiFCCHardwareArchitecture(hardware), StatusCode::OK);
+    ASSERT_TRUE(connectSimulationMemoryProtection(fcc));
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setFMSNavigationInterface(navigation_);
+    sendPlan(makeApproachFlightPlan("LIVE09"), 1);
+    ASSERT_TRUE(waitForPlan("LIVE09"));
+    auto inputs = makeApproachInputs(sources);
+    const auto refresh = [&] {
+        const auto now = std::chrono::steady_clock::now();
+        for (auto& input : inputs) {
+            input.timestamp = input.state.timestamp = input.fusion_metadata.fusion_time = now;
+        }
+        return fcc.updateRedundantSensorData(inputs);
+    };
+    ASSERT_EQ(refresh(), StatusCode::OK);
+    EXPECT_EQ(fcc.setMode(AutopilotMode::APPROACH), StatusCode::ERROR_INVALID_STATE);
+    auto lateral = makeLateralGuidance(1.0);
+    lateral.capture_mode = false;
+    const auto vertical = makeApproachVerticalGuidance();
+    sendGuidance(lateral, vertical, 1, 1, 2);
+    ASSERT_EQ(refresh(), StatusCode::OK);
+    ASSERT_EQ(fcc.setMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(fcc.start(), StatusCode::OK);
+    ASSERT_TRUE(waitFor([&] {
+        return refresh() == StatusCode::OK && fcc.getAutopilotCommands().valid;
+    }));
+    const auto vote = fcc.getAutopilotCommands();
+    EXPECT_NEAR(vote.bank_angle_command, -0.75, 1e-6);
+    EXPECT_NEAR(vote.pitch_angle_command, -3.1, 1e-6);
+    EXPECT_EQ(fcc.getActuatorDelivery().channel_mask, 3U);
+    lateral.guidance_valid = false;
+    sendGuidance(lateral, vertical, 2, 1, 2);
+    EXPECT_EQ(fcc.getMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(fcc.getAutopilotCommands().valid);
+    fcc.stop();
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, DirectorRevertsOnFCCReceiverLossWithLiveFMS) {
+    RecordProperty("requirements", "FR-AFDM-07 FR-AFDM-08 FR-FCC-05 SR-AFDM-05");
+    auto fcc = std::make_shared<FlightControlComputer>(aircraft_config_);
+    ASSERT_TRUE(connectSimulationMemoryProtection(*fcc));
+    ASSERT_EQ(fcc->initialize(), StatusCode::OK);
+    fcc->setFMSNavigationInterface(navigation_);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    fcc->setAFDMCommandInterface(link);
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initializeFMSIntegration(
+                  fms_, std::make_shared<NavigationDatabaseManager>(aircraft_config_)), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    ASSERT_EQ(director.setScheduledAircraftStateSource(fcc), StatusCode::OK);
+    DataFusionManager fusion;
+    ASSERT_EQ(fusion.initialize(), StatusCode::OK);
+    sendPlan(makeApproachFlightPlan("FMS09"), 1);
+    ASSERT_TRUE(waitForPlan("FMS09"));
+    auto lateral = makeLateralGuidance(1.0);
+    lateral.capture_mode = false;
+    sendGuidance(lateral, makeApproachVerticalGuidance(), 1, 1, 2);
+    auto inputs = makeApproachInputs({"runway_primary", "runway_secondary"});
+    for (auto& input : inputs) {
+        auto& sensors = input.state.sensor_status;
+        sensors.aoa_primary_sensor_id = "left_vane";
+        sensors.aoa_secondary_sensor_id = "right_vane";
+        sensors.aoa_primary_reading_available = sensors.aoa_secondary_reading_available = true;
+        sensors.aoa_primary_deg = 2.9;
+        sensors.aoa_secondary_deg = 3.1;
+    }
+    ASSERT_EQ(fusion.updateWithIndependentSources({
+                  {inputs[0].fusion_metadata.source_id, inputs[0], true, ""},
+                  {inputs[1].fusion_metadata.source_id, inputs[1], true, ""}}), StatusCode::OK);
+    const auto publication = fusion.getLatestPublishedState();
+    ASSERT_TRUE(publication);
+    ASSERT_EQ(fcc->updatePublishedAircraftState(*publication, inputs), StatusCode::OK);
+    ASSERT_EQ(director.processInputs({}, {}), StatusCode::OK);
+    ASSERT_EQ(director.engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc->getMode(), AutopilotMode::APPROACH);
+    fcc->setFMSNavigationInterface(nullptr);
+    ASSERT_TRUE(navigation_->tryGetApproachGuidance(TimePoint::max()));
+    EXPECT_NE(fcc->getAFDMCommunicationLossStatus().approach_loss_authority, 0U);
+    ASSERT_EQ(director.processInputs({}, {}), StatusCode::OK);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::GO_AROUND);
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::GO_AROUND), StatusCode::OK);
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+    EXPECT_EQ(fcc->getAFDMCommunicationLossStatus().approach_loss_authority, 0U);
+}
 
 TEST_F(FCCFMSExternalAcquisitionTest, ProtocolRoundTripChecksParityCRCAndLabels) {
     const FlightPlan plan = makeFlightPlan("TEST06");
@@ -984,6 +1208,157 @@ TEST_F(FCCFMSExternalAcquisitionTest, ArmedApproachCapturesAndLatchesLossBeforeT
     EXPECT_EQ(history.front().failure_type, SystemFailureType::APPROACH_CAPTURE_LOST);
 }
 
+TEST_F(FCCFMSExternalAcquisitionTest, ExternalApproachUsesOneCapturedFrameForStateCueAndPublication) {
+    RecordProperty("requirements", "FR-AFDM-07 FR-FCC-04 FR-FCC-05");
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initializeFMSIntegration(
+                  fms_, std::make_shared<NavigationDatabaseManager>(aircraft_config_)),
+              StatusCode::OK);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                       FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase), StatusCode::OK);
+    }
+    ASSERT_EQ(director.armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(director.setModeTarget(AutopilotMode::SPEED, 136.0), StatusCode::OK);
+    sendPlan(makeApproachFlightPlan("APPFRAME"), 1);
+    ASSERT_TRUE(waitForPlan("APPFRAME"));
+
+    auto lateral = makeLateralGuidance(1.0);
+    auto vertical = makeApproachVerticalGuidance();
+    AircraftState aircraft = makeApproachState();
+    aircraft.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    auto submit = [&] {
+        aircraft.timestamp = aircraft.oldest_contributing_sample =
+            std::chrono::steady_clock::now();
+        return director.processInputs(aircraft, {});
+    };
+
+    lateral.capture_mode = true;
+    sendGuidance(lateral, vertical, 1, 1, 2);
+    aircraft.approach_captured = true;
+    ASSERT_EQ(submit(), StatusCode::OK);
+
+    lateral.capture_mode = false;
+    sendGuidance(lateral, vertical, 2, 1, 2);
+    aircraft.approach_captured = false;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::APPROACH);
+
+    bool external_enabled = false;
+    const auto sample = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(external_enabled);
+    ASSERT_TRUE(sample);
+    const auto reference = basicApproachReference(aircraft_config_, *sample);
+    ASSERT_TRUE(reference);
+
+    const auto state = director.getCurrentState();
+    ASSERT_TRUE(state.fms_plan_version);
+    EXPECT_EQ(*state.fms_plan_version, sample->plan_version);
+    EXPECT_EQ(state.approach_guidance_timestamp, sample->timestamp);
+    EXPECT_TRUE(state.heading_target_available);
+    EXPECT_TRUE(state.altitude_target_available);
+    EXPECT_TRUE(state.vertical_speed_target_available);
+    EXPECT_DOUBLE_EQ(state.target_heading, sample->target_heading_deg);
+    EXPECT_DOUBLE_EQ(state.target_altitude, sample->target_altitude_ft);
+    EXPECT_DOUBLE_EQ(state.target_vertical_speed, sample->target_vertical_speed_fpm);
+    EXPECT_DOUBLE_EQ(state.target_airspeed, 136.0);
+
+    const auto commands = director.generateControlCommands(aircraft, {});
+    ASSERT_TRUE(commands.valid);
+    EXPECT_DOUBLE_EQ(commands.pitch, reference->pitch_deg);
+    EXPECT_DOUBLE_EQ(commands.pitch_angle_command, reference->pitch_deg);
+    EXPECT_DOUBLE_EQ(commands.roll, reference->bank_deg);
+    EXPECT_DOUBLE_EQ(commands.bank_angle_command, reference->bank_deg);
+    const auto cue = director.getFlightDirectorCueSnapshot();
+    ASSERT_TRUE(cue.fresh);
+    EXPECT_DOUBLE_EQ(cue.pitch_command_deg, reference->pitch_deg);
+    EXPECT_DOUBLE_EQ(cue.roll_command_deg, reference->bank_deg);
+    auto wrong_speed = state;
+    wrong_speed.target_airspeed += 5.0;
+    EXPECT_EQ(director.publishCommandToFCC(commands, AutopilotMode::APPROACH, wrong_speed),
+              StatusCode::ERROR_DATA_STALE);
+    auto wrong_bank = commands;
+    wrong_bank.roll = wrong_bank.bank_angle_command = commands.roll + 1.0;
+    EXPECT_EQ(director.publishCommandToFCC(wrong_bank, AutopilotMode::APPROACH, state),
+              StatusCode::ERROR_DATA_STALE);
+    ASSERT_EQ(director.publishCommandToFCC(commands, AutopilotMode::APPROACH, state),
+              StatusCode::OK);
+
+    AFDMFCCCommandMessage message;
+    ASSERT_EQ(link->peek(message), StatusCode::OK);
+    EXPECT_EQ(message.approach_plan, sample->plan_version);
+    EXPECT_EQ(message.timestamp_us,
+              AFDMFCCCommandInterface::timePointToMicroseconds(sample->timestamp));
+    EXPECT_TRUE((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_ALTITUDE_VALID) != 0U);
+    EXPECT_TRUE((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID) != 0U);
+    EXPECT_TRUE((message.flags &
+                 AFDMFCCCommandInterface::FLAG_TARGET_VERTICAL_SPEED_VALID) != 0U);
+    EXPECT_TRUE((message.flags & AFDMFCCCommandInterface::FLAG_TARGET_AIRSPEED_VALID) != 0U);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.pitch, reference->pitch_deg);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.roll, reference->bank_deg);
+
+    vertical.target_altitude = 1940.0;
+    vertical.target_vertical_speed_fpm = -600.0;
+    sendGuidance(lateral, vertical, 3, 1, 2);
+    EXPECT_FALSE(director.getFlightDirectorCueSnapshot().fresh);
+    EXPECT_EQ(director.publishCommandToFCC(commands, AutopilotMode::APPROACH, state),
+              StatusCode::ERROR_DATA_STALE);
+
+    const auto updated_commands = director.generateControlCommands(aircraft, {});
+    ASSERT_TRUE(updated_commands.valid);
+    const auto current_state = director.getCurrentState();
+    ASSERT_TRUE(current_state.fms_plan_version);
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::APPROACH, current_state),
+              StatusCode::OK);
+    ASSERT_EQ(link->peek(message), StatusCode::OK);
+    EXPECT_GT(message.timestamp_us,
+              AFDMFCCCommandInterface::timePointToMicroseconds(sample->timestamp));
+    EXPECT_EQ(message.approach_plan, *current_state.fms_plan_version);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, DirectApproachModeOnlyPublicationComputesBoundedGuidance) {
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                       FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase), StatusCode::OK);
+    }
+    ASSERT_EQ(director.armMode(AutopilotMode::APPROACH), StatusCode::OK);
+
+    AircraftState aircraft = makeApproachState();
+    aircraft.origin = SensorDataOrigin::DIRECT_SENSOR_CHANNEL;
+    aircraft.nav_valid = true;
+    aircraft.approach_captured = true;
+    aircraft.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(director.processInputs(aircraft, {}), StatusCode::OK);
+    if (director.getActiveMode() != AutopilotMode::APPROACH) {
+        ASSERT_EQ(director.engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    }
+
+    const auto generated = director.generateControlCommands(aircraft, {});
+    ASSERT_TRUE(generated.valid);
+    const auto bounded = limitApproachReference(
+        aircraft_config_, {generated.pitch, generated.roll});
+    ASSERT_TRUE(bounded);
+    EXPECT_TRUE(bounded->matches(generated));
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::APPROACH), StatusCode::OK);
+
+    AFDMFCCCommandMessage message;
+    ASSERT_EQ(link->peek(message), StatusCode::OK);
+    EXPECT_TRUE(message.guidance_commands.valid);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.pitch, bounded->pitch_deg);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.pitch_angle_command, bounded->pitch_deg);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.roll, bounded->bank_deg);
+    EXPECT_DOUBLE_EQ(message.guidance_commands.bank_angle_command, bounded->bank_deg);
+}
+
 TEST_F(FCCFMSExternalAcquisitionTest, ScheduledEngagementRequiresCurrentExternalCapture) {
     RecordProperty("requirements", "FR-AFDM-08 SR-AFDM-06");
     AutopilotFlightDirector director(aircraft_config_);
@@ -1099,6 +1474,47 @@ TEST_F(FCCFMSExternalAcquisitionTest, AcquiresCoherentExternalGuidanceOnTheRunwa
     EXPECT_TRUE(sample->vnav_altitude_mode);
 }
 
+TEST_F(FCCFMSExternalAcquisitionTest, AcquiresChangingLateralFieldsFromEachExternalRunwayFrame) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05");
+    sendPlan(makeApproachFlightPlan("APPROACH1A"), 1);
+    ASSERT_TRUE(waitForPlan("APPROACH1A"));
+
+    auto first_lateral = makeLateralGuidance(2.0);
+    first_lateral.target_heading = 86.5;
+    first_lateral.desired_track = 89.25;
+    first_lateral.cross_track_error_nm = 0.31;
+    first_lateral.track_angle_error_deg = 0.75;
+    sendGuidance(first_lateral, makeVerticalGuidance(), 1, 1, 2);
+
+    bool external_enabled = false;
+    const auto first_sample = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(first_sample);
+    EXPECT_TRUE(external_enabled);
+    EXPECT_NEAR(first_sample->target_heading_deg, 86.5, 0.001);
+    EXPECT_NEAR(first_sample->desired_track_deg, 89.25, 0.001);
+    EXPECT_NEAR(first_sample->roll_steering_command_deg, 2.0, 0.001);
+    EXPECT_NEAR(first_sample->cross_track_error_nm, 0.31, 0.001);
+    EXPECT_NEAR(first_sample->track_angle_error_deg, 0.75, 0.001);
+
+    auto second_lateral = makeLateralGuidance(-3.5);
+    second_lateral.target_heading = 92.5;
+    second_lateral.desired_track = 95.25;
+    second_lateral.cross_track_error_nm = -0.42;
+    second_lateral.track_angle_error_deg = -1.25;
+    sendGuidance(second_lateral, makeVerticalGuidance(), 2, 1, 2);
+
+    const auto second_sample = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(second_sample);
+    EXPECT_TRUE(external_enabled);
+    EXPECT_GT(second_sample->timestamp, first_sample->timestamp);
+    EXPECT_EQ(second_sample->plan_version, first_sample->plan_version);
+    EXPECT_NEAR(second_sample->target_heading_deg, 92.5, 0.001);
+    EXPECT_NEAR(second_sample->desired_track_deg, 95.25, 0.001);
+    EXPECT_NEAR(second_sample->roll_steering_command_deg, -3.5, 0.001);
+    EXPECT_NEAR(second_sample->cross_track_error_nm, -0.42, 0.001);
+    EXPECT_NEAR(second_sample->track_angle_error_deg, -1.25, 0.001);
+}
+
 TEST_F(FCCFMSExternalAcquisitionTest, RejectsPartialStaleAndWithdrawnApproachPairs) {
     RecordProperty("requirements", "FR-AFDM-08 FR-FCC-04");
     sendPlan(makeApproachFlightPlan("APPROACH2"), 1);
@@ -1174,6 +1590,347 @@ TEST(FCCFMSExternalAcquisitionDefaultsTest, InternalFMSGuidanceRemainsEnabledByD
     const auto guidance = fms.computeLateralGuidance(state);
     EXPECT_TRUE(guidance.guidance_valid);
     EXPECT_FALSE(guidance.external_source);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, CapturesLiveVerticalFrameFieldsAndRequiresThemToMatch) {
+    sendPlan(makeApproachFlightPlan("VERTICAL1"), 1);
+    ASSERT_TRUE(waitForPlan("VERTICAL1"));
+
+    auto lateral = makeLateralGuidance(1.0);
+    lateral.capture_mode = false;
+    auto vertical = makeApproachVerticalGuidance();
+    sendGuidance(lateral, vertical, 1, 1, 2);
+    bool external_enabled = false;
+    const auto first_sample = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(first_sample);
+    EXPECT_TRUE(external_enabled);
+    EXPECT_DOUBLE_EQ(first_sample->target_altitude_ft, vertical.target_altitude);
+    EXPECT_DOUBLE_EQ(first_sample->target_vertical_speed_fpm, vertical.target_vertical_speed_fpm);
+    EXPECT_DOUBLE_EQ(first_sample->pitch_steering_command_deg,
+                     vertical.pitch_steering_command_deg);
+
+    vertical.target_altitude = 1940.0;
+    vertical.target_vertical_speed_fpm = -600.0;
+    vertical.pitch_steering_command_deg = -1.0;
+    sendGuidance(lateral, vertical, 2, 1, 2);
+    const auto updated_sample = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(updated_sample);
+    EXPECT_GT(updated_sample->timestamp, first_sample->timestamp);
+    EXPECT_DOUBLE_EQ(updated_sample->target_altitude_ft, vertical.target_altitude);
+    EXPECT_DOUBLE_EQ(updated_sample->target_vertical_speed_fpm,
+                     vertical.target_vertical_speed_fpm);
+    EXPECT_DOUBLE_EQ(updated_sample->pitch_steering_command_deg,
+                     vertical.pitch_steering_command_deg);
+
+    const AircraftState state = makeApproachState();
+    const auto expect_changed_vertical_frame_to_lose_capture =
+        [&](auto change_sample) {
+            ApproachCaptureMonitor monitor;
+            ASSERT_TRUE(monitor.update(state, updated_sample));
+            auto changed_sample = *updated_sample;
+            change_sample(changed_sample);
+            EXPECT_FALSE(monitor.update(state, changed_sample));
+            EXPECT_TRUE(monitor.lost());
+        };
+    expect_changed_vertical_frame_to_lose_capture([](ApproachGuidanceSample& sample) {
+        sample.target_altitude_ft += 1.0;
+    });
+    expect_changed_vertical_frame_to_lose_capture([](ApproachGuidanceSample& sample) {
+        sample.target_vertical_speed_fpm += 1.0;
+    });
+    expect_changed_vertical_frame_to_lose_capture([](ApproachGuidanceSample& sample) {
+        sample.pitch_steering_command_deg += 0.1;
+    });
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, FCCApproachReadRequiresAValidPairedRunwayFrame) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05 FR-AFDM-02 FR-AFDM-03");
+    sendPlan(makeApproachFlightPlan("BOUNDARY1"), 1);
+    ASSERT_TRUE(waitForPlan("BOUNDARY1"));
+
+    auto lateral = makeLateralGuidance(1.0);
+    lateral.capture_mode = false;
+    auto vertical = makeApproachVerticalGuidance();
+    sendGuidance(lateral, vertical, 1, 1, 2);
+
+    const auto sample = navigation_->tryGetApproachGuidance(TimePoint::max());
+    ASSERT_TRUE(sample);
+    EXPECT_EQ(sample->plan_version.revision, 1U);
+    EXPECT_EQ(sample->plan_version.active_waypoint_index, 2U);
+    EXPECT_TRUE(navigation_->isApproachGuidanceCurrent(
+        sample->plan_version, sample->timestamp, TimePoint::max()));
+    EXPECT_FALSE(navigation_->tryGetApproachGuidance(TimePoint::min()));
+    EXPECT_FALSE(navigation_->isApproachGuidanceCurrent(
+        sample->plan_version, sample->timestamp, TimePoint::min()));
+
+    lateral.capture_mode = true;
+    sendGuidance(lateral, vertical, 2, 1, 2);
+    EXPECT_FALSE(navigation_->tryGetApproachGuidance(TimePoint::max()));
+    EXPECT_FALSE(navigation_->isApproachGuidanceCurrent(
+        sample->plan_version, sample->timestamp, TimePoint::max()));
+
+    lateral.capture_mode = false;
+    vertical.vnav_path_mode = false;
+    sendGuidance(lateral, vertical, 3, 1, 2);
+    EXPECT_FALSE(navigation_->tryGetApproachGuidance(TimePoint::max()));
+
+    vertical = makeApproachVerticalGuidance();
+    vertical.guidance_valid = false;
+    sendGuidance(lateral, vertical, 4, 1, 2);
+    EXPECT_FALSE(navigation_->tryGetApproachGuidance(TimePoint::max()));
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, ApproachCurrentnessKeepsTheOriginalSampleLifetime) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05 FR-AFDM-02 FR-AFDM-03");
+    sendPlan(makeApproachFlightPlan("BOUNDARY2"), 1);
+    ASSERT_TRUE(waitForPlan("BOUNDARY2"));
+
+    auto lateral = makeLateralGuidance(1.0);
+    lateral.capture_mode = false;
+    const auto vertical = makeApproachVerticalGuidance();
+    sendGuidance(lateral, vertical, 1, 1, 2);
+    const auto original = navigation_->tryGetApproachGuidance(TimePoint::max());
+    ASSERT_TRUE(original);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    lateral.roll_steering_command_deg = 1.5;
+    sendGuidance(lateral, vertical, 2, 1, 2);
+    EXPECT_TRUE(navigation_->tryGetApproachGuidance(TimePoint::max()));
+    EXPECT_TRUE(navigation_->isApproachGuidanceCurrent(
+        original->plan_version, original->timestamp, TimePoint::max()));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    const auto refreshed = navigation_->tryGetApproachGuidance(TimePoint::max());
+    ASSERT_TRUE(refreshed);
+    EXPECT_GT(refreshed->timestamp, original->timestamp);
+    EXPECT_FALSE(navigation_->isApproachGuidanceCurrent(
+        original->plan_version, original->timestamp, TimePoint::max()));
+
+    sendPlan(makeApproachFlightPlan("BOUNDARY3"), 2);
+    ASSERT_TRUE(waitForPlan("BOUNDARY3"));
+    sendGuidance(lateral, vertical, 1, 2, 2);
+    const auto new_leg = navigation_->tryGetApproachGuidance(TimePoint::max());
+    ASSERT_TRUE(new_leg);
+    EXPECT_NE(new_leg->plan_version, original->plan_version);
+    EXPECT_FALSE(navigation_->isApproachGuidanceCurrent(
+        original->plan_version, original->timestamp, TimePoint::max()));
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, RevertsWhenRunwayGuidanceBreaksBetweenModeCycles) {
+    RecordProperty("requirements", "FR-AFDM-03 FR-AFDM-08 FR-FCC-04");
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initializeFMSIntegration(
+                  fms_, std::make_shared<NavigationDatabaseManager>(aircraft_config_)),
+              StatusCode::OK);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                       FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase), StatusCode::OK);
+    }
+    ASSERT_EQ(director.armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    sendPlan(makeApproachFlightPlan("REVERSION1"), 1);
+    ASSERT_TRUE(waitForPlan("REVERSION1"));
+
+    auto lateral = makeLateralGuidance(1.0);
+    auto vertical = makeApproachVerticalGuidance();
+    auto state = makeApproachState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    auto submit = [&] {
+        state.timestamp = state.oldest_contributing_sample = std::chrono::steady_clock::now();
+        return director.processInputs(state, {});
+    };
+
+    sendGuidance(lateral, vertical, 1, 1, 2);
+    state.approach_captured = true;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::NONE);
+
+    lateral.capture_mode = false;
+    sendGuidance(lateral, vertical, 2, 1, 2);
+    state.approach_captured = false;
+    ASSERT_EQ(submit(), StatusCode::OK);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::APPROACH);
+    bool external_enabled = false;
+    const auto captured = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(captured);
+
+    vertical.vertical_deviation_ft = 125.0;
+    sendGuidance(lateral, vertical, 3, 1, 2);
+    const auto broken = fms_->getActivePlanVersion();
+    ASSERT_TRUE(broken);
+    EXPECT_GT(broken->generation, captured->plan_version.generation);
+
+    vertical = makeApproachVerticalGuidance();
+    sendGuidance(lateral, vertical, 4, 1, 2);
+    const auto restored = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored->plan_version.generation, broken->generation);
+    ASSERT_EQ(submit(), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::GO_AROUND);
+    const auto history = director.getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history.front().failure_type, SystemFailureType::APPROACH_CAPTURE_LOST);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, RevertsAfterRunwayGuidanceExpiresBeforeItsNextReceipt) {
+    RecordProperty("requirements", "FR-AFDM-03 FR-AFDM-08 FR-FCC-04");
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initializeFMSIntegration(
+                  fms_, std::make_shared<NavigationDatabaseManager>(aircraft_config_)),
+              StatusCode::OK);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                       FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase), StatusCode::OK);
+    }
+    ASSERT_EQ(director.armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    sendPlan(makeApproachFlightPlan("REVERSION2"), 1);
+    ASSERT_TRUE(waitForPlan("REVERSION2"));
+
+    auto lateral = makeLateralGuidance(1.0);
+    lateral.capture_mode = false;
+    const auto vertical = makeApproachVerticalGuidance();
+    auto state = makeApproachState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    sendGuidance(lateral, vertical, 1, 1, 2);
+    state.timestamp = state.oldest_contributing_sample = std::chrono::steady_clock::now();
+    ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::APPROACH);
+    const auto captured = fms_->getActivePlanVersion();
+    ASSERT_TRUE(captured);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(110));
+    sendGuidance(lateral, vertical, 2, 1, 2);
+    bool external_enabled = false;
+    const auto restored = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(restored);
+    EXPECT_GT(restored->plan_version.generation, captured->generation);
+    state.timestamp = state.oldest_contributing_sample = std::chrono::steady_clock::now();
+    ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::GO_AROUND);
+    const auto history = director.getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history.front().failure_type, SystemFailureType::APPROACH_CAPTURE_LOST);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, RevertsWhenExternalGuidanceIsDisabledAfterCapture) {
+    RecordProperty("requirements", "FR-AFDM-03 FR-AFDM-08 FR-FCC-04");
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initializeFMSIntegration(
+                  fms_, std::make_shared<NavigationDatabaseManager>(aircraft_config_)),
+              StatusCode::OK);
+    auto link = std::make_shared<AFDMFCCCommandInterface>();
+    ASSERT_EQ(link->initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(link), StatusCode::OK);
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                       FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase), StatusCode::OK);
+    }
+    ASSERT_EQ(director.armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    sendPlan(makeApproachFlightPlan("REVERSION3"), 1);
+    ASSERT_TRUE(waitForPlan("REVERSION3"));
+
+    auto lateral = makeLateralGuidance(1.0);
+    lateral.capture_mode = false;
+    const auto vertical = makeApproachVerticalGuidance();
+    auto state = makeApproachState();
+    state.origin = SensorDataOrigin::FUSED_STATE_ESTIMATE;
+    sendGuidance(lateral, vertical, 1, 1, 2);
+    state.timestamp = state.oldest_contributing_sample = std::chrono::steady_clock::now();
+    ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+    ASSERT_EQ(director.getActiveMode(), AutopilotMode::APPROACH);
+
+    state.nav_valid = true;
+    state.localizer_captured = true;
+    state.glideslope_captured = true;
+    ASSERT_EQ(fms_->configureExternalNavigationGuidance(
+                  false, std::chrono::milliseconds(100)), StatusCode::OK);
+    state.timestamp = state.oldest_contributing_sample = std::chrono::steady_clock::now();
+    ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::GO_AROUND);
+    const auto history = director.getModeReversionHistory();
+    ASSERT_EQ(history.size(), 1U);
+    EXPECT_EQ(history.front().failure_type, SystemFailureType::APPROACH_CAPTURE_LOST);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, NonExternalILSReceiverStillCapturesApproach) {
+    RecordProperty("requirements", "FR-AFDM-01 FR-AFDM-04");
+    ASSERT_EQ(fms_->configureExternalNavigationGuidance(
+                  false, std::chrono::milliseconds(100)), StatusCode::OK);
+    AutopilotFlightDirector director(aircraft_config_);
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.initializeFMSIntegration(
+                  fms_, std::make_shared<NavigationDatabaseManager>(aircraft_config_)),
+              StatusCode::OK);
+    for (auto phase : {FlightPhase::TAKEOFF_ROLL, FlightPhase::INITIAL_CLIMB,
+                       FlightPhase::CLIMB, FlightPhase::CRUISE, FlightPhase::DESCENT}) {
+        ASSERT_EQ(requestPhaseTransitionWithObservedState(director, phase), StatusCode::OK);
+    }
+    ASSERT_EQ(director.armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    auto state = makeApproachState();
+    state.nav_valid = true;
+    state.localizer_captured = true;
+    state.glideslope_captured = true;
+    state.timestamp = state.oldest_contributing_sample = std::chrono::steady_clock::now();
+    ASSERT_EQ(director.processInputs(state, {}), StatusCode::OK);
+    EXPECT_EQ(director.getActiveMode(), AutopilotMode::APPROACH);
+}
+
+TEST_F(FCCFMSExternalAcquisitionTest, RejectsRegressingAndConflictingFramesAtOneTimestamp) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05");
+    sendPlan(makeApproachFlightPlan("TIMESTAMP1"), 1);
+    ASSERT_TRUE(waitForPlan("TIMESTAMP1"));
+
+    LateralGuidanceCommand lateral;
+    lateral.active_mode = FMSNavigationMode::LNAV;
+    lateral.target_heading = 89.0;
+    lateral.target_track = 91.0;
+    lateral.cross_track_error_nm = 0.2;
+    lateral.track_angle_error_deg = 1.5;
+    lateral.guidance_valid = true;
+    lateral.roll_steering_command_deg = 1.0;
+    lateral.distance_to_waypoint_nm = 18.0;
+    lateral.capture_mode = false;
+    VerticalGuidanceCommand vertical;
+    vertical.active_mode = FMSNavigationMode::VNAV;
+    vertical.target_altitude = 1920.0;
+    vertical.target_vertical_speed = -550.0;
+    vertical.vertical_deviation_ft = 80.0;
+    vertical.guidance_valid = true;
+    vertical.distance_to_tod_nm = 28.0;
+    vertical.flight_path_angle_deg = -3.0;
+    vertical.pitch_steering_command_deg = 1.5;
+    vertical.vnav_path_mode = true;
+
+    const auto received_at = std::chrono::steady_clock::now();
+    ASSERT_EQ(fms_->publishExternalNavigationGuidance(
+                  lateral, vertical, 1, 2, received_at), StatusCode::OK);
+    bool external_enabled = false;
+    const auto accepted = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(accepted);
+    EXPECT_TRUE(external_enabled);
+
+    auto conflicting_lateral = lateral;
+    conflicting_lateral.target_heading += 1.0;
+    EXPECT_EQ(fms_->publishExternalNavigationGuidance(
+                  conflicting_lateral, vertical, 1, 2, received_at),
+              StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(fms_->publishExternalNavigationGuidance(
+                  lateral, vertical, 1, 2,
+                  received_at - std::chrono::milliseconds(1)),
+              StatusCode::ERROR_TIMING_VIOLATION);
+
+    const auto current = fms_->getApproachGuidance(external_enabled);
+    ASSERT_TRUE(current);
+    EXPECT_EQ(current->timestamp, accepted->timestamp);
+    EXPECT_EQ(current->target_heading_deg, accepted->target_heading_deg);
 }
 
 }

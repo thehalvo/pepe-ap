@@ -1,6 +1,8 @@
 #include "fcc_fms_navigation_interface.h"
 #include "control_path_lock.h"
 #include "fcc_fms_arinc429_protocol.h"
+#include "approach_lateral_guidance.h"
+#include "approach_vertical_guidance.h"
 #include "logger.h"
 #include "subsystem_errors.h"
 #include "certification.h"
@@ -396,6 +398,57 @@ bool FCCFMSNavigationInterface::tryGetGuidanceSnapshot(
         snapshot.vertical = vertical_guidance_;
     }
     return true;
+}
+
+std::optional<ApproachGuidanceSample>
+FCCFMSNavigationInterface::tryGetApproachGuidance(TimePoint deadline) const {
+    auto reception_lock = lockForControl(external_guidance_mutex_, deadline);
+    if (!reception_lock.owns_lock() || std::chrono::steady_clock::now() >= deadline ||
+        !initialized_ || !config_.external_guidance_required ||
+        external_receiver_stopping_.load(std::memory_order_acquire) ||
+        !external_guidance_seen_ || external_guidance_fault_ || !fms_interface_) {
+        return std::nullopt;
+    }
+
+    auto sample = fms_interface_->tryGetApproachGuidance(deadline);
+    if (!sample || sample->plan_version.revision == 0 ||
+        !isApproachLateralGuidanceValid(*sample) ||
+        !isApproachVerticalGuidanceValid(*sample)) {
+        return std::nullopt;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (sample->timestamp <= TimePoint{} || sample->timestamp > now ||
+        sample->timestamp < now - config_.max_data_age || now >= deadline ||
+        external_receiver_stopping_.load(std::memory_order_acquire) ||
+        external_guidance_fault_ || !initialized_) {
+        return std::nullopt;
+    }
+    return sample;
+}
+
+bool FCCFMSNavigationInterface::isApproachGuidanceCurrent(
+    const FMSPlanVersion& version,
+    TimePoint sampled_at,
+    TimePoint deadline) const {
+    auto reception_lock = lockForControl(external_guidance_mutex_, deadline);
+    if (!reception_lock.owns_lock() || std::chrono::steady_clock::now() >= deadline ||
+        !initialized_ || !config_.external_guidance_required ||
+        external_receiver_stopping_.load(std::memory_order_acquire) ||
+        !external_guidance_seen_ || external_guidance_fault_ || !fms_interface_) {
+        return false;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (sampled_at <= TimePoint{} || sampled_at > now ||
+        sampled_at < now - config_.max_data_age) {
+        return false;
+    }
+
+    return fms_interface_->isApproachGuidanceCurrent(version, sampled_at, deadline) &&
+           std::chrono::steady_clock::now() < deadline &&
+           !external_receiver_stopping_.load(std::memory_order_acquire) &&
+           !external_guidance_fault_ && initialized_;
 }
 
 std::optional<FCCLateralGuidance> FCCFMSNavigationInterface::getLateralGuidance() const {

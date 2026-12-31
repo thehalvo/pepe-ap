@@ -2,6 +2,7 @@
 #define AFDM_FCC_COMMAND_INTERFACE_H
 
 #include "ap_types.h"
+#include "fms_interface.h"
 
 #include <array>
 #include <atomic>
@@ -35,6 +36,7 @@ struct AFDMFCCCommandContext {
     bool mode_transition_in_progress = false;
     bool mode_status_valid = false;
     uint32_t flags = 0U;
+    FMSPlanVersion approach_plan{};
 };
 
 struct AFDMGuidanceCommands {
@@ -51,7 +53,7 @@ struct AFDMGuidanceCommands {
 };
 
 struct AFDMFCCCommandMessage {
-    uint32_t protocol_version = 2U;
+    uint32_t protocol_version = 3U;
     uint32_t message_type = 1U;
     uint32_t source_id = 0x4146444DU;
     uint32_t destination_id = 0x46434300U;
@@ -71,6 +73,7 @@ struct AFDMFCCCommandMessage {
     double target_vertical_speed_fpm = 0.0;
     double target_airspeed_kts = 0.0;
     AFDMGuidanceCommands guidance_commands{};
+    FMSPlanVersion approach_plan{};
     uint32_t checksum = 0U;
 };
 
@@ -79,15 +82,16 @@ struct AFDMCommunicationLossStatus {
     bool disarm_seen = false;
     uint64_t authority_generation = 0U;
     uint64_t epoch = 0U;
+    uint64_t approach_loss_authority = 0U;
 };
 
 class AFDMFCCCommandInterface final {
 public:
-    static constexpr uint32_t PROTOCOL_VERSION = 2U;
+    static constexpr uint32_t PROTOCOL_VERSION = 3U;
     static constexpr uint32_t MESSAGE_TYPE_CONTROL = 1U;
     static constexpr uint32_t SOURCE_AFDM = 0x4146444DU;
     static constexpr uint32_t DESTINATION_FCC = 0x46434300U;
-    static constexpr std::size_t TRANSPORT_FRAME_SIZE = 219U;
+    static constexpr std::size_t TRANSPORT_FRAME_SIZE = 235U;
 
     static constexpr uint32_t FLAG_AUTOPILOT_ENGAGED = 1U << 0U;
     static constexpr uint32_t FLAG_FLIGHT_DIRECTOR_ACTIVE = 1U << 1U;

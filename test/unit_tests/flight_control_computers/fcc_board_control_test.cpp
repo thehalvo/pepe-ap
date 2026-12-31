@@ -364,6 +364,17 @@ TEST_F(FCCBoardControlTest, PreservesControlLawStateThroughModeChanges) {
         const auto axes = ap::getAutopilotModeAxes(mode);
         if (axes.vertical) request.guidance.vertical_mode = mode;
         if (axes.lateral) request.guidance.lateral_mode = mode;
+        if (mode == AutopilotMode::APPROACH) {
+            auto& guidance = request.guidance;
+            guidance.lateral_valid = guidance.vertical_valid = true;
+            guidance.vnav_path_mode = true;
+            guidance.flight_path_angle_deg = -3.0;
+            guidance.cross_track_error_nm = 0.1;
+            guidance.vertical_deviation_ft = -25.0;
+            guidance.target_heading_deg = guidance.desired_track_deg = 100.0;
+            guidance.target_altitude_ft = 10100.0;
+            guidance.approach = ap::ApproachReference{-2.5, -1.0};
+        }
         if (mode == AutopilotMode::GO_AROUND) request.guidance.go_around_pitch_deg = 10.0;
         reference.setTargets(10100.0, 100.0, 0.0);
         const auto expected = reference.process(source_->sample.data, mode, request.guidance, cycle);
@@ -375,6 +386,28 @@ TEST_F(FCCBoardControlTest, PreservesControlLawStateThroughModeChanges) {
         EXPECT_DOUBLE_EQ(reply.result.commands.aileron, expected.aileron);
         EXPECT_DOUBLE_EQ(reply.result.commands.rudder, expected.rudder);
     }
+}
+
+TEST_F(FCCBoardControlTest, RejectsMissingOrInconsistentApproachReferencesBeforeControl) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05 SR-FCC-02");
+    ASSERT_EQ(initializeBoard().status, StatusCode::OK);
+    ASSERT_EQ(startBoard().status, StatusCode::OK);
+    auto request = makeComputeRequest(1);
+    auto& guidance = request.guidance;
+    request.mode = guidance.vertical_mode = guidance.lateral_mode = ap::AutopilotMode::APPROACH;
+    guidance.flight_path_angle_deg = -3.0;
+    guidance.vnav_path_mode = guidance.vertical_valid = true;
+    guidance.lateral_valid = false;
+    guidance.approach = ap::ApproachReference{-3.0, 0.0};
+    EXPECT_EQ(control_->handle(request).status, StatusCode::ERROR_INVALID_PARAMETER);
+    request.transaction = next_transaction_++;
+    guidance.lateral_valid = true;
+    guidance.vertical_deviation_ft = 50.0;
+    EXPECT_EQ(control_->handle(request).status, StatusCode::ERROR_INVALID_PARAMETER);
+    request.transaction = next_transaction_++;
+    guidance.approach.reset();
+    EXPECT_EQ(control_->handle(request).status, StatusCode::ERROR_INVALID_PARAMETER);
+    EXPECT_EQ(source_->read_calls, 0);
 }
 
 TEST_F(FCCBoardControlTest, RequiresThePrimaryModeToMatchTheSelectedAxes) {

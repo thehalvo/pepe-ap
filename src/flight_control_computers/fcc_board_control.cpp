@@ -161,6 +161,7 @@ bool validGuidanceForMode(const FMSGuidanceTargets& guidance,
                 needs_vertical_guidance = true;
                 break;
             case AutopilotMode::LNAV_VNAV:
+            case AutopilotMode::APPROACH:
             case AutopilotMode::APPROACH_LNAV:
             case AutopilotMode::APPROACH_VNAV:
             case AutopilotMode::AUTOLAND:
@@ -174,7 +175,8 @@ bool validGuidanceForMode(const FMSGuidanceTargets& guidance,
     require_fms_axes(mode);
     require_fms_axes(guidance.vertical_mode);
     require_fms_axes(guidance.lateral_mode);
-    if ((needs_lateral_guidance && !guidance.lateral_valid) ||
+    if ((mode == AutopilotMode::APPROACH && !guidance.hasValidApproachReference(aircraft)) ||
+        (needs_lateral_guidance && !guidance.lateral_valid) ||
         (needs_vertical_guidance && !guidance.vertical_valid)) {
         return false;
     }

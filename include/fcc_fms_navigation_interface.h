@@ -259,6 +259,12 @@ public:
     // Read both axes at the same instant and on the same side of a route commit.
     FCCFMSGuidanceSnapshot getGuidanceSnapshot() const;
     bool tryGetGuidanceSnapshot(FCCFMSGuidanceSnapshot& snapshot) const;
+    std::optional<ApproachGuidanceSample> tryGetApproachGuidance(
+        TimePoint deadline) const;
+    bool isApproachGuidanceCurrent(
+        const FMSPlanVersion& version,
+        TimePoint sampled_at,
+        TimePoint deadline) const;
 
     /**
      * @brief Get current lateral guidance from FMS
@@ -530,13 +536,13 @@ private:
     std::mutex external_queue_mutex_;
     std::condition_variable external_queue_cv_;
     std::thread external_receiver_;
-    bool external_receiver_stopping_{false};
+    std::atomic<bool> external_receiver_stopping_{false};
     std::vector<avionics::ARINC429Word> external_plan_assembly_;
     std::chrono::steady_clock::time_point external_plan_deadline_{};
     uint16_t last_external_plan_revision_{0};
     std::atomic<bool> external_plan_fault_{false};
 
-    std::mutex external_guidance_mutex_;
+    mutable std::mutex external_guidance_mutex_;
     std::vector<avionics::ARINC429Word> external_guidance_assembly_;
     uint16_t last_external_guidance_sequence_{0};
     uint16_t last_external_guidance_revision_{0};
@@ -596,8 +602,8 @@ namespace FCCFMSValidation {
     static constexpr double MAX_TRACK_ERROR_DEG = 45.0;     // Max track angle error
 
     // Altitude limits
-    static constexpr double MAX_VERTICAL_SPEED_FPM = 6000.0; // Max VS command
-    static constexpr double MAX_FLIGHT_PATH_ANGLE_DEG = 6.0; // Max FPA command
+    static constexpr double MAX_VERTICAL_SPEED_FPM = FMSValidationCriteria::MAX_VERTICAL_SPEED_FPM;
+    static constexpr double MAX_FLIGHT_PATH_ANGLE_DEG = FMSValidationCriteria::MAX_FLIGHT_PATH_ANGLE_DEG;
 }
 
 } // namespace ap

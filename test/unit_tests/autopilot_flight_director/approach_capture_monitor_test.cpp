@@ -45,6 +45,25 @@ TEST(ApproachCaptureMonitorTest, AllowsStableRepeatedCurrentFrame) {
     EXPECT_FALSE(monitor.lost());
 }
 
+TEST(ApproachCaptureMonitorTest, ExposesOnlyTheCurrentlyCapturedFrame) {
+    ApproachCaptureMonitor monitor;
+    const auto state = makeState();
+    auto frame = makeGuidance(TimePoint{} + 10s);
+    EXPECT_EQ(monitor.capturedSample(), nullptr);
+    ASSERT_TRUE(monitor.update(state, frame));
+    ASSERT_NE(monitor.capturedSample(), nullptr);
+    EXPECT_EQ(monitor.capturedSample()->timestamp, frame.timestamp);
+    frame.timestamp += 20ms;
+    frame.cross_track_error_nm = -0.15;
+    frame.vertical_deviation_ft = -70.0;
+    ASSERT_TRUE(monitor.update(state, frame));
+    ASSERT_NE(monitor.capturedSample(), nullptr);
+    EXPECT_EQ(monitor.capturedSample()->cross_track_error_nm, frame.cross_track_error_nm);
+    EXPECT_EQ(monitor.capturedSample()->vertical_deviation_ft, frame.vertical_deviation_ft);
+    EXPECT_FALSE(monitor.update(state, std::nullopt));
+    EXPECT_EQ(monitor.capturedSample(), nullptr);
+}
+
 TEST(ApproachCaptureMonitorTest, RejectsMissingTimestampAndConflictingMeasurementsAtOneTime) {
     ApproachCaptureMonitor monitor;
     const auto state = makeState();

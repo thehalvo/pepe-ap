@@ -1,4 +1,5 @@
 #include "fms_interface.h"
+#include "approach_guidance.h"
 #include "control_path_lock.h"
 #include <algorithm>
 #include <cmath>
@@ -205,6 +206,11 @@ StatusCode FMSInterface::publishExternalNavigationGuidance(
         return StatusCode::ERROR_TIMING_VIOLATION;
     }
 
+    if (external_guidance_received_at_ != TimePoint{} &&
+        received_at <= external_guidance_received_at_) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+
     if (lateral.guidance_valid &&
         (!std::isfinite(lateral.target_heading) ||
          !std::isfinite(lateral.target_track) ||
@@ -231,20 +237,26 @@ StatusCode FMSInterface::publishExternalNavigationGuidance(
          !std::isfinite(vertical.distance_to_tod_nm) ||
          vertical.target_altitude < -1000.0 ||
          vertical.target_altitude > 60000.0 ||
-         std::abs(vertical.target_vertical_speed) > 6000.0 ||
+         std::abs(vertical.target_vertical_speed) > FMSValidationCriteria::MAX_VERTICAL_SPEED_FPM ||
          std::abs(vertical.vertical_deviation_ft) > 500.0 ||
-         std::abs(vertical.flight_path_angle_deg) > 6.0 ||
+         std::abs(vertical.flight_path_angle_deg) > FMSValidationCriteria::MAX_FLIGHT_PATH_ANGLE_DEG ||
          std::abs(vertical.pitch_steering_command_deg) > 15.0 ||
          vertical.distance_to_tod_nm < 0.0 ||
          vertical.distance_to_tod_nm > 10000.0)) {
         return StatusCode::INVALID_DATA;
     }
 
+    const auto previous_approach = external_guidance_received_at_ != TimePoint{}
+        ? approachGuidanceUnlocked(external_guidance_received_at_) : std::nullopt;
+    const bool previous_basic_approach = previous_approach &&
+        basicApproachReference(aircraft_config_, *previous_approach).has_value();
+    const bool guidance_gap = previous_basic_approach &&
+        received_at - previous_approach->timestamp > external_navigation_guidance_max_age_;
+    const bool axis_withdrawn =
+        (external_lateral_guidance_received_ && !lateral.guidance_valid) ||
+        (external_vertical_guidance_received_ && !vertical.guidance_valid);
+
     // Commit the leg with its validated guidance. A route change needs a new revision.
-    if ((external_lateral_guidance_received_ && !lateral.guidance_valid) ||
-        (external_vertical_guidance_received_ && !vertical.guidance_valid)) {
-        ++guidance_generation_;
-    }
     active_flight_plan_.active_waypoint_index = active_waypoint_index;
     external_lateral_guidance_ = lateral;
     external_vertical_guidance_ = vertical;
@@ -259,6 +271,17 @@ StatusCode FMSInterface::publishExternalNavigationGuidance(
     external_guidance_plan_revision_ = plan_revision;
     external_guidance_waypoint_index_ = active_waypoint_index;
     external_guidance_received_at_ = received_at;
+
+    const auto current_approach = approachGuidanceUnlocked(received_at);
+    const bool current_basic_approach = current_approach &&
+        basicApproachReference(aircraft_config_, *current_approach).has_value();
+    if (axis_withdrawn ||
+        (previous_basic_approach && (!current_basic_approach || guidance_gap))) {
+        ++guidance_generation_;
+    }
+    const auto version = activePlanVersionUnlocked();
+    external_lateral_guidance_.plan_version = version;
+    external_vertical_guidance_.plan_version = version;
     return StatusCode::OK;
 }
 
@@ -318,9 +341,42 @@ std::optional<ApproachGuidanceSample> FMSInterface::getApproachGuidance(
     bool& external_guidance_enabled) const {
     std::lock_guard<std::mutex> lock(mutex_);
     external_guidance_enabled = external_navigation_guidance_enabled_;
+    return approachGuidanceUnlocked(std::chrono::steady_clock::now());
+}
+
+std::optional<ApproachGuidanceSample> FMSInterface::tryGetApproachGuidance(
+    TimePoint deadline) const {
+    auto lock = lockForControl(mutex_, deadline);
+    if (!lock.owns_lock()) return std::nullopt;
+    auto sample = approachGuidanceUnlocked(std::chrono::steady_clock::now());
+    return std::chrono::steady_clock::now() < deadline ? sample : std::nullopt;
+}
+
+bool FMSInterface::isApproachGuidanceCurrent(
+    const FMSPlanVersion& version,
+    TimePoint sampled_at,
+    TimePoint deadline) const {
+    auto lock = lockForControl(mutex_, deadline);
+    if (!lock.owns_lock()) return false;
+
     const auto now = std::chrono::steady_clock::now();
+    if (sampled_at <= TimePoint{} || sampled_at > now ||
+        sampled_at < now - external_navigation_guidance_max_age_ ||
+        sampled_at > external_guidance_received_at_) {
+        return false;
+    }
+
+    const auto latest = approachGuidanceUnlocked(now);
+    return latest && latest->plan_version == version &&
+           basicApproachReference(aircraft_config_, *latest).has_value() &&
+           std::chrono::steady_clock::now() < deadline;
+}
+
+std::optional<ApproachGuidanceSample> FMSInterface::approachGuidanceUnlocked(
+    TimePoint now) const {
     const auto timestamp = external_guidance_received_at_;
-    if (!system_status_.system_operational || !system_status_.navigation_database_valid ||
+    if (!external_navigation_guidance_enabled_ ||
+        !system_status_.system_operational || !system_status_.navigation_database_valid ||
         !hasActivePlanUnlocked() || timestamp > now ||
         !externalGuidanceCurrentUnlocked(FMSGuidanceAxis::LATERAL, timestamp, now) ||
         !externalGuidanceCurrentUnlocked(FMSGuidanceAxis::VERTICAL, timestamp, now)) {
@@ -358,7 +414,9 @@ std::optional<ApproachGuidanceSample> FMSInterface::getApproachGuidance(
     return ApproachGuidanceSample{
         version, timestamp, lateral.cross_track_error_nm, lateral.track_angle_error_deg,
         vertical.vertical_deviation_ft, vertical.flight_path_angle_deg, lateral.capture_mode,
-        vertical.vnav_path_mode, vertical.vnav_altitude_mode};
+        vertical.vnav_path_mode, vertical.vnav_altitude_mode, lateral.target_heading,
+        lateral.target_track, lateral.roll_steering_command_deg, vertical.target_altitude,
+        vertical.target_vertical_speed, vertical.pitch_steering_command_deg};
 }
 
 bool FMSInterface::hasRequiredExternalGuidance(bool lateral, bool vertical) const {

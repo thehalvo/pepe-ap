@@ -5,6 +5,7 @@
 #include "aircraft_state_publisher.h"
 #include "multi_fcc_hardware_architecture.h"
 #include "afdm_fcc_command_interface.h"
+#include "approach_guidance.h"
 #include "autopilot_flight_director.h"  // For FlightPhaseChangeEvent [FR-FCC-05]
 #include "tcas_resolution_advisory_integration.h"  // For FCCVerticalCommand
 #include "control_laws.h"
@@ -305,6 +306,9 @@ struct FlightControlComputer::ActuatorDispatcher {
         uint64_t director_binding = 0;
         uint64_t director_authority = 0;
         std::shared_ptr<AFDMFCCCommandInterface> director{};
+        std::shared_ptr<FCCFMSNavigationInterface> approach_source{};
+        FMSPlanVersion approach_plan{};
+        TimePoint approach_sample_time{};
 
         bool commandAuthorityCurrent() const {
             const auto& owner = dispatcher.fcc;
@@ -313,7 +317,9 @@ struct FlightControlComputer::ActuatorDispatcher {
                        owner.surface_command_authority_generation_.load(std::memory_order_acquire) &&
                    now < pilot_input_deadline &&
                    director_binding == owner.afdm_binding_generation_.load(std::memory_order_acquire) &&
-                   director_authority == (director ? director->currentAuthority(deadline) : 0U);
+                   director_authority == (director ? director->currentAuthority(deadline) : 0U) &&
+                   (!approach_source || approach_source->isApproachGuidanceCurrent(
+                       approach_plan, approach_sample_time, deadline));
         }
 
         bool commandAuthorityRevoked() const {
@@ -911,6 +917,7 @@ static bool usesFMSLateralGuidance(AutopilotMode mode) noexcept {
         case AutopilotMode::NAVIGATION:
         case AutopilotMode::LNAV:
         case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH:
         case AutopilotMode::APPROACH_LNAV:
         case AutopilotMode::APPROACH_VNAV:
             return true;
@@ -923,6 +930,7 @@ static bool usesFMSVerticalGuidance(AutopilotMode mode) noexcept {
     switch (mode) {
         case AutopilotMode::VNAV:
         case AutopilotMode::LNAV_VNAV:
+        case AutopilotMode::APPROACH:
         case AutopilotMode::APPROACH_VNAV:
             return true;
         default:
@@ -1744,8 +1752,22 @@ StatusCode FlightControlComputer::setModeUnlocked(AutopilotMode mode) {
 
     // Check if mode is actually changing
     if (mode != current_mode_) {
+        std::optional<ApproachGuidanceSample> runway;
+        if (mode == AutopilotMode::APPROACH && fms_nav_interface_ &&
+            fms_nav_interface_->isExternalGuidanceRequired()) {
+            runway = fms_nav_interface_->tryGetApproachGuidance(TimePoint::max());
+            if (!runway || !validateCurrentSensorDataUnlocked() ||
+                !isApproachCaptureEligible(current_sensor_data_.state, *runway) ||
+                !basicApproachReference(aircraft_config_, *runway)) {
+                return StatusCode::ERROR_INVALID_STATE;
+            }
+        }
         AutopilotMode previous_mode = current_mode_;
         surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
+        approach_plan_ = runway ? runway->plan_version : FMSPlanVersion{};
+        approach_sample_time_ = runway ? runway->timestamp : TimePoint{};
+        director_approach_reference_.reset();
+        approach_loss_latched_ = false;
         current_mode_ = mode;
         autopilot_pitch_guidance_ = mode == AutopilotMode::GO_AROUND
             ? limitGoAroundReference(aircraft_config_).pitch_deg : 0.0;
@@ -1787,6 +1809,14 @@ bool FlightControlComputer::directorGuidanceCurrentUnlocked() const {
     // Safe state can be visible before the control thread clears the last selection.
     if (safe_state_behavior_.disengage_autopilot && isInSafeState()) {
         return false;
+    }
+    if (current_mode_ == AutopilotMode::APPROACH) {
+        const bool external = fms_nav_interface_ && fms_nav_interface_->isExternalGuidanceRequired();
+        if (external != (approach_plan_.revision != 0U) || approach_loss_latched_ ||
+            (external && !fms_nav_interface_->isApproachGuidanceCurrent(
+                approach_plan_, approach_sample_time_, TimePoint::max()))) {
+            return false;
+        }
     }
     return !afdm_command_interface_ ||
            afdm_command_interface_->currentAuthority() == afdm_authority_generation_;
@@ -2827,8 +2857,7 @@ bool FlightControlComputer::deliveryCurrentUnlocked() const {
     return !sensor_input_rejected_ && !isInSafeState() &&
            actuator_delivery_authority_generation_ ==
                surface_command_authority_generation_.load(std::memory_order_acquire) &&
-           (!afdm_command_interface_ ||
-            afdm_command_interface_->currentAuthority() == afdm_authority_generation_) &&
+           directorGuidanceCurrentUnlocked() &&
            !timing_violation_latched_.load(std::memory_order_acquire);
 }
 
@@ -2863,6 +2892,72 @@ FMSGuidanceTargets FlightControlComputer::selectedGuidanceUnlocked() const {
     return guidance;
 }
 
+bool FlightControlComputer::selectApproachGuidanceUnlocked(
+    FMSGuidanceTargets& guidance, const AircraftState& state, TimePoint deadline) {
+    if (approach_loss_latched_ || guidance.lateral_mode != AutopilotMode::APPROACH ||
+        guidance.vertical_mode != AutopilotMode::APPROACH) return false;
+
+    const bool external = fms_nav_interface_ && fms_nav_interface_->isExternalGuidanceRequired();
+    if (!external) {
+        if (approach_plan_.revision != 0U) return false;
+        // Standalone installations may use a direct receiver. Once an external
+        // runway is selected, removal of its provider must revoke both axes.
+        if (afdm_command_interface_) {
+            const bool direct_indication = state.origin == SensorDataOrigin::DIRECT_SENSOR_CHANNEL &&
+                state.nav_valid && !state.on_ground && !state.localizer_captured &&
+                !state.glideslope_captured && state.approach_captured;
+            const bool captured = state.hasCapturedILS() || direct_indication;
+            if (!director_approach_reference_ || !captured) return false;
+        }
+        guidance.approach = director_approach_reference_;
+        return true;
+    }
+
+    const auto sample = fms_nav_interface_->tryGetApproachGuidance(deadline);
+    if (!sample || !isApproachCaptureEligible(state, *sample) ||
+        ((afdm_command_interface_ || approach_plan_.revision != 0U) &&
+         sample->plan_version != approach_plan_)) return false;
+    const auto reference = basicApproachReference(aircraft_config_, *sample);
+    if (!reference) return false;
+
+    if (afdm_command_interface_) {
+        // The director timestamp is the acquisition time at wire precision.
+        // A new valid frame may advance tracking on this same leg only.
+        if (!director_approach_reference_ ||
+            !fms_nav_interface_->isApproachGuidanceCurrent(
+                approach_plan_, approach_sample_time_, deadline)) return false;
+        if (AFDMFCCCommandInterface::timePointToMicroseconds(sample->timestamp) ==
+                AFDMFCCCommandInterface::timePointToMicroseconds(approach_sample_time_) &&
+            (director_approach_reference_->pitch_deg != reference->pitch_deg ||
+             director_approach_reference_->bank_deg != reference->bank_deg ||
+             guidance.target_heading_deg != sample->target_heading_deg ||
+             guidance.target_altitude_ft != sample->target_altitude_ft ||
+             guidance.target_vertical_speed_fpm != sample->target_vertical_speed_fpm)) {
+            return false;
+        }
+    } else {
+        approach_plan_ = sample->plan_version;
+        approach_sample_time_ = sample->timestamp;
+    }
+    guidance.lateral_valid = guidance.vertical_valid = true;
+    guidance.capture_mode = sample->capture_mode;
+    guidance.vnav_path_mode = sample->vnav_path_mode;
+    guidance.vnav_altitude_mode = sample->vnav_altitude_mode;
+    guidance.target_heading_deg = sample->target_heading_deg;
+    guidance.desired_track_deg = sample->desired_track_deg;
+    guidance.cross_track_error_nm = sample->cross_track_error_nm;
+    guidance.track_angle_error_deg = sample->track_angle_error_deg;
+    guidance.roll_steering_command_deg = sample->roll_steering_command_deg;
+    guidance.target_altitude_ft = sample->target_altitude_ft;
+    guidance.target_vertical_speed_fpm = sample->target_vertical_speed_fpm;
+    guidance.vertical_deviation_ft = sample->vertical_deviation_ft;
+    guidance.flight_path_angle_deg = sample->flight_path_angle_deg;
+    guidance.pitch_steering_command_deg = sample->pitch_steering_command_deg;
+    guidance.approach = reference;
+    autopilot_pitch_guidance_ = reference->pitch_deg;
+    return true;
+}
+
 FCCChannelVote FlightControlComputer::computeVotedCommands(
     const SensorData& sensor_data,
     const std::vector<SensorData>& channel_sensor_data,
@@ -2892,6 +2987,8 @@ FCCChannelVote FlightControlComputer::computeVotedCommands(
         !ProtectionCommandArbiter::validChannelCommand(vote.commands) ||
         !vote.input_sequence || !vote.contributors ||
         (vote.contributors & ~allowed_channels) ||
+        (mode == AutopilotMode::APPROACH && guidance.approach &&
+         !guidance.approach->matches(vote.commands)) ||
         (mode == AutopilotMode::GO_AROUND &&
          vote.commands.pitch_angle_command != guidance.go_around_pitch_deg);
     if (invalid_vote) {
@@ -2913,9 +3010,17 @@ ControlCommands FlightControlComputer::evaluateSimulationCommands() {
         return ControlCommands{};
     }
     const std::vector<SensorData> channel_data = copyProtectedSensorChannels();
+    auto guidance = selectedGuidanceUnlocked();
+    if (current_mode_ == AutopilotMode::APPROACH &&
+        !selectApproachGuidanceUnlocked(guidance, current_sensor_data_.state, TimePoint::max())) {
+        resetDirectorGuidanceUnlocked(afdm_authority_generation_);
+        approach_loss_latched_ = true;
+        return {};
+    }
     const auto vote = computeVotedCommands(current_sensor_data_, channel_data, nullptr,
-                                          current_mode_, selectedGuidanceUnlocked());
-    return vote.commands.valid ? integrateControlInputsInternal(vote.commands) : ControlCommands{};
+                                          current_mode_, guidance);
+    return vote.commands.valid && directorGuidanceCurrentUnlocked()
+        ? integrateControlInputsInternal(vote.commands) : ControlCommands{};
 }
 
 TimePoint FlightControlComputer::controlInputDeadline(const SensorData& input) const {
@@ -3304,6 +3409,8 @@ void FlightControlComputer::controlLoop() {
         auto* snapshot = &direct_snapshot;
         AutopilotMode mode = AutopilotMode::NONE;
         FMSGuidanceTargets fms_guidance;
+        FMSPlanVersion approach_plan;
+        TimePoint approach_sample_time{};
         bool sensor_snapshot_available = false;
         bool sensor_input_rejected = false;
         bool sensor_valid = false;
@@ -3412,7 +3519,8 @@ void FlightControlComputer::controlLoop() {
             const bool use_lateral = usesFMSLateralGuidance(fms_guidance.lateral_mode);
             const bool use_vertical = usesFMSVerticalGuidance(fms_guidance.vertical_mode);
             FCCFMSGuidanceSnapshot guidance_snapshot;
-            if (use_lateral || use_vertical) {
+            // Basic Approach takes a single paired runway sample immediately before voting.
+            if ((use_lateral || use_vertical) && mode != AutopilotMode::APPROACH) {
                 fms_nav_interface->tryGetGuidanceSnapshot(guidance_snapshot);
             }
             const auto& lateral_guidance = guidance_snapshot.lateral;
@@ -3525,6 +3633,30 @@ void FlightControlComputer::controlLoop() {
                 std::unique_lock<std::mutex> lock = lockForControl(
                     data_mutex_, control_deadline);
                 if (lock.owns_lock()) {
+                    if (mode != current_mode_ || fms_nav_interface != fms_nav_interface_) {
+                        mode = current_mode_;
+                        fms_nav_interface = fms_nav_interface_;
+                        fms_guidance = selectedGuidanceUnlocked();
+                    }
+                    if (mode == AutopilotMode::APPROACH) {
+                        if (!selectApproachGuidanceUnlocked(fms_guidance, sensor_data.state,
+                                                            control_deadline)) {
+                            safety_event_recorder_.tryRecord({
+                                FCCSafetyEventCode::FMS_NAVIGATION_FAILURE, event_cycle,
+                                static_cast<double>(static_cast<int>(StatusCode::ERROR_DATA_STALE)), 0.0});
+                            // Withdraw automatic authority while the director evaluates
+                            // the go around interlocks. Keep pilot input and protection live.
+                            resetDirectorGuidanceUnlocked(director_authority);
+                            approach_loss_latched_ = true;
+                            mode = current_mode_;
+                            fms_guidance = selectedGuidanceUnlocked();
+                        } else {
+                            approach_plan = approach_plan_;
+                            approach_sample_time = approach_sample_time_;
+                            surface_authority_generation =
+                                surface_command_authority_generation_.load(std::memory_order_acquire);
+                        }
+                    }
                     control_law_->getPitchControlLaw().setTargetAltitude(fms_guidance.target_altitude_ft);
                     control_law_->getPitchControlLaw().setTargetVerticalSpeed(
                         fms_guidance.target_vertical_speed_fpm);
@@ -3542,7 +3674,13 @@ void FlightControlComputer::controlLoop() {
                 if (vote.commands.valid && !isInSafeState()) {
                     std::unique_lock<std::mutex> lock = lockForControl(
                         data_mutex_, control_deadline);
-                    if (lock.owns_lock()) {
+                    if (lock.owns_lock() && mode == AutopilotMode::APPROACH &&
+                        surface_authority_generation !=
+                            surface_command_authority_generation_.load(std::memory_order_acquire)) {
+                        // Discard this vote at the authority gate without integrating
+                        // it as a command for a different mode.
+                        commands = vote.commands;
+                    } else if (lock.owns_lock()) {
                         commands = integrateControlInputsInternal(vote.commands);
                         surface_authority_generation =
                             surface_command_authority_generation_.load(std::memory_order_acquire);
@@ -3643,7 +3781,9 @@ void FlightControlComputer::controlLoop() {
             trusted_state ? controlInputDeadline(sensor_data) : TimePoint{},
             rejection_count_at_read, surface_authority_generation,
             pilot_input_deadline,
-            director_binding, director_authority, director_interface};
+            director_binding, director_authority, director_interface,
+            approach_plan.revision != 0U ? fms_nav_interface : nullptr,
+            approach_plan, approach_sample_time};
         const bool owns_release = (!delivery_started || control_deadline != TimePoint{}) &&
             actuator_dispatcher_->takeControl(deadline);
         if (!owns_release) {
@@ -5893,6 +6033,12 @@ void FlightControlComputer::setFMSNavigationInterface(
 
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
+        if (current_mode_ == AutopilotMode::APPROACH && fms_nav_interface_ != fms_nav_interface &&
+            (approach_plan_.revision != 0U ||
+             (fms_nav_interface_ && fms_nav_interface_->isExternalGuidanceRequired()))) {
+            resetDirectorGuidanceUnlocked(afdm_authority_generation_);
+            approach_loss_latched_ = true;
+        }
         fms_nav_interface_ = std::move(fms_nav_interface);
     }
 
@@ -6593,6 +6739,10 @@ void FlightControlComputer::resetDirectorGuidanceUnlocked(uint64_t authority) {
     afdm_authority_generation_ = authority;
     last_afdm_command_sequence_ = 0U;
     emergency_descent_bank_ = 0.0;
+    approach_plan_ = {};
+    approach_sample_time_ = {};
+    director_approach_reference_.reset();
+    approach_loss_latched_ = false;
     current_mode_ = AutopilotMode::NONE;
     mode_transition_state_.transition_active = false;
     mode_transition_state_.duration_ms = 0.0;
@@ -6670,7 +6820,9 @@ bool FlightControlComputer::isAFDMCommandInterfaceConnected() const {
 
 AFDMCommunicationLossStatus FlightControlComputer::getAFDMCommunicationLossStatus() const {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    return afdm_communication_loss_;
+    auto status = afdm_communication_loss_;
+    if (approach_loss_latched_) status.approach_loss_authority = afdm_authority_generation_;
+    return status;
 }
 
 StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline) {
@@ -6766,6 +6918,28 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
         }
     }
     Degrees pitch = message.guidance_commands.pitch;
+    std::optional<ApproachReference> approach;
+    if (active_mode == AutopilotMode::APPROACH) {
+        const auto& cue = message.guidance_commands;
+        approach = limitApproachReference(aircraft_config_, {cue.pitch, cue.roll});
+        const bool external = fms_nav_interface_ && fms_nav_interface_->isExternalGuidanceRequired();
+        if (approach_loss_latched_ || !cue.valid || !approach ||
+            (external && std::abs(cue.roll) > APPROACH_BANK_LIMIT_DEG) ||
+            approach->pitch_deg != cue.pitch_angle_command || approach->pitch_deg != cue.pitch ||
+            approach->bank_deg != cue.bank_angle_command || approach->bank_deg != cue.roll ||
+            (current_mode_ == active_mode && approach_plan_ != message.approach_plan) ||
+            external != (message.approach_plan.revision != 0U)) {
+            resetDirectorGuidanceUnlocked(current_authority);
+            approach_loss_latched_ = true;
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+        if (external && !fms_nav_interface_->isApproachGuidanceCurrent(
+            message.approach_plan, TimePoint(std::chrono::microseconds(message.timestamp_us)), deadline)) {
+            resetDirectorGuidanceUnlocked(current_authority);
+            approach_loss_latched_ = true;
+            return StatusCode::ERROR_DATA_STALE;
+        }
+    }
     if (active_mode == AutopilotMode::GO_AROUND) {
         const auto reference = selectFCCGoAroundReference(
             aircraft_config_, message.guidance_commands.pitch,
@@ -6796,6 +6970,11 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
         surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
     }
     current_mode_ = active_mode;
+    director_approach_reference_ = approach;
+    approach_plan_ = message.approach_plan;
+    approach_sample_time_ = approach ? TimePoint(std::chrono::microseconds(message.timestamp_us))
+                                     : TimePoint{};
+    approach_loss_latched_ = false;
     last_afdm_command_sequence_ = message.sequence_number;
     emergency_descent_bank_ = active_mode == AutopilotMode::DESCENT
         ? message.guidance_commands.bank_angle_command : 0.0;
@@ -7019,6 +7198,11 @@ IntegratedControlOutput FlightControlComputer::currentIntegratedOutputUnlocked(T
 ControlCommands FlightControlComputer::integrateControlInputs(const AircraftState&) {
     std::unique_lock<std::mutex> lock(data_mutex_);
     synchronizeDirectorAuthorityUnlocked();
+    if (current_mode_ == AutopilotMode::APPROACH && !directorGuidanceCurrentUnlocked()) {
+        resetDirectorGuidanceUnlocked(afdm_authority_generation_);
+        approach_loss_latched_ = true;
+        return {};
+    }
     const auto result = integrateControlInputsInternal(autopilot_commands_);
     const auto pilot = integrated_output_.pilot_contribution;
     const auto automatic = integrated_output_.autopilot_contribution;

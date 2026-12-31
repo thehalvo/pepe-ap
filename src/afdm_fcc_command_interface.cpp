@@ -20,7 +20,7 @@ namespace {
 constexpr uint32_t CHECKSUM_OFFSET = 2166136261U;
 constexpr uint32_t CHECKSUM_PRIME = 16777619U;
 constexpr uint32_t WIRE_MAGIC = 0x31434641U;
-constexpr uint32_t WIRE_VERSION = 2U;
+constexpr uint32_t WIRE_VERSION = 3U;
 constexpr uint32_t WIRE_CLAIM = 1U;
 constexpr uint32_t WIRE_REVOKE = 2U;
 constexpr uint32_t WIRE_COMMAND = 3U;
@@ -121,6 +121,9 @@ bool encodeWireFrame(uint32_t type,
     writer.real(value.target_vertical_speed_fpm);
     writer.real(value.target_airspeed_kts);
     writeGuidanceCommands(writer, value.guidance_commands);
+    writer.uint32(value.approach_plan.revision);
+    writer.uint32(value.approach_plan.active_waypoint_index);
+    writer.uint64(value.approach_plan.generation);
     writer.uint32(value.checksum);
     if (writer.offset() != WIRE_FRAME_SIZE - sizeof(uint32_t)) return false;
     writer.uint32(calculateWireCrc(bytes.data(), writer.offset()));
@@ -160,6 +163,11 @@ bool decodeWireFrame(const std::array<uint8_t, WIRE_FRAME_SIZE>& bytes,
     message.target_vertical_speed_fpm = reader.real();
     message.target_airspeed_kts = reader.real();
     if (!readGuidanceCommands(reader, message.guidance_commands)) return false;
+    const auto revision = reader.uint32();
+    if (revision > std::numeric_limits<uint16_t>::max()) return false;
+    message.approach_plan.revision = static_cast<uint16_t>(revision);
+    message.approach_plan.active_waypoint_index = reader.uint32();
+    message.approach_plan.generation = reader.uint64();
     message.checksum = reader.uint32();
     const uint32_t received_crc = reader.uint32();
     if (reader.offset() != WIRE_FRAME_SIZE ||
@@ -929,6 +937,7 @@ AFDMFCCCommandMessage AFDMFCCCommandInterface::createMessage(
         context.target_vertical_speed_fpm.value_or(0.0);
     message.target_airspeed_kts = context.target_airspeed_kts;
     message.guidance_commands = commands;
+    message.approach_plan = context.approach_plan;
     message.checksum = calculateChecksum(message);
     return message;
 }
@@ -966,6 +975,9 @@ uint32_t AFDMFCCCommandInterface::calculateChecksum(
     mixDouble(checksum, message.target_vertical_speed_fpm);
     mixDouble(checksum, message.target_airspeed_kts);
     mixGuidanceCommands(checksum, message.guidance_commands);
+    mixUint32(checksum, message.approach_plan.revision);
+    mixUint32(checksum, message.approach_plan.active_waypoint_index);
+    mixUint64(checksum, message.approach_plan.generation);
     return checksum;
 }
 
@@ -1039,6 +1051,18 @@ StatusCode AFDMFCCCommandInterface::validateMessage(
     }
     if (!isFiniteGuidanceCommands(message.guidance_commands)) {
         return StatusCode::ERROR_DATA_INVALID;
+    }
+    if (message.approach_plan != FMSPlanVersion{}) {
+        const auto approach = static_cast<uint32_t>(AutopilotMode::APPROACH);
+        const auto& cue = message.guidance_commands;
+        if (message.active_mode != approach || message.active_vertical_mode != approach ||
+            message.active_lateral_mode != approach || message.approach_plan.revision == 0 ||
+            message.approach_plan.generation == 0 ||
+            message.approach_plan.active_waypoint_index >= FMSValidationCriteria::MAX_WAYPOINTS_PER_PLAN ||
+            (message.flags & TARGET_VALIDITY_FLAGS) != TARGET_VALIDITY_FLAGS || !cue.valid ||
+            cue.pitch != cue.pitch_angle_command || cue.roll != cue.bank_angle_command) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
     }
     if (message.checksum != calculateChecksum(message)) {
         return StatusCode::ERROR_CHECKSUM_MISMATCH;

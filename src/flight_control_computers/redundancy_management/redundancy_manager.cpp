@@ -34,6 +34,23 @@ bool FCCChannelVote::retainGoAroundReference(
     return true;
 }
 
+bool FCCChannelVote::retainApproachReference(
+    const ApproachReference& reference, const std::vector<ControlCommands>& outputs,
+    const std::vector<int>& channels) noexcept {
+    if (!commands.valid || !contributors || outputs.size() != channels.size()) return false;
+    uint32_t observed = 0U;
+    for (size_t i = 0; i < channels.size(); ++i) {
+        const auto bit = channelBit(channels[i]);
+        if (!(contributors & bit)) continue;
+        if ((observed & bit) || !reference.matches(outputs[i])) return false;
+        observed |= bit;
+    }
+    if (observed != contributors) return false;
+    commands.pitch = commands.pitch_angle_command = reference.pitch_deg;
+    commands.roll = commands.bank_angle_command = reference.bank_deg;
+    return true;
+}
+
 RedundancyManager::RedundancyManager()
     : RedundancyManager(AircraftConfiguration{}) {
 }
@@ -522,6 +539,8 @@ FCCChannelVote RedundancyManager::processControlVote(
     updateNormalOperationStatus();
     if (mode == AutopilotMode::GO_AROUND &&
         !vote.retainGoAroundReference(channel_commands, active_channels)) return {};
+    if (mode == AutopilotMode::APPROACH && guidance.approach &&
+        !vote.retainApproachReference(*guidance.approach, channel_commands, active_channels)) return {};
     
     return vote;
 }

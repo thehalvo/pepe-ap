@@ -2151,6 +2151,10 @@ FCCChannelVote MultiFCCHardwareArchitecture::processChannelInputs(
         !vote.retainGoAroundReference(vote_commands, vote_channel_ids)) {
         return reject_vote(eligible_channels);
     }
+    if (mode == AutopilotMode::APPROACH && guidance.approach &&
+        !vote.retainApproachReference(*guidance.approach, vote_commands, vote_channel_ids)) {
+        return reject_vote(eligible_channels);
+    }
     // Both boards must match the reference in one complete vote before it can
     // identify a faulty board on the next cycle.
     const bool restore_reference_authority = first_matches && second_matches &&

@@ -12,6 +12,7 @@
 #include "certification_test_mode_manager.h"
 #include "smooth_control_law_handover_validator.h"
 #include "windshear_escape_guidance.h"
+#include "approach_guidance.h"
 #include "mode_wcet_bounds.h"
 #include "mode_command_structure.h"
 #include "logger.h"
@@ -1014,8 +1015,16 @@ bool AutopilotFlightDirector::sampleApproachCaptureUnlocked(
     bool external_enabled = false;
     const auto sample = fms_integration_
         ? fms_integration_->getApproachGuidance(external_enabled) : std::nullopt;
-    const bool fms_captured = monitor.update(scheduler_aircraft_state_, sample);
-    return external_enabled ? fms_captured : measured_approach_capture_ && !monitor.lost();
+    if (!external_enabled) {
+        const bool active_external_capture_lost =
+            isApproachGuidanceMode(active_mode_) && monitor.capturedSample() != nullptr;
+        monitor.reset();
+        return measured_approach_capture_ && !active_external_capture_lost;
+    }
+    if (!sample || !basicApproachReference(aircraft_config_, *sample)) {
+        return monitor.update(scheduler_aircraft_state_, std::nullopt);
+    }
+    return monitor.update(scheduler_aircraft_state_, sample);
 }
 
 bool AutopilotFlightDirector::refreshApproachCaptureUnlocked() {
@@ -1187,6 +1196,11 @@ void AutopilotFlightDirector::synchronizeFCCCommunicationLoss() {
 
 void AutopilotFlightDirector::applyFCCCommunicationLossUnlocked(
     const AFDMCommunicationLossStatus& status, uint64_t current_authority) {
+    // The FCC can lose its receiver while the director still has a usable FMS frame.
+    if (active_mode_ == AutopilotMode::APPROACH && current_authority != 0U &&
+        status.approach_loss_authority == current_authority) {
+        invalidateApproachCaptureUnlocked();
+    }
     if (!status.latched || status.authority_generation == 0U ||
         status.epoch == 0U || status.authority_generation != current_authority) {
         return;
@@ -4817,8 +4831,17 @@ ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
             // Update blending
             mode_transition_handler_->updateBlending(from_commands, to_commands);
             
-            // Get blended commands
-            autopilot_commands = mode_transition_handler_->getBlendingState().blended_commands;
+            // Blend the rates and surface demands while keeping the selected
+            // approach attitude identical to the reference used by the FCC.
+            auto blended = mode_transition_handler_->getBlendingState().blended_commands;
+            if (active_mode_ == AutopilotMode::APPROACH) {
+                blended.pitch = autopilot_commands.pitch;
+                blended.roll = autopilot_commands.roll;
+                blended.pitch_angle_command = autopilot_commands.pitch_angle_command;
+                blended.bank_angle_command = autopilot_commands.bank_angle_command;
+                if (!autopilot_commands.valid) blended = {};
+            }
+            autopilot_commands = blended;
             
             // Update transition with current attitude
             Attitude current_attitude;
@@ -4861,6 +4884,13 @@ void AutopilotFlightDirector::recordFlightDirectorCueUnlocked(
     cue.active_mode = active_mode_;
     cue.mode_generation = mode_generation_;
     cue.generated_at = std::chrono::steady_clock::now();
+
+    if (active_mode_ == AutopilotMode::APPROACH) {
+        if (const auto* captured_sample = approach_capture_monitor_.capturedSample()) {
+            cue.approach_plan_version = captured_sample->plan_version;
+            cue.approach_guidance_timestamp = captured_sample->timestamp;
+        }
+    }
 
     if (!guidance_source_valid || !commands.valid || active_mode_ == AutopilotMode::NONE) {
         flight_director_cue_ = cue;
@@ -5004,7 +5034,43 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         !std::isfinite(state.selected_speed)) {
         return StatusCode::ERROR_DATA_INVALID;
     }
+
     AFDMFCCCommandContext context;
+    ControlCommands published_commands = commands;
+    if (active_mode == AutopilotMode::APPROACH) {
+        if (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked()) {
+            return StatusCode::ERROR_DATA_STALE;
+        }
+        if (pilot_override_active_ || !override_manager_ || override_manager_->isOverrideActive() ||
+            override_manager_->isTransitionInProgress()) {
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+
+        if (const auto* captured = approach_capture_monitor_.capturedSample()) {
+            if (state.fms_plan_version != captured->plan_version ||
+                state.approach_guidance_timestamp != captured->timestamp ||
+                !state.altitude_target_available || !state.heading_target_available ||
+                !state.vertical_speed_target_available ||
+                state.target_altitude != captured->target_altitude_ft ||
+                state.target_heading != captured->target_heading_deg ||
+                state.target_vertical_speed != captured->target_vertical_speed_fpm ||
+                state.target_airspeed != resolveApproachTargetSpeed(previous_aircraft_state_)) {
+                return StatusCode::ERROR_DATA_STALE;
+            }
+            context.approach_plan = captured->plan_version;
+            context.timestamp = captured->timestamp;
+        } else if (state.approach_guidance_timestamp != TimePoint{}) {
+            return StatusCode::ERROR_DATA_STALE;
+        }
+
+        // Mode only publications and scheduled cues use the same accepted measurement.
+        const auto current = generateAutopilotCommands(previous_aircraft_state_, active_mode);
+        if (!current.valid) return StatusCode::ERROR_DATA_INVALID;
+        const ApproachReference reference{current.pitch, current.roll};
+        if (!commands.valid) published_commands = current;
+        if (!reference.matches(published_commands)) return StatusCode::ERROR_DATA_STALE;
+    }
+
     context.target_airspeed_kts = state.target_airspeed != 0.0 ? state.target_airspeed :
         (state.target_speed != 0.0 ? state.target_speed : state.selected_speed);
     context.autopilot_engaged = state.engaged;
@@ -5033,23 +5099,24 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
     context.mode_transition_in_progress = state.mode_transition_in_progress;
 
     AFDMGuidanceCommands guidance;
-    guidance.pitch = commands.pitch;
-    guidance.roll = commands.roll;
-    guidance.yaw = commands.yaw;
-    guidance.pitch_rate_command = commands.pitch_rate_command;
-    guidance.roll_rate_command = commands.roll_rate_command;
-    guidance.yaw_rate_command = commands.yaw_rate_command;
-    guidance.speed_change_command = commands.speed_change_command;
-    guidance.pitch_angle_command = commands.pitch_angle_command;
-    guidance.bank_angle_command = commands.bank_angle_command;
-    guidance.valid = commands.valid;
+    guidance.pitch = published_commands.pitch;
+    guidance.roll = published_commands.roll;
+    guidance.yaw = published_commands.yaw;
+    guidance.pitch_rate_command = published_commands.pitch_rate_command;
+    guidance.roll_rate_command = published_commands.roll_rate_command;
+    guidance.yaw_rate_command = published_commands.yaw_rate_command;
+    guidance.speed_change_command = published_commands.speed_change_command;
+    guidance.pitch_angle_command = published_commands.pitch_angle_command;
+    guidance.bank_angle_command = published_commands.bank_angle_command;
+    guidance.valid = published_commands.valid;
     if (mode_generation_ == std::numeric_limits<uint64_t>::max()) {
         return StatusCode::ERROR_SEQUENCE_GAP;
     }
     if (state.mode_generation != mode_generation_ || active_mode_ != active_mode) {
         return StatusCode::ERROR_INVALID_MODE;
     }
-    if (isApproachGuidanceMode(active_mode) &&
+    if (active_mode != AutopilotMode::APPROACH &&
+        isApproachGuidanceMode(active_mode) &&
         (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked())) {
         return StatusCode::ERROR_DATA_STALE;
     }
@@ -5102,6 +5169,17 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
             -reference.pitch_rate_limit_dps, reference.pitch_rate_limit_dps);
         guidance.roll_rate_command = std::clamp(guidance.roll_rate_command,
             -reference.roll_rate_limit_dps, reference.roll_rate_limit_dps);
+    }
+    if (active_mode == AutopilotMode::APPROACH && fms_integration_) {
+        bool external = false;
+        const auto live = fms_integration_->getApproachGuidance(external);
+        if (external != (context.approach_plan.revision != 0U)) {
+            return StatusCode::ERROR_DATA_STALE;
+        }
+        if (external && (!live || live->plan_version != context.approach_plan ||
+                         live->timestamp != context.timestamp)) {
+            return StatusCode::ERROR_DATA_STALE;
+        }
     }
     const auto published = fcc_command_interface_->publishFromModeAuthority(
         this, guidance, active_mode, context);
@@ -5547,60 +5625,62 @@ ControlCommands AutopilotFlightDirector::generateAutopilotCommands(
             }
             
             case AutopilotMode::APPROACH: {
-                const double target_altitude = getModeTargetUnlocked(
-                    AutopilotMode::APPROACH,
-                    std::numeric_limits<double>::quiet_NaN());
-                if (!std::isfinite(target_altitude)) {
-                    commands.valid = false;
-                    break;
-                }
-                double altitude_error = target_altitude - state.altitude;
-                const double target_heading = resolveApproachTargetHeading(state);
                 const double target_speed = resolveApproachTargetSpeed(state);
-
-                if (!std::isfinite(target_heading) || !std::isfinite(target_speed)) {
+                if (!std::isfinite(state.altitude) ||
+                    !std::isfinite(state.airspeed) || state.airspeed <= 0.0 ||
+                    !std::isfinite(state.attitude.pitch) ||
+                    !std::isfinite(state.attitude.roll) ||
+                    !std::isfinite(target_speed) || target_speed <= 0.0) {
                     commands.valid = false;
                     break;
                 }
 
-                const double current_heading = std::isfinite(state.heading)
-                    ? state.heading
-                    : state.attitude.yaw;
-                if (!std::isfinite(current_heading)) {
+                std::optional<ApproachReference> reference;
+                if (const auto* captured_sample =
+                        approach_capture_monitor_.capturedSample()) {
+                    reference = basicApproachReference(aircraft_config_, *captured_sample);
+                } else {
+                    const double target_altitude = getModeTargetUnlocked(
+                        AutopilotMode::APPROACH,
+                        std::numeric_limits<double>::quiet_NaN());
+                    const double target_heading = resolveApproachTargetHeading(state);
+                    const double current_heading = std::isfinite(state.heading)
+                        ? state.heading : state.attitude.yaw;
+                    if (!std::isfinite(target_altitude) ||
+                        !std::isfinite(target_heading) || !std::isfinite(current_heading)) {
+                        commands.valid = false;
+                        break;
+                    }
+
+                    double heading_error = std::fmod(target_heading - current_heading, 360.0);
+                    if (heading_error > 180.0) heading_error -= 360.0;
+                    if (heading_error < -180.0) heading_error += 360.0;
+                    const double altitude_error = target_altitude - state.altitude;
+                    reference = limitApproachReference(
+                        aircraft_config_, {altitude_error * 0.015 - 3.0, heading_error * 0.3});
+                }
+
+                if (!reference) {
                     commands.valid = false;
                     break;
                 }
-                double heading_error = target_heading - current_heading;
-                
-                // Normalize heading error
-                while (heading_error > 180.0) heading_error -= 360.0;
-                while (heading_error < -180.0) heading_error += 360.0;
-                
-                // More restrictive limits for approach
-                const double approach_max_bank = 25.0;
-                const double approach_max_pitch = 10.0;
-                
-                // Bank angle for heading control
-                double desired_bank = std::clamp(heading_error * 0.3, -approach_max_bank, approach_max_bank);
-                commands.bank_angle_command = desired_bank;
-                commands.roll_rate_command = std::clamp((desired_bank - state.attitude.roll) * 1.0, 
-                                                       -MAX_ROLL_RATE * 0.7, MAX_ROLL_RATE * 0.7);
-                
-                // Pitch angle for glideslope
-                double desired_pitch = std::clamp(altitude_error * 0.015 - 3.0, -approach_max_pitch, approach_max_pitch);
-                commands.pitch_angle_command = desired_pitch;
-                commands.pitch_rate_command = std::clamp((desired_pitch - state.attitude.pitch) * 1.0,
-                                                        -MAX_PITCH_RATE * 0.7, MAX_PITCH_RATE * 0.7);
-                
-                // Convert to surface commands
+
+                commands.bank_angle_command = reference->bank_deg;
+                commands.roll_rate_command = std::clamp(
+                    (reference->bank_deg - state.attitude.roll) * 1.0,
+                    -MAX_ROLL_RATE * 0.7,
+                    MAX_ROLL_RATE * 0.7);
+                commands.pitch_angle_command = reference->pitch_deg;
+                commands.pitch_rate_command = std::clamp(
+                    (reference->pitch_deg - state.attitude.pitch) * 1.0,
+                    -MAX_PITCH_RATE * 0.7,
+                    MAX_PITCH_RATE * 0.7);
                 commands.elevator = elevatorFromPitchDemand(
                     commands.pitch_rate_command * 0.15,
                     0.3);
                 commands.aileron = std::clamp(commands.roll_rate_command * 0.2, -0.3, 0.3);
-                commands.pitch = desired_pitch;
-                commands.roll = desired_bank;
-                
-                // Speed management for approach
+                commands.pitch = reference->pitch_deg;
+                commands.roll = reference->bank_deg;
                 commands.throttle = 0.4;
                 const double approach_speed_error = target_speed - state.airspeed;
                 commands.speed_change_command = std::clamp(
@@ -7336,12 +7416,52 @@ AutopilotState AutopilotFlightDirector::getCurrentStateUnlocked() const {
     }
 
     if (active_mode_ == AutopilotMode::APPROACH) {
-        const double approach_heading =
-            resolveApproachTargetHeading(previous_aircraft_state_);
-        if (std::isfinite(approach_heading)) {
-            state.selected_heading = approach_heading;
-            state.target_heading = approach_heading;
-            state.heading_target_available = true;
+        bool external_guidance_enabled = false;
+        std::optional<ApproachGuidanceSample> live_sample;
+        if (fms_integration_) {
+            live_sample = fms_integration_->getApproachGuidance(
+                external_guidance_enabled);
+        }
+
+        if (external_guidance_enabled) {
+            state.altitude_target_available = false;
+            state.heading_target_available = false;
+            state.vertical_speed_target_available = false;
+            state.selected_altitude = 0.0;
+            state.target_altitude = 0.0;
+            state.selected_heading = 0.0;
+            state.target_heading = 0.0;
+            state.selected_vertical_speed = 0.0;
+            state.target_vertical_speed = 0.0;
+            state.fms_plan_version.reset();
+            state.approach_guidance_timestamp = TimePoint{};
+
+            const auto* captured_sample = approach_capture_monitor_.capturedSample();
+            if (live_sample && captured_sample &&
+                live_sample->plan_version == captured_sample->plan_version &&
+                live_sample->timestamp == captured_sample->timestamp) {
+                state.fms_plan_version = captured_sample->plan_version;
+                state.approach_guidance_timestamp = captured_sample->timestamp;
+                state.selected_heading = captured_sample->target_heading_deg;
+                state.target_heading = captured_sample->target_heading_deg;
+                state.selected_altitude = captured_sample->target_altitude_ft;
+                state.target_altitude = captured_sample->target_altitude_ft;
+                state.selected_vertical_speed =
+                    captured_sample->target_vertical_speed_fpm;
+                state.target_vertical_speed =
+                    captured_sample->target_vertical_speed_fpm;
+                state.heading_target_available = true;
+                state.altitude_target_available = true;
+                state.vertical_speed_target_available = true;
+            }
+        } else {
+            const double approach_heading =
+                resolveApproachTargetHeading(previous_aircraft_state_);
+            if (std::isfinite(approach_heading)) {
+                state.selected_heading = approach_heading;
+                state.target_heading = approach_heading;
+                state.heading_target_available = true;
+            }
         }
 
         const double approach_speed =
@@ -7387,6 +7507,16 @@ FlightDirectorCueSnapshot AutopilotFlightDirector::getFlightDirectorCueSnapshot(
         cue.fresh = validatedEngagementPhaseUnlocked(nullptr) &&
                     scheduler_aircraft_state_.approach_captured &&
                     sampleApproachCaptureUnlocked(monitor);
+        if (cue.fresh && active_mode_ == AutopilotMode::APPROACH) {
+            if (const auto* captured_sample = monitor.capturedSample()) {
+                cue.fresh = cue.approach_plan_version &&
+                    *cue.approach_plan_version == captured_sample->plan_version &&
+                    cue.approach_guidance_timestamp == captured_sample->timestamp;
+            } else {
+                cue.fresh = !cue.approach_plan_version &&
+                    cue.approach_guidance_timestamp == TimePoint{};
+            }
+        }
     }
     if (!cue.fresh) {
         cue.pitch_command_deg = 0.0;

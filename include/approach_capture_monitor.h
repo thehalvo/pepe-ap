@@ -39,6 +39,10 @@ public:
         return loss_edge_;
     }
 
+    const ApproachGuidanceSample* capturedSample() const noexcept {
+        return captured_ ? &*observed_sample_ : nullptr;
+    }
+
     void reset() noexcept {
         captured_ = false;
         loss_edge_ = false;
@@ -56,7 +60,13 @@ private:
                first.flight_path_angle_deg == second.flight_path_angle_deg &&
                first.capture_mode == second.capture_mode &&
                first.vnav_path_mode == second.vnav_path_mode &&
-               first.vnav_altitude_mode == second.vnav_altitude_mode;
+               first.vnav_altitude_mode == second.vnav_altitude_mode &&
+               first.target_heading_deg == second.target_heading_deg &&
+               first.desired_track_deg == second.desired_track_deg &&
+               first.roll_steering_command_deg == second.roll_steering_command_deg &&
+               first.target_altitude_ft == second.target_altitude_ft &&
+               first.target_vertical_speed_fpm == second.target_vertical_speed_fpm &&
+               first.pitch_steering_command_deg == second.pitch_steering_command_deg;
     }
 
     bool captured_ = false;

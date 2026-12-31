@@ -1,4 +1,5 @@
 #include "control_laws.h"
+#include "approach_guidance.h"
 #include <iostream>
 #include <limits>
 #include <cmath>
@@ -63,6 +64,15 @@ AircraftConfiguration ControlLawManager::getAircraftConfiguration() const {
     return *aircraft_config_;
 }
 
+bool FMSGuidanceTargets::hasValidApproachReference(
+    const AircraftConfiguration& config) const noexcept {
+    if (!approach || lateral_valid != vertical_valid) return false;
+    const auto expected = lateral_valid ? basicApproachReference(config, *this)
+                                        : limitApproachReference(config, *approach);
+    return expected && expected->pitch_deg == approach->pitch_deg &&
+           expected->bank_deg == approach->bank_deg;
+}
+
 void ControlLawManager::setFMSGuidance(const FMSGuidanceTargets& guidance) {
     const auto finite = [](double value) {
         return std::isfinite(value);
@@ -119,7 +129,19 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
         getAutopilotModeAxes(guidance.vertical_mode).vertical ? guidance.vertical_mode : mode;
     const auto lateral_mode = !go_around && mode != AutopilotMode::NONE &&
         getAutopilotModeAxes(guidance.lateral_mode).lateral ? guidance.lateral_mode : mode;
-    ControlCommands pitch_commands = pitch_control_law_.execute(state, vertical_mode, phase, dt);
+    // A live pair belongs to this invocation only. Retaining one axis could
+    // steer a later mode with a reference from an earlier runway leg.
+    const ApproachReference* approach = nullptr;
+    if (mode == AutopilotMode::APPROACH &&
+        (guidance.approach || guidance.lateral_valid || guidance.vertical_valid)) {
+        if (lateral_mode != mode || vertical_mode != mode ||
+            !guidance.hasValidApproachReference(*aircraft_config_) ||
+            !std::isfinite(state.attitude.roll) || !std::isfinite(state.attitude.pitch)) {
+            return {};
+        }
+        approach = &*guidance.approach;
+    }
+    ControlCommands pitch_commands = pitch_control_law_.execute(state, vertical_mode, phase, dt, approach);
     if (go_around && !pitch_commands.valid) {
         return {};
     }
@@ -127,7 +149,9 @@ ControlCommands ControlLawManager::executeAll(const AircraftState& state, Autopi
     combined_commands.pitch_angle_command = pitch_commands.pitch_angle_command;
     combined_commands.elevator = pitch_commands.elevator;
 
-    ControlCommands roll_commands = roll_control_law_.execute(state, lateral_mode, phase, dt);
+    ControlCommands roll_commands = roll_control_law_.execute(state, lateral_mode, phase, dt, approach);
+    combined_commands.roll = roll_commands.roll;
+    combined_commands.bank_angle_command = roll_commands.bank_angle_command;
     combined_commands.aileron = roll_commands.aileron;
 
     ControlCommands yaw_commands = yaw_control_law_.execute(state, mode, phase, dt);

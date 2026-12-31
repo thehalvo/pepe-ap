@@ -42,6 +42,9 @@ struct FCCChannelVote {
 
     bool retainGoAroundReference(const std::vector<ControlCommands>& outputs,
                                  const std::vector<int>& channels) noexcept;
+    bool retainApproachReference(const ApproachReference& reference,
+                                 const std::vector<ControlCommands>& outputs,
+                                 const std::vector<int>& channels) noexcept;
 };
 
 /**

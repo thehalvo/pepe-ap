@@ -31,7 +31,7 @@ std::array<uint8_t, AFDMFCCCommandInterface::TRANSPORT_FRAME_SIZE>
 makeInvalidModeStatusTransportFrame(
     uint64_t authority, const AFDMFCCCommandMessage& message) {
     constexpr uint32_t wire_magic = 0x31434641U;
-    constexpr uint32_t wire_version = 2U;
+    constexpr uint32_t wire_version = 3U;
     constexpr uint32_t wire_command = 3U;
     std::array<uint8_t, AFDMFCCCommandInterface::TRANSPORT_FRAME_SIZE> bytes{};
     afdm_wire::WireWriter writer(bytes);
@@ -71,6 +71,9 @@ makeInvalidModeStatusTransportFrame(
     writer.real(message.guidance_commands.pitch_angle_command);
     writer.real(message.guidance_commands.bank_angle_command);
     writer.byte(message.guidance_commands.valid ? 1U : 0U);
+    writer.uint32(message.approach_plan.revision);
+    writer.uint32(message.approach_plan.active_waypoint_index);
+    writer.uint64(message.approach_plan.generation);
     writer.uint32(message.checksum);
     writer.uint32(afdm_wire::calculateWireCrc(bytes.data(), bytes.size() - sizeof(uint32_t)));
     return bytes;
@@ -725,6 +728,63 @@ TEST_F(AFDMFCCCommandInterfaceTest, InvalidModeStatusTransportDoesNotRefreshAuth
     EXPECT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
     EXPECT_EQ(publisher->shutdown(), StatusCode::OK);
     EXPECT_EQ(receiver->shutdown(), StatusCode::OK);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, ApproachRunwayAuthorityIsProtectedWithTheCommand) {
+    RecordProperty("requirements", "FR-FCC-05 FR-AFDM-03 FR-AFDM-07 IR-FCC-03");
+    AFDMFCCCommandContext context;
+    context.mode_status_valid = context.autopilot_engaged = true;
+    context.active_lateral_mode = context.active_vertical_mode = AutopilotMode::APPROACH;
+    context.current_flight_phase = FlightPhase::APPROACH;
+    context.target_altitude_ft = 1800.0;
+    context.target_heading_deg = 0.0;
+    context.target_vertical_speed_fpm = -600.0;
+    context.target_airspeed_kts = 145.0;
+    context.approach_plan = {41, 2, 9};
+    auto cue = createGuidanceCommands();
+    cue.pitch = cue.pitch_angle_command = -2.0;
+    cue.roll = cue.bank_angle_command = 1.0;
+    auto command = AFDMFCCCommandInterface::createMessage(cue, AutopilotMode::APPROACH, context, 1U);
+    ++command.approach_plan.generation;
+    EXPECT_EQ(command_interface_.publishFrame(command), StatusCode::ERROR_CHECKSUM_MISMATCH);
+    context.approach_plan.revision = 0U;
+    EXPECT_EQ(command_interface_.publish(cue, AutopilotMode::APPROACH, context),
+              StatusCode::ERROR_DATA_INVALID);
+    context.approach_plan.revision = 41;
+    cue.roll = -1.0;
+    EXPECT_EQ(command_interface_.publish(cue, AutopilotMode::APPROACH, context),
+              StatusCode::ERROR_DATA_INVALID);
+    cue.roll = cue.bank_angle_command;
+    context.target_vertical_speed_fpm.reset();
+    EXPECT_EQ(command_interface_.publish(cue, AutopilotMode::APPROACH, context),
+              StatusCode::ERROR_DATA_INVALID);
+    context.target_vertical_speed_fpm = -600.0;
+    ASSERT_EQ(command_interface_.publish(cue, AutopilotMode::APPROACH, context), StatusCode::OK);
+    ASSERT_EQ(command_interface_.receive(command), StatusCode::OK);
+    EXPECT_EQ(command.approach_plan, context.approach_plan);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, ApproachVotingRequiresBothReferencesFromEveryContributor) {
+    RecordProperty("requirements", "FR-FCC-04 FR-FCC-05 SR-FCC-02");
+    const ApproachReference reference{-3.5, 1.25};
+    ControlCommands command;
+    command.valid = true;
+    command.pitch = command.pitch_angle_command = reference.pitch_deg;
+    command.roll = command.bank_angle_command = reference.bank_deg;
+    FCCChannelVote vote;
+    vote.commands.valid = true;
+    vote.contributors = 3U;
+    EXPECT_TRUE(vote.retainApproachReference(reference, {command, command}, {0, 1}));
+    EXPECT_TRUE(reference.matches(vote.commands));
+    auto missing = command;
+    missing.roll = missing.bank_angle_command = 0.0;
+    EXPECT_FALSE(vote.retainApproachReference(reference, {missing, command}, {0, 1}));
+    missing = command;
+    missing.pitch_angle_command = -3.0;
+    EXPECT_FALSE(vote.retainApproachReference(reference, {command, missing}, {0, 1}));
+    EXPECT_FALSE(vote.retainApproachReference(reference, {command, command}, {0, 0}));
+    vote.contributors = 2U;
+    EXPECT_TRUE(vote.retainApproachReference(reference, {missing, command}, {0, 1}));
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, RejectsChecksumAndSequenceErrors) {
@@ -2062,7 +2122,9 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundHandoverRetainsElevatorSlewAndDropsA
     state.vertical_speed = -500.0;
     FMSGuidanceTargets approach;
     approach.vertical_mode = approach.lateral_mode = AutopilotMode::APPROACH;
-    approach.vertical_valid = true;
+    approach.vertical_valid = approach.lateral_valid = true;
+    approach.vnav_path_mode = true;
+    approach.approach = ApproachReference{-3.0, 0.0};
     approach.flight_path_angle_deg = -3.0;
     manager.setFMSGuidance(approach);
     double previous = 0.0;
@@ -2086,7 +2148,7 @@ TEST_F(AFDMFCCCommandInterfaceTest, GoAroundHandoverRetainsElevatorSlewAndDropsA
     const auto exit = manager.executeAll(state, AutopilotMode::APPROACH,
                                           ControlLawFlightPhase::APPROACH, 0.02, approach);
     EXPECT_NEAR(exit.elevator, previous + 0.01, 1e-12);
-    EXPECT_DOUBLE_EQ(exit.pitch_angle_command, 0.0);
+    EXPECT_DOUBLE_EQ(exit.pitch_angle_command, -3.0);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, ChangingGoAroundReferenceCannotReverseFCCCommandAgainstCue) {

@@ -69,6 +69,12 @@ AircraftConfiguration RollControlLaw::getAircraftConfiguration() const {
 
 ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode,
                                         ControlLawFlightPhase phase, double dt) {
+    return execute(state, mode, phase, dt, nullptr);
+}
+
+ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMode mode,
+                                        ControlLawFlightPhase phase, double dt,
+                                        const ApproachReference* approach) {
     ControlCommands commands;
 
     if (dt > 0.1) {
@@ -93,7 +99,8 @@ ControlCommands RollControlLaw::execute(const AircraftState& state, AutopilotMod
         case AutopilotMode::APPROACH_LNAV:
         case AutopilotMode::APPROACH_VNAV:
         case AutopilotMode::AUTOLAND:
-            roll_command = calculateLocalizerCommand(state, phase, dt);
+            roll_command = calculateLocalizerCommand(state, phase, dt, approach);
+            if (approach) commands.roll = commands.bank_angle_command = approach->bank_deg;
             break;
 
         default:
@@ -266,11 +273,14 @@ double RollControlLaw::calculateBankAttitudeCommand(const AircraftState& state,
 }
 
 double RollControlLaw::calculateLocalizerCommand(const AircraftState& state,
-                                                 ControlLawFlightPhase phase, double dt) {
+                                                 ControlLawFlightPhase phase, double dt,
+                                                 const ApproachReference* approach) {
     ControlGains gains = getHeadingHoldGainsForPhase(phase);
 
     double target_bank = 0.0;
-    if (fms_guidance_active_) {
+    if (approach) {
+        target_bank = approach->bank_deg;
+    } else if (fms_guidance_active_) {
         target_bank = std::clamp(
             fms_roll_steering_command_ * 0.5 + fms_track_angle_error_ * 0.5,
             -15.0,

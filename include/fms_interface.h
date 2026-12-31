@@ -141,6 +141,12 @@ struct ApproachGuidanceSample {
     bool capture_mode{};
     bool vnav_path_mode{};
     bool vnav_altitude_mode{};
+    double target_heading_deg{};
+    double desired_track_deg{};
+    double roll_steering_command_deg{};
+    double target_altitude_ft{};
+    double target_vertical_speed_fpm{};
+    double pitch_steering_command_deg{};
 };
 
 /**
@@ -217,6 +223,8 @@ struct FMSStatus {
  * @brief FMS data validation requirements per DO-178C
  */
 struct FMSValidationCriteria {
+    static constexpr double MAX_VERTICAL_SPEED_FPM = 6000.0;
+    static constexpr double MAX_FLIGHT_PATH_ANGLE_DEG = 6.0;
     static constexpr double MAX_TRACKING_ANGLE_ERROR_DEG = 5.0; // Larger errors require an intercept
     static constexpr double MAX_CROSS_TRACK_ERROR_NM = 0.3;     // Maximum allowable cross-track error
     static constexpr double MAX_ALTITUDE_DEVIATION_FT = 100.0;   // Maximum altitude deviation
@@ -311,6 +319,14 @@ public:
 
     virtual std::optional<ApproachGuidanceSample> getApproachGuidance(
         bool& external_guidance_enabled) const;
+
+    std::optional<ApproachGuidanceSample> tryGetApproachGuidance(
+        TimePoint deadline) const;
+
+    bool isApproachGuidanceCurrent(
+        const FMSPlanVersion& version,
+        TimePoint sampled_at,
+        TimePoint deadline) const;
 
     virtual bool hasRequiredExternalGuidance(bool lateral, bool vertical) const;
 
@@ -532,6 +548,9 @@ private:
 
     bool externalGuidanceCurrentUnlocked(
         FMSGuidanceAxis axis, TimePoint sampled_at, TimePoint now) const;
+
+    std::optional<ApproachGuidanceSample> approachGuidanceUnlocked(
+        TimePoint now) const;
 
     bool hasActivePlanUnlocked() const {
         return system_status_.flight_plan_active && active_flight_plan_.is_active &&
