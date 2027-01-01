@@ -85,12 +85,32 @@ struct AFDMCommunicationLossStatus {
     uint64_t approach_loss_authority = 0U;
 };
 
+struct AFDMFCCAppliedModeStatus {
+    // Reserve one display update interval within the 500 ms annunciation limit.
+    static constexpr std::chrono::milliseconds MAX_AGE{400};
+    uint64_t authority_generation = 0U;
+    uint64_t command_sequence = 0U;
+    uint64_t timestamp_us = 0U;
+    AutopilotMode active_mode = AutopilotMode::NONE;
+    AutopilotMode active_vertical_mode = AutopilotMode::NONE;
+    AutopilotMode active_lateral_mode = AutopilotMode::NONE;
+    AutopilotMode armed_vertical_mode = AutopilotMode::NONE;
+    AutopilotMode armed_lateral_mode = AutopilotMode::NONE;
+    bool autopilot_engaged = false;
+    bool flight_director_active = false;
+    bool autothrottle_engaged = false;
+    bool mode_transition_in_progress = false;
+};
+
 class AFDMFCCCommandInterface final {
 public:
     static constexpr uint32_t PROTOCOL_VERSION = 3U;
     static constexpr uint32_t MESSAGE_TYPE_CONTROL = 1U;
+    static constexpr uint32_t MESSAGE_TYPE_APPLIED_MODE_STATUS = 2U;
     static constexpr uint32_t SOURCE_AFDM = 0x4146444DU;
     static constexpr uint32_t DESTINATION_FCC = 0x46434300U;
+    static constexpr uint32_t SOURCE_FCC = 0x46434300U;
+    static constexpr uint32_t DESTINATION_AFDM = 0x4146444DU;
     static constexpr std::size_t TRANSPORT_FRAME_SIZE = 235U;
 
     static constexpr uint32_t FLAG_AUTOPILOT_ENGAGED = 1U << 0U;
@@ -197,6 +217,8 @@ public:
 
     Statistics getStatistics() const;
 
+    std::optional<AFDMFCCAppliedModeStatus> getLatestAppliedModeStatus();
+
     static AFDMFCCCommandMessage createMessage(
         const AFDMGuidanceCommands& commands,
         AutopilotMode active_mode,
@@ -227,6 +249,9 @@ private:
         const AFDMFCCCommandContext& context);
     StatusCode receiveLatestForFCC(AFDMFCCCommandMessage& message, uint64_t& authority,
                                    Statistics& before_receive);
+    StatusCode reportAppliedModeStatus(const AFDMFCCAppliedModeStatus& status);
+    StatusCode invalidateAppliedModeStatus();
+    StatusCode invalidateAppliedModeStatusLocked();
     Statistics statisticsLocked() const;
     uint64_t currentAuthority(TimePoint deadline = TimePoint::max()) const;
     StatusCode selectEmergencyBank(const AutopilotFlightDirector* owner, Degrees bank);
@@ -248,6 +273,15 @@ private:
                                   uint64_t bank_expiration_us,
                                   Degrees bank);
     void pollTransportLocked();
+    void pollAppliedModeStatusLocked();
+    static AFDMFCCAppliedModeStatus appliedModeStatusFromMessage(
+        const AFDMFCCCommandMessage& message, uint64_t authority);
+    static AFDMFCCCommandMessage appliedModeStatusMessage(
+        const AFDMFCCAppliedModeStatus& status);
+    StatusCode validateAppliedModeStatusMessage(
+        const AFDMFCCCommandMessage& message, uint64_t authority,
+        uint64_t now_us) const;
+    StatusCode appliedModeTimestampStatus(uint64_t timestamp_us, uint64_t now_us) const;
     void markTransportDisconnectedLocked();
     void expireRemoteAuthorityLocked(TimePoint now);
     bool isTransportEndpoint() const;
@@ -290,6 +324,8 @@ private:
     TimePoint remote_bank_expiry_{};
     TimePoint latest_transport_arrival_at_{};
     bool remote_silence_expired_ = false;
+    std::optional<AFDMFCCAppliedModeStatus> latest_applied_mode_status_;
+    uint64_t applied_status_sequence_floor_ = 0U;
     Statistics statistics_;
 };
 

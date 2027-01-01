@@ -4,6 +4,7 @@
 #include "autopilot_flight_director.h"
 #include "autopilot_rtos_scheduler.h"
 #include "flight_control_computer.h"
+#include "pilot_interfaces/cockpit_display_coordinator.h"
 #include "pilot_interfaces/mode_control_panel.h"
 #include "rtos_integration.h"
 
@@ -221,6 +222,10 @@ TEST_F(AFDMApplicationScenariosTest, LateRegistrationRejectsEarlyEngagementAndTr
     ASSERT_TRUE(panel_.enqueueModeRequest(early_selection));
     panel_.update(0.02);
     ASSERT_EQ(director_->getActiveMode(), AutopilotMode::HEADING_HOLD);
+    EXPECT_FALSE(director_->getCockpitState().mode_status_valid);
+    EXPECT_TRUE(director_->getModeAnnunciations().empty());
+    EXPECT_EQ(director_->getAnnunciationManager().requestModeAnnunciation(
+                  AutopilotMode::HEADING_HOLD, true, false), StatusCode::ERROR_ACCESS_DENIED);
     ASSERT_TRUE(startRTOS());
     ASSERT_TRUE(director_->areSchedulerTasksRunning());
     StatusCode received;
@@ -235,6 +240,9 @@ TEST_F(AFDMApplicationScenariosTest, LateRegistrationRejectsEarlyEngagementAndTr
     EXPECT_TRUE(frame.flags & AFDMFCCCommandInterface::FLAG_MODE_STATUS_VALID);
     EXPECT_TRUE(frame.flags & AFDMFCCCommandInterface::FLAG_TARGET_HEADING_VALID);
     EXPECT_DOUBLE_EQ(frame.target_heading_deg, 0.0);
+    EXPECT_FALSE(director_->getCockpitState().engaged);
+    EXPECT_TRUE(director_->getModeAnnunciations().empty());
+    const auto before_acceptance = std::chrono::steady_clock::now();
     ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
     EXPECT_LE(std::chrono::steady_clock::now() - selected_at, 1s);
     EXPECT_EQ(fcc_->getMode(), AutopilotMode::HEADING_HOLD);
@@ -245,7 +253,93 @@ TEST_F(AFDMApplicationScenariosTest, LateRegistrationRejectsEarlyEngagementAndTr
         AutopilotMode::HEADING_HOLD);
     EXPECT_TRUE(annunciation.active);
     EXPECT_TRUE(annunciation.timing_compliant);
+    EXPECT_GE(annunciation.annunciation_display_time, before_acceptance);
+    EXPECT_LE(annunciation.annunciation_display_time - before_acceptance, 500ms);
     EXPECT_LE(annunciation.actual_display_time_ms, 500.0);
+    const auto displayed = director_->getCockpitState();
+    EXPECT_TRUE(displayed.mode_status_valid);
+    EXPECT_TRUE(displayed.guidance_confirmed);
+    EXPECT_EQ(displayed.lateral_mode, AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(displayed.vertical_mode, AutopilotMode::NONE);
+    EXPECT_EQ(displayed.current_mode, fcc_->getMode());
+}
+
+TEST_F(AFDMApplicationScenariosTest, ArmedModeDisagreementPersistsUntilTheFCCConfirmsBothAxes) {
+    RecordProperty("requirements", "IR-AFDM-03 PR-AFDM-03 SR-AFDM-04 SR-AFDM-05");
+    pilot_interfaces::CockpitDisplayCoordinator cockpit;
+    cockpit.initialize(director_.get(), nullptr, nullptr, nullptr, nullptr, nullptr,
+                       nullptr, nullptr);
+    const auto mode_alerts = [&cockpit] {
+        cockpit.update(0.02);
+        std::vector<std::string> messages;
+        for (const auto& alert : cockpit.getActiveAlerts()) {
+            if (alert.source_id == "FCC_MODE_STATUS") messages.push_back(alert.message);
+        }
+        return messages;
+    };
+    EXPECT_EQ(mode_alerts(), std::vector<std::string>{"FCC MODE STATUS UNAVAILABLE"});
+    ASSERT_EQ(director_->publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_TRUE(director_->getCockpitState().mode_status_valid);
+    ASSERT_EQ(director_->armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    const auto pending = director_->getCockpitState();
+    EXPECT_FALSE(pending.mode_discrepancy);
+    EXPECT_EQ(pending.armed_lateral_mode, AutopilotMode::NONE);
+    EXPECT_EQ(pending.armed_vertical_mode, AutopilotMode::NONE);
+    EXPECT_TRUE(director_->getModeAnnunciations().empty());
+    EXPECT_TRUE(mode_alerts().empty());
+    const auto check_displays = [&cockpit](bool valid, AutopilotMode armed) {
+        const auto& pfd = cockpit.getPFD()->getDisplayData().autopilot;
+        const auto& nd = cockpit.getND()->getDisplayData().autopilot;
+        EXPECT_EQ(pfd.mode_status_valid, valid);
+        EXPECT_EQ(nd.mode_status_valid, valid);
+        EXPECT_EQ(pfd.mode_status_timestamp, nd.mode_status_timestamp);
+        EXPECT_EQ(pfd.mode_status_timestamp != TimePoint{}, valid);
+        EXPECT_EQ(pfd.armed_lateral_mode, armed);
+        EXPECT_EQ(nd.armed_lateral_mode, armed);
+        EXPECT_EQ(pfd.armed_vertical_mode, armed);
+        EXPECT_EQ(nd.armed_vertical_mode, armed);
+        EXPECT_EQ(pfd.lateral_mode, AutopilotMode::NONE);
+        EXPECT_EQ(nd.lateral_mode, AutopilotMode::NONE);
+        EXPECT_EQ(pfd.vertical_mode, AutopilotMode::NONE);
+        EXPECT_EQ(nd.vertical_mode, AutopilotMode::NONE);
+    };
+    check_displays(true, AutopilotMode::NONE);
+
+    std::this_thread::sleep_for(MODE_STATUS_DISCREPANCY_DWELL);
+    ASSERT_TRUE(director_->getCockpitState().mode_discrepancy);
+    EXPECT_FALSE(director_->isModeStatusIntegrityHealthy());
+    EXPECT_EQ(mode_alerts(), std::vector<std::string>{"FCC MODE DISAGREE"});
+    ASSERT_EQ(director_->publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    EXPECT_TRUE(director_->getCockpitState().mode_discrepancy);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(director_->processTimingEnforcement(), StatusCode::OK);
+    const auto accepted = director_->getCockpitState();
+    EXPECT_TRUE(accepted.mode_status_valid);
+    EXPECT_FALSE(accepted.mode_discrepancy);
+    EXPECT_TRUE(director_->isModeStatusIntegrityHealthy());
+    EXPECT_TRUE(mode_alerts().empty());
+    check_displays(true, AutopilotMode::APPROACH);
+    EXPECT_EQ(accepted.armed_lateral_mode, AutopilotMode::APPROACH);
+    EXPECT_EQ(accepted.armed_vertical_mode, AutopilotMode::APPROACH);
+    const auto indications = director_->getModeAnnunciations();
+    ASSERT_EQ(indications.size(), 1U);
+    EXPECT_EQ(indications.front().mode, AutopilotMode::APPROACH);
+    EXPECT_TRUE(indications.front().armed);
+    EXPECT_FALSE(indications.front().active);
+
+    ASSERT_TRUE(fcc_->triggerManualSafeState());
+    ASSERT_EQ(director_->publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
+    EXPECT_EQ(mode_alerts(), std::vector<std::string>{"FCC MODE STATUS UNAVAILABLE"});
+    check_displays(false, AutopilotMode::NONE);
+    EXPECT_TRUE(director_->getModeAnnunciations().empty());
+
+    ASSERT_EQ(director_->setFCCCommandInterface(nullptr), StatusCode::OK);
+    EXPECT_FALSE(director_->getCockpitState().mode_status_valid);
+    EXPECT_TRUE(director_->getModeAnnunciations().empty());
+    EXPECT_EQ(mode_alerts(), std::vector<std::string>{"FCC MODE STATUS UNAVAILABLE"});
+    EXPECT_TRUE(director_->isModeArmed(AutopilotMode::APPROACH));
 }
 
 TEST_F(AFDMApplicationScenariosTest, QueuedEngagementExpiresBeforeDelayedFreshMeasurements) {
@@ -335,6 +429,11 @@ TEST_F(AFDMApplicationScenariosTest, ScheduledHandoverKeepsFCCModeUntilCompletio
     EXPECT_EQ(fcc_->getMode(), AutopilotMode::HEADING_HOLD);
     const auto pending = director_->getCurrentState();
     ASSERT_TRUE(pending.mode_transition_in_progress);
+    const auto displayed = director_->getCockpitState();
+    EXPECT_EQ(displayed.current_mode, AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(displayed.lateral_mode, AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(displayed.vertical_mode, AutopilotMode::NONE);
+    EXPECT_FALSE(displayed.guidance_confirmed);
     const auto publications_before_handover =
         publisher_->getStatistics().published_messages;
     ASSERT_TRUE(wait_for_handover_end(AutopilotMode::HEADING_HOLD, 1200ms));
@@ -346,6 +445,7 @@ TEST_F(AFDMApplicationScenariosTest, ScheduledHandoverKeepsFCCModeUntilCompletio
     EXPECT_LE(successful_handover.max_yaw_deviation, 5.0);
     EXPECT_EQ(director_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     ASSERT_TRUE(wait_for_mode(AutopilotMode::ALTITUDE_HOLD, 1s));
+    EXPECT_EQ(director_->getCockpitState().current_mode, AutopilotMode::ALTITUDE_HOLD);
     EXPECT_LE(std::chrono::steady_clock::now() - handover_requested_at, 1s);
     EXPECT_NE(director_->getCurrentState().mode_generation, pending.mode_generation);
     EXPECT_NE(director_->publishCommandToFCC({}, pending.current_mode, pending), StatusCode::OK);

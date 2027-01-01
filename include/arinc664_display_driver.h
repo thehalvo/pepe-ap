@@ -36,6 +36,7 @@ struct DisplayVirtualLinkConfig {
     uint16_t pfd_graphics_vl_id = 1002;      // PFD graphics commands Virtual Link
     uint16_t nd_status_vl_id = 1003;         // ND status data Virtual Link
     uint16_t nd_graphics_vl_id = 1004;       // ND graphics commands Virtual Link
+    uint16_t nd_mode_status_vl_id = 1008;    // ND autopilot modes Virtual Link
     uint16_t mode_annunciation_vl_id = 1005; // Mode annunciation Virtual Link
     uint16_t warning_vl_id = 1006;           // Warning/caution Virtual Link
     uint16_t fcc_health_vl_id = 1007;        // FCC health status Virtual Link
@@ -59,6 +60,7 @@ struct DisplayPortConfig {
     // Transmit ports
     uint16_t pfd_tx_port = 5001;             // PFD transmit port
     uint16_t nd_tx_port = 5003;              // ND transmit port
+    uint16_t nd_mode_status_tx_port = 5010;  // ND autopilot status transmit port
     uint16_t annunciation_tx_port = 5005;    // Mode annunciation transmit port
     uint16_t warning_tx_port = 5006;         // Warning transmit port
     uint16_t health_tx_port = 5007;          // Health status transmit port
@@ -94,6 +96,7 @@ enum class DisplayMessageType : uint8_t {
     ND_WEATHER = 0x13,                 // Weather radar data
     ND_TERRAIN = 0x14,                 // Terrain display data
     ND_NAVIGATION_AIDS = 0x15,         // VORs, NDBs, airports
+    ND_AUTOPILOT_STATUS = 0x16,        // Active and armed ND autopilot modes
     MODE_ANNUNCIATION = 0x20,          // Mode engagement/disengagement
     WARNING_ALERT = 0x30,              // Warning/caution alerts
     SYSTEM_HEALTH = 0x40,              // FCC health status
@@ -215,8 +218,13 @@ struct PFDAutopilotStatusPayload {
     uint8_t stall_warning;             // Stall warning active
     uint8_t overspeed_warning;         // Overspeed warning active
     uint16_t mode_integrity_code;      // CRC for mode status integrity (SR-AFDM-05)
-    uint8_t reserved[2];
+    uint8_t mode_status_valid;         // A confirmed disengagement has valid empty modes
+    uint8_t reserved;
 };
+
+/** ND uses the same status layout as PFD for mode and integrity consistency. */
+using NDAutopilotStatusPayload = PFDAutopilotStatusPayload;
+static_assert(sizeof(NDAutopilotStatusPayload) == 16U);
 
 /**
  * @brief Mode annunciation payload for PR-AFDM-03 compliance
@@ -825,7 +833,8 @@ public:
 private:
     static void applyFCCChannelStatus(PFDAutopilotStatusPayload& payload,
                                       const DisplayStatusData& status,
-                                      bool engagement_requested);
+                                      bool status_is_authoritative,
+                                      bool mode_status_confirmed);
 
     /**
      * @brief Configure AFDX end system and virtual links
@@ -1068,6 +1077,7 @@ private:
 
     // CockpitDisplayStatusInterface integration
     std::shared_ptr<CockpitDisplayStatusInterface> status_interface_;
+    std::atomic<bool> status_interface_required_{false};
 
     // Threading
     std::unique_ptr<std::thread> service_thread_;

@@ -135,6 +135,8 @@ StatusCode ModeStatusIntegrityValidator::initialize(const ModeStatusIntegrityCon
         violation_history_.clear();
     }
 
+    resetModeStatusComparison();
+
     message_counter_ = 0;
     initialized_ = true;
 
@@ -664,6 +666,112 @@ StatusCode ModeStatusIntegrityValidator::verifyModeConsistency(
     return StatusCode::SUCCESS;
 }
 
+ModeStatusComparisonResult ModeStatusIntegrityValidator::compareDirectorAndFccStatus(
+    const ModeStatusMessage& director_status,
+    const std::optional<ModeStatusMessage>& fcc_status,
+    std::chrono::steady_clock::time_point now) {
+    ModeStatusComparisonResult result;
+    if (!initialized_.load()) {
+        result.fault_latched = mode_discrepancy_latched_.load();
+        return result;
+    }
+
+    std::lock_guard<std::mutex> lock(comparison_mutex_);
+    const auto elapsed_disagreement = [this, now]() {
+        if (!discrepancy_started_at_ || now < *discrepancy_started_at_) {
+            return std::chrono::milliseconds{0};
+        }
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            now - *discrepancy_started_at_);
+    };
+    const auto unavailable = [this, &result, &elapsed_disagreement]() {
+        if (!mode_discrepancy_latched_.load()) {
+            discrepancy_started_at_.reset();
+        }
+        result.state = ModeStatusComparisonState::UNAVAILABLE;
+        result.fault_latched = mode_discrepancy_latched_.load();
+        result.disagreement_duration = elapsed_disagreement();
+        return result;
+    };
+
+    if (!fcc_status) {
+        return unavailable();
+    }
+
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()).count();
+    const auto max_age_ms = config_.max_message_age.count();
+    const auto is_fresh_and_valid = [now_ms, max_age_ms](const ModeStatusMessage& status) {
+        if (now_ms < 0 || max_age_ms < 0 || status.timestamp_ms == 0 ||
+            !status.integrity_valid || !hasValidModeAxes(status)) {
+            return false;
+        }
+
+        const uint64_t current_ms = static_cast<uint64_t>(now_ms);
+        if (status.timestamp_ms > current_ms) {
+            return false;
+        }
+        return current_ms - status.timestamp_ms <= static_cast<uint64_t>(max_age_ms);
+    };
+
+    if (!is_fresh_and_valid(director_status) || !is_fresh_and_valid(*fcc_status)) {
+        return unavailable();
+    }
+
+    const bool modes_match =
+        director_status.active_vertical_mode == fcc_status->active_vertical_mode &&
+        director_status.active_lateral_mode == fcc_status->active_lateral_mode &&
+        director_status.armed_vertical_mode == fcc_status->armed_vertical_mode &&
+        director_status.armed_lateral_mode == fcc_status->armed_lateral_mode &&
+        director_status.autopilot_engaged == fcc_status->autopilot_engaged &&
+        director_status.flight_director_active == fcc_status->flight_director_active &&
+        director_status.autothrottle_engaged == fcc_status->autothrottle_engaged &&
+        director_status.mode_transition_in_progress == fcc_status->mode_transition_in_progress;
+
+    if (modes_match) {
+        const bool was_latched = mode_discrepancy_latched_.exchange(false);
+        result.disagreement_duration = elapsed_disagreement();
+        discrepancy_started_at_.reset();
+        result.state = was_latched
+            ? ModeStatusComparisonState::RECOVERED
+            : ModeStatusComparisonState::MATCH;
+        result.fault_recovered = was_latched;
+        return result;
+    }
+
+    if (mode_discrepancy_latched_.load()) {
+        result.state = ModeStatusComparisonState::DISCREPANCY_LATCHED;
+        result.fault_latched = true;
+        result.disagreement_duration = elapsed_disagreement();
+        return result;
+    }
+
+    if (!discrepancy_started_at_ || now < *discrepancy_started_at_) {
+        discrepancy_started_at_ = now;
+    }
+    result.disagreement_duration = elapsed_disagreement();
+    if (result.disagreement_duration < MODE_STATUS_DISCREPANCY_DWELL) {
+        result.state = ModeStatusComparisonState::PENDING_DISCREPANCY;
+        return result;
+    }
+
+    mode_discrepancy_latched_.store(true);
+    result.state = ModeStatusComparisonState::DISCREPANCY_LATCHED;
+    result.fault_latched = true;
+    result.fault_started = true;
+    return result;
+}
+
+bool ModeStatusIntegrityValidator::isModeDiscrepancyLatched() const {
+    return mode_discrepancy_latched_.load();
+}
+
+void ModeStatusIntegrityValidator::resetModeStatusComparison() {
+    std::lock_guard<std::mutex> lock(comparison_mutex_);
+    discrepancy_started_at_.reset();
+    mode_discrepancy_latched_.store(false);
+}
+
 bool ModeStatusIntegrityValidator::validateModeValue(AutopilotMode mode) const {
     int mode_value = static_cast<int>(mode);
     return mode_value >= static_cast<int>(AutopilotMode::NONE) &&
@@ -720,7 +828,7 @@ void ModeStatusIntegrityValidator::clearViolationHistory() {
 }
 
 bool ModeStatusIntegrityValidator::isIntegrityHealthy() const {
-    if (!initialized_.load()) {
+    if (!initialized_.load() || isModeDiscrepancyLatched()) {
         return false;
     }
 

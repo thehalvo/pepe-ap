@@ -6138,6 +6138,9 @@ DisplayStatusData FlightControlComputer::getCurrentDisplayStatus() const {
         status, delivery, eligible_channel_mask, control_state_healthy,
         display_data_healthy,
         status.engagement_status.status.bits.ap_engaged);
+    if (!CockpitDisplayStatusInterface::hasUsableModeStatus(status)) {
+        status.clearModeStatus();
+    }
     return status;
 }
 
@@ -6726,6 +6729,11 @@ void FlightControlComputer::setAFDMCommandInterface(
         return;
     }
 
+    if (afdm_command_interface_) {
+        const StatusCode invalidation_status =
+            afdm_command_interface_->invalidateAppliedModeStatus();
+        recordAFDMCommandFeedbackFailureUnlocked(invalidation_status);
+    }
     afdm_binding_generation_.fetch_add(1U, std::memory_order_release);
     afdm_command_interface_ = std::move(command_interface);
     last_nonzero_afdm_authority_generation_ = afdm_command_interface_
@@ -6735,6 +6743,11 @@ void FlightControlComputer::setAFDMCommandInterface(
 }
 
 void FlightControlComputer::resetDirectorGuidanceUnlocked(uint64_t authority) {
+    if (afdm_command_interface_) {
+        const StatusCode invalidation_status =
+            afdm_command_interface_->invalidateAppliedModeStatus();
+        recordAFDMCommandFeedbackFailureUnlocked(invalidation_status);
+    }
     surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
     afdm_authority_generation_ = authority;
     last_afdm_command_sequence_ = 0U;
@@ -6871,6 +6884,9 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
     }
     if (isInSafeState() && safe_state_behavior_.disengage_autopilot) {
         // Discard selections received while automatic control is inhibited.
+        const StatusCode invalidation_status =
+            command_interface->invalidateAppliedModeStatus();
+        recordAFDMCommandFeedbackFailureUnlocked(invalidation_status);
         return StatusCode::OK;
     }
     if (receive_status != StatusCode::OK) {
@@ -7038,6 +7054,26 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
     pilot_input_metrics_["last_afdm_command_sequence"] =
         static_cast<double>(message.sequence_number);
 
+    if (!isInSafeState() && afdm_mode_status_valid_) {
+        AFDMFCCAppliedModeStatus applied_status;
+        applied_status.authority_generation = authority;
+        applied_status.command_sequence = message.sequence_number;
+        applied_status.timestamp_us = AFDMFCCCommandInterface::timePointToMicroseconds(
+            std::chrono::steady_clock::now());
+        applied_status.active_mode = current_mode_;
+        applied_status.active_vertical_mode = active_vertical_mode_;
+        applied_status.active_lateral_mode = active_lateral_mode_;
+        applied_status.armed_vertical_mode = armed_vertical_mode_;
+        applied_status.armed_lateral_mode = armed_lateral_mode_;
+        applied_status.autopilot_engaged = afdm_autopilot_engaged_;
+        applied_status.flight_director_active = afdm_flight_director_active_;
+        applied_status.autothrottle_engaged = afdm_autothrottle_engaged_;
+        applied_status.mode_transition_in_progress = afdm_mode_transition_in_progress_;
+        const StatusCode feedback_status =
+            command_interface->reportAppliedModeStatus(applied_status);
+        recordAFDMCommandFeedbackFailureUnlocked(feedback_status);
+    }
+
     return StatusCode::OK;
 }
 
@@ -7063,6 +7099,13 @@ void FlightControlComputer::clearAFDMCommunicationLossUnlocked() {
     afdm_communication_loss_.epoch = epoch;
     afdm_communication_loss_started_us_ = 0U;
     pilot_input_metrics_["afdm_command_interface_communication_loss_latched"] = 0.0;
+}
+
+void FlightControlComputer::recordAFDMCommandFeedbackFailureUnlocked(StatusCode status) {
+    if (status == StatusCode::OK) return;
+    pilot_input_metrics_["afdm_command_interface_errors"] += 1.0;
+    pilot_input_metrics_["last_afdm_command_interface_status"] =
+        static_cast<double>(static_cast<int>(status));
 }
 
 // Set pilot override state from Autopilot Flight Director
@@ -9407,6 +9450,17 @@ bool FlightControlComputer::triggerManualSafeState() {
 
     if (entered) {
         safe_state_entry_count_++;
+        auto lock = lockForControl(data_mutex_, std::chrono::steady_clock::now() +
+            std::chrono::microseconds(100));
+        if (lock.owns_lock() && safe_state_behavior_.disengage_autopilot &&
+            afdm_command_interface_) {
+            const StatusCode invalidation_status =
+                afdm_command_interface_->invalidateAppliedModeStatus();
+            recordAFDMCommandFeedbackFailureUnlocked(invalidation_status);
+        } else if (!lock.owns_lock()) {
+            AP_LOG_WARNING(Subsystem::FLIGHT_CONTROL,
+                           "FCC applied mode feedback invalidation missed its bounded data lock");
+        }
         AP_LOG_INFO(Subsystem::FLIGHT_CONTROL,
                    "SR-FCC-09: Manual safe state activated");
     }

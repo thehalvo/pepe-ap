@@ -480,7 +480,8 @@ public:
      * @param ap_state Current autopilot state
      * @return Status code indicating success or failure
      */
-    ap::StatusCode updateFromAutopilotState(const AutopilotState& ap_state);
+    ap::StatusCode updateFromAutopilotState(
+        const AutopilotState& ap_state, bool engagement_channels_known = true);
 
     /**
      * @brief Set all lamps to specific state

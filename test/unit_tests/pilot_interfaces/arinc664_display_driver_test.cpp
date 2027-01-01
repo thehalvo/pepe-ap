@@ -19,6 +19,7 @@
 #include "pilot_control_input_adapter.h"
 #include "cockpit_display_renderer.h"
 #include "primary_flight_display.h"
+#include "navigation_display.h"
 #include "hal/afdx_hal_interface.h"
 #include <chrono>
 #include <cstring>
@@ -36,6 +37,11 @@ using namespace std::chrono_literals;
  */
 class MockAFDXHAL : public AFDXHAL {
 public:
+    struct SentMessage {
+        uint16_t port_id;
+        std::vector<uint8_t> data;
+    };
+
     MockAFDXHAL() : AFDXHAL() {}
 
     HALStatus initialize() override {
@@ -117,13 +123,21 @@ public:
     // Data transmission
     HALStatus send_sampling_message(uint16_t port_id,
                                    const std::vector<uint8_t>& data) override {
-        recordMessage(data);
+        if (port_id == fail_send_port_.load()) {
+            return HALStatus::error(HALStatusCode::HARDWARE_FAULT,
+                                    "Injected send failure");
+        }
+        recordMessage(port_id, data);
         return HALStatus::success();
     }
 
     HALStatus send_queuing_message(uint16_t port_id,
                                   const std::vector<uint8_t>& data) override {
-        recordMessage(data);
+        if (port_id == fail_send_port_.load()) {
+            return HALStatus::error(HALStatusCode::HARDWARE_FAULT,
+                                    "Injected send failure");
+        }
+        recordMessage(port_id, data);
         return HALStatus::success();
     }
 
@@ -288,6 +302,11 @@ public:
     const std::vector<uint8_t>& getLastFlightDirectorMessage() const {
         return last_flight_director_message_;
     }
+    std::vector<SentMessage> getSentMessages() const {
+        std::lock_guard<std::mutex> lock(sent_messages_mutex_);
+        return sent_messages_;
+    }
+    void failSendsOnPort(uint16_t port_id) { fail_send_port_.store(port_id); }
     uint8_t getLastAutopilotChannelStatus() const {
         return last_autopilot_channel_status_.load();
     }
@@ -315,7 +334,11 @@ public:
     }
 
 private:
-    void recordMessage(const std::vector<uint8_t>& data) {
+    void recordMessage(uint16_t port_id, const std::vector<uint8_t>& data) {
+        {
+            std::lock_guard<std::mutex> lock(sent_messages_mutex_);
+            sent_messages_.push_back({port_id, data});
+        }
         messages_sent_++;
         bytes_sent_ += data.size();
         last_message_ = data;
@@ -361,6 +384,9 @@ private:
     std::vector<uint8_t> last_message_;
     std::vector<uint8_t> last_flight_director_message_;
     std::vector<uint8_t> last_airspeed_message_;
+    std::vector<SentMessage> sent_messages_;
+    mutable std::mutex sent_messages_mutex_;
+    std::atomic<uint16_t> fail_send_port_{0};
     std::atomic<uint8_t> last_autopilot_channel_status_{0xFFU};
     std::atomic<bool> last_autopilot_engaged_{false};
     std::atomic<bool> last_autothrottle_armed_{false};
@@ -412,6 +438,275 @@ TEST_F(ARINC664DisplayDriverTest, InitializationCreatesVirtualLinksAndPorts) {
 
     // Verify ports created
     EXPECT_GE(mock_hal_->getPortCount(), 5);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       NDModeStatusUsesDedicatedPortAndPreservesPositionAndTraffic) {
+    RecordProperty("requirements", "IR-AFDM-03 SR-AFDM-05");
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+
+    const auto mode_port =
+        mock_hal_->get_port_config(config_.port_config.nd_mode_status_tx_port);
+    ASSERT_TRUE(mode_port);
+    EXPECT_EQ(mode_port->port_type, AFDXPortType::SAMPLING);
+    EXPECT_EQ(mode_port->vl_ids,
+              (std::vector<uint16_t>{config_.vl_config.nd_mode_status_vl_id}));
+    EXPECT_EQ(mode_port->refresh_period_usec, config_.port_config.refresh_period_us);
+
+    const auto mode_vl =
+        mock_hal_->get_virtual_link_config(config_.vl_config.nd_mode_status_vl_id);
+    ASSERT_TRUE(mode_vl);
+    EXPECT_EQ(mode_vl->bag_usec, config_.vl_config.bag_interval_us);
+    EXPECT_EQ(mode_vl->priority, 5U);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    pilot_interfaces::NDDisplayData nd_data{};
+    nd_data.aircraft.latitude = 47.45;
+    nd_data.aircraft.longitude = -122.31;
+    nd_data.aircraft.altitude = 35000.0F;
+    nd_data.aircraft.heading = 270.0F;
+    nd_data.aircraft.track = 268.0F;
+    nd_data.aircraft.ground_speed = 430.0F;
+    nd_data.aircraft.true_airspeed = 445.0F;
+    nd_data.status.tcas_valid = true;
+    nd_data.autopilot.autopilot_engaged = true;
+    nd_data.autopilot.flight_director_on = true;
+    nd_data.autopilot.lateral_mode = AutopilotMode::NAVIGATION;
+    nd_data.autopilot.vertical_mode = AutopilotMode::FPA;
+    nd_data.autopilot.armed_lateral_mode = AutopilotMode::LNAV;
+    nd_data.autopilot.armed_vertical_mode = AutopilotMode::IAS_MACH_HOLD;
+    pilot_interfaces::TrafficTarget target{};
+    target.bearing = 42.5F;
+    target.range = 6.25F;
+    target.relative_altitude = -1200.0F;
+    target.ground_speed = 195.0F;
+    target.is_proximate = true;
+    target.is_threat = true;
+    nd_data.traffic_targets.push_back(target);
+
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    const auto sent_messages = mock_hal_->getSentMessages();
+    const auto find_message = [&sent_messages](uint16_t port_id,
+                                                DisplayMessageType type)
+        -> const std::vector<uint8_t>* {
+        for (auto it = sent_messages.rbegin(); it != sent_messages.rend(); ++it) {
+            if (it->port_id != port_id ||
+                it->data.size() < DisplayMessageHeader::HEADER_SIZE) {
+                continue;
+            }
+            DisplayMessageHeader header{};
+            std::memcpy(&header, it->data.data(), sizeof(header));
+            if (it->port_id == port_id &&
+                header.message_type == static_cast<uint8_t>(type)) {
+                return &it->data;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto* position_message = find_message(
+        config_.port_config.nd_tx_port, DisplayMessageType::ND_AIRCRAFT_POSITION);
+    ASSERT_NE(position_message, nullptr);
+    struct NDPositionPayload {
+        double latitude;
+        double longitude;
+        float altitude_ft;
+        float heading_deg;
+        float track_deg;
+        float ground_speed_kts;
+        float true_airspeed_kts;
+        uint8_t data_valid;
+        uint8_t reserved[7];
+    } position_payload{};
+    ASSERT_GE(position_message->size(),
+              DisplayMessageHeader::HEADER_SIZE + sizeof(position_payload));
+    std::memcpy(&position_payload,
+                position_message->data() + DisplayMessageHeader::HEADER_SIZE,
+                sizeof(position_payload));
+    EXPECT_DOUBLE_EQ(position_payload.latitude, nd_data.aircraft.latitude);
+    EXPECT_DOUBLE_EQ(position_payload.longitude, nd_data.aircraft.longitude);
+
+    struct NDTrafficPayload {
+        uint8_t target_count;
+        uint8_t reserved[3];
+        float bearing_deg;
+        float range_nm;
+        float relative_altitude_ft;
+        float ground_speed_kts;
+        uint8_t alert_level;
+        uint8_t is_proximate;
+        uint8_t is_threat;
+        uint8_t target_reserved;
+    } traffic_payload{};
+    const auto* traffic_message =
+        find_message(config_.port_config.nd_tx_port, DisplayMessageType::ND_TRAFFIC);
+    ASSERT_NE(traffic_message, nullptr);
+    ASSERT_EQ(traffic_message->size(),
+              DisplayMessageHeader::HEADER_SIZE + sizeof(traffic_payload));
+    std::memcpy(&traffic_payload,
+                traffic_message->data() + DisplayMessageHeader::HEADER_SIZE,
+                sizeof(traffic_payload));
+    EXPECT_EQ(traffic_payload.target_count, 1U);
+    EXPECT_FLOAT_EQ(traffic_payload.bearing_deg, target.bearing);
+    EXPECT_FLOAT_EQ(traffic_payload.range_nm, target.range);
+    EXPECT_FLOAT_EQ(traffic_payload.relative_altitude_ft, target.relative_altitude);
+    EXPECT_FLOAT_EQ(traffic_payload.ground_speed_kts, target.ground_speed);
+    EXPECT_EQ(traffic_payload.is_proximate, 1U);
+    EXPECT_EQ(traffic_payload.is_threat, 1U);
+
+    const auto* mode_message = find_message(
+        config_.port_config.nd_mode_status_tx_port,
+        DisplayMessageType::ND_AUTOPILOT_STATUS);
+    ASSERT_NE(mode_message, nullptr);
+    DisplayMessageHeader mode_header{};
+    std::memcpy(&mode_header, mode_message->data(), sizeof(mode_header));
+    EXPECT_EQ(mode_header.message_type,
+              static_cast<uint8_t>(DisplayMessageType::ND_AUTOPILOT_STATUS));
+    EXPECT_EQ(mode_header.payload_length, sizeof(NDAutopilotStatusPayload));
+    NDAutopilotStatusPayload mode_payload{};
+    ASSERT_EQ(mode_message->size(), DisplayMessageHeader::HEADER_SIZE + sizeof(mode_payload));
+    std::memcpy(&mode_payload,
+                mode_message->data() + DisplayMessageHeader::HEADER_SIZE,
+                sizeof(mode_payload));
+    EXPECT_EQ(mode_payload.lateral_mode, 19U);
+    EXPECT_EQ(mode_payload.mode_status_valid, 1U);
+    EXPECT_EQ(mode_payload.vertical_mode, 20U);
+    EXPECT_EQ(mode_payload.armed_lateral_mode, 7U);
+    EXPECT_EQ(mode_payload.armed_vertical_mode, 21U);
+    EXPECT_EQ(mode_payload.fd_active, 1U);
+    const auto lateral_mode =
+        ARINC664DisplayDriver::decodeModeCode(mode_payload.lateral_mode);
+    const auto vertical_mode =
+        ARINC664DisplayDriver::decodeModeCode(mode_payload.vertical_mode);
+    const auto armed_vertical_mode =
+        ARINC664DisplayDriver::decodeModeCode(mode_payload.armed_vertical_mode);
+    const auto speed_mode = ARINC664DisplayDriver::decodeModeCode(22U);
+    ASSERT_TRUE(lateral_mode);
+    ASSERT_TRUE(vertical_mode);
+    ASSERT_TRUE(armed_vertical_mode);
+    ASSERT_TRUE(speed_mode);
+    EXPECT_EQ(*lateral_mode, AutopilotMode::NAVIGATION);
+    EXPECT_EQ(*vertical_mode, AutopilotMode::FPA);
+    EXPECT_EQ(*armed_vertical_mode, AutopilotMode::IAS_MACH_HOLD);
+    EXPECT_EQ(*speed_mode, AutopilotMode::SPEED);
+
+    const auto calculate_mode_integrity = [](const NDAutopilotStatusPayload& payload) {
+        const uint8_t mode_data[] = {
+            payload.lateral_mode, payload.vertical_mode,
+            payload.armed_lateral_mode, payload.armed_vertical_mode,
+            payload.ap_engaged, payload.fd_active
+        };
+        uint16_t crc = 0xFFFFU;
+        for (const uint8_t byte : mode_data) {
+            crc ^= static_cast<uint16_t>(byte) << 8U;
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc & 0x8000U) != 0U
+                    ? static_cast<uint16_t>((crc << 1U) ^ 0x1021U)
+                    : static_cast<uint16_t>(crc << 1U);
+            }
+        }
+        return crc;
+    };
+    EXPECT_EQ(mode_payload.mode_integrity_code,
+              calculate_mode_integrity(mode_payload));
+
+    nd_data.autopilot.autopilot_engaged = false;
+    nd_data.autopilot.flight_director_on = false;
+    nd_data.autopilot.lateral_mode = AutopilotMode::NONE;
+    nd_data.autopilot.vertical_mode = AutopilotMode::NONE;
+    nd_data.autopilot.armed_lateral_mode = AutopilotMode::NONE;
+    nd_data.autopilot.armed_vertical_mode = AutopilotMode::NONE;
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    const auto cleared_messages = mock_hal_->getSentMessages();
+    const auto find_latest_mode_payload = [&cleared_messages, this]() {
+        NDAutopilotStatusPayload payload{};
+        for (auto it = cleared_messages.rbegin(); it != cleared_messages.rend(); ++it) {
+            if (it->port_id != config_.port_config.nd_mode_status_tx_port ||
+                it->data.size() < DisplayMessageHeader::HEADER_SIZE + sizeof(payload)) {
+                continue;
+            }
+            DisplayMessageHeader header{};
+            std::memcpy(&header, it->data.data(), sizeof(header));
+            if (header.message_type ==
+                static_cast<uint8_t>(DisplayMessageType::ND_AUTOPILOT_STATUS)) {
+                std::memcpy(&payload,
+                            it->data.data() + DisplayMessageHeader::HEADER_SIZE,
+                            sizeof(payload));
+                return payload;
+            }
+        }
+        return payload;
+    };
+    mode_payload = find_latest_mode_payload();
+    EXPECT_EQ(mode_payload.mode_status_valid, 1U);
+    EXPECT_EQ(mode_payload.lateral_mode, 0U);
+    EXPECT_EQ(mode_payload.vertical_mode, 0U);
+    EXPECT_EQ(mode_payload.armed_lateral_mode, 0U);
+    EXPECT_EQ(mode_payload.armed_vertical_mode, 0U);
+    EXPECT_EQ(mode_payload.ap_engaged, 0U);
+    EXPECT_EQ(mode_payload.fd_active, 0U);
+
+    nd_data.autopilot.lateral_mode = static_cast<AutopilotMode>(255);
+    nd_data.autopilot.vertical_mode = static_cast<AutopilotMode>(255);
+    nd_data.autopilot.armed_lateral_mode = static_cast<AutopilotMode>(255);
+    nd_data.autopilot.armed_vertical_mode = static_cast<AutopilotMode>(255);
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    const auto invalid_messages = mock_hal_->getSentMessages();
+    for (auto it = invalid_messages.rbegin(); it != invalid_messages.rend(); ++it) {
+        if (it->port_id != config_.port_config.nd_mode_status_tx_port ||
+            it->data.size() < DisplayMessageHeader::HEADER_SIZE + sizeof(mode_payload)) {
+            continue;
+        }
+        DisplayMessageHeader header{};
+        std::memcpy(&header, it->data.data(), sizeof(header));
+        if (header.message_type ==
+            static_cast<uint8_t>(DisplayMessageType::ND_AUTOPILOT_STATUS)) {
+            std::memcpy(&mode_payload,
+                        it->data.data() + DisplayMessageHeader::HEADER_SIZE,
+                        sizeof(mode_payload));
+            break;
+        }
+    }
+    EXPECT_EQ(mode_payload.mode_status_valid, 0U);
+    EXPECT_EQ(mode_payload.lateral_mode, 0U);
+    EXPECT_EQ(mode_payload.vertical_mode, 0U);
+    EXPECT_EQ(mode_payload.armed_lateral_mode, 0U);
+    EXPECT_EQ(mode_payload.armed_vertical_mode, 0U);
+    EXPECT_EQ(driver_->stop(), StatusCode::SUCCESS);
+}
+
+TEST_F(ARINC664DisplayDriverTest, NDModeStatusFailurePropagatesToCaller) {
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+    mock_hal_->failSendsOnPort(config_.port_config.nd_mode_status_tx_port);
+
+    pilot_interfaces::NDDisplayData nd_data{};
+    nd_data.autopilot.lateral_mode = AutopilotMode::LNAV;
+    nd_data.autopilot.vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    EXPECT_EQ(driver_->transmitNDData(nd_data), StatusCode::ERROR_HARDWARE_FAILURE);
+    EXPECT_GT(driver_->getMetrics().failed_transmissions.load(), 0U);
+
+    const auto sent_messages = mock_hal_->getSentMessages();
+    bool position_sent = false;
+    bool mode_sent = false;
+    for (const auto& sent : sent_messages) {
+        if (sent.data.size() < DisplayMessageHeader::HEADER_SIZE) {
+            continue;
+        }
+        DisplayMessageHeader header{};
+        std::memcpy(&header, sent.data.data(), sizeof(header));
+        position_sent = position_sent ||
+            (sent.port_id == config_.port_config.nd_tx_port &&
+             header.message_type ==
+                static_cast<uint8_t>(DisplayMessageType::ND_AIRCRAFT_POSITION));
+        mode_sent = mode_sent ||
+            (sent.port_id == config_.port_config.nd_mode_status_tx_port &&
+             header.message_type ==
+                static_cast<uint8_t>(DisplayMessageType::ND_AUTOPILOT_STATUS));
+    }
+    EXPECT_TRUE(position_sent);
+    EXPECT_FALSE(mode_sent);
+    EXPECT_EQ(driver_->stop(), StatusCode::SUCCESS);
 }
 
 /**
@@ -2125,6 +2420,340 @@ TEST(PilotControlInputAdapterTest, IgnoresNonAxisDisplayEvents) {
     EXPECT_FALSE(adapter.hasReceivedInput());
     EXPECT_EQ(adapter.apply(ReceivedDisplayMessage{}),
               PilotControlInputUpdateStatus::IGNORED);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       InvalidConfiguredModeStatusClearsDisplaysAndRecoveryRestoresAcceptedModes) {
+    RecordProperty("requirements", "IR-AFDM-03 SR-AFDM-04 SR-AFDM-05");
+    auto status_interface = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(status_interface->initialize(DisplayStatusConfig{}), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    driver_->setCockpitDisplayStatusInterface(status_interface);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    const auto make_status = [] {
+        DisplayStatusData status{};
+        status.data_valid = true;
+        status.timestamp = std::chrono::steady_clock::now();
+        status.health_status.status.bits.data_valid = 1;
+        status.health_status.status.bits.primary_channel_ok = 1;
+        status.health_status.status.bits.secondary_channel_ok = 1;
+        status.engagement_status.status.bits.data_valid = 1;
+        status.engagement_status.status.bits.ap_engaged = 1;
+        status.engagement_status.status.bits.fd_active = 1;
+        status.active_lateral_mode = AutopilotMode::HEADING_HOLD;
+        status.active_vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+        status.armed_lateral_mode = AutopilotMode::LNAV;
+        status.armed_vertical_mode = AutopilotMode::VERTICAL_SPEED;
+        return status;
+    };
+    const auto latest_message = [this](uint16_t port_id, DisplayMessageType type) {
+        const auto messages = mock_hal_->getSentMessages();
+        for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+            if (it->port_id != port_id ||
+                it->data.size() < DisplayMessageHeader::HEADER_SIZE) {
+                continue;
+            }
+            DisplayMessageHeader header{};
+            std::memcpy(&header, it->data.data(), sizeof(header));
+            if (header.message_type == static_cast<uint8_t>(type)) {
+                return it->data;
+            }
+        }
+        return std::vector<uint8_t>{};
+    };
+    const auto read_payload = [&latest_message](uint16_t port_id,
+                                                 DisplayMessageType type,
+                                                 auto& payload) {
+        const auto message = latest_message(port_id, type);
+        if (message.size() < DisplayMessageHeader::HEADER_SIZE + sizeof(payload)) {
+            return false;
+        }
+        std::memcpy(&payload, message.data() + DisplayMessageHeader::HEADER_SIZE,
+                    sizeof(payload));
+        return true;
+    };
+    const auto check_clear_integrity = [](const PFDAutopilotStatusPayload& payload) {
+        const uint8_t mode_data[] = {
+            payload.lateral_mode, payload.vertical_mode,
+            payload.armed_lateral_mode, payload.armed_vertical_mode,
+            payload.ap_engaged, payload.fd_active
+        };
+        uint16_t crc = 0xFFFFU;
+        for (const uint8_t byte : mode_data) {
+            crc ^= static_cast<uint16_t>(byte) << 8U;
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc & 0x8000U) != 0U
+                    ? static_cast<uint16_t>((crc << 1U) ^ 0x1021U)
+                    : static_cast<uint16_t>(crc << 1U);
+            }
+        }
+        EXPECT_EQ(payload.mode_integrity_code, crc);
+    };
+    const auto steady_time_ms = [] {
+        return static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+
+    pilot_interfaces::PFDData pfd_data{};
+    pfd_data.status.data_valid = true;
+    pfd_data.autopilot.mode_status_valid = true;
+    pfd_data.flight_director.active_mode = AutopilotMode::ALTITUDE_HOLD;
+    pfd_data.flight_director.valid = true;
+    pfd_data.flight_director.pitch_valid = true;
+    pfd_data.flight_director.pitch_command_deg = 3.0F;
+    pfd_data.flight_director.mode_generation = 12U;
+    pfd_data.flight_director.guidance_timestamp_ms = steady_time_ms();
+    pilot_interfaces::NDDisplayData nd_data{};
+    nd_data.autopilot.mode_status_valid = true;
+
+    auto status = make_status();
+    ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+
+    PFDAutopilotStatusPayload pfd_payload{};
+    ASSERT_TRUE(read_payload(config_.port_config.pfd_tx_port,
+                             DisplayMessageType::PFD_AUTOPILOT_STATUS, pfd_payload));
+    EXPECT_EQ(pfd_payload.lateral_mode, 2U);
+    EXPECT_EQ(pfd_payload.vertical_mode, 1U);
+    EXPECT_EQ(pfd_payload.armed_lateral_mode, 7U);
+    EXPECT_EQ(pfd_payload.armed_vertical_mode, 17U);
+    EXPECT_EQ(pfd_payload.ap_engaged, 1U);
+    EXPECT_EQ(pfd_payload.fd_active, 1U);
+    EXPECT_EQ(pfd_payload.mode_status_valid, 1U);
+
+    NDAutopilotStatusPayload nd_payload{};
+    ASSERT_TRUE(read_payload(config_.port_config.nd_mode_status_tx_port,
+                             DisplayMessageType::ND_AUTOPILOT_STATUS, nd_payload));
+    EXPECT_EQ(nd_payload.lateral_mode, 2U);
+    EXPECT_EQ(nd_payload.vertical_mode, 1U);
+    EXPECT_EQ(nd_payload.armed_lateral_mode, 7U);
+    EXPECT_EQ(nd_payload.armed_vertical_mode, 17U);
+    EXPECT_EQ(nd_payload.ap_engaged, 1U);
+    EXPECT_EQ(nd_payload.fd_active, 1U);
+    EXPECT_EQ(nd_payload.mode_status_valid, 1U);
+
+    pfd_data.autopilot.mode_status_valid = false;
+    nd_data.autopilot.mode_status_valid = false;
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    ASSERT_TRUE(read_payload(config_.port_config.pfd_tx_port,
+                             DisplayMessageType::PFD_AUTOPILOT_STATUS, pfd_payload));
+    ASSERT_TRUE(read_payload(config_.port_config.nd_mode_status_tx_port,
+                             DisplayMessageType::ND_AUTOPILOT_STATUS, nd_payload));
+    EXPECT_EQ(pfd_payload.lateral_mode, 0U);
+    EXPECT_EQ(pfd_payload.vertical_mode, 0U);
+    EXPECT_EQ(pfd_payload.armed_lateral_mode, 0U);
+    EXPECT_EQ(pfd_payload.armed_vertical_mode, 0U);
+    EXPECT_EQ(pfd_payload.ap_engaged, 0U);
+    EXPECT_EQ(pfd_payload.fd_active, 0U);
+    EXPECT_EQ(pfd_payload.channel_status, 3U);
+    EXPECT_EQ(pfd_payload.mode_status_valid, 0U);
+    check_clear_integrity(pfd_payload);
+    EXPECT_EQ(nd_payload.lateral_mode, 0U);
+    EXPECT_EQ(nd_payload.vertical_mode, 0U);
+    EXPECT_EQ(nd_payload.armed_lateral_mode, 0U);
+    EXPECT_EQ(nd_payload.armed_vertical_mode, 0U);
+    EXPECT_EQ(nd_payload.ap_engaged, 0U);
+    EXPECT_EQ(nd_payload.fd_active, 0U);
+    EXPECT_EQ(nd_payload.channel_status, 3U);
+    EXPECT_EQ(nd_payload.mode_status_valid, 0U);
+    check_clear_integrity(nd_payload);
+
+    PFDFlightDirectorPayload flight_director_payload{};
+    ASSERT_TRUE(read_payload(config_.port_config.pfd_tx_port,
+                             DisplayMessageType::PFD_FLIGHT_DIRECTOR_DATA,
+                             flight_director_payload));
+    EXPECT_EQ(flight_director_payload.active_mode, 0U);
+    EXPECT_EQ(flight_director_payload.validity_flags, 0U);
+    EXPECT_EQ(flight_director_payload.mode_generation, 0U);
+    EXPECT_EQ(flight_director_payload.guidance_timestamp_ms, 0U);
+
+    pfd_data.autopilot.mode_status_valid = true;
+    nd_data.autopilot.mode_status_valid = true;
+    status = make_status();
+    ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    ASSERT_TRUE(read_payload(config_.port_config.pfd_tx_port,
+                             DisplayMessageType::PFD_AUTOPILOT_STATUS, pfd_payload));
+    ASSERT_TRUE(read_payload(config_.port_config.nd_mode_status_tx_port,
+                             DisplayMessageType::ND_AUTOPILOT_STATUS, nd_payload));
+    EXPECT_EQ(pfd_payload.lateral_mode, 2U);
+    EXPECT_EQ(pfd_payload.vertical_mode, 1U);
+    EXPECT_EQ(nd_payload.lateral_mode, 2U);
+    EXPECT_EQ(nd_payload.vertical_mode, 1U);
+
+    status = make_status();
+    status.engagement_status.status.bits.data_valid = 0;
+    ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitFCCStatus(status), StatusCode::SUCCESS);
+    ASSERT_TRUE(read_payload(config_.port_config.pfd_tx_port,
+                             DisplayMessageType::PFD_AUTOPILOT_STATUS, pfd_payload));
+    ASSERT_TRUE(read_payload(config_.port_config.nd_mode_status_tx_port,
+                             DisplayMessageType::ND_AUTOPILOT_STATUS, nd_payload));
+    PFDAutopilotStatusPayload health_payload{};
+    ASSERT_TRUE(read_payload(config_.port_config.health_tx_port,
+                             DisplayMessageType::PFD_AUTOPILOT_STATUS, health_payload));
+    for (const auto* cleared : {&pfd_payload, &nd_payload, &health_payload}) {
+        EXPECT_EQ(cleared->lateral_mode, 0U);
+        EXPECT_EQ(cleared->vertical_mode, 0U);
+        EXPECT_EQ(cleared->armed_lateral_mode, 0U);
+        EXPECT_EQ(cleared->armed_vertical_mode, 0U);
+        EXPECT_EQ(cleared->ap_engaged, 0U);
+        EXPECT_EQ(cleared->fd_active, 0U);
+        EXPECT_EQ(cleared->channel_status, 3U);
+        check_clear_integrity(*cleared);
+    }
+
+    status = make_status();
+    ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    ASSERT_TRUE(read_payload(config_.port_config.pfd_tx_port,
+                             DisplayMessageType::PFD_AUTOPILOT_STATUS, pfd_payload));
+    ASSERT_TRUE(read_payload(config_.port_config.nd_mode_status_tx_port,
+                             DisplayMessageType::ND_AUTOPILOT_STATUS, nd_payload));
+    EXPECT_EQ(pfd_payload.lateral_mode, 2U);
+    EXPECT_EQ(pfd_payload.vertical_mode, 1U);
+    EXPECT_EQ(nd_payload.lateral_mode, 2U);
+    EXPECT_EQ(nd_payload.vertical_mode, 1U);
+
+    // Cached display frames cannot revive old modes after a clock error or link loss.
+    const auto check_unavailable = [&] {
+        ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+        ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+        ASSERT_TRUE(read_payload(config_.port_config.pfd_tx_port,
+                                 DisplayMessageType::PFD_AUTOPILOT_STATUS, pfd_payload));
+        ASSERT_TRUE(read_payload(config_.port_config.nd_mode_status_tx_port,
+                                 DisplayMessageType::ND_AUTOPILOT_STATUS, nd_payload));
+        for (const auto* payload : {&pfd_payload, &nd_payload}) {
+            EXPECT_EQ(payload->mode_status_valid, 0U);
+            EXPECT_EQ(payload->lateral_mode, 0U);
+            EXPECT_EQ(payload->vertical_mode, 0U);
+            EXPECT_EQ(payload->armed_lateral_mode, 0U);
+            EXPECT_EQ(payload->armed_vertical_mode, 0U);
+            EXPECT_EQ(payload->fd_active, 0U);
+            check_clear_integrity(*payload);
+        }
+    };
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto stamp : {TimePoint::min(), now - 400ms, now + 1s}) {
+        pfd_data.autopilot.mode_status_timestamp = stamp;
+        nd_data.autopilot.mode_status_timestamp = stamp;
+        check_unavailable();
+    }
+    driver_->setCockpitDisplayStatusInterface(nullptr);
+    pfd_data.autopilot.mode_status_timestamp = now;
+    nd_data.autopilot.mode_status_timestamp = now;
+    pfd_data.autopilot.lateral_mode = AutopilotMode::HEADING_HOLD;
+    nd_data.autopilot.lateral_mode = AutopilotMode::HEADING_HOLD;
+    check_unavailable();
+    ASSERT_EQ(driver_->transmitFCCStatus(make_status()), StatusCode::SUCCESS);
+    ASSERT_TRUE(read_payload(config_.port_config.health_tx_port,
+                             DisplayMessageType::PFD_AUTOPILOT_STATUS, health_payload));
+    EXPECT_EQ(health_payload.mode_status_valid, 0U);
+    EXPECT_EQ(health_payload.lateral_mode, 0U);
+
+    ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->shutdown(), StatusCode::SUCCESS);
+    ASSERT_EQ(status_interface->shutdown(), StatusCode::SUCCESS);
+}
+
+TEST_F(ARINC664DisplayDriverTest, ExpiredConfiguredStatusTransmitsClearedFrames) {
+    auto status_interface = std::make_shared<CockpitDisplayStatusInterface>();
+    ASSERT_EQ(status_interface->initialize(DisplayStatusConfig{}), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    driver_->setCockpitDisplayStatusInterface(status_interface);
+
+    DisplayStatusData status{};
+    status.data_valid = true;
+    status.timestamp = std::chrono::steady_clock::now();
+    status.health_status.status.bits.data_valid = 1;
+    status.health_status.status.bits.primary_channel_ok = 1;
+    status.health_status.status.bits.secondary_channel_ok = 1;
+    status.engagement_status.status.bits.data_valid = 1;
+    status.engagement_status.status.bits.ap_engaged = 1;
+    status.engagement_status.status.bits.fd_active = 1;
+    status.active_lateral_mode = AutopilotMode::HEADING_HOLD;
+    status.active_vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    status.armed_lateral_mode = AutopilotMode::LNAV;
+    status.armed_vertical_mode = AutopilotMode::VERTICAL_SPEED;
+    ASSERT_EQ(status_interface->updateStatusData(status), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    pilot_interfaces::PFDData pfd_data{};
+    pfd_data.status.data_valid = true;
+    pfd_data.autopilot.mode_status_valid = true;
+    pfd_data.flight_director.active_mode = AutopilotMode::ALTITUDE_HOLD;
+    pfd_data.flight_director.valid = true;
+    pfd_data.flight_director.pitch_valid = true;
+    pfd_data.flight_director.pitch_command_deg = 3.0F;
+    pfd_data.flight_director.mode_generation = 20U;
+    pfd_data.flight_director.guidance_timestamp_ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    pilot_interfaces::NDDisplayData nd_data{};
+    nd_data.autopilot.mode_status_valid = true;
+    std::this_thread::sleep_for(130ms);
+
+    ASSERT_EQ(driver_->transmitPFDData(pfd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitNDData(nd_data), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->transmitFCCStatus(status), StatusCode::SUCCESS);
+
+    const auto latest_payload = [this](uint16_t port_id, DisplayMessageType type,
+                                       auto& payload) {
+        const auto messages = mock_hal_->getSentMessages();
+        for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+            if (it->port_id != port_id ||
+                it->data.size() < DisplayMessageHeader::HEADER_SIZE + sizeof(payload)) {
+                continue;
+            }
+            DisplayMessageHeader header{};
+            std::memcpy(&header, it->data.data(), sizeof(header));
+            if (header.message_type == static_cast<uint8_t>(type)) {
+                std::memcpy(&payload,
+                            it->data.data() + DisplayMessageHeader::HEADER_SIZE,
+                            sizeof(payload));
+                return true;
+            }
+        }
+        return false;
+    };
+    PFDAutopilotStatusPayload pfd_payload{};
+    NDAutopilotStatusPayload nd_payload{};
+    PFDAutopilotStatusPayload health_payload{};
+    ASSERT_TRUE(latest_payload(config_.port_config.pfd_tx_port,
+                               DisplayMessageType::PFD_AUTOPILOT_STATUS, pfd_payload));
+    ASSERT_TRUE(latest_payload(config_.port_config.nd_mode_status_tx_port,
+                               DisplayMessageType::ND_AUTOPILOT_STATUS, nd_payload));
+    ASSERT_TRUE(latest_payload(config_.port_config.health_tx_port,
+                               DisplayMessageType::PFD_AUTOPILOT_STATUS, health_payload));
+    for (const auto* cleared : {&pfd_payload, &nd_payload, &health_payload}) {
+        EXPECT_EQ(cleared->lateral_mode, 0U);
+        EXPECT_EQ(cleared->vertical_mode, 0U);
+        EXPECT_EQ(cleared->armed_lateral_mode, 0U);
+        EXPECT_EQ(cleared->armed_vertical_mode, 0U);
+        EXPECT_EQ(cleared->ap_engaged, 0U);
+        EXPECT_EQ(cleared->fd_active, 0U);
+        EXPECT_EQ(cleared->channel_status, 0U);
+    }
+    PFDFlightDirectorPayload flight_director_payload{};
+    ASSERT_TRUE(latest_payload(config_.port_config.pfd_tx_port,
+                               DisplayMessageType::PFD_FLIGHT_DIRECTOR_DATA,
+                               flight_director_payload));
+    EXPECT_EQ(flight_director_payload.active_mode, 0U);
+    EXPECT_EQ(flight_director_payload.validity_flags, 0U);
+    EXPECT_EQ(flight_director_payload.mode_generation, 0U);
+    EXPECT_EQ(flight_director_payload.guidance_timestamp_ms, 0U);
+
+    ASSERT_EQ(driver_->stop(), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->shutdown(), StatusCode::SUCCESS);
+    ASSERT_EQ(status_interface->shutdown(), StatusCode::SUCCESS);
 }
 
 int main(int argc, char** argv) {

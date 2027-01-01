@@ -189,6 +189,24 @@ struct ModeStatusIntegrityConfig {
     bool enable_magic_number_validation{true};
 };
 
+enum class ModeStatusComparisonState : uint8_t {
+    UNAVAILABLE,
+    MATCH,
+    PENDING_DISCREPANCY,
+    DISCREPANCY_LATCHED,
+    RECOVERED
+};
+
+struct ModeStatusComparisonResult {
+    ModeStatusComparisonState state{ModeStatusComparisonState::UNAVAILABLE};
+    bool fault_latched{false};
+    bool fault_started{false};
+    bool fault_recovered{false};
+    std::chrono::milliseconds disagreement_duration{0};
+};
+
+inline constexpr std::chrono::milliseconds MODE_STATUS_DISCREPANCY_DWELL{300};
+
 /**
  * @brief Mode Status Integrity Validator for SR-AFDM-05 Compliance
  *
@@ -316,6 +334,13 @@ public:
         const ModeStatusMessage& source_message,
         const ModeStatusMessage& display_message);
 
+    ModeStatusComparisonResult compareDirectorAndFccStatus(
+        const ModeStatusMessage& director_status,
+        const std::optional<ModeStatusMessage>& fcc_status,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    bool isModeDiscrepancyLatched() const;
+    void resetModeStatusComparison();
+
     // Statistics and monitoring
 
     /**
@@ -428,6 +453,10 @@ private:
     mutable std::mutex sequence_mutex_;
     std::unordered_map<uint32_t, uint32_t> expected_sequence_;
     std::unordered_map<uint32_t, uint64_t> last_timestamp_;
+
+    mutable std::mutex comparison_mutex_;
+    std::optional<std::chrono::steady_clock::time_point> discrepancy_started_at_;
+    std::atomic<bool> mode_discrepancy_latched_{false};
 
     // Statistics
     mutable ModeStatusIntegrityStatistics statistics_;

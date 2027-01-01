@@ -16,6 +16,7 @@
 
 namespace ap {
 class AutopilotFlightDirector;
+struct AutopilotState;
 }
 
 namespace pilot_interfaces {
@@ -211,6 +212,8 @@ struct NDDisplayData {
         AutopilotMode vertical_mode;
         AutopilotMode armed_lateral_mode;
         AutopilotMode armed_vertical_mode;
+        bool mode_status_valid{true};
+        ap::TimePoint mode_status_timestamp{};
     } autopilot;
     
     // Display metrics
@@ -260,6 +263,7 @@ public:
     
     // Update display data
     void update(double dt);
+    void update(double dt, const ap::AutopilotState& cockpit_state);
     
     // Get current display data
     const NDDisplayData& getDisplayData() const { return display_data_; }
@@ -334,6 +338,7 @@ private:
     UpdateRateMonitor weather_rate_monitor_;
     
     // Internal update methods
+    void updateWithCockpitState(double dt, const ap::AutopilotState* cockpit_state);
     void updateMapData();
     void updateTrafficData();
     void updateWeatherData();
@@ -341,7 +346,7 @@ private:
     void updateNavigationAids();
     void updateTerrainData();
     void updateDisplayMetrics();
-    void updateAutopilotData();
+    void updateAutopilotData(const ap::AutopilotState* cockpit_state);
     
     // Data processing
     void processWaypoints(std::vector<Waypoint>& waypoints);

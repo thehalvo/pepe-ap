@@ -333,9 +333,18 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCPreservesGuidanceWhenTransportModeStatusI
     ASSERT_EQ(director.publishCommandToFCC(
                   accepted_commands, accepted_state.current_mode, accepted_state),
               StatusCode::OK);
+    EXPECT_FALSE(publisher->getLatestAppliedModeStatus().has_value());
     ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
     ASSERT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
     ASSERT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 3.25);
+    const auto applied = publisher->getLatestAppliedModeStatus();
+    ASSERT_TRUE(applied.has_value());
+    EXPECT_EQ(applied->authority_generation,
+              publisher->getStatistics().authority_generation);
+    EXPECT_EQ(applied->command_sequence, 1U);
+    EXPECT_EQ(applied->active_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(applied->active_vertical_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_TRUE(applied->autopilot_engaged);
 
     int descriptor = -1;
     ASSERT_EQ(publisher->duplicateTransportDescriptor(false, descriptor), StatusCode::OK);
@@ -381,12 +390,68 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCPreservesGuidanceWhenTransportModeStatusI
     EXPECT_EQ(receiver->getStatistics().last_received_sequence, 2U);
     EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
     EXPECT_DOUBLE_EQ(fcc.getAutopilotPitchGuidance(), 3.25);
+    const auto after_provisional = publisher->getLatestAppliedModeStatus();
+    ASSERT_TRUE(after_provisional.has_value());
+    EXPECT_EQ(after_provisional->command_sequence, applied->command_sequence);
+    EXPECT_EQ(after_provisional->active_mode, AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_TRUE(fcc.triggerManualSafeState());
+    EXPECT_FALSE(publisher->getLatestAppliedModeStatus().has_value());
 
     close(descriptor);
     fcc.setAFDMCommandInterface(nullptr);
     ASSERT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
     EXPECT_EQ(publisher->shutdown(), StatusCode::OK);
     EXPECT_EQ(receiver->shutdown(), StatusCode::OK);
+}
+
+TEST_F(AFDMFCCCommandInterfaceTest, CorruptedOrRepeatedFeedbackCannotRestoreAnIndication) {
+    RecordProperty("requirements", "IR-FCC-03 IR-AFDM-03 PR-AFDM-03 SR-AFDM-05");
+    using Interface = AFDMFCCCommandInterface;
+    std::shared_ptr<Interface> publisher, receiver;
+    ASSERT_EQ(Interface::createConnectedEndpoints(publisher, receiver), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    FlightControlComputer fcc(AircraftConfiguration{});
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(receiver);
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+    ASSERT_EQ(director.armMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+
+    struct Descriptor {
+        int fd{-1};
+        ~Descriptor() { if (fd >= 0) close(fd); }
+    } input, output;
+    ASSERT_EQ(publisher->duplicateTransportDescriptor(false, input.fd), StatusCode::OK);
+    ASSERT_EQ(receiver->duplicateTransportDescriptor(false, output.fd), StatusCode::OK);
+    std::array<uint8_t, Interface::TRANSPORT_FRAME_SIZE> frame{};
+    ASSERT_EQ(recv(input.fd, frame.data(), frame.size(), MSG_PEEK | MSG_DONTWAIT),
+              static_cast<ssize_t>(frame.size()));
+    ASSERT_EQ(director.getCockpitState().armed_vertical_mode, AutopilotMode::APPROACH);
+    const auto send_feedback = [&] {
+        return send(output.fd, frame.data(), frame.size(), MSG_DONTWAIT);
+    };
+    frame.back() ^= 1U;
+    ASSERT_EQ(send_feedback(), static_cast<ssize_t>(frame.size()));
+    EXPECT_FALSE(director.getCockpitState().mode_status_valid);
+    EXPECT_EQ(publisher->getStatistics().checksum_failures, 1U);
+    frame.back() ^= 1U;
+    ASSERT_EQ(send_feedback(), static_cast<ssize_t>(frame.size()));
+    EXPECT_FALSE(director.getCockpitState().mode_status_valid);
+    EXPECT_TRUE(director.getModeAnnunciations().empty());
+
+    ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(director.getCockpitState().armed_lateral_mode, AutopilotMode::APPROACH);
+    std::this_thread::sleep_for(std::chrono::milliseconds(405));
+    EXPECT_FALSE(director.getCockpitState().mode_status_valid);
+    EXPECT_TRUE(director.getModeAnnunciations().empty());
+    EXPECT_TRUE(director.isModeArmed(AutopilotMode::APPROACH));
+    ASSERT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
+    fcc.setAFDMCommandInterface(nullptr);
 }
 
 TEST_F(AFDMFCCCommandInterfaceTest, ExplicitZeroTargetsRemainValidAndAbsentTargetsStayAbsent) {
@@ -922,6 +987,9 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCKeepsCommittedModeDuringHandoverFrames) {
               StatusCode::OK);
     ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
     ASSERT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+    const auto initial_applied = interface->getLatestAppliedModeStatus();
+    ASSERT_TRUE(initial_applied.has_value());
+    EXPECT_EQ(initial_applied->active_mode, AutopilotMode::ALTITUDE_HOLD);
 
     ASSERT_EQ(afd.setModeTarget(AutopilotMode::HEADING_HOLD, 45.0), StatusCode::OK);
     ASSERT_EQ(afd.engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
@@ -946,6 +1014,9 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCKeepsCommittedModeDuringHandoverFrames) {
                   StatusCode::OK);
         EXPECT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
         EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+        const auto provisional_applied = interface->getLatestAppliedModeStatus();
+        EXPECT_FALSE(provisional_applied.has_value() &&
+                     provisional_applied->active_mode == AutopilotMode::HEADING_HOLD);
         EXPECT_FALSE(fcc.getAFDMCommunicationLossStatus().latched);
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
@@ -956,6 +1027,9 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCKeepsCommittedModeDuringHandoverFrames) {
               StatusCode::OK);
     ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
     EXPECT_EQ(fcc.getMode(), AutopilotMode::HEADING_HOLD);
+    const auto completed_applied = interface->getLatestAppliedModeStatus();
+    ASSERT_TRUE(completed_applied.has_value());
+    EXPECT_EQ(completed_applied->active_mode, AutopilotMode::HEADING_HOLD);
     EXPECT_FALSE(fcc.getAFDMCommunicationLossStatus().latched);
 
     fcc.setAFDMCommandInterface(nullptr);
@@ -1106,8 +1180,16 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
     ASSERT_EQ(afd.publishCommandToFCC(
                   commands, AutopilotMode::ALTITUDE_HOLD, state),
               StatusCode::OK);
+    EXPECT_FALSE(interface->getLatestAppliedModeStatus().has_value());
     ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
     EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
+    const auto applied = interface->getLatestAppliedModeStatus();
+    ASSERT_TRUE(applied.has_value());
+    EXPECT_EQ(applied->authority_generation, interface->getStatistics().authority_generation);
+    EXPECT_EQ(applied->command_sequence, interface->getStatistics().last_published_sequence);
+    EXPECT_EQ(applied->active_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(applied->active_vertical_mode, AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_TRUE(applied->autopilot_engaged);
     EXPECT_EQ(fcc.setControlCommands(commands), StatusCode::ERROR_ACCESS_DENIED);
     EXPECT_FALSE(fcc.getControlCommands().valid);
     EXPECT_FALSE(fcc.getAutopilotCommands().valid);
@@ -1122,6 +1204,8 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCConsumesConnectedCommand) {
               StatusCode::ERROR_ACCESS_DENIED);
     EXPECT_EQ(fcc.getMode(), AutopilotMode::ALTITUDE_HOLD);
 
+    ASSERT_TRUE(fcc.triggerManualSafeState());
+    EXPECT_FALSE(interface->getLatestAppliedModeStatus().has_value());
     EXPECT_EQ(afd.setFCCCommandInterface(nullptr), StatusCode::OK);
     fcc.setAFDMCommandInterface(nullptr);
     EXPECT_EQ(fcc.getModeAuthorityOwner(), FCCModeAuthorityOwner::FCC);

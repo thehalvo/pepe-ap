@@ -1480,6 +1480,7 @@ private:
     void resetDirectorGuidanceUnlocked(uint64_t authority);
     void latchAFDMCommunicationLossUnlocked(uint64_t authority);
     void clearAFDMCommunicationLossUnlocked();
+    void recordAFDMCommandFeedbackFailureUnlocked(StatusCode status);
     uint64_t synchronizeDirectorAuthorityUnlocked();
     void capturePendingTargetsUnlocked();
     FMSGuidanceTargets selectedGuidanceUnlocked() const;

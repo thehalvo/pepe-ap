@@ -2,6 +2,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cmath>
+#include <tuple>
 
 namespace pilot_interfaces {
 namespace {
@@ -9,6 +10,16 @@ constexpr uint8_t ALTITUDE_TARGET = 1U;
 constexpr uint8_t HEADING_TARGET = 2U;
 constexpr uint8_t VERTICAL_SPEED_TARGET = 4U;
 constexpr uint8_t SPEED_TARGET = 8U;
+
+auto captureDisplayedStatus(const MCPState& state) {
+    return std::make_tuple(
+        state.lateral_mode.load(), state.vertical_mode.load(),
+        state.approach_armed.load(), state.mode_status_valid.load(),
+        state.autopilot_engaged.load(), state.flight_director_active.load(),
+        state.cmd_a_engaged.load(), state.cmd_b_engaged.load(),
+        state.fd_a_active.load(), state.fd_b_active.load(), state.at_active.load());
+}
+
 }
 
 ModeControlPanel::ModeControlPanel() {
@@ -342,7 +353,24 @@ bool ModeControlPanel::enqueueModeRequest(const MCPModeRequest& request) {
 }
 
 void ModeControlPanel::update(double dt) {
+    if (afd_) {
+        const auto cockpit_state = afd_->getCockpitState();
+        updateWithCockpitState(dt, &cockpit_state);
+        return;
+    }
+    updateWithCockpitState(dt, nullptr);
+}
+
+void ModeControlPanel::update(double dt, const ap::AutopilotState& cockpit_state) {
+    updateWithCockpitState(dt, &cockpit_state);
+}
+
+void ModeControlPanel::updateWithCockpitState(
+    double dt, const ap::AutopilotState* cockpit_state) {
     uint32_t start_time = getCurrentTimeMs();
+    if (cockpit_state) {
+        updateCockpitState(*cockpit_state);
+    }
 
     // Update fault handler
     if (fault_handler_) {
@@ -357,7 +385,6 @@ void ModeControlPanel::update(double dt) {
                 pending_mode_request_count_ = 0;
             }
             state_.mode_change_requested = false;
-            syncWithAutopilot();
             last_update_time_ms_ = getCurrentTimeMs() - start_time;
             return;
         }
@@ -423,8 +450,9 @@ void ModeControlPanel::update(double dt) {
         processPendingButtonModeRequest();
     }
 
-    // Sync state with autopilot
-    syncWithAutopilot();
+    if (afd_ && !fcc_confirmation_required_) {
+        syncWithAutopilot();
+    }
 
     // Update timing compliance
     last_update_time_ms_ = getCurrentTimeMs() - start_time;
@@ -600,11 +628,12 @@ void ModeControlPanel::processQueuedModeRequest(const MCPModeRequest& request) {
             state_.cmd_a_engaged = false;
             state_.cmd_b_engaged = false;
             state_.approach_armed = false;
-            if (annunciator_ && previous_mode != AutopilotMode::NONE) {
+            if (annunciator_ && previous_mode != AutopilotMode::NONE &&
+                !fcc_confirmation_required_) {
                 annunciator_->requestModeAnnunciation(
                     previous_mode, false, false, AnnunciationPriority::WARNING);
             }
-        } else if (annunciator_) {
+        } else if (annunciator_ && !fcc_confirmation_required_) {
             const AutopilotMode active_mode = afd_->getActiveMode();
             annunciator_->requestModeAnnunciation(
                 request.requested_mode,
@@ -714,7 +743,8 @@ void ModeControlPanel::processPendingButtonModeRequest() {
 
     applySelectedTarget(requested_mode);
     const ap::StatusCode result = afd_->selectMode(requested_mode);
-    if (result == ap::StatusCode::OK && annunciator_) {
+    if (result == ap::StatusCode::OK && annunciator_ &&
+        !fcc_confirmation_required_) {
         const AutopilotMode active_mode = afd_->getActiveMode();
         annunciator_->requestModeAnnunciation(
             requested_mode, active_mode == requested_mode, false,
@@ -806,7 +836,7 @@ void ModeControlPanel::handleAutopilotEngage(bool is_captain) {
         state_.cmd_b_engaged = true;
     }
     
-    if (annunciator_) {
+    if (annunciator_ && !fcc_confirmation_required_) {
         annunciator_->requestModeAnnunciation(
             mode, true, false, AnnunciationPriority::STATUS);
     }
@@ -830,7 +860,8 @@ void ModeControlPanel::handleAutopilotDisengage() {
     state_.cmd_a_engaged = false;
     state_.cmd_b_engaged = false;
 
-    if (annunciator_ && previous_mode != AutopilotMode::NONE) {
+    if (annunciator_ && previous_mode != AutopilotMode::NONE &&
+        !fcc_confirmation_required_) {
         annunciator_->requestModeAnnunciation(
             previous_mode, false, false, AnnunciationPriority::WARNING);
     }
@@ -938,44 +969,119 @@ void ModeControlPanel::handleCourseChange(int16_t delta, bool is_captain) {
 
 void ModeControlPanel::syncWithAutopilot() {
     if (!afd_) return;
-    
-    const AutopilotState& ap_state = afd_->getCurrentState();
-    
-    if (!ap_state.engaged) {
-        state_.cmd_a_engaged = false;
-        state_.cmd_b_engaged = false;
-    } else if (!state_.cmd_a_engaged && !state_.cmd_b_engaged) {
-        state_.cmd_a_engaged = true;
-    }
-    
-    state_.lateral_mode = ap_state.lateral_mode;
-    state_.vertical_mode = ap_state.vertical_mode;
-    state_.approach_armed = afd_->isModeArmed(AutopilotMode::APPROACH);
+    const auto ap_state = afd_->getCockpitState();
+    updateCockpitState(ap_state);
 
+    bool target_changed = false;
     if (ap_state.heading_target_available &&
         ap_state.selected_heading >= 0.0 && ap_state.selected_heading < MAX_HEADING) {
-        state_.selected_heading = static_cast<uint16_t>(ap_state.selected_heading);
+        const auto heading = static_cast<uint16_t>(ap_state.selected_heading);
+        target_changed = target_changed || state_.selected_heading.load() != heading;
+        state_.selected_heading = heading;
     }
     if (ap_state.altitude_target_available &&
         ap_state.selected_altitude >= MIN_ALTITUDE &&
         ap_state.selected_altitude <= MAX_ALTITUDE) {
-        state_.selected_altitude = static_cast<uint32_t>(ap_state.selected_altitude);
+        const auto altitude = static_cast<uint32_t>(ap_state.selected_altitude);
+        target_changed = target_changed || state_.selected_altitude.load() != altitude;
+        state_.selected_altitude = altitude;
     }
     if (ap_state.vertical_speed_target_available &&
         ap_state.selected_vertical_speed >= MIN_VERTICAL_SPEED &&
         ap_state.selected_vertical_speed <= MAX_VERTICAL_SPEED) {
-        state_.selected_vertical_speed =
-            static_cast<int16_t>(ap_state.selected_vertical_speed);
+        const auto vertical_speed = static_cast<int16_t>(ap_state.selected_vertical_speed);
+        target_changed = target_changed ||
+            state_.selected_vertical_speed.load() != vertical_speed;
+        state_.selected_vertical_speed = vertical_speed;
     }
     if (ap_state.selected_speed >= MIN_IAS && ap_state.selected_speed <= MAX_IAS) {
-        state_.selected_speed = static_cast<uint16_t>(ap_state.selected_speed);
+        const auto speed = static_cast<uint16_t>(ap_state.selected_speed);
+        target_changed = target_changed || state_.selected_speed.load() != speed;
+        state_.selected_speed = speed;
+    }
+    if (target_changed) notifyStateChange();
+}
+
+void ModeControlPanel::updateCockpitState(const ap::AutopilotState& ap_state) {
+    const auto previous_status = captureDisplayedStatus(displayed_state_);
+
+    fcc_confirmation_required_ = !ap_state.mode_status_valid ||
+        ap_state.mode_status_timestamp != ap::TimePoint{};
+
+    if (!fcc_confirmation_required_) {
+        if (!ap_state.engaged) {
+            state_.cmd_a_engaged = false;
+            state_.cmd_b_engaged = false;
+        } else if (!state_.cmd_a_engaged && !state_.cmd_b_engaged) {
+            state_.cmd_a_engaged = true;
+        }
+
+        state_.lateral_mode = ap_state.lateral_mode;
+        state_.vertical_mode = ap_state.vertical_mode;
+        state_.approach_armed = afd_ && afd_->isModeArmed(AutopilotMode::APPROACH);
+    }
+
+    displayed_state_.lateral_mode = ap_state.mode_status_valid
+        ? ap_state.lateral_mode : AutopilotMode::NONE;
+    displayed_state_.vertical_mode = ap_state.mode_status_valid
+        ? ap_state.vertical_mode : AutopilotMode::NONE;
+    displayed_state_.approach_armed = ap_state.mode_status_valid &&
+        (ap_state.armed_lateral_mode == AutopilotMode::APPROACH ||
+         ap_state.armed_lateral_mode == AutopilotMode::APPROACH_LNAV ||
+         ap_state.armed_lateral_mode == AutopilotMode::APPROACH_VNAV ||
+         ap_state.armed_vertical_mode == AutopilotMode::APPROACH ||
+         ap_state.armed_vertical_mode == AutopilotMode::APPROACH_LNAV ||
+         ap_state.armed_vertical_mode == AutopilotMode::APPROACH_VNAV);
+    displayed_state_.autopilot_engaged = fcc_confirmation_required_
+        ? ap_state.mode_status_valid && ap_state.engaged
+        : state_.cmd_a_engaged.load() || state_.cmd_b_engaged.load();
+    displayed_state_.flight_director_active = fcc_confirmation_required_
+        ? ap_state.mode_status_valid && ap_state.fd_active
+        : state_.fd_a_active.load() || state_.fd_b_active.load();
+    displayed_state_.cmd_a_engaged = !fcc_confirmation_required_ &&
+        state_.cmd_a_engaged.load();
+    displayed_state_.cmd_b_engaged = !fcc_confirmation_required_ &&
+        state_.cmd_b_engaged.load();
+    displayed_state_.fd_a_active = !fcc_confirmation_required_ && state_.fd_a_active.load();
+    displayed_state_.fd_b_active = !fcc_confirmation_required_ && state_.fd_b_active.load();
+    displayed_state_.at_active = ap_state.mode_status_valid && ap_state.at_active;
+    displayed_state_.mode_status_valid = ap_state.mode_status_valid;
+
+    if (previous_status != captureDisplayedStatus(displayed_state_)) {
+        notifyStateChange();
     }
 }
 
 void ModeControlPanel::notifyStateChange() {
+    displayed_state_.selected_heading = state_.selected_heading.load();
+    displayed_state_.selected_altitude = state_.selected_altitude.load();
+    displayed_state_.selected_vertical_speed = state_.selected_vertical_speed.load();
+    displayed_state_.selected_speed = state_.selected_speed.load();
+    displayed_state_.selected_course_a = state_.selected_course_a.load();
+    displayed_state_.selected_course_b = state_.selected_course_b.load();
+    displayed_state_.speed_is_mach = state_.speed_is_mach.load();
+    displayed_state_.requested_mode = state_.requested_mode.load();
+    displayed_state_.mode_change_requested = state_.mode_change_requested.load();
+
+    if (!fcc_confirmation_required_) {
+        displayed_state_.autopilot_engaged = state_.cmd_a_engaged.load() ||
+            state_.cmd_b_engaged.load();
+        displayed_state_.flight_director_active = state_.fd_a_active.load() ||
+            state_.fd_b_active.load();
+        displayed_state_.cmd_a_engaged = state_.cmd_a_engaged.load();
+        displayed_state_.cmd_b_engaged = state_.cmd_b_engaged.load();
+        displayed_state_.fd_a_active = state_.fd_a_active.load();
+        displayed_state_.fd_b_active = state_.fd_b_active.load();
+        displayed_state_.at_active = state_.at_active.load();
+        displayed_state_.lateral_mode = state_.lateral_mode.load();
+        displayed_state_.vertical_mode = state_.vertical_mode.load();
+        displayed_state_.approach_armed = state_.approach_armed.load();
+        displayed_state_.mode_status_valid = true;
+    }
+
     std::lock_guard<std::mutex> lock(callback_mutex_);
     for (const auto& callback : state_callbacks_) {
-        callback(state_);
+        callback(displayed_state_);
     }
 }
 
@@ -1172,8 +1278,20 @@ ap::StatusCode ModeControlPanel::updateButtonIllumination() {
     }
 
     // Get current autopilot state and update lamp illumination
-    const AutopilotState& ap_state = afd_->getCurrentState();
-    return lamp_controller_->updateFromAutopilotState(ap_state);
+    const AutopilotState ap_state = afd_->getCockpitState();
+    return updateButtonIllumination(ap_state);
+}
+
+ap::StatusCode ModeControlPanel::updateButtonIllumination(
+    const ap::AutopilotState& cockpit_state) {
+    if (!lamp_controller_) {
+        return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    const bool engagement_channels_known = cockpit_state.mode_status_valid &&
+        cockpit_state.mode_status_timestamp == ap::TimePoint{};
+    return lamp_controller_->updateFromAutopilotState(
+        cockpit_state, engagement_channels_known);
 }
 
 ap::StatusCode ModeControlPanel::setButtonLampState(MCPButton button, LampState state,
@@ -1226,8 +1344,13 @@ std::map<MCPButton, bool> ModeControlPanel::getLampTestResults() const {
 }
 
 ap::StatusCode ModeControlPanel::syncLampsWithAnnunciations() {
-    if (!lamp_controller_ || !annunciator_) {
+    if (!lamp_controller_ || !annunciator_ || !afd_) {
         return ap::StatusCode::ERROR_NOT_INITIALIZED;
+    }
+
+    const auto ap_state = afd_->getCockpitState();
+    if (!ap_state.mode_status_valid) {
+        return lamp_controller_->clearAllIlluminations();
     }
 
     // Get active annunciations and sync lamp states

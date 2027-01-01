@@ -49,6 +49,7 @@ struct AuralCommand {
     float volume;  // 0.0-1.0
     bool interrupt_current;
     uint32_t timestamp_ms;
+    bool mode_callout{false};
 };
 
 class CockpitDisplayCoordinator {
@@ -97,7 +98,7 @@ public:
     
     // Aural alert coordination
     void queueAuralAlert(const std::string& callout, float volume = 1.0f,
-                        bool interrupt = false);
+                        bool interrupt = false, bool mode_callout = false);
     void processAuralQueue();
     
     // Display synchronization
@@ -138,6 +139,9 @@ private:
     ap::CockpitDisplayRenderer* display_renderer_{nullptr};
     int annunciation_callback_id_{0};
     AutopilotMode last_annunciation_mode_{AutopilotMode::NONE};
+    AutopilotState latest_cockpit_state_{};
+    bool latest_cockpit_state_available_{false};
+    AutopilotMode last_coordinated_mode_{AutopilotMode::NONE};
     mutable std::mutex display_output_mutex_;
     
     // System references
@@ -173,7 +177,8 @@ private:
     uint32_t last_update_start_ms_{0};
     
     // Internal coordination methods
-    void coordinateModeChanges();
+    void updateModeIntegrityAlert();
+    void coordinateModeChanges(const AutopilotState* cockpit_state);
     ap::StatusCode onModeAnnunciation(
         const ap::ModeAnnunciation& annunciation,
         const ap::ModeAnnunciationConfig& config);

@@ -1021,7 +1021,7 @@ TEST_F(AutopilotRTOSSchedulerTest, AFDMCallbacksExecuteFromCreatedFCCRuntimeTask
 }
 
 TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredPartitions) {
-    RecordProperty("requirements", "DR-AFDM-03");
+    RecordProperty("requirements", "DR-AFDM-03 IR-AFDM-03 SR-AFDM-05");
     auto& scheduler = getAutopilotRTOSScheduler();
     ASSERT_TRUE(scheduler.initialize(mock_rtos_.get()));
     ASSERT_TRUE(scheduler.configureTasks());
@@ -1084,6 +1084,13 @@ TEST_F(AutopilotRTOSSchedulerTest, DR_AFDM_03_ScheduledCallbacksUseRequiredParti
 
         run_periodic_task("autopilot_mode_manager");
         EXPECT_EQ(director.getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+        // No FCC has applied this selection. The sampling port must not show a hold.
+        AFDModeStatusMessage indication{};
+        bool valid = true;
+        EXPECT_EQ(adapter->readModeStatus(indication, valid), StatusCode::INVALID_DATA);
+        EXPECT_FALSE(valid);
+        EXPECT_EQ(indication.current_mode, AutopilotMode::NONE);
+        EXPECT_FALSE(indication.autopilot_engaged);
         run_periodic_task("flight_director");
         run_periodic_task("pilot_input_processing");
         run_periodic_task("mode_transition_manager");

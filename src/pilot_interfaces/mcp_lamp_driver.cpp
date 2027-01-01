@@ -947,33 +947,43 @@ ap::StatusCode MCPLampController::initialize(MCPLampDriver* lamp_driver) {
     return ap::StatusCode::SUCCESS;
 }
 
-ap::StatusCode MCPLampController::updateFromAutopilotState(const AutopilotState& ap_state) {
+ap::StatusCode MCPLampController::updateFromAutopilotState(
+    const AutopilotState& ap_state, bool engagement_channels_known) {
     if (!lamp_driver_) {
         return ap::StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     auto start_time = std::chrono::steady_clock::now();
 
-    AutopilotMode active_lateral = ap_state.lateral_mode;
-    AutopilotMode active_vertical = ap_state.vertical_mode;
+    const bool mode_status_available = ap_state.mode_status_valid;
+    AutopilotMode active_lateral = mode_status_available
+        ? ap_state.lateral_mode : AutopilotMode::NONE;
+    AutopilotMode active_vertical = mode_status_available
+        ? ap_state.vertical_mode : AutopilotMode::NONE;
     const ap::AutopilotModeAxes current_axes =
         ap::getAutopilotModeAxes(ap_state.current_mode);
-    if (active_lateral == AutopilotMode::NONE && current_axes.lateral) {
+    if (mode_status_available && active_lateral == AutopilotMode::NONE &&
+        current_axes.lateral) {
         active_lateral = ap_state.current_mode;
     }
-    if (active_vertical == AutopilotMode::NONE && current_axes.vertical) {
+    if (mode_status_available && active_vertical == AutopilotMode::NONE &&
+        current_axes.vertical) {
         active_vertical = ap_state.current_mode;
     }
 
-    const AutopilotMode armed_lateral = ap_state.armed_lateral_mode;
-    const AutopilotMode armed_vertical = ap_state.armed_vertical_mode;
-    const bool fd_active = ap_state.fd_active || ap_state.flight_director_on;
+    const AutopilotMode armed_lateral = mode_status_available
+        ? ap_state.armed_lateral_mode : AutopilotMode::NONE;
+    const AutopilotMode armed_vertical = mode_status_available
+        ? ap_state.armed_vertical_mode : AutopilotMode::NONE;
+    const bool fd_active = mode_status_available && engagement_channels_known &&
+        (ap_state.fd_active || ap_state.flight_director_on);
 
     // Update lamp driver
     ap::StatusCode result = lamp_driver_->updateModeIllumination(
         active_lateral, active_vertical,
         armed_lateral, armed_vertical,
-        ap_state.engaged, fd_active);
+        mode_status_available && engagement_channels_known && ap_state.engaged,
+        fd_active);
 
     // Update timing statistics
     auto end_time = std::chrono::steady_clock::now();
@@ -993,7 +1003,7 @@ ap::StatusCode MCPLampController::updateFromAutopilotState(const AutopilotState&
     current_active_vertical_ = active_vertical;
     current_armed_lateral_ = armed_lateral;
     current_armed_vertical_ = armed_vertical;
-    current_ap_engaged_ = ap_state.engaged;
+    current_ap_engaged_ = mode_status_available && ap_state.engaged;
     current_fd_active_ = fd_active;
 
     last_update_time_ = start_time;

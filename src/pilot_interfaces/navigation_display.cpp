@@ -135,6 +135,22 @@ bool NavigationDisplay::isSymbolVisible(NDSymbology symbol) const {
 }
 
 void NavigationDisplay::update(double dt) {
+    ap::AutopilotState cockpit_state;
+    const ap::AutopilotState* cockpit_state_ptr = nullptr;
+    if (afd_) {
+        cockpit_state = afd_->getCockpitState();
+        cockpit_state_ptr = &cockpit_state;
+    }
+    updateWithCockpitState(dt, cockpit_state_ptr);
+}
+
+void NavigationDisplay::update(
+    double dt, const ap::AutopilotState& cockpit_state) {
+    updateWithCockpitState(dt, &cockpit_state);
+}
+
+void NavigationDisplay::updateWithCockpitState(
+    double dt, const ap::AutopilotState* cockpit_state) {
     (void)dt;
     if (test_pattern_active_) {
         return; // Don't update data during test pattern
@@ -156,7 +172,7 @@ void NavigationDisplay::update(double dt) {
         updateRateMonitor(weather_rate_monitor_);
     }
 
-    updateAutopilotData();
+    updateAutopilotData(cockpit_state);
     
     // Update timestamp
     display_data_.status.timestamp_ms = getCurrentTimeMs();
@@ -337,20 +353,23 @@ bool NavigationDisplay::isUpdateRateCompliant() const {
            weather_rate_monitor_.current_rate_hz >= weather_tolerance;
 }
 
-void NavigationDisplay::updateAutopilotData() {
+void NavigationDisplay::updateAutopilotData(
+    const ap::AutopilotState* state) {
     std::lock_guard<std::mutex> lock(data_mutex_);
-    if (!afd_) {
+    if (!state || !state->mode_status_valid) {
         display_data_.autopilot = {};
+        display_data_.autopilot.mode_status_valid = false;
         return;
     }
 
-    const ap::AutopilotState state = afd_->getCurrentState();
-    display_data_.autopilot.autopilot_engaged = state.engaged;
-    display_data_.autopilot.flight_director_on = state.flight_director_on;
-    display_data_.autopilot.lateral_mode = state.lateral_mode;
-    display_data_.autopilot.vertical_mode = state.vertical_mode;
-    display_data_.autopilot.armed_lateral_mode = state.armed_lateral_mode;
-    display_data_.autopilot.armed_vertical_mode = state.armed_vertical_mode;
+    display_data_.autopilot.mode_status_valid = true;
+    display_data_.autopilot.mode_status_timestamp = state->mode_status_timestamp;
+    display_data_.autopilot.autopilot_engaged = state->engaged;
+    display_data_.autopilot.flight_director_on = state->flight_director_on;
+    display_data_.autopilot.lateral_mode = state->lateral_mode;
+    display_data_.autopilot.vertical_mode = state->vertical_mode;
+    display_data_.autopilot.armed_lateral_mode = state->armed_lateral_mode;
+    display_data_.autopilot.armed_vertical_mode = state->armed_vertical_mode;
 }
 
 std::string NavigationDisplay::formatMode(AutopilotMode mode) const {

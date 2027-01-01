@@ -24,6 +24,8 @@ constexpr uint32_t WIRE_VERSION = 3U;
 constexpr uint32_t WIRE_CLAIM = 1U;
 constexpr uint32_t WIRE_REVOKE = 2U;
 constexpr uint32_t WIRE_COMMAND = 3U;
+constexpr uint32_t WIRE_APPLIED_MODE_STATUS = 4U;
+constexpr uint32_t WIRE_APPLIED_MODE_INVALIDATION = 5U;
 constexpr std::size_t WIRE_FRAME_SIZE =
     AFDMFCCCommandInterface::TRANSPORT_FRAME_SIZE;
 constexpr std::size_t MAX_WIRE_POLL_BUDGET = 132U;
@@ -175,7 +177,34 @@ bool decodeWireFrame(const std::array<uint8_t, WIRE_FRAME_SIZE>& bytes,
         return false;
     }
     return frame.type == WIRE_CLAIM || frame.type == WIRE_REVOKE ||
-           frame.type == WIRE_COMMAND;
+           frame.type == WIRE_COMMAND || frame.type == WIRE_APPLIED_MODE_STATUS ||
+           frame.type == WIRE_APPLIED_MODE_INVALIDATION;
+}
+
+enum class FrameRead { RECEIVED, EMPTY, DISCONNECTED, REJECTED };
+
+FrameRead receiveWireFrame(int descriptor, WireFrame& frame,
+                           AFDMFCCCommandInterface::Statistics& statistics) {
+    std::array<uint8_t, WIRE_FRAME_SIZE> bytes{};
+    iovec vector{};
+    vector.iov_base = bytes.data();
+    vector.iov_len = bytes.size();
+    msghdr header{};
+    header.msg_iov = &vector;
+    header.msg_iovlen = 1U;
+    const ssize_t received = recvmsg(descriptor, &header, MSG_DONTWAIT);
+    if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return FrameRead::EMPTY;
+    }
+    if (received <= 0) return FrameRead::DISCONNECTED;
+    if (static_cast<std::size_t>(received) == bytes.size() &&
+        (header.msg_flags & MSG_TRUNC) == 0) {
+        if (decodeWireFrame(bytes, frame)) return FrameRead::RECEIVED;
+        ++statistics.checksum_failures;
+    }
+    ++statistics.malformed_transport_frames;
+    ++statistics.rejected_messages;
+    return FrameRead::REJECTED;
 }
 
 bool setSocketBufferSize(int descriptor, int option, std::size_t capacity) {
@@ -361,7 +390,14 @@ StatusCode AFDMFCCCommandInterface::duplicateTransportDescriptor(
 }
 
 StatusCode AFDMFCCCommandInterface::closeTransportDescriptor() {
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        invalidateAppliedModeStatus();
+    }
     std::lock_guard<std::mutex> lock(mutex_);
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER &&
+        mode_authority_owner_ && initialized_ && !transport_disconnected_) {
+        sendTransportFrame(WIRE_REVOKE, nullptr, authority_generation_, 0U, 0U, 0.0);
+    }
     if (transport_descriptor_ >= 0) {
         close(transport_descriptor_);
         transport_descriptor_ = -1;
@@ -369,6 +405,7 @@ StatusCode AFDMFCCCommandInterface::closeTransportDescriptor() {
     if (!transport_disconnected_) ++statistics_.transport_disconnects;
     transport_disconnected_ = true;
     active_authority_.store(0U, std::memory_order_release);
+    latest_applied_mode_status_.reset();
     remote_authority_generation_ = 0U;
     remote_emergency_bank_ = 0.0;
     remote_bank_expiry_ = TimePoint{};
@@ -430,6 +467,8 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     remote_bank_expiry_ = TimePoint{};
     latest_transport_arrival_at_ = TimePoint{};
     remote_silence_expired_ = false;
+    latest_applied_mode_status_.reset();
+    applied_status_sequence_floor_ = 0U;
     transport_disconnected_ = false;
     statistics_ = Statistics{};
     if (mode_authority_owner_) {
@@ -453,6 +492,9 @@ StatusCode AFDMFCCCommandInterface::initialize() {
 }
 
 StatusCode AFDMFCCCommandInterface::shutdown() {
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        invalidateAppliedModeStatus();
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!initialized_) {
@@ -474,6 +516,7 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
         }
         active_authority_.store(0U, std::memory_order_release);
         initialized_ = false;
+        latest_applied_mode_status_.reset();
         emergency_bank_ = 0.0;
         emergency_bank_selected_at_ = TimePoint{};
         first_emergency_bank_sequence_ = 0U;
@@ -538,6 +581,8 @@ StatusCode AFDMFCCCommandInterface::claimModeAuthority(
             }
         }
         discardQueuedMessages();
+        latest_applied_mode_status_.reset();
+        applied_status_sequence_floor_ = 0U;
         authority_generation_ = next_generation;
         last_received_at_ = TimePoint{};
         mode_authority_owner_ = owner;
@@ -565,6 +610,7 @@ StatusCode AFDMFCCCommandInterface::releaseModeAuthority(
         if (status != StatusCode::OK) markTransportDisconnectedLocked();
     }
     discardQueuedMessages();
+    latest_applied_mode_status_.reset();
     emergency_bank_ = 0.0;
     emergency_bank_selected_at_ = TimePoint{};
     first_emergency_bank_sequence_ = 0U;
@@ -847,6 +893,167 @@ StatusCode AFDMFCCCommandInterface::peek(AFDMFCCCommandMessage& message) const {
 AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::getStatistics() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return statisticsLocked();
+}
+
+std::optional<AFDMFCCAppliedModeStatus>
+AFDMFCCCommandInterface::getLatestAppliedModeStatus() {
+    auto lock = lockForControl(mutex_, std::chrono::steady_clock::now() +
+        std::chrono::microseconds(100));
+    if (!lock.owns_lock()) return std::nullopt;
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
+        pollAppliedModeStatusLocked();
+    }
+    if (!initialized_ || transport_disconnected_ || !latest_applied_mode_status_) {
+        return std::nullopt;
+    }
+    const uint64_t current_authority = active_authority_.load(std::memory_order_acquire);
+    if (current_authority == 0U ||
+        latest_applied_mode_status_->authority_generation != current_authority) {
+        return std::nullopt;
+    }
+    const uint64_t now_us = timePointToMicroseconds(std::chrono::steady_clock::now());
+    const auto& status = *latest_applied_mode_status_;
+    if (appliedModeTimestampStatus(status.timestamp_us, now_us) != StatusCode::OK) {
+        return std::nullopt;
+    }
+    return status;
+}
+
+AFDMFCCAppliedModeStatus AFDMFCCCommandInterface::appliedModeStatusFromMessage(
+    const AFDMFCCCommandMessage& message, uint64_t authority) {
+    AFDMFCCAppliedModeStatus status;
+    status.authority_generation = authority;
+    status.command_sequence = message.sequence_number;
+    status.timestamp_us = message.timestamp_us;
+    status.active_mode = static_cast<AutopilotMode>(message.active_mode);
+    status.active_vertical_mode = static_cast<AutopilotMode>(message.active_vertical_mode);
+    status.active_lateral_mode = static_cast<AutopilotMode>(message.active_lateral_mode);
+    status.armed_vertical_mode = static_cast<AutopilotMode>(message.armed_vertical_mode);
+    status.armed_lateral_mode = static_cast<AutopilotMode>(message.armed_lateral_mode);
+    status.autopilot_engaged = (message.flags & FLAG_AUTOPILOT_ENGAGED) != 0U;
+    status.flight_director_active = (message.flags & FLAG_FLIGHT_DIRECTOR_ACTIVE) != 0U;
+    status.autothrottle_engaged = message.autothrottle_engaged;
+    status.mode_transition_in_progress = message.mode_transition_in_progress;
+    return status;
+}
+
+AFDMFCCCommandMessage AFDMFCCCommandInterface::appliedModeStatusMessage(
+    const AFDMFCCAppliedModeStatus& status) {
+    AFDMFCCCommandMessage message;
+    message.protocol_version = PROTOCOL_VERSION;
+    message.message_type = MESSAGE_TYPE_APPLIED_MODE_STATUS;
+    message.source_id = SOURCE_FCC;
+    message.destination_id = DESTINATION_AFDM;
+    message.sequence_number = status.command_sequence;
+    message.timestamp_us = status.timestamp_us;
+    message.active_mode = static_cast<uint32_t>(status.active_mode);
+    message.active_vertical_mode = static_cast<uint32_t>(status.active_vertical_mode);
+    message.active_lateral_mode = static_cast<uint32_t>(status.active_lateral_mode);
+    message.armed_vertical_mode = static_cast<uint32_t>(status.armed_vertical_mode);
+    message.armed_lateral_mode = static_cast<uint32_t>(status.armed_lateral_mode);
+    message.autothrottle_engaged = status.autothrottle_engaged;
+    message.mode_transition_in_progress = status.mode_transition_in_progress;
+    message.flags = FLAG_MODE_STATUS_VALID;
+    if (status.autopilot_engaged) message.flags |= FLAG_AUTOPILOT_ENGAGED;
+    if (status.flight_director_active) message.flags |= FLAG_FLIGHT_DIRECTOR_ACTIVE;
+    message.checksum = calculateChecksum(message);
+    return message;
+}
+
+StatusCode AFDMFCCCommandInterface::validateAppliedModeStatusMessage(
+    const AFDMFCCCommandMessage& message, uint64_t authority,
+    uint64_t now_us) const {
+    if (authority == 0U || message.protocol_version != PROTOCOL_VERSION ||
+        message.message_type != MESSAGE_TYPE_APPLIED_MODE_STATUS ||
+        message.source_id != SOURCE_FCC || message.destination_id != DESTINATION_AFDM ||
+        message.sequence_number == 0U || message.timestamp_us == 0U ||
+        (message.flags & ~KNOWN_FLAGS) != 0U ||
+        (message.flags & TARGET_VALIDITY_FLAGS) != 0U ||
+        (message.flags & FLAG_MODE_STATUS_VALID) == 0U ||
+        !hasValidModeAxes(message) || !isFiniteGuidanceCommands(message.guidance_commands) ||
+        message.guidance_commands.valid || message.target_altitude_ft != 0.0 ||
+        message.target_heading_deg != 0.0 || message.target_vertical_speed_fpm != 0.0 ||
+        message.target_airspeed_kts != 0.0 || message.approach_plan != FMSPlanVersion{} ||
+        message.checksum != calculateChecksum(message)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    return appliedModeTimestampStatus(message.timestamp_us, now_us);
+}
+
+StatusCode AFDMFCCCommandInterface::appliedModeTimestampStatus(
+    uint64_t timestamp_us, uint64_t now_us) const {
+    if (timestamp_us > now_us) return StatusCode::ERROR_TIMESTAMP_INVALID;
+    const auto max_age = std::min(config_.max_receive_silence, AFDMFCCAppliedModeStatus::MAX_AGE);
+    const auto max_age_us = static_cast<uint64_t>(max_age.count()) * 1000U;
+    return now_us - timestamp_us >= max_age_us
+        ? StatusCode::ERROR_DATA_STALE : StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::reportAppliedModeStatus(
+    const AFDMFCCAppliedModeStatus& status) {
+    const TimePoint deadline = std::chrono::steady_clock::now() +
+        std::chrono::microseconds(100);
+    auto lock = lockForControl(mutex_, deadline);
+    if (!lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
+    if (!initialized_ || transport_disconnected_) return StatusCode::ERROR_NOT_INITIALIZED;
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    const uint64_t current_authority = active_authority_.load(std::memory_order_acquire);
+    if (status.authority_generation == 0U ||
+        status.authority_generation != current_authority ||
+        (endpoint_role_ == EndpointRole::LOCAL_QUEUE &&
+         status.command_sequence > last_published_sequence_) ||
+        (endpoint_role_ == EndpointRole::FCC_RECEIVER &&
+         (remote_authority_generation_ != status.authority_generation || remote_silence_expired_)) ||
+        (endpoint_role_ == EndpointRole::LOCAL_QUEUE && mode_authority_owner_ == nullptr)) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    const AFDMFCCCommandMessage message = appliedModeStatusMessage(status);
+    const StatusCode validation_status = validateAppliedModeStatusMessage(
+        message, status.authority_generation, timePointToMicroseconds(std::chrono::steady_clock::now()));
+    if (validation_status != StatusCode::OK) return validation_status;
+    if (status.command_sequence <= applied_status_sequence_floor_) {
+        return StatusCode::ERROR_SEQUENCE_DUPLICATE;
+    }
+    if (endpoint_role_ == EndpointRole::FCC_RECEIVER) {
+        const StatusCode send_status = sendTransportFrame(
+            WIRE_APPLIED_MODE_STATUS, &message, status.authority_generation, 0U, 0U, 0.0);
+        if (send_status != StatusCode::OK) return send_status;
+    }
+    latest_applied_mode_status_ = status;
+    applied_status_sequence_floor_ = status.command_sequence;
+    return StatusCode::OK;
+}
+
+StatusCode AFDMFCCCommandInterface::invalidateAppliedModeStatus() {
+    const TimePoint deadline = std::chrono::steady_clock::now() +
+        std::chrono::microseconds(100);
+    auto lock = lockForControl(mutex_, deadline);
+    if (!lock.owns_lock()) return StatusCode::ERROR_TIMEOUT;
+    return invalidateAppliedModeStatusLocked();
+}
+
+StatusCode AFDMFCCCommandInterface::invalidateAppliedModeStatusLocked() {
+    if (!latest_applied_mode_status_) return StatusCode::OK;
+    const auto prior = *latest_applied_mode_status_;
+    if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    latest_applied_mode_status_.reset();
+    if (!initialized_ || transport_disconnected_) return StatusCode::ERROR_NOT_INITIALIZED;
+    if (endpoint_role_ == EndpointRole::LOCAL_QUEUE) return StatusCode::OK;
+
+    AFDMFCCCommandMessage message;
+    message.protocol_version = PROTOCOL_VERSION;
+    message.message_type = MESSAGE_TYPE_APPLIED_MODE_STATUS;
+    message.source_id = SOURCE_FCC;
+    message.destination_id = DESTINATION_AFDM;
+    message.sequence_number = prior.command_sequence;
+    message.timestamp_us = timePointToMicroseconds(std::chrono::steady_clock::now());
+    message.checksum = calculateChecksum(message);
+    return sendTransportFrame(WIRE_APPLIED_MODE_INVALIDATION, &message,
+                              prior.authority_generation, 0U, 0U, 0.0);
 }
 
 AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::statisticsLocked() const {
@@ -1209,8 +1416,14 @@ StatusCode AFDMFCCCommandInterface::sendTransportFrame(
     uint64_t bank_first_sequence,
     uint64_t bank_expiration_us,
     Degrees bank) {
-    if (endpoint_role_ != EndpointRole::DIRECTOR_PUBLISHER ||
-        transport_descriptor_ < 0 || transport_disconnected_) {
+    const bool director_frame = frame_type == WIRE_CLAIM || frame_type == WIRE_REVOKE ||
+                                frame_type == WIRE_COMMAND;
+    const bool fcc_frame = frame_type == WIRE_APPLIED_MODE_STATUS ||
+                           frame_type == WIRE_APPLIED_MODE_INVALIDATION;
+    if ((director_frame && endpoint_role_ != EndpointRole::DIRECTOR_PUBLISHER) ||
+        (fcc_frame && endpoint_role_ != EndpointRole::FCC_RECEIVER) ||
+        (!director_frame && !fcc_frame) || transport_descriptor_ < 0 ||
+        transport_disconnected_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
@@ -1238,39 +1451,12 @@ void AFDMFCCCommandInterface::pollTransportLocked() {
         return;
     }
 
-    const std::size_t poll_budget = MAX_WIRE_POLL_BUDGET;
-    for (std::size_t poll_index = 0U; poll_index < poll_budget; ++poll_index) {
-        std::array<uint8_t, WIRE_FRAME_SIZE> bytes{};
-        iovec vector{};
-        vector.iov_base = bytes.data();
-        vector.iov_len = bytes.size();
-        msghdr header{};
-        header.msg_iov = &vector;
-        header.msg_iovlen = 1U;
-        const ssize_t received = recvmsg(transport_descriptor_, &header, MSG_DONTWAIT);
-        if (received < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
-            markTransportDisconnectedLocked();
-            return;
-        }
-        if (received == 0) {
-            markTransportDisconnectedLocked();
-            return;
-        }
-        if (static_cast<std::size_t>(received) != bytes.size() ||
-            (header.msg_flags & MSG_TRUNC) != 0) {
-            ++statistics_.malformed_transport_frames;
-            ++statistics_.rejected_messages;
-            continue;
-        }
-
+    for (std::size_t poll_index = 0U; poll_index < MAX_WIRE_POLL_BUDGET; ++poll_index) {
         WireFrame frame;
-        if (!decodeWireFrame(bytes, frame)) {
-            ++statistics_.malformed_transport_frames;
-            ++statistics_.rejected_messages;
-            ++statistics_.checksum_failures;
-            continue;
-        }
+        const auto result = receiveWireFrame(transport_descriptor_, frame, statistics_);
+        if (result == FrameRead::DISCONNECTED) markTransportDisconnectedLocked();
+        if (result == FrameRead::REJECTED) continue;
+        if (result != FrameRead::RECEIVED) return;
 
         if (frame.type == WIRE_CLAIM) {
             if (frame.authority == 0U ||
@@ -1290,6 +1476,8 @@ void AFDMFCCCommandInterface::pollTransportLocked() {
             remote_bank_first_sequence_ = 0U;
             remote_bank_expiry_ = TimePoint{};
             latest_transport_arrival_at_ = std::chrono::steady_clock::now();
+            latest_applied_mode_status_.reset();
+            applied_status_sequence_floor_ = 0U;
             discardQueuedMessages();
             continue;
         }
@@ -1310,7 +1498,15 @@ void AFDMFCCCommandInterface::pollTransportLocked() {
             latest_transport_arrival_at_ = TimePoint{};
             last_received_at_ = TimePoint{};
             remote_silence_expired_ = false;
+            latest_applied_mode_status_.reset();
+            applied_status_sequence_floor_ = 0U;
             discardQueuedMessages();
+            continue;
+        }
+
+        if (frame.type != WIRE_COMMAND) {
+            ++statistics_.unauthorized_transport_frames;
+            ++statistics_.rejected_messages;
             continue;
         }
 
@@ -1391,6 +1587,95 @@ void AFDMFCCCommandInterface::pollTransportLocked() {
     }
 }
 
+void AFDMFCCCommandInterface::pollAppliedModeStatusLocked() {
+    if (endpoint_role_ != EndpointRole::DIRECTOR_PUBLISHER ||
+        transport_descriptor_ < 0 || transport_disconnected_) {
+        return;
+    }
+
+    for (std::size_t poll_index = 0U; poll_index < MAX_WIRE_POLL_BUDGET; ++poll_index) {
+        WireFrame frame;
+        const auto result = receiveWireFrame(transport_descriptor_, frame, statistics_);
+        if (result == FrameRead::DISCONNECTED) markTransportDisconnectedLocked();
+        if (result == FrameRead::REJECTED) {
+            latest_applied_mode_status_.reset();
+            continue;
+        }
+        if (result != FrameRead::RECEIVED) return;
+        if (frame.type != WIRE_APPLIED_MODE_STATUS &&
+            frame.type != WIRE_APPLIED_MODE_INVALIDATION) {
+            ++statistics_.unauthorized_transport_frames;
+            ++statistics_.rejected_messages;
+            continue;
+        }
+        if (frame.authority == 0U || frame.bank != 0.0 ||
+            frame.bank_first_sequence != 0U || frame.bank_expiration_us != 0U ||
+            !mode_authority_owner_ ||
+            frame.authority != authority_generation_ ||
+            active_authority_.load(std::memory_order_acquire) != frame.authority) {
+            ++statistics_.unauthorized_transport_frames;
+            ++statistics_.rejected_messages;
+            continue;
+        }
+
+        if (frame.type == WIRE_APPLIED_MODE_STATUS) {
+            const uint64_t now_us = timePointToMicroseconds(std::chrono::steady_clock::now());
+            const StatusCode validation_status = validateAppliedModeStatusMessage(
+                frame.message, frame.authority, now_us);
+            if (validation_status != StatusCode::OK) {
+                ++statistics_.rejected_messages;
+                recordValidationFailure(validation_status);
+                latest_applied_mode_status_.reset();
+                continue;
+            }
+            if (frame.message.sequence_number > last_published_sequence_ ||
+                frame.message.sequence_number <= applied_status_sequence_floor_ ||
+                (latest_applied_mode_status_ &&
+                 frame.message.timestamp_us < latest_applied_mode_status_->timestamp_us)) {
+                ++statistics_.sequence_duplicate_events;
+                ++statistics_.rejected_messages;
+                continue;
+            }
+            latest_applied_mode_status_ = appliedModeStatusFromMessage(
+                frame.message, frame.authority);
+            applied_status_sequence_floor_ = frame.message.sequence_number;
+            continue;
+        }
+
+        const AFDMFCCCommandMessage& message = frame.message;
+        const uint64_t now_us = timePointToMicroseconds(std::chrono::steady_clock::now());
+        const bool valid_invalidation =
+            message.protocol_version == PROTOCOL_VERSION &&
+            message.message_type == MESSAGE_TYPE_APPLIED_MODE_STATUS &&
+            message.source_id == SOURCE_FCC && message.destination_id == DESTINATION_AFDM &&
+            message.sequence_number != 0U && message.timestamp_us != 0U &&
+            message.active_mode == static_cast<uint32_t>(AutopilotMode::NONE) &&
+            message.active_vertical_mode == static_cast<uint32_t>(AutopilotMode::NONE) &&
+            message.active_lateral_mode == static_cast<uint32_t>(AutopilotMode::NONE) &&
+            message.armed_vertical_mode == static_cast<uint32_t>(AutopilotMode::NONE) &&
+            message.armed_lateral_mode == static_cast<uint32_t>(AutopilotMode::NONE) &&
+            !message.autothrottle_engaged && !message.mode_transition_in_progress &&
+            message.flags == 0U && message.checksum == calculateChecksum(message) &&
+            message.timestamp_us <= now_us &&
+            message.sequence_number <= last_published_sequence_;
+        if (!valid_invalidation) {
+            latest_applied_mode_status_.reset();
+            ++statistics_.rejected_messages;
+            ++statistics_.invalid_messages;
+            continue;
+        }
+        if (message.sequence_number < applied_status_sequence_floor_ ||
+            (latest_applied_mode_status_ &&
+             message.timestamp_us < latest_applied_mode_status_->timestamp_us)) {
+            ++statistics_.sequence_duplicate_events;
+            ++statistics_.rejected_messages;
+            continue;
+        }
+        applied_status_sequence_floor_ = message.sequence_number;
+        latest_applied_mode_status_.reset();
+    }
+}
+
 void AFDMFCCCommandInterface::markTransportDisconnectedLocked() {
     if (!transport_disconnected_) {
         ++statistics_.transport_disconnects;
@@ -1402,6 +1687,7 @@ void AFDMFCCCommandInterface::markTransportDisconnectedLocked() {
     remote_bank_first_sequence_ = 0U;
     remote_bank_expiry_ = TimePoint{};
     latest_transport_arrival_at_ = TimePoint{};
+    latest_applied_mode_status_.reset();
     discardQueuedMessages();
     if (transport_descriptor_ >= 0) {
         ::shutdown(transport_descriptor_, SHUT_RDWR);
@@ -1420,8 +1706,11 @@ void AFDMFCCCommandInterface::expireRemoteAuthorityLocked(TimePoint now) {
         ? latest_transport_arrival_at_ : last_received_at_;
     if (now - last_activity < config_.max_receive_silence) return;
 
+    const StatusCode invalidation_status = invalidateAppliedModeStatusLocked();
+    if (invalidation_status != StatusCode::OK) ++statistics_.rejected_messages;
     active_authority_.store(0U, std::memory_order_release);
     remote_silence_expired_ = true;
+    latest_applied_mode_status_.reset();
     remote_emergency_bank_ = 0.0;
     remote_bank_first_sequence_ = 0U;
     remote_bank_expiry_ = TimePoint{};

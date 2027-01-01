@@ -121,6 +121,9 @@ struct MCPState {
     std::atomic<AutopilotMode> lateral_mode{AutopilotMode::NONE};
     std::atomic<AutopilotMode> vertical_mode{AutopilotMode::NONE};
     std::atomic<bool> approach_armed{false};
+    std::atomic<bool> mode_status_valid{true};
+    std::atomic<bool> autopilot_engaged{false};
+    std::atomic<bool> flight_director_active{false};
     
     // Mode request flags (cleared after processing)
     std::atomic<bool> mode_change_requested{false};
@@ -153,10 +156,12 @@ public:
     void setSelectedCourse(uint16_t course, bool is_captain);
     
     // Get current MCP state
-    const MCPState& getState() const { return state_; }
+    const MCPState& getState() const { return displayed_state_; }
     
     // Process MCP inputs and update autopilot
     void update(double dt);
+    void update(double dt, const ap::AutopilotState& cockpit_state);
+    void updateCockpitState(const ap::AutopilotState& cockpit_state);
 
     bool enqueueModeRequest(const MCPModeRequest& request);
     
@@ -339,6 +344,7 @@ public:
      * @requirement PR-AFDM-03 Update within 0.5 seconds
      */
     ap::StatusCode updateButtonIllumination();
+    ap::StatusCode updateButtonIllumination(const ap::AutopilotState& cockpit_state);
 
     /**
      * @brief Set specific button lamp state
@@ -413,9 +419,13 @@ public:
     bool isLampTimingCompliant() const;
 
 private:
+    // Input handling retains the requested state. Display consumers receive
+    // the last valid state reported by the autopilot or FCC.
     MCPState state_;
+    MCPState displayed_state_;
     AutopilotFlightDirector* afd_{nullptr};
     ModeAnnunciationManager* annunciator_{nullptr};
+    bool fcc_confirmation_required_{false};
 
     // MCP hardware fault handler
     std::unique_ptr<MCPFaultHandler> fault_handler_;
@@ -485,6 +495,7 @@ private:
     
     // State synchronization
     void syncWithAutopilot();
+    void updateWithCockpitState(double dt, const ap::AutopilotState* cockpit_state);
     void notifyStateChange();
     
     // Timing compliance

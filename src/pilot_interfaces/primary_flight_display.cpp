@@ -64,10 +64,28 @@ void PrimaryFlightDisplay::setConfiguration(const PFDConfiguration& config) {
 }
 
 void PrimaryFlightDisplay::update(double dt) {
+    AutopilotState cockpit_state;
+    const AutopilotState* cockpit_state_ptr = nullptr;
+    if (afd_) {
+        cockpit_state = afd_->getCockpitState();
+        cockpit_state_ptr = &cockpit_state;
+    }
+    updateWithCockpitState(dt, cockpit_state_ptr);
+}
+
+void PrimaryFlightDisplay::update(
+    double dt, const AutopilotState& cockpit_state) {
+    updateWithCockpitState(dt, &cockpit_state);
+}
+
+void PrimaryFlightDisplay::updateWithCockpitState(
+    double dt, const AutopilotState* cockpit_state) {
     (void)dt;
     if (test_pattern_active_) {
         return; // Don't update data during test pattern
     }
+
+    updateModeData(cockpit_state);
     
     // Update different data groups at their specified rates
     if (shouldUpdate(last_primary_update_ms_, config_.primary_update_rate)) {
@@ -265,50 +283,11 @@ void PrimaryFlightDisplay::updatePrimaryData() {
 }
 
 void PrimaryFlightDisplay::updateSecondaryData() {
-    if (!afd_) return;
-    
     std::lock_guard<std::mutex> lock(data_mutex_);
     
     // Calculate trends
     display_data_.airspeed.speed_trend = calculateSpeedTrend();
     display_data_.altitude.altitude_trend = calculateAltitudeTrend();
-    
-    // Update autopilot data
-    const AutopilotState& ap_state = afd_->getCurrentState();
-    display_data_.autopilot.autopilot_engaged = ap_state.engaged;
-    display_data_.autopilot.flight_director_on = ap_state.flight_director_on;
-    display_data_.autopilot.lateral_mode = ap_state.lateral_mode;
-    display_data_.autopilot.vertical_mode = ap_state.vertical_mode;
-    display_data_.autopilot.armed_lateral_mode = ap_state.armed_lateral_mode;
-    display_data_.autopilot.armed_vertical_mode = ap_state.armed_vertical_mode;
-
-    display_data_.flight_director = {};
-    display_data_.flight_director.active_mode = ap_state.current_mode;
-    display_data_.flight_director.mode_generation = ap_state.mode_generation;
-    const ap::FlightDirectorCueSnapshot cue = afd_->getFlightDirectorCueSnapshot();
-    if (cue.fresh && cue.active_mode == ap_state.current_mode &&
-        cue.mode_generation == ap_state.mode_generation) {
-        display_data_.flight_director.pitch_valid = cue.pitch_valid;
-        display_data_.flight_director.roll_valid = cue.roll_valid;
-        display_data_.flight_director.valid = cue.pitch_valid || cue.roll_valid;
-        if (cue.pitch_valid) {
-            display_data_.flight_director.pitch_command_deg =
-                static_cast<float>(cue.pitch_command_deg);
-        }
-        if (cue.roll_valid) {
-            display_data_.flight_director.roll_command_deg =
-                static_cast<float>(cue.roll_command_deg);
-        }
-        display_data_.flight_director.guidance_timestamp_ms =
-            static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                cue.generated_at.time_since_epoch()).count());
-    }
-    
-    // Update bug values
-    display_data_.bugs.selected_speed = ap_state.selected_speed;
-    display_data_.bugs.selected_altitude = ap_state.selected_altitude;
-    display_data_.bugs.selected_heading = ap_state.selected_heading;
-    display_data_.bugs.selected_vertical_speed = ap_state.selected_vertical_speed;
     
     // Process navigation data
     processNavigationData();
@@ -321,6 +300,76 @@ void PrimaryFlightDisplay::updateSecondaryData() {
     
     display_data_.attitude.drift_angle = 
         display_data_.attitude.track - display_data_.attitude.heading;
+}
+
+void PrimaryFlightDisplay::updateModeData(
+    const AutopilotState* cockpit_state) {
+    ap::FlightDirectorCueSnapshot cue;
+    const bool cue_available = afd_ && cockpit_state &&
+        cockpit_state->mode_status_valid && cockpit_state->guidance_confirmed &&
+        cockpit_state->flight_director_on;
+    if (cue_available) {
+        cue = afd_->getFlightDirectorCueSnapshot();
+    }
+
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    display_data_.autopilot = {};
+    display_data_.autopilot.mode_status_valid = false;
+    display_data_.flight_director = {};
+    display_data_.bugs = {};
+
+    if (!cockpit_state) {
+        return;
+    }
+
+    display_data_.bugs.selected_speed =
+        static_cast<uint16_t>(cockpit_state->selected_speed);
+    display_data_.bugs.selected_altitude =
+        static_cast<uint32_t>(cockpit_state->selected_altitude);
+    display_data_.bugs.selected_heading =
+        static_cast<uint16_t>(cockpit_state->selected_heading);
+    display_data_.bugs.selected_vertical_speed =
+        static_cast<int16_t>(cockpit_state->selected_vertical_speed);
+
+    if (!cockpit_state->mode_status_valid) {
+        return;
+    }
+
+    display_data_.autopilot.mode_status_valid = true;
+    display_data_.autopilot.mode_status_timestamp = cockpit_state->mode_status_timestamp;
+    display_data_.autopilot.autopilot_engaged = cockpit_state->engaged;
+    display_data_.autopilot.flight_director_on =
+        cockpit_state->flight_director_on;
+    display_data_.autopilot.lateral_mode = cockpit_state->lateral_mode;
+    display_data_.autopilot.vertical_mode = cockpit_state->vertical_mode;
+    display_data_.autopilot.armed_lateral_mode =
+        cockpit_state->armed_lateral_mode;
+    display_data_.autopilot.armed_vertical_mode =
+        cockpit_state->armed_vertical_mode;
+
+    display_data_.flight_director.active_mode = cockpit_state->current_mode;
+    display_data_.flight_director.mode_generation =
+        cockpit_state->mode_generation;
+    if (!cue_available || !cue.fresh ||
+        cue.active_mode != cockpit_state->current_mode ||
+        cue.mode_generation != cockpit_state->mode_generation) {
+        return;
+    }
+
+    display_data_.flight_director.pitch_valid = cue.pitch_valid;
+    display_data_.flight_director.roll_valid = cue.roll_valid;
+    display_data_.flight_director.valid = cue.pitch_valid || cue.roll_valid;
+    if (cue.pitch_valid) {
+        display_data_.flight_director.pitch_command_deg =
+            static_cast<float>(cue.pitch_command_deg);
+    }
+    if (cue.roll_valid) {
+        display_data_.flight_director.roll_command_deg =
+            static_cast<float>(cue.roll_command_deg);
+    }
+    display_data_.flight_director.guidance_timestamp_ms =
+        static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            cue.generated_at.time_since_epoch()).count());
 }
 
 void PrimaryFlightDisplay::updateTextAnnunciations() {

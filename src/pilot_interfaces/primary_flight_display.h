@@ -161,6 +161,8 @@ struct PFDData {
         AutopilotMode vertical_mode;
         AutopilotMode armed_lateral_mode;
         AutopilotMode armed_vertical_mode;
+        bool mode_status_valid{true};
+        ap::TimePoint mode_status_timestamp{};
     } autopilot;
 
     struct {
@@ -211,6 +213,7 @@ public:
     
     // Update display data from systems
     void update(double dt);
+    void update(double dt, const AutopilotState& cockpit_state);
     
     // Get current display data
     const PFDData& getDisplayData() const { return display_data_; }
@@ -285,8 +288,10 @@ private:
     UpdateRateMonitor text_rate_monitor_;
     
     // Internal update methods
+    void updateWithCockpitState(double dt, const AutopilotState* cockpit_state);
     void updatePrimaryData();
     void updateSecondaryData();
+    void updateModeData(const AutopilotState* cockpit_state);
     void updateTextAnnunciations();
     void updateWarningsAndLimits();
     

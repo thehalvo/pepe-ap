@@ -111,15 +111,40 @@ StatusCode ModeAnnunciationManager::processAnnunciationTiming() {
 StatusCode ModeAnnunciationManager::requestModeAnnunciation(AutopilotMode mode, bool active, bool armed, 
                                                            AnnunciationPriority priority) {
     std::lock_guard<std::mutex> lock(mutex_);
-    
+    if (fcc_confirmation_required_) {
+        return StatusCode::ERROR_ACCESS_DENIED;
+    }
+    return requestModeAnnunciationUnlocked(mode, active, armed, priority,
+                                           std::chrono::steady_clock::now());
+}
+
+void ModeAnnunciationManager::synchronizeFCCModes(const AutopilotState& state) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // The panel, partition adapter and director can all request annunciations.
+    // Once bound, only a complete FCC observation can change these indications.
+    fcc_confirmation_required_ = true;
+    const auto observed_at = state.mode_status_timestamp != TimePoint{}
+        ? state.mode_status_timestamp : std::chrono::steady_clock::now();
+    for (const auto& entry : mode_configs_) {
+        const auto mode = entry.first;
+        const bool available = state.mode_status_valid && mode != AutopilotMode::NONE;
+        const bool active = available &&
+            (state.lateral_mode == mode || state.vertical_mode == mode);
+        const bool armed = available && !active &&
+            (state.armed_lateral_mode == mode || state.armed_vertical_mode == mode);
+        requestModeAnnunciationUnlocked(mode, active, armed, entry.second.priority, observed_at);
+    }
+}
+
+StatusCode ModeAnnunciationManager::requestModeAnnunciationUnlocked(
+    AutopilotMode mode, bool active, bool armed, AnnunciationPriority priority,
+    TimePoint current_time) {
     auto it = mode_annunciations_.find(mode);
     if (it == mode_annunciations_.end()) {
         return StatusCode::ERROR_INVALID_PARAMETER;
     }
     
     ModeAnnunciation& annunciation = it->second;
-    auto current_time = std::chrono::steady_clock::now();
-    
     // Check if this is a state change that requires annunciation update
     const bool was_active = annunciation.active;
     const bool was_armed = annunciation.armed;
@@ -620,17 +645,12 @@ void ModeAnnunciationManager::initializeDefaultConfigurations() {
 StatusCode ModeAnnunciationManager::processPendingUpdates() {
     // Note: No mutex lock here as this is called from methods that already have the lock
     
-    auto current_time = std::chrono::steady_clock::now();
     StatusCode result = StatusCode::OK;
     
     for (auto& pair : mode_annunciations_) {
         ModeAnnunciation& annunciation = pair.second;
         
         if (annunciation.annunciation_pending) {
-            // Calculate time since annunciation was requested
-            auto time_since_request = current_time - annunciation.annunciation_request_time;
-            double time_ms = std::chrono::duration<double, std::milli>(time_since_request).count();
-            
             // Get the maximum allowed time for this annunciation priority
             auto max_time = getPriorityTimeout(annunciation.priority);
             
@@ -639,7 +659,10 @@ StatusCode ModeAnnunciationManager::processPendingUpdates() {
             StatusCode display_result = updateDisplay(annunciation);
                 
                 if (display_result == StatusCode::OK) {
-                    // Display update successful
+                    // Include the actual delivery callbacks in the elapsed time.
+                    const auto current_time = std::chrono::steady_clock::now();
+                    const auto time_since_request = current_time - annunciation.annunciation_request_time;
+                    const double time_ms = std::chrono::duration<double, std::milli>(time_since_request).count();
                     annunciation.annunciation_display_time = current_time;
                     annunciation.actual_display_time_ms = time_ms;
                     annunciation.annunciation_pending = false;

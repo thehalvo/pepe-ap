@@ -436,6 +436,7 @@ public:
 
 private:
     friend class AutopilotFlightDirector;
+    StatusCode publishCockpitModeStatus(const AutopilotState& state);
     StatusCode executePartitioned(
         AFDPartitionType partition_type,
         const std::function<StatusCode()>& callback);

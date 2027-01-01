@@ -22,6 +22,25 @@ protected:
 
     std::unique_ptr<ModeStatusIntegrityValidator> validator_;
     ModeStatusIntegrityConfig config_;
+
+    ModeStatusMessage makeComparisonStatus() {
+        return validator_->createModeStatusMessage(
+            AutopilotMode::ALTITUDE_HOLD,
+            AutopilotMode::HEADING_HOLD,
+            AutopilotMode::DESCENT,
+            AutopilotMode::LNAV,
+            true,
+            true,
+            FlightPhase::CRUISE,
+            ModeStatusSourceSystem::AUTOPILOT_FLIGHT_DIRECTOR,
+            false,
+            false);
+    }
+
+    static uint64_t timestampFor(std::chrono::steady_clock::time_point time) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            time.time_since_epoch()).count());
+    }
 };
 
 // SR-AFDM-05: Basic CRC calculation tests
@@ -364,6 +383,188 @@ TEST_F(ModeStatusIntegrityValidatorTest, VerifyModeConsistencyFailsForEngagement
         ModeStatusSourceSystem::PRIMARY_FLIGHT_DISPLAY_1);
 
     EXPECT_EQ(StatusCode::ERROR_MODE_MISMATCH, validator_->verifyModeConsistency(source, display));
+}
+
+TEST_F(ModeStatusIntegrityValidatorTest, ShortDirectorFccDisagreementDoesNotLatch) {
+    const auto start = std::chrono::steady_clock::now();
+    ModeStatusMessage director = makeComparisonStatus();
+    ModeStatusMessage fcc = director;
+    director.timestamp_ms = timestampFor(start);
+    fcc.timestamp_ms = director.timestamp_ms;
+    fcc.active_vertical_mode = AutopilotMode::CLIMB;
+
+    const auto pending = validator_->compareDirectorAndFccStatus(director, fcc, start);
+    EXPECT_EQ(ModeStatusComparisonState::PENDING_DISCREPANCY, pending.state);
+    EXPECT_FALSE(pending.fault_latched);
+    EXPECT_FALSE(pending.fault_started);
+
+    fcc = director;
+    const auto recovered = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + std::chrono::milliseconds(200));
+    EXPECT_EQ(ModeStatusComparisonState::MATCH, recovered.state);
+    EXPECT_FALSE(recovered.fault_latched);
+    EXPECT_FALSE(validator_->isModeDiscrepancyLatched());
+}
+
+TEST_F(ModeStatusIntegrityValidatorTest, DirectorFccComparisonChecksModesAndEngagementFlags) {
+    const auto start = std::chrono::steady_clock::now();
+    const ModeStatusMessage director = makeComparisonStatus();
+    std::vector<ModeStatusMessage> mismatches;
+
+    auto fcc = director;
+    fcc.active_vertical_mode = AutopilotMode::CLIMB;
+    mismatches.push_back(fcc);
+    fcc = director;
+    fcc.active_lateral_mode = AutopilotMode::NAVIGATION;
+    mismatches.push_back(fcc);
+    fcc = director;
+    fcc.armed_vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    mismatches.push_back(fcc);
+    fcc = director;
+    fcc.armed_lateral_mode = AutopilotMode::HEADING_HOLD;
+    mismatches.push_back(fcc);
+    fcc = director;
+    fcc.autopilot_engaged = false;
+    mismatches.push_back(fcc);
+    fcc = director;
+    fcc.flight_director_active = false;
+    mismatches.push_back(fcc);
+    fcc = director;
+    fcc.autothrottle_engaged = true;
+    mismatches.push_back(fcc);
+    fcc = director;
+    fcc.mode_transition_in_progress = true;
+    mismatches.push_back(fcc);
+
+    for (auto mismatch : mismatches) {
+        validator_->resetModeStatusComparison();
+        ModeStatusMessage expected = director;
+        expected.timestamp_ms = timestampFor(start);
+        mismatch.timestamp_ms = expected.timestamp_ms;
+
+        const auto pending = validator_->compareDirectorAndFccStatus(expected, mismatch, start);
+        EXPECT_EQ(ModeStatusComparisonState::PENDING_DISCREPANCY, pending.state);
+        const auto latched = validator_->compareDirectorAndFccStatus(
+            expected, mismatch, start + MODE_STATUS_DISCREPANCY_DWELL);
+        EXPECT_EQ(ModeStatusComparisonState::DISCREPANCY_LATCHED, latched.state);
+        EXPECT_TRUE(latched.fault_latched);
+        EXPECT_TRUE(latched.fault_started);
+    }
+}
+
+TEST_F(ModeStatusIntegrityValidatorTest, PersistentDirectorFccDisagreementLatchesOnceAndRecovers) {
+    const auto start = std::chrono::steady_clock::now();
+    ModeStatusMessage director = makeComparisonStatus();
+    ModeStatusMessage fcc = director;
+    director.timestamp_ms = timestampFor(start);
+    fcc.timestamp_ms = director.timestamp_ms;
+    fcc.active_vertical_mode = AutopilotMode::CLIMB;
+
+    const auto pending = validator_->compareDirectorAndFccStatus(director, fcc, start);
+    EXPECT_EQ(ModeStatusComparisonState::PENDING_DISCREPANCY, pending.state);
+
+    const auto latched = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + MODE_STATUS_DISCREPANCY_DWELL);
+    EXPECT_EQ(ModeStatusComparisonState::DISCREPANCY_LATCHED, latched.state);
+    EXPECT_TRUE(latched.fault_started);
+    EXPECT_TRUE(validator_->isModeDiscrepancyLatched());
+    EXPECT_FALSE(validator_->isIntegrityHealthy());
+
+    const auto continuing = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + std::chrono::milliseconds(350));
+    EXPECT_EQ(ModeStatusComparisonState::DISCREPANCY_LATCHED, continuing.state);
+    EXPECT_TRUE(continuing.fault_latched);
+    EXPECT_FALSE(continuing.fault_started);
+
+    fcc = director;
+    const auto recovered = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + std::chrono::milliseconds(400));
+    EXPECT_EQ(ModeStatusComparisonState::RECOVERED, recovered.state);
+    EXPECT_TRUE(recovered.fault_recovered);
+    EXPECT_FALSE(recovered.fault_latched);
+    EXPECT_FALSE(validator_->isModeDiscrepancyLatched());
+    EXPECT_TRUE(validator_->isIntegrityHealthy());
+
+    const auto matching = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + std::chrono::milliseconds(450));
+    EXPECT_EQ(ModeStatusComparisonState::MATCH, matching.state);
+    EXPECT_FALSE(matching.fault_recovered);
+}
+
+TEST_F(ModeStatusIntegrityValidatorTest, UnavailableFccStatusIsDistinctAndDoesNotClearLatch) {
+    const auto start = std::chrono::steady_clock::now();
+    ModeStatusMessage director = makeComparisonStatus();
+    ModeStatusMessage fcc = director;
+    director.timestamp_ms = timestampFor(start);
+    fcc.timestamp_ms = director.timestamp_ms;
+    fcc.active_vertical_mode = AutopilotMode::CLIMB;
+
+    const auto no_fcc_status = validator_->compareDirectorAndFccStatus(
+        director, std::nullopt, start);
+    EXPECT_EQ(ModeStatusComparisonState::UNAVAILABLE, no_fcc_status.state);
+    EXPECT_FALSE(no_fcc_status.fault_latched);
+
+    ModeStatusMessage stale_fcc = fcc;
+    stale_fcc.timestamp_ms = timestampFor(start) - 501;
+    const auto stale_status = validator_->compareDirectorAndFccStatus(
+        director, stale_fcc, start);
+    EXPECT_EQ(ModeStatusComparisonState::UNAVAILABLE, stale_status.state);
+    EXPECT_FALSE(stale_status.fault_latched);
+
+    ModeStatusMessage invalid_fcc = fcc;
+    invalid_fcc.integrity_valid = false;
+    const auto invalid_status = validator_->compareDirectorAndFccStatus(
+        director, invalid_fcc, start);
+    EXPECT_EQ(ModeStatusComparisonState::UNAVAILABLE, invalid_status.state);
+    EXPECT_FALSE(invalid_status.fault_latched);
+
+    const auto first_pending = validator_->compareDirectorAndFccStatus(director, fcc, start);
+    ASSERT_EQ(ModeStatusComparisonState::PENDING_DISCREPANCY, first_pending.state);
+    const auto interrupted = validator_->compareDirectorAndFccStatus(
+        director, std::nullopt, start + std::chrono::milliseconds(100));
+    EXPECT_EQ(ModeStatusComparisonState::UNAVAILABLE, interrupted.state);
+    const auto restarted = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + std::chrono::milliseconds(200));
+    EXPECT_EQ(ModeStatusComparisonState::PENDING_DISCREPANCY, restarted.state);
+    const auto still_pending = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + std::chrono::milliseconds(400));
+    EXPECT_EQ(ModeStatusComparisonState::PENDING_DISCREPANCY, still_pending.state);
+    EXPECT_FALSE(still_pending.fault_latched);
+
+    validator_->resetModeStatusComparison();
+    validator_->compareDirectorAndFccStatus(director, fcc, start);
+    const auto latched = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + MODE_STATUS_DISCREPANCY_DWELL);
+    ASSERT_TRUE(latched.fault_latched);
+
+    const auto unavailable_while_latched = validator_->compareDirectorAndFccStatus(
+        director, std::nullopt, start + std::chrono::milliseconds(350));
+    EXPECT_EQ(ModeStatusComparisonState::UNAVAILABLE, unavailable_while_latched.state);
+    EXPECT_TRUE(unavailable_while_latched.fault_latched);
+    EXPECT_TRUE(validator_->isModeDiscrepancyLatched());
+
+    fcc = director;
+    const auto recovered = validator_->compareDirectorAndFccStatus(
+        director, fcc, start + std::chrono::milliseconds(400));
+    EXPECT_EQ(ModeStatusComparisonState::RECOVERED, recovered.state);
+}
+
+TEST_F(ModeStatusIntegrityValidatorTest, AuthorityResetClearsModeDiscrepancyLatch) {
+    const auto start = std::chrono::steady_clock::now();
+    ModeStatusMessage director = makeComparisonStatus();
+    ModeStatusMessage fcc = director;
+    director.timestamp_ms = timestampFor(start);
+    fcc.timestamp_ms = director.timestamp_ms;
+    fcc.active_vertical_mode = AutopilotMode::CLIMB;
+
+    validator_->compareDirectorAndFccStatus(director, fcc, start);
+    validator_->compareDirectorAndFccStatus(
+        director, fcc, start + MODE_STATUS_DISCREPANCY_DWELL);
+    ASSERT_TRUE(validator_->isModeDiscrepancyLatched());
+
+    validator_->resetModeStatusComparison();
+    EXPECT_FALSE(validator_->isModeDiscrepancyLatched());
+    EXPECT_TRUE(validator_->isIntegrityHealthy());
 }
 
 // Serialization and deserialization tests

@@ -275,6 +275,11 @@ struct AutopilotState {
     uint64_t mode_generation = 0U;
     std::optional<FMSPlanVersion> fms_plan_version;
     TimePoint approach_guidance_timestamp{};
+    // Display validity and time belong to the FCC observation, independent of selection.
+    bool mode_status_valid = true;
+    bool mode_discrepancy = false;
+    bool guidance_confirmed = true;
+    TimePoint mode_status_timestamp{};
 };
 
 struct FlightDirectorCueSnapshot {
@@ -1330,6 +1335,9 @@ public:
      */
     AutopilotState getCurrentState() const;
 
+    // Command generation uses getCurrentState. Cockpit consumers use the applied modes.
+    AutopilotState getCockpitState() const;
+
     FlightDirectorCueSnapshot getFlightDirectorCueSnapshot() const;
 
     ModeStatusIntegrityValidator* getModeStatusIntegrityValidator();
@@ -2291,6 +2299,8 @@ private:
      * @param new_mode New mode
      */
     void notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode);
+    void announceModeChange(AutopilotMode old_mode, AutopilotMode new_mode);
+    void cancelDirectorModeAlert();
 
     /**
      * @brief Update mode annunciations
@@ -2571,6 +2581,7 @@ private:
         ControlCommands& output_commands);
     bool modeTransitionInProgressUnlocked() const;
     AutopilotState getCurrentStateUnlocked() const;
+    void reconcileCockpitModesUnlocked(AutopilotState& state) const;
     StatusCode publishCommandToFCCUnlocked(
         const ControlCommands& commands, AutopilotMode active_mode, const AutopilotState& state);
     void recordFlightDirectorCueUnlocked(const ControlCommands& commands,
@@ -2670,6 +2681,12 @@ private:
     std::function<void(const FlightPhaseChangeEvent&)> flight_phase_change_callback_;
 
     std::shared_ptr<AFDMFCCCommandInterface> fcc_command_interface_;
+    // A lost binding must never turn a connected director into a standalone display.
+    bool fcc_confirmation_required_{false};
+    bool mode_selection_pending_publication_{false};
+    AutopilotMode announced_fcc_mode_{AutopilotMode::NONE};
+    uint64_t published_mode_generation_{0U};
+    uint64_t first_mode_sequence_{0U};
     bool fcc_communication_loss_recovery_pending_{false};
     uint64_t last_fcc_loss_authority_generation_{0U};
     uint64_t last_fcc_loss_epoch_{0U};
@@ -3003,6 +3020,12 @@ public:
     bool meetsDoTimingRequirements() const;
 
 private:
+    friend class AutopilotFlightDirector;
+    void synchronizeFCCModes(const AutopilotState& state);
+    StatusCode requestModeAnnunciationUnlocked(AutopilotMode mode, bool active, bool armed,
+                                                AnnunciationPriority priority, TimePoint requested_at);
+    bool fcc_confirmation_required_{false};
+
     /**
      * @brief Initialize default mode annunciation configurations
      */

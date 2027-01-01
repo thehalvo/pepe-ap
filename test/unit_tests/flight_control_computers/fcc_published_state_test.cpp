@@ -2071,6 +2071,89 @@ TEST_F(FCCPublishedStateTest, CriticalAoAMonitoringSurvivesRejectedFCCInputs) {
     EXPECT_TRUE(fep->isProtectionStateCurrentFor(*accepted));
 }
 
+TEST(FCCDisplayModesTest, InvalidEngagementClearsBothAxesWithoutHidingProtection) {
+    RecordProperty("requirements", "IR-AFDM-03 SR-AFDM-05 IR-FCC-04");
+    class DisplayBus final : public avionics::ARINC429Interface {
+    public:
+        DisplayBus() : ARINC429Interface(Config{}) {}
+        StatusCode transmitWord(const avionics::ARINC429Word& word) override {
+            if (word.getLabel() == static_cast<uint8_t>(DisplayStatusLabel::ACTIVE_LATERAL_MODE) ||
+                word.getLabel() == static_cast<uint8_t>(DisplayStatusLabel::ACTIVE_VERTICAL_MODE) ||
+                word.getLabel() == static_cast<uint8_t>(DisplayStatusLabel::ARMED_MODES)) {
+                modes.emplace(word.getLabel(), word);
+            }
+            return ARINC429Interface::transmitWord(word);
+        }
+        std::map<uint8_t, avionics::ARINC429Word> modes;
+    };
+
+    CockpitDisplayStatusInterface display;
+    DisplayStatusConfig config;
+    config.update_interval = 20ms;
+    ASSERT_EQ(display.initialize(config), StatusCode::OK);
+    auto bus = std::make_shared<DisplayBus>();
+    ASSERT_TRUE(bus->usesSimulationBackend());
+    ASSERT_EQ(bus->initialize(), StatusCode::OK);
+    display.setARINC429Interface(bus);
+    DisplayStatusData status;
+    status.data_valid = true;
+    status.health_status.status.bits.data_valid = 1;
+    status.health_status.status.bits.secondary_channel_ok = 1;
+    auto& engagement = status.engagement_status.status.bits;
+    engagement.ap_engaged = 1;
+    engagement.fd_active = 1;
+    engagement.stall_warning = 1;
+    engagement.data_valid = 1;
+    status.active_vertical_mode = AutopilotMode::ALTITUDE_HOLD;
+    status.active_lateral_mode = AutopilotMode::HEADING_HOLD;
+    status.armed_vertical_mode = AutopilotMode::VNAV;
+    status.armed_lateral_mode = AutopilotMode::LNAV;
+    ASSERT_EQ(display.updateStatusData(status), StatusCode::OK);
+    EXPECT_TRUE(CockpitDisplayStatusInterface::hasUsableModeStatus(display.getCurrentStatus()));
+
+    engagement.fcc_fault = 1;
+    ASSERT_EQ(display.updateStatusData(status), StatusCode::OK);
+    const auto cleared = display.getCurrentStatus();
+    EXPECT_TRUE(cleared.engagement_status.status.bits.stall_warning);
+    EXPECT_TRUE(cleared.health_status.status.bits.secondary_channel_ok);
+    EXPECT_FALSE(cleared.engagement_status.status.bits.ap_engaged);
+    EXPECT_FALSE(cleared.engagement_status.status.bits.fd_active);
+    EXPECT_FALSE(cleared.engagement_status.status.bits.data_valid);
+    EXPECT_EQ(cleared.active_vertical_mode, AutopilotMode::NONE);
+    EXPECT_EQ(cleared.active_lateral_mode, AutopilotMode::NONE);
+    EXPECT_EQ(cleared.armed_vertical_mode, AutopilotMode::NONE);
+    EXPECT_EQ(cleared.armed_lateral_mode, AutopilotMode::NONE);
+
+    ASSERT_EQ(display.start(), StatusCode::OK);
+    const auto deadline = std::chrono::steady_clock::now() + 500ms;
+    while (display.getMetrics().total_updates.load() == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_EQ(display.stop(), StatusCode::OK);
+    EXPECT_EQ(display.getMetrics().failed_transmissions.load(), 0U);
+    EXPECT_GT(display.getMetrics().successful_transmissions.load(), 0U);
+    ASSERT_EQ(bus->modes.size(), 3U);
+    for (const auto& entry : bus->modes) {
+        EXPECT_EQ(entry.second.getSSM(), static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+        EXPECT_EQ(entry.second.getData(), 0U);
+        EXPECT_TRUE(entry.second.validateParity());
+        EXPECT_FALSE(entry.second.isValid());
+    }
+    auto corrupted = bus->modes.begin()->second;
+    corrupted.raw_word ^= avionics::ARINC429Word::PARITY_MASK;
+    EXPECT_EQ(bus->transmitWord(corrupted), StatusCode::INVALID_PARAMETER);
+    auto nonempty = bus->modes.begin()->second;
+    nonempty.setData(1U);
+    nonempty.calculateParity();
+    EXPECT_EQ(bus->transmitWord(nonempty), StatusCode::INVALID_PARAMETER);
+    EXPECT_EQ(bus->shutdown(), StatusCode::OK);
+    engagement.fcc_fault = 0;
+    status.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(display.updateStatusData(status), StatusCode::OK);
+    EXPECT_EQ(display.getCurrentStatus().armed_lateral_mode, AutopilotMode::LNAV);
+}
+
 TEST_F(FCCPublishedStateTest, MissingPrimaryRetainsSecondaryIdentityAndSingleChannelControl) {
     RecordProperty("requirements", "FR-FCC-02 IR-FCC-05 SR-FCC-03 SR-FCC-05 FR-SIF-07 IR-SIF-04");
     FlightControlComputer fcc(config);

@@ -3,6 +3,7 @@
 #include "navigation_display.h"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <iomanip>
 #include <limits>
@@ -10,9 +11,50 @@
 
 namespace ap {
 
+namespace {
+
+template <typename DisplayAutopilotStatus>
+bool reconcileDisplayModeSnapshot(DisplayStatusData& status,
+                                  const DisplayAutopilotStatus& display_status,
+                                  bool status_is_configured) {
+    const auto observed_at = display_status.mode_status_timestamp;
+    const auto now = std::chrono::steady_clock::now();
+    if (observed_at != TimePoint{} &&
+        (observed_at < TimePoint{} || observed_at > now ||
+         now - observed_at >= AFDMFCCAppliedModeStatus::MAX_AGE)) {
+        return false;
+    }
+    if (!display_status.mode_status_valid ||
+        !areAutopilotModeAxesValid(
+            display_status.vertical_mode, display_status.lateral_mode,
+            display_status.armed_vertical_mode, display_status.armed_lateral_mode)) {
+        return false;
+    }
+    if (!status_is_configured) {
+        return true;
+    }
+    if (!CockpitDisplayStatusInterface::hasUsableModeStatus(status)) {
+        return false;
+    }
+    if (observed_at > status.timestamp) {
+        status.active_lateral_mode = display_status.lateral_mode;
+        status.active_vertical_mode = display_status.vertical_mode;
+        status.armed_lateral_mode = display_status.armed_lateral_mode;
+        status.armed_vertical_mode = display_status.armed_vertical_mode;
+        auto& engagement = status.engagement_status.status.bits;
+        engagement.ap_engaged = display_status.autopilot_engaged;
+        engagement.fd_active = display_status.flight_director_on;
+        return CockpitDisplayStatusInterface::hasUsableModeStatus(status);
+    }
+    return true;
+}
+
+}
+
 void ARINC664DisplayDriver::applyFCCChannelStatus(PFDAutopilotStatusPayload& payload,
                                                   const DisplayStatusData& status,
-                                                  bool engagement_requested) {
+                                                  bool status_is_authoritative,
+                                                  bool mode_status_confirmed) {
     const auto& health = status.health_status.status.bits;
     const auto& engagement = status.engagement_status.status.bits;
     payload.channel_status = 0U;
@@ -22,11 +64,35 @@ void ARINC664DisplayDriver::applyFCCChannelStatus(PFDAutopilotStatusPayload& pay
             (health.primary_channel_ok ? 0x01U : 0U) |
             (health.secondary_channel_ok ? 0x02U : 0U));
     }
-    const bool engagement_available = engagement.data_valid && payload.channel_status != 0U;
+    const bool mode_status_usable = mode_status_confirmed &&
+        (!status_is_authoritative ||
+         CockpitDisplayStatusInterface::hasUsableModeStatus(status));
+    payload.mode_status_valid = mode_status_usable ? 1U : 0U;
+    if (status_is_authoritative) {
+        if (mode_status_usable) {
+            payload.fd_active = engagement.fd_active ? 1U : 0U;
+            payload.lateral_mode = encodeMode(status.active_lateral_mode);
+            payload.vertical_mode = encodeMode(status.active_vertical_mode);
+            payload.armed_lateral_mode = encodeMode(status.armed_lateral_mode);
+            payload.armed_vertical_mode = encodeMode(status.armed_vertical_mode);
+        } else {
+            payload.fd_active = 0U;
+            payload.lateral_mode = 0U;
+            payload.vertical_mode = 0U;
+            payload.armed_lateral_mode = 0U;
+            payload.armed_vertical_mode = 0U;
+        }
+    } else if (!mode_status_usable) {
+        payload.fd_active = 0U;
+        payload.lateral_mode = 0U;
+        payload.vertical_mode = 0U;
+        payload.armed_lateral_mode = 0U;
+        payload.armed_vertical_mode = 0U;
+    }
+    const bool engagement_available = status_is_authoritative && mode_status_usable;
     payload.at_armed = engagement_available && engagement.at_armed;
     payload.at_engaged = engagement_available && engagement.at_engaged;
-    payload.ap_engaged =
-        engagement_available && engagement_requested && engagement.ap_engaged;
+    payload.ap_engaged = engagement_available && engagement.ap_engaged;
     const uint8_t mode_data[] = {
         payload.lateral_mode, payload.vertical_mode,
         payload.armed_lateral_mode, payload.armed_vertical_mode,
@@ -208,6 +274,7 @@ StatusCode ARINC664DisplayDriver::shutdown() {
 
     afdx_hal_.reset();
     setCockpitDisplayStatusInterface(nullptr);
+    status_interface_required_ = false;
 
     initialized_ = false;
     return StatusCode::SUCCESS;
@@ -274,6 +341,13 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     StatusCode overall_result = StatusCode::SUCCESS;
     std::vector<uint8_t> buffer;
 
+    const uint32_t current_time_ms = getCurrentTimeMs();
+    const auto status_interface = std::atomic_load(&status_interface_);
+    DisplayStatusData display_status = status_interface
+        ? status_interface->getCurrentStatus() : DisplayStatusData{};
+    const bool mode_status_usable = reconcileDisplayModeSnapshot(
+        display_status, pfd_data.autopilot, status_interface_required_.load());
+
     // Transmit attitude data
     PFDAttitudePayload attitude_payload{};
     attitude_payload.pitch_deg = pfd_data.attitude.pitch;
@@ -292,29 +366,40 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     }
 
     PFDFlightDirectorPayload flight_director_payload{};
-    const uint32_t current_time_ms = getCurrentTimeMs();
-    const uint32_t guidance_age_ms =
+    const uint32_t supplied_guidance_age_ms =
         pfd_data.flight_director.guidance_timestamp_ms == 0U
             ? std::numeric_limits<uint32_t>::max()
             : current_time_ms - pfd_data.flight_director.guidance_timestamp_ms;
+    const bool flight_director_active = status_interface
+        ? mode_status_usable && display_status.engagement_status.status.bits.fd_active
+        : pfd_data.autopilot.flight_director_on;
+    const AutopilotMode vertical_mode = status_interface
+        ? (mode_status_usable ? display_status.active_vertical_mode : AutopilotMode::NONE)
+        : pfd_data.autopilot.vertical_mode;
+    const AutopilotMode lateral_mode = status_interface
+        ? (mode_status_usable ? display_status.active_lateral_mode : AutopilotMode::NONE)
+        : pfd_data.autopilot.lateral_mode;
     const AutopilotMode active_mode = pfd_data.flight_director.active_mode;
     const AutopilotModeAxes active_axes = getAutopilotModeAxes(active_mode);
-    const bool pitch_mode_matches_status =
-        active_mode == pfd_data.autopilot.vertical_mode;
-    const bool roll_mode_matches_status =
-        active_mode == pfd_data.autopilot.lateral_mode;
+    const bool pitch_mode_matches_status = active_mode == vertical_mode;
+    const bool roll_mode_matches_status = active_mode == lateral_mode;
+    const bool flight_director_mode_usable = mode_status_usable &&
+        (!status_interface || (flight_director_active &&
+         (pitch_mode_matches_status || roll_mode_matches_status)));
+    const uint32_t guidance_age_ms = status_interface && !flight_director_mode_usable
+        ? std::numeric_limits<uint32_t>::max() : supplied_guidance_age_ms;
     const bool guidance_fresh =
         guidance_age_ms <= AutopilotFlightDirector::FLIGHT_DIRECTOR_CUE_MAX_AGE_MS;
     const bool pitch_valid = pfd_data.status.data_valid &&
         pfd_data.flight_director.valid &&
         pfd_data.flight_director.pitch_valid && active_axes.vertical &&
-        pfd_data.autopilot.flight_director_on && pitch_mode_matches_status &&
+        flight_director_active && flight_director_mode_usable && pitch_mode_matches_status &&
         guidance_fresh &&
         std::isfinite(pfd_data.flight_director.pitch_command_deg);
     const bool roll_valid = pfd_data.status.data_valid &&
         pfd_data.flight_director.valid &&
         pfd_data.flight_director.roll_valid && active_axes.lateral &&
-        pfd_data.autopilot.flight_director_on && roll_mode_matches_status &&
+        flight_director_active && flight_director_mode_usable && roll_mode_matches_status &&
         guidance_fresh &&
         std::isfinite(pfd_data.flight_director.roll_command_deg);
     if (pitch_valid) {
@@ -330,10 +415,12 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     if (pitch_valid || roll_valid) {
         flight_director_payload.validity_flags |= PFD_FD_GUIDANCE_VALID;
     }
-    flight_director_payload.active_mode = encodeMode(active_mode);
-    flight_director_payload.mode_generation = pfd_data.flight_director.mode_generation;
-    flight_director_payload.guidance_timestamp_ms =
-        pfd_data.flight_director.guidance_timestamp_ms;
+    flight_director_payload.active_mode = flight_director_mode_usable
+        ? encodeMode(active_mode) : 0U;
+    flight_director_payload.mode_generation = flight_director_mode_usable
+        ? pfd_data.flight_director.mode_generation : 0U;
+    flight_director_payload.guidance_timestamp_ms = flight_director_mode_usable
+        ? pfd_data.flight_director.guidance_timestamp_ms : 0U;
     flight_director_payload.guidance_age_ms = static_cast<uint16_t>(
         std::min(guidance_age_ms,
                  static_cast<uint32_t>(std::numeric_limits<uint16_t>::max())));
@@ -400,10 +487,8 @@ StatusCode ARINC664DisplayDriver::transmitPFDData(const pilot_interfaces::PFDDat
     ap_payload.vertical_mode = encodeMode(pfd_data.autopilot.vertical_mode);
     ap_payload.armed_lateral_mode = encodeMode(pfd_data.autopilot.armed_lateral_mode);
     ap_payload.armed_vertical_mode = encodeMode(pfd_data.autopilot.armed_vertical_mode);
-    const auto status_interface = std::atomic_load(&status_interface_);
-    const auto display_status = status_interface
-        ? status_interface->getCurrentStatus() : DisplayStatusData{};
-    applyFCCChannelStatus(ap_payload, display_status, pfd_data.autopilot.autopilot_engaged);
+    applyFCCChannelStatus(ap_payload, display_status, status_interface != nullptr,
+                          mode_status_usable);
     ap_payload.envelope_protection = pfd_data.warnings.envelope_protection_active ? 1 : 0;
     ap_payload.stall_warning = pfd_data.warnings.stall_warning ? 1 : 0;
     ap_payload.overspeed_warning = pfd_data.warnings.overspeed_warning ? 1 : 0;
@@ -441,6 +526,11 @@ StatusCode ARINC664DisplayDriver::transmitNDData(
 
     StatusCode overall_result = StatusCode::SUCCESS;
     std::vector<uint8_t> buffer;
+    const auto status_interface = std::atomic_load(&status_interface_);
+    DisplayStatusData display_status = status_interface
+        ? status_interface->getCurrentStatus() : DisplayStatusData{};
+    const bool mode_status_usable = reconcileDisplayModeSnapshot(
+        display_status, nd_data.autopilot, status_interface_required_.load());
 
     // Transmit aircraft position data
     struct NDPositionPayload {
@@ -467,6 +557,23 @@ StatusCode ARINC664DisplayDriver::transmitNDData(
     encodeMessage(DisplayMessageType::ND_AIRCRAFT_POSITION,
                   &position_payload, sizeof(position_payload), buffer);
     StatusCode result = transmitMessage(config_.port_config.nd_tx_port, buffer);
+    if (result != StatusCode::SUCCESS) {
+        overall_result = result;
+    }
+
+    NDAutopilotStatusPayload mode_payload{};
+    mode_payload.fd_active = nd_data.autopilot.flight_director_on ? 1U : 0U;
+    mode_payload.lateral_mode = encodeMode(nd_data.autopilot.lateral_mode);
+    mode_payload.vertical_mode = encodeMode(nd_data.autopilot.vertical_mode);
+    mode_payload.armed_lateral_mode = encodeMode(nd_data.autopilot.armed_lateral_mode);
+    mode_payload.armed_vertical_mode = encodeMode(nd_data.autopilot.armed_vertical_mode);
+    applyFCCChannelStatus(mode_payload, display_status, status_interface != nullptr,
+                          mode_status_usable);
+
+    buffer.clear();
+    encodeMessage(DisplayMessageType::ND_AUTOPILOT_STATUS,
+                  &mode_payload, sizeof(mode_payload), buffer);
+    result = transmitMessage(config_.port_config.nd_mode_status_tx_port, buffer);
     if (result != StatusCode::SUCCESS) {
         overall_result = result;
     }
@@ -504,7 +611,8 @@ StatusCode ARINC664DisplayDriver::transmitNDData(
         }
 
         buffer.clear();
-        size_t payload_size = 4 + (max_targets * 16);  // Header + targets
+        const size_t payload_size = offsetof(TrafficTargetPayload, targets) +
+            max_targets * sizeof(traffic_payload.targets[0]);
         encodeMessage(DisplayMessageType::ND_TRAFFIC,
                       &traffic_payload, payload_size, buffer);
         result = transmitMessage(config_.port_config.nd_tx_port, buffer);
@@ -532,18 +640,21 @@ StatusCode ARINC664DisplayDriver::transmitFCCStatus(const DisplayStatusData& sta
 
     std::lock_guard<std::mutex> lock(transmit_mutex_);
     auto start_time = std::chrono::steady_clock::now();
+    const auto status_interface = std::atomic_load(&status_interface_);
+    const DisplayStatusData accepted_status = status_interface
+        ? status_interface->getCurrentStatus()
+        : (status_interface_required_.load() ? DisplayStatusData{} : status);
 
     // Build autopilot status payload
     PFDAutopilotStatusPayload ap_payload{};
-    ap_payload.fd_active = status.engagement_status.status.bits.fd_active ? 1 : 0;
-    ap_payload.lateral_mode = encodeMode(status.active_lateral_mode);
-    ap_payload.vertical_mode = encodeMode(status.active_vertical_mode);
-    ap_payload.armed_lateral_mode = encodeMode(status.armed_lateral_mode);
-    ap_payload.armed_vertical_mode = encodeMode(status.armed_vertical_mode);
-    applyFCCChannelStatus(ap_payload, status, true);
-    ap_payload.envelope_protection = status.envelope_protection_active ? 1 : 0;
-    ap_payload.stall_warning = status.stall_warning_active ? 1 : 0;
-    ap_payload.overspeed_warning = status.overspeed_warning_active ? 1 : 0;
+    applyFCCChannelStatus(ap_payload, accepted_status, true,
+                          CockpitDisplayStatusInterface::hasUsableModeStatus(
+                              accepted_status));
+    const bool status_fresh = CockpitDisplayStatusInterface::isStatusFresh(accepted_status);
+    ap_payload.envelope_protection = status_fresh &&
+        accepted_status.envelope_protection_active ? 1 : 0;
+    ap_payload.stall_warning = status_fresh && accepted_status.stall_warning_active ? 1 : 0;
+    ap_payload.overspeed_warning = status_fresh && accepted_status.overspeed_warning_active ? 1 : 0;
 
     std::vector<uint8_t> buffer;
     encodeMessage(DisplayMessageType::PFD_AUTOPILOT_STATUS,
@@ -562,13 +673,21 @@ StatusCode ARINC664DisplayDriver::transmitFCCStatus(const DisplayStatusData& sta
         uint8_t reserved[2];
     } health_payload{};
 
-    health_payload.health_status_word = status.health_status.status.raw;
-    health_payload.cpu_utilization_pct = static_cast<float>(status.cpu_utilization);
-    health_payload.cycle_time_ms = static_cast<float>(status.last_cycle_time);
-    health_payload.io_latency_ms = static_cast<float>(status.input_output_latency);
-    health_payload.sequence_number = status.sequence_number;
-    health_payload.overall_healthy = status.health_status.status.bits.overall_healthy ? 1 : 0;
-    health_payload.timing_compliant = status.health_status.status.bits.timing_compliant ? 1 : 0;
+    const bool health_status_valid = status_fresh &&
+        accepted_status.health_status.status.bits.data_valid;
+    health_payload.health_status_word = health_status_valid
+        ? accepted_status.health_status.status.raw : 0U;
+    health_payload.cpu_utilization_pct = health_status_valid
+        ? static_cast<float>(accepted_status.cpu_utilization) : 0.0F;
+    health_payload.cycle_time_ms = health_status_valid
+        ? static_cast<float>(accepted_status.last_cycle_time) : 0.0F;
+    health_payload.io_latency_ms = health_status_valid
+        ? static_cast<float>(accepted_status.input_output_latency) : 0.0F;
+    health_payload.sequence_number = accepted_status.sequence_number;
+    health_payload.overall_healthy = health_status_valid &&
+        accepted_status.health_status.status.bits.overall_healthy ? 1 : 0;
+    health_payload.timing_compliant = health_status_valid &&
+        accepted_status.health_status.status.bits.timing_compliant ? 1 : 0;
 
     buffer.clear();
     encodeMessage(DisplayMessageType::SYSTEM_HEALTH,
@@ -967,6 +1086,8 @@ bool ARINC664DisplayDriver::unregisterTransmissionCallback(int callback_id) {
 
 void ARINC664DisplayDriver::setCockpitDisplayStatusInterface(
     std::shared_ptr<CockpitDisplayStatusInterface> interface) {
+    // A detached source cannot authorize a return to unconfirmed panel selections.
+    if (interface) status_interface_required_ = true;
     std::atomic_store(&status_interface_, std::move(interface));
 }
 
@@ -1023,6 +1144,19 @@ StatusCode ARINC664DisplayDriver::createVirtualLinks() {
     nd_vl.priority = 5;
 
     result = afdx_hal_->create_virtual_link(nd_vl);
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
+    autopilot::hal::VirtualLinkConfig nd_mode_vl{};
+    nd_mode_vl.vl_id = config_.vl_config.nd_mode_status_vl_id;
+    nd_mode_vl.bag_usec = config_.vl_config.bag_interval_us;
+    nd_mode_vl.max_frame_size = config_.vl_config.max_frame_size;
+    nd_mode_vl.skew_max_usec = config_.vl_config.max_skew_us;
+    nd_mode_vl.redundancy_enabled = config_.vl_config.redundancy_enabled;
+    nd_mode_vl.priority = 5;
+
+    result = afdx_hal_->create_virtual_link(nd_mode_vl);
     if (result != autopilot::hal::HALStatusCode::SUCCESS) {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
@@ -1163,6 +1297,19 @@ StatusCode ARINC664DisplayDriver::createPorts() {
         return StatusCode::ERROR_HARDWARE_FAILURE;
     }
 
+    autopilot::hal::AFDXPortConfig nd_mode_tx_port{};
+    nd_mode_tx_port.port_id = config_.port_config.nd_mode_status_tx_port;
+    nd_mode_tx_port.port_name = "ND_MODE_STATUS_TX";
+    nd_mode_tx_port.port_type = autopilot::hal::AFDXPortType::SAMPLING;
+    nd_mode_tx_port.max_message_size = config_.vl_config.max_frame_size;
+    nd_mode_tx_port.refresh_period_usec = config_.port_config.refresh_period_us;
+    nd_mode_tx_port.vl_ids = {config_.vl_config.nd_mode_status_vl_id};
+
+    result = afdx_hal_->create_port(nd_mode_tx_port);
+    if (result != autopilot::hal::HALStatusCode::SUCCESS) {
+        return StatusCode::ERROR_HARDWARE_FAILURE;
+    }
+
     // Create queuing port for annunciations (guaranteed delivery)
     autopilot::hal::AFDXPortConfig annunciation_port{};
     annunciation_port.port_id = config_.port_config.annunciation_tx_port;
@@ -1289,13 +1436,9 @@ void ARINC664DisplayDriver::serviceLoop() {
             sendHeartbeat();
         }
 
-        // If we have a status interface, transmit its data
-        const auto status_interface = std::atomic_load(&status_interface_);
-        if (status_interface && status_interface->isRunning()) {
-            DisplayStatusData status = status_interface->getCurrentStatus();
-            if (status.data_valid) {
-                transmitFCCStatus(status);
-            }
+        if (status_interface_required_.load()) {
+            // Read the current source once under the transmit lock, even on loss.
+            transmitFCCStatus({});
         }
 
         // Process incoming messages (CR-HW-01 deserialization)
@@ -1534,6 +1677,9 @@ uint8_t ARINC664DisplayDriver::encodeMode(AutopilotMode mode) {
         case AutopilotMode::VERTICAL_SPEED:     return 17;
         case AutopilotMode::FLIGHT_LEVEL_CHANGE: return 18;
         case AutopilotMode::NAVIGATION:         return 19;
+        case AutopilotMode::FPA:                return 20;
+        case AutopilotMode::IAS_MACH_HOLD:      return 21;
+        case AutopilotMode::SPEED:              return 22;
         default:                                return 0;
     }
 }
@@ -1560,6 +1706,9 @@ std::optional<AutopilotMode> ARINC664DisplayDriver::decodeModeCode(uint8_t mode_
         case 17: return AutopilotMode::VERTICAL_SPEED;
         case 18: return AutopilotMode::FLIGHT_LEVEL_CHANGE;
         case 19: return AutopilotMode::NAVIGATION;
+        case 20: return AutopilotMode::FPA;
+        case 21: return AutopilotMode::IAS_MACH_HOLD;
+        case 22: return AutopilotMode::SPEED;
         default: return std::nullopt;
     }
 }

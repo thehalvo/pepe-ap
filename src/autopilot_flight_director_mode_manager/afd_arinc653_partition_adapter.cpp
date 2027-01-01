@@ -1,5 +1,6 @@
 #include "afd_arinc653_partition_adapter.h"
 #include "certification.h"
+#include <cstddef>
 #include <iostream>
 #include <sstream>
 #include <iomanip>
@@ -555,26 +556,31 @@ StatusCode AFD_ARINC653_PartitionAdapter::executeModeTransitionPartitioned(
     return executePartitioned(AFDPartitionType::MODE_MANAGEMENT, [this, to_mode] {
         const auto result = afd_.engageMode(to_mode);
         if (result != StatusCode::OK || !isARINC653ModeEnabled()) return result;
-        const AutopilotState state = afd_.getCurrentState();
-        AFDModeStatusMessage status_msg{};
-        status_msg.current_mode = state.current_mode;
-        status_msg.active_lateral_mode = state.lateral_mode;
-        status_msg.active_vertical_mode = state.vertical_mode;
-        status_msg.armed_lateral_mode = state.armed_lateral_mode;
-        status_msg.armed_vertical_mode = state.armed_vertical_mode;
-        status_msg.armed_mode = state.armed_lateral_mode != AutopilotMode::NONE
-            ? state.armed_lateral_mode
-            : state.armed_vertical_mode;
-        status_msg.current_phase = state.current_flight_phase;
-        status_msg.autopilot_engaged = state.engaged;
-        status_msg.flight_director_active = state.fd_active;
-        status_msg.mode_transition_in_progress = state.mode_transition_in_progress;
-        status_msg.last_update = std::chrono::steady_clock::now();
-        status_msg.sequence_number = message_sequence_counter_++;
-        status_msg.checksum = calculateMessageChecksum(&status_msg, sizeof(status_msg) - sizeof(uint32_t));
-
-        return writeModeStatus(status_msg);
+        return publishCockpitModeStatus(afd_.getCockpitState());
     });
+}
+
+StatusCode AFD_ARINC653_PartitionAdapter::publishCockpitModeStatus(const AutopilotState& state) {
+    AFDModeStatusMessage status_msg{};
+    status_msg.current_mode = state.current_mode;
+    status_msg.active_lateral_mode = state.lateral_mode;
+    status_msg.active_vertical_mode = state.vertical_mode;
+    status_msg.armed_lateral_mode = state.armed_lateral_mode;
+    status_msg.armed_vertical_mode = state.armed_vertical_mode;
+    status_msg.armed_mode = state.armed_lateral_mode != AutopilotMode::NONE
+        ? state.armed_lateral_mode
+        : state.armed_vertical_mode;
+    status_msg.current_phase = state.current_flight_phase;
+    status_msg.autopilot_engaged = state.engaged;
+    status_msg.flight_director_active = state.fd_active;
+    status_msg.mode_transition_in_progress = state.mode_transition_in_progress;
+    if (state.mode_status_valid) {
+        status_msg.last_update = state.mode_status_timestamp != TimePoint{}
+            ? state.mode_status_timestamp : std::chrono::steady_clock::now();
+    }
+    status_msg.sequence_number = message_sequence_counter_++;
+    status_msg.checksum = calculateMessageChecksum(&status_msg, offsetof(AFDModeStatusMessage, checksum));
+    return writeModeStatus(status_msg);
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::executePilotOverridePartitioned(
@@ -725,20 +731,19 @@ StatusCode AFD_ARINC653_PartitionAdapter::writeModeStatus(const AFDModeStatusMes
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::readModeStatus(AFDModeStatusMessage& status, bool& validity) {
+    status = {};
+    validity = false;
     if (!isARINC653ModeEnabled()) {
-        validity = false;
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
     auto apex = getAPEXInterface(AFDPartitionType::MODE_MANAGEMENT);
     if (!apex) {
-        validity = false;
         return StatusCode::ERROR_NOT_FOUND;
     }
 
     auto it = port_handles_.find(AFDPartitionType::MODE_MANAGEMENT);
     if (it == port_handles_.end()) {
-        validity = false;
         return StatusCode::ERROR_NOT_FOUND;
     }
 
@@ -749,13 +754,21 @@ StatusCode AFD_ARINC653_PartitionAdapter::readModeStatus(AFDModeStatusMessage& s
         length,
         validity);
 
-    if (result == autopilot::arinc653::ErrorCode::NO_ERROR && validity) {
-        std::lock_guard<std::mutex> cert_lock(certification_mutex_);
-        certification_data_.inter_partition_messages_received++;
-        return StatusCode::OK;
+    const auto now = std::chrono::steady_clock::now();
+    validity = result == autopilot::arinc653::ErrorCode::NO_ERROR && validity &&
+        length == sizeof(status) && status.last_update != TimePoint{} && status.last_update <= now &&
+        now - status.last_update <= std::chrono::milliseconds(config_.message_validity_ms) &&
+        verifyMessageChecksum(&status, offsetof(AFDModeStatusMessage, checksum), status.checksum) &&
+        areAutopilotModeAxesValid(status.active_vertical_mode, status.active_lateral_mode,
+                                  status.armed_vertical_mode, status.armed_lateral_mode,
+                                  status.current_mode);
+    if (!validity) {
+        status = {};
+        return StatusCode::INVALID_DATA;
     }
-
-    return validity ? StatusCode::OK : StatusCode::INVALID_DATA;
+    std::lock_guard<std::mutex> cert_lock(certification_mutex_);
+    certification_data_.inter_partition_messages_received++;
+    return StatusCode::OK;
 }
 
 StatusCode AFD_ARINC653_PartitionAdapter::writeAircraftState(const AircraftStateMessage& state) {
@@ -1112,12 +1125,8 @@ bool AFD_ARINC653_PartitionAdapter::performCertificationTests() {
 
     // Test 2: Inter-partition communication
     if (isARINC653ModeEnabled()) {
-        AFDModeStatusMessage test_status;
-        test_status.current_mode = AutopilotMode::ALTITUDE_HOLD;
-        test_status.sequence_number = message_sequence_counter_++;
-        test_status.checksum = calculateMessageChecksum(&test_status, sizeof(test_status) - sizeof(uint32_t));
-
-        if (writeModeStatus(test_status) == StatusCode::OK) {
+        // A live sampling port must never broadcast a synthetic engagement.
+        if (publishCockpitModeStatus(afd_.getCockpitState()) == StatusCode::OK) {
             logCertificationEvent("PASS: Mode status sampling port write successful");
         } else {
             logCertificationEvent("FAIL: Mode status sampling port write failed");

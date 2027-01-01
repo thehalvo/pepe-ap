@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
+#include "afdm_fcc_command_interface.h"
 #include "arinc664_display_driver.h"
 #include "autopilot_flight_director.h"
 #include "cockpit_display_coordinator.h"
+#include "flight_control_computer.h"
 #include "hal/afdx_hal_interface.h"
 #include "pilot_interfaces/mode_control_panel.h"
 #include <chrono>
@@ -113,6 +115,78 @@ TEST_F(MCPModeInputTest, ButtonSelectionEngagesModeAndUsesSelectedHeading) {
         autopilot_->getModeTarget(ap::AutopilotMode::HEADING_HOLD), 274.0);
     EXPECT_EQ(panel_->getState().selected_heading.load(), 274);
     EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::HEADING_HOLD);
+}
+
+TEST_F(MCPModeInputTest, ConnectedPanelDisplaysOnlyFreshFCCModeStatus) {
+    RecordProperty("requirements", "PR-AFDM-03 IR-AFDM-03 SR-AFDM-04 SR-AFDM-05");
+
+    std::shared_ptr<ap::AFDMFCCCommandInterface> publisher;
+    std::shared_ptr<ap::AFDMFCCCommandInterface> receiver;
+    ASSERT_EQ(ap::AFDMFCCCommandInterface::createConnectedEndpoints(publisher, receiver),
+              ap::StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), ap::StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), ap::StatusCode::OK);
+
+    ap::FlightControlComputer fcc(ap::AircraftConfiguration{});
+    ASSERT_EQ(fcc.initialize(), ap::StatusCode::OK);
+    fcc.setAFDMCommandInterface(receiver);
+    ASSERT_EQ(autopilot_->setFCCCommandInterface(publisher), ap::StatusCode::OK);
+    ASSERT_EQ(panel_->initializeLampDriver(), ap::StatusCode::SUCCESS);
+
+    panel_->update(0.02);
+    EXPECT_FALSE(panel_->getState().mode_status_valid.load());
+    EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::NONE);
+    EXPECT_EQ(panel_->getState().vertical_mode.load(), ap::AutopilotMode::NONE);
+    ASSERT_EQ(panel_->updateButtonIllumination(), ap::StatusCode::SUCCESS);
+    EXPECT_EQ(panel_->getButtonLampState(pilot_interfaces::MCPButton::HDG_SEL).state,
+              pilot_interfaces::LampState::OFF);
+
+    panel_->setSelectedHeading(274);
+    panel_->onButtonPress(pilot_interfaces::MCPButton::HDG_SEL);
+    panel_->update(0.02);
+    ASSERT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::NONE);
+    EXPECT_EQ(panel_->getState().requested_mode.load(), ap::AutopilotMode::HEADING_HOLD);
+    EXPECT_FALSE(panel_->getState().mode_status_valid.load());
+
+    ap::ControlCommands commands;
+    commands.valid = true;
+    commands.pitch = 2.0;
+    commands.aileron = 0.1;
+    const auto requested_state = autopilot_->getCurrentState();
+    ASSERT_EQ(autopilot_->publishCommandToFCC(
+                  commands, requested_state.current_mode, requested_state),
+              ap::StatusCode::OK);
+    ASSERT_EQ(fcc.processAFDMCommandInterface(), ap::StatusCode::OK);
+    panel_->update(0.02);
+
+    EXPECT_TRUE(panel_->getState().mode_status_valid.load());
+    EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::HEADING_HOLD);
+    ASSERT_EQ(panel_->updateButtonIllumination(), ap::StatusCode::SUCCESS);
+    EXPECT_EQ(panel_->getButtonLampState(pilot_interfaces::MCPButton::HDG_SEL).state,
+              pilot_interfaces::LampState::ON_STEADY);
+
+    ASSERT_TRUE(fcc.triggerManualSafeState());
+    panel_->onButtonRelease(pilot_interfaces::MCPButton::HDG_SEL);
+    pilot_interfaces::MCPModeRequest unconfirmed_selection;
+    unconfirmed_selection.requested_mode = ap::AutopilotMode::ALTITUDE_HOLD;
+    unconfirmed_selection.target_type = pilot_interfaces::MCPModeTargetType::VERTICAL;
+    ASSERT_TRUE(panel_->enqueueModeRequest(unconfirmed_selection));
+    panel_->update(0.02);
+    EXPECT_EQ(autopilot_->getActiveMode(), ap::AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(panel_->getState().mode_status_valid.load());
+    EXPECT_EQ(panel_->getState().lateral_mode.load(), ap::AutopilotMode::NONE);
+    EXPECT_EQ(panel_->getState().vertical_mode.load(), ap::AutopilotMode::NONE);
+    ASSERT_EQ(panel_->updateButtonIllumination(), ap::StatusCode::SUCCESS);
+    EXPECT_EQ(panel_->getButtonLampState(pilot_interfaces::MCPButton::HDG_SEL).state,
+              pilot_interfaces::LampState::OFF);
+    EXPECT_EQ(panel_->getButtonLampState(pilot_interfaces::MCPButton::ALT_HOLD).state,
+              pilot_interfaces::LampState::OFF);
+
+    fcc.setAFDMCommandInterface(nullptr);
+    ASSERT_EQ(autopilot_->setFCCCommandInterface(nullptr), ap::StatusCode::OK);
+    EXPECT_EQ(publisher->shutdown(), ap::StatusCode::OK);
+    EXPECT_EQ(receiver->shutdown(), ap::StatusCode::OK);
 }
 
 TEST_F(MCPModeInputTest, PilotCanSelectModeAfterOverrideAndMCPResynchronization) {

@@ -360,6 +360,8 @@ struct FEPDetailedDisplayStatus {
  * transmitted to the cockpit display system at 10 Hz per IR-FCC-04.
  */
 struct DisplayStatusData {
+    void clearModeStatus() noexcept;
+
     // Autopilot status
     APEngagementStatus engagement_status;
     AutopilotMode active_lateral_mode = AutopilotMode::NONE;
@@ -622,6 +624,9 @@ public:
      * @return True when the snapshot is valid and no older than the status age limit
      */
     static bool isStatusFresh(const DisplayStatusData& status) noexcept;
+
+    // A live transport alone does not establish mode authority.
+    static bool hasUsableModeStatus(const DisplayStatusData& status) noexcept;
 
     /**
      * @brief Get the current status data

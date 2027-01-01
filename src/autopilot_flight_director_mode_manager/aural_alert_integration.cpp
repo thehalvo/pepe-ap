@@ -156,12 +156,25 @@ void AutopilotFlightDirector::configureDefaultModeAlerts() {
 }
 
 void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode) {
+    if (fcc_confirmation_required_) return;
+    announceModeChange(old_mode, new_mode);
+    if (annunciation_manager_) {
+        annunciation_manager_->requestModeAnnunciation(new_mode, true, false,
+            static_cast<AnnunciationPriority>(getAlertPriorityForMode(new_mode)));
+        annunciation_manager_->processAnnunciationTiming();
+    }
+}
+
+void AutopilotFlightDirector::cancelDirectorModeAlert() {
     if (aural_alert_system_ && !director_mode_alert_id_.empty()) {
         // Retire only the director request, including any queued repeat.
         aural_alert_system_->cancelAlert(director_mode_alert_id_);
         director_mode_alert_id_.clear();
     }
+}
 
+void AutopilotFlightDirector::announceModeChange(AutopilotMode old_mode, AutopilotMode new_mode) {
+    cancelDirectorModeAlert();
     const auto priority = getAlertPriorityForMode(new_mode);
     const bool disconnect = new_mode == AutopilotMode::NONE && old_mode != AutopilotMode::NONE;
     if (aural_alert_system_ && (new_mode != AutopilotMode::NONE || disconnect)) {
@@ -190,12 +203,6 @@ void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, Autopilot
             std::cerr << "Failed to queue aural alert for mode " << static_cast<int>(new_mode)
                       << " with status " << static_cast<int>(status) << std::endl;
         }
-    }
-
-    if (annunciation_manager_) {
-        annunciation_manager_->requestModeAnnunciation(new_mode, true, false,
-            static_cast<AnnunciationPriority>(priority));
-        annunciation_manager_->processAnnunciationTiming();
     }
 }
 

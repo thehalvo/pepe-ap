@@ -61,6 +61,12 @@ static bool isAirDataFailureStatus(const ARINC429Word& word) {
            word.validateParity();
 }
 
+// Cleared status words can be transmitted without becoming valid measurements.
+static bool isClearedStatus(const ARINC429Word& word) {
+    return word.getSSM() == static_cast<uint8_t>(ARINC429SSM::NO_COMPUTED_DATA) &&
+           word.getData() == 0U && word.validateParity();
+}
+
 double ARINC429Interface::PerformanceMetrics::getErrorRate() const {
     uint64_t total_words = words_transmitted.load() + words_received.load();
     uint64_t total_errors = parity_errors.load() + timeout_errors.load();
@@ -473,7 +479,7 @@ StatusCode ARINC429Interface::transmitWord(const ARINC429Word& word) {
         return StatusCode::NOT_INITIALIZED;
     }
     
-    if (!validateWord(word)) {
+    if (!validateWord(word) && !isClearedStatus(word)) {
         if (!hardware_->isSimulationBackend() || !isAirDataFailureStatus(word)) {
             updatePerformanceMetrics(false, true);
             return StatusCode::INVALID_PARAMETER;
@@ -807,7 +813,7 @@ void ARINC429Interface::processReceivedWord(const ARINC429Word& word) {
     metrics_.words_received.fetch_add(1);
     if (!validateWord(word)) {
         // Notify monitoring clients without queuing a measurement or refreshing its age.
-        if (isAirDataFailureStatus(word)) {
+        if (isAirDataFailureStatus(word) || isClearedStatus(word)) {
             std::lock_guard<std::mutex> lock(handler_mutex_);
             const auto entry = label_handlers_.find(word.getLabel());
             if (initialized_ && entry != label_handlers_.end() &&

@@ -123,6 +123,148 @@ protected:
 };
 
 TEST_F(CockpitSensorFailureAnnunciationTest,
+       BothDisplaysUseTheSameConfirmedModesAfterARejectedSelection) {
+    ap::AutopilotState observed;
+    observed.mode_status_valid = true;
+    observed.mode_discrepancy = true;
+    observed.guidance_confirmed = false;
+    observed.engaged = true;
+    observed.fd_active = true;
+    observed.flight_director_on = true;
+    observed.current_mode = ap::AutopilotMode::HEADING_HOLD;
+    observed.lateral_mode = ap::AutopilotMode::HEADING_HOLD;
+    observed.vertical_mode = ap::AutopilotMode::ALTITUDE_HOLD;
+    observed.armed_lateral_mode = ap::AutopilotMode::LNAV;
+    observed.armed_vertical_mode = ap::AutopilotMode::VNAV;
+    observed.mode_generation = 7;
+    observed.selected_speed = 240.0;
+    observed.selected_altitude = 12000.0;
+    observed.selected_heading = 270.0;
+    observed.selected_vertical_speed = 600.0;
+
+    auto* pfd = cockpit_.getPFD();
+    auto* nd = cockpit_.getND();
+    ASSERT_NE(pfd, nullptr);
+    ASSERT_NE(nd, nullptr);
+    pfd->update(0.02, observed);
+    nd->update(0.02, observed);
+
+    const auto& pfd_data = pfd->getDisplayData();
+    const auto& nd_data = nd->getDisplayData();
+    EXPECT_TRUE(pfd_data.autopilot.mode_status_valid);
+    EXPECT_TRUE(nd_data.autopilot.mode_status_valid);
+    EXPECT_EQ(pfd_data.autopilot.lateral_mode, observed.lateral_mode);
+    EXPECT_EQ(pfd_data.autopilot.vertical_mode, observed.vertical_mode);
+    EXPECT_EQ(pfd_data.autopilot.armed_lateral_mode,
+              observed.armed_lateral_mode);
+    EXPECT_EQ(pfd_data.autopilot.armed_vertical_mode,
+              observed.armed_vertical_mode);
+    EXPECT_EQ(nd_data.autopilot.lateral_mode, observed.lateral_mode);
+    EXPECT_EQ(nd_data.autopilot.vertical_mode, observed.vertical_mode);
+    EXPECT_EQ(nd_data.autopilot.armed_lateral_mode,
+              observed.armed_lateral_mode);
+    EXPECT_EQ(nd_data.autopilot.armed_vertical_mode,
+              observed.armed_vertical_mode);
+    EXPECT_EQ(pfd_data.bugs.selected_speed, 240U);
+    EXPECT_EQ(pfd_data.bugs.selected_altitude, 12000U);
+    EXPECT_EQ(pfd_data.bugs.selected_heading, 270U);
+    EXPECT_EQ(pfd_data.bugs.selected_vertical_speed, 600);
+    EXPECT_FALSE(pfd_data.flight_director.valid);
+    EXPECT_FALSE(pfd_data.flight_director.pitch_valid);
+    EXPECT_FALSE(pfd_data.flight_director.roll_valid);
+
+    const auto pfd_active = pfd->getActiveModeAnnunciations();
+    const auto nd_active = nd->getActiveModeAnnunciations();
+    const auto pfd_armed = pfd->getArmedModeAnnunciations();
+    const auto nd_armed = nd->getArmedModeAnnunciations();
+    EXPECT_NE(std::find(pfd_active.begin(), pfd_active.end(), "HDG"),
+              pfd_active.end());
+    EXPECT_NE(std::find(pfd_active.begin(), pfd_active.end(), "ALT"),
+              pfd_active.end());
+    EXPECT_NE(std::find(nd_active.begin(), nd_active.end(), "HDG"),
+              nd_active.end());
+    EXPECT_NE(std::find(nd_active.begin(), nd_active.end(), "ALT"),
+              nd_active.end());
+    EXPECT_NE(std::find(pfd_armed.begin(), pfd_armed.end(), "LNAV ARM"),
+              pfd_armed.end());
+    EXPECT_NE(std::find(pfd_armed.begin(), pfd_armed.end(), "VNAV ARM"),
+              pfd_armed.end());
+    EXPECT_NE(std::find(nd_armed.begin(), nd_armed.end(), "LNAV ARM"),
+              nd_armed.end());
+    EXPECT_NE(std::find(nd_armed.begin(), nd_armed.end(), "VNAV ARM"),
+              nd_armed.end());
+
+    observed.mode_status_valid = false;
+    pfd->update(0.02, observed);
+    nd->update(0.02, observed);
+    EXPECT_FALSE(pfd->getDisplayData().autopilot.mode_status_valid);
+    EXPECT_FALSE(nd->getDisplayData().autopilot.mode_status_valid);
+    EXPECT_EQ(pfd->getDisplayData().autopilot.lateral_mode,
+              ap::AutopilotMode::NONE);
+    EXPECT_EQ(pfd->getDisplayData().autopilot.vertical_mode,
+              ap::AutopilotMode::NONE);
+    EXPECT_EQ(pfd->getDisplayData().autopilot.armed_lateral_mode,
+              ap::AutopilotMode::NONE);
+    EXPECT_EQ(pfd->getDisplayData().autopilot.armed_vertical_mode,
+              ap::AutopilotMode::NONE);
+    EXPECT_EQ(nd->getDisplayData().autopilot.lateral_mode,
+              ap::AutopilotMode::NONE);
+    EXPECT_EQ(nd->getDisplayData().autopilot.vertical_mode,
+              ap::AutopilotMode::NONE);
+    EXPECT_TRUE(pfd->getActiveModeAnnunciations().empty());
+    EXPECT_TRUE(pfd->getArmedModeAnnunciations().empty());
+    EXPECT_TRUE(nd->getActiveModeAnnunciations().empty());
+    EXPECT_TRUE(nd->getArmedModeAnnunciations().empty());
+}
+
+TEST_F(CockpitSensorFailureAnnunciationTest,
+       DisengagementClearsModesAndMissingDirectorClearsThePayload) {
+    ap::AutopilotState observed;
+    observed.mode_status_valid = true;
+    observed.engaged = true;
+    observed.flight_director_on = true;
+    observed.fd_active = true;
+    observed.current_mode = ap::AutopilotMode::HEADING_HOLD;
+    observed.lateral_mode = ap::AutopilotMode::HEADING_HOLD;
+    observed.armed_vertical_mode = ap::AutopilotMode::VNAV;
+
+    auto* pfd = cockpit_.getPFD();
+    auto* nd = cockpit_.getND();
+    ASSERT_NE(pfd, nullptr);
+    ASSERT_NE(nd, nullptr);
+    pfd->update(0.02, observed);
+    nd->update(0.02, observed);
+
+    observed.engaged = false;
+    observed.flight_director_on = false;
+    observed.fd_active = false;
+    observed.current_mode = ap::AutopilotMode::NONE;
+    observed.lateral_mode = ap::AutopilotMode::NONE;
+    observed.armed_vertical_mode = ap::AutopilotMode::NONE;
+    pfd->update(0.02, observed);
+    nd->update(0.02, observed);
+    EXPECT_TRUE(pfd->getDisplayData().autopilot.mode_status_valid);
+    EXPECT_TRUE(nd->getDisplayData().autopilot.mode_status_valid);
+    EXPECT_FALSE(pfd->getDisplayData().autopilot.autopilot_engaged);
+    EXPECT_FALSE(pfd->getDisplayData().autopilot.flight_director_on);
+    EXPECT_FALSE(nd->getDisplayData().autopilot.autopilot_engaged);
+    EXPECT_FALSE(nd->getDisplayData().autopilot.flight_director_on);
+    EXPECT_TRUE(pfd->getActiveModeAnnunciations().empty());
+    EXPECT_TRUE(pfd->getArmedModeAnnunciations().empty());
+    EXPECT_TRUE(nd->getActiveModeAnnunciations().empty());
+    EXPECT_TRUE(nd->getArmedModeAnnunciations().empty());
+
+    pfd->update(0.02);
+    nd->update(0.02);
+    EXPECT_FALSE(pfd->getDisplayData().autopilot.mode_status_valid);
+    EXPECT_FALSE(nd->getDisplayData().autopilot.mode_status_valid);
+    EXPECT_TRUE(pfd->getActiveModeAnnunciations().empty());
+    EXPECT_TRUE(pfd->getArmedModeAnnunciations().empty());
+    EXPECT_TRUE(nd->getActiveModeAnnunciations().empty());
+    EXPECT_TRUE(nd->getArmedModeAnnunciations().empty());
+}
+
+TEST_F(CockpitSensorFailureAnnunciationTest,
        InvalidRedundantSourceAppearsOnCockpitAndClearsAfterRecovery) {
     publishSamples(false);
     cockpit_.update(0.02);

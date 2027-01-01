@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <iostream>
 #include <sstream>
 
 namespace ap {
@@ -22,6 +23,29 @@ DisplayStatusData unavailableDisplayStatus(TimePoint timestamp, uint32_t sequenc
     return status;
 }
 
+}
+
+void DisplayStatusData::clearModeStatus() noexcept {
+    // Retain independently valid health and protection indications.
+    auto& engagement = engagement_status.status.bits;
+    engagement.ap_engaged = 0;
+    engagement.fd_active = 0;
+    engagement.at_armed = 0;
+    engagement.at_engaged = 0;
+    engagement.ap_single_channel = 0;
+    engagement.ap_dual_channel = 0;
+    engagement.ap_land_mode = 0;
+    engagement.ap_go_around = 0;
+    engagement.lateral_mode_engaged = 0;
+    engagement.vertical_mode_engaged = 0;
+    engagement.mode_transition = 0;
+    engagement.data_valid = 0;
+    active_lateral_mode = AutopilotMode::NONE;
+    active_vertical_mode = AutopilotMode::NONE;
+    armed_lateral_mode = AutopilotMode::NONE;
+    armed_vertical_mode = AutopilotMode::NONE;
+    mode_integrity_code = 0;
+    mode_integrity_valid = false;
 }
 
 // DisplayStatusMetrics implementation
@@ -122,7 +146,11 @@ StatusCode CockpitDisplayStatusInterface::shutdown() {
         stop();
     }
 
-    initialized_ = false;
+    {
+        std::lock_guard<std::mutex> lock(status_mutex_);
+        initialized_ = false;
+        current_status_ = {};
+    }
     return StatusCode::SUCCESS;
 }
 
@@ -162,15 +190,17 @@ StatusCode CockpitDisplayStatusInterface::stop() {
 }
 
 StatusCode CockpitDisplayStatusInterface::updateStatusData(const DisplayStatusData& status_data) {
+    std::lock_guard<std::mutex> lock(status_mutex_);
     if (!initialized_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
-
-    std::lock_guard<std::mutex> lock(status_mutex_);
     const auto sequence = sequence_number_.fetch_add(1, std::memory_order_relaxed);
     if (isStatusFresh(status_data)) {
         current_status_ = status_data;
         current_status_.sequence_number = sequence;
+        if (!hasUsableModeStatus(current_status_)) {
+            current_status_.clearModeStatus();
+        }
     } else {
         current_status_ = unavailableDisplayStatus(std::chrono::steady_clock::now(), sequence);
     }
@@ -181,6 +211,15 @@ bool CockpitDisplayStatusInterface::isStatusFresh(const DisplayStatusData& statu
     const TimePoint now = std::chrono::steady_clock::now();
     return status.data_valid && status.timestamp > TimePoint{} &&
         now >= status.timestamp && now - status.timestamp <= maximum_status_age;
+}
+
+bool CockpitDisplayStatusInterface::hasUsableModeStatus(const DisplayStatusData& status) noexcept {
+    const auto& health = status.health_status.status.bits;
+    const auto& engagement = status.engagement_status.status.bits;
+    return isStatusFresh(status) && health.data_valid && engagement.data_valid &&
+        !engagement.fcc_fault && (health.primary_channel_ok || health.secondary_channel_ok) &&
+        areAutopilotModeAxesValid(status.active_vertical_mode, status.active_lateral_mode,
+                                  status.armed_vertical_mode, status.armed_lateral_mode);
 }
 
 DisplayStatusData CockpitDisplayStatusInterface::getCurrentStatus() const {
@@ -508,12 +547,21 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
         }
     }
 
-    // Transmit all status words
+    // SR AFDM 05. A cleared field during an outage is not a confirmed disengagement.
+    const bool modes_valid = hasUsableModeStatus(status);
+    const auto mode_word = [modes_valid](avionics::ARINC429Word word) {
+        if (!modes_valid) {
+            word.setData(0U);
+            word.setSSM(static_cast<uint8_t>(avionics::ARINC429SSM::NO_COMPUTED_DATA));
+            word.calculateParity();
+        }
+        return word;
+    };
     std::vector<avionics::ARINC429Word> words = {
         encodeEngagementStatus(status.engagement_status),
-        encodeMode(status.active_lateral_mode, DisplayStatusLabel::ACTIVE_LATERAL_MODE),
-        encodeMode(status.active_vertical_mode, DisplayStatusLabel::ACTIVE_VERTICAL_MODE),
-        encodeArmedModes(status.armed_lateral_mode, status.armed_vertical_mode),
+        mode_word(encodeMode(status.active_lateral_mode, DisplayStatusLabel::ACTIVE_LATERAL_MODE)),
+        mode_word(encodeMode(status.active_vertical_mode, DisplayStatusLabel::ACTIVE_VERTICAL_MODE)),
+        mode_word(encodeArmedModes(status.armed_lateral_mode, status.armed_vertical_mode)),
         encodeTargetAltitude(status.target_altitude),
         encodeTargetHeading(status.target_heading),
         encodeTargetSpeed(status.target_speed),
@@ -523,8 +571,8 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
 
     // Add mode integrity CRC words if enabled (SR-AFDM-05)
     if (config_.enable_mode_integrity_validation) {
-        words.push_back(encodeModeIntegrityCRCHigh(mode_integrity_code));
-        words.push_back(encodeModeIntegrityCRCLow(mode_integrity_code));
+        words.push_back(mode_word(encodeModeIntegrityCRCHigh(mode_integrity_code)));
+        words.push_back(mode_word(encodeModeIntegrityCRCLow(mode_integrity_code)));
     }
 
     // Add FEP detailed status words if enabled (IR-FEP-03)
@@ -541,6 +589,12 @@ StatusCode CockpitDisplayStatusInterface::transmitStatusWords(const DisplayStatu
     for (const auto& word : words) {
         auto result = arinc429->transmitWord(word);
         if (result != StatusCode::SUCCESS) {
+            if (all_success) {
+                std::cerr << "FCC display transmission failed for label "
+                          << static_cast<unsigned>(word.getLabel()) << ", SSM "
+                          << static_cast<unsigned>(word.getSSM()) << ", status "
+                          << static_cast<int>(result) << std::endl;
+            }
             all_success = false;
             overall_result = result;
         }

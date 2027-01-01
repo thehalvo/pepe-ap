@@ -1652,8 +1652,8 @@ StatusCode AutopilotFlightDirector::processInputsBody(
         timingValidator.recordPhase("flight_phase_processing_rejected");
     }
     
-    // Process annunciation timing with mode-specific requirements
-    if (sensor_state_valid) {
+    // FCC feedback can expire or be revoked while aircraft inputs are invalid.
+    if (sensor_state_valid || fcc_confirmation_required_) {
         auto annunciation_start = std::chrono::steady_clock::now();
         StatusCode annunciation_result = processPendingAnnunciations();
         auto annunciation_time = std::chrono::steady_clock::now() - annunciation_start;
@@ -2578,6 +2578,10 @@ bool AutopilotFlightDirector::isModeArmed(AutopilotMode mode) const {
 
 std::vector<ModeAnnunciation> AutopilotFlightDirector::getModeAnnunciations() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (fcc_confirmation_required_) {
+        AutopilotState modes;
+        reconcileCockpitModesUnlocked(modes);
+    }
     
     // Use the new annunciation manager if available for more accurate data
     if (annunciation_manager_) {
@@ -2853,6 +2857,7 @@ void AutopilotFlightDirector::setActiveModeUnlocked(
     active_mode_ = mode;
     if (!isApproachGuidanceMode(mode)) approach_capture_loss_pending_ = false;
     if (mode_changed) {
+        mode_selection_pending_publication_ = fcc_confirmation_required_;
         if (mode_transition_record_sequence_ < std::numeric_limits<uint64_t>::max()) {
             ++mode_transition_record_sequence_;
         }
@@ -3765,6 +3770,10 @@ StatusCode AutopilotFlightDirector::performTransition(
 
 void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool active, bool armed) {
     // Note: No mutex lock here as this is called from methods that already have the lock
+    if (fcc_confirmation_required_) {
+        mode_selection_pending_publication_ = true;
+        return;
+    }
     
     // Use the new annunciation manager if available
     if (annunciation_manager_) {
@@ -3890,10 +3899,27 @@ StatusCode AutopilotFlightDirector::processPendingModeRequests() {
 }
 
 StatusCode AutopilotFlightDirector::processPendingAnnunciations() {
+    StatusCode partition_result = StatusCode::OK;
+    if (fcc_confirmation_required_) {
+        AutopilotState modes;
+        modes.current_flight_phase = flight_phase_context_.current_phase;
+        reconcileCockpitModesUnlocked(modes);
+        if (arinc653_partitioning_required_ && arinc653_adapter_) {
+            partition_result = arinc653_adapter_->publishCockpitModeStatus(modes);
+        }
+        if (!modes.mode_status_valid) {
+            // Missing feedback is not proof of a disconnect.
+            cancelDirectorModeAlert();
+        } else if (modes.current_mode != announced_fcc_mode_) {
+            announceModeChange(announced_fcc_mode_, modes.current_mode);
+            announced_fcc_mode_ = modes.current_mode;
+        }
+    }
     // Both scheduled and direct callers must service actual display requests.
     // The scheduled mode manager can run before the first pilot input.
     StatusCode result = annunciation_manager_
         ? annunciation_manager_->processAnnunciationTiming() : StatusCode::OK;
+    if (result == StatusCode::OK) result = partition_result;
     const auto current_time = std::chrono::steady_clock::now();
     
     for (auto& pair : mode_annunciations_) {
@@ -4887,6 +4913,21 @@ StatusCode AutopilotFlightDirector::setFCCCommandInterface(
         }
     }
     fcc_command_interface_ = std::move(command_interface);
+    fcc_confirmation_required_ = true;
+    mode_selection_pending_publication_ = false;
+    first_mode_sequence_ = 0U;
+    announced_fcc_mode_ = AutopilotMode::NONE;
+    cancelDirectorModeAlert();
+    last_mode_status_message_.reset();
+    last_mode_status_integrity_status_ = StatusCode::ERROR_NOT_INITIALIZED;
+    if (mode_status_integrity_validator_) {
+        mode_status_integrity_validator_->resetModeStatusComparison();
+    }
+    if (annunciation_manager_) {
+        AutopilotState unavailable;
+        unavailable.mode_status_valid = false;
+        annunciation_manager_->synchronizeFCCModes(unavailable);
+    }
     fcc_communication_loss_recovery_pending_ = false;
     last_fcc_loss_authority_generation_ = 0U;
     last_fcc_loss_epoch_ = 0U;
@@ -4937,6 +4978,7 @@ StatusCode AutopilotFlightDirector::validateModeStatusIntegrityUnlocked(
 
     last_mode_status_message_ = message;
     last_mode_status_integrity_status_ = result;
+    if (result == StatusCode::OK) mode_selection_pending_publication_ = false;
     timing_metrics_["mode_status_integrity_validations"] += 1.0;
     if (result != StatusCode::OK) {
         timing_metrics_["mode_status_integrity_failures"] += 1.0;
@@ -5198,6 +5240,13 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
     }
     const auto published = fcc_command_interface_->publishFromModeAuthority(
         this, guidance, publication_mode, context);
+    if (published == StatusCode::OK && publication_mode == active_mode_ &&
+        (first_mode_sequence_ == 0U || published_mode_generation_ != mode_generation_)) {
+        // Only this director can publish while it owns the link. A prior selection
+        // of the same mode cannot confirm guidance from the new generation.
+        first_mode_sequence_ = fcc_command_interface_->getStatistics().last_published_sequence;
+        published_mode_generation_ = mode_generation_;
+    }
     if (published == StatusCode::OK && go_around && coupled_go_around_source_) {
         accepted_coupled_reference_ = go_around_reference_;
     }
@@ -7535,6 +7584,77 @@ StateMachineCertificationEvidence AutopilotFlightDirector::getFormalStateMachine
 AutopilotState AutopilotFlightDirector::getCurrentState() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return getCurrentStateUnlocked();
+}
+
+AutopilotState AutopilotFlightDirector::getCockpitState() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto state = getCurrentStateUnlocked();
+    if (fcc_confirmation_required_) reconcileCockpitModesUnlocked(state);
+    return state;
+}
+
+void AutopilotFlightDirector::reconcileCockpitModesUnlocked(AutopilotState& state) const {
+    // PR AFDM 03, IR AFDM 03, SR AFDM 04 and 05. Keep requested targets and
+    // the control state intact. A single FCC observation supplies both axes.
+    const auto applied = fcc_command_interface_
+        ? fcc_command_interface_->getLatestAppliedModeStatus() : std::nullopt;
+    state.mode_status_valid = applied.has_value();
+    state.current_mode = applied ? applied->active_mode : AutopilotMode::NONE;
+    state.lateral_mode = applied ? applied->active_lateral_mode : AutopilotMode::NONE;
+    state.vertical_mode = applied ? applied->active_vertical_mode : AutopilotMode::NONE;
+    state.armed_lateral_mode = applied ? applied->armed_lateral_mode : AutopilotMode::NONE;
+    state.armed_vertical_mode = applied ? applied->armed_vertical_mode : AutopilotMode::NONE;
+    state.engaged = applied && applied->autopilot_engaged;
+    state.fd_active = state.flight_director_on = applied && applied->flight_director_active;
+    state.at_active = applied && applied->autothrottle_engaged;
+    state.mode_transition_in_progress = applied && applied->mode_transition_in_progress;
+    state.guidance_confirmed = applied && state.fd_active && state.current_mode == active_mode_ &&
+        first_mode_sequence_ != 0U && published_mode_generation_ == mode_generation_ &&
+        applied->command_sequence >= first_mode_sequence_;
+
+    std::optional<ModeStatusMessage> confirmed;
+    if (applied) {
+        state.mode_status_timestamp = TimePoint(std::chrono::microseconds(applied->timestamp_us));
+        confirmed.emplace();
+        confirmed->active_vertical_mode = state.vertical_mode;
+        confirmed->active_lateral_mode = state.lateral_mode;
+        confirmed->armed_vertical_mode = state.armed_vertical_mode;
+        confirmed->armed_lateral_mode = state.armed_lateral_mode;
+        confirmed->autopilot_engaged = state.engaged;
+        confirmed->flight_director_active = state.fd_active;
+        confirmed->autothrottle_engaged = state.at_active;
+        confirmed->mode_transition_in_progress = state.mode_transition_in_progress;
+        confirmed->timestamp_ms = applied->timestamp_us / 1000U;
+        confirmed->integrity_valid = true;
+    }
+    if (mode_status_integrity_validator_) {
+        // A selection can be blocked before the next command reaches the transport.
+        // During a supervised handover the outgoing mode is still commanded.
+        auto requested = last_mode_status_message_;
+        if (mode_selection_pending_publication_ && !handover_state_.handover_in_progress) {
+            const auto axes = getAutopilotModeAxes(active_mode_);
+            requested.active_vertical_mode = axes.vertical ? active_mode_ : AutopilotMode::NONE;
+            requested.active_lateral_mode = axes.lateral ? active_mode_ : AutopilotMode::NONE;
+            requested.armed_vertical_mode = selectArmedMode(armed_modes_, active_mode_, false);
+            requested.armed_lateral_mode = selectArmedMode(armed_modes_, active_mode_, true);
+            requested.autopilot_engaged = active_mode_ != AutopilotMode::NONE;
+            requested.flight_director_active = requested.autopilot_engaged;
+            requested.mode_transition_in_progress =
+                requested.autopilot_engaged && modeTransitionInProgressUnlocked();
+            requested.timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            requested.integrity_valid = true;
+        }
+        const auto result = mode_status_integrity_validator_->compareDirectorAndFccStatus(
+            requested, confirmed);
+        state.mode_discrepancy = result.fault_latched;
+        if (result.fault_started) {
+            AP_LOG_WARNING(Subsystem::AUTOPILOT_DIRECTOR, "Director and FCC modes disagree");
+        } else if (result.fault_recovered) {
+            AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR, "Director and FCC modes agree");
+        }
+    }
+    if (annunciation_manager_) annunciation_manager_->synchronizeFCCModes(state);
 }
 
 bool AutopilotFlightDirector::modeTransitionInProgressUnlocked() const {

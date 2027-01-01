@@ -14,6 +14,8 @@ namespace pilot_interfaces {
 
 namespace {
 
+constexpr char MODE_INTEGRITY_SOURCE[] = "FCC_MODE_STATUS";
+
 struct ScopeExit {
     std::function<void()> action;
 
@@ -152,6 +154,8 @@ void CockpitDisplayCoordinator::initialize(
                         return onModeAnnunciation(annunciation, config);
                     });
         }
+    } else {
+        mcp_->initialize(nullptr, nullptr);
     }
 
     // Initialize PFD
@@ -336,9 +340,19 @@ void CockpitDisplayCoordinator::update(double dt) {
     uint32_t start_time = getCurrentTimeMs();
 
     // Update all display components
-    mcp_->update(dt);
-    pfd_->update(dt);
-    nd_->update(dt);
+    latest_cockpit_state_available_ = afd_ != nullptr;
+    if (latest_cockpit_state_available_) {
+        latest_cockpit_state_ = afd_->getCockpitState();
+    } else {
+        latest_cockpit_state_ = {};
+        latest_cockpit_state_.mode_status_valid = false;
+        latest_cockpit_state_.guidance_confirmed = false;
+        last_coordinated_mode_ = AutopilotMode::NONE;
+    }
+    mcp_->update(dt, latest_cockpit_state_);
+    updateModeIntegrityAlert();
+    pfd_->update(dt, latest_cockpit_state_);
+    nd_->update(dt, latest_cockpit_state_);
     updateSensorFailureAnnunciations();
 
     // Update MCP lamp driver if initialized
@@ -347,12 +361,13 @@ void CockpitDisplayCoordinator::update(double dt) {
 
         // Update button illumination based on autopilot state
         if (!mcp_->isLampTestActive()) {
-            mcp_->updateButtonIllumination();
+            mcp_->updateButtonIllumination(latest_cockpit_state_);
         }
     }
 
     // Coordinate displays
-    coordinateModeChanges();
+    coordinateModeChanges(latest_cockpit_state_available_
+        ? &latest_cockpit_state_ : nullptr);
     coordinateWarnings();
     coordinateAuralAlerts();
     if (aural_system_) {
@@ -733,7 +748,8 @@ std::vector<DisplayAlert> CockpitDisplayCoordinator::getActiveAlerts() const {
 }
 
 void CockpitDisplayCoordinator::queueAuralAlert(const std::string& callout, 
-                                               float volume, bool interrupt) {
+                                               float volume, bool interrupt,
+                                               bool mode_callout) {
     std::lock_guard<std::mutex> lock(aural_mutex_);
     
     AuralCommand command;
@@ -741,6 +757,7 @@ void CockpitDisplayCoordinator::queueAuralAlert(const std::string& callout,
     command.volume = std::min(1.0f, std::max(0.0f, volume));
     command.interrupt_current = interrupt;
     command.timestamp_ms = getCurrentTimeMs();
+    command.mode_callout = mode_callout;
     
     // Check if we should interrupt current playback
     if (interrupt && aural_playing_) {
@@ -884,20 +901,68 @@ void CockpitDisplayCoordinator::registerAlertCallback(AlertCallback callback) {
     alert_callbacks_.push_back(callback);
 }
 
-void CockpitDisplayCoordinator::coordinateModeChanges() {
-    if (!afd_ || !mcp_) return;
-    
-    const AutopilotState& ap_state = afd_->getCurrentState();
-    
-    // Check for mode changes
-    static AutopilotMode last_mode = AutopilotMode::NONE;
-    if (ap_state.current_mode != last_mode) {
-        // Queue mode change aural
-        std::string mode_callout = getModeName(ap_state.current_mode);
-        if (!mode_callout.empty()) {
-            queueAuralAlert(mode_callout, 0.8f, false);
+void CockpitDisplayCoordinator::updateModeIntegrityAlert() {
+    const char* message = nullptr;
+    if (latest_cockpit_state_available_) {
+        if (!latest_cockpit_state_.mode_status_valid) {
+            message = "FCC MODE STATUS UNAVAILABLE";
+        } else if (latest_cockpit_state_.mode_discrepancy) {
+            message = "FCC MODE DISAGREE";
         }
-        last_mode = ap_state.current_mode;
+    }
+
+    const auto is_mode_alert = [](const DisplayAlert& alert) {
+        return alert.source_id == MODE_INTEGRITY_SOURCE;
+    };
+    bool remove_previous = false;
+    {
+        std::lock_guard<std::mutex> lock(alerts_mutex_);
+        const auto previous = std::find_if(
+            active_alerts_.begin(), active_alerts_.end(), is_mode_alert);
+        if (previous != active_alerts_.end()) {
+            if (message && previous->message == message) return;
+            remove_previous = true;
+        }
+    }
+    if (remove_previous) removeAlertBySourceId(MODE_INTEGRITY_SOURCE);
+    if (!message) return;
+
+    addAlert(message, DisplayPriority::CAUTION, true, 0, MODE_INTEGRITY_SOURCE);
+    const auto alerts = getActiveAlerts();
+    const auto added = std::find_if(alerts.begin(), alerts.end(), is_mode_alert);
+    if (added != alerts.end()) publishWarningAnnunciation(*added, true);
+}
+
+void CockpitDisplayCoordinator::coordinateModeChanges(
+    const AutopilotState* cockpit_state) {
+    if (!mcp_ || !cockpit_state || !cockpit_state->mode_status_valid) {
+        std::lock_guard<std::mutex> lock(aural_mutex_);
+        aural_queue_.erase(
+            std::remove_if(aural_queue_.begin(), aural_queue_.end(),
+                [](const AuralCommand& command) {
+                    return command.mode_callout;
+                }),
+            aural_queue_.end());
+        last_coordinated_mode_ = AutopilotMode::NONE;
+        return;
+    }
+
+    if (cockpit_state->current_mode != last_coordinated_mode_) {
+        {
+            std::lock_guard<std::mutex> lock(aural_mutex_);
+            aural_queue_.erase(
+                std::remove_if(aural_queue_.begin(), aural_queue_.end(),
+                    [](const AuralCommand& command) {
+                        return command.mode_callout;
+                    }),
+                aural_queue_.end());
+        }
+        // Queue mode change aural
+        std::string mode_callout = getModeName(cockpit_state->current_mode);
+        if (!mode_callout.empty()) {
+            queueAuralAlert(mode_callout, 0.8f, false, true);
+        }
+        last_coordinated_mode_ = cockpit_state->current_mode;
     }
 }
 
@@ -1321,7 +1386,8 @@ void CockpitDisplayCoordinator::replayActiveWarningAnnunciations() {
         std::lock_guard<std::mutex> lock(alerts_mutex_);
         for (const auto& alert : active_alerts_) {
             if (alert.source_id.compare(0, 8, "WARNING:") == 0 ||
-                alert.source_id == "FEP_PROTECTION_ACTIVE") {
+                alert.source_id == "FEP_PROTECTION_ACTIVE" ||
+                alert.source_id == MODE_INTEGRITY_SOURCE) {
                 alerts.push_back(alert);
             }
         }
