@@ -52,7 +52,8 @@ struct HandoverValidationMetrics {
  * @brief Configuration for handover validation behavior
  */
 struct HandoverValidationConfig {
-    double max_attitude_deviation_deg = 5.0;      // Maximum allowed deviation per axis
+    static constexpr double MAX_ATTITUDE_DEVIATION_DEG = 5.0;
+    double max_attitude_deviation_deg = MAX_ATTITUDE_DEVIATION_DEG;
     double deviation_rate_limit_deg_per_s = 10.0; // Maximum rate of attitude change
     std::chrono::milliseconds sampling_interval{10}; // How often to sample attitude
     std::chrono::milliseconds max_handover_duration{3000}; // Maximum allowed handover time
@@ -113,12 +114,14 @@ public:
      * @param to_mode Target autopilot mode
      * @param baseline_attitude Aircraft attitude at handover start
      * @param flight_phase Current flight phase for adaptive constraints
+     * @param baseline_time Acquisition time of the baseline observation
      * @return Status code indicating success or failure
      */
     StatusCode startHandover(AutopilotMode from_mode,
                            AutopilotMode to_mode,
                            const Attitude& baseline_attitude,
-                           FlightPhase flight_phase = FlightPhase::CRUISE);
+                           FlightPhase flight_phase = FlightPhase::CRUISE,
+                           std::optional<TimePoint> baseline_time = std::nullopt);
 
     /**
      * @brief Update handover validation with current aircraft attitude
@@ -218,6 +221,8 @@ public:
      * @return Status code
      */
     StatusCode updateConfiguration(const HandoverValidationConfig& config);
+
+    std::chrono::milliseconds getMaxHandoverDuration() const;
 
     /**
      * @brief Reset all metrics (for testing/maintenance)

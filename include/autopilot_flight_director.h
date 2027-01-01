@@ -1653,7 +1653,6 @@ public:
      * @return Status code indicating final validation result
      */
     StatusCode completeHandoverValidation();
-    StatusCode completeHandoverValidationUnlocked();
 
     /**
      * @brief Get current handover validation state
@@ -2254,6 +2253,18 @@ private:
 
     bool isHandoverAttitudeUsableUnlocked(const Attitude& attitude) const;
     void updateStoredHandoverAttitudeUnlocked(const AircraftState& state);
+    StatusCode enforceHandoverDeadlineUnlocked();
+    StatusCode startHandoverValidationUnlocked(
+        AutopilotMode from_mode,
+        AutopilotMode to_mode,
+        const Attitude& baseline_attitude,
+        std::optional<TimePoint> transition_sample = std::nullopt);
+    StatusCode updateHandoverValidationUnlocked(const AircraftState& current_state);
+    StatusCode completeHandoverValidationUnlocked();
+    void cancelHandoverUnlocked(const char* reason);
+    void finishHandoverTrackingUnlocked(bool passed);
+    StatusCode superviseHandoverUnlocked(const AircraftState& state, bool advance_blend);
+    StatusCode failHandoverUnlocked();
     StatusCode rejectHandoverTransitionUnlocked(AutopilotMode rejected_mode,
                                                 AutopilotMode fallback_mode);
 
@@ -2555,8 +2566,10 @@ private:
      * @return Control commands for current autopilot mode
      */
     ControlCommands generateAutopilotCommands(const AircraftState& state, AutopilotMode mode);
-    ControlCommands generateControlCommandsUnlocked(
-        const AircraftState& state, const ControlCommands& pilot_input);
+    StatusCode generateControlCommandsUnlocked(
+        const AircraftState& state, const ControlCommands& pilot_input,
+        ControlCommands& output_commands);
+    bool modeTransitionInProgressUnlocked() const;
     AutopilotState getCurrentStateUnlocked() const;
     StatusCode publishCommandToFCCUnlocked(
         const ControlCommands& commands, AutopilotMode active_mode, const AutopilotState& state);
@@ -2590,6 +2603,7 @@ private:
     bool hasCurrentSensorValidationUnlocked() const;
     void queueScheduledPilotSampleUnlocked(const PilotInputSample& sample);
     StatusCode processPendingPilotOverrideSamplesUnlocked();
+    StatusCode processScheduledHandoverInterlocksUnlocked();
     StatusCode processScheduledPilotOverrideSampleUnlocked(const PilotInputSample& sample);
     void runScheduledModeManager();
     void runScheduledFlightDirector();
@@ -2721,6 +2735,9 @@ private:
     
     // Control law handover validation
     ControlLawHandoverState handover_state_;
+    bool handover_tracks_mode_transition_{false};
+    TimePoint handover_observation_time_{};
+    TimePoint handover_blend_time_{};
     
     // Flight envelope constraint validation
     EnvelopeConstraintValidation envelope_constraint_status_;

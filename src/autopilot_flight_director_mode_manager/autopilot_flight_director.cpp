@@ -943,6 +943,16 @@ StatusCode AutopilotFlightDirector::processScheduledPilotOverrideSampleUnlocked(
     return result;
 }
 
+StatusCode AutopilotFlightDirector::processScheduledHandoverInterlocksUnlocked() {
+    if (!handover_state_.handover_in_progress) return StatusCode::OK;
+    const auto pilot_result = processPendingPilotOverrideSamplesUnlocked();
+    if (pilot_result != StatusCode::OK) return pilot_result;
+    if (approach_capture_loss_pending_ && mode_reversion_manager_initialized_) {
+        return checkModeReversionUnlocked(collectAutomaticReversionFailures(scheduler_aircraft_state_));
+    }
+    return StatusCode::OK;
+}
+
 StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
     const AircraftState& state,
     const ControlCommands& pilot_input) {
@@ -958,9 +968,17 @@ StatusCode AutopilotFlightDirector::updateScheduledInputSnapshot(
                 pilot_input, std::chrono::steady_clock::now());
             scheduler_pilot_input_.commands.valid = true;
             queueScheduledPilotSampleUnlocked(scheduler_pilot_input_);
-            const auto result = acceptScheduledAircraftStateUnlocked(state);
-            if (result == StatusCode::OK) validateScheduledStateUnlocked();
-            return result;
+            const auto accepted = acceptScheduledAircraftStateUnlocked(state);
+            if (accepted != StatusCode::OK) {
+                return handover_state_.handover_in_progress ? failHandoverUnlocked() : accepted;
+            }
+            const auto validation = validateScheduledStateUnlocked();
+            // This ingress reports receipt separately from sensor approval.
+            if (!handover_state_.handover_in_progress) return accepted;
+            if (validation != StatusCode::OK) return failHandoverUnlocked();
+            const auto interlocks = processScheduledHandoverInterlocksUnlocked();
+            if (interlocks != StatusCode::OK) return interlocks;
+            return superviseHandoverUnlocked(scheduler_aircraft_state_, false);
         });
 }
 
@@ -973,7 +991,16 @@ StatusCode AutopilotFlightDirector::updateScheduledAircraftState(const AircraftS
             std::lock_guard<std::mutex> lock(mutex_);
             if (scheduler_state_source_) return StatusCode::ERROR_INVALID_STATE;
             const auto result = acceptScheduledAircraftStateUnlocked(state);
-            return result == StatusCode::OK ? validateScheduledStateUnlocked() : result;
+            if (result != StatusCode::OK) {
+                return handover_state_.handover_in_progress ? failHandoverUnlocked() : result;
+            }
+            const StatusCode validation = validateScheduledStateUnlocked();
+            if (validation != StatusCode::OK) {
+                return handover_state_.handover_in_progress ? failHandoverUnlocked() : validation;
+            }
+            const auto interlocks = processScheduledHandoverInterlocksUnlocked();
+            if (interlocks != StatusCode::OK) return interlocks;
+            return superviseHandoverUnlocked(scheduler_aircraft_state_, false);
         });
 }
 
@@ -1264,6 +1291,9 @@ StatusCode AutopilotFlightDirector::runScheduledModeManagerBody() {
         const bool has_armed_mode = std::any_of(
             armed_modes_.begin(), armed_modes_.end(),
             [](const auto& mode) { return mode.second; });
+        if (handover_state_.handover_in_progress) {
+            result = processPendingPilotOverrideSamplesUnlocked();
+        }
         if (!valid_state && active_mode_ != AutopilotMode::NONE) {
             if (mode_reversion_manager_ && mode_reversion_manager_initialized_) {
                 const auto start = std::chrono::steady_clock::now();
@@ -1289,9 +1319,15 @@ StatusCode AutopilotFlightDirector::runScheduledModeManagerBody() {
             }
         }
 
-        const StatusCode timing_result = processTimingEnforcementUnlocked();
+        if (result == StatusCode::OK && valid_state) {
+            result = superviseHandoverUnlocked(scheduler_aircraft_state_, false);
+        }
+
         if (result == StatusCode::OK) {
-            result = timing_result;
+            result = processTimingEnforcementUnlocked();
+        } else if (handover_state_.handover_in_progress) {
+            const auto deadline = enforceHandoverDeadlineUnlocked();
+            if (deadline != StatusCode::OK) result = deadline;
         }
     }
     if (result != StatusCode::OK) {
@@ -1318,20 +1354,22 @@ StatusCode AutopilotFlightDirector::runScheduledFlightDirectorBody() {
         const auto link = fcc_command_interface_;
         if (!link || !refreshScheduledState(lock) || link != fcc_command_interface_ ||
             validateScheduledStateUnlocked() != StatusCode::OK) {
+            if (handover_state_.handover_in_progress) return failHandoverUnlocked();
             recordFlightDirectorCueUnlocked(ControlCommands{}, false);
             return StatusCode::ERROR_INVALID_STATE;
         }
+        result = processScheduledHandoverInterlocksUnlocked();
+        if (result != StatusCode::OK) return result;
         const auto state = scheduler_aircraft_state_;
         const auto pilot = scheduler_pilot_input_.current(std::chrono::steady_clock::now());
-        const auto commands = generateControlCommandsUnlocked(state, pilot);
+        ControlCommands commands{};
+        result = generateControlCommandsUnlocked(state, pilot, commands);
+        if (result != StatusCode::OK) return result;
         const auto guidance = getCurrentStateUnlocked();
 
-        // Reading the FCC releases the director lock. Check any new publication
-        // independently and keep the original age limit for this calculation.
-        if ((scheduler_state_source_ &&
-             (!refreshScheduledState(lock) || link != fcc_command_interface_ ||
-              validateScheduledStateUnlocked() != StatusCode::OK)) ||
-            !sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) {
+        // The final FCC refresh happens before generation so the guidance and
+        // completion decision use the same accepted aircraft observation.
+        if (!sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state)) {
             recordFlightDirectorCueUnlocked(ControlCommands{}, false);
             return StatusCode::ERROR_INVALID_STATE;
         }
@@ -1364,8 +1402,16 @@ StatusCode AutopilotFlightDirector::runScheduledPilotInputProcessingBody() {
         if (scheduler_pending_pilot_input_count_ == 0U) return StatusCode::OK;
 
         // Takeover must remain available when the aircraft observation is missing.
-        if (refreshScheduledState(lock)) validateScheduledStateUnlocked();
+        const bool refreshed = refreshScheduledState(lock);
+        const bool valid_observation = refreshed &&
+            validateScheduledStateUnlocked() == StatusCode::OK;
         result = processPendingPilotOverrideSamplesUnlocked();
+        if (result == StatusCode::OK && handover_state_.handover_in_progress &&
+            !pilot_override_active_ && !approach_capture_loss_pending_) {
+            result = valid_observation
+                ? superviseHandoverUnlocked(scheduler_aircraft_state_, false)
+                : failHandoverUnlocked();
+        }
     }
     if (result != StatusCode::OK && result != StatusCode::ERROR_TIMEOUT) {
         AP_LOG_WARNING(
@@ -1389,12 +1435,18 @@ StatusCode AutopilotFlightDirector::runScheduledModeTransitionBody() {
     {
         std::unique_lock<std::mutex> lock(mutex_);
         if (!refreshScheduledState(lock) || validateScheduledStateUnlocked() != StatusCode::OK) {
-            return StatusCode::ERROR_INVALID_STATE;
+            return handover_state_.handover_in_progress
+                ? failHandoverUnlocked() : StatusCode::ERROR_INVALID_STATE;
         }
+        result = processScheduledHandoverInterlocksUnlocked();
+        if (result != StatusCode::OK) return result;
         const ControlCommands pilot_input =
             scheduler_pilot_input_.current(std::chrono::steady_clock::now());
         result = processFlightPhaseStateMachineUnlocked(
             scheduler_aircraft_state_, &pilot_input);
+        if (result == StatusCode::OK) {
+            result = superviseHandoverUnlocked(scheduler_aircraft_state_, false);
+        }
     }
 
     if (result != StatusCode::OK) {
@@ -1669,45 +1721,12 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     }
 
     if (!sensor_state_valid) {
+        if (handover_state_.handover_in_progress) return failHandoverUnlocked();
         return StatusCode::ERROR_INVALID_STATE;
     }
-    
-    // Update handover validation if in progress
-    if (handover_state_.handover_in_progress) {
-        const StatusCode handover_update_result = updateHandoverValidation(state);
-        if (handover_update_result != StatusCode::OK) {
-            std::cerr << "WARNING: Handover validation failed during processing" << std::endl;
-            const StatusCode handover_completion_result =
-                completeHandoverValidationUnlocked();
-            if (handover_completion_result != StatusCode::OK) {
-                return handover_completion_result;
-            }
-            return handover_update_result;
-        }
-        if (active_mode_ == handover_state_.to_mode &&
-            isHandoverAttitudeUsableUnlocked(state.attitude) && mode_transition_handler_) {
-            const auto transition = mode_transition_handler_->getTransitionState();
-            const bool blend_required = mode_transition_handler_->requiresSmoothTransition(
-                handover_state_.from_mode, handover_state_.to_mode);
-            const bool matching_blend = blend_required &&
-                transition.from_mode == handover_state_.from_mode &&
-                transition.to_mode == handover_state_.to_mode;
-            if (matching_blend && transition.limits_exceeded) {
-                handover_state_.validation_passed = false;
-                if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-                    handover_validator_->abortHandover("Transition attitude or rate limit exceeded");
-                }
-                return completeHandoverValidationUnlocked();
-            }
-            if (!blend_required ||
-                (matching_blend && !transition.in_transition && transition.progress >= 1.0)) {
-                const auto completion = completeHandoverValidationUnlocked();
-                if (completion != StatusCode::OK) {
-                    return completion;
-                }
-            }
-        }
-    }
+
+    const auto supervision = superviseHandoverUnlocked(state, false);
+    if (supervision != StatusCode::OK) return supervision;
     timingValidator.recordPhase("handover_validation_update_complete");
     
     return timing_result == StatusCode::ERROR_TIMEOUT ? timing_result : StatusCode::OK;
@@ -2304,12 +2323,16 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
     // The baseline must come from the same observation as the interlocks.
     if (mode != AutopilotMode::NONE) {
         if (!sensor_input_validator_->isSampleCurrent(current_state) ||
+            (active_mode_ != AutopilotMode::NONE &&
+             !isHandoverAttitudeUsableUnlocked(current_state.attitude)) ||
             (isApproachGuidanceMode(mode) && !refreshApproachCaptureUnlocked())) {
             return StatusCode::ERROR_INVALID_STATE;
         }
+        if (active_mode_ == mode && handover_tracks_mode_transition_) {
+            return superviseHandoverUnlocked(current_state, false);
+        }
         updateStoredHandoverAttitudeUnlocked(current_state);
     }
-    const Attitude pre_transition_attitude = handover_state_.current_attitude;
     const char* reason = "Requested mode engagement";
     switch (source) {
         case EngagementSource::REVERSION:
@@ -2361,52 +2384,12 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
         }
     }
 
-    // Immediate post-transition attitude validation (within 100ms of transition)
-    auto post_transition_check_start = std::chrono::steady_clock::now();
+    // A mode without a blend still requires a checked handover before publication.
     if (handover_state_.handover_in_progress) {
-        // Calculate immediate attitude deviations
-        double pitch_deviation = std::abs(handover_state_.current_attitude.pitch - pre_transition_attitude.pitch);
-        double roll_deviation = std::abs(handover_state_.current_attitude.roll - pre_transition_attitude.roll);
-        double yaw_deviation = std::abs(handover_state_.current_attitude.yaw - pre_transition_attitude.yaw);
-        
-        // Handle yaw wrap-around
-        if (yaw_deviation > 180.0) {
-            yaw_deviation = 360.0 - yaw_deviation;
-        }
-        
-        // Check immediate transition compliance with ±5° requirement
-        const double IMMEDIATE_ATTITUDE_LIMIT = 5.0;
-        if (pitch_deviation > IMMEDIATE_ATTITUDE_LIMIT || 
-            roll_deviation > IMMEDIATE_ATTITUDE_LIMIT || 
-            yaw_deviation > IMMEDIATE_ATTITUDE_LIMIT) {
-            
-            std::cerr << "CRITICAL: Immediate attitude change limit exceeded during mode transition:" << std::endl;
-            std::cerr << "  - Pitch deviation: " << pitch_deviation << "° (limit: ±" << IMMEDIATE_ATTITUDE_LIMIT << "°)" << std::endl;
-            std::cerr << "  - Roll deviation: " << roll_deviation << "° (limit: ±" << IMMEDIATE_ATTITUDE_LIMIT << "°)" << std::endl;
-            std::cerr << "  - Yaw deviation: " << yaw_deviation << "° (limit: ±" << IMMEDIATE_ATTITUDE_LIMIT << "°)" << std::endl;
-            
-            // Record attitude violation metrics
-            timing_metrics_["immediate_pitch_deviation_deg"] = pitch_deviation;
-            timing_metrics_["immediate_roll_deviation_deg"] = roll_deviation;
-            timing_metrics_["immediate_yaw_deviation_deg"] = yaw_deviation;
-            timing_metrics_["attitude_violations_count"] = timing_metrics_.count("attitude_violations_count") ? timing_metrics_["attitude_violations_count"] + 1 : 1;
-            
-            // This is a critical safety violation - consider returning error
-            if (pitch_deviation > 10.0 || roll_deviation > 10.0) {
-                std::cerr << "SEVERE: Attitude deviation >10° detected - potential control law handover failure" << std::endl;
-                return StatusCode::ERROR_TIMING_VIOLATION;
-            }
-        }
-        
-        // Record successful attitude compliance
-        timing_metrics_["max_safe_pitch_deviation_deg"] = std::max(timing_metrics_.count("max_safe_pitch_deviation_deg") ? timing_metrics_["max_safe_pitch_deviation_deg"] : 0.0, pitch_deviation);
-        timing_metrics_["max_safe_roll_deviation_deg"] = std::max(timing_metrics_.count("max_safe_roll_deviation_deg") ? timing_metrics_["max_safe_roll_deviation_deg"] : 0.0, roll_deviation);
-        timing_metrics_["max_safe_yaw_deviation_deg"] = std::max(timing_metrics_.count("max_safe_yaw_deviation_deg") ? timing_metrics_["max_safe_yaw_deviation_deg"] : 0.0, yaw_deviation);
+        const auto supervision = superviseHandoverUnlocked(current_state, false);
+        if (supervision != StatusCode::OK) return supervision;
     }
-    
-    auto post_transition_check_time = std::chrono::steady_clock::now() - post_transition_check_start;
-    timing_metrics_["post_transition_validation_time_ms"] = std::chrono::duration<double, std::milli>(post_transition_check_time).count();
-    
+
     // Calculate engagement timing
     auto engagement_time = std::chrono::steady_clock::now() - engagement_start_time;
     double engagementTimeMs = std::chrono::duration<double, std::milli>(engagement_time).count();
@@ -2851,16 +2834,7 @@ void AutopilotFlightDirector::setActiveModeUnlocked(
     }
     if (mode == AutopilotMode::NONE) {
         pending_mode_request_ = {};
-        if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
-            mode_transition_handler_->abortTransition("Autopilot disengaged");
-        }
-        if (handover_state_.handover_in_progress) {
-            if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-                handover_validator_->abortHandover("Autopilot disengaged");
-            }
-            handover_state_.handover_in_progress = false;
-            handover_state_.validation_passed = false;
-        }
+        cancelHandoverUnlocked("Autopilot disengaged");
     }
     if (active_mode_ == AutopilotMode::DESCENT && mode != active_mode_ && fcc_command_interface_) {
         fcc_command_interface_->selectEmergencyBank(this, 0.0);
@@ -3708,79 +3682,62 @@ StatusCode AutopilotFlightDirector::performTransition(
     // Note: No mutex lock here as this is called from methods that already have the lock
 
     const AutopilotMode previous_mode = active_mode_;
+    if (to_mode == previous_mode) {
+        return StatusCode::OK;
+    }
+
     const StatusCode fms_status = configureFMSMode(to_mode);
     if (fms_status != StatusCode::OK) {
         return fms_status;
     }
+
+    // A provisional selection never held FCC authority. A replacement must
+    // still blend from the last authorized mode and use it for rollback.
+    const auto source_mode = fcc_command_interface_ && handover_tracks_mode_transition_
+        ? handover_state_.from_mode : previous_mode;
+    cancelHandoverUnlocked("Superseded by a new mode transition");
     
     // Store the previous mode for notification
     ScopedModeTransitionWCETMeasurement transition_measurement(
         previous_mode, to_mode, __FUNCTION__);
 
-    if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
-        mode_transition_handler_->abortTransition("A new mode transition was requested");
+    const auto rollback_start = [this, previous_mode, source_mode](StatusCode failure) {
+        cancelHandoverUnlocked("Mode transition could not start");
+        if (previous_mode != source_mode) {
+            disengageAllUnlocked("Replacement handover could not start");
+            return failure;
+        }
+        const auto restored = configureFMSMode(previous_mode);
+        if (restored == StatusCode::OK) return failure;
+        disengageAllUnlocked("Transition rollback after FMS restoration failure");
+        return restored;
+    };
+
+    if (source_mode != AutopilotMode::NONE && to_mode != AutopilotMode::NONE && source_mode != to_mode) {
+        if (!mode_transition_handler_) return rollback_start(StatusCode::ERROR_INVALID_STATE);
+
+        const auto baseline = scheduler_aircraft_state_.attitude;
+        if (mode_transition_handler_->requiresSmoothTransition(source_mode, to_mode)) {
+            // Reserve time for request processing, publication and FCC receipt.
+            constexpr auto authority_budget = TimingConstraints::MODE_ENGAGEMENT_TIMEOUT -
+                2 * TimingConstraints::FLIGHT_DIRECTOR_PERIOD - TimingConstraints::PILOT_INPUT_PERIOD;
+            static_assert(authority_budget.count() > 0);
+            const auto blend = mode_transition_handler_->startTransition(
+                source_mode, to_mode, baseline,
+                fcc_command_interface_ ? authority_budget : TimingConstraints::HANDOVER_TIMEOUT);
+            if (blend != StatusCode::OK) return rollback_start(blend);
+        }
+
+        const auto validation = startHandoverValidationUnlocked(
+            source_mode, to_mode, baseline, scheduler_aircraft_state_.timestamp);
+        if (validation != StatusCode::OK) return rollback_start(validation);
     }
 
-    if (handover_state_.handover_in_progress) {
-        if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-            handover_validator_->abortHandover("A new mode transition was requested");
-        }
-        handover_state_.handover_in_progress = false;
-    }
-    
-    // Start mode transition handler if available
-    if (mode_transition_handler_ && previous_mode != AutopilotMode::NONE &&
-        to_mode != AutopilotMode::NONE &&
-        mode_transition_handler_->requiresSmoothTransition(previous_mode, to_mode)) {
-        // Get current aircraft state from latest sensor data (this would be passed in in a real system)
-        // For now, use the current attitude from handover state if available
-        Attitude current_attitude = handover_state_.current_attitude;
-        
-        // Start transition with explicit limits validation
-        StatusCode transition_result = mode_transition_handler_->startTransition(
-            previous_mode, to_mode, current_attitude);
-        
-        if (transition_result != StatusCode::OK) {
-            std::cerr << "WARNING: Failed to start mode transition: " << static_cast<int>(transition_result) << std::endl;
-            // For critical modes like GO_AROUND, continue anyway
-            if (to_mode != AutopilotMode::GO_AROUND) {
-                return transition_result;
-            }
-        }
-    }
-    
-    // Start handover validation if transitioning between active modes
-    if (previous_mode != AutopilotMode::NONE && to_mode != AutopilotMode::NONE) {
-        // Get current aircraft state from latest sensor data (this would be passed in in a real system)
-        // For now, use the current attitude from handover state if available
-        Attitude current_attitude = handover_state_.current_attitude;
-        StatusCode handover_result = startHandoverValidation(previous_mode, to_mode, current_attitude);
-        
-        if (handover_result != StatusCode::OK) {
-            std::cerr << "WARNING: Failed to start handover validation: " << static_cast<int>(handover_result) << std::endl;
-            if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
-                mode_transition_handler_->abortTransition("Handover validation could not start");
-            }
-            const StatusCode restore_result = configureFMSMode(previous_mode);
-            if (restore_result != StatusCode::OK) {
-                configureFMSMode(AutopilotMode::NONE);
-                setActiveModeUnlocked(
-                    AutopilotMode::NONE,
-                    "Transition rollback after FMS restoration failure");
-            }
-            return handover_result;
-        }
-    }
-    
     if (clear_pilot_override_on_commit) {
-        const StatusCode override_status = override_manager_
+        const auto override_status = override_manager_
             ? override_manager_->clearOverride(&scheduler_pilot_input_)
             : StatusCode::ERROR_INVALID_STATE;
-        if (override_status != StatusCode::OK) {
-            const StatusCode restore_status = configureFMSMode(previous_mode);
-            return restore_status == StatusCode::OK
-                ? override_status : restore_status;
-        }
+        if (override_status != StatusCode::OK) return rollback_start(override_status);
         pilot_override_active_ = false;
     }
 
@@ -3876,12 +3833,14 @@ StatusCode AutopilotFlightDirector::processTimingEnforcement() {
 StatusCode AutopilotFlightDirector::processTimingEnforcementUnlocked() {
     // This method is called while the director mutex is owned by the caller
 
-    StatusCode result = StatusCode::OK;
+    StatusCode result = enforceHandoverDeadlineUnlocked();
     
     // Process pending mode requests
-    StatusCode mode_result = processPendingModeRequests();
-    if (mode_result != StatusCode::OK) {
-        result = mode_result;
+    if (result == StatusCode::OK) {
+        const StatusCode mode_result = processPendingModeRequests();
+        if (mode_result != StatusCode::OK) {
+            result = mode_result;
+        }
     }
     
     // Process pending annunciations
@@ -4046,8 +4005,8 @@ StatusCode AutopilotFlightDirector::processFlightPhaseStateMachineUnlocked(
     const AircraftState& state,
     const ControlCommands* pilot_input,
     bool* deferred_approach_engagement) {
-    // The caller holds mutex_ and has accepted the sensor state.
-    updateStoredHandoverAttitudeUnlocked(state);
+    // Only the supervisor advances the observation during a handover.
+    if (!handover_state_.handover_in_progress) updateStoredHandoverAttitudeUnlocked(state);
     const bool formal = isFormalStateMachineEnabled();
     const auto phase = formal ? formal_state_machine_->getCurrentState()
                               : flight_phase_context_.current_phase;
@@ -4767,11 +4726,15 @@ StatusCode AutopilotFlightDirector::processAdvancedPilotOverrideUnlocked(
 ControlCommands AutopilotFlightDirector::generateControlCommands(const AircraftState& state,
                                                                 const ControlCommands& pilot_input) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return generateControlCommandsUnlocked(state, pilot_input);
+    ControlCommands commands{};
+    generateControlCommandsUnlocked(state, pilot_input, commands);
+    return commands;
 }
 
-ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
-    const AircraftState& state, const ControlCommands& pilot_input) {
+StatusCode AutopilotFlightDirector::generateControlCommandsUnlocked(
+    const AircraftState& state, const ControlCommands& pilot_input,
+    ControlCommands& output_commands) {
+    output_commands = {};
     // FR-AFDM-07: The system shall maintain flight director guidance cues consistent
     // with the active autopilot mode.
     // This function generates FD pitch/roll command bar outputs based on the currently
@@ -4784,8 +4747,13 @@ ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
         (isApproachGuidanceMode(active_mode_) &&
          (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked()))) {
         recordFlightDirectorCueUnlocked(ControlCommands{}, false);
-        return pilot_override_active_ ? pilot_input : ControlCommands{};
+        if (pilot_override_active_) output_commands = pilot_input;
+        if (handover_state_.handover_in_progress) return failHandoverUnlocked();
+        return StatusCode::ERROR_INVALID_STATE;
     }
+
+    const auto supervision = superviseHandoverUnlocked(state, true);
+    if (supervision != StatusCode::OK) return supervision;
 
     // FR-AFDM-07: Generate autopilot commands based on current mode and target.
     // The generateAutopilotCommands function implements mode-specific guidance
@@ -4818,49 +4786,26 @@ ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
         }
     }
     
-    // Check if mode transition is in progress
     if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
-        // Get blending state
-        auto blending_state = mode_transition_handler_->getBlendingState();
-        
-        if (blending_state.blending_active) {
-            const auto transition = mode_transition_handler_->getTransitionState();
-            const auto from_commands = generateAutopilotCommands(state, transition.from_mode);
-            const auto to_commands = generateAutopilotCommands(state, transition.to_mode);
-
-            // Update blending
-            mode_transition_handler_->updateBlending(from_commands, to_commands);
-            
-            // Blend the rates and surface demands while keeping the selected
-            // approach attitude identical to the reference used by the FCC.
-            auto blended = mode_transition_handler_->getBlendingState().blended_commands;
-            if (active_mode_ == AutopilotMode::APPROACH) {
-                blended.pitch = autopilot_commands.pitch;
-                blended.roll = autopilot_commands.roll;
-                blended.pitch_angle_command = autopilot_commands.pitch_angle_command;
-                blended.bank_angle_command = autopilot_commands.bank_angle_command;
-                if (!autopilot_commands.valid) blended = {};
-            }
-            autopilot_commands = blended;
-            
-            // Update transition with current attitude
-            Attitude current_attitude;
-            current_attitude.pitch = state.attitude.pitch;
-            current_attitude.roll = state.attitude.roll;
-            current_attitude.yaw = state.attitude.yaw;
-            mode_transition_handler_->updateTransition(current_attitude);
-            
-            // Validate transition
-            auto validation = mode_transition_handler_->validateTransition(current_attitude);
-            if (!validation.valid) {
-                std::cerr << "WARNING: Mode transition validation failed: " 
-                         << validation.validation_message << std::endl;
-            }
+        const auto transition = mode_transition_handler_->getTransitionState();
+        const auto from_commands = generateAutopilotCommands(state, transition.from_mode);
+        if (mode_transition_handler_->updateBlending(from_commands, autopilot_commands) !=
+            StatusCode::OK) {
+            return failHandoverUnlocked();
         }
+
+        // Keep the approach attitude identical to the reference used by the FCC.
+        auto blended = mode_transition_handler_->getBlendingState().blended_commands;
+        if (active_mode_ == AutopilotMode::APPROACH) {
+            blended.pitch = autopilot_commands.pitch;
+            blended.roll = autopilot_commands.roll;
+            blended.pitch_angle_command = autopilot_commands.pitch_angle_command;
+            blended.bank_angle_command = autopilot_commands.bank_angle_command;
+            if (!autopilot_commands.valid) blended = {};
+        }
+        autopilot_commands = blended;
     }
-    
-    // Check if graceful transition is needed
-    ControlCommands output_commands;
+
     bool guidance_source_valid = true;
     if (override_manager_->isTransitionInProgress()) {
         output_commands = override_manager_->processGracefulTransition(
@@ -4874,7 +4819,7 @@ ControlCommands AutopilotFlightDirector::generateControlCommandsUnlocked(
     }
 
     recordFlightDirectorCueUnlocked(output_commands, guidance_source_valid);
-    return output_commands;
+    return StatusCode::OK;
 }
 
 void AutopilotFlightDirector::recordFlightDirectorCueUnlocked(
@@ -5023,8 +4968,22 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         return StatusCode::NOT_CONFIGURED;
     }
 
+    if (handover_state_.handover_in_progress) {
+        const auto status = enforceHandoverDeadlineUnlocked();
+        if (status != StatusCode::OK) return status;
+    }
     if (state.current_mode != active_mode) {
         return StatusCode::ERROR_INVALID_MODE;
+    }
+    if (mode_generation_ == std::numeric_limits<uint64_t>::max()) {
+        return StatusCode::ERROR_SEQUENCE_GAP;
+    }
+    if (state.mode_generation != mode_generation_ || active_mode_ != active_mode) {
+        return StatusCode::ERROR_INVALID_MODE;
+    }
+    const bool live_transition_in_progress = modeTransitionInProgressUnlocked();
+    if (state.mode_transition_in_progress != live_transition_in_progress) {
+        return StatusCode::ERROR_INVALID_STATE;
     }
     if (!std::isfinite(state.target_altitude) || !std::isfinite(state.selected_altitude) ||
         !std::isfinite(state.target_heading) || !std::isfinite(state.selected_heading) ||
@@ -5035,9 +4994,38 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         return StatusCode::ERROR_DATA_INVALID;
     }
 
+    const bool pilot_override = pilot_override_active_ ||
+        (override_manager_ && (override_manager_->isOverrideActive() ||
+                               override_manager_->isTransitionInProgress()));
+    const bool validated_go_around = !pilot_override &&
+        active_mode == AutopilotMode::GO_AROUND && go_around_reference_.valid();
+    if (validated_go_around && handover_tracks_mode_transition_) {
+        // A mode only publication can precede the first scheduled cue.
+        const auto status = superviseHandoverUnlocked(scheduler_aircraft_state_, false);
+        if (status != StatusCode::OK) return status;
+    }
+    const bool handover_in_progress = handover_tracks_mode_transition_ &&
+        handover_state_.handover_in_progress && handover_state_.to_mode == active_mode;
+    bool prior_approach_valid = true;
+    if (handover_in_progress && handover_state_.from_mode == AutopilotMode::APPROACH) {
+        prior_approach_valid = validatedEngagementPhaseUnlocked(nullptr) &&
+                               refreshApproachCaptureUnlocked();
+    }
+    const bool force_disarm = pilot_override || !prior_approach_valid;
+    if (force_disarm && handover_in_progress) {
+        recordFlightDirectorCueUnlocked({}, false);
+        disengageAllUnlocked(pilot_override ? "Pilot override during handover"
+                                             : "Approach lost during handover");
+    }
+    const bool provisional_handover = handover_in_progress && !force_disarm;
+    const AutopilotMode publication_mode = force_disarm
+        ? AutopilotMode::NONE
+        : (provisional_handover ? handover_state_.from_mode : active_mode);
+
     AFDMFCCCommandContext context;
-    ControlCommands published_commands = commands;
-    if (active_mode == AutopilotMode::APPROACH) {
+    ControlCommands published_commands = force_disarm ? ControlCommands{} : commands;
+    const ApproachGuidanceSample* provisional_approach = nullptr;
+    if (publication_mode == AutopilotMode::APPROACH) {
         if (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked()) {
             return StatusCode::ERROR_DATA_STALE;
         }
@@ -5047,14 +5035,16 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         }
 
         if (const auto* captured = approach_capture_monitor_.capturedSample()) {
-            if (state.fms_plan_version != captured->plan_version ||
-                state.approach_guidance_timestamp != captured->timestamp ||
-                !state.altitude_target_available || !state.heading_target_available ||
-                !state.vertical_speed_target_available ||
-                state.target_altitude != captured->target_altitude_ft ||
-                state.target_heading != captured->target_heading_deg ||
-                state.target_vertical_speed != captured->target_vertical_speed_fpm ||
-                state.target_airspeed != resolveApproachTargetSpeed(previous_aircraft_state_)) {
+            if (provisional_handover) provisional_approach = captured;
+            if (!provisional_handover &&
+                (state.fms_plan_version != captured->plan_version ||
+                 state.approach_guidance_timestamp != captured->timestamp ||
+                 !state.altitude_target_available || !state.heading_target_available ||
+                 !state.vertical_speed_target_available ||
+                 state.target_altitude != captured->target_altitude_ft ||
+                 state.target_heading != captured->target_heading_deg ||
+                 state.target_vertical_speed != captured->target_vertical_speed_fpm ||
+                 state.target_airspeed != resolveApproachTargetSpeed(previous_aircraft_state_))) {
                 return StatusCode::ERROR_DATA_STALE;
             }
             context.approach_plan = captured->plan_version;
@@ -5064,39 +5054,66 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         }
 
         // Mode only publications and scheduled cues use the same accepted measurement.
-        const auto current = generateAutopilotCommands(previous_aircraft_state_, active_mode);
+        const auto current = generateAutopilotCommands(
+            previous_aircraft_state_, publication_mode);
         if (!current.valid) return StatusCode::ERROR_DATA_INVALID;
         const ApproachReference reference{current.pitch, current.roll};
-        if (!commands.valid) published_commands = current;
+        if (provisional_handover || !commands.valid) published_commands = current;
         if (!reference.matches(published_commands)) return StatusCode::ERROR_DATA_STALE;
     }
 
-    context.target_airspeed_kts = state.target_airspeed != 0.0 ? state.target_airspeed :
-        (state.target_speed != 0.0 ? state.target_speed : state.selected_speed);
-    context.autopilot_engaged = state.engaged;
-    context.flight_director_active = state.fd_active || state.flight_director_on;
-    context.active_vertical_mode = state.vertical_mode;
-    context.active_lateral_mode = state.lateral_mode;
-    const bool go_around = active_mode == AutopilotMode::GO_AROUND;
+    const bool include_selected_targets = !provisional_handover && !force_disarm;
+    if (include_selected_targets) {
+        context.target_airspeed_kts = state.target_airspeed != 0.0 ? state.target_airspeed :
+            (state.target_speed != 0.0 ? state.target_speed : state.selected_speed);
+    } else if (provisional_approach) {
+        context.target_airspeed_kts = resolveApproachTargetSpeed(previous_aircraft_state_);
+    }
+    context.autopilot_engaged = force_disarm
+        ? false : (provisional_handover
+            ? publication_mode != AutopilotMode::NONE : state.engaged);
+    context.flight_director_active = force_disarm
+        ? false : (state.fd_active || state.flight_director_on);
+    const AutopilotModeAxes publication_axes = getAutopilotModeAxes(publication_mode);
+    context.active_vertical_mode = provisional_handover || force_disarm
+        ? (publication_axes.vertical ? publication_mode : AutopilotMode::NONE)
+        : state.vertical_mode;
+    context.active_lateral_mode = provisional_handover || force_disarm
+        ? (publication_axes.lateral ? publication_mode : AutopilotMode::NONE)
+        : state.lateral_mode;
+    const bool go_around = publication_mode == AutopilotMode::GO_AROUND;
 
-    if (state.altitude_target_available) {
+    if (include_selected_targets && state.altitude_target_available) {
         context.target_altitude_ft = state.target_altitude;
     }
-    if (state.heading_target_available) {
+    if (include_selected_targets && state.heading_target_available) {
         context.target_heading_deg = state.target_heading;
         if (state.target_heading < 0.0 || state.target_heading >= 360.0) {
             return StatusCode::ERROR_DATA_INVALID;
         }
     }
-    if (state.vertical_speed_target_available) {
+    if (include_selected_targets && state.vertical_speed_target_available) {
         context.target_vertical_speed_fpm = state.target_vertical_speed;
     }
+    if (provisional_approach) {
+        context.target_altitude_ft = provisional_approach->target_altitude_ft;
+        context.target_heading_deg = provisional_approach->target_heading_deg;
+        context.target_vertical_speed_fpm = provisional_approach->target_vertical_speed_fpm;
+        if (provisional_approach->target_heading_deg < 0.0 ||
+            provisional_approach->target_heading_deg >= 360.0) {
+            return StatusCode::ERROR_DATA_INVALID;
+        }
+    }
 
-    context.armed_vertical_mode = state.armed_vertical_mode;
-    context.armed_lateral_mode = state.armed_lateral_mode;
+    context.armed_vertical_mode = provisional_handover || force_disarm
+        ? AutopilotMode::NONE : state.armed_vertical_mode;
+    context.armed_lateral_mode = provisional_handover || force_disarm
+        ? AutopilotMode::NONE : state.armed_lateral_mode;
     context.current_flight_phase = state.current_flight_phase;
-    context.autothrottle_engaged = state.at_active;
-    context.mode_transition_in_progress = state.mode_transition_in_progress;
+    context.autothrottle_engaged = !force_disarm && state.at_active;
+    context.mode_transition_in_progress = !force_disarm &&
+        publication_mode != AutopilotMode::NONE &&
+        live_transition_in_progress && !validated_go_around;
 
     AFDMGuidanceCommands guidance;
     guidance.pitch = published_commands.pitch;
@@ -5109,25 +5126,22 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
     guidance.pitch_angle_command = published_commands.pitch_angle_command;
     guidance.bank_angle_command = published_commands.bank_angle_command;
     guidance.valid = published_commands.valid;
-    if (mode_generation_ == std::numeric_limits<uint64_t>::max()) {
-        return StatusCode::ERROR_SEQUENCE_GAP;
-    }
-    if (state.mode_generation != mode_generation_ || active_mode_ != active_mode) {
-        return StatusCode::ERROR_INVALID_MODE;
-    }
-    if (active_mode != AutopilotMode::APPROACH &&
-        isApproachGuidanceMode(active_mode) &&
+    if (!provisional_handover && !force_disarm &&
+        publication_mode != AutopilotMode::APPROACH &&
+        isApproachGuidanceMode(publication_mode) &&
         (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked())) {
         return StatusCode::ERROR_DATA_STALE;
     }
     // A plan can change after the scheduled task takes its director snapshot.
-    if (isFMSLateralMode(active_mode) && state.heading_target_available &&
+    if (!provisional_handover && !force_disarm &&
+        isFMSLateralMode(publication_mode) && state.heading_target_available &&
         (!hasCurrentFMSLateralGuidanceUnlocked() ||
          state.fms_plan_version != fms_lateral_guidance_->plan_version ||
          state.target_heading != fms_lateral_guidance_->target_heading)) {
         return StatusCode::ERROR_DATA_STALE;
     }
-    if (isFMSVerticalMode(active_mode) &&
+    if (!provisional_handover && !force_disarm &&
+        isFMSVerticalMode(publication_mode) &&
         (state.altitude_target_available || state.vertical_speed_target_available) &&
         (!hasCurrentFMSVerticalGuidanceUnlocked() ||
          state.fms_plan_version != fms_vertical_guidance_->plan_version ||
@@ -5137,7 +5151,7 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
     }
     ModeStatusMessage mode_status_message;
     const StatusCode mode_status_result = validateModeStatusIntegrityUnlocked(
-        active_mode,
+        publication_mode,
         context.active_vertical_mode,
         context.active_lateral_mode,
         context.armed_vertical_mode,
@@ -5154,12 +5168,13 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
     context.mode_status_valid = true;
     if (go_around) {
         // A mode only publication uses the same selected reference as a scheduled cue.
-        if (!go_around_reference_.valid() || !std::isfinite(commands.pitch) ||
+        const auto& reference = provisional_handover && outgoing_coupled_reference_
+            ? *outgoing_coupled_reference_ : go_around_reference_;
+        if (!reference.valid() || !std::isfinite(commands.pitch) ||
             !std::isfinite(commands.pitch_angle_command) || !std::isfinite(commands.pitch_rate_command) ||
             !std::isfinite(commands.roll_rate_command)) {
             return StatusCode::ERROR_DATA_INVALID;
         }
-        const auto& reference = go_around_reference_;
         if (!commands.valid || commands.pitch_angle_command != reference.pitch_deg) {
             guidance.pitch_rate_command = 0.0;
         }
@@ -5170,7 +5185,7 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         guidance.roll_rate_command = std::clamp(guidance.roll_rate_command,
             -reference.roll_rate_limit_dps, reference.roll_rate_limit_dps);
     }
-    if (active_mode == AutopilotMode::APPROACH && fms_integration_) {
+    if (publication_mode == AutopilotMode::APPROACH && fms_integration_) {
         bool external = false;
         const auto live = fms_integration_->getApproachGuidance(external);
         if (external != (context.approach_plan.revision != 0U)) {
@@ -5182,7 +5197,7 @@ StatusCode AutopilotFlightDirector::publishCommandToFCCUnlocked(
         }
     }
     const auto published = fcc_command_interface_->publishFromModeAuthority(
-        this, guidance, active_mode, context);
+        this, guidance, publication_mode, context);
     if (published == StatusCode::OK && go_around && coupled_go_around_source_) {
         accepted_coupled_reference_ = go_around_reference_;
     }
@@ -5827,7 +5842,6 @@ void AutopilotFlightDirector::handleOverrideStateChange(const OverrideState& sta
 
 StatusCode AutopilotFlightDirector::initializeHandoverValidator() {
     HandoverValidationConfig validation_config;
-    validation_config.max_attitude_deviation_deg = 5.0;
     validation_config.deviation_rate_limit_deg_per_s = 10.0;
     validation_config.sampling_interval = std::chrono::milliseconds(10);
     validation_config.max_handover_duration = TimingConstraints::HANDOVER_TIMEOUT;
@@ -5866,41 +5880,144 @@ void AutopilotFlightDirector::registerHandoverCallbacks() {
         });
 }
 
+StatusCode AutopilotFlightDirector::failHandoverUnlocked() {
+    recordFlightDirectorCueUnlocked({}, false);
+    handover_state_.validation_passed = false;
+    return completeHandoverValidationUnlocked();
+}
+
+StatusCode AutopilotFlightDirector::enforceHandoverDeadlineUnlocked() {
+    if (!handover_state_.handover_in_progress) {
+        const bool validator_active = handover_validator_ &&
+            handover_validator_->isHandoverInProgress();
+        const bool blend_active = mode_transition_handler_ &&
+            mode_transition_handler_->isTransitionActive();
+        if (validator_active || blend_active || handover_tracks_mode_transition_) {
+            cancelHandoverUnlocked("Director handover state is inactive");
+            return StatusCode::ERROR_INVALID_STATE;
+        }
+        return StatusCode::OK;
+    }
+
+    if (!handover_validator_ || !handover_validator_->isHandoverInProgress()) {
+        const StatusCode completion = failHandoverUnlocked();
+        return completion == StatusCode::ERROR_TIMING_VIOLATION
+            ? StatusCode::ERROR_INVALID_STATE : completion;
+    }
+
+    const auto maximum_duration = std::min(
+        handover_validator_->getMaxHandoverDuration(),
+        TimingConstraints::HANDOVER_TIMEOUT);
+    const auto elapsed = std::chrono::steady_clock::now() - handover_state_.handover_start_time;
+    if (elapsed < maximum_duration) return StatusCode::OK;
+
+    return failHandoverUnlocked();
+}
+
+StatusCode AutopilotFlightDirector::superviseHandoverUnlocked(
+    const AircraftState& state, bool advance_blend) {
+    if (!handover_state_.handover_in_progress) return StatusCode::OK;
+    const StatusCode deadline_result = enforceHandoverDeadlineUnlocked();
+    if (deadline_result != StatusCode::OK) return deadline_result;
+    if (!handover_state_.validation_passed || !isHandoverAttitudeUsableUnlocked(state.attitude)) {
+        return failHandoverUnlocked();
+    }
+
+    if (!handover_tracks_mode_transition_) {
+        return updateHandoverValidationUnlocked(state) == StatusCode::OK
+            ? StatusCode::OK : failHandoverUnlocked();
+    }
+
+    if (active_mode_ != handover_state_.to_mode || !mode_transition_handler_ ||
+        !sensor_input_validator_ || !sensor_input_validator_->isSampleCurrent(state) ||
+        state.timestamp < handover_observation_time_) {
+        return failHandoverUnlocked();
+    }
+
+    // Several tasks can consume the same publication. Do not treat it as
+    // another sample or reset the rate interval when it is read again.
+    if (state.timestamp != handover_observation_time_) {
+        if (updateHandoverValidationUnlocked(state) != StatusCode::OK) return failHandoverUnlocked();
+        handover_observation_time_ = state.timestamp;
+    } else if (state.attitude.pitch != handover_state_.current_attitude.pitch ||
+               state.attitude.roll != handover_state_.current_attitude.roll ||
+               state.attitude.yaw != handover_state_.current_attitude.yaw) {
+        return failHandoverUnlocked();
+    }
+
+    const auto from = handover_state_.from_mode;
+    const auto to = handover_state_.to_mode;
+    if (!mode_transition_handler_->requiresSmoothTransition(from, to)) {
+        return completeHandoverValidationUnlocked();
+    }
+
+    const auto transition = mode_transition_handler_->getTransitionState();
+    if (transition.from_mode != from || transition.to_mode != to ||
+        !transition.in_transition || transition.limits_exceeded) {
+        return failHandoverUnlocked();
+    }
+    if (!advance_blend || state.timestamp == handover_blend_time_) return StatusCode::OK;
+
+    const double dt = std::chrono::duration<double>(state.timestamp - handover_blend_time_).count();
+    // Check the FCC transfer before updateTransition records this attitude
+    // as the next rate baseline or closes the blend on the final sample.
+    if (fcc_command_interface_ &&
+        !mode_transition_handler_->validateTransition(state.attitude, dt).valid) {
+        return failHandoverUnlocked();
+    }
+    if (mode_transition_handler_->updateTransition(state.attitude, dt) != StatusCode::OK) {
+        return failHandoverUnlocked();
+    }
+    handover_blend_time_ = state.timestamp;
+    const auto updated = mode_transition_handler_->getTransitionState();
+    if (updated.limits_exceeded) return failHandoverUnlocked();
+    if (updated.in_transition) return StatusCode::OK;
+    if (updated.progress != 1.0) return failHandoverUnlocked();
+    if (fcc_command_interface_ && from == AutopilotMode::APPROACH &&
+        (!validatedEngagementPhaseUnlocked(nullptr) || !refreshApproachCaptureUnlocked())) {
+        return failHandoverUnlocked();
+    }
+    return completeHandoverValidationUnlocked();
+}
+
 StatusCode AutopilotFlightDirector::validateControlLawHandover(AutopilotMode from_mode, AutopilotMode to_mode, const AircraftState& current_state) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // Update handover validation with current state
-    if (handover_state_.handover_in_progress) {
-        const StatusCode update_result = updateHandoverValidation(current_state);
-        if (update_result == StatusCode::OK) {
-            return StatusCode::OK;
-        }
-
-        const StatusCode completion_result = completeHandoverValidationUnlocked();
-        return completion_result == StatusCode::OK
-            ? update_result
-            : completion_result;
+    if (!handover_state_.handover_in_progress) {
+        return startHandoverValidationUnlocked(from_mode, to_mode, current_state.attitude);
     }
-    
-    // If no handover in progress, start validation
-    const Attitude baseline_attitude =
-        isHandoverAttitudeUsableUnlocked(current_state.attitude)
-            ? current_state.attitude
-            : handover_state_.current_attitude;
-    return startHandoverValidation(from_mode, to_mode, baseline_attitude);
+    if (from_mode != handover_state_.from_mode || to_mode != handover_state_.to_mode) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+    return superviseHandoverUnlocked(current_state, false);
 }
 
 StatusCode AutopilotFlightDirector::startHandoverValidation(AutopilotMode from_mode, AutopilotMode to_mode, const Attitude& baseline_attitude) {
-    // Note: No mutex lock here as this is called from methods that already have the lock
+    std::lock_guard<std::mutex> lock(mutex_);
+    return startHandoverValidationUnlocked(from_mode, to_mode, baseline_attitude);
+}
 
-    if (handover_validator_) {
-        const StatusCode validator_result = handover_validator_->startHandover(
-            from_mode, to_mode, baseline_attitude, flight_phase_context_.current_phase);
-        if (validator_result != StatusCode::OK) {
-            return validator_result;
-        }
+StatusCode AutopilotFlightDirector::startHandoverValidationUnlocked(
+    AutopilotMode from_mode,
+    AutopilotMode to_mode,
+    const Attitude& baseline_attitude,
+    std::optional<TimePoint> transition_sample) {
+    if (handover_state_.handover_in_progress) {
+        return StatusCode::ERROR_INVALID_STATE;
     }
-    
+
+    if (!handover_validator_ || !isHandoverAttitudeUsableUnlocked(baseline_attitude)) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    const auto result = handover_validator_->startHandover(
+        from_mode, to_mode, baseline_attitude, flight_phase_context_.current_phase,
+        transition_sample);
+    if (result != StatusCode::OK) return result;
+
+    handover_tracks_mode_transition_ = transition_sample.has_value();
+    handover_observation_time_ = transition_sample.value_or(TimePoint{});
+    handover_blend_time_ = handover_observation_time_;
     // Initialize handover state
     handover_state_.handover_in_progress = true;
     handover_state_.from_mode = from_mode;
@@ -5925,67 +6042,25 @@ StatusCode AutopilotFlightDirector::startHandoverValidation(AutopilotMode from_m
 }
 
 StatusCode AutopilotFlightDirector::updateHandoverValidation(const AircraftState& current_state) {
-    // Note: No mutex lock here as this is called from methods that already have the lock
-    
-    if (!handover_state_.handover_in_progress) {
-        return StatusCode::ERROR_INVALID_STATE;
-    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!handover_state_.handover_in_progress) return StatusCode::ERROR_INVALID_STATE;
+    return superviseHandoverUnlocked(current_state, false);
+}
 
-    const bool current_attitude_usable =
-        isHandoverAttitudeUsableUnlocked(current_state.attitude);
-    const Attitude observed_attitude = current_attitude_usable
-        ? current_state.attitude
-        : handover_state_.current_attitude;
-
-    if (current_attitude_usable) {
-        handover_state_.current_attitude = observed_attitude;
-    }
-
-    StatusCode validator_result = StatusCode::OK;
-    if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-        validator_result = handover_validator_->updateAttitude(observed_attitude);
-    }
-    
-    // Calculate deviations from baseline attitude
-    double pitch_deviation = std::abs(observed_attitude.pitch - handover_state_.baseline_attitude.pitch);
-    double roll_deviation = std::abs(observed_attitude.roll - handover_state_.baseline_attitude.roll);
-    double yaw_deviation = std::abs(observed_attitude.yaw - handover_state_.baseline_attitude.yaw);
-    
-    // Handle yaw wrap-around (normalize to 0-360 degrees)
-    if (yaw_deviation > 180.0) {
-        yaw_deviation = 360.0 - yaw_deviation;
-    }
-    
-    // Update maximum deviations
-    handover_state_.max_pitch_deviation = std::max(handover_state_.max_pitch_deviation, pitch_deviation);
-    handover_state_.max_roll_deviation = std::max(handover_state_.max_roll_deviation, roll_deviation);
-    handover_state_.max_yaw_deviation = std::max(handover_state_.max_yaw_deviation, yaw_deviation);
-
-    if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-        handover_validator_->getCurrentMaxDeviations(
+StatusCode AutopilotFlightDirector::updateHandoverValidationUnlocked(
+    const AircraftState& current_state) {
+    if (!handover_validator_) return StatusCode::ERROR_INVALID_STATE;
+    handover_state_.current_attitude = current_state.attitude;
+    const auto result = handover_tracks_mode_transition_
+        ? handover_validator_->updateAttitude(current_state.attitude, current_state.timestamp)
+        : handover_validator_->updateAttitude(current_state.attitude);
+    if (!handover_validator_->getCurrentMaxDeviations(
             handover_state_.max_pitch_deviation,
             handover_state_.max_roll_deviation,
-            handover_state_.max_yaw_deviation);
+            handover_state_.max_yaw_deviation)) {
+        return StatusCode::ERROR_INVALID_STATE;
     }
-    
-    // Check if any deviation exceeds ±5° requirement (DO-178C Section 2.2)
-    const double MAX_ALLOWED_DEVIATION = 5.0;
-    
-    if (validator_result != StatusCode::OK ||
-        pitch_deviation > MAX_ALLOWED_DEVIATION ||
-        roll_deviation > MAX_ALLOWED_DEVIATION || 
-        yaw_deviation > MAX_ALLOWED_DEVIATION) {
-        
-        handover_state_.validation_passed = false;
-        
-        // Log violation for certification
-        std::cerr << "HANDOVER VALIDATION FAILURE: Attitude deviation exceeded ±5° requirement - "
-                  << "P=" << pitch_deviation << "° R=" << roll_deviation << "° Y=" << yaw_deviation << "°" << std::endl;
-        
-        return StatusCode::ERROR_TIMING_VIOLATION;  // Using timing violation as closest error type
-    }
-    
-    return StatusCode::OK;
+    return result;
 }
 
 bool AutopilotFlightDirector::isHandoverAttitudeUsableUnlocked(
@@ -6001,9 +6076,14 @@ bool AutopilotFlightDirector::isHandoverAttitudeUsableUnlocked(
     }
 
     const auto& validation_config = sensor_input_validator_->getConfig();
-    return std::abs(attitude.pitch) <= validation_config.max_pitch_deg &&
+    return std::isfinite(validation_config.max_pitch_deg) &&
+           std::isfinite(validation_config.max_roll_deg) &&
+           validation_config.max_pitch_deg >= 0.0 &&
+           validation_config.max_roll_deg >= 0.0 &&
+           std::abs(attitude.pitch) <= validation_config.max_pitch_deg &&
            std::abs(attitude.roll) <= validation_config.max_roll_deg &&
-           attitude.yaw >= -180.0 && attitude.yaw <= 180.0;
+           // The inertial adapters also supply yaw as a compass heading.
+           attitude.yaw >= -180.0 && attitude.yaw <= 360.0;
 }
 
 void AutopilotFlightDirector::updateStoredHandoverAttitudeUnlocked(
@@ -6013,56 +6093,189 @@ void AutopilotFlightDirector::updateStoredHandoverAttitudeUnlocked(
     }
 }
 
+void AutopilotFlightDirector::cancelHandoverUnlocked(const char* reason) {
+    const bool handover_active = handover_state_.handover_in_progress;
+    const bool validator_active = handover_validator_ &&
+        handover_validator_->isHandoverInProgress();
+    const bool blend_active = mode_transition_handler_ &&
+        mode_transition_handler_->isTransitionActive();
+    if (!handover_active && !validator_active && !blend_active) {
+        handover_tracks_mode_transition_ = false;
+        return;
+    }
+
+    const std::string cancellation_reason = reason ? reason : "Handover cancelled";
+    if (blend_active) {
+        mode_transition_handler_->abortTransition(cancellation_reason);
+    }
+    if (validator_active) {
+        const StatusCode abort_result = handover_validator_->abortHandover(cancellation_reason);
+        if (abort_result != StatusCode::OK) {
+            timing_metrics_["handover_abort_failures"] += 1.0;
+        }
+    }
+
+    finishHandoverTrackingUnlocked(false);
+}
+
+void AutopilotFlightDirector::finishHandoverTrackingUnlocked(bool passed) {
+    if (handover_state_.handover_in_progress) {
+        handover_state_.handover_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - handover_state_.handover_start_time);
+    }
+    handover_state_.handover_in_progress = false;
+    handover_state_.validation_passed = passed;
+    handover_tracks_mode_transition_ = false;
+    timing_metrics_["handover_duration_ms"] =
+        static_cast<double>(handover_state_.handover_duration.count());
+    timing_metrics_["max_pitch_deviation_deg"] = handover_state_.max_pitch_deviation;
+    timing_metrics_["max_roll_deviation_deg"] = handover_state_.max_roll_deviation;
+    timing_metrics_["max_yaw_deviation_deg"] = handover_state_.max_yaw_deviation;
+    timing_metrics_["handover_validation_passed"] = passed ? 1.0 : 0.0;
+}
+
 StatusCode AutopilotFlightDirector::rejectHandoverTransitionUnlocked(
     AutopilotMode rejected_mode,
     AutopilotMode fallback_mode) {
+    if (rejected_mode == AutopilotMode::NONE || active_mode_ != rejected_mode) {
+        return StatusCode::OK;
+    }
+
     if (mode_transition_handler_ && mode_transition_handler_->isTransitionActive()) {
         mode_transition_handler_->abortTransition("Handover validation failed");
     }
 
-    const StatusCode restore_result = configureFMSMode(fallback_mode);
-    AutopilotMode restored_mode = fallback_mode;
-    if (restore_result != StatusCode::OK) {
-        configureFMSMode(AutopilotMode::NONE);
-        restored_mode = AutopilotMode::NONE;
-    }
-
-    if (restored_mode == AutopilotMode::GO_AROUND && active_mode_ != restored_mode) {
-        accepted_coupled_reference_ = outgoing_coupled_reference_;
-        go_around_reference_ = accepted_coupled_reference_.value_or(limitGoAroundReference(aircraft_config_));
-    }
-    setActiveModeUnlocked(restored_mode, "Mode transition rollback");
-    handover_state_.current_attitude = handover_state_.baseline_attitude;
-    if (rejected_mode != AutopilotMode::NONE) {
-        updateModeAnnunciation(
-            rejected_mode,
-            false,
-            armed_modes_[rejected_mode]);
+    const auto finish_rejection = [this, rejected_mode](
+        AutopilotMode restored_mode, StatusCode result) {
+        if (restored_mode == AutopilotMode::GO_AROUND && active_mode_ != restored_mode) {
+            accepted_coupled_reference_ = outgoing_coupled_reference_;
+            go_around_reference_ = accepted_coupled_reference_.value_or(
+                limitGoAroundReference(aircraft_config_));
+        }
+        setActiveModeUnlocked(restored_mode, "Mode transition rollback");
+        handover_state_.current_attitude = handover_state_.baseline_attitude;
+        updateModeAnnunciation(rejected_mode, false, armed_modes_[rejected_mode]);
         armed_modes_[rejected_mode] = false;
+
+        if (restored_mode != AutopilotMode::NONE) {
+            armed_modes_[restored_mode] = false;
+            updateModeAnnunciation(restored_mode, true, false);
+        }
+
+        pending_mode_request_.is_pending = false;
+        pending_mode_request_.has_timed_out = false;
+        last_mode_change_time_ = std::chrono::steady_clock::now();
+        mode_transition_has_occurred_ = true;
+        timing_metrics_["handover_rejections"] += 1.0;
+        timing_metrics_["last_handover_rejected_mode"] =
+            static_cast<double>(static_cast<uint32_t>(rejected_mode));
+
+        if (rejected_mode != restored_mode) {
+            notifyModeChange(rejected_mode, restored_mode);
+        }
+        return result;
+    };
+    const auto disengage_after_rejection = [this, &finish_rejection](StatusCode reason) {
+        const StatusCode disengage_result = configureFMSMode(AutopilotMode::NONE);
+        return finish_rejection(
+            AutopilotMode::NONE,
+            disengage_result == StatusCode::OK ? reason : disengage_result);
+    };
+
+    if (fallback_mode == AutopilotMode::NONE) {
+        return finish_rejection(
+            AutopilotMode::NONE,
+            configureFMSMode(AutopilotMode::NONE));
     }
 
-    if (restored_mode != AutopilotMode::NONE) {
-        armed_modes_[restored_mode] = false;
-        updateModeAnnunciation(restored_mode, true, false);
+    if (fcc_communication_loss_recovery_pending_ || pilot_override_active_ ||
+        (override_manager_ && override_manager_->isOverrideActive()) ||
+        !scheduler_input_valid_ || validateScheduledStateUnlocked() != StatusCode::OK) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
     }
 
-    pending_mode_request_.is_pending = false;
-    pending_mode_request_.has_timed_out = false;
-    last_mode_change_time_ = std::chrono::steady_clock::now();
-    mode_transition_has_occurred_ = true;
-    timing_metrics_["handover_rejections"] += 1.0;
-    timing_metrics_["last_handover_rejected_mode"] =
-        static_cast<double>(static_cast<uint32_t>(rejected_mode));
-
-    if (rejected_mode != restored_mode) {
-        notifyModeChange(rejected_mode, restored_mode);
+    const auto phase = validatedEngagementPhaseUnlocked(&scheduler_aircraft_state_);
+    if (!phase || !isModeValidForPhase(fallback_mode, *phase)) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
     }
 
-    return restore_result;
+    if (isApproachGuidanceMode(fallback_mode) &&
+        (approach_capture_loss_pending_ || !refreshApproachCaptureUnlocked())) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+    }
+
+    AircraftState restoration_state = scheduler_aircraft_state_;
+    const bool fms_lateral = isFMSLateralMode(fallback_mode);
+    const bool fms_vertical = isFMSVerticalMode(fallback_mode);
+    if (fms_lateral || fms_vertical) {
+        if (!fms_integration_ ||
+            !fms_integration_->hasRequiredExternalGuidance(fms_lateral, fms_vertical)) {
+            return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+        }
+    } else {
+        if (!isModeTargetUsableUnlocked(fallback_mode)) {
+            return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+        }
+    }
+
+    if (!mode_engagement_interlock_ || !mode_engagement_interlock_->isInitialized() ||
+        !mode_engagement_interlock_->evaluateEngagementInterlocks(
+            fallback_mode,
+            AutopilotMode::NONE,
+            *phase,
+            restoration_state,
+            false).engagement_permitted) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+    }
+
+    if (mode_conflict_detector_ && mode_conflict_detector_->isInitialized() &&
+        mode_conflict_detector_->checkFlightPhaseConflict(fallback_mode, *phase)
+            .conflict_detected) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+    }
+
+    const GoAroundReference& fallback_go_around_reference = outgoing_coupled_reference_
+        ? *outgoing_coupled_reference_ : go_around_reference_;
+    if (fallback_mode == AutopilotMode::GO_AROUND &&
+        !fallback_go_around_reference.valid()) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+    }
+
+    const double target_value = getModeTargetUnlocked(fallback_mode, 0.0);
+    if (validateEnvelopeConstraintsUnlocked(
+            fallback_mode, restoration_state, target_value) != StatusCode::OK) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+    }
+
+    const StatusCode restore_result = configureFMSMode(fallback_mode);
+    if (restore_result != StatusCode::OK) {
+        return disengage_after_rejection(restore_result);
+    }
+
+    if (fms_lateral || fms_vertical) {
+        const bool lateral_available =
+            !fms_lateral || hasCurrentFMSLateralGuidanceUnlocked();
+        const bool vertical_available =
+            !fms_vertical || hasCurrentFMSVerticalGuidanceUnlocked();
+        if (!lateral_available || !vertical_available ||
+            !fms_integration_->hasRequiredExternalGuidance(fms_lateral, fms_vertical)) {
+            return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+        }
+    }
+
+    if (isApproachGuidanceMode(fallback_mode) && !refreshApproachCaptureUnlocked()) {
+        return disengage_after_rejection(StatusCode::ERROR_INVALID_STATE);
+    }
+
+    return finish_rejection(fallback_mode, StatusCode::OK);
 }
 
 StatusCode AutopilotFlightDirector::completeHandoverValidation() {
     std::lock_guard<std::mutex> lock(mutex_);
+
+    if (handover_tracks_mode_transition_) {
+        return StatusCode::ERROR_INVALID_STATE;
+    }
 
     return completeHandoverValidationUnlocked();
 }
@@ -6073,42 +6286,39 @@ StatusCode AutopilotFlightDirector::completeHandoverValidationUnlocked() {
         return StatusCode::ERROR_INVALID_STATE;
     }
 
-    const AutopilotMode rejected_mode = handover_state_.to_mode;
-    const AutopilotMode fallback_mode = handover_state_.from_mode;
-
-    StatusCode validator_result = StatusCode::OK;
-    if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
-        validator_result = handover_validator_->completeHandover();
+    const bool tracks_mode_transition = handover_tracks_mode_transition_;
+    const AutopilotMode target_mode = handover_state_.to_mode;
+    const AutopilotMode source_mode = handover_state_.from_mode;
+    if (tracks_mode_transition && active_mode_ != target_mode) {
+        cancelHandoverUnlocked("Active mode changed before handover completion");
+        return StatusCode::ERROR_INVALID_STATE;
     }
-    
-    // Calculate handover duration
-    auto current_time = std::chrono::steady_clock::now();
-    handover_state_.handover_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        current_time - handover_state_.handover_start_time);
-    
-    // Check final validation status
-    const double MAX_ALLOWED_DEVIATION = 5.0;
-    bool validation_passed = handover_state_.validation_passed &&
-                             validator_result == StatusCode::OK &&
-                             (handover_state_.max_pitch_deviation <= MAX_ALLOWED_DEVIATION &&
-                             handover_state_.max_roll_deviation <= MAX_ALLOWED_DEVIATION &&
-                             handover_state_.max_yaw_deviation <= MAX_ALLOWED_DEVIATION);
-    
-    handover_state_.validation_passed = validation_passed;
-    handover_state_.handover_in_progress = false;
-    
-    // Update timing metrics
-    timing_metrics_["handover_duration_ms"] = static_cast<double>(handover_state_.handover_duration.count());
-    timing_metrics_["max_pitch_deviation_deg"] = handover_state_.max_pitch_deviation;
-    timing_metrics_["max_roll_deviation_deg"] = handover_state_.max_roll_deviation;
-    timing_metrics_["max_yaw_deviation_deg"] = handover_state_.max_yaw_deviation;
-    timing_metrics_["handover_validation_passed"] = validation_passed ? 1.0 : 0.0;
 
-    // A standalone validation or a superseded transition has no mode to restore.
-    if (!validation_passed && active_mode_ != AutopilotMode::NONE &&
-        active_mode_ == rejected_mode) {
+    constexpr auto maximum = HandoverValidationConfig::MAX_ATTITUDE_DEVIATION_DEG;
+    const bool within_limits = handover_state_.validation_passed &&
+        handover_state_.max_pitch_deviation <= maximum &&
+        handover_state_.max_roll_deviation <= maximum &&
+        handover_state_.max_yaw_deviation <= maximum;
+    StatusCode validator_result = StatusCode::ERROR_INVALID_STATE;
+    if (handover_validator_ && handover_validator_->isHandoverInProgress()) {
+        validator_result = within_limits
+            ? handover_validator_->completeHandover()
+            : handover_validator_->abortHandover("Handover supervision failed");
+    }
+    const bool validation_passed = within_limits && validator_result == StatusCode::OK;
+    finishHandoverTrackingUnlocked(validation_passed);
+
+    // Retire all provisional snapshots, even if a new request immediately
+    // sets the transition flag again for the same active mode.
+    if (validation_passed && tracks_mode_transition &&
+        mode_transition_handler_->requiresSmoothTransition(source_mode, target_mode) &&
+        mode_generation_ < std::numeric_limits<uint64_t>::max()) {
+        ++mode_generation_;
+    }
+
+    if (tracks_mode_transition && !validation_passed) {
         const StatusCode restore_result =
-            rejectHandoverTransitionUnlocked(rejected_mode, fallback_mode);
+            rejectHandoverTransitionUnlocked(target_mode, source_mode);
         if (restore_result != StatusCode::OK) {
             return restore_result;
         }
@@ -7327,6 +7537,11 @@ AutopilotState AutopilotFlightDirector::getCurrentState() const {
     return getCurrentStateUnlocked();
 }
 
+bool AutopilotFlightDirector::modeTransitionInProgressUnlocked() const {
+    return pending_mode_request_.is_pending || handover_state_.handover_in_progress ||
+           (mode_transition_handler_ && mode_transition_handler_->isTransitionActive());
+}
+
 AutopilotState AutopilotFlightDirector::getCurrentStateUnlocked() const {
     AutopilotState state;
     state.current_mode = active_mode_;
@@ -7335,9 +7550,7 @@ AutopilotState AutopilotFlightDirector::getCurrentStateUnlocked() const {
     state.fd_active = state.engaged;
     state.flight_director_on = state.engaged;
     state.current_flight_phase = flight_phase_context_.current_phase;
-    state.mode_transition_in_progress =
-        pending_mode_request_.is_pending || handover_state_.handover_in_progress ||
-        (mode_transition_handler_ && mode_transition_handler_->isTransitionActive());
+    state.mode_transition_in_progress = modeTransitionInProgressUnlocked();
 
     const auto selectedTarget = [this](AutopilotMode mode, bool& available) {
         // Only an active climb or descent supplies a rate without a selection.

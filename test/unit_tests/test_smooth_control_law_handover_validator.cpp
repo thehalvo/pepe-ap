@@ -3,6 +3,7 @@
 #include <thread>
 #include <chrono>
 #include <cmath>
+#include <limits>
 
 using namespace ap;
 using namespace std::chrono_literals;
@@ -260,6 +261,75 @@ TEST_F(SmoothControlLawHandoverValidatorTest, YawWrapAroundTest) {
     EXPECT_EQ(violation_callback_count, 0);  // Should not violate 5° limit
 }
 
+TEST_F(SmoothControlLawHandoverValidatorTest, HardLimitCannotBeRaisedByConfigurationOrEmergencyPhase) {
+    HandoverValidationConfig config;
+    config.max_attitude_deviation_deg = 12.0;
+    config.enable_adaptive_constraints = true;
+    ASSERT_EQ(validator->updateConfiguration(config), StatusCode::OK);
+
+    ASSERT_EQ(validator->startHandover(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::WINDSHEAR_ESCAPE,
+        baseline_attitude,
+        FlightPhase::EMERGENCY), StatusCode::OK);
+
+    Attitude current = baseline_attitude;
+    current.pitch = 5.01;
+    EXPECT_EQ(validator->updateAttitude(current), StatusCode::VALIDATION_FAILED);
+    EXPECT_EQ(violation_callback_count, 1);
+    EXPECT_EQ(validator->completeHandover(), StatusCode::VALIDATION_FAILED);
+}
+
+TEST_F(SmoothControlLawHandoverValidatorTest, InvalidAttitudeDoesNotCreateTelemetryAndFailureIsLatched) {
+    ASSERT_EQ(validator->startHandover(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::HEADING_HOLD,
+        baseline_attitude), StatusCode::OK);
+    const auto telemetry_size = validator->getTelemetryHistory().size();
+
+    Attitude invalid = baseline_attitude;
+    invalid.roll = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(validator->updateAttitude(invalid), StatusCode::VALIDATION_FAILED);
+    EXPECT_EQ(validator->getTelemetryHistory().size(), telemetry_size);
+    ASSERT_EQ(violation_callback_count, 1);
+    EXPECT_TRUE(last_violation_data.constraint_violated);
+
+    EXPECT_EQ(validator->updateAttitude(baseline_attitude), StatusCode::VALIDATION_FAILED);
+    EXPECT_EQ(validator->completeHandover(), StatusCode::VALIDATION_FAILED);
+    EXPECT_FALSE(last_completion_success);
+}
+
+TEST_F(SmoothControlLawHandoverValidatorTest, InvalidBaselineCannotStartHandover) {
+    Attitude invalid_baseline = baseline_attitude;
+    invalid_baseline.yaw = std::numeric_limits<double>::infinity();
+
+    EXPECT_EQ(validator->startHandover(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::HEADING_HOLD,
+        invalid_baseline), StatusCode::VALIDATION_FAILED);
+    EXPECT_FALSE(validator->isHandoverInProgress());
+}
+
+TEST_F(SmoothControlLawHandoverValidatorTest, DeviationRatesUseSensorAcquisitionTimes) {
+    RecordProperty("requirements", "FR-AFDM-05 PR-AFDM-02 VR-AFDM-02");
+    HandoverValidationConfig limits;
+    limits.deviation_rate_limit_deg_per_s = 10.0;
+    ASSERT_EQ(validator->updateConfiguration(limits), StatusCode::OK);
+    const auto baseline_time = std::chrono::steady_clock::now() - 200ms;
+    ASSERT_EQ(validator->startHandover(
+                  AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD,
+                  baseline_attitude, FlightPhase::CRUISE, baseline_time),
+              StatusCode::OK);
+    auto sample = baseline_attitude;
+    sample.roll += 0.8;
+    EXPECT_EQ(validator->updateAttitude(sample, baseline_time + 100ms), StatusCode::OK);
+    sample.roll += 0.6;
+    EXPECT_EQ(validator->updateAttitude(sample, baseline_time + 150ms),
+              StatusCode::VALIDATION_FAILED);
+    EXPECT_EQ(validator->completeHandover(), StatusCode::VALIDATION_FAILED);
+    EXPECT_EQ(violation_callback_count, 1);
+}
+
 TEST_F(SmoothControlLawHandoverValidatorTest, TimeoutTest) {
     // Configure short timeout
     HandoverValidationConfig config;
@@ -277,6 +347,25 @@ TEST_F(SmoothControlLawHandoverValidatorTest, TimeoutTest) {
     // Any update should trigger timeout
     StatusCode result = validator->updateAttitude(baseline_attitude);
     EXPECT_EQ(result, StatusCode::ERROR_TIMEOUT);
+}
+
+TEST_F(SmoothControlLawHandoverValidatorTest, CompletionAfterTimeoutFailsWithoutAttitudeUpdate) {
+    HandoverValidationConfig config;
+    config.max_handover_duration = 30ms;
+    ASSERT_EQ(validator->updateConfiguration(config), StatusCode::OK);
+    ASSERT_EQ(validator->startHandover(
+        AutopilotMode::ALTITUDE_HOLD,
+        AutopilotMode::HEADING_HOLD,
+        baseline_attitude), StatusCode::OK);
+
+    std::this_thread::sleep_for(45ms);
+    EXPECT_EQ(validator->completeHandover(), StatusCode::ERROR_TIMEOUT);
+    EXPECT_FALSE(validator->isHandoverInProgress());
+    EXPECT_FALSE(last_completion_success);
+    const auto metrics = validator->getValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.failed_handovers, 1U);
+    EXPECT_GE(metrics.max_handover_duration_ms, config.max_handover_duration.count());
 }
 
 TEST_F(SmoothControlLawHandoverValidatorTest, AbortHandoverTest) {
@@ -436,20 +525,20 @@ TEST_F(SmoothControlLawHandoverValidatorTest, AdaptiveConstraintsTest) {
 
     validator->completeHandover();
 
-    // Test relaxed constraint for emergency
+    // Emergency phase still observes the hard five degree limit
     validator->startHandover(
         AutopilotMode::ALTITUDE_HOLD,
         AutopilotMode::WINDSHEAR_ESCAPE,
         baseline_attitude,
-        FlightPhase::EMERGENCY);  // Emergency phase
+        FlightPhase::EMERGENCY);
 
-    // 6° change should be OK for emergency (7° limit)
+    // 6° change must violate the hard limit
     simulateAbruptTransition(6.0, 0.0, 0.0);
 
-    EXPECT_EQ(violation_callback_count, 1);  // No new violations
+    EXPECT_EQ(violation_callback_count, 2);
 
     StatusCode result = validator->completeHandover();
-    EXPECT_EQ(result, StatusCode::OK);
+    EXPECT_EQ(result, StatusCode::VALIDATION_FAILED);
 }
 
 TEST_F(SmoothControlLawHandoverValidatorTest, ProgressTrackingTest) {

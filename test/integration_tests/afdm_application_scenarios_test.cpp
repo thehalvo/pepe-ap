@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -110,6 +111,13 @@ protected:
             runtime_config_.primary_aoa_sensor_id,
             runtime_config_.secondary_aoa_sensor_id};
 
+        // Integrate a constant yaw acceleration for one second, then hold
+        // the turn rate. Both sensor channels observe the same motion.
+        const double elapsed = turn_start_ == TimePoint{} ? 0.0 :
+            std::chrono::duration<double>(now - turn_start_).count();
+        const double acceleration_time = std::min(1.0, elapsed);
+        const double yaw_rate = 8.0 * acceleration_time;
+        const double yaw = 90.0 + yaw_rate * (elapsed - 0.5 * acceleration_time);
         auto channels = std::make_shared<std::vector<SensorData>>(2);
         for (std::size_t index = 0; index < channels->size(); ++index) {
             auto& sample = (*channels)[index];
@@ -124,9 +132,10 @@ protected:
             sample.state.angle_of_attack = 3.0;
             sample.state.attitude.pitch = 1.0;
             sample.state.attitude.roll = 0.0;
-            sample.state.attitude.yaw = 90.0;
-            sample.state.heading = 90.0;
-            sample.state.track = 90.0;
+            sample.state.attitude.yaw = yaw;
+            sample.state.yaw_rate = yaw_rate;
+            sample.state.heading = yaw;
+            sample.state.track = yaw;
             sample.state.track_valid = true;
             sample.state.ground_speed = 180.0;
             sample.state.engine_operating = true;
@@ -182,6 +191,7 @@ protected:
     pilot_interfaces::ModeControlPanel panel_;
     int producer_owner_ = 0;
     std::atomic<StatusCode> producer_error_{StatusCode::OK};
+    TimePoint turn_start_{};
 };
 
 TEST_F(AFDMApplicationScenariosTest, LateRegistrationRejectsEarlyEngagementAndTransmitsHeadingZero) {
@@ -260,6 +270,106 @@ TEST_F(AFDMApplicationScenariosTest, QueuedEngagementExpiresBeforeDelayedFreshMe
     ASSERT_EQ(director_->requestModeEngagement(AutopilotMode::HEADING_HOLD), StatusCode::OK);
     ASSERT_EQ(director_->processTimingEnforcement(), StatusCode::OK);
     EXPECT_EQ(director_->getActiveMode(), AutopilotMode::HEADING_HOLD);
+}
+
+TEST_F(AFDMApplicationScenariosTest, ScheduledHandoverKeepsFCCModeUntilCompletion) {
+    RecordProperty("requirements", "FR-AFDM-05 FR-AFDM-07 PR-AFDM-02 VR-AFDM-02");
+    turn_start_ = std::chrono::steady_clock::now();
+    ASSERT_EQ(publishFreshAircraftState(), StatusCode::OK);
+    ASSERT_EQ(director_->setModeTarget(AutopilotMode::HEADING_HOLD, 90.0), StatusCode::OK);
+    ASSERT_EQ(director_->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    const auto next_selection = std::chrono::steady_clock::now() +
+        TimingConstraints::MODE_TRANSITION_DELAY;
+    ASSERT_TRUE(startRTOS());
+
+    const auto process_fcc = [this] {
+        const auto status = fcc_->processAFDMCommandInterface();
+        return status == StatusCode::OK || status == StatusCode::ERROR_TIMEOUT;
+    };
+    const auto wait_for_mode = [this, &process_fcc](AutopilotMode mode,
+                                                    std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        do {
+            if (!process_fcc()) return false;
+            if (fcc_->getMode() == mode) return true;
+            std::this_thread::sleep_for(2ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    const auto wait_for_handover = [this, &process_fcc](AutopilotMode target,
+                                                        AutopilotMode retained,
+                                                        std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        do {
+            if (!process_fcc() || fcc_->getMode() != retained) return false;
+            const auto handover = director_->getHandoverState();
+            if (director_->getActiveMode() == target && handover.handover_in_progress) {
+                return true;
+            }
+            std::this_thread::sleep_for(2ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    const auto wait_for_handover_end = [this, &process_fcc](AutopilotMode retained,
+                                                            std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        do {
+            if (!director_->getHandoverState().handover_in_progress) return true;
+            if (!process_fcc()) return false;
+            if (fcc_->getMode() != retained) {
+                return !director_->getHandoverState().handover_in_progress;
+            }
+            std::this_thread::sleep_for(2ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+
+    ASSERT_TRUE(wait_for_mode(AutopilotMode::HEADING_HOLD, 1s));
+    std::this_thread::sleep_until(next_selection);
+    ASSERT_EQ(director_->setModeTarget(AutopilotMode::ALTITUDE_HOLD, 10000.0),
+              StatusCode::OK);
+    const auto handover_requested_at = std::chrono::steady_clock::now();
+    ASSERT_EQ(director_->requestModeEngagement(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_TRUE(wait_for_handover(
+        AutopilotMode::ALTITUDE_HOLD, AutopilotMode::HEADING_HOLD, 1s));
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::HEADING_HOLD);
+    const auto pending = director_->getCurrentState();
+    ASSERT_TRUE(pending.mode_transition_in_progress);
+    const auto publications_before_handover =
+        publisher_->getStatistics().published_messages;
+    ASSERT_TRUE(wait_for_handover_end(AutopilotMode::HEADING_HOLD, 1200ms));
+    EXPECT_GT(publisher_->getStatistics().published_messages,
+              publications_before_handover + 1U);
+    EXPECT_FALSE(fcc_->getAFDMCommunicationLossStatus().latched);
+    const auto successful_handover = director_->getHandoverState();
+    EXPECT_TRUE(successful_handover.validation_passed);
+    EXPECT_LE(successful_handover.max_yaw_deviation, 5.0);
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    ASSERT_TRUE(wait_for_mode(AutopilotMode::ALTITUDE_HOLD, 1s));
+    EXPECT_LE(std::chrono::steady_clock::now() - handover_requested_at, 1s);
+    EXPECT_NE(director_->getCurrentState().mode_generation, pending.mode_generation);
+    EXPECT_NE(director_->publishCommandToFCC({}, pending.current_mode, pending), StatusCode::OK);
+
+    ASSERT_EQ(director_->requestModeEngagement(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_TRUE(wait_for_handover(
+        AutopilotMode::HEADING_HOLD, AutopilotMode::ALTITUDE_HOLD, 1s));
+    // At the established rate the second handover crosses five degrees.
+    ASSERT_TRUE(wait_for_handover_end(AutopilotMode::ALTITUDE_HOLD, 1s));
+    const auto failed_handover = director_->getHandoverState();
+    EXPECT_FALSE(failed_handover.validation_passed);
+    EXPECT_GT(failed_handover.max_yaw_deviation, 5.0);
+    EXPECT_TRUE(director_->areSensorInputsValid());
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::ALTITUDE_HOLD);
+
+    // Returning to the mode that still owns the FCC cancels the pending selection.
+    ASSERT_EQ(director_->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_TRUE(director_->getHandoverState().handover_in_progress);
+    ASSERT_EQ(director_->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    EXPECT_FALSE(director_->getHandoverState().handover_in_progress);
+    EXPECT_FALSE(director_->getCurrentState().mode_transition_in_progress);
+    EXPECT_EQ(director_->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(fcc_->getMode(), AutopilotMode::ALTITUDE_HOLD);
 }
 
 }

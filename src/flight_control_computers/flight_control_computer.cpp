@@ -6917,6 +6917,29 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
             return StatusCode::ERROR_INVALID_STATE;
         }
     }
+    const bool provisional_mode_change = message.mode_transition_in_progress &&
+        active_mode != current_mode_ && active_mode != AutopilotMode::NONE;
+    if (provisional_mode_change) {
+        if (current_mode_ == AutopilotMode::APPROACH &&
+            !directorGuidanceCurrentUnlocked()) {
+            resetDirectorGuidanceUnlocked(current_authority);
+            approach_loss_latched_ = true;
+            pilot_input_metrics_["afdm_command_interface_approach_loss_latched"] = 1.0;
+            pilot_input_metrics_["last_afdm_command_interface_status"] =
+                static_cast<double>(static_cast<int>(StatusCode::ERROR_DATA_STALE));
+            return StatusCode::ERROR_DATA_STALE;
+        }
+
+        // A provisional frame cannot change the accepted mode or its references.
+        afdm_mode_transition_in_progress_ = true;
+        last_afdm_command_sequence_ = message.sequence_number;
+        pilot_input_metrics_["afdm_command_interface_stream_silent"] = 0.0;
+        pilot_input_metrics_["afdm_command_interface_stream_silence_duration_ms"] = 0.0;
+        pilot_input_metrics_["afdm_command_interface_receives"] += 1.0;
+        pilot_input_metrics_["last_afdm_command_sequence"] =
+            static_cast<double>(message.sequence_number);
+        return StatusCode::OK;
+    }
     Degrees pitch = message.guidance_commands.pitch;
     std::optional<ApproachReference> approach;
     if (active_mode == AutopilotMode::APPROACH) {

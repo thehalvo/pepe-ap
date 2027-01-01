@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "autopilot_flight_director.h"
 #include "autopilot_flight_director_test_support.h"
+#include "mode_transition_handler.h"
 #include "smooth_control_law_handover_validator.h"
 #include <algorithm>
 #include <chrono>
@@ -516,6 +517,8 @@ TEST_F(AutopilotHandoverIntegrationTest, CertificationReportGenerationTest) {
 
     ASSERT_EQ(advanceToPhase(FlightPhase::APPROACH), StatusCode::OK);
     waitForModeTransitionInterval();
+    ASSERT_EQ(autopilot->setModeTarget(AutopilotMode::APPROACH, aircraft_state_.altitude),
+              StatusCode::OK);
     ASSERT_EQ(autopilot->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     EXPECT_NE(
         simulateAbruptModeTransition(
@@ -553,6 +556,9 @@ TEST_F(AutopilotHandoverIntegrationTest, FlightPhaseAdaptiveConstraintsTest) {
 
     ASSERT_EQ(advanceToPhase(FlightPhase::APPROACH), StatusCode::OK);
     waitForModeTransitionInterval();
+    // Keep the selected approach target valid throughout the two second maneuver.
+    ASSERT_EQ(autopilot->setModeTarget(AutopilotMode::APPROACH, aircraft_state_.altitude),
+              StatusCode::OK);
     ASSERT_EQ(autopilot->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
     const StatusCode approach_result = simulateSmoothModeTransition(
         AutopilotMode::APPROACH,
@@ -614,4 +620,80 @@ TEST_F(AutopilotHandoverIntegrationTest, ModeReversionOnSevereDeviationTest) {
     const auto metrics = autopilot->getHandoverValidationMetrics();
     EXPECT_GE(metrics.failed_handovers, 1U);
     EXPECT_GE(metrics.worst_case_pitch_deviation, 8.0);
+}
+
+TEST(ModeTransitionHandlerValidationTest, ConfiguredLimitsCannotRelaxTheAttitudeBound) {
+    RecordProperty("requirements", "FR-AFDM-05 PR-AFDM-02 VR-AFDM-02");
+    ModeTransitionHandler handler;
+    ASSERT_EQ(handler.initialize(), StatusCode::OK);
+
+    constexpr auto source = AutopilotMode::ALTITUDE_HOLD;
+    constexpr auto destination = AutopilotMode::HEADING_HOLD;
+    auto limits = handler.getTransitionLimits(source, destination);
+    limits.max_pitch_change_deg = 8.0;
+    limits.max_bank_change_deg = 9.0;
+    ASSERT_EQ(handler.configureTransitionLimits(source, destination, limits), StatusCode::OK);
+    const auto applied = handler.getTransitionLimits(source, destination);
+    EXPECT_DOUBLE_EQ(applied.max_pitch_change_deg, 5.0);
+    EXPECT_DOUBLE_EQ(applied.max_bank_change_deg, 5.0);
+
+    ASSERT_EQ(handler.startTransition(source, destination, {}), StatusCode::OK);
+    EXPECT_EQ(handler.updateTransition({5.0, -5.0, 0.0}, 5.0), StatusCode::OK);
+    EXPECT_EQ(handler.updateTransition({5.0, -5.01, 0.0}, 0.1), StatusCode::VALIDATION_FAILED);
+    EXPECT_TRUE(handler.getTransitionState().limits_exceeded);
+}
+
+TEST(ModeTransitionHandlerValidationTest, TerminalRateViolationCannotCompleteOrBlend) {
+    ModeTransitionHandler handler;
+    ASSERT_EQ(handler.initialize(), StatusCode::OK);
+
+    const AutopilotMode from_mode = AutopilotMode::ALTITUDE_HOLD;
+    const AutopilotMode to_mode = AutopilotMode::HEADING_HOLD;
+    auto limits = handler.getTransitionLimits(from_mode, to_mode);
+    limits.transition_time_sec = 0.0;
+    ASSERT_EQ(handler.configureTransitionLimits(from_mode, to_mode, limits), StatusCode::OK);
+
+    Attitude initial_attitude;
+    ASSERT_EQ(handler.startTransition(from_mode, to_mode, initial_attitude), StatusCode::OK);
+
+    Attitude terminal_attitude = initial_attitude;
+    terminal_attitude.pitch = 4.0;
+    EXPECT_EQ(handler.updateTransition(terminal_attitude, 1.0), StatusCode::VALIDATION_FAILED);
+
+    const auto state = handler.getTransitionState();
+    EXPECT_TRUE(state.in_transition);
+    EXPECT_TRUE(state.limits_exceeded);
+    EXPECT_DOUBLE_EQ(state.progress, 0.0);
+    EXPECT_DOUBLE_EQ(state.max_pitch_rate_observed, 4.0);
+    const auto blending = handler.getBlendingState();
+    EXPECT_FALSE(blending.blending_active);
+    EXPECT_DOUBLE_EQ(blending.blend_factor, 0.0);
+    EXPECT_EQ(handler.updateBlending({}, {}), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(handler.completeTransition(), StatusCode::VALIDATION_FAILED);
+
+    const auto validation = handler.validateTransition(terminal_attitude);
+    EXPECT_FALSE(validation.valid);
+    EXPECT_TRUE(validation.limits_exceeded);
+}
+
+TEST(ModeTransitionHandlerValidationTest, UsesProvidedSampleIntervalForRateValidation) {
+    ModeTransitionHandler handler;
+    ASSERT_EQ(handler.initialize(), StatusCode::OK);
+
+    const AutopilotMode from_mode = AutopilotMode::ALTITUDE_HOLD;
+    const AutopilotMode to_mode = AutopilotMode::HEADING_HOLD;
+    auto limits = handler.getTransitionLimits(from_mode, to_mode);
+    limits.transition_time_sec = 60.0;
+    ASSERT_EQ(handler.configureTransitionLimits(from_mode, to_mode, limits), StatusCode::OK);
+
+    Attitude initial_attitude;
+    ASSERT_EQ(handler.startTransition(from_mode, to_mode, initial_attitude), StatusCode::OK);
+
+    Attitude sampled_attitude = initial_attitude;
+    sampled_attitude.pitch = 1.0;
+    EXPECT_EQ(handler.updateTransition(sampled_attitude, 1.0), StatusCode::OK);
+
+    const auto state = handler.getTransitionState();
+    EXPECT_FALSE(state.limits_exceeded);
+    EXPECT_DOUBLE_EQ(state.max_pitch_rate_observed, 1.0);
 }

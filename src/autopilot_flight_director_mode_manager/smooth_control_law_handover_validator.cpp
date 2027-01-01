@@ -7,8 +7,30 @@
 
 namespace ap {
 
+namespace {
+
+bool validAttitudeLimits(const HandoverValidationConfig& config) {
+    return std::isfinite(config.max_attitude_deviation_deg) && config.max_attitude_deviation_deg >= 0.0 &&
+           std::isfinite(config.deviation_rate_limit_deg_per_s) && config.deviation_rate_limit_deg_per_s >= 0.0;
+}
+
+HandoverValidationConfig boundedConfig(HandoverValidationConfig config) {
+    if (!validAttitudeLimits(config)) return config;
+    config.max_attitude_deviation_deg = std::min(config.max_attitude_deviation_deg,
+                                                 HandoverValidationConfig::MAX_ATTITUDE_DEVIATION_DEG);
+    return config;
+}
+
+bool hasFiniteAttitude(const Attitude& attitude) {
+    return std::isfinite(attitude.pitch) &&
+           std::isfinite(attitude.roll) &&
+           std::isfinite(attitude.yaw);
+}
+
+}
+
 SmoothControlLawHandoverValidator::SmoothControlLawHandoverValidator(const HandoverValidationConfig& config)
-    : config_(config),
+    : config_(boundedConfig(config)),
       handover_in_progress_(false),
       from_mode_(AutopilotMode::NONE),
       to_mode_(AutopilotMode::NONE),
@@ -63,13 +85,19 @@ StatusCode SmoothControlLawHandoverValidator::startHandover(
     AutopilotMode from_mode,
     AutopilotMode to_mode,
     const Attitude& baseline_attitude,
-    FlightPhase flight_phase) {
+    FlightPhase flight_phase,
+    std::optional<TimePoint> baseline_time) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Check if handover is already in progress
     if (handover_in_progress_) {
         return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    if (!validAttitudeLimits(config_)) return StatusCode::ERROR_INVALID_PARAMETER;
+    if (!hasFiniteAttitude(baseline_attitude)) {
+        return StatusCode::VALIDATION_FAILED;
     }
 
     // Initialize handover state
@@ -107,7 +135,7 @@ StatusCode SmoothControlLawHandoverValidator::startHandover(
 
     // Record initial telemetry point
     AttitudeDeviationData initial_data{};
-    initial_data.timestamp = handover_start_time_;
+    initial_data.timestamp = baseline_time.value_or(handover_start_time_);
     initial_data.time_since_start_ms = 0.0;
     telemetry_history_.push_back(initial_data);
 
@@ -124,15 +152,43 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
         return StatusCode::ERROR_INVALID_STATE;
     }
 
-    // Use provided time or current time
-    auto now = current_time.value_or(std::chrono::steady_clock::now());
-
-    // Check for timeout
-    auto elapsed = now - handover_start_time_;
-    if (elapsed > config_.max_handover_duration) {
+    // Sensor acquisition times determine rates. Task scheduling latency
+    // must neither inflate a measured rate nor extend a handover deadline.
+    const auto wall_time = std::chrono::steady_clock::now();
+    const auto now = current_time.value_or(wall_time);
+    if (std::max(now, wall_time) - handover_start_time_ >= config_.max_handover_duration) {
         failure_reason_ = "Handover timeout exceeded";
         validation_passed_ = false;
         return StatusCode::ERROR_TIMEOUT;
+    }
+
+    if (now < telemetry_history_.back().timestamp) {
+        validation_passed_ = false;
+        failure_reason_ = "Out of order attitude sample";
+        return StatusCode::VALIDATION_FAILED;
+    }
+    const auto elapsed = now - telemetry_history_.front().timestamp;
+    const double raw_pitch_difference = current_attitude.pitch - baseline_attitude_.pitch;
+    const double raw_roll_difference = current_attitude.roll - baseline_attitude_.roll;
+    const double raw_yaw_difference = current_attitude.yaw - baseline_attitude_.yaw;
+    if (!hasFiniteAttitude(current_attitude) ||
+        !std::isfinite(raw_pitch_difference) ||
+        !std::isfinite(raw_roll_difference) ||
+        !std::isfinite(raw_yaw_difference)) {
+        AttitudeDeviationData invalid_deviation{};
+        invalid_deviation.timestamp = now;
+        invalid_deviation.constraint_violated = true;
+        invalid_deviation.time_since_start_ms =
+            std::chrono::duration<double, std::milli>(elapsed).count();
+
+        failure_reason_ = "Invalid attitude sample during handover";
+        validation_passed_ = false;
+        constraint_violated_ = true;
+        violation_time_ = now;
+        if (config_.enable_real_time_alerts) {
+            notifyConstraintViolation(invalid_deviation);
+        }
+        return StatusCode::VALIDATION_FAILED;
     }
 
     // Update current attitude
@@ -158,6 +214,7 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
         if (rate > config_.deviation_rate_limit_deg_per_s) {
             deviation.constraint_violated = true;
             constraint_violated_ = true;
+            validation_passed_ = false;
             failure_reason_ = "Attitude change rate exceeded limit";
             violation_time_ = now;
 
@@ -175,14 +232,7 @@ StatusCode SmoothControlLawHandoverValidator::updateAttitude(
         validation_passed_ = false;
         violation_time_ = now;
 
-        // Set failure reason
-        if (std::abs(deviation.pitch_deviation) > config_.max_attitude_deviation_deg) {
-            failure_reason_ = "Pitch deviation exceeded ±" + std::to_string(config_.max_attitude_deviation_deg) + "°";
-        } else if (std::abs(deviation.roll_deviation) > config_.max_attitude_deviation_deg) {
-            failure_reason_ = "Roll deviation exceeded ±" + std::to_string(config_.max_attitude_deviation_deg) + "°";
-        } else if (std::abs(deviation.yaw_deviation) > config_.max_attitude_deviation_deg) {
-            failure_reason_ = "Yaw deviation exceeded ±" + std::to_string(config_.max_attitude_deviation_deg) + "°";
-        }
+        failure_reason_ = "Attitude deviation exceeded the applicable handover limit";
 
         // Notify callbacks
         if (config_.enable_real_time_alerts && !violation_notified) {
@@ -220,8 +270,15 @@ StatusCode SmoothControlLawHandoverValidator::completeHandover() {
     auto now = std::chrono::steady_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - handover_start_time_);
 
+    const bool timed_out = now - handover_start_time_ >= config_.max_handover_duration;
+    if (timed_out) {
+        failure_reason_ = "Handover timeout exceeded";
+        validation_passed_ = false;
+    }
+
     // Final validation check
-    bool success = validation_passed_ && !constraint_violated_;
+    const bool success = validation_passed_ && !constraint_violated_ && !timed_out;
+    last_update_time_ = now;
 
     // Update metrics
     updateMetrics(success);
@@ -247,6 +304,7 @@ StatusCode SmoothControlLawHandoverValidator::completeHandover() {
     // Reset state
     handover_in_progress_ = false;
 
+    if (timed_out) return StatusCode::ERROR_TIMEOUT;
     return success ? StatusCode::OK : StatusCode::VALIDATION_FAILED;
 }
 
@@ -404,8 +462,14 @@ StatusCode SmoothControlLawHandoverValidator::updateConfiguration(const Handover
         return StatusCode::ERROR_INVALID_STATE;
     }
 
-    config_ = config;
+    if (!validAttitudeLimits(config)) return StatusCode::ERROR_INVALID_PARAMETER;
+    config_ = boundedConfig(config);
     return StatusCode::OK;
+}
+
+std::chrono::milliseconds SmoothControlLawHandoverValidator::getMaxHandoverDuration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_.max_handover_duration;
 }
 
 StatusCode SmoothControlLawHandoverValidator::resetMetrics() {
@@ -513,13 +577,9 @@ AttitudeDeviationData SmoothControlLawHandoverValidator::calculateDeviations(
 }
 
 bool SmoothControlLawHandoverValidator::checkConstraintViolation(const AttitudeDeviationData& deviation) const {
-    double constraint = config_.max_attitude_deviation_deg;
-
-    // Use adaptive constraints if enabled
-    if (config_.enable_adaptive_constraints) {
-        constraint = getAdaptiveConstraint(current_flight_phase_);
-    }
-
+    const double constraint = config_.enable_adaptive_constraints
+        ? std::min(config_.max_attitude_deviation_deg, getAdaptiveConstraint(current_flight_phase_))
+        : config_.max_attitude_deviation_deg;
     return (std::abs(deviation.pitch_deviation) > constraint ||
             std::abs(deviation.roll_deviation) > constraint ||
             std::abs(deviation.yaw_deviation) > constraint);
@@ -539,10 +599,8 @@ double SmoothControlLawHandoverValidator::getAdaptiveConstraint(FlightPhase flig
         case FlightPhase::CRUISE:
         case FlightPhase::CLIMB:
         case FlightPhase::DESCENT:
-            return 5.0;  // Standard constraint
-
         case FlightPhase::EMERGENCY:
-            return 7.0;  // Relaxed for emergency maneuvers
+            return HandoverValidationConfig::MAX_ATTITUDE_DEVIATION_DEG;
 
         default:
             return config_.max_attitude_deviation_deg;
@@ -550,14 +608,7 @@ double SmoothControlLawHandoverValidator::getAdaptiveConstraint(FlightPhase flig
 }
 
 double SmoothControlLawHandoverValidator::normalizeAngleDifference(double angle_diff) const {
-    // Normalize to [-180, 180] range
-    while (angle_diff > 180.0) {
-        angle_diff -= 360.0;
-    }
-    while (angle_diff < -180.0) {
-        angle_diff += 360.0;
-    }
-    return angle_diff;
+    return std::remainder(angle_diff, 360.0);
 }
 
 double SmoothControlLawHandoverValidator::calculateDeviationRate(
@@ -567,7 +618,7 @@ double SmoothControlLawHandoverValidator::calculateDeviationRate(
     double time_diff_s = (current.time_since_start_ms - previous.time_since_start_ms) / 1000.0;
     const double minimum_interval_s =
         static_cast<double>(config_.sampling_interval.count()) / 1000.0;
-    if (time_diff_s < minimum_interval_s) {
+    if (time_diff_s <= 0.0 || time_diff_s < minimum_interval_s) {
         return 0.0;
     }
 
@@ -635,9 +686,10 @@ void SmoothControlLawHandoverValidator::updateMetrics(bool success) {
         metrics_.transition_failures[transition]++;
     }
 
-    // Update duration metrics
-    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
-        last_update_time_ - handover_start_time_).count();
+    // An abort or deadline can occur long after the last observation.
+    const auto end_time = std::max(last_update_time_, std::chrono::steady_clock::now());
+    const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end_time - handover_start_time_).count();
 
     double total_duration = metrics_.average_handover_duration_ms * (metrics_.total_handovers - 1) + duration;
     metrics_.average_handover_duration_ms = total_duration / metrics_.total_handovers;
@@ -681,7 +733,6 @@ std::unique_ptr<SmoothControlLawHandoverValidator> createHandoverValidatorForPha
             break;
 
         case FlightPhase::EMERGENCY:
-            config.max_attitude_deviation_deg = 7.0;
             config.deviation_rate_limit_deg_per_s = 15.0;
             config.max_handover_duration = std::chrono::milliseconds(5000);
             break;

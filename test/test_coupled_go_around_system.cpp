@@ -529,7 +529,7 @@ TEST_F(CoupledGoAroundSystemTest, InvalidAndRejectedUpdatesCannotReplaceAccepted
 }
 
 TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitudeHold) {
-    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-04 FR-AFDM-05");
+    RecordProperty("requirements", "FR-FCC-01 FR-FCC-04 FR-FCC-05 FR-AFDM-04 FR-AFDM-05 FR-AFDM-07 VR-AFDM-02");
     AircraftConfiguration config;
     auto director = std::make_shared<AutopilotFlightDirector>(config);
     auto fcc = std::make_shared<FlightControlComputer>(config);
@@ -579,18 +579,45 @@ TEST_F(CoupledGoAroundSystemTest, PositiveClimbAndStableCaptureHandOverToAltitud
     state.vertical_speed = 0.0;
     ASSERT_EQ(update(25ms), StatusCode::OK);
     ASSERT_EQ(integration_->getState(), GoAroundIntegrationState::TRANSITIONING);
+    // The receiver keeps only the latest frame. Establish the climb reference
+    // before the director starts publishing provisional altitude capture cues.
+    ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+    ASSERT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+    ASSERT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
     ASSERT_EQ(update(210ms), StatusCode::OK);
     EXPECT_EQ(integration_->getState(), GoAroundIntegrationState::STANDBY);
     EXPECT_FALSE(go_around_system_->isActive());
     EXPECT_FALSE(integration_->getBlendedControlCommands().valid);
     EXPECT_EQ(director->getCurrentMode(), AutopilotMode::ALTITUDE_HOLD);
     ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
-    EXPECT_EQ(fcc->getMode(), AutopilotMode::ALTITUDE_HOLD);
-    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 0.0);
+    ASSERT_TRUE(director->getHandoverState().handover_in_progress);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
     const auto outgoing_cue = director->generateControlCommands(state, {});
     ASSERT_TRUE(outgoing_cue.valid);
     EXPECT_NEAR(outgoing_cue.pitch, 11.0, 0.1);
     EXPECT_NEAR(outgoing_cue.pitch_angle_command, 11.0, 0.1);
+
+    const auto deadline = director->getHandoverState().handover_start_time +
+        TimingConstraints::MODE_ENGAGEMENT_TIMEOUT;
+    while (director->getHandoverState().handover_in_progress) {
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::sleep_for(TimingConstraints::FLIGHT_DIRECTOR_PERIOD);
+        state.timestamp = std::chrono::steady_clock::now();
+        ASSERT_EQ(director->updateScheduledInputSnapshot(state, {}), StatusCode::OK);
+        const auto cue = director->generateControlCommands(state, {});
+        ASSERT_TRUE(cue.valid);
+        ASSERT_EQ(director->publishCommandToFCC(cue, AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+        ASSERT_EQ(fcc->processAFDMCommandInterface(), StatusCode::OK);
+        if (director->getHandoverState().handover_in_progress) {
+            EXPECT_EQ(fcc->getMode(), AutopilotMode::GO_AROUND);
+            EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 11.0);
+        }
+    }
+    EXPECT_TRUE(director->getHandoverState().validation_passed);
+    EXPECT_LE(std::chrono::steady_clock::now(), deadline);
+    EXPECT_EQ(fcc->getMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_DOUBLE_EQ(fcc->getAutopilotPitchGuidance(), 0.0);
     EXPECT_DOUBLE_EQ(director->getCurrentState().target_altitude, config_.missed_approach_altitude_ft);
 }
 

@@ -56,6 +56,7 @@ struct ControlLawBlendingState {
  */
 struct TransitionValidationResult {
     bool valid = true;
+    bool limits_exceeded = false;
     bool pitch_limit_ok = true;
     bool bank_limit_ok = true;
     bool pitch_rate_ok = true;
@@ -105,8 +106,9 @@ public:
      * @param current_attitude Current aircraft attitude
      * @return Status code indicating success or failure
      */
-    StatusCode startTransition(AutopilotMode from_mode, AutopilotMode to_mode, 
-                              const Attitude& current_attitude);
+    StatusCode startTransition(
+        AutopilotMode from_mode, AutopilotMode to_mode, const Attitude& current_attitude,
+        std::chrono::milliseconds blend_budget = std::chrono::milliseconds::max());
     
     /**
      * @brief Update transition state
@@ -144,9 +146,11 @@ public:
     /**
      * @brief Validate transition limits
      * @param current_attitude Current aircraft attitude
+     * @param dt Sample interval in seconds, or zero to use the monotonic clock
      * @return Validation result
      */
-    TransitionValidationResult validateTransition(const Attitude& current_attitude) const;
+    TransitionValidationResult validateTransition(
+        const Attitude& current_attitude, double dt = 0.0) const;
     
     /**
      * @brief Blend control commands for smooth transition
@@ -251,6 +255,9 @@ private:
         AutopilotMode from_mode,
         AutopilotMode to_mode) const;
     void resetUnlocked();
+    TransitionValidationResult checkTransitionLimitsUnlocked(
+        const Attitude& current_attitude,
+        double dt) const;
     
     /**
      * @brief Calculate transition profile (S-curve)
@@ -296,6 +303,7 @@ private:
     // Transition state
     ModeTransitionState transition_state_;
     ControlLawBlendingState blending_state_;
+    double blend_duration_sec_{0.0};
     
     // Previous attitude for rate calculation
     Attitude previous_attitude_;

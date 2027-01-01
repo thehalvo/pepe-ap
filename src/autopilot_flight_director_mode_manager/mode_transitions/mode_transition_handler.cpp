@@ -1,4 +1,5 @@
 #include "mode_transition_handler.h"
+#include "smooth_control_law_handover_validator.h"
 #include "go_around_guidance.h"
 #include <cmath>
 #include <algorithm>
@@ -39,9 +40,9 @@ StatusCode ModeTransitionHandler::initialize() {
     return StatusCode::OK;
 }
 
-StatusCode ModeTransitionHandler::startTransition(AutopilotMode from_mode, 
-                                                  AutopilotMode to_mode, 
-                                                  const Attitude& current_attitude) {
+StatusCode ModeTransitionHandler::startTransition(
+    AutopilotMode from_mode, AutopilotMode to_mode, const Attitude& current_attitude,
+    std::chrono::milliseconds blend_budget) {
     std::lock_guard<std::mutex> lock(mutex_);
     
     // Check if a transition is already in progress
@@ -49,7 +50,12 @@ StatusCode ModeTransitionHandler::startTransition(AutopilotMode from_mode,
         return StatusCode::ERROR_INVALID_STATE;
     }
     
-    // Initialize transition state
+    if (blend_budget.count() <= 0 || !std::isfinite(current_attitude.pitch) ||
+        !std::isfinite(current_attitude.roll) || !std::isfinite(current_attitude.yaw)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    blend_duration_sec_ = std::min(getTransitionLimitsUnlocked(from_mode, to_mode).transition_time_sec,
+                                   std::chrono::duration<double>(blend_budget).count());
     transition_state_.in_transition = true;
     transition_state_.from_mode = from_mode;
     transition_state_.to_mode = to_mode;
@@ -83,60 +89,41 @@ StatusCode ModeTransitionHandler::updateTransition(const Attitude& current_attit
     if (!transition_state_.in_transition) {
         return StatusCode::ERROR_INVALID_STATE;
     }
-    
-    auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration<double>(now - transition_state_.start_time).count();
-    if (dt == 0.0) {
-        dt = std::chrono::duration<double>(now - previous_update_time_).count();
+
+    if (transition_state_.limits_exceeded) {
+        blending_state_.blending_active = false;
+        return StatusCode::VALIDATION_FAILED;
     }
     
-    // Get transition limits for this mode pair
-    auto limits = getTransitionLimitsUnlocked(
-        transition_state_.from_mode, transition_state_.to_mode);
+    auto now = std::chrono::steady_clock::now();
+    const auto elapsed = std::chrono::duration<double>(now - transition_state_.start_time).count();
+    const double sample_dt = std::isfinite(dt) && dt > 0.0
+        ? dt
+        : std::chrono::duration<double>(now - previous_update_time_).count();
     
-    // Calculate transition progress using S-curve profile
-    transition_state_.progress = calculateTransitionProfile(elapsed, limits.transition_time_sec);
-    
-    // Update blending factor
-    blending_state_.blend_factor = transition_state_.progress;
-    
-    // Calculate attitude deviations from initial
-    double pitch_deviation = std::abs(current_attitude.pitch - transition_state_.initial_attitude.pitch);
-    double bank_deviation = std::abs(current_attitude.roll - transition_state_.initial_attitude.roll);
+    const auto validation = checkTransitionLimitsUnlocked(current_attitude, sample_dt);
     
     // Update maximum observed deviations
     transition_state_.max_pitch_deviation_observed = std::max(
-        transition_state_.max_pitch_deviation_observed, pitch_deviation);
+        transition_state_.max_pitch_deviation_observed, validation.pitch_deviation);
     transition_state_.max_bank_deviation_observed = std::max(
-        transition_state_.max_bank_deviation_observed, bank_deviation);
-    
-    // Calculate attitude rates
-    if (dt > 0.0) {
-        auto attitude_rates = calculateAttitudeRates(current_attitude, previous_attitude_, dt);
-        
-        double pitch_rate = std::abs(attitude_rates.pitch);
-        double bank_rate = std::abs(attitude_rates.roll);
-        
-        // Update maximum observed rates
-        transition_state_.max_pitch_rate_observed = std::max(
-            transition_state_.max_pitch_rate_observed, pitch_rate);
-        transition_state_.max_bank_rate_observed = std::max(
-            transition_state_.max_bank_rate_observed, bank_rate);
-        
-        // Check for limit violations
-        if (pitch_deviation > limits.max_pitch_change_deg ||
-            bank_deviation > limits.max_bank_change_deg ||
-            pitch_rate > limits.max_pitch_rate_deg_per_sec ||
-            bank_rate > limits.max_bank_rate_deg_per_sec) {
-            
-            transition_state_.limits_exceeded = true;
-            transition_metrics_["limit_violations"] += 1.0;
-        }
+        transition_state_.max_bank_deviation_observed, validation.bank_deviation);
+    transition_state_.max_pitch_rate_observed = std::max(
+        transition_state_.max_pitch_rate_observed, validation.pitch_rate);
+    transition_state_.max_bank_rate_observed = std::max(
+        transition_state_.max_bank_rate_observed, validation.bank_rate);
+
+    if (!validation.valid) {
+        transition_state_.limits_exceeded = true;
+        transition_metrics_["limit_violations"] += 1.0;
+        blending_state_.blending_active = false;
+        return StatusCode::VALIDATION_FAILED;
     }
-    
-    // Update previous attitude for next rate calculation
+
     previous_attitude_ = current_attitude;
     previous_update_time_ = now;
+    transition_state_.progress = calculateTransitionProfile(elapsed, blend_duration_sec_);
+    blending_state_.blend_factor = transition_state_.progress;
     
     // Complete transition if progress reaches 1.0
     if (transition_state_.progress >= 1.0) {
@@ -156,6 +143,11 @@ StatusCode ModeTransitionHandler::completeTransitionUnlocked() {
     
     if (!transition_state_.in_transition) {
         return StatusCode::ERROR_INVALID_STATE;
+    }
+
+    if (transition_state_.limits_exceeded) {
+        blending_state_.blending_active = false;
+        return StatusCode::VALIDATION_FAILED;
     }
     
     auto end_time = std::chrono::steady_clock::now();
@@ -218,47 +210,22 @@ ModeTransitionState ModeTransitionHandler::getTransitionState() const {
 }
 
 TransitionValidationResult ModeTransitionHandler::validateTransition(
-    const Attitude& current_attitude) const {
-    
+    const Attitude& current_attitude, double dt) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    
-    TransitionValidationResult result;
-    
+
+    const double interval = std::isfinite(dt) && dt > 0.0
+        ? dt
+        : std::chrono::duration<double>(std::chrono::steady_clock::now() - previous_update_time_).count();
+    auto result = checkTransitionLimitsUnlocked(current_attitude, interval);
     if (!transition_state_.in_transition) {
-        result.valid = true;
         result.validation_message = "No transition in progress";
         return result;
     }
-    
-    // Get limits for current transition
+
     auto limits = getTransitionLimitsUnlocked(
         transition_state_.from_mode, transition_state_.to_mode);
-    
-    // Calculate deviations
-    result.pitch_deviation = std::abs(current_attitude.pitch - transition_state_.initial_attitude.pitch);
-    result.bank_deviation = std::abs(current_attitude.roll - transition_state_.initial_attitude.roll);
-    
-    // Validate against limits
-    result.pitch_limit_ok = result.pitch_deviation <= limits.max_pitch_change_deg;
-    result.bank_limit_ok = result.bank_deviation <= limits.max_bank_change_deg;
-    
-    // Calculate rates if we have previous data
-    auto now = std::chrono::steady_clock::now();
-    auto dt = std::chrono::duration<double>(now - previous_update_time_).count();
-    
-    if (dt > 0.0) {
-        auto rates = calculateAttitudeRates(current_attitude, previous_attitude_, dt);
-        result.pitch_rate = std::abs(rates.pitch);
-        result.bank_rate = std::abs(rates.roll);
-        
-        result.pitch_rate_ok = result.pitch_rate <= limits.max_pitch_rate_deg_per_sec;
-        result.bank_rate_ok = result.bank_rate <= limits.max_bank_rate_deg_per_sec;
-    } else {
-        result.pitch_rate_ok = true;
-        result.bank_rate_ok = true;
-    }
-    
-    // Calculate smoothness score based on rate changes
+
+    // Keep the public smoothness score based on the validated sample rates.
     result.smoothness_score = 1.0;
     if (limits.max_pitch_rate_deg_per_sec > 0.0) {
         result.smoothness_score *= (1.0 - result.pitch_rate / limits.max_pitch_rate_deg_per_sec);
@@ -267,19 +234,13 @@ TransitionValidationResult ModeTransitionHandler::validateTransition(
         result.smoothness_score *= (1.0 - result.bank_rate / limits.max_bank_rate_deg_per_sec);
     }
     result.smoothness_score = std::max(0.0, result.smoothness_score);
-    
-    result.smoothness_ok = result.smoothness_score >= 0.5; // 50% smoothness threshold
-    
-    // Overall validation
-    result.valid = result.pitch_limit_ok && result.bank_limit_ok && 
-                  result.pitch_rate_ok && result.bank_rate_ok &&
-                  result.smoothness_ok;
-    
-    // Generate validation message
-    std::ostringstream msg;
-    msg << std::fixed << std::setprecision(2);
-    
+    result.smoothness_ok = result.smoothness_score >= 0.5;
+    result.limits_exceeded = transition_state_.limits_exceeded;
+    result.valid = result.valid && result.smoothness_ok && !result.limits_exceeded;
+
     if (!result.valid) {
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(2);
         msg << "Transition validation failed: ";
         if (!result.pitch_limit_ok) {
             msg << "Pitch deviation " << result.pitch_deviation << "° exceeds limit; ";
@@ -296,12 +257,51 @@ TransitionValidationResult ModeTransitionHandler::validateTransition(
         if (!result.smoothness_ok) {
             msg << "Smoothness score " << result.smoothness_score << " below threshold; ";
         }
+        if (result.limits_exceeded) {
+            msg << "A previous sample exceeded transition limits; ";
+        }
+        result.validation_message = msg.str();
     } else {
-        msg << "Transition validation passed";
+        result.validation_message = "Transition validation passed";
     }
-    
-    result.validation_message = msg.str();
-    
+    return result;
+}
+
+TransitionValidationResult ModeTransitionHandler::checkTransitionLimitsUnlocked(
+    const Attitude& current_attitude,
+    double dt) const {
+    TransitionValidationResult result;
+
+    if (!transition_state_.in_transition) {
+        return result;
+    }
+
+    // Get limits for current transition
+    auto limits = getTransitionLimitsUnlocked(
+        transition_state_.from_mode, transition_state_.to_mode);
+
+    // Calculate deviations
+    result.pitch_deviation = std::abs(current_attitude.pitch - transition_state_.initial_attitude.pitch);
+    result.bank_deviation = std::abs(current_attitude.roll - transition_state_.initial_attitude.roll);
+
+    // Validate against limits
+    result.pitch_limit_ok = result.pitch_deviation <= limits.max_pitch_change_deg;
+    result.bank_limit_ok = result.bank_deviation <= limits.max_bank_change_deg;
+
+    // Calculate rates if we have previous data
+    if (dt > 0.0) {
+        auto rates = calculateAttitudeRates(current_attitude, previous_attitude_, dt);
+        result.pitch_rate = std::abs(rates.pitch);
+        result.bank_rate = std::abs(rates.roll);
+
+        result.pitch_rate_ok = result.pitch_rate <= limits.max_pitch_rate_deg_per_sec;
+        result.bank_rate_ok = result.bank_rate <= limits.max_bank_rate_deg_per_sec;
+    } else {
+        result.pitch_rate_ok = true;
+        result.bank_rate_ok = true;
+    }
+    result.valid = result.pitch_limit_ok && result.bank_limit_ok &&
+        result.pitch_rate_ok && result.bank_rate_ok;
     return result;
 }
 
@@ -405,8 +405,19 @@ StatusCode ModeTransitionHandler::configureTransitionLimits(
     
     std::lock_guard<std::mutex> lock(mutex_);
     
-    std::string key = generateTransitionKey(from_mode, to_mode);
-    transition_limits_[key] = limits;
+    if (!std::isfinite(limits.max_pitch_change_deg) || limits.max_pitch_change_deg < 0.0 ||
+        !std::isfinite(limits.max_bank_change_deg) || limits.max_bank_change_deg < 0.0 ||
+        !std::isfinite(limits.max_pitch_rate_deg_per_sec) || limits.max_pitch_rate_deg_per_sec < 0.0 ||
+        !std::isfinite(limits.max_bank_rate_deg_per_sec) || limits.max_bank_rate_deg_per_sec < 0.0 ||
+        !std::isfinite(limits.transition_time_sec) || limits.transition_time_sec < 0.0) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+
+    constexpr auto maximum = HandoverValidationConfig::MAX_ATTITUDE_DEVIATION_DEG;
+    auto bounded = limits;
+    bounded.max_pitch_change_deg = std::min(limits.max_pitch_change_deg, maximum);
+    bounded.max_bank_change_deg = std::min(limits.max_bank_change_deg, maximum);
+    transition_limits_[generateTransitionKey(from_mode, to_mode)] = bounded;
     
     return StatusCode::OK;
 }
@@ -592,10 +603,8 @@ void ModeTransitionHandler::initializeDefaultLimits() {
     approach_limits.transition_time_sec = std::chrono::duration<double>(approach_blend_time).count();
     approach_limits.smooth_transition_required = true;
     
-    // Go-around transitions (relaxed limits for emergency)
+    // Go around changes the rate limits while retaining the attitude bound.
     ModeTransitionLimits go_around_limits;
-    go_around_limits.max_pitch_change_deg = 10.0;
-    go_around_limits.max_bank_change_deg = 10.0;
     go_around_limits.max_pitch_rate_deg_per_sec = 5.0;
     go_around_limits.max_bank_rate_deg_per_sec = 10.0;
     go_around_limits.transition_time_sec = 1.0;

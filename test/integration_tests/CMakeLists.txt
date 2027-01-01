@@ -79,7 +79,7 @@ add_test(NAME AFDMApplicationScenariosTest COMMAND afdm_application_scenarios_te
 set_tests_properties(AFDMApplicationScenariosTest PROPERTIES
     TIMEOUT 10
     ENVIRONMENT "AP_HARDWARE_MODE=simulation;AP_AUDIO_BACKEND=simulator;SDL_AUDIODRIVER=dummy;AP_ARINC653_MODE=disabled"
-    LABELS "VR-AFDM-01;FR-AFDM-01;FR-AFDM-03;IR-AFDM-01;IR-AFDM-02;IR-AFDM-06;PR-AFDM-01;PR-AFDM-03;SR-AFDM-05;SR-AFDM-06;application"
+    LABELS "VR-AFDM-01;VR-AFDM-02;FR-AFDM-01;FR-AFDM-03;FR-AFDM-05;FR-AFDM-07;IR-AFDM-01;IR-AFDM-02;IR-AFDM-06;PR-AFDM-01;PR-AFDM-02;PR-AFDM-03;SR-AFDM-05;SR-AFDM-06;application"
 )
 
 # Build flight dynamics certification test

@@ -1238,7 +1238,7 @@ TEST_F(AutopilotFlightDirectorTest, SensorFailureReversionUsesAcceptedLowAltitud
     EXPECT_DOUBLE_EQ(history[0].state_at_reversion.altitude, 500.0);
 }
 
-TEST_F(AutopilotFlightDirectorTest, HandoverUsesStoredAttitudeWhenInputAttitudeIsInvalid) {
+TEST_F(AutopilotFlightDirectorTest, HandoverRejectsInvalidAttitudeWithoutUsingItAsFeedback) {
     AircraftState valid_state = createValidAircraftState();
     valid_state.sensor_validity_flags = 0xFFFFU;
     valid_state.attitude = Attitude{2.0, 1.0, 45.0};
@@ -1253,18 +1253,35 @@ TEST_F(AutopilotFlightDirectorTest, HandoverUsesStoredAttitudeWhenInputAttitudeI
         flight_director->getHandoverState();
 
     AircraftState invalid_state = valid_state;
-    invalid_state.attitude.yaw = 200.0;
-    ASSERT_EQ(
-        flight_director->processInputs(invalid_state, createNeutralPilotInputs()),
-        StatusCode::OK);
+    invalid_state.timestamp = std::chrono::steady_clock::now();
+    invalid_state.attitude.yaw = 361.0;
+    EXPECT_NE(flight_director->processInputs(invalid_state, createNeutralPilotInputs()),
+              StatusCode::OK);
 
     const ControlLawHandoverState after_invalid_input =
         flight_director->getHandoverState();
-    EXPECT_TRUE(after_invalid_input.handover_in_progress);
+    EXPECT_FALSE(after_invalid_input.handover_in_progress);
+    EXPECT_FALSE(after_invalid_input.validation_passed);
     EXPECT_DOUBLE_EQ(
         after_invalid_input.current_attitude.yaw,
         before_invalid_input.current_attitude.yaw);
     EXPECT_LE(after_invalid_input.max_yaw_deviation, 5.0);
+}
+
+TEST_F(AutopilotFlightDirectorTest, HandoverAcceptsEquivalentCompassAndSignedYaw) {
+    RecordProperty("requirements", "FR-AFDM-05 PR-AFDM-02 VR-AFDM-02");
+    auto state = createValidAircraftState();
+    state.attitude.yaw = state.heading = 275.0;
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+
+    state.attitude.yaw = -85.0;
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    EXPECT_TRUE(flight_director->getHandoverState().handover_in_progress);
+    EXPECT_DOUBLE_EQ(flight_director->getHandoverState().max_yaw_deviation, 0.0);
 }
 
 TEST_F(AutopilotFlightDirectorTest, StableHandoverClosesOnceAndKeepsHeadingHold) {
@@ -1314,6 +1331,52 @@ TEST_F(AutopilotFlightDirectorTest, UnfinishedHandoverStillTimesOut) {
     EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
 }
 
+TEST_F(AutopilotFlightDirectorTest, UnfinishedHandoverTimesOutWithoutFurtherFeedback) {
+    HandoverValidationConfig limits;
+    limits.max_handover_duration = std::chrono::milliseconds(30);
+    ASSERT_EQ(flight_director->configureHandoverValidation(limits), StatusCode::OK);
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_TRUE(flight_director->getHandoverState().handover_in_progress);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(45));
+    EXPECT_EQ(flight_director->processTimingEnforcement(), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    const auto metrics = flight_director->getHandoverValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.failed_handovers, 1U);
+    EXPECT_EQ(metrics.successful_handovers, 0U);
+}
+
+TEST_F(AutopilotFlightDirectorTest, HandoverTimeoutUsesHardDirectorLimit) {
+    HandoverValidationConfig limits;
+    limits.max_handover_duration = std::chrono::milliseconds(5000);
+    ASSERT_EQ(flight_director->configureHandoverValidation(limits), StatusCode::OK);
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    const auto start = flight_director->getHandoverState().handover_start_time;
+
+    std::this_thread::sleep_until(start + TimingConstraints::HANDOVER_TIMEOUT +
+                                  std::chrono::milliseconds(20));
+    // The deadline expired without a current observation for rollback.
+    EXPECT_EQ(flight_director->processTimingEnforcement(), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    const auto metrics = flight_director->getHandoverValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.failed_handovers, 1U);
+    EXPECT_EQ(metrics.successful_handovers, 0U);
+}
+
 TEST_F(AutopilotFlightDirectorTest, DisengageCancelsPendingHandover) {
     HandoverValidationConfig limits;
     limits.max_handover_duration = std::chrono::milliseconds(20);
@@ -1325,13 +1388,83 @@ TEST_F(AutopilotFlightDirectorTest, DisengageCancelsPendingHandover) {
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
     ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
     ASSERT_TRUE(flight_director->getHandoverState().handover_in_progress);
+    ASSERT_TRUE(flight_director->getCurrentState().mode_transition_in_progress);
 
     ASSERT_EQ(flight_director->disengageAll(), StatusCode::OK);
     EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
+    EXPECT_FALSE(flight_director->getCurrentState().mode_transition_in_progress);
+    const auto metrics = flight_director->getHandoverValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.failed_handovers, 1U);
     std::this_thread::sleep_for(std::chrono::milliseconds(30));
     state.timestamp = std::chrono::steady_clock::now();
     EXPECT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+}
+
+TEST_F(AutopilotFlightDirectorTest, SupersedingModeRequestClosesOldHandoverBeforeStartingNewOne) {
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_TRUE(flight_director->getHandoverState().handover_in_progress);
+
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    const auto handover = flight_director->getHandoverState();
+    EXPECT_TRUE(handover.handover_in_progress);
+    EXPECT_EQ(handover.from_mode, AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(handover.to_mode, AutopilotMode::ALTITUDE_HOLD);
+    const auto metrics = flight_director->getHandoverValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.failed_handovers, 1U);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ExplicitCompletionCannotCloseAnActiveModeHandover) {
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+
+    EXPECT_EQ(flight_director->completeHandoverValidation(), StatusCode::ERROR_INVALID_STATE);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::HEADING_HOLD);
+    EXPECT_TRUE(flight_director->getHandoverState().handover_in_progress);
+    EXPECT_EQ(flight_director->getHandoverValidationMetrics().total_handovers, 0U);
+
+    ASSERT_EQ(flight_director->processPilotOverride(true), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    const auto metrics = flight_director->getHandoverValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.failed_handovers, 1U);
+}
+
+TEST_F(AutopilotFlightDirectorTest, StandaloneHandoverFailureDoesNotRejectMatchingActiveMode) {
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->startHandoverValidation(
+                  AutopilotMode::HEADING_HOLD,
+                  AutopilotMode::ALTITUDE_HOLD,
+                  state.attitude),
+              StatusCode::OK);
+
+    state.attitude.pitch += 6.0;
+    EXPECT_NE(flight_director->validateControlLawHandover(
+                  AutopilotMode::HEADING_HOLD,
+                  AutopilotMode::ALTITUDE_HOLD,
+                  state),
+              StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    const auto handover = flight_director->getHandoverState();
+    EXPECT_FALSE(handover.handover_in_progress);
+    EXPECT_FALSE(handover.validation_passed);
+    const auto metrics = flight_director->getHandoverValidationMetrics();
+    EXPECT_EQ(metrics.total_handovers, 1U);
+    EXPECT_EQ(metrics.failed_handovers, 1U);
 }
 
 TEST_F(AutopilotFlightDirectorTest, HandoverRestoresPriorModeOnBlendRateViolation) {
@@ -1349,15 +1482,93 @@ TEST_F(AutopilotFlightDirectorTest, HandoverRestoresPriorModeOnBlendRateViolatio
     state.attitude.pitch += 0.6;
     state.pitch_rate = 6.0;
     ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
-    flight_director->generateControlCommands(state, pilot);
+    EXPECT_FALSE(flight_director->generateControlCommands(state, pilot).valid);
+    EXPECT_FALSE(flight_director->getFlightDirectorCueSnapshot().fresh);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
     std::this_thread::sleep_for(TimingConstraints::PILOT_INPUT_PERIOD);
     state.timestamp = std::chrono::steady_clock::now();
     state.pitch_rate = 0.0;
-    EXPECT_EQ(flight_director->processInputs(state, pilot), StatusCode::ERROR_TIMING_VIOLATION);
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    EXPECT_TRUE(flight_director->generateControlCommands(state, pilot).valid);
     EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
     EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
     EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
     EXPECT_EQ(flight_director->getHandoverValidationMetrics().successful_handovers, 0U);
+}
+
+TEST_F(AutopilotFlightDirectorTest, ScheduledFeedbackRejectsPitchAndRollBeforeTheNextGuidanceTick) {
+    RecordProperty("requirements", "FR-AFDM-05 FR-AFDM-07 PR-AFDM-02 VR-AFDM-02");
+    auto state = createValidAircraftState();
+    ASSERT_EQ(flight_director->updateScheduledInputSnapshot(state, createNeutralPilotInputs()),
+              StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    const auto previous = state.timestamp;
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    state.timestamp = std::chrono::steady_clock::now();
+    const double interval = std::chrono::duration<double>(state.timestamp - previous).count();
+    state.attitude.pitch -= 5.1;
+    state.attitude.roll += 5.1;
+    state.pitch_rate = -5.1 / interval;
+    state.roll_rate = 5.1 / interval;
+    EXPECT_NE(flight_director->updateScheduledAircraftState(state), StatusCode::OK);
+    EXPECT_TRUE(flight_director->areSensorInputsValid());
+    const auto rejected = flight_director->getHandoverState();
+    EXPECT_FALSE(rejected.handover_in_progress);
+    EXPECT_FALSE(rejected.validation_passed);
+    EXPECT_NEAR(rejected.max_pitch_deviation, 5.1, 1e-9);
+    EXPECT_NEAR(rejected.max_roll_deviation, 5.1, 1e-9);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(flight_director->getFlightDirectorCueSnapshot().fresh);
+}
+
+TEST_F(AutopilotFlightDirectorTest, StaleScheduledFeedbackCannotResumeAnInterruptedHandover) {
+    RecordProperty("requirements", "FR-AFDM-05 FR-AFDM-07 VR-AFDM-02");
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    ASSERT_TRUE(flight_director->generateControlCommands(state, pilot).valid);
+
+    state.timestamp -= std::chrono::seconds(1);
+    EXPECT_NE(flight_director->updateScheduledAircraftState(state), StatusCode::OK);
+    EXPECT_FALSE(flight_director->getFlightDirectorCueSnapshot().fresh);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+
+    state.timestamp = std::chrono::steady_clock::now();
+    ASSERT_EQ(flight_director->updateScheduledAircraftState(state), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::NONE);
+    EXPECT_EQ(flight_director->getHandoverValidationMetrics().failed_handovers, 1U);
+}
+
+TEST_F(AutopilotFlightDirectorTest, CommandGenerationRejectsExcursionWithoutAnotherInputCycle) {
+    RecordProperty("requirements", "FR-AFDM-05 FR-AFDM-07 PR-AFDM-02 VR-AFDM-02");
+    auto state = createValidAircraftState();
+    const auto pilot = createNeutralPilotInputs();
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::ALTITUDE_HOLD), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    const auto start = flight_director->getHandoverState().handover_start_time;
+    ASSERT_TRUE(flight_director->generateControlCommands(state, pilot).valid);
+    ASSERT_TRUE(flight_director->getFlightDirectorCueSnapshot().fresh);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::HEADING_HOLD), StatusCode::OK);
+    EXPECT_EQ(flight_director->getHandoverState().handover_start_time, start);
+    EXPECT_EQ(flight_director->getHandoverTelemetry().size(), 1U);
+
+    state.timestamp = std::chrono::steady_clock::now();
+    state.attitude.roll -= 5.01;
+    EXPECT_FALSE(flight_director->generateControlCommands(state, pilot).valid);
+    EXPECT_FALSE(flight_director->getFlightDirectorCueSnapshot().fresh);
+    const auto rejected = flight_director->getHandoverState();
+    EXPECT_FALSE(rejected.handover_in_progress);
+    EXPECT_FALSE(rejected.validation_passed);
+    EXPECT_NEAR(rejected.max_roll_deviation, 5.01, 1e-9);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(flight_director->getHandoverValidationMetrics().failed_handovers, 1U);
 }
 
 TEST_F(AutopilotFlightDirectorTest, ApproachHandoverIncludesFinalFeedbackBeforeTimeout) {
@@ -1453,6 +1664,32 @@ TEST_F(AutopilotFlightDirectorTest, FailedHandoverValidationRejectsTransition) {
     }
     EXPECT_TRUE(altitude_hold_active);
     EXPECT_FALSE(heading_hold_active);
+}
+
+TEST_F(AutopilotFlightDirectorTest, FailedApproachHandoverRestoresPriorModeWhenCaptureRemainsValid) {
+    auto state = createValidAircraftState();
+    state.altitude = state.radio_altitude = state.radar_altitude = 2500.0;
+    state.airspeed = state.ground_speed = 150.0;
+    state.vertical_speed = -500.0;
+    state.flight_phase = FlightPhase::APPROACH;
+    state.gear_down = true;
+    state.flap_position_deg = 20.0;
+    state.nav_valid = true;
+    state.approach_captured = true;
+    const auto pilot = createNeutralPilotInputs();
+
+    ASSERT_EQ(flight_director->processInputs(state, pilot), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH), StatusCode::OK);
+    ASSERT_EQ(flight_director->engageMode(AutopilotMode::APPROACH_LNAV), StatusCode::OK);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    state.timestamp = std::chrono::steady_clock::now();
+    state.attitude.pitch += 6.0;
+    state.pitch_rate = 24.0;
+    EXPECT_NE(flight_director->processInputs(state, pilot), StatusCode::OK);
+    EXPECT_EQ(flight_director->getActiveMode(), AutopilotMode::APPROACH);
+    EXPECT_FALSE(flight_director->getHandoverState().handover_in_progress);
+    EXPECT_FALSE(flight_director->getHandoverState().validation_passed);
 }
 
 TEST_F(AutopilotFlightDirectorTest, StandaloneHandoverFailureCannotEngageAnIdleDirector) {

@@ -588,7 +588,7 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, ModeTransitionAnnunciationTiming
         StatusCode::OK,
         submitCurrentAircraftState(*flight_director_, state, pilot_input));
     ASSERT_EQ(StatusCode::OK, flight_director_->engageMode(AutopilotMode::DESCENT));
-    ASSERT_EQ(StatusCode::OK, flight_director_->processInputs(state, pilot_input));
+    ASSERT_EQ(StatusCode::OK, submitCurrentAircraftState(*flight_director_, state, pilot_input));
     
     auto transition_end = std::chrono::steady_clock::now();
     auto transition_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
