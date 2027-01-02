@@ -404,6 +404,60 @@ TEST_F(AFDMFCCCommandInterfaceTest, FCCPreservesGuidanceWhenTransportModeStatusI
     EXPECT_EQ(receiver->shutdown(), StatusCode::OK);
 }
 
+TEST_F(AFDMFCCCommandInterfaceTest, RetainsAppliedChangesAcrossStatusRefreshesAndCockpitReads) {
+    RecordProperty("requirements", "PR AFDM 03 SR AFDM 04 VR AFDM 03");
+    using Interface = AFDMFCCCommandInterface;
+    std::shared_ptr<Interface> publisher, receiver;
+    ASSERT_EQ(Interface::createConnectedEndpoints(publisher, receiver), StatusCode::OK);
+    ASSERT_EQ(publisher->initialize(), StatusCode::OK);
+    ASSERT_EQ(receiver->initialize(), StatusCode::OK);
+    FlightControlComputer fcc(AircraftConfiguration{});
+    ASSERT_EQ(fcc.initialize(), StatusCode::OK);
+    fcc.setAFDMCommandInterface(receiver);
+    AutopilotFlightDirector director(AircraftConfiguration{});
+    ASSERT_EQ(director.initialize(), StatusCode::OK);
+    ASSERT_EQ(director.setFCCCommandInterface(publisher), StatusCode::OK);
+
+    const auto mode = AutopilotMode::APPROACH;
+    auto& manager = director.getAnnunciationManager();
+    std::vector<ModeAnnunciation> received;
+    const auto callback = manager.registerDisplayUpdateCallback(
+        [&received](const ModeAnnunciation& event, const ModeAnnunciationConfig&) {
+            received.push_back(event);
+            return StatusCode::OK;
+        });
+    ASSERT_GT(callback, 0);
+    std::vector<TimePoint> changed_at;
+    for (const bool armed : {true, false, true}) {
+        ASSERT_EQ(armed ? director.armMode(mode) : director.disarmMode(mode), StatusCode::OK);
+        ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+        ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+        const auto applied = publisher->getLatestAppliedModeStatus();
+        ASSERT_TRUE(applied.has_value());
+        changed_at.emplace_back(std::chrono::microseconds(applied->timestamp_us));
+        ASSERT_EQ(director.publishCommandToFCC({}, AutopilotMode::NONE), StatusCode::OK);
+        ASSERT_EQ(fcc.processAFDMCommandInterface(), StatusCode::OK);
+    }
+    EXPECT_EQ(director.getCockpitState().armed_vertical_mode, mode);
+    EXPECT_EQ(director.getCockpitState().armed_lateral_mode, mode);
+    ASSERT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    ASSERT_EQ(received.size(), 3U);
+    for (std::size_t i = 0; i < received.size(); ++i) {
+        EXPECT_EQ(received[i].mode, mode);
+        EXPECT_EQ(received[i].armed, i != 1U);
+        EXPECT_EQ(received[i].annunciation_request_time, changed_at[i]);
+        ASSERT_NE(received[i].delivery, nullptr);
+        EXPECT_EQ(received[i].delivery->transitionTime(), changed_at[i]);
+        EXPECT_TRUE(received[i].delivery->confirm(std::chrono::steady_clock::now()));
+    }
+    ASSERT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    EXPECT_EQ(received.size(), 3U);
+    EXPECT_TRUE(manager.getModeAnnunciation(mode).timing_compliant);
+    EXPECT_TRUE(manager.unregisterDisplayUpdateCallback(callback));
+    ASSERT_EQ(director.setFCCCommandInterface(nullptr), StatusCode::OK);
+    fcc.setAFDMCommandInterface(nullptr);
+}
+
 TEST_F(AFDMFCCCommandInterfaceTest, CorruptedOrRepeatedFeedbackCannotRestoreAnIndication) {
     RecordProperty("requirements", "IR-FCC-03 IR-AFDM-03 PR-AFDM-03 SR-AFDM-05");
     using Interface = AFDMFCCCommandInterface;

@@ -207,12 +207,6 @@ StatusCode AutopilotFlightDirector::initializeFMSIntegration(
     mode_targets_[AutopilotMode::APPROACH_LNAV] = 0.0; // Approach course
     mode_targets_[AutopilotMode::APPROACH_VNAV] = 0.0; // Approach altitude
 
-    for (const auto mode : {AutopilotMode::LNAV, AutopilotMode::VNAV,
-                            AutopilotMode::LNAV_VNAV, AutopilotMode::APPROACH_LNAV,
-                            AutopilotMode::APPROACH_VNAV}) {
-        mode_annunciations_[mode].mode = mode;
-    }
-
     // Update phase-mode matrix for FMS modes
     phase_mode_matrix_[FlightPhase::CLIMB].push_back(AutopilotMode::LNAV);
     phase_mode_matrix_[FlightPhase::CLIMB].push_back(AutopilotMode::VNAV);

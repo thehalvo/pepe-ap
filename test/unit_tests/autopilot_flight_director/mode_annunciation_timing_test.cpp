@@ -52,20 +52,29 @@ TEST(ModeAlertTiming, CancelledRequestsNeverCompleteOrOutliveTheValidator) {
         EXPECT_EQ(alerts->triggerModeAlert(mode, {}, "cancelled"), StatusCode::ERROR_ALREADY_EXISTS);
         ASSERT_EQ(alerts->cancelAlert("cancelled"), StatusCode::OK);
         EXPECT_FALSE(timer.completeAlertTiming("cancelled").compliant);
-        EXPECT_EQ(timer.getTimingMetrics().total_alerts_validated, 0U);
+        EXPECT_EQ(timer.getTimingMetrics().total_alerts_validated, 1U);
+        EXPECT_EQ(timer.getTimingMetrics().timing_compliant_count, 0U);
+        ASSERT_EQ(alerts->checkDeliveryDeadlines(std::chrono::steady_clock::now()),
+                  StatusCode::ERROR_TIMING_VIOLATION);
 
-        ASSERT_EQ(timer.startAlertTiming("accepted", mode, AuralAlertPriority::CRITICAL),
+        auto delivery = std::make_shared<AnnunciationDelivery>(
+            std::chrono::steady_clock::now());
+        ASSERT_EQ(timer.startAlertTiming(
+                      "confirmed", mode, AuralAlertPriority::CRITICAL, delivery),
                   StatusCode::OK);
-        ASSERT_EQ(alerts->triggerModeAlert(mode, {}, "accepted"), StatusCode::OK);
+        ASSERT_EQ(alerts->triggerModeAlert(mode, {}, "confirmed", delivery), StatusCode::OK);
         ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
-        EXPECT_EQ(alerts->getPlaybackStatus().current_alert_id, "accepted");
+        EXPECT_EQ(alerts->getPlaybackStatus().current_alert_id, "confirmed");
+        EXPECT_EQ(timer.getTimingMetrics().total_alerts_validated, 1U);
+        ASSERT_TRUE(delivery->confirm(std::chrono::steady_clock::now()));
+        ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
         const auto metrics = timer.getTimingMetrics();
-        EXPECT_EQ(metrics.total_alerts_validated, 1U);
+        EXPECT_EQ(metrics.total_alerts_validated, 2U);
         EXPECT_EQ(metrics.timing_compliant_count, 1U);
         EXPECT_LE(metrics.max_latency_ms, 100.0);
         EXPECT_FALSE(timer.generateDO178CComplianceReport().empty());
     }
-    ASSERT_EQ(alerts->cancelAlert("accepted"), StatusCode::OK);
+    ASSERT_EQ(alerts->cancelAlert("confirmed"), StatusCode::OK);
     ASSERT_EQ(alerts->triggerModeAlert(mode), StatusCode::OK);
     ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
     EXPECT_TRUE(alerts->getPlaybackStatus().currently_playing);
@@ -109,15 +118,237 @@ protected:
         // Initialize the annunciation manager
         annunciation_manager_ = std::make_unique<ModeAnnunciationManager>();
         ASSERT_EQ(StatusCode::OK, annunciation_manager_->initialize());
+        display_callback_id_ = annunciation_manager_->registerDisplayUpdateCallback(
+            [this](const ModeAnnunciation& annunciation, const ModeAnnunciationConfig&) {
+                displayed_annunciations_.push_back(annunciation);
+                if (!annunciation.delivery ||
+                    !annunciation.delivery->confirm(std::chrono::steady_clock::now())) {
+                    return StatusCode::ERROR_GENERAL;
+                }
+                return StatusCode::OK;
+            });
+        ASSERT_GT(display_callback_id_, 0);
     }
 
     void TearDown() override {
+        if (annunciation_manager_ && display_callback_id_ > 0) {
+            annunciation_manager_->unregisterDisplayUpdateCallback(display_callback_id_);
+        }
         annunciation_manager_.reset();
     }
 
     AircraftConfiguration aircraft_config_;
     std::unique_ptr<ModeAnnunciationManager> annunciation_manager_;
+    std::vector<ModeAnnunciation> displayed_annunciations_;
+    int display_callback_id_ = 0;
 };
+
+TEST_F(ModeAnnunciationTimingTest, PreservesRapidModeTransitionsInDispatchOrder) {
+    ASSERT_EQ(annunciation_manager_->requestModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, true, false), StatusCode::OK);
+    ASSERT_EQ(annunciation_manager_->requestModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, false, false), StatusCode::OK);
+    ASSERT_EQ(annunciation_manager_->requestModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, true, false), StatusCode::OK);
+
+    ASSERT_EQ(annunciation_manager_->processAnnunciationTiming(), StatusCode::OK);
+    ASSERT_EQ(displayed_annunciations_.size(), 3U);
+    EXPECT_TRUE(displayed_annunciations_[0].active);
+    EXPECT_FALSE(displayed_annunciations_[1].active);
+    EXPECT_TRUE(displayed_annunciations_[2].active);
+    EXPECT_FALSE(displayed_annunciations_[0].previous_active);
+    EXPECT_TRUE(displayed_annunciations_[1].previous_active);
+    EXPECT_FALSE(displayed_annunciations_[2].previous_active);
+    EXPECT_LT(displayed_annunciations_[0].update_sequence_number,
+              displayed_annunciations_[1].update_sequence_number);
+    EXPECT_LT(displayed_annunciations_[1].update_sequence_number,
+              displayed_annunciations_[2].update_sequence_number);
+
+    const auto latest = annunciation_manager_->getModeAnnunciation(AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_TRUE(latest.active);
+    EXPECT_EQ(latest.update_sequence_number,
+              displayed_annunciations_[2].update_sequence_number);
+    EXPECT_EQ(latest.annunciation_display_time,
+              displayed_annunciations_[2].delivery->outputTime().value());
+    EXPECT_FALSE(latest.delivery);
+}
+
+TEST(ModeAnnunciationQueue, WaitsForPhysicalReceiptBeforeReportingDisplaySuccess) {
+    ModeAnnunciationManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    ASSERT_EQ(manager.requestModeAnnunciation(
+                  AutopilotMode::GO_AROUND, true, false, AnnunciationPriority::CRITICAL),
+              StatusCode::OK);
+    const auto sequence = manager.getModeAnnunciation(AutopilotMode::GO_AROUND).update_sequence_number;
+    EXPECT_EQ(manager.acknowledgeModeAnnunciation(AutopilotMode::GO_AROUND, sequence),
+              StatusCode::ERROR_INVALID_STATE);
+    ASSERT_EQ(manager.processAnnunciationTiming(), StatusCode::OK);
+
+    auto pending = manager.getModeAnnunciation(AutopilotMode::GO_AROUND);
+    EXPECT_TRUE(pending.annunciation_pending);
+    EXPECT_EQ(pending.annunciation_display_time, TimePoint{});
+    auto metrics = manager.getTimingMetrics();
+    EXPECT_EQ(metrics.at("timing_compliance_percentage"), 0.0);
+    EXPECT_EQ(metrics.count("last_display_time_ms"), 0U);
+
+    int dispatch_count = 0;
+    const int callback_id = manager.registerDisplayUpdateCallback(
+        [&dispatch_count](const ModeAnnunciation&, const ModeAnnunciationConfig&) {
+            ++dispatch_count;
+            return StatusCode::OK;
+        });
+    ASSERT_GT(callback_id, 0);
+    ASSERT_EQ(manager.processAnnunciationTiming(), StatusCode::OK);
+    ASSERT_EQ(manager.processAnnunciationTiming(), StatusCode::OK);
+    EXPECT_EQ(dispatch_count, 1);
+    pending = manager.getModeAnnunciation(AutopilotMode::GO_AROUND);
+    EXPECT_TRUE(pending.annunciation_pending);
+    EXPECT_EQ(pending.annunciation_display_time, TimePoint{});
+    EXPECT_FALSE(pending.pilot_acknowledged);
+    metrics = manager.getTimingMetrics();
+    EXPECT_EQ(metrics.at("timing_compliance_percentage"), 0.0);
+    EXPECT_EQ(metrics.count("last_display_time_ms"), 0U);
+}
+
+TEST(ModeAnnunciationQueue, AllowsReentrantRequestAndCallbackDisconnection) {
+    ModeAnnunciationManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    int callback_id = 0;
+    bool requested_second_mode = false;
+    StatusCode nested_dispatch_status = StatusCode::OK;
+    callback_id = manager.registerDisplayUpdateCallback(
+        [&manager, &callback_id, &requested_second_mode, &nested_dispatch_status](
+            const ModeAnnunciation& annunciation, const ModeAnnunciationConfig&) {
+            if (annunciation.mode == AutopilotMode::ALTITUDE_HOLD && !requested_second_mode) {
+                requested_second_mode = true;
+                EXPECT_EQ(manager.requestModeAnnunciation(
+                              AutopilotMode::HEADING_HOLD, true, false), StatusCode::OK);
+                nested_dispatch_status = manager.processAnnunciationTiming();
+                EXPECT_TRUE(manager.unregisterDisplayUpdateCallback(callback_id));
+            }
+            if (!annunciation.delivery ||
+                !annunciation.delivery->confirm(std::chrono::steady_clock::now())) {
+                return StatusCode::ERROR_GENERAL;
+            }
+            return StatusCode::OK;
+        });
+    ASSERT_GT(callback_id, 0);
+    ASSERT_EQ(manager.requestModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, true, false), StatusCode::OK);
+
+    ASSERT_EQ(manager.processAnnunciationTiming(), StatusCode::OK);
+    EXPECT_EQ(nested_dispatch_status, StatusCode::ERROR_TOO_FREQUENT);
+    EXPECT_FALSE(manager.getModeAnnunciation(AutopilotMode::ALTITUDE_HOLD).annunciation_pending);
+    EXPECT_TRUE(manager.getModeAnnunciation(AutopilotMode::HEADING_HOLD).annunciation_pending);
+
+    ASSERT_GT(manager.registerDisplayUpdateCallback(
+        [](const ModeAnnunciation& annunciation, const ModeAnnunciationConfig&) {
+            return annunciation.delivery &&
+                    annunciation.delivery->confirm(std::chrono::steady_clock::now())
+                ? StatusCode::OK
+                : StatusCode::ERROR_GENERAL;
+        }), 0);
+    ASSERT_EQ(manager.processAnnunciationTiming(), StatusCode::OK);
+    EXPECT_FALSE(manager.getModeAnnunciation(AutopilotMode::HEADING_HOLD).annunciation_pending);
+}
+
+TEST(ModeAnnunciationQueue, DispatchesLaterEventsWhileEarlierReceiptIsPending) {
+    ModeAnnunciationManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    std::vector<AutopilotMode> dispatched_modes;
+    ASSERT_GT(manager.registerDisplayUpdateCallback(
+        [&dispatched_modes](const ModeAnnunciation& annunciation,
+                            const ModeAnnunciationConfig&) {
+            dispatched_modes.push_back(annunciation.mode);
+            if (annunciation.mode == AutopilotMode::HEADING_HOLD) {
+                if (!annunciation.delivery ||
+                    !annunciation.delivery->confirm(std::chrono::steady_clock::now())) {
+                    return StatusCode::ERROR_GENERAL;
+                }
+            }
+            return StatusCode::OK;
+        }), 0);
+    ASSERT_EQ(manager.requestModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, true, false), StatusCode::OK);
+    ASSERT_EQ(manager.requestModeAnnunciation(
+                  AutopilotMode::HEADING_HOLD, true, false), StatusCode::OK);
+
+    ASSERT_EQ(manager.processAnnunciationTiming(), StatusCode::OK);
+    ASSERT_EQ(dispatched_modes.size(), 2U);
+    EXPECT_EQ(dispatched_modes[0], AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_EQ(dispatched_modes[1], AutopilotMode::HEADING_HOLD);
+    EXPECT_TRUE(manager.getModeAnnunciation(AutopilotMode::ALTITUDE_HOLD).annunciation_pending);
+    EXPECT_EQ(manager.getModeAnnunciation(AutopilotMode::ALTITUDE_HOLD)
+                  .annunciation_display_time, TimePoint{});
+    EXPECT_FALSE(manager.getModeAnnunciation(AutopilotMode::HEADING_HOLD).annunciation_pending);
+
+    ASSERT_EQ(manager.processAnnunciationTiming(), StatusCode::OK);
+    EXPECT_EQ(dispatched_modes.size(), 2U);
+}
+
+TEST(ModeAnnunciationQueue, RetriesFailedSendAndRetiresDeadlineMissOnce) {
+    ModeAnnunciationManager retry_manager;
+    ASSERT_EQ(retry_manager.initialize(), StatusCode::OK);
+    int attempts = 0;
+    ASSERT_GT(retry_manager.registerDisplayUpdateCallback(
+        [&attempts](const ModeAnnunciation& annunciation, const ModeAnnunciationConfig&) {
+            ++attempts;
+            if (attempts == 1) {
+                return StatusCode::ERROR_HARDWARE_FAILURE;
+            }
+            if (!annunciation.delivery ||
+                !annunciation.delivery->confirm(std::chrono::steady_clock::now())) {
+                return StatusCode::ERROR_GENERAL;
+            }
+            return StatusCode::OK;
+        }), 0);
+    ASSERT_EQ(retry_manager.requestModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, true, false), StatusCode::OK);
+    EXPECT_EQ(retry_manager.processAnnunciationTiming(), StatusCode::ERROR_HARDWARE_FAILURE);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_EQ(retry_manager.processAnnunciationTiming(), StatusCode::OK);
+    EXPECT_EQ(attempts, 2);
+
+    ModeAnnunciationManager stalled_manager;
+    ASSERT_EQ(stalled_manager.initialize(), StatusCode::OK);
+    int stalled_dispatches = 0;
+    ASSERT_GT(stalled_manager.registerDisplayUpdateCallback(
+        [&stalled_dispatches](const ModeAnnunciation&, const ModeAnnunciationConfig&) {
+            ++stalled_dispatches;
+            std::this_thread::sleep_for(std::chrono::milliseconds(510));
+            return StatusCode::ERROR_HARDWARE_FAILURE;
+        }), 0);
+    ASSERT_EQ(stalled_manager.requestModeAnnunciation(
+                  AutopilotMode::GO_AROUND, true, false, AnnunciationPriority::CRITICAL),
+              StatusCode::OK);
+    EXPECT_EQ(stalled_manager.processAnnunciationTiming(), StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(stalled_dispatches, 1);
+    const auto missed = stalled_manager.getModeAnnunciation(AutopilotMode::GO_AROUND);
+    EXPECT_FALSE(missed.annunciation_pending);
+    EXPECT_EQ(missed.annunciation_display_time, TimePoint{});
+    EXPECT_EQ(stalled_manager.getTimingMetrics().at("timed_out_annunciations"), 1.0);
+    EXPECT_EQ(stalled_manager.processAnnunciationTiming(), StatusCode::OK);
+    EXPECT_EQ(stalled_manager.getTimingMetrics().at("timed_out_annunciations"), 1.0);
+}
+
+TEST(ModeAnnunciationQueue, ReportsBoundedQueueOverflowWithoutReplacingLatestState) {
+    ModeAnnunciationManager manager;
+    ASSERT_EQ(manager.initialize(), StatusCode::OK);
+    for (size_t index = 0; index < 256U; ++index) {
+        const bool active = (index % 2U) == 0U;
+        ASSERT_EQ(manager.requestModeAnnunciation(
+                      AutopilotMode::ALTITUDE_HOLD, active, false), StatusCode::OK);
+    }
+    EXPECT_EQ(manager.requestModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, true, false), StatusCode::ERROR_QUEUE_FULL);
+    const auto latest = manager.getModeAnnunciation(AutopilotMode::ALTITUDE_HOLD);
+    EXPECT_FALSE(latest.active);
+    EXPECT_EQ(latest.update_sequence_number, 256U);
+    const auto metrics = manager.getTimingMetrics();
+    EXPECT_EQ(metrics.at("pending_annunciation_events"), 256.0);
+    EXPECT_EQ(metrics.at("annunciation_queue_overflow_count"), 1.0);
+    EXPECT_TRUE(manager.hasTimingViolations());
+}
 
 /**
  * @brief Test basic annunciation timing compliance for status-level modes
@@ -468,10 +699,9 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, GoAroundRetiresOnlyThePreviousDi
     ASSERT_TRUE(alerts->getPlaybackStatus().currently_playing);
     ASSERT_EQ(alerts->triggerCustomAlert("separate", AuralAlertPriority::WARNING,
                                         "Independent warning"), StatusCode::OK);
-    const auto start = std::chrono::steady_clock::now();
     ASSERT_EQ(flight_director_->engageMode(AutopilotMode::GO_AROUND), StatusCode::OK);
     ASSERT_EQ(alerts->getPlaybackStatus().queue_size, 2);
-    ASSERT_EQ(alerts->update(0.02), StatusCode::OK);
+    EXPECT_EQ(alerts->update(0.02), StatusCode::ERROR_TIMING_VIOLATION);
     const auto active = alerts->getActiveAlerts();
     ASSERT_EQ(active.size(), 2U);
     ASSERT_EQ(active.count("separate"), 1U);
@@ -483,10 +713,14 @@ TEST_F(AutopilotFlightDirectorAnnunciationTest, GoAroundRetiresOnlyThePreviousDi
     EXPECT_EQ(cue.config.priority, AuralAlertPriority::CRITICAL);
     EXPECT_NE(cue.config.voice_message.find("TOGA POWER"), std::string::npos);
     EXPECT_EQ(cue.play_count, 1);
-    EXPECT_LE(cue.last_play_time - start, std::chrono::milliseconds(500));
-    EXPECT_LE(cue.actual_latency, cue.config.max_latency);
-    EXPECT_EQ(alerts->getTimingMetrics().at("mode_change_alerts"), 2.0);
-    ASSERT_EQ(flight_director_->disengageAll(), StatusCode::OK);
+    EXPECT_EQ(cue.last_play_time, TimePoint{});
+    EXPECT_EQ(cue.actual_latency, std::chrono::milliseconds(0));
+    EXPECT_FALSE(cue.latency_compliant);
+    EXPECT_FALSE(cue.delivery);
+    EXPECT_FALSE(cue.delivery_reported);
+    EXPECT_EQ(alerts->getTimingMetrics().at("mode_change_alerts"), 0.0);
+    EXPECT_EQ(flight_director_->disengageAll(), StatusCode::OK);
+    EXPECT_EQ(flight_director_->processTimingEnforcement(), StatusCode::ERROR_TIMING_VIOLATION);
     const auto after = alerts->getActiveAlerts();
     EXPECT_FALSE(alerts->getPlaybackStatus().currently_playing);
     EXPECT_EQ(after.count(playing.current_alert_id), 0U);

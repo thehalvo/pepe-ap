@@ -7,8 +7,8 @@
 
 #include <gtest/gtest.h>
 #include "mode_annunciation_timing_validator.h"
-#include <thread>
 #include <chrono>
+#include <fstream>
 #include <vector>
 #include <random>
 
@@ -23,7 +23,6 @@ protected:
         config.enable_real_time_monitoring = true;
         config.generate_certification_reports = true;
         config.enforce_strict_0_5s_limit = true;
-        config.timing_tolerance_ms = 10.0;
         config.event_history_size = 1000;
         config.enable_callbacks = true;
         config.enable_detailed_logging = false;
@@ -53,10 +52,25 @@ protected:
         validator_.reset();
     }
 
-    // Helper method to simulate display update with delay
+    uint64_t recordRequest(
+        AutopilotMode mode,
+        AnnunciationType type,
+        AnnunciationPriority priority,
+        const std::string& display_id,
+        int delay_ms) {
+        const auto transition_time = std::chrono::steady_clock::now() -
+                                    std::chrono::milliseconds(delay_ms + 1);
+        return validator_->recordAnnunciationRequest(
+            mode, type, priority, display_id, transition_time);
+    }
+
     void simulateDisplayUpdate(uint64_t event_id, int delay_ms) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-        validator_->recordAnnunciationDisplay(event_id);
+        AnnunciationTimingEvent event;
+        if (!validator_->getTimingEvent(event_id, event)) {
+            return;
+        }
+        validator_->recordAnnunciationDisplay(
+            event_id, event.request_time + std::chrono::milliseconds(delay_ms));
     }
 
     std::unique_ptr<ModeAnnunciationTimingValidator> validator_;
@@ -69,11 +83,12 @@ protected:
 // Test: Basic timing validation within limits
 TEST_F(ModeAnnunciationTimingValidatorTest, BasicTimingCompliance) {
     // Record annunciation request
-    uint64_t event_id = validator_->recordAnnunciationRequest(
+    uint64_t event_id = recordRequest(
         AutopilotMode::ALTITUDE_HOLD,
         AnnunciationType::VISUAL_DISPLAY,
         AnnunciationPriority::STATUS,
-        "PFD_MODE_ANNUNCIATOR"
+        "PFD_MODE_ANNUNCIATOR",
+        400
     );
 
     // Simulate display update within 400ms (well within 500ms limit)
@@ -96,11 +111,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, BasicTimingCompliance) {
 // Test: Timing violation exceeding 0.5s limit
 TEST_F(ModeAnnunciationTimingValidatorTest, TimingViolation) {
     // Record annunciation request
-    uint64_t event_id = validator_->recordAnnunciationRequest(
+    uint64_t event_id = recordRequest(
         AutopilotMode::APPROACH,
         AnnunciationType::VISUAL_DISPLAY,
         AnnunciationPriority::CAUTION,
-        "PFD_MODE_ANNUNCIATOR"
+        "PFD_MODE_ANNUNCIATOR",
+        600
     );
 
     // Simulate display update after 600ms (exceeds 500ms limit)
@@ -148,11 +164,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, PriorityBasedTiming) {
 
     for (const auto& test_case : test_cases) {
         // Record request
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        uint64_t event_id = recordRequest(
             AutopilotMode::HEADING_HOLD,
             AnnunciationType::VISUAL_DISPLAY,
             test_case.priority,
-            "PFD_MODE_ANNUNCIATOR"
+            "PFD_MODE_ANNUNCIATOR",
+            test_case.delay_ms
         );
 
         // Simulate display update
@@ -176,11 +193,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, MultipleAnnunciationTypes) {
     };
 
     for (const auto& [type, display] : type_displays) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        uint64_t event_id = recordRequest(
             AutopilotMode::CLIMB,
             type,
             AnnunciationPriority::STATUS,
-            display
+            display,
+            450
         );
 
         // All should complete within 450ms
@@ -205,11 +223,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, StatisticalMetrics) {
     std::vector<int> delays = {100, 200, 300, 400, 450, 480, 490, 495, 498, 499};
 
     for (int delay : delays) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        uint64_t event_id = recordRequest(
             AutopilotMode::ALTITUDE_HOLD,
             AnnunciationType::VISUAL_DISPLAY,
             AnnunciationPriority::STATUS,
-            "PFD_MODE_ANNUNCIATOR"
+            "PFD_MODE_ANNUNCIATOR",
+            delay
         );
         simulateDisplayUpdate(event_id, delay);
     }
@@ -230,15 +249,16 @@ TEST_F(ModeAnnunciationTimingValidatorTest, StatisticalMetrics) {
 TEST_F(ModeAnnunciationTimingValidatorTest, CertificationReport) {
     // Generate mix of compliant and non-compliant events
     for (int i = 0; i < 10; ++i) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        int delay = (i < 8) ? 400 : 600;
+        uint64_t event_id = recordRequest(
             AutopilotMode::APPROACH,
             AnnunciationType::VISUAL_DISPLAY,
             AnnunciationPriority::CAUTION,
-            "PFD_MODE_ANNUNCIATOR"
+            "PFD_MODE_ANNUNCIATOR",
+            delay
         );
 
         // 8 compliant, 2 violations
-        int delay = (i < 8) ? 400 : 600;
         simulateDisplayUpdate(event_id, delay);
     }
 
@@ -277,21 +297,22 @@ TEST_F(ModeAnnunciationTimingValidatorTest, RealTimeMonitoring) {
 
     // Generate events
     for (int i = 0; i < 5; ++i) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        int delay = (i % 2 == 0) ? 80 : 520;
+        uint64_t event_id = recordRequest(
             AutopilotMode::GO_AROUND,
             AnnunciationType::AURAL_ALERT,
             AnnunciationPriority::CRITICAL,
-            "AURAL_ALERT_SYSTEM"
+            "AURAL_ALERT_SYSTEM",
+            delay
         );
 
         // Alternate between compliant and non-compliant
-        int delay = (i % 2 == 0) ? 80 : 520;
         simulateDisplayUpdate(event_id, delay);
     }
 
     // Verify callbacks were invoked
-    EXPECT_EQ(custom_compliance_count.load(), 2);
-    EXPECT_EQ(custom_violation_count.load(), 3);
+    EXPECT_EQ(custom_compliance_count.load(), 3);
+    EXPECT_EQ(custom_violation_count.load(), 2);
 }
 
 // Test: Worst timing events tracking
@@ -300,11 +321,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, WorstTimingEvents) {
     std::vector<int> delays = {100, 200, 300, 400, 500, 600, 700, 800, 900, 1000};
 
     for (size_t i = 0; i < delays.size(); ++i) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        uint64_t event_id = recordRequest(
             static_cast<AutopilotMode>(i % 5),  // Vary modes
             AnnunciationType::VISUAL_DISPLAY,
             AnnunciationPriority::STATUS,
-            "PFD_MODE_ANNUNCIATOR"
+            "PFD_MODE_ANNUNCIATOR",
+            delays[i]
         );
         simulateDisplayUpdate(event_id, delays[i]);
     }
@@ -324,20 +346,21 @@ TEST_F(ModeAnnunciationTimingValidatorTest, WorstTimingEvents) {
 // Test: Concurrent annunciation handling
 TEST_F(ModeAnnunciationTimingValidatorTest, ConcurrentAnnunciations) {
     std::vector<uint64_t> event_ids;
+    const std::vector<int> delays = {200, 400, 100, 450, 300};
 
     // Start multiple annunciations
     for (int i = 0; i < 5; ++i) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        uint64_t event_id = recordRequest(
             static_cast<AutopilotMode>(i),
             AnnunciationType::VISUAL_DISPLAY,
             AnnunciationPriority::STATUS,
-            "PFD_MODE_ANNUNCIATOR_" + std::to_string(i)
+            "PFD_MODE_ANNUNCIATOR_" + std::to_string(i),
+            delays[static_cast<size_t>(i)]
         );
         event_ids.push_back(event_id);
     }
 
     // Complete them in different order with different timings
-    std::vector<int> delays = {200, 400, 100, 450, 300};
     for (size_t i = 0; i < event_ids.size(); ++i) {
         simulateDisplayUpdate(event_ids[i], delays[i]);
     }
@@ -353,13 +376,15 @@ TEST_F(ModeAnnunciationTimingValidatorTest, ConcurrentAnnunciations) {
 TEST_F(ModeAnnunciationTimingValidatorTest, ExportTimingData) {
     // Generate some test data
     for (int i = 0; i < 5; ++i) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        const int delay = 100 + i * 100;
+        uint64_t event_id = recordRequest(
             AutopilotMode::ALTITUDE_HOLD,
             AnnunciationType::VISUAL_DISPLAY,
             AnnunciationPriority::STATUS,
-            "PFD_MODE_ANNUNCIATOR"
+            "PFD_MODE_ANNUNCIATOR",
+            delay
         );
-        simulateDisplayUpdate(event_id, 100 + i * 100);
+        simulateDisplayUpdate(event_id, delay);
     }
 
     // Export to file
@@ -402,11 +427,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, ConfigurationUpdate) {
 TEST_F(ModeAnnunciationTimingValidatorTest, ClearHistory) {
     // Generate some events
     for (int i = 0; i < 10; ++i) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        uint64_t event_id = recordRequest(
             AutopilotMode::CLIMB,
             AnnunciationType::VISUAL_DISPLAY,
             AnnunciationPriority::STATUS,
-            "PFD_MODE_ANNUNCIATOR"
+            "PFD_MODE_ANNUNCIATOR",
+            300
         );
         simulateDisplayUpdate(event_id, 300);
     }
@@ -430,15 +456,16 @@ TEST_F(ModeAnnunciationTimingValidatorTest, ClearHistory) {
 TEST_F(ModeAnnunciationTimingValidatorTest, TrendAnalysis) {
     // Generate events simulating degrading performance over time
     for (int i = 0; i < 20; ++i) {
-        uint64_t event_id = validator_->recordAnnunciationRequest(
+        int delay = 200 + (i * 20);
+        uint64_t event_id = recordRequest(
             AutopilotMode::APPROACH,
             AnnunciationType::VISUAL_DISPLAY,
             AnnunciationPriority::CAUTION,
-            "PFD_MODE_ANNUNCIATOR"
+            "PFD_MODE_ANNUNCIATOR",
+            delay
         );
 
         // Gradually increase delay
-        int delay = 200 + (i * 20);
         simulateDisplayUpdate(event_id, delay);
     }
 
@@ -456,11 +483,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, TrendAnalysis) {
 // Test: Critical mode timing
 TEST_F(ModeAnnunciationTimingValidatorTest, CriticalModeTiming) {
     // Test GO_AROUND mode with critical priority
-    uint64_t event_id = validator_->recordAnnunciationRequest(
+    uint64_t event_id = recordRequest(
         AutopilotMode::GO_AROUND,
         AnnunciationType::AURAL_ALERT,
         AnnunciationPriority::CRITICAL,
-        "AURAL_ALERT_SYSTEM"
+        "AURAL_ALERT_SYSTEM",
+        95
     );
 
     // Critical alerts must be very fast (100ms limit)
@@ -473,11 +501,12 @@ TEST_F(ModeAnnunciationTimingValidatorTest, CriticalModeTiming) {
     EXPECT_TRUE(metrics.meets_do178c_requirements);
 
     // Now test violation
-    event_id = validator_->recordAnnunciationRequest(
+    event_id = recordRequest(
         AutopilotMode::GO_AROUND,
         AnnunciationType::AURAL_ALERT,
         AnnunciationPriority::CRITICAL,
-        "AURAL_ALERT_SYSTEM"
+        "AURAL_ALERT_SYSTEM",
+        105
     );
 
     simulateDisplayUpdate(event_id, 105);

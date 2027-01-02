@@ -24,6 +24,8 @@ struct NDDisplayData;
 
 namespace ap {
 
+class AnnunciationDelivery;
+
 /**
  * @brief ARINC 664 Virtual Link identifiers for display communication
  *
@@ -235,7 +237,7 @@ struct ModeAnnunciationPayload {
     uint8_t transition_type;           // 0=engage, 1=disengage, 2=arm, 3=disarm
     uint8_t priority;                  // Annunciation priority
     uint32_t request_timestamp_ms;     // When mode change was requested
-    uint32_t display_timestamp_ms;     // When annunciation should appear
+    uint32_t display_timestamp_ms;     // Zero until presentation is known
     char display_text[16];             // Text to display (null terminated)
     uint8_t requires_acknowledgment;   // Requires pilot acknowledgment
     uint8_t sequence_number;           // For ordering multiple annunciations
@@ -253,6 +255,12 @@ struct DisplayAckPayload {
     uint8_t display_id;                // Which display sent the ack (0=PFD, 1=ND)
     uint8_t status;                    // 0=success, other=error code
     uint8_t reserved[2];
+};
+
+enum class DisplayAckType : uint8_t {
+    MESSAGE_RECEIVED = 1,
+    // The PFD emits this only after presentation, using the full frame sequence.
+    PRESENTATION_COMPLETE = 2
 };
 
 /**
@@ -379,6 +387,7 @@ struct ReceivedDisplayMessage {
     bool crc_valid;
     bool sequence_valid;
     uint16_t source_display_id;
+    uint16_t receive_port_id{0};
 
     union {
         DisplayAckPayload ack;
@@ -461,6 +470,7 @@ struct ARINC664DisplayMetrics {
         max_receive_latency_us.store(other.max_receive_latency_us.load());
         actual_update_rate_hz.store(other.actual_update_rate_hz.load());
         rate_compliant.store(other.rate_compliant.load());
+        pending_presentations.store(other.pending_presentations.load());
         annunciations_within_limit.store(other.annunciations_within_limit.load());
         annunciations_exceeded_limit.store(other.annunciations_exceeded_limit.load());
         annunciation_timing_compliant.store(other.annunciation_timing_compliant.load());
@@ -515,6 +525,7 @@ struct ARINC664DisplayMetrics {
     std::atomic<bool> rate_compliant{true};
 
     // Annunciation timing compliance (PR-AFDM-03)
+    std::atomic<uint64_t> pending_presentations{0};
     std::atomic<uint64_t> annunciations_within_limit{0};
     std::atomic<uint64_t> annunciations_exceeded_limit{0};
     std::atomic<bool> annunciation_timing_compliant{true};
@@ -642,7 +653,8 @@ public:
                                         AutopilotMode previous_mode,
                                         uint8_t transition_type,
                                         const std::string& display_text,
-                                        bool requires_ack);
+                                        bool requires_ack,
+                                        std::shared_ptr<AnnunciationDelivery> delivery = {});
 
     /**
      * @brief Transmit warning or caution alert
@@ -1030,6 +1042,9 @@ private:
      * @param ack Warning acknowledgment payload
      */
     void processWarningAck(const WarningAckPayload& ack);
+    void processPresentationAcknowledgment(
+        const ReceivedDisplayMessage& message);
+    void expirePendingAnnunciations(TimePoint now);
 
     /**
      * @brief Create receive ports for display communication
@@ -1126,17 +1141,16 @@ private:
 
     // Annunciation timing tracking
     struct PendingAnnunciation {
-        AutopilotMode mode;
-        TimePoint request_time;
-        bool transmitted;
+        TimePoint sent_at;
+        std::shared_ptr<AnnunciationDelivery> delivery;
     };
-    std::vector<PendingAnnunciation> pending_annunciations_;
+    std::unordered_map<uint32_t, PendingAnnunciation> pending_annunciations_;
     mutable std::mutex annunciation_mutex_;
 
     // Constants
     static constexpr double MIN_REQUIRED_RATE_HZ = 10.0;
     static constexpr std::chrono::milliseconds MAX_STATUS_UPDATE_INTERVAL{100};  // 10 Hz minimum per IR-FCC-04
-    static constexpr std::chrono::milliseconds MAX_ANNUNCIATION_LATENCY{500};
+    static constexpr size_t MAX_PENDING_ANNUNCIATIONS = 128;
     static constexpr uint16_t SOURCE_ID = 0x0001;  // FCC source identifier
     static constexpr uint8_t PROTOCOL_VERSION = 1;
 };

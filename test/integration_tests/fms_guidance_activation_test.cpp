@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "afdm_fcc_command_interface.h"
 #include "autopilot_flight_director.h"
+#include "mode_annunciation_timing_validator.h"
 #include "fms_interface.h"
 #include "navigation_database.h"
 #include "autopilot_flight_director_test_support.h"
@@ -36,25 +37,41 @@ TEST(FMSDirectorStartup, OnlyRequestedDisplaysAreTimedBeforeFirstPilotInput) {
     }
 
     const auto mode = AutopilotMode::LNAV_VNAV;
+    std::shared_ptr<AnnunciationDelivery> receipt;
+    ASSERT_GT(manager.registerDisplayUpdateCallback(
+        [&receipt](const ModeAnnunciation& event, const ModeAnnunciationConfig&) {
+            receipt = event.delivery;
+            return StatusCode::OK;
+        }), 0);
     ASSERT_EQ(manager.requestModeAnnunciation(mode, true, false, AnnunciationPriority::STATUS),
               StatusCode::OK);
     ASSERT_TRUE(manager.getModeAnnunciation(mode).annunciation_pending);
+    ASSERT_EQ(director.processTimingEnforcement(), StatusCode::OK);
+    ASSERT_NE(receipt, nullptr);
+    EXPECT_TRUE(manager.getModeAnnunciation(mode).annunciation_pending);
+    const auto presented_at = std::chrono::steady_clock::now();
+    ASSERT_TRUE(receipt->confirm(presented_at));
     ASSERT_EQ(director.processTimingEnforcement(), StatusCode::OK);
     const auto displayed = manager.getModeAnnunciation(mode);
     EXPECT_FALSE(displayed.annunciation_pending);
     EXPECT_TRUE(displayed.timing_compliant);
     EXPECT_EQ(displayed.update_sequence_number, 1U);
     EXPECT_GE(displayed.annunciation_display_time, displayed.annunciation_request_time);
+    EXPECT_EQ(displayed.annunciation_display_time, presented_at);
     EXPECT_LE(displayed.actual_display_time_ms, 500.0);
 
-    ASSERT_EQ(manager.requestModeAnnunciation(mode, false, false, AnnunciationPriority::STATUS),
+    ASSERT_EQ(manager.requestModeAnnunciation(mode, false, false, AnnunciationPriority::STATUS,
+              std::chrono::steady_clock::now() - std::chrono::milliseconds(510)),
               StatusCode::OK);
-    std::this_thread::sleep_for(std::chrono::milliseconds(510));
     EXPECT_EQ(director.processTimingEnforcement(), StatusCode::ERROR_TIMING_VIOLATION);
     const auto late = manager.getModeAnnunciation(mode);
     EXPECT_FALSE(late.annunciation_pending);
     EXPECT_FALSE(late.timing_compliant);
-    EXPECT_GT(late.actual_display_time_ms, 500.0);
+    EXPECT_EQ(late.annunciation_display_time, TimePoint{});
+    AnnunciationTimingEvent failure;
+    ASSERT_TRUE(manager.getTimingValidator()->getTimingEvent(late.timing_event_id, failure));
+    EXPECT_EQ(failure.display_time, TimePoint{});
+    EXPECT_GT(failure.elapsed_ms, 500.0);
     EXPECT_EQ(director.processTimingEnforcement(), StatusCode::OK);
     EXPECT_TRUE(manager.hasTimingViolations());
 }

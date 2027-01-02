@@ -4,6 +4,7 @@
  */
 
 #include "mode_annunciation_timing_validator.h"
+#include "annunciation_delivery.h"
 #include <algorithm>
 #include <numeric>
 #include <cmath>
@@ -12,28 +13,15 @@
 #include <fstream>
 #include <chrono>
 #include <iostream>
+#include <limits>
 
 namespace ap {
 
 ModeAnnunciationTimingValidator::ModeAnnunciationTimingValidator(const TimingValidationConfig& config)
     : config_(config),
       event_counter_(0),
-      metrics_dirty_(true) {
-
-    // Initialize metrics
-    metrics_.total_events = 0;
-    metrics_.compliant_events = 0;
-    metrics_.violation_events = 0;
-    metrics_.compliance_percentage = 100.0;
-    metrics_.comprehensive_0_5s_compliance_percentage = 100.0;
-    metrics_.min_timing_ms = 0.0;
-    metrics_.max_timing_ms = 0.0;
-    metrics_.avg_timing_ms = 0.0;
-    metrics_.std_deviation_ms = 0.0;
-    metrics_.percentile_95_ms = 0.0;
-    metrics_.percentile_99_ms = 0.0;
-    metrics_.meets_do178c_requirements = true;
-}
+      metrics_{},
+      metrics_dirty_(true) {}
 
 StatusCode ModeAnnunciationTimingValidator::initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -41,21 +29,21 @@ StatusCode ModeAnnunciationTimingValidator::initialize() {
     // Clear any existing data
     pending_events_.clear();
     completed_events_.clear();
-    event_counter_ = 0;
+    metrics_ = ComprehensiveTimingMetrics{};
     metrics_dirty_ = true;
 
     // Initialize type compliance rates
-    metrics_.type_compliance_rates[AnnunciationType::VISUAL_DISPLAY] = 100.0;
-    metrics_.type_compliance_rates[AnnunciationType::AURAL_ALERT] = 100.0;
-    metrics_.type_compliance_rates[AnnunciationType::STATUS_LIGHT] = 100.0;
-    metrics_.type_compliance_rates[AnnunciationType::TEXT_MESSAGE] = 100.0;
+    metrics_.type_compliance_rates[AnnunciationType::VISUAL_DISPLAY] = 0.0;
+    metrics_.type_compliance_rates[AnnunciationType::AURAL_ALERT] = 0.0;
+    metrics_.type_compliance_rates[AnnunciationType::STATUS_LIGHT] = 0.0;
+    metrics_.type_compliance_rates[AnnunciationType::TEXT_MESSAGE] = 0.0;
 
     // Initialize priority compliance rates
-    metrics_.priority_compliance_rates[AnnunciationPriority::CRITICAL] = 100.0;
-    metrics_.priority_compliance_rates[AnnunciationPriority::WARNING] = 100.0;
-    metrics_.priority_compliance_rates[AnnunciationPriority::CAUTION] = 100.0;
-    metrics_.priority_compliance_rates[AnnunciationPriority::ADVISORY] = 100.0;
-    metrics_.priority_compliance_rates[AnnunciationPriority::STATUS] = 100.0;
+    metrics_.priority_compliance_rates[AnnunciationPriority::CRITICAL] = 0.0;
+    metrics_.priority_compliance_rates[AnnunciationPriority::WARNING] = 0.0;
+    metrics_.priority_compliance_rates[AnnunciationPriority::CAUTION] = 0.0;
+    metrics_.priority_compliance_rates[AnnunciationPriority::ADVISORY] = 0.0;
+    metrics_.priority_compliance_rates[AnnunciationPriority::STATUS] = 0.0;
 
     if (config_.enable_real_time_monitoring) {
         std::cout << "ModeAnnunciationTimingValidator: Real-time monitoring enabled" << std::endl;
@@ -69,9 +57,14 @@ uint64_t ModeAnnunciationTimingValidator::recordAnnunciationRequest(
     AutopilotMode mode,
     AnnunciationType type,
     AnnunciationPriority priority,
-    const std::string& display_id) {
+    const std::string& display_id,
+    TimePoint transition_time) {
 
     std::lock_guard<std::mutex> lock(mutex_);
+    if (transition_time <= TimePoint{} || transition_time > std::chrono::steady_clock::now() ||
+        event_counter_.load() == std::numeric_limits<uint64_t>::max()) {
+        return 0U;
+    }
 
     uint64_t event_id = ++event_counter_;
 
@@ -79,7 +72,8 @@ uint64_t ModeAnnunciationTimingValidator::recordAnnunciationRequest(
     event.mode = mode;
     event.type = type;
     event.priority = priority;
-    event.request_time = std::chrono::steady_clock::now();
+    event.request_time = transition_time;
+    event.display_time = TimePoint{};
     event.display_identifier = display_id;
     event.event_id = event_id;
     event.elapsed_ms = 0.0;
@@ -87,6 +81,7 @@ uint64_t ModeAnnunciationTimingValidator::recordAnnunciationRequest(
     event.comprehensive_0_5s_compliant = false;
 
     pending_events_[event_id] = event;
+    metrics_.total_events += 1.0;
     metrics_dirty_ = true;
 
     if (config_.enable_detailed_logging) {
@@ -101,8 +96,36 @@ uint64_t ModeAnnunciationTimingValidator::recordAnnunciationRequest(
     return event_id;
 }
 
-bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t event_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+bool ModeAnnunciationTimingValidator::recordAnnunciationTimeout(
+    uint64_t event_id, TimePoint observed_at) {
+    std::vector<TimingViolationCallback> violation_callbacks;
+    std::vector<TimingComplianceCallback> compliance_callbacks;
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto it = pending_events_.find(event_id);
+    if (it == pending_events_.end() || observed_at > std::chrono::steady_clock::now() ||
+        observed_at <= it->second.request_time ||
+        observed_at - it->second.request_time <= AnnunciationDelivery::deadline) {
+        return false;
+    }
+    auto pending = pending_events_.extract(it);
+    auto& event = pending.mapped();
+    event.elapsed_ms = std::chrono::duration<double, std::milli>(
+        observed_at - event.request_time).count();
+    event.display_time = TimePoint{};
+    event.compliant = false;
+    event.comprehensive_0_5s_compliant = false;
+    event.violation_reason = "No physical presentation confirmed within 500 ms";
+    processCompletedEvent(event, violation_callbacks, compliance_callbacks);
+    lock.unlock();
+    invokeViolationCallbacks(event, violation_callbacks);
+    return true;
+}
+
+bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(
+    uint64_t event_id, TimePoint output_time) {
+    std::vector<TimingViolationCallback> violation_callbacks;
+    std::vector<TimingComplianceCallback> compliance_callbacks;
+    std::unique_lock<std::mutex> lock(mutex_);
 
     auto it = pending_events_.find(event_id);
     if (it == pending_events_.end()) {
@@ -110,9 +133,12 @@ bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t event_i
         return false;
     }
 
+    if (output_time < it->second.request_time || output_time > std::chrono::steady_clock::now()) {
+        return false;
+    }
     auto completed = pending_events_.extract(it);
     AnnunciationTimingEvent& event = completed.mapped();
-    event.display_time = std::chrono::steady_clock::now();
+    event.display_time = output_time;
 
     // Calculate elapsed time
     auto duration = event.display_time - event.request_time;
@@ -121,7 +147,7 @@ bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t event_i
     // Check compliance
     double priority_limit = getPriorityTimingLimit(event.priority);
     event.compliant = (event.elapsed_ms <= priority_limit);
-    event.comprehensive_0_5s_compliant = checkComprehensive0_5sCompliance(event.elapsed_ms);
+    event.comprehensive_0_5s_compliant = duration <= AnnunciationDelivery::deadline;
 
     // Check against strict DO-178C requirement
     if (!event.comprehensive_0_5s_compliant) {
@@ -140,7 +166,7 @@ bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t event_i
     }
 
     // Process completed event
-    processCompletedEvent(event);
+    processCompletedEvent(event, violation_callbacks, compliance_callbacks);
 
     if (config_.enable_detailed_logging) {
         std::cout << "[TIMING] Annunciation displayed - "
@@ -149,7 +175,15 @@ bool ModeAnnunciationTimingValidator::recordAnnunciationDisplay(uint64_t event_i
                   << ", Compliant: " << (event.comprehensive_0_5s_compliant ? "YES" : "NO") << std::endl;
     }
 
-    return event.comprehensive_0_5s_compliant;
+    const bool deadline_compliant = event.comprehensive_0_5s_compliant;
+    lock.unlock();
+    if (deadline_compliant) {
+        invokeComplianceCallbacks(event, compliance_callbacks);
+    } else {
+        invokeViolationCallbacks(event, violation_callbacks);
+    }
+
+    return deadline_compliant;
 }
 
 bool ModeAnnunciationTimingValidator::validateTiming(uint64_t event_id) const {
@@ -158,11 +192,7 @@ bool ModeAnnunciationTimingValidator::validateTiming(uint64_t event_id) const {
     // Check in pending events first
     auto pending_it = pending_events_.find(event_id);
     if (pending_it != pending_events_.end()) {
-        // Still pending - check if it's already exceeded the limit
-        auto now = std::chrono::steady_clock::now();
-        auto duration = now - pending_it->second.request_time;
-        double elapsed_ms = std::chrono::duration<double, std::milli>(duration).count();
-        return checkComprehensive0_5sCompliance(elapsed_ms);
+        return false;
     }
 
     // Check in completed events
@@ -372,16 +402,8 @@ StatusCode ModeAnnunciationTimingValidator::clearHistory() {
 
     pending_events_.clear();
     completed_events_.clear();
+    metrics_ = ComprehensiveTimingMetrics{};
     metrics_dirty_ = true;
-
-    // Reset metrics
-    metrics_.total_events = 0;
-    metrics_.compliant_events = 0;
-    metrics_.violation_events = 0;
-    metrics_.compliance_percentage = 100.0;
-    metrics_.comprehensive_0_5s_compliance_percentage = 100.0;
-    metrics_.certification_issues.clear();
-    metrics_.worst_timing_events.clear();
 
     return StatusCode::OK;
 }
@@ -535,7 +557,10 @@ StatusCode ModeAnnunciationTimingValidator::updateConfiguration(const TimingVali
     return StatusCode::OK;
 }
 
-void ModeAnnunciationTimingValidator::processCompletedEvent(AnnunciationTimingEvent& event) {
+void ModeAnnunciationTimingValidator::processCompletedEvent(
+    AnnunciationTimingEvent& event,
+    std::vector<TimingViolationCallback>& violation_callbacks,
+    std::vector<TimingComplianceCallback>& compliance_callbacks) {
     // Add to completed events
     completed_events_.push_back(event);
 
@@ -552,12 +577,11 @@ void ModeAnnunciationTimingValidator::processCompletedEvent(AnnunciationTimingEv
         logTimingEvent(event);
     }
 
-    // Invoke callbacks
     if (config_.enable_callbacks) {
         if (event.comprehensive_0_5s_compliant) {
-            invokeComplianceCallbacks(event);
+            compliance_callbacks = compliance_callbacks_;
         } else {
-            invokeViolationCallbacks(event);
+            violation_callbacks = violation_callbacks_;
         }
     }
 }
@@ -565,7 +589,6 @@ void ModeAnnunciationTimingValidator::processCompletedEvent(AnnunciationTimingEv
 void ModeAnnunciationTimingValidator::updateMetrics(const AnnunciationTimingEvent& event) {
     metrics_dirty_ = true;
 
-    metrics_.total_events++;
     if (event.comprehensive_0_5s_compliant) {
         metrics_.compliant_events++;
     } else {
@@ -590,6 +613,11 @@ void ModeAnnunciationTimingValidator::updateMetrics(const AnnunciationTimingEven
 }
 
 void ModeAnnunciationTimingValidator::calculateStatistics() {
+    metrics_.compliance_percentage = metrics_.total_events > 0.0
+        ? (metrics_.compliant_events / metrics_.total_events) * 100.0
+        : 0.0;
+    metrics_.comprehensive_0_5s_compliance_percentage = metrics_.compliance_percentage;
+
     if (completed_events_.empty()) {
         metrics_.min_timing_ms = 0.0;
         metrics_.max_timing_ms = 0.0;
@@ -597,7 +625,14 @@ void ModeAnnunciationTimingValidator::calculateStatistics() {
         metrics_.std_deviation_ms = 0.0;
         metrics_.percentile_95_ms = 0.0;
         metrics_.percentile_99_ms = 0.0;
-        metrics_.meets_do178c_requirements = true;
+        metrics_.certification_issues.clear();
+        metrics_.meets_do178c_requirements = false;
+        if (metrics_.total_events == 0.0) {
+            metrics_.certification_issues.push_back("No presentation measurements are available");
+        } else if (!pending_events_.empty()) {
+            metrics_.certification_issues.push_back(
+                "Pending annunciations have no confirmed presentation");
+        }
         metrics_dirty_ = false;
         return;
     }
@@ -629,13 +664,6 @@ void ModeAnnunciationTimingValidator::calculateStatistics() {
     // Percentiles
     metrics_.percentile_95_ms = calculatePercentile(sorted_timings, 95.0);
     metrics_.percentile_99_ms = calculatePercentile(sorted_timings, 99.0);
-
-    // Compliance percentages
-    if (metrics_.total_events > 0) {
-        metrics_.compliance_percentage = (metrics_.compliant_events / metrics_.total_events) * 100.0;
-        metrics_.comprehensive_0_5s_compliance_percentage =
-            (metrics_.compliant_events / metrics_.total_events) * 100.0;
-    }
 
     // Type-specific compliance rates
     std::map<AnnunciationType, std::pair<double, size_t>> type_stats;
@@ -722,18 +750,23 @@ void ModeAnnunciationTimingValidator::calculateStatistics() {
 
     // Certification assessment
     metrics_.certification_issues.clear();
-    metrics_.meets_do178c_requirements = true;
+    metrics_.meets_do178c_requirements =
+        metrics_.violation_events == 0.0 && pending_events_.empty();
+
+    if (metrics_.violation_events > 0.0) {
+        metrics_.certification_issues.push_back(
+            "One or more annunciations missed the 500ms deadline");
+    }
+
+    if (!pending_events_.empty()) {
+        metrics_.certification_issues.push_back(
+            "Pending annunciations have no confirmed presentation");
+    }
 
     if (metrics_.max_timing_ms > DO178C_0_5S_LIMIT_MS) {
         metrics_.meets_do178c_requirements = false;
         metrics_.certification_issues.push_back(
             "Maximum timing exceeds 500ms DO-178C requirement");
-    }
-
-    if (metrics_.comprehensive_0_5s_compliance_percentage < 99.9) {
-        metrics_.meets_do178c_requirements = false;
-        metrics_.certification_issues.push_back(
-            "Compliance rate below 99.9% threshold for certification");
     }
 
     if (metrics_.percentile_99_ms > DO178C_0_5S_LIMIT_MS) {
@@ -743,13 +776,6 @@ void ModeAnnunciationTimingValidator::calculateStatistics() {
     }
 
     metrics_dirty_ = false;
-}
-
-bool ModeAnnunciationTimingValidator::checkComprehensive0_5sCompliance(double elapsed_ms) const {
-    if (config_.enforce_strict_0_5s_limit) {
-        return elapsed_ms <= (DO178C_0_5S_LIMIT_MS + config_.timing_tolerance_ms);
-    }
-    return elapsed_ms <= DO178C_0_5S_LIMIT_MS;
 }
 
 double ModeAnnunciationTimingValidator::getPriorityTimingLimit(AnnunciationPriority priority) const {
@@ -768,8 +794,10 @@ double ModeAnnunciationTimingValidator::getPriorityTimingLimit(AnnunciationPrior
     }
 }
 
-void ModeAnnunciationTimingValidator::invokeViolationCallbacks(const AnnunciationTimingEvent& event) {
-    for (const auto& callback : violation_callbacks_) {
+void ModeAnnunciationTimingValidator::invokeViolationCallbacks(
+    const AnnunciationTimingEvent& event,
+    const std::vector<TimingViolationCallback>& callbacks) {
+    for (const auto& callback : callbacks) {
         try {
             callback(event);
         } catch (...) {
@@ -778,8 +806,10 @@ void ModeAnnunciationTimingValidator::invokeViolationCallbacks(const Annunciatio
     }
 }
 
-void ModeAnnunciationTimingValidator::invokeComplianceCallbacks(const AnnunciationTimingEvent& event) {
-    for (const auto& callback : compliance_callbacks_) {
+void ModeAnnunciationTimingValidator::invokeComplianceCallbacks(
+    const AnnunciationTimingEvent& event,
+    const std::vector<TimingComplianceCallback>& callbacks) {
+    for (const auto& callback : callbacks) {
         try {
             callback(event);
         } catch (...) {

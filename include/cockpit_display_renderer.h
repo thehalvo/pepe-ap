@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -19,6 +20,8 @@ struct NDDisplayData;
 } // namespace pilot_interfaces
 
 namespace ap {
+
+class AnnunciationDelivery;
 
 /**
  * @brief Display types supported by the cockpit display renderer
@@ -84,6 +87,8 @@ struct ModeAnnunciationDisplay {
     uint32_t display_duration_ms;          // Display duration (0 = persistent)
     TimePoint display_start_time;          // When annunciation started displaying
     bool acknowledged;                     // Pilot has acknowledged
+    bool active{true};
+    std::shared_ptr<const AnnunciationDelivery> delivery;
 };
 
 /**
@@ -258,14 +263,18 @@ public:
                                        AnnunciationRegion region,
                                        const std::string& text,
                                        bool flashing,
-                                       bool active = true);
+                                       bool active = true,
+                                       std::shared_ptr<AnnunciationDelivery> delivery = {});
 
     /**
      * @brief Remove mode annunciation from display
      * @param mode Mode to remove
      * @return Status code indicating success or failure
      */
-    StatusCode removeModeAnnunciation(AutopilotMode mode);
+    StatusCode removeModeAnnunciation(
+        AutopilotMode mode,
+        std::shared_ptr<AnnunciationDelivery> delivery = {},
+        uint8_t transition_type = 0xFF);
 
     /**
      * @brief Display warning on appropriate display
@@ -498,13 +507,8 @@ private:
     std::unordered_map<DisplayType, DisplayUpdateStats> update_stats_;
 
     // Annunciation timing tracking (PR-AFDM-03)
-    struct AnnunciationTiming {
-        AutopilotMode mode;
-        TimePoint request_time;
-        TimePoint display_time;
-        bool compliant;
-    };
-    std::vector<AnnunciationTiming> annunciation_timing_history_;
+    void trackAnnunciationLocked(std::shared_ptr<AnnunciationDelivery> delivery);
+    std::deque<std::shared_ptr<const AnnunciationDelivery>> annunciation_timing_history_;
 
     // Flash state
     bool flash_state_ = true;
@@ -520,7 +524,6 @@ private:
     static constexpr uint32_t FLASH_RATE_MS = 500;            // 500ms flash rate
     static constexpr double MIN_PFD_FRAME_RATE_HZ = 30.0;     // Minimum PFD rate
     static constexpr double MIN_ND_FRAME_RATE_HZ = 4.0;       // Minimum ND rate
-    static constexpr std::chrono::milliseconds MAX_ANNUNCIATION_LATENCY{500};
 };
 
 /**

@@ -7008,6 +7008,7 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
     if (current_mode_ != active_mode || afdm_autopilot_engaged_ != autopilot_engaged) {
         surface_command_authority_generation_.fetch_add(1U, std::memory_order_release);
     }
+    const auto mode_applied_at = std::chrono::steady_clock::now();
     current_mode_ = active_mode;
     director_approach_reference_ = approach;
     approach_plan_ = message.approach_plan;
@@ -7058,8 +7059,7 @@ StatusCode FlightControlComputer::processAFDMCommandInterface(TimePoint deadline
         AFDMFCCAppliedModeStatus applied_status;
         applied_status.authority_generation = authority;
         applied_status.command_sequence = message.sequence_number;
-        applied_status.timestamp_us = AFDMFCCCommandInterface::timePointToMicroseconds(
-            std::chrono::steady_clock::now());
+        applied_status.timestamp_us = AFDMFCCCommandInterface::timePointToMicroseconds(mode_applied_at);
         applied_status.active_mode = current_mode_;
         applied_status.active_vertical_mode = active_vertical_mode_;
         applied_status.active_lateral_mode = active_lateral_mode_;

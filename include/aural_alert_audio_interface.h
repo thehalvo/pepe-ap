@@ -14,7 +14,8 @@ StatusCode playAuralAlertWithHardware(const AuralAlertConfig& config,
                                      AuralAlertPriority priority,
                                      double master_volume,
                                      const std::string& voice_type,
-                                     double speech_rate);
+                                     double speech_rate,
+                                     std::shared_ptr<AnnunciationDelivery> delivery = {});
 
 } // namespace ap
 

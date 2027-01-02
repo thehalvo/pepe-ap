@@ -148,14 +148,18 @@ public:
     uint64_t recordAnnunciationRequest(AutopilotMode mode,
                                       AnnunciationType type,
                                       AnnunciationPriority priority,
-                                      const std::string& display_id);
+                                      const std::string& display_id,
+                                      TimePoint transition_time = std::chrono::steady_clock::now());
 
     /**
      * @brief Record annunciation display/alert completion
      * @param event_id Event ID from recordAnnunciationRequest
      * @return Timing validation result
      */
-    bool recordAnnunciationDisplay(uint64_t event_id);
+    bool recordAnnunciationDisplay(uint64_t event_id,
+                                   TimePoint output_time = std::chrono::steady_clock::now());
+
+    bool recordAnnunciationTimeout(uint64_t event_id, TimePoint observed_at);
 
     /**
      * @brief Validate timing for specific event
@@ -246,7 +250,10 @@ private:
      * @brief Process completed timing event
      * @param event Completed event to process
      */
-    void processCompletedEvent(AnnunciationTimingEvent& event);
+    void processCompletedEvent(
+        AnnunciationTimingEvent& event,
+        std::vector<TimingViolationCallback>& violation_callbacks,
+        std::vector<TimingComplianceCallback>& compliance_callbacks);
 
     /**
      * @brief Update metrics with new event
@@ -260,13 +267,6 @@ private:
     void calculateStatistics();
 
     /**
-     * @brief Check comprehensive 0.5s compliance
-     * @param elapsed_ms Elapsed time in milliseconds
-     * @return True if compliant, false otherwise
-     */
-    bool checkComprehensive0_5sCompliance(double elapsed_ms) const;
-
-    /**
      * @brief Get priority-specific timing limit
      * @param priority Annunciation priority
      * @return Timing limit in milliseconds
@@ -277,13 +277,17 @@ private:
      * @brief Invoke violation callbacks
      * @param event Violation event
      */
-    void invokeViolationCallbacks(const AnnunciationTimingEvent& event);
+    void invokeViolationCallbacks(
+        const AnnunciationTimingEvent& event,
+        const std::vector<TimingViolationCallback>& callbacks);
 
     /**
      * @brief Invoke compliance callbacks
      * @param event Compliant event
      */
-    void invokeComplianceCallbacks(const AnnunciationTimingEvent& event);
+    void invokeComplianceCallbacks(
+        const AnnunciationTimingEvent& event,
+        const std::vector<TimingComplianceCallback>& callbacks);
 
     /**
      * @brief Log timing event

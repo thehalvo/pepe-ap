@@ -92,7 +92,8 @@ public:
                                           AuralAlertPriority priority,
                                           double master_volume,
                                           const std::string& voice_type,
-                                          double speech_rate) {
+                                          double speech_rate,
+                                          std::shared_ptr<AnnunciationDelivery> delivery) {
 
         std::lock_guard<std::mutex> lock(playback_mutex_);
 
@@ -113,24 +114,24 @@ public:
 
         switch (config.type) {
             case AuralAlertType::TONE:
-                result = playTone(config, priority_int, master_volume);
+                result = playTone(config, priority_int, master_volume, delivery);
                 break;
 
             case AuralAlertType::CHIME:
-                result = playChime(config, priority_int, master_volume);
+                result = playChime(config, priority_int, master_volume, delivery);
                 break;
 
             case AuralAlertType::VOICE:
                 result = playVoice(config, priority_int, master_volume,
-                                 voice_type, speech_rate);
+                                 voice_type, speech_rate, delivery);
                 break;
 
             case AuralAlertType::CONTINUOUS:
-                result = playContinuous(config, priority_int, master_volume);
+                result = playContinuous(config, priority_int, master_volume, delivery);
                 break;
 
             case AuralAlertType::PATTERN:
-                result = playPattern(config, priority_int, master_volume);
+                result = playPattern(config, priority_int, master_volume, delivery);
                 break;
 
             default:
@@ -152,7 +153,8 @@ private:
      */
     static StatusCode playTone(const AuralAlertConfig& config,
                               int priority,
-                              double master_volume) {
+                              double master_volume,
+                              std::shared_ptr<AnnunciationDelivery> delivery) {
 
         ToneSpecification spec;
         spec.waveform = WaveformType::SINE; // Default to sine for clean tones
@@ -162,6 +164,7 @@ private:
         spec.fade_in_ms = 10;   // Short fade to avoid clicks
         spec.fade_out_ms = 10;
         spec.continuous = (config.duration_ms == 0);
+        spec.delivery = std::move(delivery);
 
         auto handle = playAudioTone(spec, priority);
 
@@ -180,7 +183,8 @@ private:
      */
     static StatusCode playChime(const AuralAlertConfig& config,
                                int priority,
-                               double master_volume) {
+                               double master_volume,
+                               std::shared_ptr<AnnunciationDelivery> delivery) {
 
         PatternSpecification pattern;
         const int tone_count = std::max(1, config.pattern_count);
@@ -208,6 +212,7 @@ private:
 
         pattern.repeat_count = config.repeatable ? 0 : 1; // 0 = infinite
         pattern.repeat_interval_ms = config.repeat_interval_ms;
+        pattern.delivery = std::move(delivery);
 
         auto handle = playAudioPattern(pattern, priority);
 
@@ -228,7 +233,8 @@ private:
                                int priority,
                                double master_volume,
                                const std::string& voice_type,
-                               double speech_rate) {
+                               double speech_rate,
+                               std::shared_ptr<AnnunciationDelivery> delivery) {
 
         VoiceParameters params;
         params.message = config.voice_message;
@@ -238,6 +244,7 @@ private:
         params.volume = config.volume_level * master_volume;
         params.language = "en-US";
         params.add_emphasis = (priority <= 1); // Add emphasis for critical/warning
+        params.delivery = std::move(delivery);
 
         auto handle = playAudioVoice(params, priority);
 
@@ -256,7 +263,8 @@ private:
      */
     static StatusCode playContinuous(const AuralAlertConfig& config,
                                     int priority,
-                                    double master_volume) {
+                                    double master_volume,
+                                    std::shared_ptr<AnnunciationDelivery> delivery) {
 
         ToneSpecification spec;
         // Use square wave for more attention-getting continuous warnings
@@ -267,6 +275,7 @@ private:
         spec.fade_in_ms = 20;
         spec.fade_out_ms = 20;
         spec.continuous = true;
+        spec.delivery = std::move(delivery);
 
         auto handle = playAudioTone(spec, priority);
 
@@ -285,7 +294,8 @@ private:
      */
     static StatusCode playPattern(const AuralAlertConfig& config,
                                  int priority,
-                                 double master_volume) {
+                                 double master_volume,
+                                 std::shared_ptr<AnnunciationDelivery> delivery) {
 
         PatternSpecification pattern;
         const int tone_count = std::max(1, config.pattern_count);
@@ -316,6 +326,7 @@ private:
         pattern.repeat_interval_ms = config.repeat_interval_ms > 0
             ? config.repeat_interval_ms
             : config.pattern_interval_ms;
+        pattern.delivery = std::move(delivery);
 
         auto handle = playAudioPattern(pattern, priority);
 
@@ -396,10 +407,11 @@ StatusCode playAuralAlertWithHardware(const AuralAlertConfig& config,
                                      AuralAlertPriority priority,
                                      double master_volume,
                                      const std::string& voice_type,
-                                     double speech_rate) {
+                                     double speech_rate,
+                                     std::shared_ptr<AnnunciationDelivery> delivery) {
 
     return AuralAlertAudioIntegration::playAlertWithHardware(
-        config, priority, master_volume, voice_type, speech_rate);
+        config, priority, master_volume, voice_type, speech_rate, std::move(delivery));
 }
 
 } // namespace ap

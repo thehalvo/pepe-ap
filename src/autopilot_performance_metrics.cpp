@@ -235,7 +235,8 @@ void AutopilotPerformanceMetrics::measureAFDPerformance() {
     if (!finitePositive(metrics.pilotOverrideResponseTime)) {
         metrics.pilotOverrideResponseTime = mapMetric(overrides, "detection_time_ms");
     }
-    metrics.annunciationUpdateTime = mapMetric(timing, "annunciation_time_ms");
+    metrics.annunciationUpdateTime = mapMetric(timing, "annunciation_delivery_confirmed") == 1.0
+        ? mapMetric(timing, "annunciation_time_ms") : unknownMetric();
     metrics.modeTransitionCount = static_cast<size_t>(std::max(
         0.0, mapMetric(timing, "successful_transitions_count")));
     metrics.pilotOverrideCount = static_cast<size_t>(std::max(

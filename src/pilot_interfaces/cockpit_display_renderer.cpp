@@ -1,4 +1,5 @@
 #include "cockpit_display_renderer.h"
+#include "annunciation_delivery.h"
 #include "primary_flight_display.h"
 #include "navigation_display.h"
 #include <algorithm>
@@ -262,13 +263,16 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
     AnnunciationRegion region,
     const std::string& text,
     bool flashing,
-    bool active) {
+    bool active,
+    std::shared_ptr<AnnunciationDelivery> delivery) {
 
     if (!running_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    auto request_time = std::chrono::steady_clock::now();
+    if (!delivery) {
+        delivery = std::make_shared<AnnunciationDelivery>(std::chrono::steady_clock::now());
+    }
 
     AutopilotMode previous_mode = AutopilotMode::NONE;
     {
@@ -290,7 +294,8 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
             previous_mode,
             active ? 0U : 2U,
             text,
-            false);
+            false,
+            delivery);
         if (transport_result != StatusCode::SUCCESS) {
             return transport_result;
         }
@@ -305,8 +310,10 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
     annunciation.boxed = false;
     annunciation.flash_rate_ms = FLASH_RATE_MS;
     annunciation.display_duration_ms = 0;  // Persistent until removed
-    annunciation.display_start_time = request_time;
+    annunciation.display_start_time = delivery->outputTime().value_or(TimePoint{});
+    annunciation.delivery = delivery;
     annunciation.acknowledged = false;
+    annunciation.active = active;
 
     {
         std::lock_guard<std::mutex> lock(annunciation_mutex_);
@@ -320,27 +327,7 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
         // Add new annunciation
         active_annunciations_.push_back(annunciation);
         last_annunciated_mode_ = mode;
-    }
-
-    // Record timing for PR-AFDM-03 compliance
-    auto display_time = std::chrono::steady_clock::now();
-    auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(
-        display_time - request_time);
-
-    AnnunciationTiming timing{};
-    timing.mode = mode;
-    timing.request_time = request_time;
-    timing.display_time = display_time;
-    timing.compliant = latency <= MAX_ANNUNCIATION_LATENCY;
-
-    {
-        std::lock_guard<std::mutex> lock(annunciation_mutex_);
-        annunciation_timing_history_.push_back(timing);
-
-        // Keep history bounded
-        if (annunciation_timing_history_.size() > 1000) {
-            annunciation_timing_history_.erase(annunciation_timing_history_.begin());
-        }
+        trackAnnunciationLocked(std::move(delivery));
     }
 
     // Notify callback
@@ -351,19 +338,34 @@ StatusCode CockpitDisplayRenderer::displayModeAnnunciation(
     return StatusCode::SUCCESS;
 }
 
-StatusCode CockpitDisplayRenderer::removeModeAnnunciation(AutopilotMode mode) {
+StatusCode CockpitDisplayRenderer::removeModeAnnunciation(
+    AutopilotMode mode,
+    std::shared_ptr<AnnunciationDelivery> delivery,
+    uint8_t transition_type) {
     if (!running_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
+    const auto requested_at = std::chrono::steady_clock::now();
+    bool was_active = true;
     {
         std::lock_guard<std::mutex> lock(annunciation_mutex_);
         const auto it = std::find_if(active_annunciations_.begin(),
                                      active_annunciations_.end(),
             [mode](const ModeAnnunciationDisplay& a) { return a.mode == mode; });
-        if (it == active_annunciations_.end()) {
+        if (it != active_annunciations_.end()) {
+            was_active = it->active;
+        } else if (!delivery) {
             return StatusCode::NOT_FOUND;
         }
+    }
+
+    if (transition_type > 3U) {
+        transition_type = was_active ? 1U : 3U;
+    }
+
+    if (!delivery) {
+        delivery = std::make_shared<AnnunciationDelivery>(requested_at);
     }
 
     std::shared_ptr<ARINC664DisplayDriver> display_driver;
@@ -378,9 +380,10 @@ StatusCode CockpitDisplayRenderer::removeModeAnnunciation(AutopilotMode mode) {
         const StatusCode transport_result = display_driver->transmitModeAnnunciation(
             mode,
             mode,
-            1U,
+            transition_type,
             "",
-            false);
+            false,
+            delivery);
         if (transport_result != StatusCode::SUCCESS) {
             return transport_result;
         }
@@ -395,10 +398,17 @@ StatusCode CockpitDisplayRenderer::removeModeAnnunciation(AutopilotMode mode) {
         if (last_annunciated_mode_ == mode) {
             last_annunciated_mode_ = AutopilotMode::NONE;
         }
-        return StatusCode::SUCCESS;
     }
+    trackAnnunciationLocked(std::move(delivery));
+    return StatusCode::SUCCESS;
+}
 
-    return StatusCode::NOT_FOUND;
+void CockpitDisplayRenderer::trackAnnunciationLocked(
+    std::shared_ptr<AnnunciationDelivery> delivery) {
+    if (annunciation_timing_history_.size() == 1000) {
+        annunciation_timing_history_.pop_front();
+    }
+    annunciation_timing_history_.push_back(std::move(delivery));
 }
 
 StatusCode CockpitDisplayRenderer::displayWarning(const WarningDisplay& warning) {
@@ -552,17 +562,9 @@ bool CockpitDisplayRenderer::isUpdateRateCompliant(DisplayType display_type) con
 bool CockpitDisplayRenderer::isAnnunciationTimingCompliant() const {
     std::lock_guard<std::mutex> lock(annunciation_mutex_);
 
-    if (annunciation_timing_history_.empty()) {
-        return true;  // No annunciations, compliant by default
-    }
-
-    for (const auto& timing : annunciation_timing_history_) {
-        if (!timing.compliant) {
-            return false;
-        }
-    }
-
-    return true;
+    return !annunciation_timing_history_.empty() &&
+           std::all_of(annunciation_timing_history_.begin(), annunciation_timing_history_.end(),
+                       [](const auto& delivery) { return delivery->metDeadline(); });
 }
 
 StatusCode CockpitDisplayRenderer::performBuiltInTest(DisplayType display_type) {
@@ -677,8 +679,8 @@ std::string CockpitDisplayRenderer::generateComplianceReport() const {
         size_t compliant_count = 0;
         size_t total_count = annunciation_timing_history_.size();
 
-        for (const auto& timing : annunciation_timing_history_) {
-            if (timing.compliant) {
+        for (const auto& delivery : annunciation_timing_history_) {
+            if (delivery->metDeadline()) {
                 compliant_count++;
             }
         }
@@ -692,7 +694,7 @@ std::string CockpitDisplayRenderer::generateComplianceReport() const {
                                      static_cast<double>(total_count) * 100.0;
             report << "  Compliance Rate: " << compliance_rate << "%\n";
         }
-        const bool timing_compliant = compliant_count == total_count;
+        const bool timing_compliant = total_count > 0 && compliant_count == total_count;
         report << "  Status: " << (timing_compliant ? "COMPLIANT" : "NON-COMPLIANT") << "\n\n";
     }
 
@@ -785,10 +787,16 @@ void CockpitDisplayRenderer::processExpiredAnnunciations() {
 
     std::lock_guard<std::mutex> lock(annunciation_mutex_);
 
+    for (auto& annunciation : active_annunciations_) {
+        if (annunciation.delivery && annunciation.display_start_time == TimePoint{}) {
+            annunciation.display_start_time =
+                annunciation.delivery->outputTime().value_or(TimePoint{});
+        }
+    }
     active_annunciations_.erase(
         std::remove_if(active_annunciations_.begin(), active_annunciations_.end(),
             [now](const ModeAnnunciationDisplay& a) {
-                if (a.display_duration_ms == 0) {
+                if (a.display_duration_ms == 0 || a.display_start_time == TimePoint{}) {
                     return false;  // Persistent, don't remove
                 }
                 auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -347,7 +347,6 @@ void CockpitDisplayCoordinator::update(double dt) {
         latest_cockpit_state_ = {};
         latest_cockpit_state_.mode_status_valid = false;
         latest_cockpit_state_.guidance_confirmed = false;
-        last_coordinated_mode_ = AutopilotMode::NONE;
     }
     mcp_->update(dt, latest_cockpit_state_);
     updateModeIntegrityAlert();
@@ -365,9 +364,7 @@ void CockpitDisplayCoordinator::update(double dt) {
         }
     }
 
-    // Coordinate displays
-    coordinateModeChanges(latest_cockpit_state_available_
-        ? &latest_cockpit_state_ : nullptr);
+    // The director queues mode audio once per confirmed transition.
     coordinateWarnings();
     coordinateAuralAlerts();
     if (aural_system_) {
@@ -748,8 +745,7 @@ std::vector<DisplayAlert> CockpitDisplayCoordinator::getActiveAlerts() const {
 }
 
 void CockpitDisplayCoordinator::queueAuralAlert(const std::string& callout, 
-                                               float volume, bool interrupt,
-                                               bool mode_callout) {
+                                               float volume, bool interrupt) {
     std::lock_guard<std::mutex> lock(aural_mutex_);
     
     AuralCommand command;
@@ -757,7 +753,6 @@ void CockpitDisplayCoordinator::queueAuralAlert(const std::string& callout,
     command.volume = std::min(1.0f, std::max(0.0f, volume));
     command.interrupt_current = interrupt;
     command.timestamp_ms = getCurrentTimeMs();
-    command.mode_callout = mode_callout;
     
     // Check if we should interrupt current playback
     if (interrupt && aural_playing_) {
@@ -933,39 +928,6 @@ void CockpitDisplayCoordinator::updateModeIntegrityAlert() {
     if (added != alerts.end()) publishWarningAnnunciation(*added, true);
 }
 
-void CockpitDisplayCoordinator::coordinateModeChanges(
-    const AutopilotState* cockpit_state) {
-    if (!mcp_ || !cockpit_state || !cockpit_state->mode_status_valid) {
-        std::lock_guard<std::mutex> lock(aural_mutex_);
-        aural_queue_.erase(
-            std::remove_if(aural_queue_.begin(), aural_queue_.end(),
-                [](const AuralCommand& command) {
-                    return command.mode_callout;
-                }),
-            aural_queue_.end());
-        last_coordinated_mode_ = AutopilotMode::NONE;
-        return;
-    }
-
-    if (cockpit_state->current_mode != last_coordinated_mode_) {
-        {
-            std::lock_guard<std::mutex> lock(aural_mutex_);
-            aural_queue_.erase(
-                std::remove_if(aural_queue_.begin(), aural_queue_.end(),
-                    [](const AuralCommand& command) {
-                        return command.mode_callout;
-                    }),
-                aural_queue_.end());
-        }
-        // Queue mode change aural
-        std::string mode_callout = getModeName(cockpit_state->current_mode);
-        if (!mode_callout.empty()) {
-            queueAuralAlert(mode_callout, 0.8f, false, true);
-        }
-        last_coordinated_mode_ = cockpit_state->current_mode;
-    }
-}
-
 ap::StatusCode CockpitDisplayCoordinator::onModeAnnunciation(
     const ap::ModeAnnunciation& annunciation,
     const ap::ModeAnnunciationConfig& config) {
@@ -980,7 +942,7 @@ ap::StatusCode CockpitDisplayCoordinator::onModeAnnunciation(
     const bool has_running_renderer = renderer && renderer->isRunning();
     const bool has_running_driver = driver && driver->isRunning();
     if (!has_running_renderer && !has_running_driver) {
-        return ap::StatusCode::OK;
+        return ap::StatusCode::NOT_FOUND;
     }
 
     ap::StatusCode result = ap::StatusCode::OK;
@@ -993,10 +955,14 @@ ap::StatusCode CockpitDisplayCoordinator::onModeAnnunciation(
         if (annunciation.active || annunciation.armed) {
             result = renderer->displayModeAnnunciation(
                 annunciation.mode, region, config.display_text, flashing,
-                annunciation.active);
+                annunciation.active, annunciation.delivery);
         } else {
+            const uint8_t transition_type = annunciation.previous_active
+                ? 1U
+                : annunciation.previous_armed ? 3U : 0xFFU;
             const ap::StatusCode remove_result =
-                renderer->removeModeAnnunciation(annunciation.mode);
+                renderer->removeModeAnnunciation(
+                    annunciation.mode, annunciation.delivery, transition_type);
             if (remove_result != ap::StatusCode::SUCCESS &&
                 remove_result != ap::StatusCode::NOT_FOUND) {
                 result = remove_result;
@@ -1008,13 +974,16 @@ ap::StatusCode CockpitDisplayCoordinator::onModeAnnunciation(
             transition_type = 0;
         } else if (annunciation.armed) {
             transition_type = 2;
+        } else if (annunciation.previous_armed) {
+            transition_type = 3;
         }
         result = driver->transmitModeAnnunciation(
             annunciation.mode,
             annunciation.previous_mode,
             transition_type,
             config.display_text,
-            config.requires_pilot_acknowledgment);
+            config.requires_pilot_acknowledgment,
+            annunciation.delivery);
     }
 
     if (result == ap::StatusCode::SUCCESS || result == ap::StatusCode::OK) {
@@ -1469,25 +1438,6 @@ bool CockpitDisplayCoordinator::shouldInterruptForPriority(
     float new_priority, float current_priority) const {
     // Interrupt if new priority is significantly higher
     return new_priority > current_priority + 0.1f;
-}
-
-std::string CockpitDisplayCoordinator::getModeName(AutopilotMode mode) const {
-    switch (mode) {
-        case AutopilotMode::ALTITUDE_HOLD: return "ALTITUDE HOLD";
-        case AutopilotMode::HEADING_HOLD: return "HEADING HOLD";
-        case AutopilotMode::APPROACH: return "APPROACH";
-        case AutopilotMode::GO_AROUND: return "GO AROUND";
-        case AutopilotMode::VERTICAL_SPEED: return "VERTICAL SPEED";
-        case AutopilotMode::FLIGHT_LEVEL_CHANGE: return "FLIGHT LEVEL CHANGE";
-        case AutopilotMode::LNAV: return "LNAV";
-        case AutopilotMode::VNAV: return "VNAV";
-        case AutopilotMode::LNAV_VNAV: return "LNAV VNAV";
-        case AutopilotMode::NAVIGATION: return "NAV";
-        case AutopilotMode::CLIMB: return "CLIMB";
-        case AutopilotMode::DESCENT: return "DESCENT";
-        case AutopilotMode::AUTOLAND: return "AUTOLAND";
-        default: return "";
-    }
 }
 
 uint32_t CockpitDisplayCoordinator::getCurrentTimeMs() const {

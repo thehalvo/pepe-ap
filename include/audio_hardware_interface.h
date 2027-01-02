@@ -2,6 +2,7 @@
 #define AUDIO_HARDWARE_INTERFACE_H
 
 #include "ap_types.h"
+#include "annunciation_delivery.h"
 #include <memory>
 #include <vector>
 #include <map>
@@ -81,6 +82,7 @@ struct ToneSpecification {
     int fade_in_ms;          // Fade in duration
     int fade_out_ms;         // Fade out duration
     bool continuous;          // Play continuously until stopped
+    std::shared_ptr<AnnunciationDelivery> delivery{};
 };
 
 /**
@@ -91,6 +93,7 @@ struct PatternSpecification {
     std::vector<int> intervals_ms;  // Silence between tones
     int repeat_count;               // 0 = infinite
     int repeat_interval_ms;         // Delay before repeat
+    std::shared_ptr<AnnunciationDelivery> delivery{};
 };
 
 /**
@@ -104,6 +107,7 @@ struct VoiceParameters {
     double volume;                // 0.0 to 1.0
     std::string language;         // e.g., "en-US"
     bool add_emphasis;            // Add emphasis for critical messages
+    std::shared_ptr<AnnunciationDelivery> delivery{};
 };
 
 /**

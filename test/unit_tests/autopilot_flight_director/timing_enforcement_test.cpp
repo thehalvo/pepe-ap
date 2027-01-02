@@ -185,35 +185,51 @@ TEST_F(TimingEnforcementTest, AnnunciationTimingRequirement) {
     ASSERT_EQ(
         submitCurrentAircraftState(*afd_, test_state_, neutral_input_),
         StatusCode::OK);
-    auto start_time = std::chrono::steady_clock::now();
-    
-    // Engage a mode which should trigger annunciation
-    StatusCode result = afd_->engageMode(AutopilotMode::CLIMB);
-    EXPECT_EQ(result, StatusCode::OK);
-    
-    // Wait a short time and then process to trigger annunciation processing
-    std::this_thread::sleep_for(100ms);
-    result = submitCurrentAircraftState(*afd_, test_state_, neutral_input_);
-    EXPECT_EQ(result, StatusCode::OK);
-    
-    auto annunciation_time = std::chrono::steady_clock::now() - start_time;
-    auto annunciation_ms = std::chrono::duration<double, std::milli>(annunciation_time).count();
-    
-    // Verify annunciation timing requirement (≤ 500ms)
-    EXPECT_LE(annunciation_ms, 500.0) << "Annunciation took " << annunciation_ms << "ms, exceeding 0.5 second requirement";
-    
-    // Verify annunciations are available
-    auto annunciations = afd_->getModeAnnunciations();
-    bool climb_announced = false;
-    for (const auto& ann : annunciations) {
-        if (ann.mode == AutopilotMode::CLIMB && ann.active) {
-            climb_announced = true;
-            break;
-        }
-    }
-    EXPECT_TRUE(climb_announced) << "CLIMB mode not properly announced";
-    
-    std::cout << "Annunciation completed in " << annunciation_ms << "ms" << std::endl;
+    RecordProperty("requirements", "PR AFDM 03 PR AFDM 04 SR AFDM 04 VR AFDM 03");
+    const auto mode = AutopilotMode::CLIMB;
+    auto& manager = afd_->getAnnunciationManager();
+    std::shared_ptr<AnnunciationDelivery> display;
+    const auto id = manager.registerDisplayUpdateCallback(
+        [&display](const ModeAnnunciation& event, const ModeAnnunciationConfig&) {
+            display = event.delivery;
+            return StatusCode::OK;
+        });
+    ASSERT_GT(id, 0);
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_EQ(afd_->engageMode(mode), StatusCode::OK);
+    ASSERT_EQ(afd_->processTimingEnforcement(), StatusCode::OK);
+    ASSERT_TRUE(display);
+    auto* audio = afd_->getAuralAlertSystem();
+    ASSERT_NE(audio, nullptr);
+    ASSERT_EQ(audio->update(0.02), StatusCode::OK);
+    const auto alerts = audio->getActiveAlerts();
+    const auto playing = audio->getPlaybackStatus().current_alert_id;
+    ASSERT_EQ(alerts.count(playing), 1U);
+    const auto& sound = alerts.at(playing);
+    EXPECT_FALSE(sound.delivery);
+    EXPECT_EQ(display->transitionTime(), sound.activation_time);
+    EXPECT_GE(display->transitionTime(), start);
+    EXPECT_EQ(sound.last_play_time, TimePoint{});
+    EXPECT_FALSE(manager.getModeAnnunciation(mode).timing_compliant);
+    EXPECT_EQ(afd_->getTimingMetrics().at("annunciation_time_ms"), 0.0);
+    EXPECT_EQ(afd_->getTimingMetrics().at("annunciation_delivery_confirmed"), 0.0);
+
+    const auto visible_at = std::chrono::steady_clock::now();
+    ASSERT_TRUE(display->confirm(visible_at));
+    ASSERT_EQ(afd_->processTimingEnforcement(), StatusCode::OK);
+    const auto event = manager.getModeAnnunciation(mode);
+    EXPECT_TRUE(event.active);
+    EXPECT_TRUE(event.timing_compliant);
+    EXPECT_EQ(event.activation_time, display->transitionTime());
+    EXPECT_EQ(event.annunciation_display_time, visible_at);
+    EXPECT_EQ(event.actual_display_time_ms, afd_->getTimingMetrics().at("annunciation_time_ms"));
+    EXPECT_LE(visible_at - event.activation_time, 500ms);
+    EXPECT_EQ(afd_->getTimingMetrics().at("annunciation_delivery_confirmed"), 0.0);
+    EXPECT_EQ(audio->checkDeliveryDeadlines(sound.activation_time + 501ms),
+              StatusCode::ERROR_TIMING_VIOLATION);
+    EXPECT_EQ(audio->getTimingMetrics().at("mode_change_alerts"), 0.0);
+    EXPECT_FALSE(audio->isTimingCompliant());
+    EXPECT_TRUE(manager.unregisterDisplayUpdateCallback(id));
 }
 
 /**

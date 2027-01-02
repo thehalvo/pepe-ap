@@ -35,13 +35,26 @@ target_link_libraries(advanced_pilot_override_test PRIVATE
 )
 
 # Mode Annunciation Timing tests
-add_executable(mode_annunciation_timing_test mode_annunciation_timing_test.cpp)
+add_executable(mode_annunciation_timing_test
+    mode_annunciation_timing_test.cpp
+    mode_annunciation_timing_validator_test.cpp
+    annunciation_deadline_test.cpp
+    aural_alert_delivery_test.cpp
+)
 target_link_libraries(mode_annunciation_timing_test PRIVATE 
     gtest 
     gtest_main
     autopilot_flight_director
     autopilot_system
 )
+
+add_executable(device_feedback_test device_feedback_test.cpp)
+target_link_libraries(device_feedback_test PRIVATE
+    gtest gtest_main autopilot_flight_director autopilot_system
+)
+if(SDL3_FOUND)
+    target_compile_definitions(device_feedback_test PRIVATE AP_TEST_HAS_SDL3)
+endif()
 
 # Unauthorized Interference Prevention tests
 # Temporarily disabled due to missing symbol implementations
@@ -153,7 +166,9 @@ add_test(NAME timing_enforcement_test COMMAND timing_enforcement_test)
 add_test(NAME flight_phase_state_machine_test COMMAND flight_phase_state_machine_test)
 add_test(NAME advanced_pilot_override_test COMMAND advanced_pilot_override_test)
 add_test(NAME mode_annunciation_timing_test COMMAND mode_annunciation_timing_test)
-set_tests_properties(mode_annunciation_timing_test PROPERTIES ENVIRONMENT "AP_AUDIO_BACKEND=simulator")
+add_test(NAME device_feedback_test COMMAND device_feedback_test)
+set_tests_properties(device_feedback_test PROPERTIES ENVIRONMENT "AP_AUDIO_BACKEND=system;SDL_AUDIO_DRIVER=dummy;SDL_AUDIODRIVER=dummy")
+set_tests_properties(mode_annunciation_timing_test timing_enforcement_test PROPERTIES ENVIRONMENT "AP_AUDIO_BACKEND=simulator")
 # add_test(NAME unauthorized_interference_prevention_test COMMAND unauthorized_interference_prevention_test)  # Disabled temporarily
 # add_test(NAME logical_partitioning_test COMMAND logical_partitioning_test)  # Disabled temporarily
 # add_test(NAME formal_interference_prevention_test COMMAND formal_interference_prevention_test)  # Disabled temporarily

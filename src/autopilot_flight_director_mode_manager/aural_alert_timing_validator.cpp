@@ -10,8 +10,7 @@ namespace ap {
 
 AuralAlertTimingValidator::AuralAlertTimingValidator()
     : initialized_(false),
-      detailed_logging_(false),
-      timeout_threshold_(std::chrono::milliseconds(1000)) {
+      detailed_logging_(false) {
 
     // Initialize metrics
     metrics_.total_alerts_validated = 0;
@@ -48,10 +47,22 @@ StatusCode AuralAlertTimingValidator::initialize(std::shared_ptr<AuralAlertSyste
     }
     aural_alert_system_ = std::move(alert_system);
     alert_callback_id_ = aural_alert_system_->registerAlertCallback(
-        [this](const std::string& id, const std::string& event) {
-            if (event == "playing") {
+        [this](const std::string& id, const std::string& event, TimePoint event_time) {
+            if (event == "audible") {
                 completeAlertTiming(id);
-            } else if (event == "cancelled" || event == "failed") {
+            } else if (event == "preempted") {
+                failAlertTiming(id, event_time,
+                                "A higher priority alert retired this request before output");
+            } else if (event == "failed") {
+                failAlertTiming(id, event_time,
+                                "The audio backend rejected playback before output");
+            } else if (event == "timing_failed") {
+                failAlertTiming(id, event_time,
+                                "No confirmed audio output arrived before the deadline");
+            } else if (event == "retired") {
+                failAlertTiming(id, event_time,
+                                "No confirmed audio output arrived before retirement");
+            } else if (event == "cancelled") {
                 cancelAlertTiming(id);
             }
         });
@@ -62,11 +73,18 @@ StatusCode AuralAlertTimingValidator::initialize(std::shared_ptr<AuralAlertSyste
 
 StatusCode AuralAlertTimingValidator::startAlertTiming(const std::string& alert_id,
                                                        AutopilotMode mode,
-                                                       AuralAlertPriority priority) {
+                                                       AuralAlertPriority priority,
+                                                       std::shared_ptr<AnnunciationDelivery> delivery) {
     std::lock_guard<std::mutex> lock(mutex_);
 
     if (!initialized_) {
         return StatusCode::ERROR_NOT_INITIALIZED;
+    }
+    if (alert_id.empty()) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
+    if (active_timings_.count(alert_id) != 0) {
+        return StatusCode::ERROR_ALREADY_EXISTS;
     }
 
     // Create timing entry
@@ -74,10 +92,10 @@ StatusCode AuralAlertTimingValidator::startAlertTiming(const std::string& alert_
     entry.alert_id = alert_id;
     entry.mode = mode;
     entry.priority = priority;
-    entry.start_time = std::chrono::steady_clock::now();
+    entry.start_time = delivery ? delivery->transitionTime()
+                                : std::chrono::steady_clock::now();
     entry.end_time = std::chrono::steady_clock::time_point();
-    entry.completed = false;
-    entry.timeout = false;
+    entry.delivery = std::move(delivery);
 
     active_timings_[alert_id] = entry;
 
@@ -96,9 +114,9 @@ void AuralAlertTimingValidator::cancelAlertTiming(const std::string& id) {
 }
 
 AuralAlertTimingResult AuralAlertTimingValidator::completeAlertTiming(const std::string& alert_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
 
-    AuralAlertTimingResult result;
+    AuralAlertTimingResult result{};
     result.alert_id = alert_id;
 
     auto it = active_timings_.find(alert_id);
@@ -111,8 +129,34 @@ AuralAlertTimingResult AuralAlertTimingValidator::completeAlertTiming(const std:
     }
 
     AlertTimingEntry& entry = it->second;
-    entry.end_time = std::chrono::steady_clock::now();
-    entry.completed = true;
+    if (entry.delivery) {
+        const auto output_time = entry.delivery->outputTime();
+        if (!output_time) {
+            result.mode = entry.mode;
+            result.priority = entry.priority;
+            result.request_time = entry.start_time;
+            result.max_allowed_latency = getMaxAllowedLatency(entry.priority);
+            result.compliant = false;
+            result.do178c_compliant = false;
+            result.violation_reason = "No confirmed audio output was reported";
+            return result;
+        }
+        if (*output_time < entry.start_time ||
+            *output_time - entry.start_time > AnnunciationDelivery::deadline) {
+            lock.unlock();
+            return failAlertTiming(
+                alert_id, std::chrono::steady_clock::now(),
+                "Confirmed audio output arrived after the deadline");
+        }
+        entry.end_time = *output_time;
+    } else if (entry.mode != AutopilotMode::NONE) {
+        lock.unlock();
+        return failAlertTiming(
+            alert_id, std::chrono::steady_clock::now(),
+            "Mode alert has no device receipt");
+    } else {
+        entry.end_time = std::chrono::steady_clock::now();
+    }
 
     // Calculate latency
     auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -134,8 +178,9 @@ AuralAlertTimingResult AuralAlertTimingValidator::completeAlertTiming(const std:
     result.playback_time = entry.end_time;
     result.measured_latency = latency;
     result.max_allowed_latency = max_allowed;
-    result.compliant = (latency <= max_allowed);
-    result.do178c_compliant = validateComprehensive500msRequirement(latency) && result.compliant;
+    const auto elapsed = entry.end_time - entry.start_time;
+    result.compliant = elapsed <= max_allowed;
+    result.do178c_compliant = elapsed <= AnnunciationDelivery::deadline && result.compliant;
 
     if (!result.compliant) {
         std::ostringstream oss;
@@ -169,8 +214,53 @@ AuralAlertTimingResult AuralAlertTimingValidator::completeAlertTiming(const std:
     return result;
 }
 
+AuralAlertTimingResult AuralAlertTimingValidator::failAlertTiming(
+    const std::string& alert_id,
+    TimePoint failure_time,
+    const std::string& reason) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    AuralAlertTimingResult result{};
+    result.alert_id = alert_id;
+    const auto it = active_timings_.find(alert_id);
+    if (it == active_timings_.end()) {
+        result.compliant = false;
+        result.do178c_compliant = false;
+        result.violation_reason = "Alert not found in active timing entries";
+        return result;
+    }
+
+    const auto& entry = it->second;
+    result.mode = entry.mode;
+    result.priority = entry.priority;
+    result.request_time = entry.start_time;
+    if (entry.delivery) {
+        entry.delivery->retire();
+        result.playback_time = entry.delivery->outputTime().value_or(TimePoint{});
+    }
+    const auto observed_at = result.playback_time == TimePoint{} ? failure_time : result.playback_time;
+    result.measured_latency = observed_at >= entry.start_time
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(observed_at - entry.start_time)
+        : std::chrono::milliseconds(0);
+    result.max_allowed_latency = getMaxAllowedLatency(entry.priority);
+    const auto custom_it = custom_requirements_.find(entry.priority);
+    if (custom_it != custom_requirements_.end()) {
+        result.max_allowed_latency = custom_it->second;
+    }
+    result.compliant = false;
+    result.do178c_compliant = false;
+    result.violation_reason = reason;
+
+    completed_timings_.push_back(result);
+    timing_violations_.push_back(result);
+    updateMetrics(result);
+    logTimingViolation(result);
+    active_timings_.erase(it);
+    return result;
+}
+
 AuralAlertTimingResult AuralAlertTimingValidator::validateAlertTiming(const ActiveAuralAlert& alert) {
-    AuralAlertTimingResult result;
+    AuralAlertTimingResult result{};
     result.alert_id = alert.alert_id;
     result.mode = alert.config.mode;
     result.priority = alert.config.priority;
@@ -209,25 +299,9 @@ bool AuralAlertTimingValidator::isDO178CCompliant() const {
 }
 
 bool AuralAlertTimingValidator::timingCompliantUnlocked() const {
-    // DO-178C compliance requires:
-    // 1. No critical timing violations
-    // 2. Very high overall compliance rate (>99%)
-    // 3. All alerts within 500ms comprehensive requirement
-
-    if (metrics_.critical_violations > 0) {
-        return false;
-    }
-
-    double compliance_percentage = calculateDO178CCompliance();
-    if (compliance_percentage < 99.0) {
-        return false;
-    }
-
-    if (metrics_.comprehensive_500ms_violations > 0) {
-        return false;
-    }
-
-    return true;
+    return active_timings_.empty() && timing_violations_.empty() &&
+           metrics_.do178c_compliant_count == metrics_.total_alerts_validated &&
+           metrics_.timing_compliant_count == metrics_.total_alerts_validated;
 }
 
 std::vector<AuralAlertTimingResult> AuralAlertTimingValidator::getTimingViolations() const {
@@ -453,48 +527,9 @@ void AuralAlertTimingValidator::updateMetrics(const AuralAlertTimingResult& resu
         }
     }
 
-    if (latency_ms > 500.0) {
+    if (result.playback_time == TimePoint{} ||
+        result.playback_time - result.request_time > AnnunciationDelivery::deadline) {
         metrics_.comprehensive_500ms_violations++;
-    }
-}
-
-void AuralAlertTimingValidator::checkTimeouts() {
-    // Note: Called with lock held
-
-    auto now = std::chrono::steady_clock::now();
-
-    for (auto& pair : active_timings_) {
-        AlertTimingEntry& entry = pair.second;
-
-        if (!entry.completed && !entry.timeout) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                now - entry.start_time);
-
-            if (elapsed > timeout_threshold_) {
-                entry.timeout = true;
-
-                // Create timeout result
-                AuralAlertTimingResult result;
-                result.alert_id = entry.alert_id;
-                result.mode = entry.mode;
-                result.priority = entry.priority;
-                result.request_time = entry.start_time;
-                result.playback_time = now;
-                result.measured_latency = elapsed;
-                result.max_allowed_latency = getMaxAllowedLatency(entry.priority);
-                result.compliant = false;
-                result.do178c_compliant = false;
-                result.violation_reason = "Alert timed out - never played";
-
-                timing_violations_.push_back(result);
-                updateMetrics(result);
-
-                if (detailed_logging_) {
-                    std::cerr << "[AURAL TIMING] TIMEOUT: Alert " << entry.alert_id
-                              << " exceeded timeout threshold" << std::endl;
-                }
-            }
-        }
     }
 }
 

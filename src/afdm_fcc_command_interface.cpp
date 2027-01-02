@@ -405,7 +405,7 @@ StatusCode AFDMFCCCommandInterface::closeTransportDescriptor() {
     if (!transport_disconnected_) ++statistics_.transport_disconnects;
     transport_disconnected_ = true;
     active_authority_.store(0U, std::memory_order_release);
-    latest_applied_mode_status_.reset();
+    clearAppliedModeStatusLocked();
     remote_authority_generation_ = 0U;
     remote_emergency_bank_ = 0.0;
     remote_bank_expiry_ = TimePoint{};
@@ -467,7 +467,8 @@ StatusCode AFDMFCCCommandInterface::initialize() {
     remote_bank_expiry_ = TimePoint{};
     latest_transport_arrival_at_ = TimePoint{};
     remote_silence_expired_ = false;
-    latest_applied_mode_status_.reset();
+    clearAppliedModeStatusLocked();
+    applied_mode_changes_ = {};
     applied_status_sequence_floor_ = 0U;
     transport_disconnected_ = false;
     statistics_ = Statistics{};
@@ -516,7 +517,7 @@ StatusCode AFDMFCCCommandInterface::shutdown() {
         }
         active_authority_.store(0U, std::memory_order_release);
         initialized_ = false;
-        latest_applied_mode_status_.reset();
+        clearAppliedModeStatusLocked();
         emergency_bank_ = 0.0;
         emergency_bank_selected_at_ = TimePoint{};
         first_emergency_bank_sequence_ = 0U;
@@ -581,7 +582,8 @@ StatusCode AFDMFCCCommandInterface::claimModeAuthority(
             }
         }
         discardQueuedMessages();
-        latest_applied_mode_status_.reset();
+        clearAppliedModeStatusLocked();
+        applied_mode_changes_ = {};
         applied_status_sequence_floor_ = 0U;
         authority_generation_ = next_generation;
         last_received_at_ = TimePoint{};
@@ -610,7 +612,7 @@ StatusCode AFDMFCCCommandInterface::releaseModeAuthority(
         if (status != StatusCode::OK) markTransportDisconnectedLocked();
     }
     discardQueuedMessages();
-    latest_applied_mode_status_.reset();
+    clearAppliedModeStatusLocked();
     emergency_bank_ = 0.0;
     emergency_bank_selected_at_ = TimePoint{};
     first_emergency_bank_sequence_ = 0U;
@@ -897,11 +899,55 @@ AFDMFCCCommandInterface::Statistics AFDMFCCCommandInterface::getStatistics() con
 
 std::optional<AFDMFCCAppliedModeStatus>
 AFDMFCCCommandInterface::getLatestAppliedModeStatus() {
+    return readAppliedModeStatus(nullptr);
+}
+
+void AFDMFCCCommandInterface::clearAppliedModeStatusLocked() {
+    latest_applied_mode_status_.reset();
+    // Never replay indications across a revocation or a loss of valid feedback.
+    auto& changes = applied_mode_changes_;
+    if (changes.count != 0) changes.invalidated = true;
+    changes.count = 0;
+}
+
+void AFDMFCCCommandInterface::acceptAppliedModeStatusLocked(
+    const AFDMFCCAppliedModeStatus& status) {
+    const auto& previous = latest_applied_mode_status_;
+    if (endpoint_role_ != EndpointRole::FCC_RECEIVER &&
+        (!previous || status.active_mode != previous->active_mode ||
+         status.active_lateral_mode != previous->active_lateral_mode ||
+         status.active_vertical_mode != previous->active_vertical_mode ||
+         status.armed_lateral_mode != previous->armed_lateral_mode ||
+         status.armed_vertical_mode != previous->armed_vertical_mode)) {
+        auto& changes = applied_mode_changes_;
+        if (changes.count < changes.entries.size()) {
+            changes.entries[changes.count++] = status;
+        } else {
+            changes.overflow = true;
+            ++statistics_.queue_full_events;
+        }
+    }
+    latest_applied_mode_status_ = status;
+    applied_status_sequence_floor_ = status.command_sequence;
+}
+
+std::optional<AFDMFCCAppliedModeStatus>
+AFDMFCCCommandInterface::readAppliedModeStatus(AppliedModeChanges* changes) {
     auto lock = lockForControl(mutex_, std::chrono::steady_clock::now() +
         std::chrono::microseconds(100));
     if (!lock.owns_lock()) return std::nullopt;
     if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
         pollAppliedModeStatusLocked();
+    }
+    if (changes) {
+        auto& pending = applied_mode_changes_;
+        changes->count = pending.count;
+        changes->overflow = pending.overflow;
+        changes->invalidated = pending.invalidated;
+        std::copy_n(pending.entries.begin(), pending.count, changes->entries.begin());
+        pending.count = 0;
+        pending.overflow = false;
+        pending.invalidated = false;
     }
     if (!initialized_ || transport_disconnected_ || !latest_applied_mode_status_) {
         return std::nullopt;
@@ -1021,8 +1067,7 @@ StatusCode AFDMFCCCommandInterface::reportAppliedModeStatus(
             WIRE_APPLIED_MODE_STATUS, &message, status.authority_generation, 0U, 0U, 0.0);
         if (send_status != StatusCode::OK) return send_status;
     }
-    latest_applied_mode_status_ = status;
-    applied_status_sequence_floor_ = status.command_sequence;
+    acceptAppliedModeStatusLocked(status);
     return StatusCode::OK;
 }
 
@@ -1040,7 +1085,7 @@ StatusCode AFDMFCCCommandInterface::invalidateAppliedModeStatusLocked() {
     if (endpoint_role_ == EndpointRole::DIRECTOR_PUBLISHER) {
         return StatusCode::ERROR_ACCESS_DENIED;
     }
-    latest_applied_mode_status_.reset();
+    clearAppliedModeStatusLocked();
     if (!initialized_ || transport_disconnected_) return StatusCode::ERROR_NOT_INITIALIZED;
     if (endpoint_role_ == EndpointRole::LOCAL_QUEUE) return StatusCode::OK;
 
@@ -1476,7 +1521,7 @@ void AFDMFCCCommandInterface::pollTransportLocked() {
             remote_bank_first_sequence_ = 0U;
             remote_bank_expiry_ = TimePoint{};
             latest_transport_arrival_at_ = std::chrono::steady_clock::now();
-            latest_applied_mode_status_.reset();
+            clearAppliedModeStatusLocked();
             applied_status_sequence_floor_ = 0U;
             discardQueuedMessages();
             continue;
@@ -1498,7 +1543,7 @@ void AFDMFCCCommandInterface::pollTransportLocked() {
             latest_transport_arrival_at_ = TimePoint{};
             last_received_at_ = TimePoint{};
             remote_silence_expired_ = false;
-            latest_applied_mode_status_.reset();
+            clearAppliedModeStatusLocked();
             applied_status_sequence_floor_ = 0U;
             discardQueuedMessages();
             continue;
@@ -1598,7 +1643,7 @@ void AFDMFCCCommandInterface::pollAppliedModeStatusLocked() {
         const auto result = receiveWireFrame(transport_descriptor_, frame, statistics_);
         if (result == FrameRead::DISCONNECTED) markTransportDisconnectedLocked();
         if (result == FrameRead::REJECTED) {
-            latest_applied_mode_status_.reset();
+            clearAppliedModeStatusLocked();
             continue;
         }
         if (result != FrameRead::RECEIVED) return;
@@ -1625,7 +1670,7 @@ void AFDMFCCCommandInterface::pollAppliedModeStatusLocked() {
             if (validation_status != StatusCode::OK) {
                 ++statistics_.rejected_messages;
                 recordValidationFailure(validation_status);
-                latest_applied_mode_status_.reset();
+                clearAppliedModeStatusLocked();
                 continue;
             }
             if (frame.message.sequence_number > last_published_sequence_ ||
@@ -1636,9 +1681,8 @@ void AFDMFCCCommandInterface::pollAppliedModeStatusLocked() {
                 ++statistics_.rejected_messages;
                 continue;
             }
-            latest_applied_mode_status_ = appliedModeStatusFromMessage(
-                frame.message, frame.authority);
-            applied_status_sequence_floor_ = frame.message.sequence_number;
+            acceptAppliedModeStatusLocked(appliedModeStatusFromMessage(
+                frame.message, frame.authority));
             continue;
         }
 
@@ -1659,7 +1703,7 @@ void AFDMFCCCommandInterface::pollAppliedModeStatusLocked() {
             message.timestamp_us <= now_us &&
             message.sequence_number <= last_published_sequence_;
         if (!valid_invalidation) {
-            latest_applied_mode_status_.reset();
+            clearAppliedModeStatusLocked();
             ++statistics_.rejected_messages;
             ++statistics_.invalid_messages;
             continue;
@@ -1672,7 +1716,7 @@ void AFDMFCCCommandInterface::pollAppliedModeStatusLocked() {
             continue;
         }
         applied_status_sequence_floor_ = message.sequence_number;
-        latest_applied_mode_status_.reset();
+        clearAppliedModeStatusLocked();
     }
 }
 
@@ -1687,7 +1731,7 @@ void AFDMFCCCommandInterface::markTransportDisconnectedLocked() {
     remote_bank_first_sequence_ = 0U;
     remote_bank_expiry_ = TimePoint{};
     latest_transport_arrival_at_ = TimePoint{};
-    latest_applied_mode_status_.reset();
+    clearAppliedModeStatusLocked();
     discardQueuedMessages();
     if (transport_descriptor_ >= 0) {
         ::shutdown(transport_descriptor_, SHUT_RDWR);
@@ -1710,7 +1754,7 @@ void AFDMFCCCommandInterface::expireRemoteAuthorityLocked(TimePoint now) {
     if (invalidation_status != StatusCode::OK) ++statistics_.rejected_messages;
     active_authority_.store(0U, std::memory_order_release);
     remote_silence_expired_ = true;
-    latest_applied_mode_status_.reset();
+    clearAppliedModeStatusLocked();
     remote_emergency_bank_ = 0.0;
     remote_bank_first_sequence_ = 0U;
     remote_bank_expiry_ = TimePoint{};

@@ -12,6 +12,11 @@ class DisplayAnnunciationInstrumentationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         ASSERT_EQ(manager_.initialize(), StatusCode::OK);
+        ASSERT_GT(manager_.registerDisplayUpdateCallback(
+            [](const ModeAnnunciation& event, const ModeAnnunciationConfig&) {
+                return event.delivery && event.delivery->confirm(std::chrono::steady_clock::now())
+                    ? StatusCode::OK : StatusCode::ERROR_INVALID_STATE;
+            }), 0);
     }
 
     ModeAnnunciation activate(AutopilotMode mode,
@@ -25,13 +30,13 @@ protected:
 };
 
 TEST_F(DisplayAnnunciationInstrumentationTest, ModeChangeAnnunciationTiming) {
-    const auto start = std::chrono::steady_clock::now();
     const ModeAnnunciation annunciation = activate(AutopilotMode::ALTITUDE_HOLD);
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
-        std::chrono::steady_clock::now() - start).count();
+        annunciation.annunciation_display_time - annunciation.annunciation_request_time).count();
     EXPECT_TRUE(annunciation.active);
     EXPECT_TRUE(annunciation.timing_compliant);
-    EXPECT_LT(elapsed_ms, 500.0);
+    EXPECT_GE(elapsed_ms, 0.0);
+    EXPECT_LE(elapsed_ms, 500.0);
 }
 
 TEST_F(DisplayAnnunciationInstrumentationTest, WarningCautionInstrumentation) {

@@ -16,11 +16,13 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "arinc664_display_driver.h"
+#include "annunciation_delivery.h"
 #include "pilot_control_input_adapter.h"
 #include "cockpit_display_renderer.h"
 #include "primary_flight_display.h"
 #include "navigation_display.h"
 #include "hal/afdx_hal_interface.h"
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -31,6 +33,12 @@
 using namespace ap;
 using namespace autopilot::hal;
 using namespace std::chrono_literals;
+
+static std::vector<uint8_t> createTestMessage(DisplayMessageType type,
+                                              const void* payload,
+                                              size_t payload_size,
+                                              uint32_t sequence,
+                                              uint16_t source_id);
 
 /**
  * @brief Mock AFDX HAL for testing display driver without hardware
@@ -1276,7 +1284,7 @@ TEST_F(ARINC664DisplayDriverTest,
  * @test Verify mode annunciation transmission (PR-AFDM-03)
  * @requirement PR-AFDM-03
  */
-TEST_F(ARINC664DisplayDriverTest, TransmitModeAnnunciationWithinTimingLimit) {
+TEST_F(ARINC664DisplayDriverTest, TransmitModeAnnunciationSendsMessage) {
     driver_->initialize(config_, mock_hal_);
     driver_->start();
 
@@ -1525,19 +1533,161 @@ TEST_F(ARINC664DisplayDriverTest, RateComplianceChecking) {
  * @requirement PR-AFDM-03
  */
 TEST_F(ARINC664DisplayDriverTest, AnnunciationTimingCompliance) {
-    driver_->initialize(config_, mock_hal_);
-    driver_->start();
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
 
-    // Send annunciation
-    driver_->transmitModeAnnunciation(
+    auto delivery = std::make_shared<AnnunciationDelivery>(
+        std::chrono::steady_clock::now());
+    ASSERT_EQ(driver_->transmitModeAnnunciation(
         AutopilotMode::ALTITUDE_HOLD,
         AutopilotMode::NONE,
         0,
         "ALT HOLD",
-        false);
+        false,
+        delivery), StatusCode::SUCCESS);
 
-    // Should be compliant since transmission is immediate
-    EXPECT_TRUE(driver_->isAnnunciationTimingCompliant());
+    EXPECT_FALSE(delivery->outputTime().has_value());
+    EXPECT_FALSE(driver_->isAnnunciationTimingCompliant());
+    EXPECT_EQ(driver_->getMetrics().annunciations_within_limit.load(), 0U);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       ModeAnnunciationCompletesOnlyFromMatchingPfdPresentationFeedback) {
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    const auto transition_time = std::chrono::steady_clock::now();
+    auto delivery = std::make_shared<AnnunciationDelivery>(transition_time);
+    ASSERT_EQ(driver_->transmitModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD,
+                  AutopilotMode::NONE,
+                  0,
+                  "ALT HOLD",
+                  false,
+                  delivery),
+              StatusCode::SUCCESS);
+    ASSERT_FALSE(delivery->outputTime().has_value());
+
+    const auto sent_messages = mock_hal_->getSentMessages();
+    const auto sent_mode = std::find_if(
+        sent_messages.rbegin(), sent_messages.rend(), [this](const auto& message) {
+            if (message.port_id != config_.port_config.annunciation_tx_port ||
+                message.data.size() < DisplayMessageHeader::HEADER_SIZE) {
+                return false;
+            }
+            DisplayMessageHeader header{};
+            std::memcpy(&header, message.data.data(), sizeof(header));
+            return header.message_type ==
+                   static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION);
+        });
+    ASSERT_NE(sent_mode, sent_messages.rend());
+    DisplayMessageHeader sent_header{};
+    std::memcpy(&sent_header, sent_mode->data.data(), sizeof(sent_header));
+
+    const auto receive_ack = [this](DisplayAckPayload ack,
+                                    uint32_t receive_sequence,
+                                    uint16_t source_id,
+                                    uint16_t receive_port) {
+        const auto buffer = createTestMessage(
+            DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack),
+            receive_sequence, source_id);
+        mock_hal_->injectReceivedMessage(receive_port, buffer);
+        driver_->receiveMessages(std::chrono::milliseconds(10));
+    };
+
+    DisplayAckPayload ack{};
+    ack.ack_type = static_cast<uint8_t>(DisplayAckType::MESSAGE_RECEIVED);
+    ack.acked_message_type =
+        static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION);
+    ack.acked_sequence_number = sent_header.sequence_number;
+    ack.display_id = 0;
+    receive_ack(ack, 1, 0, config_.port_config.pfd_rx_port);
+    EXPECT_FALSE(delivery->outputTime().has_value());
+
+    ack.ack_type = static_cast<uint8_t>(DisplayAckType::PRESENTATION_COMPLETE);
+    ack.acked_sequence_number = sent_header.sequence_number + 1;
+    receive_ack(ack, 2, 0, config_.port_config.pfd_rx_port);
+    EXPECT_FALSE(delivery->outputTime().has_value());
+
+    ack.acked_sequence_number = sent_header.sequence_number;
+    ack.acked_message_type =
+        static_cast<uint8_t>(DisplayMessageType::PFD_AUTOPILOT_STATUS);
+    receive_ack(ack, 3, 0, config_.port_config.pfd_rx_port);
+    EXPECT_FALSE(delivery->outputTime().has_value());
+
+    ack.acked_message_type =
+        static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION);
+    ack.acked_sequence_number = sent_header.sequence_number;
+    ack.status = 1;
+    receive_ack(ack, 4, 0, config_.port_config.pfd_rx_port);
+    EXPECT_FALSE(delivery->outputTime().has_value());
+
+    ack.status = 0;
+    ack.display_id = 0;
+    receive_ack(ack, 5, 0, config_.port_config.nd_rx_port);
+    EXPECT_FALSE(delivery->outputTime().has_value());
+
+    ack.display_id = 1;
+    receive_ack(ack, 1, 1, config_.port_config.nd_rx_port);
+    EXPECT_FALSE(delivery->outputTime().has_value());
+
+    ack.display_id = 0;
+    receive_ack(ack, 6, 0, config_.port_config.pfd_rx_port);
+    const auto output_time = delivery->outputTime();
+    ASSERT_TRUE(output_time.has_value());
+    EXPECT_GE(*output_time, transition_time);
+    EXPECT_LE(*output_time, std::chrono::steady_clock::now());
+    EXPECT_EQ(driver_->getMetrics().annunciations_within_limit.load(), 1U);
+    EXPECT_EQ(driver_->getMetrics().annunciations_exceeded_limit.load(), 0U);
+}
+
+TEST_F(ARINC664DisplayDriverTest,
+       LatePresentationFeedbackDoesNotConfirmModeTransition) {
+    ASSERT_EQ(driver_->initialize(config_, mock_hal_), StatusCode::SUCCESS);
+    ASSERT_EQ(driver_->start(), StatusCode::SUCCESS);
+
+    const auto transition_time = std::chrono::steady_clock::now();
+    auto delivery = std::make_shared<AnnunciationDelivery>(transition_time);
+    ASSERT_EQ(driver_->transmitModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD,
+                  AutopilotMode::NONE,
+                  0,
+                  "ALT HOLD",
+                  false,
+                  delivery),
+              StatusCode::SUCCESS);
+
+    const auto sent_messages = mock_hal_->getSentMessages();
+    const auto sent_mode = std::find_if(
+        sent_messages.rbegin(), sent_messages.rend(), [this](const auto& message) {
+            if (message.port_id != config_.port_config.annunciation_tx_port ||
+                message.data.size() < DisplayMessageHeader::HEADER_SIZE) {
+                return false;
+            }
+            DisplayMessageHeader header{};
+            std::memcpy(&header, message.data.data(), sizeof(header));
+            return header.message_type ==
+                   static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION);
+        });
+    ASSERT_NE(sent_mode, sent_messages.rend());
+    DisplayMessageHeader sent_header{};
+    std::memcpy(&sent_header, sent_mode->data.data(), sizeof(sent_header));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(520));
+    DisplayAckPayload ack{};
+    ack.ack_type = static_cast<uint8_t>(DisplayAckType::PRESENTATION_COMPLETE);
+    ack.acked_message_type =
+        static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION);
+    ack.acked_sequence_number = sent_header.sequence_number;
+    ack.display_id = 0;
+    const auto buffer = createTestMessage(
+        DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), 1, 0);
+    mock_hal_->injectReceivedMessage(config_.port_config.pfd_rx_port, buffer);
+    driver_->receiveMessages(std::chrono::milliseconds(10));
+
+    EXPECT_FALSE(delivery->outputTime().has_value());
+    EXPECT_EQ(driver_->getMetrics().annunciations_within_limit.load(), 0U);
+    EXPECT_EQ(driver_->getMetrics().annunciations_exceeded_limit.load(), 1U);
 }
 
 /**
@@ -1641,6 +1791,118 @@ TEST_F(CockpitDisplayRendererTest, ModeAnnunciationRemoval) {
 
     StatusCode result = renderer_->removeModeAnnunciation(AutopilotMode::ALTITUDE_HOLD);
     EXPECT_EQ(result, StatusCode::SUCCESS);
+}
+
+TEST_F(CockpitDisplayRendererTest,
+       ModeAnnunciationRemovalSendsTrackedDisarmOnce) {
+    ASSERT_EQ(renderer_->initialize(pfd_config_, nd_config_), StatusCode::SUCCESS);
+    ASSERT_EQ(renderer_->start(), StatusCode::SUCCESS);
+
+    auto mock_hal = std::make_shared<MockAFDXHAL>();
+    auto driver = std::shared_ptr<ARINC664DisplayDriver>(
+        createARINC664DisplayDriver());
+    ASSERT_EQ(driver->initialize(ARINC664DisplayConfig{}, mock_hal),
+              StatusCode::SUCCESS);
+    ASSERT_EQ(driver->start(), StatusCode::SUCCESS);
+    renderer_->setDisplayDriver(driver);
+
+    ASSERT_EQ(renderer_->displayModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD,
+                  AnnunciationRegion::TOP_CENTER,
+                  "ALT HOLD",
+                  false,
+                  false),
+              StatusCode::SUCCESS);
+
+    auto delivery = std::make_shared<AnnunciationDelivery>(
+        std::chrono::steady_clock::now());
+    ASSERT_EQ(renderer_->removeModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD, delivery, 3U),
+              StatusCode::SUCCESS);
+
+    const auto sent_messages = mock_hal->getSentMessages();
+    std::vector<ModeAnnunciationPayload> annunciations;
+    for (const auto& sent : sent_messages) {
+        if (sent.port_id != ARINC664DisplayConfig{}.port_config.annunciation_tx_port ||
+            sent.data.size() < DisplayMessageHeader::HEADER_SIZE +
+                                   sizeof(ModeAnnunciationPayload)) {
+            continue;
+        }
+        DisplayMessageHeader header{};
+        std::memcpy(&header, sent.data.data(), sizeof(header));
+        if (header.message_type !=
+            static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION)) {
+            continue;
+        }
+        ModeAnnunciationPayload payload{};
+        std::memcpy(&payload,
+                    sent.data.data() + DisplayMessageHeader::HEADER_SIZE,
+                    sizeof(payload));
+        annunciations.push_back(payload);
+    }
+
+    ASSERT_EQ(annunciations.size(), 2U);
+    EXPECT_EQ(annunciations[0].transition_type, 2U);
+    EXPECT_EQ(annunciations[1].transition_type, 3U);
+}
+
+TEST_F(CockpitDisplayRendererTest,
+       LocalRenderDoesNotConfirmPhysicalPresentation) {
+    ASSERT_EQ(renderer_->initialize(pfd_config_, nd_config_), StatusCode::SUCCESS);
+    ASSERT_EQ(renderer_->start(), StatusCode::SUCCESS);
+
+    auto mock_hal = std::make_shared<MockAFDXHAL>();
+    auto driver = std::shared_ptr<ARINC664DisplayDriver>(
+        createARINC664DisplayDriver());
+    ASSERT_EQ(driver->initialize(ARINC664DisplayConfig{}, mock_hal),
+              StatusCode::SUCCESS);
+    ASSERT_EQ(driver->start(), StatusCode::SUCCESS);
+    renderer_->setDisplayDriver(driver);
+
+    const auto transition_time = std::chrono::steady_clock::now();
+    auto delivery = std::make_shared<AnnunciationDelivery>(transition_time);
+    ASSERT_EQ(renderer_->displayModeAnnunciation(
+                  AutopilotMode::ALTITUDE_HOLD,
+                  AnnunciationRegion::TOP_CENTER,
+                  "ALT HOLD",
+                  false,
+                  true,
+                  delivery),
+              StatusCode::SUCCESS);
+    EXPECT_FALSE(delivery->outputTime().has_value());
+    EXPECT_FALSE(renderer_->isAnnunciationTimingCompliant());
+
+    const auto sent_messages = mock_hal->getSentMessages();
+    const auto sent_mode = std::find_if(
+        sent_messages.rbegin(), sent_messages.rend(), [](const auto& message) {
+            if (message.port_id !=
+                    ARINC664DisplayConfig{}.port_config.annunciation_tx_port ||
+                message.data.size() < DisplayMessageHeader::HEADER_SIZE) {
+                return false;
+            }
+            DisplayMessageHeader header{};
+            std::memcpy(&header, message.data.data(), sizeof(header));
+            return header.message_type ==
+                   static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION);
+        });
+    ASSERT_NE(sent_mode, sent_messages.rend());
+    DisplayMessageHeader sent_header{};
+    std::memcpy(&sent_header, sent_mode->data.data(), sizeof(sent_header));
+
+    DisplayAckPayload ack{};
+    ack.ack_type = static_cast<uint8_t>(DisplayAckType::PRESENTATION_COMPLETE);
+    ack.acked_message_type =
+        static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION);
+    ack.acked_sequence_number = sent_header.sequence_number;
+    ack.display_id = 0;
+    const auto ack_buffer = createTestMessage(
+        DisplayMessageType::DISPLAY_ACK, &ack, sizeof(ack), 1, 0);
+    mock_hal->injectReceivedMessage(
+        ARINC664DisplayConfig{}.port_config.pfd_rx_port, ack_buffer);
+    driver->receiveMessages(std::chrono::milliseconds(10));
+
+    EXPECT_TRUE(delivery->outputTime().has_value());
+    EXPECT_TRUE(renderer_->isAnnunciationTimingCompliant());
 }
 
 /**
@@ -1763,8 +2025,8 @@ TEST_F(CockpitDisplayRendererTest, AnnunciationTimingCompliance) {
         "ALT HOLD",
         false);
 
-    // Check compliance
-    EXPECT_TRUE(renderer_->isAnnunciationTimingCompliant());
+    // Rendering locally gives no evidence of physical presentation.
+    EXPECT_FALSE(renderer_->isAnnunciationTimingCompliant());
 }
 
 /**

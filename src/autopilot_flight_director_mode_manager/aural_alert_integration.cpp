@@ -3,12 +3,48 @@
 #include "aural_alert_timing_validator.h"
 #include "aural_alert_integration.h"
 #include "warning_system.h"
+#include <atomic>
 #include <sstream>
 #include <iomanip>
 #include <chrono>
 #include <iostream>
 
 namespace ap {
+
+namespace {
+
+std::string modeAnnouncementName(AutopilotMode mode) {
+    switch (mode) {
+        case AutopilotMode::ALTITUDE_HOLD: return "Altitude hold";
+        case AutopilotMode::HEADING_HOLD: return "Heading hold";
+        case AutopilotMode::APPROACH: return "Approach";
+        case AutopilotMode::GO_AROUND: return "Go around";
+        case AutopilotMode::CLIMB: return "Climb";
+        case AutopilotMode::DESCENT: return "Descent";
+        case AutopilotMode::LNAV: return "L N A V";
+        case AutopilotMode::VNAV: return "V N A V";
+        case AutopilotMode::LNAV_VNAV: return "L N A V V N A V";
+        case AutopilotMode::APPROACH_LNAV: return "Approach L N A V";
+        case AutopilotMode::APPROACH_VNAV: return "Approach V N A V";
+        case AutopilotMode::AUTOLAND: return "Autoland";
+        case AutopilotMode::LANDING: return "Landing";
+        case AutopilotMode::ROLLOUT: return "Rollout";
+        case AutopilotMode::EMERGENCY_DESCENT: return "Emergency descent";
+        case AutopilotMode::WINDSHEAR_ESCAPE: return "Windshear escape";
+        case AutopilotMode::VERTICAL_SPEED: return "Vertical speed";
+        case AutopilotMode::FLIGHT_LEVEL_CHANGE: return "Flight level change";
+        case AutopilotMode::NAVIGATION: return "Navigation";
+        case AutopilotMode::FPA: return "Flight path angle";
+        case AutopilotMode::IAS_MACH_HOLD: return "Speed hold";
+        case AutopilotMode::SPEED: return "Speed mode";
+        case AutopilotMode::NONE:
+        case AutopilotMode::NUM_MODES:
+            return "Autopilot mode";
+    }
+    return "Autopilot mode";
+}
+
+}
 
 /**
  * @brief Aural Alert Integration with Autopilot Mode Manager
@@ -155,14 +191,12 @@ void AutopilotFlightDirector::configureDefaultModeAlerts() {
     aural_alert_system_->registerModeAlert(flight_level_change_config);
 }
 
-void AutopilotFlightDirector::notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode) {
+void AutopilotFlightDirector::notifyModeChange(
+    AutopilotMode old_mode,
+    AutopilotMode new_mode,
+    TimePoint transition_time) {
     if (fcc_confirmation_required_) return;
-    announceModeChange(old_mode, new_mode);
-    if (annunciation_manager_) {
-        annunciation_manager_->requestModeAnnunciation(new_mode, true, false,
-            static_cast<AnnunciationPriority>(getAlertPriorityForMode(new_mode)));
-        annunciation_manager_->processAnnunciationTiming();
-    }
+    announceModeChange(old_mode, new_mode, transition_time);
 }
 
 void AutopilotFlightDirector::cancelDirectorModeAlert() {
@@ -173,33 +207,59 @@ void AutopilotFlightDirector::cancelDirectorModeAlert() {
     }
 }
 
-void AutopilotFlightDirector::announceModeChange(AutopilotMode old_mode, AutopilotMode new_mode) {
-    cancelDirectorModeAlert();
+void AutopilotFlightDirector::announceModeChange(
+    AutopilotMode old_mode,
+    AutopilotMode new_mode,
+    TimePoint transition_time) {
     const auto priority = getAlertPriorityForMode(new_mode);
     const bool disconnect = new_mode == AutopilotMode::NONE && old_mode != AutopilotMode::NONE;
+    if (disconnect && aural_alert_system_) {
+        // A callout for the previously engaged mode is obsolete on disconnect.
+        // Preserve queued transitions and unrelated cockpit warnings.
+        const auto current = aural_alert_system_->getPlaybackStatus().current_alert_id;
+        if (current.rfind("mode_", 0) == 0) {
+            const auto status = aural_alert_system_->cancelAlert(current);
+            if (status != StatusCode::OK && status != StatusCode::NOT_FOUND) {
+                annunciation_error_ = status;
+            }
+        }
+    }
+
     if (aural_alert_system_ && (new_mode != AutopilotMode::NONE || disconnect)) {
         const auto id = generateModeAlertId(new_mode);
         const auto config = aural_alert_system_->getModeAlertConfig(new_mode);
         const auto audio_priority = disconnect ? AuralAlertPriority::WARNING
                                                : (config ? config->priority : priority);
+        auto delivery = std::make_shared<AnnunciationDelivery>(transition_time);
         if (aural_timing_validator_) {
-            aural_timing_validator_->startAlertTiming(id, new_mode, audio_priority);
+            const auto timing_status = aural_timing_validator_->startAlertTiming(
+                id, new_mode, audio_priority, delivery);
+            if (timing_status != StatusCode::OK) {
+                annunciation_error_ = timing_status;
+            }
         }
-        const auto status = disconnect
-            ? aural_alert_system_->triggerCustomAlert(id, audio_priority, "Autopilot disconnected")
-            : aural_alert_system_->triggerModeAlert(new_mode, {
+        StatusCode status = StatusCode::OK;
+        if (disconnect) {
+            status = aural_alert_system_->triggerCustomAlert(
+                id, audio_priority, "Autopilot disconnected", delivery);
+        } else if (config) {
+            status = aural_alert_system_->triggerModeAlert(new_mode, {
                 {"from_mode", std::to_string(static_cast<int>(old_mode))},
                 {"to_mode", std::to_string(static_cast<int>(new_mode))},
                 {"flight_phase", std::to_string(static_cast<int>(flight_phase_context_.current_phase))}
-              }, id);
+              }, id, delivery);
+        } else {
+            status = aural_alert_system_->triggerCustomAlert(
+                id, audio_priority, modeAnnouncementName(new_mode) + " engaged", delivery);
+        }
         if (status == StatusCode::OK) {
-            if (!disconnect) {
-                director_mode_alert_id_ = id;
-            }
+            director_mode_alert_id_ = id;
         } else {
             if (aural_timing_validator_) {
-                aural_timing_validator_->cancelAlertTiming(id);
+                aural_timing_validator_->failAlertTiming(
+                    id, std::chrono::steady_clock::now(), "Audio request was rejected");
             }
+            annunciation_error_ = status;
             std::cerr << "Failed to queue aural alert for mode " << static_cast<int>(new_mode)
                       << " with status " << static_cast<int>(status) << std::endl;
         }
@@ -724,9 +784,11 @@ void AutopilotFlightDirector::configureStallProtectionAlerts() {
 }
 
 std::string AutopilotFlightDirector::generateModeAlertId(AutopilotMode mode) {
+    static std::atomic<uint64_t> next_id{0};
     std::ostringstream id;
     id << "mode_" << static_cast<int>(mode) << "_"
-       << std::chrono::steady_clock::now().time_since_epoch().count();
+       << std::chrono::steady_clock::now().time_since_epoch().count() << "_"
+       << next_id.fetch_add(1, std::memory_order_relaxed);
     return id.str();
 }
 

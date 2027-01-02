@@ -89,7 +89,8 @@ public:
      */
     StatusCode startAlertTiming(const std::string& alert_id,
                                AutopilotMode mode,
-                               AuralAlertPriority priority);
+                               AuralAlertPriority priority,
+                               std::shared_ptr<AnnunciationDelivery> delivery = {});
 
     /**
      * @brief Complete timing validation when alert plays
@@ -97,6 +98,10 @@ public:
      * @return Timing result with compliance status
      */
     AuralAlertTimingResult completeAlertTiming(const std::string& alert_id);
+    AuralAlertTimingResult failAlertTiming(
+        const std::string& alert_id,
+        TimePoint failure_time,
+        const std::string& reason);
     void cancelAlertTiming(const std::string& alert_id);
 
     /**
@@ -181,8 +186,7 @@ private:
         AuralAlertPriority priority;
         std::chrono::steady_clock::time_point start_time;
         std::chrono::steady_clock::time_point end_time;
-        bool completed;
-        bool timeout;
+        std::shared_ptr<AnnunciationDelivery> delivery;
     };
 
     /**
@@ -190,11 +194,6 @@ private:
      * @param result Timing result to incorporate
      */
     void updateMetrics(const AuralAlertTimingResult& result);
-
-    /**
-     * @brief Check for timed out alerts
-     */
-    void checkTimeouts();
 
     /**
      * @brief Log timing violation
@@ -231,7 +230,6 @@ private:
     // Configuration
     bool initialized_;
     bool detailed_logging_;
-    std::chrono::milliseconds timeout_threshold_;
 
     // Thread safety
     mutable std::mutex mutex_;

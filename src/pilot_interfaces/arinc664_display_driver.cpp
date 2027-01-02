@@ -1,4 +1,5 @@
 #include "arinc664_display_driver.h"
+#include "annunciation_delivery.h"
 #include "primary_flight_display.h"
 #include "navigation_display.h"
 #include <algorithm>
@@ -138,6 +139,7 @@ void ARINC664DisplayMetrics::reset() {
     // Rate compliance
     actual_update_rate_hz = 0.0;
     rate_compliant = true;
+    pending_presentations = 0;
     annunciations_within_limit = 0;
     annunciations_exceeded_limit = 0;
     annunciation_timing_compliant = true;
@@ -176,9 +178,9 @@ double ARINC664DisplayMetrics::getReceptionSuccessRate() const {
 double ARINC664DisplayMetrics::getAnnunciationComplianceRate() const {
     uint64_t within = annunciations_within_limit.load();
     uint64_t exceeded = annunciations_exceeded_limit.load();
-    uint64_t total = within + exceeded;
+    uint64_t total = within + exceeded + pending_presentations.load();
     if (total == 0) {
-        return 1.0;
+        return 0.0;
     }
     return static_cast<double>(within) / static_cast<double>(total);
 }
@@ -321,6 +323,19 @@ StatusCode ARINC664DisplayDriver::stop() {
         service_thread_->join();
     }
     service_thread_.reset();
+
+    {
+        std::lock_guard<std::mutex> lock(annunciation_mutex_);
+        if (!pending_annunciations_.empty()) {
+            metrics_.annunciation_timing_compliant = false;
+            for (const auto& entry : pending_annunciations_) {
+                entry.second.delivery->retire();
+            }
+            metrics_.annunciations_exceeded_limit += pending_annunciations_.size();
+            pending_annunciations_.clear();
+            metrics_.pending_presentations = 0;
+        }
+    }
 
     // Stop AFDX network
     if (afdx_hal_) {
@@ -726,14 +741,17 @@ StatusCode ARINC664DisplayDriver::transmitModeAnnunciation(
     AutopilotMode previous_mode,
     uint8_t transition_type,
     const std::string& display_text,
-    bool requires_ack) {
+    bool requires_ack,
+    std::shared_ptr<AnnunciationDelivery> delivery) {
 
     if (!running_.load()) {
         return StatusCode::ERROR_NOT_INITIALIZED;
     }
 
-    auto request_time = std::chrono::steady_clock::now();
-
+    if (!delivery) {
+        delivery = std::make_shared<AnnunciationDelivery>(std::chrono::steady_clock::now());
+    }
+    const auto request_time = delivery->transitionTime();
     std::lock_guard<std::mutex> lock(transmit_mutex_);
 
     ModeAnnunciationPayload annunciation{};
@@ -741,8 +759,9 @@ StatusCode ARINC664DisplayDriver::transmitModeAnnunciation(
     annunciation.previous_mode = encodeMode(previous_mode);
     annunciation.transition_type = transition_type;
     annunciation.priority = 0;  // Normal priority
-    annunciation.request_timestamp_ms = getCurrentTimeMs();
-    annunciation.display_timestamp_ms = getCurrentTimeMs();
+    annunciation.request_timestamp_ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(request_time.time_since_epoch()).count());
+    annunciation.display_timestamp_ms = 0;
 
     // Copy display text (null terminated)
     size_t text_len = std::min(display_text.length(), size_t(15));
@@ -750,25 +769,39 @@ StatusCode ARINC664DisplayDriver::transmitModeAnnunciation(
     annunciation.display_text[text_len] = '\0';
 
     annunciation.requires_acknowledgment = requires_ack ? 1 : 0;
-    annunciation.sequence_number = static_cast<uint8_t>(sequence_number_.fetch_add(1) & 0xFF);
+    annunciation.sequence_number = static_cast<uint8_t>(sequence_number_.load());
 
     std::vector<uint8_t> buffer;
     encodeMessage(DisplayMessageType::MODE_ANNUNCIATION,
                   &annunciation, sizeof(annunciation), buffer);
-    StatusCode result = transmitMessage(config_.port_config.annunciation_tx_port, buffer);
+    DisplayMessageHeader header{};
+    if (!parseHeader(buffer, header)) {
+        return StatusCode::ERROR_INVALID_PARAMETER;
+    }
 
-    // Calculate annunciation latency for PR-AFDM-03 compliance
-    auto display_time = std::chrono::steady_clock::now();
-    auto latency = std::chrono::duration_cast<std::chrono::milliseconds>(
-        display_time - request_time);
-
+    expirePendingAnnunciations(std::chrono::steady_clock::now());
+    StatusCode result;
     {
+        // Serialize registration with reception. A failed send cannot be confirmed.
         std::lock_guard<std::mutex> ann_lock(annunciation_mutex_);
-        if (latency <= MAX_ANNUNCIATION_LATENCY) {
-            metrics_.annunciations_within_limit++;
-        } else {
-            metrics_.annunciations_exceeded_limit++;
+        if (!running_.load()) return StatusCode::ERROR_NOT_INITIALIZED;
+        const auto sent_at = std::chrono::steady_clock::now();
+        if (delivery->expired(sent_at)) {
+            ++metrics_.annunciations_exceeded_limit;
             metrics_.annunciation_timing_compliant = false;
+            return StatusCode::ERROR_TIMEOUT;
+        }
+        if (pending_annunciations_.size() >= MAX_PENDING_ANNUNCIATIONS ||
+            pending_annunciations_.count(header.sequence_number) != 0) {
+            return StatusCode::ERROR_TOO_FREQUENT;
+        }
+        if (delivery->outputTime()) return StatusCode::ERROR_INVALID_PARAMETER;
+
+        result = transmitMessage(config_.port_config.annunciation_tx_port, buffer);
+        if (result == StatusCode::SUCCESS) {
+            pending_annunciations_.emplace(header.sequence_number,
+                                           PendingAnnunciation{sent_at, std::move(delivery)});
+            ++metrics_.pending_presentations;
         }
     }
 
@@ -854,7 +887,11 @@ StatusCode ARINC664DisplayDriver::sendHeartbeat() {
 }
 
 ARINC664DisplayMetrics ARINC664DisplayDriver::getMetrics() const {
-    return metrics_;
+    std::lock_guard<std::mutex> lock(annunciation_mutex_);
+    ARINC664DisplayMetrics result = metrics_;
+    result.annunciation_timing_compliant = metrics_.annunciation_timing_compliant.load() &&
+        pending_annunciations_.empty() && metrics_.annunciations_within_limit.load() > 0;
+    return result;
 }
 
 bool ARINC664DisplayDriver::isRateCompliant() const {
@@ -862,7 +899,9 @@ bool ARINC664DisplayDriver::isRateCompliant() const {
 }
 
 bool ARINC664DisplayDriver::isAnnunciationTimingCompliant() const {
-    return metrics_.annunciation_timing_compliant.load();
+    std::lock_guard<std::mutex> lock(annunciation_mutex_);
+    return metrics_.annunciation_timing_compliant.load() &&
+           pending_annunciations_.empty() && metrics_.annunciations_within_limit.load() > 0;
 }
 
 bool ARINC664DisplayDriver::isHealthy() const {
@@ -1429,6 +1468,7 @@ StatusCode ARINC664DisplayDriver::createReceivePorts() {
 void ARINC664DisplayDriver::serviceLoop() {
     while (!shutdown_requested_.load()) {
         auto loop_start = std::chrono::steady_clock::now();
+        expirePendingAnnunciations(loop_start);
 
         // Send heartbeat at configured interval
         auto since_heartbeat = loop_start - last_heartbeat_time_;
@@ -1803,7 +1843,10 @@ std::optional<ReceivedDisplayMessage> ARINC664DisplayDriver::receiveMessage(
         return std::nullopt;
     }
 
-    return deserializeMessage(*raw_data);
+    auto message = deserializeMessage(*raw_data);
+    message.receive_port_id = port_id;
+    processPresentationAcknowledgment(message);
+    return message;
 }
 
 std::optional<std::vector<uint8_t>> ARINC664DisplayDriver::receiveRawMessage(
@@ -2177,6 +2220,62 @@ void ARINC664DisplayDriver::processWarningAck(const WarningAckPayload& ack) {
     std::lock_guard<std::mutex> lock(receive_callback_mutex_);
     for (const auto& [id, callback] : warning_ack_callbacks_) {
         callback(ack);
+    }
+}
+
+void ARINC664DisplayDriver::processPresentationAcknowledgment(
+    const ReceivedDisplayMessage& message) {
+    if (!message.crc_valid || !message.sequence_valid ||
+        message.type != DisplayMessageType::DISPLAY_ACK ||
+        message.header.message_version != PROTOCOL_VERSION ||
+        message.header.payload_length != sizeof(DisplayAckPayload) ||
+        message.raw_payload.size() != DisplayMessageHeader::HEADER_SIZE + sizeof(DisplayAckPayload) ||
+        message.header.source_id != 0 ||
+        message.receive_port_id != config_.port_config.pfd_rx_port) {
+        return;
+    }
+
+    const auto& ack = message.payload.ack;
+    if (ack.ack_type != static_cast<uint8_t>(DisplayAckType::PRESENTATION_COMPLETE) ||
+        ack.acked_message_type != static_cast<uint8_t>(DisplayMessageType::MODE_ANNUNCIATION) ||
+        ack.status != 0 || ack.display_id != 0) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(annunciation_mutex_);
+    auto pending = pending_annunciations_.find(ack.acked_sequence_number);
+    if (pending == pending_annunciations_.end() ||
+        message.reception_time < pending->second.sent_at) {
+        return;
+    }
+
+    // Local receipt bounds presentation time without assuming synchronized device clocks.
+    const auto& delivery = pending->second.delivery;
+    if (delivery->expired(message.reception_time)) {
+        delivery->retire();
+        ++metrics_.annunciations_exceeded_limit;
+        metrics_.annunciation_timing_compliant = false;
+    } else if (delivery->confirm(message.reception_time)) {
+        ++metrics_.annunciations_within_limit;
+    }
+    pending_annunciations_.erase(pending);
+    --metrics_.pending_presentations;
+}
+
+void ARINC664DisplayDriver::expirePendingAnnunciations(TimePoint now) {
+    std::lock_guard<std::mutex> lock(annunciation_mutex_);
+    for (auto it = pending_annunciations_.begin();
+         it != pending_annunciations_.end();) {
+        const auto& pending = it->second;
+        if (now >= pending.sent_at && pending.delivery->expired(now)) {
+            pending.delivery->retire();
+            --metrics_.pending_presentations;
+            ++metrics_.annunciations_exceeded_limit;
+            metrics_.annunciation_timing_compliant = false;
+            it = pending_annunciations_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 

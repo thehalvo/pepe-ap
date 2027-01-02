@@ -2,8 +2,11 @@
 #define AURAL_ALERT_SYSTEM_H
 
 #include "ap_types.h"
+#include "annunciation_delivery.h"
 #include "warning_system.h"
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -66,7 +69,10 @@ struct ActiveAuralAlert {
     bool is_playing;
     bool is_muted;
     std::chrono::milliseconds actual_latency;
-    bool latency_compliant;
+    bool latency_compliant = false;
+    std::shared_ptr<AnnunciationDelivery> delivery;
+    bool delivery_reported = false;
+    bool delivery_failed = false;
 };
 
 /**
@@ -78,10 +84,15 @@ struct AuralAlertQueueEntry {
     AuralAlertPriority priority;
     std::chrono::steady_clock::time_point request_time;
     std::map<std::string, std::string> context;
+    uint64_t sequence = 0;
+    std::shared_ptr<AnnunciationDelivery> delivery;
     
     // Priority queue comparison
     bool operator<(const AuralAlertQueueEntry& other) const {
-        return priority > other.priority; // Higher priority = lower enum value
+        if (priority != other.priority) {
+            return priority > other.priority;
+        }
+        return sequence > other.sequence;
     }
 };
 
@@ -148,6 +159,10 @@ public:
     StatusCode triggerModeAlert(AutopilotMode mode,
                                const std::map<std::string, std::string>& context,
                                const std::string& request_id);
+    StatusCode triggerModeAlert(AutopilotMode mode,
+                               const std::map<std::string, std::string>& context,
+                               const std::string& request_id,
+                               std::shared_ptr<AnnunciationDelivery> delivery);
     
     /**
      * @brief Trigger custom aural alert
@@ -158,7 +173,8 @@ public:
      */
     StatusCode triggerCustomAlert(const std::string& alert_id,
                                  AuralAlertPriority priority,
-                                 const std::string& message);
+                                 const std::string& message,
+                                 std::shared_ptr<AnnunciationDelivery> delivery = {});
     
     /**
      * @brief Cancel active or queued alert
@@ -166,6 +182,11 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode cancelAlert(const std::string& alert_id);
+
+    /**
+     * @brief Checks delivered output receipts without starting queued playback.
+     */
+    StatusCode checkDeliveryDeadlines(TimePoint now);
     
     /**
      * @brief Mute/unmute specific alert
@@ -234,6 +255,8 @@ public:
      * @return Callback ID for later removal
      */
     int registerAlertCallback(std::function<void(const std::string&, const std::string&)> callback);
+    int registerAlertCallback(
+        std::function<void(const std::string&, const std::string&, TimePoint)> callback);
     
     /**
      * @brief Unregister alert callback
@@ -255,6 +278,8 @@ public:
     void reset();
 
 private:
+    static constexpr std::size_t MAX_PENDING_DELIVERY_RECEIPTS_PER_PRIORITY = 256;
+
     StatusCode registerModeAlertUnlocked(const AuralAlertConfig& config);
 
     /**
@@ -264,9 +289,11 @@ private:
     
     /**
      * @brief Process next alert in queue
-     * @return True if alert was processed
+     * @return Processing status for the next alert
      */
-    bool processNextAlert();
+    StatusCode processNextAlert();
+    StatusCode checkDeliveryDeadlinesUnlocked(TimePoint now);
+    void preemptAlertForPriorityUnlocked(AuralAlertPriority incoming_priority);
     
     /**
      * @brief Play aural alert
@@ -320,7 +347,9 @@ private:
      * @param alert_id Alert ID
      * @param event Event description
      */
-    void notifyCallbacks(const std::string& alert_id, const std::string& event);
+    void notifyCallbacks(const std::string& alert_id,
+                         const std::string& event,
+                         TimePoint event_time = std::chrono::steady_clock::now());
     
     /**
      * @brief Update timing metrics
@@ -364,7 +393,11 @@ private:
     
     // Callbacks
     std::map<int, std::function<void(const std::string&, const std::string&)>> callbacks_;
+    std::map<int, std::function<void(const std::string&, const std::string&, TimePoint)>>
+        timed_callbacks_;
     int next_callback_id_;
+    uint64_t next_queue_sequence_{0};
+    bool unreported_delivery_timing_violation_{false};
     
     // Thread safety
     mutable std::mutex mutex_;

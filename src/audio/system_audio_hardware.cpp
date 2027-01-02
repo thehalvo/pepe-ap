@@ -1,7 +1,10 @@
 #include "audio_hardware_interface.h"
+#include "audio_output_monitor.h"
+#include "hal/platform/platform_hal.h"
 #include "voice_synthesis_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -29,6 +32,33 @@ bool isSupportedFormat(AudioFormat format) {
 
 int channelCount(AudioFormat format) {
     return format == AudioFormat::PCM_16BIT_STEREO ? 2 : 1;
+}
+
+std::uint64_t fingerprintSamples(const std::vector<int16_t>& samples) {
+    std::uint64_t fingerprint = 14695981039346656037ULL;
+    for (const int16_t sample : samples) {
+        const auto bits = static_cast<std::uint16_t>(sample);
+        fingerprint ^= static_cast<std::uint8_t>(bits & 0xffU);
+        fingerprint *= 1099511628211ULL;
+        fingerprint ^= static_cast<std::uint8_t>((bits >> 8U) & 0xffU);
+        fingerprint *= 1099511628211ULL;
+    }
+    return fingerprint;
+}
+
+bool containsNonzeroSamples(const std::vector<int16_t>& samples) {
+    return std::any_of(samples.begin(), samples.end(), [](int16_t sample) {
+        return sample != 0;
+    });
+}
+
+std::uint64_t nextAudioOutputRequestId() {
+    static std::atomic<std::uint64_t> next_id{1};
+    std::uint64_t request_id = next_id.fetch_add(1, std::memory_order_relaxed);
+    while (request_id == 0) {
+        request_id = next_id.fetch_add(1, std::memory_order_relaxed);
+    }
+    return request_id;
 }
 
 bool isValidToneSpecification(const ToneSpecification& specification,
@@ -75,7 +105,7 @@ void appendSilence(std::vector<int16_t>& samples,
 
 #if defined(AP_HAS_SDL3)
 
-class SystemPlaybackState {
+class SystemPlaybackState : public std::enable_shared_from_this<SystemPlaybackState> {
 public:
     SystemPlaybackState(SDL_AudioStream* stream,
                         std::vector<int16_t> samples,
@@ -100,44 +130,85 @@ public:
         stop();
     }
 
-    bool start(double gain) {
+    bool prepare(double gain) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (stream_ == nullptr || samples_.empty()) {
+        if (stream_ == nullptr || samples_.empty() || prepared_) {
             return false;
         }
 
         if (!queueCycleLocked() || (repeat_ && !queueCycleLocked())) {
-            playing_ = false;
             return false;
         }
 
         if (!SDL_SetAudioStreamGain(stream_, static_cast<float>(gain)) ||
-            !SDL_FlushAudioStream(stream_) ||
-            !SDL_ResumeAudioStreamDevice(stream_)) {
+            !SDL_FlushAudioStream(stream_)) {
+            return false;
+        }
+
+        prepared_ = true;
+        return true;
+    }
+
+    bool start() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (stream_ == nullptr || !prepared_) {
+            return false;
+        }
+
+        const auto dispatch_time = std::chrono::steady_clock::now();
+        std::unique_ptr<AudioOutputMonitor::Registration> registration_to_cancel;
+        if (delivery_gate_ && !delivery_gate_->markStarted(dispatch_time)) {
+            registration_to_cancel = std::move(output_registration_);
+        }
+
+        if (!SDL_ResumeAudioStreamDevice(stream_)) {
             playing_ = false;
+            if (delivery_gate_) {
+                delivery_gate_->cancel();
+            }
+            if (output_registration_) {
+                registration_to_cancel = std::move(output_registration_);
+            }
+            lock.unlock();
+            if (registration_to_cancel) {
+                registration_to_cancel->cancel();
+            }
             return false;
         }
 
         playing_ = true;
         paused_ = false;
         stop_requested_ = false;
-        start_time_ = std::chrono::steady_clock::now();
+        start_time_ = dispatch_time;
 
         if (repeat_) {
             refill_thread_ = std::thread([this]() { refillLoop(); });
         }
 
+        lock.unlock();
+        if (registration_to_cancel) {
+            registration_to_cancel->cancel();
+        }
         return true;
     }
 
     void stop() {
         std::thread refill_thread;
+        std::unique_ptr<AudioOutputMonitor::Registration> registration;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_requested_ = true;
             playing_ = false;
+            if (delivery_gate_) {
+                delivery_gate_->cancel();
+            }
+            registration = std::move(output_registration_);
             condition_.notify_all();
             refill_thread = std::move(refill_thread_);
+        }
+
+        if (registration) {
+            registration->cancel();
         }
 
         if (refill_thread.joinable()) {
@@ -205,9 +276,62 @@ public:
     }
 
     void setGain(double gain) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (stream_ != nullptr) {
-            SDL_SetAudioStreamGain(stream_, static_cast<float>(gain));
+        std::unique_ptr<AudioOutputMonitor::Registration> registration;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stream_ != nullptr) {
+                SDL_SetAudioStreamGain(stream_, static_cast<float>(gain));
+            }
+            if (gain <= 0.0 && delivery_gate_) {
+                delivery_gate_->cancel();
+                registration = std::move(output_registration_);
+            }
+        }
+        if (registration) {
+            registration->cancel();
+        }
+    }
+
+    void armOutputMonitor(
+        const std::shared_ptr<AudioOutputMonitor>& monitor,
+        const AudioOutputRequest& request,
+        const std::shared_ptr<AnnunciationDelivery>& delivery) {
+        if (!monitor || !delivery) {
+            return;
+        }
+
+        auto gate = std::make_shared<AudioOutputDeliveryGate>(request, delivery);
+        std::weak_ptr<SystemPlaybackState> weak_state = shared_from_this();
+        std::unique_ptr<AudioOutputMonitor::Registration> registration;
+        try {
+            registration = monitor->arm(
+                request,
+                [weak_state](const AudioOutputObservation& observation) {
+                    if (auto state = weak_state.lock()) {
+                        state->handleOutputObservation(observation);
+                    }
+                });
+        } catch (...) {
+            return;
+        }
+
+        if (!registration) {
+            return;
+        }
+
+        bool cancel_registration = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stop_requested_ || !stream_) {
+                gate->cancel();
+                cancel_registration = true;
+            } else {
+                delivery_gate_ = std::move(gate);
+                output_registration_ = std::move(registration);
+            }
+        }
+        if (cancel_registration && registration) {
+            registration->cancel();
         }
     }
 
@@ -239,6 +363,7 @@ private:
     void refillLoop() {
         const auto wait_time = std::chrono::milliseconds(
             std::max(10, cycle_duration_ms_ / 4));
+        std::unique_ptr<AudioOutputMonitor::Registration> registration_to_cancel;
 
         std::unique_lock<std::mutex> lock(mutex_);
         while (!stop_requested_) {
@@ -253,6 +378,10 @@ private:
             if (queued_bytes < 0) {
                 playing_ = false;
                 stop_requested_ = true;
+                if (delivery_gate_) {
+                    delivery_gate_->cancel();
+                }
+                registration_to_cancel = std::move(output_registration_);
                 break;
             }
 
@@ -260,12 +389,36 @@ private:
                 (!queueCycleLocked() || !SDL_FlushAudioStream(stream_))) {
                 playing_ = false;
                 stop_requested_ = true;
+                if (delivery_gate_) {
+                    delivery_gate_->cancel();
+                }
+                registration_to_cancel = std::move(output_registration_);
                 break;
             }
 
             condition_.wait_for(lock, wait_time, [this]() {
                 return stop_requested_ || paused_;
             });
+        }
+
+        lock.unlock();
+        if (registration_to_cancel) {
+            registration_to_cancel->cancel();
+        }
+    }
+
+    void handleOutputObservation(const AudioOutputObservation& observation) {
+        std::unique_ptr<AudioOutputMonitor::Registration> registration;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!playing_ || !delivery_gate_ ||
+                !delivery_gate_->observe(observation)) {
+                return;
+            }
+            registration = std::move(output_registration_);
+        }
+        if (registration) {
+            registration->cancel();
         }
     }
 
@@ -280,11 +433,14 @@ private:
     int cycle_duration_ms_{0};
     bool playing_{false};
     bool paused_{false};
+    bool prepared_{false};
     bool stop_requested_{false};
     std::chrono::steady_clock::time_point start_time_;
     std::chrono::steady_clock::time_point pause_time_;
     std::chrono::steady_clock::duration paused_total_{};
     std::thread refill_thread_;
+    std::shared_ptr<AudioOutputDeliveryGate> delivery_gate_;
+    std::unique_ptr<AudioOutputMonitor::Registration> output_registration_;
 };
 
 class SystemPlaybackHandle final : public AudioPlaybackHandle {
@@ -396,6 +552,17 @@ public:
         }
 
         SDL_DestroyAudioStream(probe);
+        auto platform =
+            autopilot::hal::platform::PlatformHALProviderRegistry::get();
+        auto provider =
+            std::dynamic_pointer_cast<AudioOutputMonitorProvider>(platform);
+        if (provider) {
+            try {
+                output_monitor_ = provider->getAudioOutputMonitor();
+            } catch (...) {
+                output_monitor_.reset();
+            }
+        }
         initialized_ = true;
         operational_ = true;
         last_error_.clear();
@@ -433,6 +600,7 @@ public:
             SDL_QuitSubSystem(SDL_INIT_AUDIO);
             audio_subsystem_initialized_ = false;
         }
+        output_monitor_.reset();
         device_id_ = 0;
         return StatusCode::OK;
 #else
@@ -493,7 +661,9 @@ public:
         return playSamples(std::move(samples),
                            spec.continuous,
                            0,
-                           spec.volume);
+                           spec.volume,
+                           0,
+                           spec.delivery);
     }
 
     std::unique_ptr<AudioPlaybackHandle> playPattern(const PatternSpecification& pattern) {
@@ -531,7 +701,8 @@ public:
                           pattern.repeat_interval_ms);
         }
 
-        return playSamples(std::move(samples), repeat, 0, 1.0);
+        return playSamples(std::move(samples), repeat, 0, 1.0, 0,
+                           pattern.delivery);
     }
 
     std::unique_ptr<AudioPlaybackHandle> playVoice(const VoiceParameters& params) {
@@ -547,7 +718,8 @@ public:
             return nullptr;
         }
 
-        return playSamples(std::move(samples), false, 0, params.volume);
+        return playSamples(std::move(samples), false, 0, params.volume, 0,
+                           params.delivery);
     }
 
     std::unique_ptr<AudioPlaybackHandle> playPCM(const int16_t* buffer,
@@ -699,7 +871,8 @@ private:
                                                      bool repeat,
                                                      int repeat_interval_ms,
                                                      double gain,
-                                                     int source_sample_rate = 0) {
+                                                     int source_sample_rate = 0,
+                                                     const std::shared_ptr<AnnunciationDelivery>& delivery = {}) {
 #if defined(AP_HAS_SDL3)
         const int source_rate = source_sample_rate > 0 ? source_sample_rate : sample_rate_;
         if (source_rate <= 0 || samples.empty()) {
@@ -728,6 +901,13 @@ private:
             return nullptr;
         }
 
+        const double effective_gain = muted_ ? 0.0 : volume_ * gain;
+        const bool monitor_output = delivery && output_monitor_ && effective_gain > 0.0 &&
+            !delivery->outputTime() && !delivery->expired(std::chrono::steady_clock::now()) &&
+            containsNonzeroSamples(samples);
+        const std::uint64_t payload_fingerprint =
+            monitor_output ? fingerprintSamples(samples) : 0;
+        const std::size_t sample_count = samples.size();
         auto state = std::make_shared<SystemPlaybackState>(
             stream,
             std::move(samples),
@@ -735,8 +915,35 @@ private:
             channels,
             repeat,
             repeat_interval_ms);
-        const double effective_gain = muted_ ? 0.0 : volume_ * gain;
-        if (!state->start(effective_gain)) {
+        if (!state->prepare(effective_gain)) {
+            state->stop();
+            last_error_ = SDL_GetError();
+            return nullptr;
+        }
+        SDL_AudioSpec output_spec{};
+        const bool output_format_known =
+            SDL_GetAudioStreamFormat(stream, nullptr, &output_spec) &&
+            output_spec.freq > 0 && output_spec.channels > 0;
+        const SDL_AudioDeviceID output_device_id =
+            SDL_GetAudioStreamDevice(stream);
+        if (monitor_output && output_device_id != 0 && output_format_known) {
+            AudioOutputRequest request;
+            request.request_id = nextAudioOutputRequestId();
+            request.output_device_id =
+                static_cast<std::uint64_t>(output_device_id);
+            request.device_type = device_type_;
+            request.source_format = format_;
+            request.source_sample_rate = source_rate;
+            request.output_sample_rate = output_spec.freq;
+            request.output_channels = output_spec.channels;
+            request.sample_count = sample_count;
+            request.payload_fingerprint = payload_fingerprint;
+            request.effective_gain = effective_gain;
+            request.contains_nonzero_samples = true;
+            request.transition_time = delivery->transitionTime();
+            state->armOutputMonitor(output_monitor_, request, delivery);
+        }
+        if (!state->start()) {
             state->stop();
             last_error_ = SDL_GetError();
             return nullptr;
@@ -751,6 +958,7 @@ private:
         static_cast<void>(repeat_interval_ms);
         static_cast<void>(gain);
         static_cast<void>(source_sample_rate);
+        static_cast<void>(delivery);
         return nullptr;
 #endif
     }
@@ -783,6 +991,7 @@ private:
     std::map<std::string, double> metrics_;
     std::map<int, std::function<void(const std::string&)>> fault_callbacks_;
     int next_callback_id_;
+    std::shared_ptr<AudioOutputMonitor> output_monitor_;
 #if defined(AP_HAS_SDL3)
     bool audio_subsystem_initialized_{false};
     SDL_AudioDeviceID device_id_{0};

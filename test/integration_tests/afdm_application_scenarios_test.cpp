@@ -242,6 +242,14 @@ TEST_F(AFDMApplicationScenariosTest, LateRegistrationRejectsEarlyEngagementAndTr
     EXPECT_DOUBLE_EQ(frame.target_heading_deg, 0.0);
     EXPECT_FALSE(director_->getCockpitState().engaged);
     EXPECT_TRUE(director_->getModeAnnunciations().empty());
+    auto& manager = director_->getAnnunciationManager();
+    const auto presentation = std::make_shared<std::shared_ptr<AnnunciationDelivery>>();
+    const auto callback = manager.registerDisplayUpdateCallback(
+        [presentation](const ModeAnnunciation& event, const ModeAnnunciationConfig&) {
+            std::atomic_store(presentation.get(), event.delivery);
+            return StatusCode::OK;
+        });
+    ASSERT_GT(callback, 0);
     const auto before_acceptance = std::chrono::steady_clock::now();
     ASSERT_EQ(fcc_->processAFDMCommandInterface(), StatusCode::OK);
     EXPECT_LE(std::chrono::steady_clock::now() - selected_at, 1s);
@@ -249,8 +257,20 @@ TEST_F(AFDMApplicationScenariosTest, LateRegistrationRejectsEarlyEngagementAndTr
     EXPECT_EQ(director_->getActiveMode(), AutopilotMode::HEADING_HOLD);
     EXPECT_EQ(receiver_->getStatistics().rejected_messages, 0U);
     ASSERT_EQ(director_->processTimingEnforcement(), StatusCode::OK);
-    const auto annunciation = director_->getAnnunciationManager().getModeAnnunciation(
-        AutopilotMode::HEADING_HOLD);
+    const auto pending = manager.getModeAnnunciation(AutopilotMode::HEADING_HOLD);
+    EXPECT_TRUE(pending.annunciation_pending);
+    EXPECT_FALSE(pending.timing_compliant);
+    EXPECT_EQ(pending.annunciation_display_time, TimePoint{});
+    const auto receipt = std::atomic_load(presentation.get());
+    ASSERT_NE(receipt, nullptr);
+    EXPECT_EQ(receipt->transitionTime(), pending.annunciation_request_time);
+    EXPECT_GE(receipt->transitionTime(), before_acceptance - 1us);
+    const auto visible_at = std::chrono::steady_clock::now();
+    ASSERT_TRUE(receipt->confirm(visible_at));
+    ASSERT_EQ(director_->processTimingEnforcement(), StatusCode::OK);
+    EXPECT_TRUE(manager.unregisterDisplayUpdateCallback(callback));
+    const auto annunciation = manager.getModeAnnunciation(AutopilotMode::HEADING_HOLD);
+    EXPECT_EQ(annunciation.annunciation_display_time, visible_at);
     EXPECT_TRUE(annunciation.active);
     EXPECT_TRUE(annunciation.timing_compliant);
     EXPECT_GE(annunciation.annunciation_display_time, before_acceptance);

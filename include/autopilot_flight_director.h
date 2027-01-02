@@ -2,6 +2,7 @@
 #define AUTOPILOT_FLIGHT_DIRECTOR_H
 
 #include "ap_types.h"
+#include "annunciation_delivery.h"
 #include "approach_capture_monitor.h"
 #include "pilot_input_sample.h"
 #include "aircraft_configuration.h"
@@ -18,6 +19,7 @@
 #include "afdm_fcc_command_interface.h"
 #include <atomic>
 #include <array>
+#include <deque>
 #include <chrono>
 #include <cstddef>
 #include <exception>
@@ -34,6 +36,7 @@
 #include <algorithm>
 #include <optional>
 #include <limits>
+#include <utility>
 
 namespace ap {
 
@@ -527,11 +530,13 @@ struct ModeAnnunciationConfig {
 };
 
 /**
- * @brief Enhanced Flight Director Mode annunciation status with timing compliance
+ * @brief Flight Director Mode annunciation status with timing compliance
  */
 struct ModeAnnunciation {
     AutopilotMode mode = AutopilotMode::NONE;
     AutopilotMode previous_mode = AutopilotMode::NONE;
+    bool previous_active = false;
+    bool previous_armed = false;
     bool active = false;
     bool armed = false;
     AnnunciationType type = AnnunciationType::VISUAL_DISPLAY;
@@ -547,6 +552,7 @@ struct ModeAnnunciation {
     bool pilot_acknowledged = false;
     uint32_t update_sequence_number = 0;
     uint64_t timing_event_id = 0;
+    std::shared_ptr<AnnunciationDelivery> delivery;
 };
 
 /**
@@ -2298,8 +2304,10 @@ private:
      * @param old_mode Previous mode
      * @param new_mode New mode
      */
-    void notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode);
-    void announceModeChange(AutopilotMode old_mode, AutopilotMode new_mode);
+    void notifyModeChange(AutopilotMode old_mode, AutopilotMode new_mode,
+                          TimePoint transition_time = std::chrono::steady_clock::now());
+    void announceModeChange(AutopilotMode old_mode, AutopilotMode new_mode,
+                            TimePoint transition_time = std::chrono::steady_clock::now());
     void cancelDirectorModeAlert();
 
     /**
@@ -2308,7 +2316,8 @@ private:
      * @param active true if mode is active, false otherwise
      * @param armed true if mode is armed, false otherwise
      */
-    void updateModeAnnunciation(AutopilotMode mode, bool active, bool armed);
+    void updateModeAnnunciation(AutopilotMode mode, bool active, bool armed,
+                                TimePoint transition_time = std::chrono::steady_clock::now());
 
     // Aural Alert System Methods
     /**
@@ -2651,9 +2660,6 @@ private:
     ModeTargetValidationConfig mode_target_validation_config_;
     uint64_t mode_target_sequence_number_{0U};
     
-    // Mode annunciations
-    std::map<AutopilotMode, ModeAnnunciation> mode_annunciations_;
-    
     // Valid mode transitions
     std::vector<ModeTransition> valid_transitions_;
     
@@ -2685,6 +2691,13 @@ private:
     bool fcc_confirmation_required_{false};
     bool mode_selection_pending_publication_{false};
     AutopilotMode announced_fcc_mode_{AutopilotMode::NONE};
+    struct ConfirmedModeChange {
+        AutopilotMode mode;
+        TimePoint applied_at;
+    };
+    mutable std::array<ConfirmedModeChange, 64> confirmed_mode_changes_{};
+    mutable std::size_t confirmed_mode_count_{0U};
+    mutable StatusCode annunciation_error_{StatusCode::OK};
     uint64_t published_mode_generation_{0U};
     uint64_t first_mode_sequence_{0U};
     bool fcc_communication_loss_recovery_pending_{false};
@@ -2944,7 +2957,8 @@ public:
      * @return Status code indicating success or failure
      */
     StatusCode requestModeAnnunciation(AutopilotMode mode, bool active, bool armed, 
-                                     AnnunciationPriority priority = AnnunciationPriority::STATUS);
+                                     AnnunciationPriority priority = AnnunciationPriority::STATUS,
+                                     TimePoint transition_time = std::chrono::steady_clock::now());
 
     int registerDisplayUpdateCallback(DisplayUpdateCallback callback);
     bool unregisterDisplayUpdateCallback(int callback_id);
@@ -3021,10 +3035,32 @@ public:
 
 private:
     friend class AutopilotFlightDirector;
-    void synchronizeFCCModes(const AutopilotState& state);
+    StatusCode synchronizeFCCModes(const AutopilotState& state);
     StatusCode requestModeAnnunciationUnlocked(AutopilotMode mode, bool active, bool armed,
                                                 AnnunciationPriority priority, TimePoint requested_at);
     bool fcc_confirmation_required_{false};
+
+    struct PendingAnnunciationEvent {
+        ModeAnnunciation snapshot;
+        ModeAnnunciationConfig config;
+        bool awaiting_receipt = false;
+        bool finished = false;
+        TimePoint retry_not_before{};
+    };
+
+    struct DisplayCallbackRegistration {
+        explicit DisplayCallbackRegistration(DisplayUpdateCallback update_callback)
+            : callback(std::move(update_callback)) {}
+
+        std::mutex mutex;
+        std::condition_variable condition;
+        DisplayUpdateCallback callback;
+        bool connected = true;
+        bool active = false;
+        std::thread::id active_thread;
+    };
+
+    static constexpr size_t MAX_PENDING_ANNUNCIATIONS = 256;
 
     /**
      * @brief Initialize default mode annunciation configurations
@@ -3037,20 +3073,15 @@ private:
      */
     StatusCode processPendingUpdates();
     
-    /**
-     * @brief Update display for specific annunciation type
-     * @param annunciation Annunciation to display
-     * @return Status code indicating success or failure
-     */
-    StatusCode updateDisplay(ModeAnnunciation& annunciation);
-    
-    /**
-     * @brief Validate annunciation timing against requirements
-     * @param annunciation Annunciation to validate
-     * @return True if timing is compliant, false otherwise
-     */
-    bool validateAnnunciationTiming(const ModeAnnunciation& annunciation) const;
-    
+    using DisplayCallbacks = std::vector<std::shared_ptr<DisplayCallbackRegistration>>;
+    static std::optional<StatusCode> dispatchToDisplays(
+        const PendingAnnunciationEvent& event, const DisplayCallbacks& callbacks);
+    bool finishAnnunciationLocked(const ModeAnnunciation& snapshot,
+                                  const std::optional<TimePoint>& output);
+    void recordViolationLocked(const ModeAnnunciation& annunciation, const char* reason,
+                               bool deadline_violation);
+    void appendViolationLocked(std::string message);
+
     /**
      * @brief Get priority-based timeout for annunciation type
      * @param priority Annunciation priority
@@ -3065,19 +3096,15 @@ private:
      */
     std::string generateViolationReport(const ModeAnnunciation& annunciation) const;
     
-    /**
-     * @brief Calculate compliance rate for specific annunciation type
-     * @param type Annunciation type to calculate compliance for
-     * @return Compliance rate as percentage (0.0-100.0)
-     */
-    double calculateTypeComplianceRate(AnnunciationType type) const;
-    
-    /**
-     * @brief Calculate compliance rate for specific annunciation priority
-     * @param priority Annunciation priority to calculate compliance for
-     * @return Compliance rate as percentage (0.0-100.0)
-     */
-    double calculatePriorityComplianceRate(AnnunciationPriority priority) const;
+    struct DeliveryCounts {
+        uint64_t requested = 0;
+        uint64_t confirmed_on_time = 0;
+        double percentage() const {
+            return requested == 0 ? 0.0 : 100.0 * confirmed_on_time / requested;
+        }
+    };
+    std::array<DeliveryCounts, static_cast<size_t>(AnnunciationType::COMBINED) + 1> type_counts_{};
+    std::array<DeliveryCounts, static_cast<size_t>(AnnunciationPriority::STATUS) + 1> priority_counts_{};
 
     bool meetsDoTimingRequirementsUnlocked() const;
 
@@ -3087,12 +3114,14 @@ private:
     
     // Timing tracking
     std::map<std::string, double> timing_metrics_;
-    std::vector<std::string> timing_violations_;
+    std::deque<std::string> timing_violations_;
     uint32_t sequence_counter_;
     AutopilotMode last_mode_event_{AutopilotMode::NONE};
 
-    std::map<int, DisplayUpdateCallback> display_update_callbacks_;
+    std::vector<PendingAnnunciationEvent> pending_annunciation_events_;
+    std::map<int, std::shared_ptr<DisplayCallbackRegistration>> display_update_callbacks_;
     int next_display_update_callback_id_{1};
+    bool dispatch_in_progress_{false};
 
     // Explicit timing validator for DO-178C Section 2.2 compliance
     std::unique_ptr<class ModeAnnunciationTimingValidator> timing_validator_;

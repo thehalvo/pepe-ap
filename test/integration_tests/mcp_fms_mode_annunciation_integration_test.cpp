@@ -85,6 +85,11 @@ protected:
 
         // Get references to managers
         annunciation_manager_ = &autopilot_->getAnnunciationManager();
+        ASSERT_GT(annunciation_manager_->registerDisplayUpdateCallback(
+            [](const ModeAnnunciation& event, const ModeAnnunciationConfig&) {
+                return event.delivery && event.delivery->confirm(std::chrono::steady_clock::now())
+                    ? StatusCode::OK : StatusCode::ERROR_INVALID_STATE;
+            }), 0);
         timing_validator_ = annunciation_manager_->getTimingValidator();
         ASSERT_NE(timing_validator_, nullptr) << "Timing validator must be initialized";
 
@@ -1087,7 +1092,10 @@ TEST_F(MCPFMSModeAnnunciationIntegrationTest, CertificationEvidenceGeneration) {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
             mcp_->onButtonRelease(button);
-            autopilot_->disengageAll();
+            ASSERT_EQ(autopilot_->disengageAll(), StatusCode::OK);
+            ASSERT_EQ(annunciation_manager_->processAnnunciationTiming(), StatusCode::OK);
+            ASSERT_EQ(annunciation_manager_->getTimingMetrics().at("pending_annunciation_events"),
+                      0.0);
             total_timing_compliant_++;
         }
     }

@@ -512,10 +512,6 @@ AutopilotFlightDirector::AutopilotFlightDirector(const AircraftConfiguration& co
     mode_targets_[AutopilotMode::VERTICAL_SPEED] = 0.0;
     mode_targets_[AutopilotMode::FPA] = 0.0;
     
-    for (const auto& pair : armed_modes_) {
-        mode_annunciations_[pair.first].mode = pair.first;
-    }
-
     // Define valid mode transitions
     // From NONE to any mode
     valid_transitions_.push_back({AutopilotMode::NONE, AutopilotMode::ALTITUDE_HOLD, true, "Direct engagement", FlightPhase::CRUISE});
@@ -756,11 +752,6 @@ StatusCode AutopilotFlightDirector::initialize() {
         pair.second = false;
     }
     
-    // Pending events and display times belong to a single director session.
-    for (auto& pair : mode_annunciations_) {
-        pair.second = ModeAnnunciation{pair.first};
-    }
-    
     pilot_override_active_ = false;
     
     // Initialize advanced pilot override manager
@@ -792,6 +783,9 @@ StatusCode AutopilotFlightDirector::initialize() {
     // Reset last mode change time
     last_mode_change_time_ = std::chrono::steady_clock::now();
     mode_transition_has_occurred_ = false;
+    annunciation_error_ = StatusCode::OK;
+    confirmed_mode_count_ = 0U;
+    announced_fcc_mode_ = AutopilotMode::NONE;
     flight_phase_state_received_ = false;
     flight_phase_context_authoritative_ = false;
     pilot_override_source_mode_ = AutopilotMode::NONE;
@@ -1325,9 +1319,12 @@ StatusCode AutopilotFlightDirector::runScheduledModeManagerBody() {
 
         if (result == StatusCode::OK) {
             result = processTimingEnforcementUnlocked();
-        } else if (handover_state_.handover_in_progress) {
-            const auto deadline = enforceHandoverDeadlineUnlocked();
-            if (deadline != StatusCode::OK) result = deadline;
+        } else {
+            if (handover_state_.handover_in_progress) {
+                const auto deadline = enforceHandoverDeadlineUnlocked();
+                if (deadline != StatusCode::OK) result = deadline;
+            }
+            processPendingAnnunciations();
         }
     }
     if (result != StatusCode::OK) {
@@ -1652,25 +1649,13 @@ StatusCode AutopilotFlightDirector::processInputsBody(
         timingValidator.recordPhase("flight_phase_processing_rejected");
     }
     
-    // FCC feedback can expire or be revoked while aircraft inputs are invalid.
-    if (sensor_state_valid || fcc_confirmation_required_) {
-        auto annunciation_start = std::chrono::steady_clock::now();
-        StatusCode annunciation_result = processPendingAnnunciations();
-        auto annunciation_time = std::chrono::steady_clock::now() - annunciation_start;
-        double annunciationTimeMs = std::chrono::duration<double, std::milli>(annunciation_time).count();
-        
-        // Validate annunciation timing per Section 2.2 (≤ 500ms)
-        if (annunciationTimeMs > 500.0) {
-            std::cerr << "WARNING: Annunciation timing violation: " << annunciationTimeMs 
-                      << "ms exceeds 500ms requirement (Section 2.2)" << std::endl;
-        }
-        
-        if (annunciation_result != StatusCode::OK) {
-            // Log annunciation timing issues but don't fail the entire process
-            std::cerr << "WARNING: Annunciation timing issues detected" << std::endl;
-        }
-        
-        timingValidator.recordMetric("annunciation_time_ms", annunciationTimeMs);
+    // PR AFDM 03 and 04. Continue supervising pending outputs when aircraft
+    // inputs are invalid. The pilot override check must still run on a miss.
+    const StatusCode annunciation_result = processPendingAnnunciations();
+    if (annunciation_result != StatusCode::OK) {
+        AP_LOG_WARNING(Subsystem::AUTOPILOT_DIRECTOR,
+                       "Mode annunciation delivery failed with status " +
+                           std::to_string(static_cast<int>(annunciation_result)));
     }
     timingValidator.recordPhase("annunciation_processing_complete");
     
@@ -1729,6 +1714,7 @@ StatusCode AutopilotFlightDirector::processInputsBody(
     if (supervision != StatusCode::OK) return supervision;
     timingValidator.recordPhase("handover_validation_update_complete");
     
+    // An output fault must not abort an otherwise valid control handover.
     return timing_result == StatusCode::ERROR_TIMEOUT ? timing_result : StatusCode::OK;
 }
 
@@ -2395,25 +2381,8 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
     double engagementTimeMs = std::chrono::duration<double, std::milli>(engagement_time).count();
     timing_metrics_["mode_engagement_time_ms"] = engagementTimeMs;
     
-    // Start annunciation timing validation
-    auto annunciation_start_time = std::chrono::steady_clock::now();
-    
-    // Update mode annunciation with timing validation
-    updateModeAnnunciation(mode, true, false);
-    
-    // Calculate annunciation timing
-    auto annunciation_time = std::chrono::steady_clock::now() - annunciation_start_time;
-    double annunciationTimeMs = std::chrono::duration<double, std::milli>(annunciation_time).count();
-    timing_metrics_["annunciation_time_ms"] = annunciationTimeMs;
-    
-    timingValidator.recordPhase("annunciation_complete");
     timingValidator.recordMetric("engagement_time_ms", engagementTimeMs);
-    timingValidator.recordMetric("annunciation_time_ms", annunciationTimeMs);
-    
-    // Validate against DO-178C timing requirements using new validation framework
-    VALIDATE_AFD_MODE_TRANSITION(active_mode_, mode, engagementTimeMs, annunciationTimeMs);
-    
-    // Enhanced 1-second mode transition timing constraint enforcement per DO-178C Section 2.2
+
     if (engagementTimeMs > 1000.0) {
         std::cerr << "CRITICAL: Mode engagement timing violation: " << engagementTimeMs 
                   << "ms exceeds 1000ms requirement (Section 2.2)" << std::endl;
@@ -2431,36 +2400,6 @@ StatusCode AutopilotFlightDirector::engageModeUnlocked(
     
     // Record successful timing compliance
     timing_metrics_["successful_transitions_count"] = timing_metrics_.count("successful_transitions_count") ? timing_metrics_["successful_transitions_count"] + 1 : 1;
-    
-    // Enhanced 0.5-second annunciation update requirement timing enforcement per DO-178C Section 2.2  
-    if (annunciationTimeMs > 500.0) {
-        std::cerr << "WARNING: Annunciation timing violation: " << annunciationTimeMs 
-                  << "ms exceeds 500ms requirement (Section 2.2)" << std::endl;
-        
-        // Detailed annunciation timing analysis for certification
-        std::cerr << "Annunciation Timing Analysis:" << std::endl;
-        std::cerr << "  - Mode: " << static_cast<int>(mode) << std::endl;
-        std::cerr << "  - Actual annunciation time: " << annunciationTimeMs << "ms" << std::endl;
-        std::cerr << "  - Required time: ≤500ms" << std::endl;
-        std::cerr << "  - Violation margin: " << (annunciationTimeMs - 500.0) << "ms" << std::endl;
-        
-        // Record annunciation timing violation metrics
-        timing_metrics_["annunciation_violations_count"] = timing_metrics_.count("annunciation_violations_count") ? timing_metrics_["annunciation_violations_count"] + 1 : 1;
-        timing_metrics_["worst_annunciation_time_ms"] = std::max(timing_metrics_.count("worst_annunciation_time_ms") ? timing_metrics_["worst_annunciation_time_ms"] : 0.0, annunciationTimeMs);
-        timing_metrics_["last_annunciation_violation_ms"] = annunciationTimeMs;
-        
-        // For critical modes, annunciation timing violations are more serious
-        if (mode == AutopilotMode::GO_AROUND || mode == AutopilotMode::APPROACH) {
-            std::cerr << "CRITICAL: Annunciation timing violation for safety-critical mode " << static_cast<int>(mode) << std::endl;
-            timing_metrics_["critical_annunciation_violations_count"] = timing_metrics_.count("critical_annunciation_violations_count") ? timing_metrics_["critical_annunciation_violations_count"] + 1 : 1;
-        }
-        
-        // Continue - annunciation timing is not critical for mode engagement but is noted
-    } else {
-        // Record successful annunciation timing compliance
-        timing_metrics_["compliant_annunciations_count"] = timing_metrics_.count("compliant_annunciations_count") ? timing_metrics_["compliant_annunciations_count"] + 1 : 1;
-        timing_metrics_["best_annunciation_time_ms"] = std::min(timing_metrics_.count("best_annunciation_time_ms") ? timing_metrics_["best_annunciation_time_ms"] : 1000.0, annunciationTimeMs);
-    }
     
     return result;
 }
@@ -2502,8 +2441,9 @@ StatusCode AutopilotFlightDirector::armMode(AutopilotMode mode) {
                 static_cast<uint32_t>(mode) >= static_cast<uint32_t>(AutopilotMode::NUM_MODES)) {
                 return StatusCode::ERROR_INVALID_PARAMETER;
             }
+            const auto armed_at = std::chrono::steady_clock::now();
             armed_modes_[mode] = true;
-            updateModeAnnunciation(mode, false, true);
+            updateModeAnnunciation(mode, false, true, armed_at);
             return StatusCode::OK;
         });
 }
@@ -2521,8 +2461,9 @@ StatusCode AutopilotFlightDirector::disarmMode(AutopilotMode mode) {
             }
 
             std::lock_guard<std::mutex> lock(mutex_);
+            const auto disarmed_at = std::chrono::steady_clock::now();
             armed_modes_[mode] = false;
-            updateModeAnnunciation(mode, active_mode_ == mode, false);
+            updateModeAnnunciation(mode, active_mode_ == mode, false, disarmed_at);
             return StatusCode::OK;
         });
 }
@@ -2539,25 +2480,18 @@ StatusCode AutopilotFlightDirector::disengageAllUnlocked(
 
     const StatusCode fms_status = configureFMSMode(AutopilotMode::NONE);
 
-    // Set active mode to NONE
     setActiveModeUnlocked(AutopilotMode::NONE, transition_reason);
-    if (previous_mode != AutopilotMode::NONE) {
-        mode_transition_has_occurred_ = true;
-        last_mode_change_time_ = std::chrono::steady_clock::now();
-    }
-    
-    // Clear all armed modes
+    const auto transition_time = previous_mode != AutopilotMode::NONE
+        ? last_mode_change_time_ : std::chrono::steady_clock::now();
     for (auto& pair : armed_modes_) {
-        pair.second = false;
+        if (pair.second || pair.first == previous_mode) {
+            pair.second = false;
+            updateModeAnnunciation(pair.first, false, false, transition_time);
+        }
     }
-    
-    // Update all mode annunciations
-    for (auto& pair : mode_annunciations_) {
-        updateModeAnnunciation(pair.first, false, false);
+    if (previous_mode != AutopilotMode::NONE) {
+        notifyModeChange(previous_mode, AutopilotMode::NONE, transition_time);
     }
-    
-    // Notify of mode change
-    notifyModeChange(previous_mode, AutopilotMode::NONE);
 
     return fms_status;
 }
@@ -2583,20 +2517,7 @@ std::vector<ModeAnnunciation> AutopilotFlightDirector::getModeAnnunciations() co
         reconcileCockpitModesUnlocked(modes);
     }
     
-    // Use the new annunciation manager if available for more accurate data
-    if (annunciation_manager_) {
-        return annunciation_manager_->getActiveAnnunciations();
-    }
-    
-    // Fallback to legacy system
-    std::vector<ModeAnnunciation> result;
-    for (const auto& pair : mode_annunciations_) {
-        if (pair.second.active || pair.second.armed) {
-            result.push_back(pair.second);
-        }
-    }
-    
-    return result;
+    return annunciation_manager_->getActiveAnnunciations();
 }
 
 ModeAnnunciationManager& AutopilotFlightDirector::getAnnunciationManager() {
@@ -2797,17 +2718,11 @@ StatusCode AutopilotFlightDirector::processPilotOverrideUnlocked(bool override_a
         }
         setActiveModeUnlocked(AutopilotMode::NONE, "Direct pilot override");
         
-        // Update mode annunciations
-        for (auto& pair : mode_annunciations_) {
-            if (pair.second.active) {
-                updateModeAnnunciation(pair.first, false, false);
-            }
+        if (previous_mode != AutopilotMode::NONE) {
+            updateModeAnnunciation(previous_mode, false, false, last_mode_change_time_);
+            notifyModeChange(previous_mode, AutopilotMode::NONE, last_mode_change_time_);
         }
         
-        // Notify of mode change
-        notifyModeChange(previous_mode, AutopilotMode::NONE);
-        
-        // In a real system, this would trigger an aural alert
         std::cout << "AUTOPILOT DISCONNECTED" << std::endl;
     }
     
@@ -2854,18 +2769,19 @@ void AutopilotFlightDirector::setActiveModeUnlocked(
         accepted_coupled_reference_.reset();
         go_around_reference_ = limitGoAroundReference(aircraft_config_);
     }
+    if (mode_changed) last_mode_change_time_ = std::chrono::steady_clock::now();
     active_mode_ = mode;
     if (!isApproachGuidanceMode(mode)) approach_capture_loss_pending_ = false;
     if (mode_changed) {
+        mode_transition_has_occurred_ = true;
         mode_selection_pending_publication_ = fcc_confirmation_required_;
         if (mode_transition_record_sequence_ < std::numeric_limits<uint64_t>::max()) {
             ++mode_transition_record_sequence_;
         }
         if (mode_transition_fdr_recorder_) {
-            const auto transition_timestamp = std::chrono::steady_clock::now();
             const StatusCode record_status = mode_transition_fdr_recorder_->enqueue(
                 previous_mode, mode, engagementPhaseForStateUnlocked(scheduler_aircraft_state_),
-                transition_timestamp, mode_transition_record_sequence_,
+                last_mode_change_time_, mode_transition_record_sequence_,
                 transition_reason, scheduler_aircraft_state_.altitude,
                 scheduler_aircraft_state_.airspeed, scheduler_aircraft_state_.attitude,
                 scheduler_aircraft_state_.vertical_speed,
@@ -3754,77 +3670,34 @@ StatusCode AutopilotFlightDirector::performTransition(
         armed_modes_[to_mode] = false;
     }
     
-    // Update mode annunciations
-    updateModeAnnunciation(previous_mode, false, armed_modes_[previous_mode]);
-    updateModeAnnunciation(to_mode, true, false);
-    
-    // Update last mode change time
-    last_mode_change_time_ = std::chrono::steady_clock::now();
-    mode_transition_has_occurred_ = true;
-    
-    // Notify of mode change
-    notifyModeChange(previous_mode, to_mode);
-    
+    if (previous_mode != AutopilotMode::NONE) {
+        updateModeAnnunciation(previous_mode, false, armed_modes_[previous_mode], last_mode_change_time_);
+    }
+    if (to_mode != AutopilotMode::NONE) {
+        updateModeAnnunciation(to_mode, true, false, last_mode_change_time_);
+    }
+    notifyModeChange(previous_mode, to_mode, last_mode_change_time_);
+
     return StatusCode::OK;
 }
 
-void AutopilotFlightDirector::updateModeAnnunciation(AutopilotMode mode, bool active, bool armed) {
-    // Note: No mutex lock here as this is called from methods that already have the lock
+void AutopilotFlightDirector::updateModeAnnunciation(
+    AutopilotMode mode, bool active, bool armed, TimePoint transition_time) {
     if (fcc_confirmation_required_) {
         mode_selection_pending_publication_ = true;
         return;
     }
-    
-    // Use the new annunciation manager if available
-    if (annunciation_manager_) {
-        // Determine priority based on mode and context
-        AnnunciationPriority priority = AnnunciationPriority::STATUS;
-        
-        // Set higher priority for critical modes
-        if (mode == AutopilotMode::GO_AROUND) {
-            priority = AnnunciationPriority::CRITICAL;
-        } else if (mode == AutopilotMode::APPROACH) {
-            priority = AnnunciationPriority::CAUTION;
-        }
-        
-        // Request annunciation through the manager
-        StatusCode result = annunciation_manager_->requestModeAnnunciation(mode, active, armed, priority);
-        if (result != StatusCode::OK) {
-            std::cerr << "WARNING: Failed to request mode annunciation for mode " 
-                      << static_cast<int>(mode) << std::endl;
-        }
+
+    auto priority = AnnunciationPriority::STATUS;
+    if (mode == AutopilotMode::GO_AROUND) {
+        priority = AnnunciationPriority::CRITICAL;
+    } else if (mode == AutopilotMode::APPROACH) {
+        priority = AnnunciationPriority::CAUTION;
     }
-    
-    // Also update legacy annunciation system for backward compatibility
-    auto it = mode_annunciations_.find(mode);
-    if (it != mode_annunciations_.end()) {
-        // Update active state
-        bool was_active = it->second.active;
-        it->second.active = active;
-        
-        // Update armed state
-        it->second.armed = armed;
-        
-        // Update activation/deactivation times
-        auto current_time = std::chrono::steady_clock::now();
-        
-        if (active && !was_active) {
-            // Mode was just activated
-            it->second.activation_time = current_time;
-            it->second.annunciation_request_time = current_time;
-            it->second.annunciation_display_time = current_time;
-            it->second.last_update_time = current_time;
-            it->second.annunciation_pending = false;
-            it->second.timing_compliant = true;
-        } else if (!active && was_active) {
-            // Mode was just deactivated
-            it->second.deactivation_time = current_time;
-            it->second.annunciation_request_time = current_time;
-            it->second.annunciation_display_time = current_time;
-            it->second.last_update_time = current_time;
-            it->second.annunciation_pending = false;
-            it->second.timing_compliant = true;
-        }
+    const auto result = annunciation_manager_->requestModeAnnunciation(
+        mode, active, armed, priority, transition_time);
+    if (result != StatusCode::OK) {
+        annunciation_error_ = result;
     }
 }
 
@@ -3910,42 +3783,30 @@ StatusCode AutopilotFlightDirector::processPendingAnnunciations() {
         if (!modes.mode_status_valid) {
             // Missing feedback is not proof of a disconnect.
             cancelDirectorModeAlert();
-        } else if (modes.current_mode != announced_fcc_mode_) {
-            announceModeChange(announced_fcc_mode_, modes.current_mode);
-            announced_fcc_mode_ = modes.current_mode;
-        }
-    }
-    // Both scheduled and direct callers must service actual display requests.
-    // The scheduled mode manager can run before the first pilot input.
-    StatusCode result = annunciation_manager_
-        ? annunciation_manager_->processAnnunciationTiming() : StatusCode::OK;
-    if (result == StatusCode::OK) result = partition_result;
-    const auto current_time = std::chrono::steady_clock::now();
-    
-    for (auto& pair : mode_annunciations_) {
-        if (pair.second.annunciation_pending) {
-            auto time_since_update = current_time - pair.second.annunciation_request_time;
-            
-            // Check if annunciation timing requirement is met (≤ 0.5 seconds)
-            if (time_since_update >= TimingConstraints::ANNUNCIATION_TIMEOUT) {
-                // Clear pending flag - annunciation should be complete
-                pair.second.annunciation_pending = false;
-                
-                // Record timing metric
-                timing_metrics_["annunciation_time_ms"] = std::chrono::duration<double, std::milli>(time_since_update).count();
-                
-                // Check if we exceeded the requirement
-                if (time_since_update > TimingConstraints::ANNUNCIATION_TIMEOUT) {
-                    std::cerr << "WARNING: Annunciation timing exceeded 0.5 second requirement for mode "
-                              << static_cast<int>(pair.first) << " after "
-                              << timing_metrics_["annunciation_time_ms"] << " ms" << std::endl;
-                    result = StatusCode::ERROR_TIMING_VIOLATION;
-                }
+        } else {
+            for (std::size_t i = 0; i < confirmed_mode_count_; ++i) {
+                const auto& change = confirmed_mode_changes_[i];
+                announceModeChange(announced_fcc_mode_, change.mode, change.applied_at);
+                announced_fcc_mode_ = change.mode;
             }
         }
+        confirmed_mode_count_ = 0;
     }
-    
-    return result;
+    const auto display = annunciation_manager_->processAnnunciationTiming();
+    const auto audio = aural_alert_system_->checkDeliveryDeadlines(std::chrono::steady_clock::now());
+    const auto request = std::exchange(annunciation_error_, StatusCode::OK);
+    if (request != StatusCode::OK) {
+        timing_metrics_["annunciation_request_failures"] += 1.0;
+    }
+    if (audio == StatusCode::ERROR_TIMING_VIOLATION) {
+        timing_metrics_["aural_deadline_failures"] += 1.0;
+    }
+    if (display == StatusCode::ERROR_TIMING_VIOLATION || audio == StatusCode::ERROR_TIMING_VIOLATION) {
+        return StatusCode::ERROR_TIMING_VIOLATION;
+    }
+    if (display != StatusCode::OK) return display;
+    if (audio != StatusCode::OK) return audio;
+    return request != StatusCode::OK ? request : partition_result;
 }
 
 bool AutopilotFlightDirector::validatePilotOverrideTiming(const std::chrono::steady_clock::time_point& override_time) const {
@@ -3992,10 +3853,23 @@ std::map<std::string, double> AutopilotFlightDirector::getTimingMetrics() const 
             current_metrics["annunciation_" + metric.first] = metric.second;
         }
         
+        const auto latest = annunciation_metrics.find("last_display_time_ms");
+        if (latest != annunciation_metrics.end()) current_metrics["annunciation_time_ms"] = latest->second;
+
         // Add timing violation status
         current_metrics["annunciation_timing_violations"] = annunciation_manager_->hasTimingViolations() ? 1.0 : 0.0;
     }
     
+    for (const auto& metric : getAuralAlertMetrics()) {
+        current_metrics["aural_" + metric.first] = metric.second;
+    }
+    const bool delivery_confirmed =
+        confirmed_mode_count_ == 0 && annunciation_error_ == StatusCode::OK &&
+        current_metrics["annunciation_request_failures"] == 0.0 &&
+        current_metrics["aural_deadline_failures"] == 0.0 &&
+        annunciation_manager_ && annunciation_manager_->meetsDoTimingRequirements() &&
+        aural_timing_validator_ && aural_timing_validator_->isDO178CCompliant();
+    current_metrics["annunciation_delivery_confirmed"] = delivery_confirmed ? 1.0 : 0.0;
     return current_metrics;
 }
 
@@ -4696,15 +4570,10 @@ void AutopilotFlightDirector::updateModeAvailabilityForPhase(FlightPhase phase) 
         setActiveModeUnlocked(
             AutopilotMode::NONE, "Mode invalid in current flight phase");
         
-        // Update mode annunciations
-        for (auto& pair : mode_annunciations_) {
-            if (pair.second.active) {
-                updateModeAnnunciation(pair.first, false, false);
-            }
+        if (previous_mode != AutopilotMode::NONE) {
+            updateModeAnnunciation(previous_mode, false, false, last_mode_change_time_);
+            notifyModeChange(previous_mode, AutopilotMode::NONE, last_mode_change_time_);
         }
-        
-        // Notify of mode change due to phase transition
-        notifyModeChange(previous_mode, AutopilotMode::NONE);
         
         std::cout << "Autopilot disengaged due to flight phase change" << std::endl;
     }
@@ -4917,6 +4786,7 @@ StatusCode AutopilotFlightDirector::setFCCCommandInterface(
     mode_selection_pending_publication_ = false;
     first_mode_sequence_ = 0U;
     announced_fcc_mode_ = AutopilotMode::NONE;
+    confirmed_mode_count_ = 0U;
     cancelDirectorModeAlert();
     last_mode_status_message_.reset();
     last_mode_status_integrity_status_ = StatusCode::ERROR_NOT_INITIALIZED;
@@ -4926,7 +4796,8 @@ StatusCode AutopilotFlightDirector::setFCCCommandInterface(
     if (annunciation_manager_) {
         AutopilotState unavailable;
         unavailable.mode_status_valid = false;
-        annunciation_manager_->synchronizeFCCModes(unavailable);
+        const auto result = annunciation_manager_->synchronizeFCCModes(unavailable);
+        if (result != StatusCode::OK) annunciation_error_ = result;
     }
     fcc_communication_loss_recovery_pending_ = false;
     last_fcc_loss_authority_generation_ = 0U;
@@ -6203,24 +6074,22 @@ StatusCode AutopilotFlightDirector::rejectHandoverTransitionUnlocked(
         }
         setActiveModeUnlocked(restored_mode, "Mode transition rollback");
         handover_state_.current_attitude = handover_state_.baseline_attitude;
-        updateModeAnnunciation(rejected_mode, false, armed_modes_[rejected_mode]);
+        updateModeAnnunciation(rejected_mode, false, armed_modes_[rejected_mode], last_mode_change_time_);
         armed_modes_[rejected_mode] = false;
 
         if (restored_mode != AutopilotMode::NONE) {
             armed_modes_[restored_mode] = false;
-            updateModeAnnunciation(restored_mode, true, false);
+            updateModeAnnunciation(restored_mode, true, false, last_mode_change_time_);
         }
 
         pending_mode_request_.is_pending = false;
         pending_mode_request_.has_timed_out = false;
-        last_mode_change_time_ = std::chrono::steady_clock::now();
-        mode_transition_has_occurred_ = true;
         timing_metrics_["handover_rejections"] += 1.0;
         timing_metrics_["last_handover_rejected_mode"] =
             static_cast<double>(static_cast<uint32_t>(rejected_mode));
 
         if (rejected_mode != restored_mode) {
-            notifyModeChange(rejected_mode, restored_mode);
+            notifyModeChange(rejected_mode, restored_mode, last_mode_change_time_);
         }
         return result;
     };
@@ -6903,7 +6772,8 @@ std::map<std::string, std::string> AutopilotFlightDirector::generatePartitioning
     auto timing_metrics = getTimingMetrics();
     evidence["mode_engagement_compliant"] = (timing_metrics.at("mode_engagement_time_ms") <= 1000.0) ? "true" : "false";
     evidence["pilot_override_compliant"] = (timing_metrics.at("pilot_override_time_ms") <= 100.0) ? "true" : "false";
-    evidence["annunciation_compliant"] = (timing_metrics.at("annunciation_time_ms") <= 500.0) ? "true" : "false";
+    evidence["annunciation_compliant"] =
+        timing_metrics.at("annunciation_delivery_confirmed") == 1.0 ? "true" : "false";
     
     // Add partition health evidence
     auto health_status = getPartitionHealthStatus();
@@ -7596,8 +7466,9 @@ AutopilotState AutopilotFlightDirector::getCockpitState() const {
 void AutopilotFlightDirector::reconcileCockpitModesUnlocked(AutopilotState& state) const {
     // PR AFDM 03, IR AFDM 03, SR AFDM 04 and 05. Keep requested targets and
     // the control state intact. A single FCC observation supplies both axes.
+    AFDMFCCCommandInterface::AppliedModeChanges changes;
     const auto applied = fcc_command_interface_
-        ? fcc_command_interface_->getLatestAppliedModeStatus() : std::nullopt;
+        ? fcc_command_interface_->readAppliedModeStatus(&changes) : std::nullopt;
     state.mode_status_valid = applied.has_value();
     state.current_mode = applied ? applied->active_mode : AutopilotMode::NONE;
     state.lateral_mode = applied ? applied->active_lateral_mode : AutopilotMode::NONE;
@@ -7654,7 +7525,40 @@ void AutopilotFlightDirector::reconcileCockpitModesUnlocked(AutopilotState& stat
             AP_LOG_INFO(Subsystem::AUTOPILOT_DIRECTOR, "Director and FCC modes agree");
         }
     }
-    if (annunciation_manager_) annunciation_manager_->synchronizeFCCModes(state);
+    // A cockpit read can precede the scheduled manager. Capture every applied
+    // transition here, then leave audio dispatch to the scheduled task.
+    const auto observe = [this](const AutopilotState& snapshot) {
+        const auto result = annunciation_manager_->synchronizeFCCModes(snapshot);
+        if (result != StatusCode::OK) annunciation_error_ = result;
+        if (!snapshot.mode_status_valid) return;
+        const auto previous = confirmed_mode_count_ == 0 ? announced_fcc_mode_
+            : confirmed_mode_changes_[confirmed_mode_count_ - 1].mode;
+        if (snapshot.current_mode == previous) return;
+        if (confirmed_mode_count_ == confirmed_mode_changes_.size()) {
+            annunciation_error_ = StatusCode::ERROR_QUEUE_FULL;
+            return;
+        }
+        confirmed_mode_changes_[confirmed_mode_count_++] = {
+            snapshot.current_mode, snapshot.mode_status_timestamp};
+    };
+    if (changes.invalidated || (!applied && changes.count != 0)) {
+        annunciation_error_ = StatusCode::ERROR_DATA_STALE;
+    }
+    if (changes.overflow) annunciation_error_ = StatusCode::ERROR_QUEUE_FULL;
+    if (applied) {
+        for (std::size_t i = 0; i < changes.count; ++i) {
+            const auto& change = changes.entries[i];
+            AutopilotState snapshot;
+            snapshot.current_mode = change.active_mode;
+            snapshot.lateral_mode = change.active_lateral_mode;
+            snapshot.vertical_mode = change.active_vertical_mode;
+            snapshot.armed_lateral_mode = change.armed_lateral_mode;
+            snapshot.armed_vertical_mode = change.armed_vertical_mode;
+            snapshot.mode_status_timestamp = TimePoint(std::chrono::microseconds(change.timestamp_us));
+            observe(snapshot);
+        }
+    }
+    observe(state);
 }
 
 bool AutopilotFlightDirector::modeTransitionInProgressUnlocked() const {

@@ -274,6 +274,17 @@ private:
                                   Degrees bank);
     void pollTransportLocked();
     void pollAppliedModeStatusLocked();
+    // Retain distinct applied states between director cycles. Status refreshes
+    // maintain freshness without moving the start of an annunciation.
+    struct AppliedModeChanges {
+        std::array<AFDMFCCAppliedModeStatus, 64> entries{};
+        std::size_t count = 0;
+        bool overflow = false;
+        bool invalidated = false;
+    };
+    void clearAppliedModeStatusLocked();
+    void acceptAppliedModeStatusLocked(const AFDMFCCAppliedModeStatus& status);
+    std::optional<AFDMFCCAppliedModeStatus> readAppliedModeStatus(AppliedModeChanges* changes);
     static AFDMFCCAppliedModeStatus appliedModeStatusFromMessage(
         const AFDMFCCCommandMessage& message, uint64_t authority);
     static AFDMFCCCommandMessage appliedModeStatusMessage(
@@ -325,6 +336,7 @@ private:
     TimePoint latest_transport_arrival_at_{};
     bool remote_silence_expired_ = false;
     std::optional<AFDMFCCAppliedModeStatus> latest_applied_mode_status_;
+    AppliedModeChanges applied_mode_changes_;
     uint64_t applied_status_sequence_floor_ = 0U;
     Statistics statistics_;
 };
